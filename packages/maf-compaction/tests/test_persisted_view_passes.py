@@ -774,3 +774,27 @@ async def test_a_turn_whose_carried_view_was_declined_writes_no_more_views(
     assert _modes(caplog) == ["full (carried view declined)"], _modes(caplog)
     assert registry._handed["declined"].mapped is False
     assert store._parts[ViewKey("declined", "agent", ViewPart.CURRENT)].etag == written
+
+
+async def test_a_declined_stored_view_logs_where_and_why_it_stopped_matching(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import copy
+
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="why")
+    await _pass(_registry(budget, [], view_store=store), session, copy.deepcopy(transcript))
+
+    changed = copy.deepcopy(transcript)
+    original_id = changed[3].message_id
+    changed[3] = Message(changed[3].role, ["Rewritten by the host."], message_id="rewritten")
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _pass(_registry(budget, [], view_store=store), session, changed)
+
+    (line,) = [r.getMessage() for r in caplog.records if "saved view declined" in r.getMessage()]
+    assert "fewer handed messages match than the layout needs" in line, line
+    assert "at=3 source=3" in line and f"role={changed[3].role}" in line, line
+    assert "handed_id=rewritten" in line and f"layout_id={original_id}" in line, line
+    assert "Rewritten" not in line  # ids and roles only, never content
