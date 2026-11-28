@@ -1,0 +1,39 @@
+{
+  "bicepRoute": "upstream",
+  "fixes": [
+    {
+      "component": "libxml2",
+      "id": "CVE-2026-11979",
+      "severity": "High"
+    },
+    {
+      "component": "libxml2",
+      "id": "CVE-2026-86138",
+      "severity": "High"
+    },
+    {
+      "component": "libxml2",
+      "id": "CVE-2026-86139",
+      "severity": "High"
+    },
+    {
+      "component": "libxml2",
+      "id": "CVE-2026-86140",
+      "severity": "High"
+    },
+    {
+      "component": "libxml2",
+      "id": "CVE-2026-86142",
+      "severity": "High"
+    },
+    {
+      "component": "libxml2",
+      "id": "CVE-2026-86143",
+      "severity": "High"
+    }
+  ],
+  "profile": "antivirus",
+  "publishedDigest": "sha256:c5411fe7e887eee83830a5127c4901017ddea176f86d5f6dc217d714dedb5165",
+  "publishedVersion": "0.1.8",
+  "version": "0.1.9"
+}
