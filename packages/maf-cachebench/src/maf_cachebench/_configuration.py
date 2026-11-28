@@ -24,6 +24,15 @@ class ResourceToolSet(StrEnum):
 RESOURCE_TOOL_SETS = tuple(choice.value for choice in ResourceToolSet)
 
 
+class Scenario(StrEnum):
+    """What the probe plants and asks about."""
+
+    RECALL = "recall"
+    """Requirements, a correction and tool results, asked for in one closing question."""
+    FILES = "files"
+    """Files written, read and edited with the framework's file tools, asked for by value."""
+
+
 @dataclass(frozen=True, slots=True)
 class CompactionOptions:
     """Controls shared by the live runner, its CLI and recorded cell identity."""

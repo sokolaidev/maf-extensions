@@ -9372,7 +9372,8 @@ def test_every_boolean_flag_that_changes_a_run_is_recorded_somewhere() -> None:
         "because it changes nothing measured -- pick one here"
     )
     workload_fields = {field.name for field in fields(WorkloadSettings)}
-    optional = {"agent_reasoning_effort", "scenario_seed"}
+    # Choice and value flags, not booleans: recorded, but outside the pairing this test counts.
+    optional = {"agent_reasoning_effort", "scenario", "scenario_seed"}
     assert optional <= workload_fields
     assert len(workload_fields - optional) == len(changes_the_conversation)
 

@@ -28,6 +28,7 @@ after phase belongs on the provider.
 from __future__ import annotations
 
 import asyncio
+import functools
 import random
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
@@ -73,6 +74,7 @@ from maf_compaction import record_text as _record_text
 
 from ._behavior import BehaviorSnapshot, restore_behavior, snapshot_behavior
 from ._diagnostics import COUNTER_LABELS, OBSERVATION_LABELS
+from ._file_edits import FileFact, FileWorkspace
 from ._lifecycle import (
     LiveBinding,
     SessionExperiment,
@@ -596,6 +598,12 @@ class LiveOutcome:
 
     A run that dropped ``tool_choice`` is not comparable with one that kept it: the model
     picked its own tool calls, so it gathered its own set of facts.
+    """
+    file_facts: tuple[FileFact, ...] = ()
+    """Each file's planted values re-read against the workspace at the snapshot.
+
+    Empty outside the file-editing scenario. What the files actually hold, rather than what the
+    script planned, so a call the model made differently is scored as what it did.
     """
     scopes_called: tuple[str, ...] = ()
     """Tool scopes the agent actually asked for.
@@ -1927,13 +1935,27 @@ async def run_live(
         wrapped.__doc__ = inner.__doc__
         return wrapped
 
-    scope_tools = [
+    scope_tools: list[Callable[..., Any]] = [
         _wrap(name.removeprefix("lookup_"), fn)
         for fn in make_scope_tools(
             scenario.tool_lookups, tool_result_tokens, narration=narration, placement=fact_placement
         )
         if (name := fn.__name__)
     ]
+    # One store for the whole run, shared by every rebuilt agent, as a host's files would be.
+    workspace = FileWorkspace() if scenario.file_facts else None
+    if workspace is not None:
+
+        def _counted(inner: Callable[..., str]) -> Callable[..., str]:
+            @functools.wraps(inner)
+            def counted(*args: Any, **kwargs: Any) -> str:
+                nonlocal tool_calls
+                tool_calls += 1
+                return inner(*args, **kwargs)
+
+            return counted
+
+        scope_tools += [_counted(fn) for fn in workspace.tools()]
 
     def build_binding(registry: SessionCompactionRegistry | None = None) -> LiveBinding:
         strategy = build_strategy(strategy_name, options)
@@ -2013,7 +2035,12 @@ async def run_live(
 
     error: str | None = None
     replies: list[str] = []
-    forced: dict[int, str] = dict(scenario.tool_turn_scopes) if force_tool_calls else {}
+    forced: dict[int, str] = (
+        {index: f"lookup_{scope}" for index, scope in scenario.tool_turn_scopes.items()}
+        | dict(scenario.forced_functions)
+        if force_tool_calls
+        else {}
+    )
     dropped: list[str] = []
     retries = 0
     throttled = 0.0
@@ -2025,6 +2052,7 @@ async def run_live(
         turn_options: dict[str, Any],
         before: Mapping[str, Any],
         before_decisions: Any | None,
+        before_files: dict[str, str] | None = None,
     ) -> Any:
         """Send one turn, waiting out throttling and dropped connections while the bounds allow.
 
@@ -2101,6 +2129,8 @@ async def run_live(
                     await sleep(delay)
                     await experiment.invalidate_view(session)
                     restore_state(session, before, recall_middleware, strategy, before_decisions)
+                    if workspace is not None and before_files is not None:
+                        workspace.restore(before_files)
         finally:
             # In a ``finally`` because the turn's spend is the turn's spend either way: a seed
             # that failed after four re-sends has to report them, and that is exactly the row
@@ -2133,6 +2163,7 @@ async def run_live(
         # session and strategy state before retrying, so no unmatched tool call survives.
         before = snapshot_state(session)
         before_decisions = snapshot_decisions(strategy, recall_middleware)
+        before_files = workspace.snapshot() if workspace is not None else None
         # Allow one correction per runtime option, plus tool_choice and max_tokens, then success.
         # Restore the session before resending a turn that may have persisted a partial tool call.
         extra = runtime_options.get("extra_body")
@@ -2152,13 +2183,13 @@ async def run_live(
                     # Requiring a function by name pins the scope as well as the call.
                     turn_options["tool_choice"] = {
                         "mode": "required",
-                        "required_function_name": f"lookup_{forced[turn_index]}",
+                        "required_function_name": forced[turn_index],
                     }
                 elif force_tool_calls:
                     # Forbid extra tool work outside the scripted lookup turns.
                     turn_options["tool_choice"] = "none"
             try:
-                return await _attempt(text, turn_options, before, before_decisions)
+                return await _attempt(text, turn_options, before, before_decisions, before_files)
             except Exception as exc:
                 option = None if isinstance(exc, ScenarioFailure) else unsupported_option(exc)
                 if (
@@ -2177,6 +2208,8 @@ async def run_live(
                     forced = {}
                 await experiment.invalidate_view(session)
                 restore_state(session, before, recall_middleware, strategy, before_decisions)
+                if workspace is not None and before_files is not None:
+                    workspace.restore(before_files)
         return None
 
     seeded = 0
@@ -2206,6 +2239,7 @@ async def run_live(
     seed_view = experiment.view_store.parts if experiment.view_store is not None else None
     decided = snapshot_decisions(strategy, recall_middleware)
     snapshot_prompt = serialize_history(agent, snapshot)
+    file_facts = workspace.facts(scenario.file_facts) if workspace is not None else ()
 
     probes: list[ProbeOutcome] = []
     questions_done = 0
@@ -2277,6 +2311,7 @@ async def run_live(
         strategy, UserTurnAnchoredSummarizationCompactionStrategy
     )
     outcome = LiveOutcome(
+        file_facts=file_facts,
         strategy=strategy_name,
         calls=tuple(recorder.calls),
         answer=chr(10).join(probe.answer for probe in probes),

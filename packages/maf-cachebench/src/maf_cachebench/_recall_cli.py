@@ -7,7 +7,6 @@ import asyncio
 from collections.abc import Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
-from enum import StrEnum
 from typing import Any
 
 from agent_framework import CompactionStrategy, Message, TokenizerProtocol, apply_compaction
@@ -20,6 +19,7 @@ from ._cli_selection import (
     validate_recall_counts,
     validate_timing_options,
 )
+from ._configuration import Scenario
 from ._file_edits import FileEditScore, FileVerdict, build_file_edit_scenario, score_file_answer
 from ._metrics import serialize_message
 from ._providers import build_provider, parse_provider_selector, provider_names
@@ -33,15 +33,6 @@ from ._types import Transcript
 __all__ = ["FileProbe", "Scenario", "build_parser", "main", "run_recall"]
 
 _DEFAULT_STRATEGIES = "none,truncation,context_window,context_window_aggressive"
-
-
-class Scenario(StrEnum):
-    """What the probe plants and asks about."""
-
-    RECALL = "recall"
-    """Requirements, a correction and tool results, asked for in one closing question."""
-    FILES = "files"
-    """Files written, read and edited with the framework's file tools, asked for by value."""
 
 
 @dataclass(frozen=True, slots=True)

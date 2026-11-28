@@ -10,11 +10,16 @@ import pytest
 from agent_framework import (
     CharacterEstimatorTokenizer,
     ChatResponse,
+    Content,
     FileAccessProvider,
     Message,
     UsageDetails,
 )
-from maf_compaction import MAF_FILE_ACCESS_TOOLS, SupersededResourceCompactionStrategy
+from maf_compaction import (
+    MAF_FILE_ACCESS_TOOLS,
+    SupersededResourceCompactionStrategy,
+    maf_file_access_succeeded,
+)
 from test_live import StubChatClient, _probed, _record
 
 from maf_cachebench import (
@@ -37,8 +42,16 @@ from maf_cachebench import (
 from maf_cachebench._cli_selection import standalone_strategy_names
 from maf_cachebench._configuration import ResourceToolSet, add_compaction_arguments
 from maf_cachebench._diagnostics import COUNTER_LABELS, counters
+from maf_cachebench._file_edits import (
+    _PLAN,
+    FileWorkspace,
+    _arguments,
+    _Planted,
+    build_live_file_scenario,
+)
 from maf_cachebench._live import _strategy_notes
-from maf_cachebench._live_cli import _LEGEND
+from maf_cachebench._live_cli import _LEGEND, _aggregate, _flags, _workload_settings
+from maf_cachebench._live_cli import build_parser as _live_parser
 from maf_cachebench._metrics import serialize_message
 from maf_cachebench._recall_cli import (
     FileProbe,
@@ -255,3 +268,128 @@ async def test_run_live_reads_the_counts_off_the_strategy(monkeypatch: pytest.Mo
     )
     assert outcome.resource_results_shortened == 5
     assert "RESSHORT:5" in outcome.strategy_notes
+
+
+class _FileModel(StubChatClient):
+    """Makes each pinned file call with the script's own arguments, and answers the question.
+
+    The closing answer gives the first file its current value, the second a stale one and the
+    third nothing, so each verdict is counted once per probe repeat.
+    """
+
+    def __init__(self, arguments: list[dict[str, Any]], answer: str) -> None:
+        super().__init__(obey_tool_choice=True)
+        self.arguments = list(arguments)
+        self.answer = answer
+
+    def _inner_get_response(
+        self, *, messages: Any, stream: bool, options: Any, **kwargs: Any
+    ) -> Any:
+        index = len(self.seen)
+        self.seen.append(len(messages))
+        choice = options.get("tool_choice")
+        pinned = choice.get("required_function_name") if isinstance(choice, dict) else None
+        last = messages[-1]
+        asked = last.role == "user" and "Final question" in (last.text or "")
+
+        async def _go() -> ChatResponse:
+            if pinned:
+                contents: list[Any] = [
+                    Content.from_function_call(
+                        call_id=f"call_{index}",
+                        name=pinned,
+                        arguments=json.dumps(self.arguments.pop(0)),
+                    )
+                ]
+            else:
+                contents = [self.answer if asked else f"Done #{index}."]
+            return ChatResponse(
+                messages=Message(role="assistant", contents=contents),
+                usage_details=UsageDetails(input_token_count=100, cache_read_input_token_count=0),
+            )
+
+        return _go()
+
+
+async def test_a_live_files_cell_edits_the_workspace_and_scores_each_file() -> None:
+    scenario = build_live_file_scenario(salt="live", body_tokens=200)
+    planted = _Planted.plant("live", 200)
+    arguments = [_arguments(planted, op, index, version) for op, index, version in _PLAN]
+    first, second, _third = scenario.file_facts
+    model = _FileModel(
+        arguments, f"{first.file_name}: {first.current}\n{second.file_name}: {second.stale[0]}"
+    )
+    outcome = await run_live(
+        ProviderRuntime(client=model, model="stub"),
+        strategy_name="superseded_resource",
+        options=_options(),
+        scenario=scenario,
+        probe_repeats=2,
+    )
+    assert outcome.error is None
+    assert not model.arguments, "every scripted file call was made"
+    assert outcome.file_facts == scenario.file_facts, "the workspace ended as the script planned"
+    assert outcome.tool_calls_made == len(_PLAN)
+    assert outcome.resource_results_shortened > 0
+    assert "RESSHORT" in " ".join(outcome.strategy_notes)
+    # The failed write left the third file's earlier value in place.
+    assert scenario.file_facts[2].current in outcome.snapshot_prompt
+    record = _record(outcome, scenario, strategy="superseded_resource")
+    assert (record.files_current, record.files_stale, record.files_missing) == (2, 2, 2)
+    restored = SeedRecord.from_dict(record.to_dict())
+    assert (restored.files_current, restored.files_stale, restored.files_missing) == (2, 2, 2)
+    assert "FILES:2/2/2" in _flags(_aggregate("superseded_resource", [record]), None)
+    assert any("FILES:<c>/<s>/<m>" in line for line in _LEGEND)
+
+
+async def test_the_workspace_tools_answer_as_the_provider_does() -> None:
+    workspace = FileWorkspace()
+    write, read, read_lines, replace_text, replace_lines = workspace.tools()
+    assert write("a.txt", "current_value=A\nrest\n", True) == "File 'a.txt' written."
+    assert maf_file_access_succeeded(
+        FileAccessProvider.WRITE_TOOL_NAME, {"file_name": "a.txt"}, "File 'a.txt' written."
+    )
+    assert write("a.txt", "x", False).startswith("File 'a.txt' already exists.")
+    assert read("a.txt") == "current_value=A\nrest\n"
+    assert read_lines("a.txt", 1, 1) == "1\tcurrent_value=A\n"
+    assert (
+        replace_text("a.txt", "current_value=A", "current_value=B")
+        == "Replaced 1 occurrence(s) in 'a.txt'."
+    )
+    assert replace_text("a.txt", "missing", "x").startswith("Could not replace")
+    edit = {"line_number": 1, "new_line": "current_value=C\n", "expected_line": "current_value=B"}
+    assert replace_lines("a.txt", [edit]) == "Replaced 1 line(s) in 'a.txt'."
+    assert replace_lines("a.txt", [edit]).startswith("Could not edit")
+    assert read("b.txt") == "File 'b.txt' not found."
+    saved = workspace.snapshot()
+    write("a.txt", "changed", True)
+    workspace.restore(saved)
+    assert read("a.txt").startswith("current_value=C")
+
+
+def test_the_live_cli_selects_the_files_scenario_and_dry_runs_it(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from maf_cachebench._live_cli import main
+
+    code = main(
+        [
+            "foundry:gpt-5.6-luna",
+            "--dry-run",
+            "--scenario",
+            Scenario.FILES.value,
+            "--strategies",
+            "none,superseded_resource",
+            "--tool-result-tokens",
+            "300",
+        ]
+    )
+    printed = capsys.readouterr().out
+    assert code == 0
+    assert "turns: 20  facts: 3" in printed
+    assert "scenario: files, 3 files edited in 19 file tool calls" in printed
+    assert "model calls: >=" in printed
+    workload = _workload_settings(_live_parser().parse_args(["x", "--scenario", "files"]))
+    assert workload.scenario == Scenario.FILES
+    assert workload.to_dict()["scenario"] == Scenario.FILES
+    assert "scenario" not in _workload_settings(_live_parser().parse_args(["x"])).to_dict()

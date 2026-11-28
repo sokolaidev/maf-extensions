@@ -7,6 +7,7 @@ import asyncio
 import logging
 import math
 import re
+from collections import Counter
 from collections.abc import Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
@@ -43,10 +44,12 @@ from ._cli_selection import (
     validate_unique_selection,
 )
 from ._configuration import (
+    Scenario,
     add_compaction_arguments,
     compaction_options,
     validate_session_support,
 )
+from ._file_edits import FILES_SCOPE, FileVerdict, build_live_file_scenario, score_file_answer
 from ._fill import ASSUMED_REPLY_TOKENS, MAX_FILL_FRACTION, FillPlan, plan_fill
 from ._live import (
     AGENT_KINDS,
@@ -848,6 +851,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Repeat scenario inputs across runs with independent cache prefixes.",
     )
     parser.add_argument(
+        "--scenario",
+        default=Scenario.RECALL.value,
+        choices=[choice.value for choice in Scenario],
+        help=(
+            "recall plants facts behind lookup tools; files has the model write, read and edit "
+            "three files with file tools named and worded as FileAccessProvider's, then asks each "
+            "file's current value and scores it current, stale or missing. files ignores the "
+            "fill and lookup sizing flags and sizes each file body with --tool-result-tokens."
+        ),
+    )
+    parser.add_argument(
         "--show-answers", action="store_true", help="Print each final answer in full."
     )
     parser.add_argument(
@@ -1126,6 +1140,14 @@ def _seed_record(
                 else "not_qualified"
             )
     nofetch = len(unretrieved_facts(outcome, scenario))
+    verdicts = Counter(
+        file.verdict
+        for probe in outcome.probes
+        if probe.scope == FILES_SCOPE and outcome.file_facts
+        for file in score_file_answer(
+            probe.answer, outcome.file_facts, outcome.snapshot_prompt
+        ).outcomes
+    )
     long_input, long_cached, long_output = _long_totals(outcome.calls, pricing)
     probe_long_input, probe_long_cached, probe_long_output = _long_totals(
         [call for probe in outcome.probes for call in probe.calls], pricing
@@ -1199,6 +1221,9 @@ def _seed_record(
         resource_results_shortened=outcome.resource_results_shortened,
         resource_arguments_shortened=outcome.resource_arguments_shortened,
         resource_chars_reclaimed=outcome.resource_chars_reclaimed,
+        files_current=verdicts[FileVerdict.CURRENT],
+        files_stale=verdicts[FileVerdict.STALE],
+        files_missing=verdicts[FileVerdict.MISSING],
         strategy_notes=outcome.strategy_notes,
         dropped_options=outcome.dropped_options,
         answer=outcome.answer,
@@ -2146,6 +2171,12 @@ def _flags(
         flags.append(f"S{failures}")
     for note in sorted({note for record in stats.records for note in record.strategy_notes}):
         flags.append(note)
+    answered = [
+        sum(getattr(record, name) for record in stats.records)
+        for name in ("files_current", "files_stale", "files_missing")
+    ]
+    if any(answered):
+        flags.append("FILES:" + "/".join(str(count) for count in answered))
     incomplete = [record for record in stats.records if record.turns_completed < record.turns_total]
     if incomplete:
         flags.append(f"{incomplete[0].turns_completed}/{incomplete[0].turns_total}t")
@@ -2636,6 +2667,10 @@ _LEGEND: Final[tuple[str, ...]] = (
     "            superseded_resource it runs on every pass; on tool_and_user_summary_anchored",
     "            only with --resource-tools, once the prompt crossed the trigger, and then",
     "            on every later pass of the conversation.",
+    "            FILES:<c>/<s>/<m> on --scenario files: per file and per probe answer, how",
+    "            many gave the file its current value, a stale one (an earlier version, or the",
+    "            body of the write that failed) and none, summed over the row's seeds. Stale",
+    "            is a superseded copy left in context; missing is the current copy lost.",
     "            REFORCED:<n> calls the recall middleware pinned at the strategy's own request,",
     "            because the standing record left tool groups uncovered: layer one of the",
     "            answer to the gap UNCOVERED beside RECFALLBACK names, where the fallback could",
@@ -3238,6 +3273,7 @@ def _workload_settings(args: argparse.Namespace) -> WorkloadSettings:
         server_history=args.server_history,
         agent_reasoning_effort=args.agent_reasoning_effort,
         scenario_seed=args.scenario_seed,
+        scenario=args.scenario,
     )
 
 
@@ -4078,7 +4114,8 @@ async def run_live_comparison(args: argparse.Namespace) -> int:
     # seed's scenario and each seed's run all take their values from here, so the conversation
     # the record describes is the conversation that was had.
     workload = _workload_settings(args)
-    plan = _plan_or_exit(args, tokenizer, workload)
+    files = workload.scenario == Scenario.FILES
+    plan = None if files else _plan_or_exit(args, tokenizer, workload)
     # The other half of "reserved and sent". --max-output-tokens is deducted from the window by
     # the strategies, so its reservation is structural; --answer-max-tokens is deducted from the
     # same window on the closing calls alone, and nothing compacts to it -- compacting the
@@ -4135,14 +4172,18 @@ async def run_live_comparison(args: argparse.Namespace) -> int:
     # with cells that are not the same workload. Without a plan there is no share by
     # construction, since _plan_or_exit refuses one.
     tool_share = plan.tool_share if plan else 0.0
-    probe = build_live_scenario(
-        salt="probe",
-        filler_turns=filler_turns,
-        filler_tokens=1,
-        tool_turns=args.tool_turns,
-        filler_tool_turns=args.filler_tool_turns,
+    probe = (
+        build_live_file_scenario(salt="probe", body_tokens=1)
+        if files
+        else build_live_scenario(
+            salt="probe",
+            filler_turns=filler_turns,
+            filler_tokens=1,
+            tool_turns=args.tool_turns,
+            filler_tool_turns=args.filler_tool_turns,
+        )
     )
-    planted_groups = len(probe.tool_lookups)
+    planted_groups = len(probe.tool_lookups) or len(probe.forced_functions)
     # A tool strategy is inert when its retained suffix already covers every planted group.
     tool_strategies_inert = planted_groups <= retained
     if needs_summarizer(strategies) and args.summarizer_provider is None and not args.dry_run:
@@ -4151,9 +4192,11 @@ async def run_live_comparison(args: argparse.Namespace) -> int:
     # strategy parameter is a typo and should cost nothing to find.
     _build_or_exit(strategies, _strategy_options(args, tokenizer))
 
-    if args.dry_run:
-        scenario = build_live_scenario(
-            salt="dry",
+    def scenario_for(salt: str) -> RecallScenario:
+        if files:
+            return build_live_file_scenario(salt=salt, body_tokens=tool_result_tokens)
+        return build_live_scenario(
+            salt=salt,
             filler_turns=filler_turns,
             filler_tokens=filler_tokens,
             tool_turns=args.tool_turns,
@@ -4162,6 +4205,9 @@ async def run_live_comparison(args: argparse.Namespace) -> int:
             narration=args.narration,
             subset_questions=workload.subset_questions,
         )
+
+    if args.dry_run:
+        scenario = scenario_for("dry")
         questions = max(scenario.answer_turn_count, 1)
         # The same fallback run_live applies: a scenario that declares no scopes closes with
         # sweeping questions, so every one of them is the combined question.
@@ -4191,6 +4237,12 @@ async def run_live_comparison(args: argparse.Namespace) -> int:
                 f"sizing: {plan.filler_turns} filler turns of ~{plan.filler_tokens:,} tokens and "
                 f"{planted_groups} tool results of ~{plan.tool_result_tokens:,} tokens; payload "
                 f"{plan.payload_tokens:,} tokens, tool results {plan.tool_payload_tokens:,}"
+            )
+        elif files:
+            print(
+                f"scenario: files, {len(scenario.file_facts)} files edited in {planted_groups} "
+                f"file tool calls, bodies of ~{tool_result_tokens:,} tokens; "
+                f"~{scenario.transcript.approx_final_prompt_tokens:,} tokens of user turns"
             )
         else:
             print(f"fill: manual, {filler_turns} filler turns of ~{filler_tokens:,} tokens")
@@ -4365,19 +4417,10 @@ async def run_live_comparison(args: argparse.Namespace) -> int:
                 )
                 run_id = new_run_id()
                 scenario_seed = workload.scenario_seed
-                scenario = build_live_scenario(
-                    salt=(
-                        f"{run_id}-{name}-{repeat}"
-                        if scenario_seed is None
-                        else f"scenario-{scenario_seed}-{repeat}"
-                    ),
-                    filler_turns=filler_turns,
-                    filler_tokens=filler_tokens,
-                    tool_turns=args.tool_turns,
-                    markers_per_tool=args.markers_per_tool,
-                    filler_tool_turns=args.filler_tool_turns,
-                    narration=args.narration,
-                    subset_questions=workload.subset_questions,
+                scenario = scenario_for(
+                    f"{run_id}-{name}-{repeat}"
+                    if scenario_seed is None
+                    else f"scenario-{scenario_seed}-{repeat}"
                 )
                 options = _strategy_options(
                     args,
