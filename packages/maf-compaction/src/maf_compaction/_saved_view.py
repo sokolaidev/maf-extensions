@@ -361,7 +361,15 @@ def _match(
                 else None
             )
             if reason is not None:
-                _declined(reason, at=index, position=position, message=message)
+                # The layout's id too: a host state holds the durable id, so a renamed message
+                # declines here before the id check.
+                _declined(
+                    reason,
+                    at=index,
+                    position=position,
+                    message=message,
+                    layout_id=source_ids.get(position),
+                )
                 return None
             matched.append(index)
             slot = source_slots.get(position)

@@ -798,3 +798,25 @@ async def test_a_declined_stored_view_logs_where_and_why_it_stopped_matching(
     assert "at=3 source=3" in line and f"role={changed[3].role}" in line, line
     assert "handed_id=rewritten" in line and f"layout_id={original_id}" in line, line
     assert "Rewritten" not in line  # ids and roles only, never content
+
+
+async def test_a_renamed_message_declines_with_both_ids_in_the_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import copy
+
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="renamed")
+    await _pass(_registry(budget, [], view_store=store), session, copy.deepcopy(transcript))
+
+    renamed = copy.deepcopy(transcript)
+    original_id = renamed[3].message_id
+    renamed[3].message_id = "renamed-by-the-host"  # the same content under another id
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _pass(_registry(budget, [], view_store=store), session, renamed)
+
+    (line,) = [r.getMessage() for r in caplog.records if "saved view declined" in r.getMessage()]
+    assert "host state is not one the layout accepts" in line, line
+    assert "handed_id=renamed-by-the-host" in line and f"layout_id={original_id}" in line, line
