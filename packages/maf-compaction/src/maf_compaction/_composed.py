@@ -35,7 +35,7 @@ import re
 import threading
 from bisect import bisect_left
 from collections import Counter
-from collections.abc import AsyncGenerator, Callable, Collection, Generator, Mapping
+from collections.abc import AsyncGenerator, Callable, Collection, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
 from copy import copy, deepcopy
@@ -124,6 +124,12 @@ from ._summary_input import (
     versioned_prompt,
 )
 from ._summary_limiter import SummaryRateLimited
+from ._superseded import (
+    ResourceKey,
+    ResourceSucceeded,
+    ResourceTool,
+    SupersededResourceCompactionStrategy,
+)
 from ._tool_rounds import SettledTools
 from ._toolsummary import (
     CONSOLIDATE_EXCLUDE_REASON,
@@ -1343,6 +1349,9 @@ class _ChainStart:
         return None if len(messages) == len(self.messages) else self.behind[len(messages)]
 
 
+_RESOURCES_LATCHED_KEY: Final[str] = "resources_latched"
+
+
 @dataclass(frozen=True, slots=True)
 class ChainDecisions:
     """The composed chain's carried decisions, with the record half's, as one restorable value.
@@ -1361,10 +1370,12 @@ class ChainDecisions:
     quiet_through: int
     declined_behind: str | None
     records: RecordDecisions
+    #: The superseded-resource stage has fired for this conversation and stays on.
+    resources_latched: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Return the wait and record decisions as independent JSON-safe values."""
-        return {
+        data: dict[str, Any] = {
             "record_identity_version": 2,
             "wait_since": self.wait_since,
             "anchor": self.anchor,
@@ -1372,6 +1383,10 @@ class ChainDecisions:
             "declined_behind": self.declined_behind,
             "records": self.records.to_dict(),
         }
+        # Written only once set, so a conversation that never latched keeps its earlier shape.
+        if self.resources_latched:
+            data[_RESOURCES_LATCHED_KEY] = True
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ChainDecisions:
@@ -1392,6 +1407,7 @@ class ChainDecisions:
             data["quiet_through"],
             data["declined_behind"],
             RecordDecisions.from_dict(data["records"]),
+            data.get(_RESOURCES_LATCHED_KEY, False) is True,
         )
 
 
@@ -1491,6 +1507,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             not preserved while a later preserved message in the same list has the same key, so
             an outdated copy of a host's per-run state can be summarized or shed like any other
             message; no message is changed. Default None: every mark holds.
+        resource_tools: Tool specs for a
+            :class:`~._superseded.SupersededResourceCompactionStrategy` stage. Empty, the
+            default, switches it off. On, it runs once the prompt is over the record trigger, as
+            the first stage before the record request, and the prompt is measured again before
+            the record phase decides. Once it has fired it stays on for the conversation, kept in
+            :meth:`decision_state`, so a later summary that brings the prompt back under the
+            trigger does not bring the stale copies back and break the cached prefix again.
+            Passes then run in full rather than over a settled prefix.
+        resource_key: That stage's ``resource_key`` hook.
+        resource_succeeded: That stage's ``succeeded`` hook; without it no change supersedes.
 
     Raises:
         ValueError: If the two phases measure against different ceilings or with different
@@ -1535,6 +1561,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         merge_answer_cache_bytes: int = 1_048_576,
         state_record_budget: bool = True,
         supersede_key: SupersedeKey | None = None,
+        resource_tools: Sequence[ResourceTool] = (),
+        resource_key: ResourceKey | None = None,
+        resource_succeeded: ResourceSucceeded | None = None,
     ) -> None:
         """Validate the pair and store it."""
         if tool_results.max_input_tokens != user_turns.max_input_tokens:
@@ -1742,6 +1771,15 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._calls_resumed = 0
         # Every phase of the pass in hand has run, and only the budget verdict is left.
         self._settled = False
+        # Private, so the configuration fingerprint reads it only through its own settings.
+        self._superseded = (
+            SupersededResourceCompactionStrategy(
+                resource_tools, resource_key=resource_key, succeeded=resource_succeeded
+            )
+            if resource_tools
+            else None
+        )
+        self._resources_latched = False
 
     def _record_worker(
         self,
@@ -2105,6 +2143,26 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """:attr:`~._usersummary.UserTurnAnchoredSummarizationCompactionStrategy.user_passes_declined`."""
         return self.user_turns.user_passes_declined
 
+    @property
+    def resources_latched(self) -> bool:
+        """Whether the superseded-resource stage has fired for this conversation."""
+        return self._resources_latched
+
+    @property
+    def resource_results_shortened(self) -> int:
+        """Results the superseded-resource stage replaced with a stand-in."""
+        return 0 if self._superseded is None else self._superseded.resource_results_shortened
+
+    @property
+    def resource_arguments_shortened(self) -> int:
+        """Call arguments the superseded-resource stage replaced with a stand-in."""
+        return 0 if self._superseded is None else self._superseded.resource_arguments_shortened
+
+    @property
+    def resource_chars_reclaimed(self) -> int:
+        """Characters the superseded-resource stage's replacements removed."""
+        return 0 if self._superseded is None else self._superseded.resource_chars_reclaimed
+
     def decision_state(self) -> ChainDecisions:
         """Return the chain's carried decisions and the record half's, independent of both."""
         return ChainDecisions(
@@ -2113,6 +2171,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             quiet_through=self._quiet_through,
             declined_behind=self._declined_behind,
             records=self.tool_results.decision_state(),
+            resources_latched=self._resources_latched,
         )
 
     def restore_decisions(self, decisions: ChainDecisions) -> None:
@@ -2130,6 +2189,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._anchor = decisions.anchor
         self._quiet_through = decisions.quiet_through
         self._declined_behind = decisions.declined_behind
+        self._resources_latched = decisions.resources_latched
         self.tool_results.restore_decisions(decisions.records)
 
     def _record_edit_states(self) -> list[dict[str, Any]]:
@@ -2752,9 +2812,28 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         composed = settings(self)
         if self._supersede_key is not None:
             composed[_SUPERSEDE_KEY_SETTING] = _callable_fingerprint(self._supersede_key)
+        superseded = self._superseded
+        # Added only when on, so a configuration without it keeps the digest it had.
+        resources = (
+            {}
+            if superseded is None
+            else {
+                "superseded": {
+                    **superseded.settings(),
+                    **{
+                        name: None if hook is None else _callable_fingerprint(hook)
+                        for name, hook in (
+                            ("resource_key", superseded.resource_key),
+                            ("succeeded", superseded.succeeded),
+                        )
+                    },
+                }
+            }
+        )
         try:
             return json_digest(
                 {
+                    **resources,
                     "composed": composed,
                     "tool_results": settings(self.tool_results),
                     "fallback": {
@@ -2926,6 +3005,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 and type(self.user_turns) is UserTurnAnchoredSummarizationCompactionStrategy
                 and type(self.tool_results.fallback) is AnchoredCompactionStrategy
                 and self.tool_results.rewrite_result_text is None
+                and self._superseded is None
                 and self.tool_results.tokenizer is self.tokenizer
                 and structural_counter(self.tokenizer) is None
             ):
@@ -3129,12 +3209,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     ) -> _PassResult:
         """Apply all phases within the caller's replay-refusal scope."""
         decisions_kept = self._decisions_kept
+        superseded = False
         if steady is None:
             replayed, shed_sources, entry_tokens = await off_loop(self._enter_pass, messages)
+            trigger_tokens = int(self._budget * self.tool_results.trigger_fraction)
+            superseded, entry_tokens = await off_loop(
+                self._supersede, messages, entry_tokens, trigger_tokens
+            )
             changed = await self.tool_results.compact_against(
                 messages,
                 prompt_tokens=entry_tokens,
-                trigger_tokens=int(self._budget * self.tool_results.trigger_fraction),
+                trigger_tokens=trigger_tokens,
                 fallback_after_record=False,
                 fallback_without_record=False,
                 ceiling=self._request_budget.get(),
@@ -3192,7 +3277,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if self._background is not None:
                 self._background.remember(messages, self._budget)
         return (
-            replayed or replay.changed or changed or compacted or chained or fitted,
+            replayed or superseded or replay.changed or changed or compacted or chained or fitted,
             shed_sources,
             entry_tokens,
         )
@@ -3211,6 +3296,23 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # never both counted.
         replayed = self._reshape_records(messages, replay=True) or replayed
         return replayed, positional_shed_sources(messages), included_token_count(messages)
+
+    def _supersede(
+        self, messages: list[Message], entry_tokens: int, trigger_tokens: int
+    ) -> tuple[bool, int]:
+        """Run the superseded-resource stage once over the trigger, and from then on.
+
+        Returns whether it changed anything and the prompt's size the record phase decides on.
+        """
+        stage = self._superseded
+        if stage is None or not (self._resources_latched or entry_tokens > trigger_tokens):
+            return False, entry_tokens
+        self._resources_latched = True
+        if not stage.apply(messages):
+            return False, entry_tokens
+        annotate_message_groups(messages)
+        annotate_token_counts(messages, tokenizer=self.tokenizer, force_retokenize=True)
+        return True, included_token_count(messages)
 
     def _after_record_phase(
         self,

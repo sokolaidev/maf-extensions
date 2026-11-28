@@ -1,0 +1,447 @@
+"""Tests for the superseded-resource strategy, standalone and inside the composition (#3031)."""
+
+from __future__ import annotations
+
+import json
+from copy import deepcopy
+from typing import Any
+
+import pytest
+from agent_framework import CharacterEstimatorTokenizer, ChatResponse, Content, Message
+from agent_framework._compaction import (
+    EXCLUDED_KEY,
+    GROUP_ANNOTATION_KEY,
+    GROUP_TOKEN_COUNT_KEY,
+    annotate_message_groups,
+    annotate_token_counts,
+    included_token_count,
+)
+
+from maf_compaction import (
+    MAF_FILE_ACCESS_TOOLS,
+    SUPERSEDED_ARGUMENT_TEMPLATE,
+    SUPERSEDED_RESULT_TEMPLATE,
+    ChainDecisions,
+    ResourceTool,
+    SupersededResourceCompactionStrategy,
+    ToolResultAnchoredSummarizationCompactionStrategy,
+    ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
+    UserTurnAnchoredSummarizationCompactionStrategy,
+    maf_file_access_succeeded,
+    set_preserved,
+)
+
+pytestmark = pytest.mark.anyio
+
+TOKENIZER = CharacterEstimatorTokenizer()
+READ = "file_access_read"
+READ_LINES = "file_access_read_lines"
+WRITE = "file_access_write"
+REPLACE = "file_access_replace"
+REPLACE_LINES = "file_access_replace_lines"
+DELETE = "file_access_delete"
+BODY = "value=" + "v" * 400
+
+
+def _call(call_id: str, name: str, arguments: Any) -> Message:
+    return Message(
+        role="assistant",
+        contents=[Content.from_function_call(call_id=call_id, name=name, arguments=arguments)],
+        message_id=f"call-{call_id}",
+    )
+
+
+def _result(call_id: str, text: str) -> Message:
+    return Message(
+        role="tool",
+        contents=[Content.from_function_result(call_id=call_id, result=text)],
+        message_id=f"result-{call_id}",
+    )
+
+
+def _exchange(call_id: str, name: str, arguments: Any, text: str) -> list[Message]:
+    return [_call(call_id, name, arguments), _result(call_id, text)]
+
+
+def _read(call_id: str, file_name: str = "a.txt", body: str = BODY) -> list[Message]:
+    return _exchange(call_id, READ, {"file_name": file_name}, body)
+
+
+def _slice(call_id: str, file_name: str = "a.txt") -> list[Message]:
+    arguments = {"file_name": file_name, "start_line": 1, "end_line": 2}
+    return _exchange(call_id, READ_LINES, arguments, "1\t" + BODY)
+
+
+def _write(call_id: str, file_name: str = "a.txt", *, ok: bool = True) -> list[Message]:
+    arguments = {"file_name": file_name, "content": BODY, "overwrite": True}
+    text = f"File '{file_name}' written." if ok else f"Could not write file '{file_name}': no."
+    return _exchange(call_id, WRITE, arguments, text)
+
+
+def _replace(call_id: str, file_name: str = "a.txt") -> list[Message]:
+    arguments = {"file_name": file_name, "old_string": "v" * 200, "new_string": "w" * 200}
+    return _exchange(call_id, REPLACE, arguments, f"Replaced 1 occurrence(s) in '{file_name}'.")
+
+
+def _strategy(**kwargs: Any) -> SupersededResourceCompactionStrategy:
+    kwargs.setdefault("succeeded", maf_file_access_succeeded)
+    return SupersededResourceCompactionStrategy(MAF_FILE_ACCESS_TOOLS, **kwargs)
+
+
+def _result_of(messages: list[Message], call_id: str) -> Content:
+    return next(
+        content
+        for message in messages
+        for content in message.contents
+        if content.type == "function_result" and content.call_id == call_id
+    )
+
+
+def _arguments_of(messages: list[Message], call_id: str) -> dict[str, Any]:
+    arguments = next(
+        content.arguments
+        for message in messages
+        for content in message.contents
+        if content.type == "function_call" and content.call_id == call_id
+    )
+    return json.loads(arguments) if isinstance(arguments, str) else dict(arguments or {})
+
+
+def _stale(messages: list[Message], call_id: str, by: str) -> bool:
+    content = _result_of(messages, call_id)
+    text = SUPERSEDED_RESULT_TEMPLATE.format(call_id=by)
+    return content.result == text and [item.text for item in content.items or []] == [text]
+
+
+async def test_read_write_read_keeps_only_the_newest_copy() -> None:
+    messages = [*_read("r1"), *_write("w1"), *_read("r2")]
+    strategy = _strategy()
+    assert await strategy(messages)
+    assert _stale(messages, "r1", by="w1")
+    assert _arguments_of(messages, "w1")["content"] == SUPERSEDED_ARGUMENT_TEMPLATE.format(
+        call_id="r2"
+    )
+    assert _arguments_of(messages, "w1")["file_name"] == "a.txt"
+    assert _result_of(messages, "r2").result == BODY
+    assert strategy.resource_results_shortened == 1
+    assert strategy.resource_arguments_shortened == 1
+    assert strategy.resource_chars_reclaimed > 0
+
+
+async def test_a_slice_after_an_edit_supersedes_nothing_and_earlier_slices_go() -> None:
+    messages = [*_read("r1"), *_slice("s1"), *_replace("e1"), *_slice("s2")]
+    assert await _strategy()(messages)
+    # The whole read is the newest whole copy, the base the edit applies to.
+    assert _result_of(messages, "r1").result == BODY
+    assert _stale(messages, "s1", by="e1")
+    assert _result_of(messages, "s2").result.startswith("1\t")
+    assert _arguments_of(messages, "e1")["new_string"] == "w" * 200
+
+
+async def test_a_later_whole_read_retires_a_stale_whole_read_and_the_edit_arguments() -> None:
+    messages = [*_read("r1"), *_replace("e1"), *_read("r2")]
+    assert await _strategy()(messages)
+    assert _stale(messages, "r1", by="e1")
+    arguments = _arguments_of(messages, "e1")
+    stand_in = SUPERSEDED_ARGUMENT_TEMPLATE.format(call_id="r2")
+    assert arguments["old_string"] == stand_in and arguments["new_string"] == stand_in
+    assert _result_of(messages, "r2").result == BODY
+
+
+async def test_write_content_is_superseded_by_a_later_write() -> None:
+    messages = [*_write("w1"), *_write("w2")]
+    assert await _strategy()(messages)
+    assert _arguments_of(messages, "w1")["content"] == SUPERSEDED_ARGUMENT_TEMPLATE.format(
+        call_id="w2"
+    )
+    # The newest whole copy is the second write's body.
+    assert _arguments_of(messages, "w2")["content"] == BODY
+
+
+async def test_the_newest_whole_copy_is_never_shortened() -> None:
+    messages = [*_write("w1"), *_replace("e1")]
+    assert not await _strategy()(messages)
+    assert _arguments_of(messages, "w1")["content"] == BODY
+
+
+async def test_a_delete_lets_the_last_copy_go() -> None:
+    messages = [
+        *_read("r1"),
+        *_exchange("d1", DELETE, {"file_name": "a.txt"}, "File 'a.txt' deleted."),
+    ]
+    assert await _strategy()(messages)
+    assert _stale(messages, "r1", by="d1")
+
+
+async def test_a_failed_write_supersedes_nothing() -> None:
+    messages = [*_read("r1"), *_write("w1", ok=False), *_read("r0", file_name="b.txt")]
+    before = deepcopy(messages)
+    assert not await _strategy()(messages)
+    assert [m.to_dict() for m in messages] == [m.to_dict() for m in before]
+
+
+async def test_a_failed_write_body_still_goes_once_a_whole_read_follows() -> None:
+    messages = [*_write("w1", ok=False), *_read("r1")]
+    assert await _strategy()(messages)
+    assert _arguments_of(messages, "w1")["content"] == SUPERSEDED_ARGUMENT_TEMPLATE.format(
+        call_id="r1"
+    )
+
+
+async def test_without_a_success_hook_no_change_supersedes() -> None:
+    messages = [*_read("r1"), *_write("w1")]
+    strategy = SupersededResourceCompactionStrategy(MAF_FILE_ACCESS_TOOLS)
+    assert not await strategy(messages)
+    assert _result_of(messages, "r1").result == BODY
+
+
+async def test_untracked_tools_are_untouched() -> None:
+    messages = [
+        *_exchange("x1", "fetch", {"file_name": "a.txt"}, BODY),
+        *_write("w1"),
+    ]
+    before = deepcopy(messages)
+    assert not await _strategy()(messages)
+    assert [m.to_dict() for m in messages] == [m.to_dict() for m in before]
+
+
+async def test_a_resource_key_of_none_is_not_tracked_and_keys_normalise() -> None:
+    def key(tool: str, argument: str, value: Any) -> str | None:
+        return None if value == "skip.txt" else str(value).lower()
+
+    messages = [
+        *_read("r1", file_name="skip.txt"),
+        *_write("w1", file_name="skip.txt"),
+        *_read("r2", file_name="B.TXT"),
+        *_write("w2", file_name="b.txt"),
+    ]
+    succeeded = lambda tool, arguments, text: text.endswith("written.")  # noqa: E731
+    assert await _strategy(resource_key=key, succeeded=succeeded)(messages)
+    assert _result_of(messages, "r1").result == BODY
+    assert _stale(messages, "r2", by="w2")
+
+
+@pytest.mark.parametrize("as_string", [True, False])
+async def test_arguments_keep_their_form(as_string: bool) -> None:
+    arguments = {"file_name": "a.txt", "content": BODY, "overwrite": True}
+    messages = [
+        *_exchange(
+            "w1",
+            WRITE,
+            json.dumps(arguments) if as_string else arguments,
+            "File 'a.txt' written.",
+        ),
+        *_write("w2"),
+    ]
+    assert await _strategy()(messages)
+    call = messages[0].contents[0]
+    assert isinstance(call.arguments, str) is as_string
+    assert call.call_id == "w1" and call.name == WRITE
+    rewritten = _arguments_of(messages, "w1")
+    assert rewritten["overwrite"] is True and rewritten["file_name"] == "a.txt"
+
+
+async def test_items_and_result_are_both_rewritten_and_labels_kept() -> None:
+    messages = [*_read("r1"), *_write("w1")]
+    item = _result_of(messages, "r1").items[0]
+    item.additional_properties["security_label"] = {"integrity": "untrusted"}
+    assert await _strategy()(messages)
+    content = _result_of(messages, "r1")
+    assert _stale(messages, "r1", by="w1")
+    assert content.items[0].additional_properties["security_label"] == {"integrity": "untrusted"}
+
+
+async def test_a_media_result_and_a_preserved_message_are_left_alone() -> None:
+    messages = [
+        *_read("r1"),
+        *_read("r2", file_name="b.txt"),
+        *_write("w1"),
+        *_write("w2", "b.txt"),
+    ]
+    _result_of(messages, "r1").items = [
+        Content.from_uri("https://example.com/a.png", media_type="image/png")
+    ]
+    set_preserved(messages[3], preserved=True, reason="test")
+    assert not await _strategy()(messages)
+
+
+async def test_text_items_with_differing_labels_are_left_alone() -> None:
+    messages = [*_read("r1"), *_write("w1")]
+    trusted, untrusted = Content.from_text(BODY), Content.from_text(BODY)
+    trusted.additional_properties["security_label"] = {"integrity": "trusted"}
+    untrusted.additional_properties["security_label"] = {"integrity": "untrusted"}
+    _result_of(messages, "r1").items = [trusted, untrusted]
+    assert not await _strategy()(messages)
+
+
+async def test_a_second_pass_changes_nothing() -> None:
+    messages = [*_read("r1"), *_slice("s1"), *_replace("e1"), *_write("w1"), *_read("r2")]
+    strategy = _strategy()
+    assert await strategy(messages)
+    once = [m.to_dict() for m in messages]
+    counts = (strategy.resource_results_shortened, strategy.resource_arguments_shortened)
+    assert not await strategy(messages)
+    assert [m.to_dict() for m in messages] == once
+    assert counts == (strategy.resource_results_shortened, strategy.resource_arguments_shortened)
+
+
+async def test_excluded_messages_are_not_read_and_token_counts_are_dropped() -> None:
+    messages = [*_read("r1"), *_write("w1"), *_read("r2")]
+    for message in messages[4:]:
+        message.additional_properties[EXCLUDED_KEY] = True
+    annotate_message_groups(messages)
+    annotate_token_counts(messages, tokenizer=TOKENIZER)
+    assert await _strategy()(messages)
+    # Without r2 the write's body is the newest copy, and r1's count is stale.
+    assert _arguments_of(messages, "w1")["content"] == BODY
+    assert GROUP_TOKEN_COUNT_KEY not in messages[1].additional_properties[GROUP_ANNOTATION_KEY]
+
+
+def test_specs_are_validated() -> None:
+    with pytest.raises(ValueError, match="read or change"):
+        ResourceTool("noop")
+    with pytest.raises(ValueError, match="changes nothing"):
+        ResourceTool("odd", reads=("f",), content_args=("c",))
+    with pytest.raises(ValueError, match="unique"):
+        SupersededResourceCompactionStrategy([ResourceTool("a", reads=("f",))] * 2)
+
+
+@pytest.mark.parametrize(
+    ("tool", "text", "expected"),
+    [
+        (WRITE, "File 'a.txt' written.", True),
+        (WRITE, "File 'a.txt' already exists. To replace it, write again.", False),
+        (WRITE, "Could not write file 'a.txt': denied", False),
+        (DELETE, "File 'a.txt' deleted.", True),
+        (DELETE, "File 'a.txt' not found.", False),
+        (REPLACE, "Replaced 3 occurrence(s) in 'a.txt'.", True),
+        (REPLACE, "Could not replace in file 'a.txt': old_string not found", False),
+        (REPLACE_LINES, "Replaced 2 line(s) in 'a.txt'.", True),
+        (REPLACE_LINES, "Replaced 0 line(s) in 'a.txt'.", False),
+        (REPLACE, "Replaced 1 occurrence(s) in 'b.txt'.", False),
+        (READ, "anything", False),
+    ],
+)
+def test_the_file_access_success_hook(tool: str, text: str, expected: bool) -> None:
+    assert maf_file_access_succeeded(tool, {"file_name": "a.txt"}, text) is expected
+
+
+# --- the composed integration ------------------------------------------------------------
+
+CEILING = 2_000
+
+
+class _Summarizer:
+    async def get_response(self, messages: list[Message], **kwargs: Any) -> ChatResponse:
+        return ChatResponse(messages=[Message(role="assistant", contents=["summary"])])
+
+
+def _composed(**kwargs: Any) -> ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
+    return ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy(
+        tokenizer=TOKENIZER,
+        tool_results=ToolResultAnchoredSummarizationCompactionStrategy(
+            max_input_tokens=CEILING, tokenizer=TOKENIZER
+        ),
+        user_turns=UserTurnAnchoredSummarizationCompactionStrategy(
+            max_input_tokens=CEILING,
+            tokenizer=TOKENIZER,
+            client=_Summarizer(),
+            max_summary_input_tokens=100_000,
+        ),
+        **kwargs,
+    )
+
+
+def _on(**kwargs: Any) -> ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
+    return _composed(
+        resource_tools=MAF_FILE_ACCESS_TOOLS,
+        resource_succeeded=maf_file_access_succeeded,
+        **kwargs,
+    )
+
+
+def _file_conversation(*, large: bool = True) -> list[Message]:
+    return [
+        Message(role="system", contents=["You edit files."], message_id="sys"),
+        Message(role="user", contents=["Edit a.txt."], message_id="u0"),
+        *_read("r1", body="value=" + "v" * (3_000 if large else 400)),
+        *_write("w1"),
+        *_read("r2"),
+        Message(role="assistant", contents=["Done."], message_id="a0"),
+    ]
+
+
+def _size(messages: list[Message]) -> int:
+    annotate_message_groups(messages)
+    annotate_token_counts(messages, tokenizer=TOKENIZER, force_retokenize=True)
+    return included_token_count(messages)
+
+
+async def test_off_by_default_the_composition_is_unchanged() -> None:
+    plain, configured = _composed(), _composed(resource_tools=())
+    first, second = _file_conversation(), _file_conversation()
+    assert await plain(first) == await configured(second)
+    assert [m.to_dict() for m in first] == [m.to_dict() for m in second]
+    assert plain.configuration_fingerprint() == configured.configuration_fingerprint()
+    assert plain.session_state() == configured.session_state()
+    assert "resources_latched" not in plain.decision_state().to_dict()
+    assert configured.resource_results_shortened == 0
+
+
+async def test_below_the_trigger_the_stage_does_nothing() -> None:
+    strategy = _on()
+    messages = _file_conversation(large=False)
+    assert _size(deepcopy(messages)) < int(CEILING * strategy.tool_results.trigger_fraction)
+    await strategy(messages)
+    assert _result_of(messages, "r1").result.startswith("value=")
+    assert not strategy.resources_latched
+    assert strategy.resource_results_shortened == 0
+
+
+async def test_over_the_trigger_it_runs_first_and_the_record_phase_sees_the_shorter_prompt() -> (
+    None
+):
+    strategy = _on()
+    messages = _file_conversation()
+    seen: list[int] = []
+    original = strategy.tool_results.compact_against
+
+    async def spy(history: list[Message], **kwargs: Any) -> bool:
+        seen.append(kwargs["prompt_tokens"])
+        return await original(history, **kwargs)
+
+    strategy.tool_results.compact_against = spy  # type: ignore[method-assign]
+    entry = _size(deepcopy(messages))
+    assert entry > int(CEILING * strategy.tool_results.trigger_fraction)
+    assert await strategy(messages)
+    assert _stale(messages, "r1", by="w1")
+    assert strategy.resources_latched
+    assert seen and seen[0] < entry
+    assert seen[0] == _size(deepcopy(messages))
+    assert strategy.resource_results_shortened == 1
+    assert strategy.resource_arguments_shortened == 1
+
+
+async def test_the_latch_holds_under_the_trigger_and_survives_a_restore() -> None:
+    strategy = _on()
+    await strategy(_file_conversation())
+    assert strategy.resources_latched
+    small = [*_read("q1", body=BODY), *_write("q2"), *_read("q3")]
+    assert await strategy(small)
+    assert _stale(small, "q1", by="q2")
+    state = strategy.session_state()
+    assert state["decisions"]["resources_latched"] is True
+    restored = _on()
+    restored.restore_session_state(state)
+    assert restored.resources_latched
+    again = [*_read("q1", body=BODY), *_write("q2"), *_read("q3")]
+    assert await restored(again)
+    assert _stale(again, "q1", by="q2")
+    decisions = ChainDecisions.from_dict(state["decisions"])
+    assert decisions.resources_latched
+    assert ChainDecisions.from_dict(decisions.to_dict()) == decisions
+
+
+def test_the_fingerprint_names_the_stage_when_on() -> None:
+    assert _on().configuration_fingerprint() != _composed().configuration_fingerprint()
+    assert _on().configuration_fingerprint() == _on().configuration_fingerprint()

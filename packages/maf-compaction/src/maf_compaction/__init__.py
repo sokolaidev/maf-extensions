@@ -24,6 +24,9 @@ as it can:
   chain: merge the records, merge the user summaries, rewrite the record harder, then the
   record phase's fallback. Every replacement is kept only if it is smaller than what it
   replaces, and nothing is checked against content.
+- :class:`SupersededResourceCompactionStrategy` replaces tool results and write arguments a
+  later call made out of date, from tool specs the host declares (:class:`ResourceTool`,
+  :data:`MAF_FILE_ACCESS_TOOLS`); the composed strategy runs it once over its trigger.
 - :func:`set_preserved` and :func:`is_preserved` mark a message no strategy may shorten, drop
   or shed, which is how a record survives the fallback that trims tool results. The composed
   strategy's ``supersede_key`` reads an outdated copy of a host's per-run state as not
@@ -111,6 +114,17 @@ from ._session import (
     make_session_record_merge_middleware,
 )
 from ._summary_limiter import SummaryRequestLimiter, SummaryRequestStats
+from ._superseded import (
+    MAF_FILE_ACCESS_TOOLS,
+    SUPERSEDED_ARGUMENT_TEMPLATE,
+    SUPERSEDED_RESULT_TEMPLATE,
+    FileAccessArgument,
+    ResourceKey,
+    ResourceSucceeded,
+    ResourceTool,
+    SupersededResourceCompactionStrategy,
+    maf_file_access_succeeded,
+)
 from ._tool_result import ResultTextRewriter
 from ._toolsummary import (
     DEFAULT_COVERAGE_SHARE,
@@ -177,6 +191,7 @@ __all__ = [
     "DEFAULT_USER_TRIGGER_FRACTION",
     "FOLD_EXCLUDE_REASON",
     "FOLD_ID_PREFIX",
+    "MAF_FILE_ACCESS_TOOLS",
     "MARKER_ID_PREFIX",
     "PRESERVED_KEY",
     "PRESERVE_REASON_KEY",
@@ -189,6 +204,8 @@ __all__ = [
     "SUMMARY_MODE_BOUNDARY",
     "SUMMARY_MODE_FOLD",
     "SUMMARY_MODE_RECOMPACT",
+    "SUPERSEDED_ARGUMENT_TEMPLATE",
+    "SUPERSEDED_RESULT_TEMPLATE",
     "USER_SUMMARY_MARKER",
     "VIEW_PREFIX",
     "AnchoredCompactionStrategy",
@@ -198,6 +215,7 @@ __all__ = [
     "CompactionStack",
     "CompactionBudgetExceeded",
     "CompactionPendingResultBudgetExceeded",
+    "FileAccessArgument",
     "FileViewStore",
     "InMemoryViewStore",
     "MafCompactionExperimentalWarning",
@@ -213,6 +231,9 @@ __all__ = [
     "RecordRoleRequest",
     "RecordRoleResponse",
     "RecordRoleVerdict",
+    "ResourceKey",
+    "ResourceSucceeded",
+    "ResourceTool",
     "ResultTextRewriter",
     "SessionCompactionProvider",
     "SessionCompactionRegistry",
@@ -224,6 +245,7 @@ __all__ = [
     "SummaryRequestLimiter",
     "SummaryRequestStats",
     "SupersedeKey",
+    "SupersededResourceCompactionStrategy",
     "ToolResultAnchoredSummarizationCompactionStrategy",
     "ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy",
     "ToolResultRecallMiddleware",
@@ -241,6 +263,7 @@ __all__ = [
     "make_decision_role_judge",
     "make_recall_tool",
     "make_session_recall_tool",
+    "maf_file_access_succeeded",
     "make_session_record_merge_middleware",
     "observe_record_merges",
     "record_merge_identity",

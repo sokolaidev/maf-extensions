@@ -1,0 +1,427 @@
+"""Shorten tool results and call arguments that a later call made out of date.
+
+A read of a resource is stale once a later call changes that resource, and the body a write
+call sent goes on being re-sent as input on every later request. Only the host knows which
+tools read or change which resource, so it declares them as :class:`ResourceTool` specs, and
+:class:`SupersededResourceCompactionStrategy` applies these rules over the included messages
+in order (#3031):
+
+- a successful change to a resource supersedes every earlier result that read it, whole or
+  slice;
+- a whole read or a later successful change supersedes an earlier call's ``content_args``
+  for that resource;
+- a slice supersedes nothing;
+- the newest whole copy of a resource is never shortened, unless a successful whole change
+  (a write or a delete) came after it.
+
+A superseded result is replaced with a short stand-in naming the superseding call; a
+superseded argument is replaced in place, so every call keeps its id, its name, its resource
+arguments and a JSON object of arguments. Nothing is excluded and no message is removed.
+Every decision is a pure function of the messages, so a second pass over its own output
+changes nothing.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
+from enum import StrEnum
+from typing import Any, Final, cast
+
+from agent_framework import Content, FileAccessProvider, Message
+from agent_framework._compaction import EXCLUDED_KEY
+
+from ._carryover import _drop_token_count  # pyright: ignore[reportPrivateUsage]
+from ._occurrences import function_result_candidates
+from ._offload import off_loop
+from ._preserve import is_preserved
+
+__all__ = [
+    "MAF_FILE_ACCESS_TOOLS",
+    "SUPERSEDED_ARGUMENT_TEMPLATE",
+    "SUPERSEDED_RESULT_TEMPLATE",
+    "FileAccessArgument",
+    "ResourceKey",
+    "ResourceSucceeded",
+    "ResourceTool",
+    "SupersededResourceCompactionStrategy",
+    "maf_file_access_succeeded",
+]
+
+#: What a superseded result reads as. Kept short: it is what the model sees in place of the
+#: content, and the call id is enough to find the newer copy.
+SUPERSEDED_RESULT_TEMPLATE: Final[str] = (
+    "[Out of date: superseded by call {call_id}. Read the resource again for its content.]"
+)
+#: What a superseded content argument reads as.
+SUPERSEDED_ARGUMENT_TEMPLATE: Final[str] = "[Superseded by call {call_id}.]"
+
+#: ``resource_key(tool, argument, value)``: the resource identity a value names, or None.
+type ResourceKey = Callable[[str, str, Any], str | None]
+#: ``succeeded(tool, arguments, result_text)``: whether a change call took effect.
+type ResourceSucceeded = Callable[[str, Mapping[str, Any], str], bool]
+
+
+@dataclass(frozen=True, slots=True)
+class ResourceTool:
+    """How one tool reads or changes resources, by argument name.
+
+    Attributes:
+        name: The tool's function name as it appears on its calls.
+        reads: Arguments naming a resource whose content the call's result carries.
+        changes: Arguments naming a resource the call changes.
+        content_args: Arguments carrying the content written, replaced once superseded.
+        whole: Whether the call reads or writes the whole resource or a slice of it.
+    """
+
+    name: str
+    reads: tuple[str, ...] = ()
+    changes: tuple[str, ...] = ()
+    content_args: tuple[str, ...] = ()
+    whole: bool = True
+
+    def __post_init__(self) -> None:
+        """Normalise sequences to tuples and refuse a spec that could never act."""
+        for attribute in ("reads", "changes", "content_args"):
+            names = cast(Sequence[str], getattr(self, attribute))
+            object.__setattr__(self, attribute, tuple(str(name) for name in names))
+        if not self.name:
+            raise ValueError("ResourceTool.name must be non-empty.")
+        if not self.reads and not self.changes:
+            raise ValueError(f"ResourceTool {self.name!r} must read or change a resource.")
+        if self.content_args and not self.changes:
+            raise ValueError(f"ResourceTool {self.name!r} has content_args but changes nothing.")
+
+
+class FileAccessArgument(StrEnum):
+    """Argument names of the framework's ``FileAccessProvider`` tools."""
+
+    FILE_NAME = "file_name"
+    CONTENT = "content"
+    OLD_STRING = "old_string"
+    NEW_STRING = "new_string"
+    EDITS = "edits"
+
+
+_FILE: Final[tuple[str, ...]] = (FileAccessArgument.FILE_NAME,)
+
+#: The ``FileAccessProvider`` tools, unprefixed. Pass with :func:`maf_file_access_succeeded`.
+MAF_FILE_ACCESS_TOOLS: Final[tuple[ResourceTool, ...]] = (
+    ResourceTool(FileAccessProvider.READ_TOOL_NAME, reads=_FILE),
+    ResourceTool(FileAccessProvider.READ_LINES_TOOL_NAME, reads=_FILE, whole=False),
+    ResourceTool(
+        FileAccessProvider.WRITE_TOOL_NAME,
+        changes=_FILE,
+        content_args=(FileAccessArgument.CONTENT,),
+    ),
+    ResourceTool(
+        FileAccessProvider.REPLACE_TOOL_NAME,
+        changes=_FILE,
+        content_args=(FileAccessArgument.OLD_STRING, FileAccessArgument.NEW_STRING),
+        whole=False,
+    ),
+    ResourceTool(
+        FileAccessProvider.REPLACE_LINES_TOOL_NAME,
+        changes=_FILE,
+        content_args=(FileAccessArgument.EDITS,),
+        whole=False,
+    ),
+    ResourceTool(FileAccessProvider.DELETE_TOOL_NAME, changes=_FILE),
+)
+
+# The provider's success texts; every failure it reports is worded differently.
+_FILE_ACCESS_SUCCESS: Final[dict[str, str]] = {
+    FileAccessProvider.WRITE_TOOL_NAME: "File '{name}' written.",
+    FileAccessProvider.DELETE_TOOL_NAME: "File '{name}' deleted.",
+    FileAccessProvider.REPLACE_TOOL_NAME: r"Replaced [1-9]\d* occurrence\(s\) in '{name}'\.",
+    FileAccessProvider.REPLACE_LINES_TOOL_NAME: r"Replaced [1-9]\d* line\(s\) in '{name}'\.",
+}
+_FILE_ACCESS_PATTERNS: Final[frozenset[str]] = frozenset(
+    {FileAccessProvider.REPLACE_TOOL_NAME, FileAccessProvider.REPLACE_LINES_TOOL_NAME}
+)
+
+
+def maf_file_access_succeeded(tool: str, arguments: Mapping[str, Any], result_text: str) -> bool:
+    """Return whether a ``FileAccessProvider`` change call reported success.
+
+    The provider returns plain strings for failures as well as successes, so this matches its
+    success texts exactly; anything else, a refusal or an approval rejection included, is not a
+    success.
+    """
+    template = _FILE_ACCESS_SUCCESS.get(tool)
+    name = arguments.get(FileAccessArgument.FILE_NAME)
+    if template is None or not isinstance(name, str):
+        return False
+    text = result_text.strip()
+    if tool in _FILE_ACCESS_PATTERNS:
+        return re.fullmatch(template.format(name=re.escape(name)), text) is not None
+    return text == template.format(name=name)
+
+
+@dataclass(slots=True)
+class _Copy:
+    """A result that read a resource, or a call's content arguments for one."""
+
+    owner: int
+    position: int
+    whole: bool
+    current: bool
+    superseded_by: str | None = None
+
+
+@dataclass(slots=True)
+class _Owner:
+    """One rewritable piece: a result's text, or a call's content arguments."""
+
+    message: Message
+    content: Content
+    is_result: bool
+    content_args: tuple[str, ...] = ()
+    copies: list[_Copy] = field(default_factory=lambda: [])
+
+
+def _is_excluded(message: Message) -> bool:
+    return bool(message.additional_properties.get(EXCLUDED_KEY, False))
+
+
+def _arguments(content: Content) -> tuple[dict[str, Any], bool] | None:
+    """Return a call's arguments as a dict, and whether they arrived as a JSON string."""
+    raw = content.arguments
+    if raw is None or raw == "":
+        return {}, isinstance(raw, str)
+    if isinstance(raw, Mapping):
+        return dict(raw), False
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    return (cast(dict[str, Any], parsed), True) if isinstance(parsed, dict) else None
+
+
+def _result_text(content: Content) -> str:
+    texts = [item.text or "" for item in content.items or [] if item.type == "text"]
+    if texts:
+        return "\n".join(texts)
+    return content.result if isinstance(content.result, str) else str(content.result or "")
+
+
+def _rewritable_result(content: Content) -> bool:
+    """Text only, and one set of item properties, so the stand-in can carry them unmerged."""
+    items = content.items or []
+    if any(item.type != "text" for item in items):
+        return False
+    return all(item.additional_properties == items[0].additional_properties for item in items)
+
+
+def _value_text(value: Any) -> str:
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+
+
+class SupersededResourceCompactionStrategy:
+    """Replace tool results and content arguments a later call made out of date.
+
+    Args:
+        tools: How each tracked tool reads or changes resources. Calls to any other tool, and
+            their results, are never touched.
+
+    Keyword Args:
+        resource_key: ``resource_key(tool, argument, value)`` normalises an argument value into
+            a resource identity; None means the value is not tracked. The default takes a
+            string value as it is and tracks nothing else.
+        succeeded: ``succeeded(tool, arguments, result_text)`` says whether a change call took
+            effect. ``arguments`` are the call's arguments without its ``content_args``, so the
+            answer cannot move once those are replaced. Without it no change supersedes
+            anything, so a failed or declined change cannot hide the last good read.
+
+    Results of calls that change a resource are never replaced, since the success hook reads
+    them on every pass. A result holding media, or text items with differing additional
+    properties, is left as it is; otherwise the stand-in keeps those properties.
+    """
+
+    def __init__(
+        self,
+        tools: Sequence[ResourceTool],
+        *,
+        resource_key: ResourceKey | None = None,
+        succeeded: ResourceSucceeded | None = None,
+    ) -> None:
+        """Index the specs by tool name.
+
+        Raises:
+            ValueError: If two specs share a tool name.
+        """
+        self.tools: tuple[ResourceTool, ...] = tuple(tools)
+        self._by_name = {tool.name: tool for tool in self.tools}
+        if len(self._by_name) != len(self.tools):
+            raise ValueError("ResourceTool names must be unique.")
+        self.resource_key = resource_key
+        self.succeeded = succeeded
+        self._results_shortened = 0
+        self._arguments_shortened = 0
+        self._chars_reclaimed = 0
+
+    @property
+    def resource_results_shortened(self) -> int:
+        """Tool results this strategy replaced with a stand-in, over every pass."""
+        return self._results_shortened
+
+    @property
+    def resource_arguments_shortened(self) -> int:
+        """Call arguments this strategy replaced with a stand-in, over every pass."""
+        return self._arguments_shortened
+
+    @property
+    def resource_chars_reclaimed(self) -> int:
+        """Characters of result text and argument values those replacements removed."""
+        return self._chars_reclaimed
+
+    def settings(self) -> dict[str, Any]:
+        """The specs as plain values, for fingerprinting a configuration."""
+        return {"tools": [asdict(tool) for tool in self.tools]}
+
+    async def __call__(self, messages: list[Message]) -> bool:
+        """Replace what later calls superseded, in place, on a worker thread.
+
+        Returns:
+            True if any result or argument was replaced.
+        """
+        return await off_loop(self.apply, messages)
+
+    def apply(self, messages: list[Message]) -> bool:
+        """Replace what later calls superseded, in place, and report whether anything changed."""
+        changed = False
+        for owner, superseded_by in self._plan(messages):
+            if owner.is_result:
+                changed = self._replace_result(owner, superseded_by) or changed
+            else:
+                changed = self._replace_arguments(owner, superseded_by) or changed
+        return changed
+
+    def _key(self, tool: str, argument: str, value: Any) -> str | None:
+        if self.resource_key is not None:
+            return self.resource_key(tool, argument, value)
+        return value if isinstance(value, str) and value else None
+
+    def _keys(self, tool: str, arguments: Mapping[str, Any], names: tuple[str, ...]) -> list[str]:
+        keys: list[str] = []
+        for name in names:
+            if name in arguments and (key := self._key(tool, name, arguments[name])) is not None:
+                if key not in keys:
+                    keys.append(key)
+        return keys
+
+    def _plan(self, messages: list[Message]) -> list[tuple[_Owner, str]]:
+        """Return each piece to replace with the call that superseded it, in message order."""
+        included = [message for message in messages if not _is_excluded(message)]
+        copies: dict[str, list[_Copy]] = {}
+        owners: list[_Owner] = []
+        # The position of the latest successful whole change per resource.
+        whole_changes: dict[str, int] = {}
+        candidates = function_result_candidates(included)
+        for position, ((result_index, result_slot), calls) in enumerate(candidates.items()):
+            if len(calls) != 1:
+                continue
+            call_index, call_slot = calls[0]
+            call = included[call_index].contents[call_slot]
+            result = included[result_index].contents[result_slot]
+            spec = self._by_name.get(call.name or "")
+            if spec is None or call.hosted or call.informational_only or not call.call_id:
+                continue
+            parsed = _arguments(call)
+            if parsed is None:
+                continue
+            arguments = parsed[0]
+            read_keys = self._keys(spec.name, arguments, spec.reads)
+            change_keys = self._keys(spec.name, arguments, spec.changes)
+            succeeded = bool(change_keys) and (
+                self.succeeded is not None
+                and self.succeeded(
+                    spec.name,
+                    {k: v for k, v in arguments.items() if k not in spec.content_args},
+                    _result_text(result),
+                )
+            )
+            if succeeded:
+                for key in change_keys:
+                    for copy in copies.get(key, []):
+                        if copy.superseded_by is None:
+                            copy.superseded_by = call.call_id
+                    if spec.whole:
+                        whole_changes[key] = position
+            if spec.whole and read_keys:
+                for key in read_keys:
+                    for copy in copies.get(key, []):
+                        if copy.superseded_by is None and not owners[copy.owner].is_result:
+                            copy.superseded_by = call.call_id
+            if read_keys and not change_keys:
+                owner = _Owner(included[result_index], result, is_result=True)
+                owners.append(owner)
+                for key in read_keys:
+                    copy = _Copy(len(owners) - 1, position, spec.whole, current=True)
+                    owner.copies.append(copy)
+                    copies.setdefault(key, []).append(copy)
+            if spec.content_args and change_keys:
+                owner = _Owner(
+                    included[call_index], call, is_result=False, content_args=spec.content_args
+                )
+                owners.append(owner)
+                for key in change_keys:
+                    copy = _Copy(len(owners) - 1, position, spec.whole, current=succeeded)
+                    owner.copies.append(copy)
+                    copies.setdefault(key, []).append(copy)
+        for key, entries in copies.items():
+            whole = [copy for copy in entries if copy.whole and copy.current]
+            if whole and whole[-1].position >= whole_changes.get(key, -1):
+                whole[-1].superseded_by = None
+        planned: list[tuple[_Owner, str]] = []
+        for owner in owners:
+            ids = [copy.superseded_by for copy in owner.copies]
+            if ids and all(ids) and not is_preserved(owner.message):
+                planned.append((owner, cast(str, ids[-1])))
+        return planned
+
+    def _replace_result(self, owner: _Owner, superseded_by: str) -> bool:
+        content = owner.content
+        if not _rewritable_result(content):
+            return False
+        text = SUPERSEDED_RESULT_TEMPLATE.format(call_id=superseded_by)
+        items = content.items or []
+        current = _result_text(content)
+        synced = content.result == text and (not items or [i.text for i in items] == [text])
+        if synced or len(text) >= len(current):
+            return False
+        properties = dict(items[0].additional_properties or {}) if items else {}
+        content.result = text
+        if content.items is not None:
+            content.items = [Content.from_text(text, additional_properties=properties or None)]
+        self._results_shortened += 1
+        self._chars_reclaimed += len(current) - len(text)
+        _drop_token_count(owner.message)
+        return True
+
+    def _replace_arguments(self, owner: _Owner, superseded_by: str) -> bool:
+        parsed = _arguments(owner.content)
+        if parsed is None:
+            return False
+        arguments, as_string = parsed
+        text = SUPERSEDED_ARGUMENT_TEMPLATE.format(call_id=superseded_by)
+        reclaimed = 0
+        for name in owner.content_args:
+            if name not in arguments:
+                continue
+            current = _value_text(arguments[name])
+            if arguments[name] == text or len(text) >= len(current):
+                continue
+            arguments[name] = text
+            reclaimed += len(current) - len(text)
+            self._arguments_shortened += 1
+        if not reclaimed:
+            return False
+        owner.content.arguments = (
+            json.dumps(arguments, ensure_ascii=False) if as_string else arguments
+        )
+        self._chars_reclaimed += reclaimed
+        _drop_token_count(owner.message)
+        return True

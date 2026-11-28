@@ -17,6 +17,7 @@ This is an independent package. It is not affiliated with or endorsed by Microso
 | `ToolResultAnchoredSummarizationCompactionStrategy` | Has the model write the facts from its tool results into a *record* through a recall tool, then drops the tool groups the record covers. Ships with `make_recall_tool`, `RecallGate` and `ToolResultRecallMiddleware`, which ask for the record at the right moment. |
 | `UserTurnAnchoredSummarizationCompactionStrategy` | Summarises the user's turns between a fixed head and tail with a summarizer client, in one of three modes. |
 | `ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy` | Runs the two summarising strategies over one conversation, record phase first, with a bounded last-resort chain that, while the prompt is over budget, pays each model-written record once, keeps records within a share of the budget by merging them in bounded batches, and rewrites. If still over budget, sheds whole unrecorded groups with a warning by default, or raises locally in strict mode. |
+| `SupersededResourceCompactionStrategy` | Replaces tool results and write arguments a later call made out of date with a short stand-in, from tool specs the host declares (`ResourceTool`, with `MAF_FILE_ACCESS_TOOLS` and `maf_file_access_succeeded` for the framework's file tools). Standalone, or as the composition's first stage once its trigger is crossed. |
 
 All of them implement the framework's `CompactionStrategy` and attach wherever the framework takes one: `create_harness_agent`, or a `CompactionProvider` on a plain `Agent`.
 
@@ -591,6 +592,31 @@ The following observations were reported in [#1876](https://github.com/sokolaide
 Before accepting a forced recall response with per-call composed compaction, the middleware measures the outgoing history plus the returned call and the recall tool's expected result against the ordinary follow-up sending budget. An oversized pair is discarded before tool execution or gated framework history writes, for both streaming and non-streaming calls. An ordinary retry proceeds. If the history alone already fills the ordinary sending budget, recall waits until a later call has room before scheduling another record. An ask that was already pending, such as one restored with a session, is checked against the history its own pass leaves before the request is sent, and when that history fills the budget the call goes out once, unpinned, and the ask is not counted as made. Outstanding coverage requests retain their remaining targets across this pause and session restore. Their arrival timeout starts again when the request is taken. When the history has room and the pair pushes it over budget, the next ask requests a shorter record. This uses the actual returned values, including when `record_max_tokens=None` or a provider exceeds its cap; it may decline a record that another compaction pass could have made room for.
 
 A changed follow-up budget, extra host-added content or another tool's fresh output can still exceed the budget. When a rejected pass carries fresh results answering calls loaded from framework history, the composed strategy raises `CompactionPendingResultBudgetExceeded`, a subclass of `CompactionBudgetExceeded`. Its `pending_results` tuple contains the carried-in message objects, preserving their content and metadata. Before another request, the host must persist these results through its history provider or roll back the corresponding stored calls. The exception does not write history or undo external tool effects. This detection uses the framework's history attribution; custom stores must retain that attribution or own their recovery boundary.
+
+## Superseded files and resources
+
+Agents that edit files keep every version they touched. `SupersededResourceCompactionStrategy` replaces a read once a later successful change made it stale, and a write's body once a later whole read or change superseded it, always keeping the newest whole copy. The host declares which tools read or change which resource; the framework's `FileAccessProvider` tools come ready-made:
+
+```python
+from maf_compaction import (
+    MAF_FILE_ACCESS_TOOLS,
+    ResourceTool,
+    ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
+    maf_file_access_succeeded,
+)
+
+copy_tool = ResourceTool("copy_file", reads=("source",), changes=("target",))
+
+composed = ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy(
+    tokenizer=tokenizer,
+    tool_results=tool_results,
+    user_turns=user_turns,
+    resource_tools=(*MAF_FILE_ACCESS_TOOLS, copy_tool),
+    resource_succeeded=maf_file_access_succeeded,
+)
+```
+
+In the composition it runs only once the prompt crosses the record trigger, before the record request, and then stays on for the conversation (the latch is kept in `session_state()`). Without a `resource_succeeded` hook no change supersedes anything. A host whose own copy tool reports success differently passes a hook that checks both. The rules and their limits are in the strategies documentation of the maf-extensions repository.
 
 ## Shortening labelled tool results
 
