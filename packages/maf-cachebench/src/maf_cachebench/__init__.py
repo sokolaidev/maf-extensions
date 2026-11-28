@@ -17,6 +17,15 @@ from ._advise_cli import main as advise_main
 from ._advisor import ModelPricing, StrategyCost, Verdict, advise, cost_of, fetch_openrouter_pricing
 from ._cli import build_parser, main, run_benchmark
 from ._configuration import CompactionOptions
+from ._file_edits import (
+    FileEditScenario,
+    FileEditScore,
+    FileFact,
+    FileOutcome,
+    FileVerdict,
+    build_file_edit_scenario,
+    score_file_answer,
+)
 from ._fill import FillPlan, plan_fill
 from ._live import (
     AGENT_KINDS,
@@ -98,6 +107,7 @@ from ._summary_cli import main as summary_main
 from ._tokenizers import TOKENIZER_NAMES, build_tokenizer
 from ._transcripts import (
     DEFAULT_SYSTEM_TOKENS,
+    FILE_EDITS_PRESET,
     TRANSCRIPT_PRESETS,
     TranscriptPreset,
     build_preset,
@@ -116,6 +126,7 @@ __all__ = [
     "DEFAULT_COMBINED_REPEATS",
     "DEFAULT_PROBE_REPEATS",
     "DEFAULT_SYSTEM_TOKENS",
+    "FILE_EDITS_PRESET",
     "PROVIDER_SPECS",
     "SCHEMA_VERSION",
     "STRATEGIES_FORCING_RECORDS",
@@ -129,6 +140,11 @@ __all__ = [
     "CellSummary",
     "Contradiction",
     "FactOutcome",
+    "FileEditScenario",
+    "FileEditScore",
+    "FileFact",
+    "FileOutcome",
+    "FileVerdict",
     "FillPlan",
     "IdentifiedHistoryProvider",
     "JointOutcome",
@@ -162,6 +178,7 @@ __all__ = [
     "advise",
     "advise_main",
     "append_seed_record",
+    "build_file_edit_scenario",
     "build_live_agent",
     "build_live_scenario",
     "build_parser",
@@ -198,6 +215,7 @@ __all__ = [
     "run_cell",
     "run_live",
     "score_answer",
+    "score_file_answer",
     "score_combined_samples",
     "score_samples",
     "serialize_history",

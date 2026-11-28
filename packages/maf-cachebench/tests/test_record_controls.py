@@ -116,6 +116,7 @@ def test_older_record_controls_remain_absent_on_roundtrip():
         "record_merge_diagnostics",
         "qualify_record_merges",
         "tool_delay_seconds",
+        "resource_tools",
     ):
         del data["compaction"][name]
     restored = _settings_from_dict(data)
@@ -124,7 +125,8 @@ def test_older_record_controls_remain_absent_on_roundtrip():
     assert "qualify_record_merges" in restored.unrecorded_compaction_fields
     assert hash(restored) == hash(_settings_from_dict(data))
     assert "view_mode" in restored.unrecorded_compaction_fields
-    assert SCHEMA_VERSION == 27
+    assert "resource_tools" in restored.unrecorded_compaction_fields
+    assert SCHEMA_VERSION == 28
 
 
 def test_worker_acceptance_does_not_qualify_and_observed_fingerprints_stay_private():

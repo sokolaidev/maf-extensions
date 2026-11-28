@@ -778,6 +778,20 @@ class LiveOutcome:
     ``USERCOMPACT``, which moves when it ran out or the record was not enough. ``USERWAIT`` in
     ``strategy_notes``; zero on every other strategy.
     """
+    resource_results_shortened: int = 0
+    """Tool results the superseded-resource stage replaced with a stand-in, over every pass.
+
+    A read a later successful change made stale. ``RESSHORT`` in ``strategy_notes``; zero on every
+    strategy without that stage, and on the composed row until ``--resource-tools`` is set and
+    the prompt has crossed its trigger.
+    """
+    resource_arguments_shortened: int = 0
+    """Call arguments that stage replaced: a write's body a later read or change superseded.
+
+    ``ARGSHORT`` in ``strategy_notes``.
+    """
+    resource_chars_reclaimed: int = 0
+    """Characters of result text and argument values those replacements removed. ``RESCHARS``."""
     compaction_diagnostics: dict[str, Any] = field(default_factory=dict[str, Any])
     record_text: str = ""
     """The recall record the run produced, exactly as the model wrote it.
@@ -1071,6 +1085,9 @@ def _strategy_notes(strategy: Any) -> tuple[str, ...]:
         ("chain_targets_reached", "CHAINTARGET"),
         ("chain_targets_missed", "CHAINSHORT"),
         ("chain_decisions_kept", "CHAINKEPT"),
+        ("resource_results_shortened", "RESSHORT"),
+        ("resource_arguments_shortened", "ARGSHORT"),
+        ("resource_chars_reclaimed", "RESCHARS"),
     ):
         value = getattr(strategy, attribute, None)
         if isinstance(value, int) and value:
@@ -2307,6 +2324,9 @@ async def run_live(
         record_rewrites_skipped=_count(strategy, "record_rewrites_skipped"),
         last_resort_fallbacks=_count(strategy, "last_resort_fallbacks"),
         user_passes_waited=_count(strategy, "user_passes_waited"),
+        resource_results_shortened=_count(strategy, "resource_results_shortened"),
+        resource_arguments_shortened=_count(strategy, "resource_arguments_shortened"),
+        resource_chars_reclaimed=_count(strategy, "resource_chars_reclaimed"),
         # Taken from the snapshot rather than from the live session, so it is the record the
         # probes were answered from and not one a probe's own compaction pass moved.
         record_text=recall_record_text(agent, snapshot),

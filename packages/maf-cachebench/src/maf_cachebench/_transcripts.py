@@ -20,6 +20,7 @@ from ._types import Transcript, TranscriptTurn
 
 __all__ = [
     "DEFAULT_SYSTEM_TOKENS",
+    "FILE_EDITS_PRESET",
     "TRANSCRIPT_PRESETS",
     "TRUE_CHARS_PER_TOKEN",
     "TranscriptPreset",
@@ -313,6 +314,11 @@ class TranscriptPreset:
         self.prompt_targets = prompt_targets
 
 
+#: The file-editing conversation's preset, built by ``_file_edits`` rather than by
+#: :func:`build_transcript`: its tool calls are the framework's file tools, not one lookup.
+FILE_EDITS_PRESET: Final[str] = "files"
+_FILE_EDITS_TURNS: Final[int] = 20
+
 TRANSCRIPT_PRESETS: Final[dict[str, TranscriptPreset]] = {
     "small": TranscriptPreset("small", turns=6, tool_result_tokens=250),
     "mid": TranscriptPreset("mid", turns=20, tool_result_tokens=350),
@@ -346,6 +352,9 @@ TRANSCRIPT_PRESETS: Final[dict[str, TranscriptPreset]] = {
         # and accelerating late keeps the whole 50k-200k sweep inside 8 model calls.
         prompt_targets=(50_000, 62_500, 75_000, 87_500, 100_000, 133_333, 166_667, 200_000),
     ),
+    FILE_EDITS_PRESET: TranscriptPreset(
+        FILE_EDITS_PRESET, turns=_FILE_EDITS_TURNS, tool_result_tokens=350, tool_call_every=1
+    ),
 }
 
 
@@ -372,6 +381,16 @@ def build_preset(
             f"Unknown transcript preset {preset!r}. Known presets: {sorted(TRANSCRIPT_PRESETS)}"
         )
     spec = TRANSCRIPT_PRESETS[preset]
+    if preset == FILE_EDITS_PRESET:
+        # Imported here: that module builds on this one's filler.
+        from ._file_edits import build_file_edit_scenario
+
+        return build_file_edit_scenario(
+            salt=salt,
+            body_tokens=spec.tool_result_tokens,
+            system_tokens=spec.system_tokens,
+            tokenizer=tokenizer,
+        ).transcript
     return build_transcript(
         name=spec.name,
         turns=spec.turns,

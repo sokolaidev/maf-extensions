@@ -224,6 +224,7 @@ The composed row reads `--trigger-fraction`, `--fallback-fraction`, `--coverage-
 | `--log-compaction` | off | Write the package's INFO diagnostics to stderr. The per-call middleware reports the actual pass mode and merge-event counts. Each background worker also reports its counts when it finishes. |
 | `--record-merge-max-records`, `--record-request-input-tokens` | unset | Bound the number of source records and the input tokens in one composed merge or rewrite. The summarizer's configured maximum input still applies. |
 | `--record-merge-diagnostics` | off | Record sending budget, chain target, record token share, exclusions, batch admission and answer outcomes with bounded count-only evidence. |
+| `--resource-tools` | `none` | `maf_file_access` gives the composed row a `SupersededResourceCompactionStrategy` stage over the framework's file tools, which runs once the prompt crosses the trigger and then stays on for the conversation. The `superseded_resource` row runs the same stage alone on every pass. Counts read `RESSHORT`, `ARGSHORT` and `RESCHARS`; the `files` preset is the workload that exercises it. |
 
 Background mode works with both agent kinds and all session modes. The first model call, user summaries, harder rewrites and overflow enforcement remain foreground work. Run completion, errors, cancellation and early stream closure discard pending work; accepted decisions use normal session persistence. Synthetic benchmark tools do not require approval, so the harness approval wrapper is disabled. See the [record-reduction control reference](../../packages/maf-cachebench/README.md#record-reduction-and-background-merges) for diagnostics and evidence limits.
 
@@ -452,7 +453,7 @@ A *combination* is a strategy plus the settings it ran under. Rows are ranked on
 | --- | --- | --- |
 | `--providers` | `azure` | comma-separated, each `provider` or `provider:model` |
 | `--strategies` | `none,context_window,truncation,tool_result` | comma-separated |
-| `--sizes` | `mid` | transcript presets: `small`, `mid`, `large`, `xl`, `xxl`. `mid` is ~20 turns and ~50 messages; `large` is ~100 turns and ~270 messages and costs roughly 20x more per cell |
+| `--sizes` | `mid` | transcript presets: `small`, `mid`, `large`, `xl`, `xxl`, `files` (the scripted file-editing conversation, ~20 turns). `mid` is ~20 turns and ~50 messages; `large` is ~100 turns and ~270 messages and costs roughly 20x more per cell |
 | `--repeats` | 1 | independent replays per cell |
 | `--response-max-tokens` | 16 | cap on generated tokens. Answers are discarded, so keep it small — you are only paying for prompts |
 | `--temperature` / `--no-temperature` | 0.0 | sampling temperature, or omit the field entirely |

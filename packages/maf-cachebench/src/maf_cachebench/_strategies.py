@@ -73,16 +73,21 @@ from maf_compaction import (
     DEFAULT_SUMMARY_MODE,
     DEFAULT_TRIGGER_FRACTION,
     DEFAULT_USER_TRIGGER_FRACTION,
+    MAF_FILE_ACCESS_TOOLS,
     SUMMARY_MODE_BOUNDARY,
     AnchoredCompactionStrategy,
     MediaTokenEstimator,
     MinimumGainAnchoredCompactionStrategy,
+    ResourceSucceeded,
+    ResourceTool,
+    SupersededResourceCompactionStrategy,
     ToolResultAnchoredSummarizationCompactionStrategy,
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     UserTurnAnchoredSummarizationCompactionStrategy,
+    maf_file_access_succeeded,
 )
 
-from ._configuration import CompactionOptions
+from ._configuration import CompactionOptions, ResourceToolSet
 from ._host_hooks import FixtureMediaEstimate, invalid_rewrite, media_kwargs, rewrite_fixture
 from ._merge_workload import MergeQualificationStrategy
 
@@ -445,6 +450,33 @@ def _build_user_summary_anchored(
     )
 
 
+#: The tool specs and success hook each ``--resource-tools`` choice stands for.
+RESOURCE_TOOL_PRESETS: Final[
+    dict[str, tuple[tuple[ResourceTool, ...], ResourceSucceeded | None]]
+] = {
+    ResourceToolSet.NONE: ((), None),
+    ResourceToolSet.MAF_FILE_ACCESS: (MAF_FILE_ACCESS_TOOLS, maf_file_access_succeeded),
+}
+
+
+def _resource_kwargs(options: StrategyOptions) -> dict[str, Any]:
+    """The composed row's superseded-stage arguments, or none at all when it is off."""
+    tools, succeeded = RESOURCE_TOOL_PRESETS[options.compaction.resource_tools]
+    return {"resource_tools": tools, "resource_succeeded": succeeded} if tools else {}
+
+
+def _build_superseded_resource(options: StrategyOptions) -> CompactionStrategy:
+    """Return the superseded-resource strategy over the framework's file tools, on every pass.
+
+    Standalone it has no trigger: it runs on every pass, which is the alternative the composed
+    row's gating is measured against. ``--resource-tools`` does not reach it, since the row is
+    the preset under test.
+    """
+    return SupersededResourceCompactionStrategy(
+        MAF_FILE_ACCESS_TOOLS, succeeded=maf_file_access_succeeded
+    )
+
+
 def _build_tool_and_user_summary_anchored(options: StrategyOptions) -> CompactionStrategy:
     """Return both summarising strategies over one conversation, the record one first.
 
@@ -495,6 +527,7 @@ def _build_tool_and_user_summary_anchored(options: StrategyOptions) -> Compactio
         record_merge_max_records=options.compaction.record_merge_max_records,
         record_request_input_tokens=options.compaction.record_request_input_tokens,
         rewrite_gain_fraction=options.compaction.rewrite_gain_fraction,
+        **_resource_kwargs(options),
     )
 
 
@@ -672,6 +705,7 @@ STRATEGY_BUILDERS: Final[dict[str, Callable[[StrategyOptions], CompactionStrateg
     "tool_summary_anchored": _build_tool_summary_anchored,
     "user_summary_anchored": _build_user_summary_anchored,
     "tool_and_user_summary_anchored": _build_tool_and_user_summary_anchored,
+    "superseded_resource": _build_superseded_resource,
     "anchored_no_assistant": _build_anchored_no_assistant,
     "anchored_min_gain": _build_anchored_min_gain,
     "sliding_window": _build_sliding_window,

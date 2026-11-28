@@ -265,7 +265,9 @@ __all__ = [
 # Schema 25 records reduction controls and background execution; older controls stay unknown.
 # Schema 26 distinguishes merge diagnostics and qualification from ordinary comparisons.
 # Schema 27 records the composed view mode and record request limits.
-SCHEMA_VERSION: Final[int] = 27
+# Schema 28 adds the superseded-resource counts and ``resource_tools``; older records read zero,
+# since no row before it could shorten a superseded result or argument.
+SCHEMA_VERSION: Final[int] = 28
 
 #: Versions this reader accepts, which is not only the current one.
 #:
@@ -1433,6 +1435,16 @@ class SeedRecord:
     probe_long_output_tokens: int = 0
     cache_reported: bool | None = None
     """Whether every call reported cache reads; unknown on records before schema 22."""
+    resource_results_shortened: int = 0
+    """Tool results the superseded-resource stage replaced, over every pass: ``RESSHORT``.
+
+    Zero for every strategy without that stage, and on a record written before schema 28, which
+    is what those runs did: no row could shorten a superseded result.
+    """
+    resource_arguments_shortened: int = 0
+    """Call arguments that stage replaced, over every pass: ``ARGSHORT``."""
+    resource_chars_reclaimed: int = 0
+    """Characters of result text and argument values those replacements removed: ``RESCHARS``."""
     error: str | None = None
     compaction_diagnostics: dict[str, Any] | None = None
     schema: int = SCHEMA_VERSION

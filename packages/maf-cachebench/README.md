@@ -84,6 +84,7 @@ cachebench_live foundry:gpt-5.6-luna --dry-run \
 | Request lifecycle | `--session-mode memory\|roundtrip\|restart`, `--history-mode incremental\|replay`, `--stream` |
 | Composed views | `--view-mode default\|carried\|saved\|persisted`, `--log-compaction` |
 | Record merge and rewrite limits | `--record-merge-max-records` (at least two), `--record-request-input-tokens` (positive) |
+| Superseded resources | `--resource-tools none\|maf_file_access` on the composed row; see [Superseded files](#superseded-files) |
 | Simulated storage | `--persistence-scenario none\|fenced\|stale\|branch\|migrate\|invalid_migration\|after_save\|save_failure\|after_save_failure` |
 | Synthetic host hooks | `--media-profile none\|preserve\|describe\|decline\|select_pdf`, `--media-tokens`, `--result-rewrite-profile none\|preserve\|invalid` |
 
@@ -162,6 +163,12 @@ Use `--tool-delay-seconds 1` to give each synthetic lookup one second of asynchr
 Schema 25 records these controls in the cell identity and adds `chain_timeouts` (`CHAINTIMEOUT`), `records_reshaped` (`RECSHAPE`) and `calls_resumed` (`CALLRESUME`) to diagnostics. Diagnostics also state whether background merging applied to the row and count `summarizer_requests_cancelled`. A cancelled request without returned usage makes pricing incomplete; it is not counted as free. Tests use deterministic local models to verify lifecycle and state behavior. Live provider cost, quality and latency comparisons require a separate benchmark run.
 
 For schema 26, add `--record-merge-diagnostics` to an ordinary composed run to retain pressure, eligibility, batch admission and foreground/background outcomes. The diagnostics store counts and bounded samples without record text or fingerprints. Use `--qualify-record-merges` for the separate [live merge workload](https://github.com/sokolaidev/maf-extensions/blob/main/docs/compaction/cachebench.md#live-record-merge-qualification). It requires a checkpoint merge that preserves its planted source values and appears in a subsequent model call. Background qualification requires foreground application of the answer prepared during the checkpoint lookup.
+
+### Superseded files
+
+The `files` transcript preset is a scripted file-editing conversation in twenty model calls: three files written, read, sliced with `file_access_read_lines`, edited with `file_access_replace` and `file_access_replace_lines`, overwritten, and one write that fails, all with the framework's `FileAccessProvider` tool names and argument shapes. Each file's first line carries a value marker, every version its own, so each copy goes stale at a known point. Its closing question asks for every file's current value, and `cachebench_recall --scenario files` scores each file three ways: `current`, `stale` (an earlier version, or the body of the failed write) and `missing`, so a stale read kept in context and a current copy dropped read as different failures.
+
+The `superseded_resource` row runs `SupersededResourceCompactionStrategy` over the framework's file tools on every pass. `--resource-tools maf_file_access` gives the composed `tool_and_user_summary_anchored` row the same stage, which runs once the prompt crosses the trigger and then stays on; `none`, the default, leaves the row as it was. Every row reports `RESSHORT:<n>` results shortened, `ARGSHORT:<n>` arguments shortened and `RESCHARS:<n>` characters reclaimed, kept on each seed record from schema 28. The live workload's own tools are lookups rather than file tools, so on a live cell the switch finds nothing to shorten; the effect is read on the `files` preset.
 
 ## Reading the table
 
