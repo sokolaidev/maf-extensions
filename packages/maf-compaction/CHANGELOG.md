@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.20.1](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.20.0...maf-compaction-v0.20.1) (2026-11-28)
+
+
+### Fixes
+
+* **compaction:** persist only what the host handed the turn, and keep request bookkeeping out of the view's binding ([#3028](https://github.com/sokolaidev/maf-extensions/issues/3028)) ([bc39d09](https://github.com/sokolaidev/maf-extensions/commit/bc39d0909188b9f47ead9e9afcada265b862e28c))
+
 ## [0.20.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.19.5...maf-compaction-v0.20.0) (2026-11-27)
 
 
