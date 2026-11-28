@@ -582,6 +582,16 @@ def test_latest_state_is_rechecked(current_state, monkeypatch, change):
             acquisition.current(acquisition.GitHub(), receipt)
 
 
+def test_replacement_freshness_defers_new_version_reservation(current_state, monkeypatch):
+    snapshot = SimpleNamespace(reference=current_state["catalogue"], catalogue={"releases": {}})
+    monkeypatch.setattr(acquisition, "History", lambda _: SimpleNamespace(head=lambda: snapshot))
+    target = "antivirus/0.1.9"
+    acquisition.current(acquisition.GitHub(), current_state, unreserved=target)
+    snapshot.catalogue["releases"][target] = {"state": "incomplete"}
+    with pytest.raises(acquisition.EvidenceChanging, match="reserved"):
+        acquisition.current(acquisition.GitHub(), current_state, unreserved=target)
+
+
 @pytest.mark.parametrize(
     "field,value",
     [

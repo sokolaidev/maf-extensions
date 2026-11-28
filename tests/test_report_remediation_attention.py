@@ -441,12 +441,18 @@ def test_notifications_create_or_update_only_the_owned_profile_tracker(monkeypat
 
     monkeypatch.setattr(report, "gh", gh)
     values = {"plan.json": {"findings": [finding()]}, "deferral.json": {"reason": "main advanced"}}
+    values["publication.json"] = {
+        "replacementRequests": {
+            "antivirus": {"status": "created", "url": "https://github.com/example/repo/pull/42"}
+        }
+    }
     report.notify("platform", source_run(), values, "example/repo", "123", "2")
     endpoint, body = calls[-1]
     assert endpoint == ("repos/example/repo/issues/7" if existing else "repos/example/repo/issues")
     assert "3.14.11" in body["body"] and "unsupported-component" in body["body"]
     assert "/runs/123/attempts/2" in body["body"] and "main advanced" in body["body"]
     assert "does not publish images" in body["body"]
+    assert "[Replacement release PR](https://github.com/example/repo/pull/42)" in body["body"]
 
 
 def test_identical_findings_across_runs_do_not_comment_again(monkeypatch):

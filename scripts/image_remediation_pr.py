@@ -13,6 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import replacement_image_request as replacement
 from container_release import REPOSITORY, ROOT, read, write
 from container_release_history import GitHub, HistoryAdvanced, decode, encode, positive_id
 from cryptography.exceptions import InvalidSignature
@@ -206,6 +207,10 @@ def pending_body(text: str, state: dict[str, Any]) -> str:
 
 def body(state: dict[str, Any], report: dict[str, Any], evidence_url: str) -> str:
     """Report residual findings without implying publication or closing release requests."""
+    if report.get("kind") == "replacement-release":
+        return with_marker(
+            replacement.summary(report, evidence_url) + f"<!-- {MARKER} {{}} -->\n", state
+        )
     if report.get("kind") == "chrome":
         requirement_source = (
             "Verified published-image" if report.get("securityEvidence") else "Maintainer-declared"
@@ -312,8 +317,17 @@ def owned(client: GitHub, head: str, state: dict[str, Any], bot: str) -> None:
     files = compared.get("files", [])
     if {item["filename"] for item in files} != state["files"].keys() or len(files) > 20:
         raise ValueError("Remediation branch contains unexpected files")
+    branch = getattr(client, "branch", BRANCH)
+    release_path = re.fullmatch(r"bot/replacement-image/([^/]+)/([^/]+)", branch)
     for item in files:
-        if item.get("status") != "modified" or item.get("previous_filename"):
+        added_request = (
+            release_path is not None
+            and item.get("status") == "added"
+            and item["filename"] == replacement.destination(*release_path.groups())[1]
+        )
+        if (item.get("status") != "modified" and not added_request) or item.get(
+            "previous_filename"
+        ):
             raise ValueError("Remediation branch changes file ownership")
         blob = request(client, f"git/blobs/{item['sha']}")
         if blob.get("encoding") != "base64" or blob.get("size", 0) > 4 * 1024**2:
@@ -458,6 +472,15 @@ def publish(
     update_rehearsal = report.get("kind") == "platform-update-rehearsal"
     rehearsal = receipt_rehearsal or update_rehearsal
     branch = getattr(client, "branch", BRANCH)
+    if report.get("kind") == "replacement-release" or branch.startswith("bot/replacement-image/"):
+        intent = report.get("request", {})
+        if (
+            report.get("kind") != "replacement-release"
+            or not intent.get("fixes")
+            or branch != replacement.destination(intent["profile"], intent["publishedVersion"])[0]
+            or files != replacement.files(intent)
+        ):
+            raise ValueError("Replacement delivery requires the qualified image release request")
     if receipt_rehearsal or branch.startswith(REHEARSAL_BRANCH):
         if (
             not receipt_rehearsal

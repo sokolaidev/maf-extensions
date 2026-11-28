@@ -228,7 +228,7 @@ def restore_monitor(
         raise ValueError("Monitor archives did not deliver every current image")
 
 
-def current(client: GitHub, receipt: dict[str, Any]) -> None:
+def current(client: GitHub, receipt: dict[str, Any], *, unreserved: str | None = None) -> None:
     """Refuse stale base, catalogue or monitor attempts before a proposal can be published."""
     if "rehearsalFixture" in receipt:
         raise ValueError("Historical findings are not a current-evidence receipt")
@@ -249,6 +249,8 @@ def current(client: GitHub, receipt: dict[str, Any]) -> None:
     snapshot = History(client).head()
     if snapshot is None:
         raise ValueError("No completed image release catalogue")
+    if unreserved is not None and unreserved in snapshot.catalogue["releases"]:
+        raise EvidenceChanging("Proposed replacement version was reserved during remediation")
     if "images" in receipt:
         images = receipt["images"]
         if not isinstance(images, dict):

@@ -187,7 +187,7 @@ jobs:
           repositories: maf-extensions
           permission-contents: write
           permission-pull-requests: write
-      - name: Deliver the qualified platform proposal
+      - name: Deliver qualified source and replacement release PRs
         id: deliver
         if: steps.app.outcome == 'success' && steps.app.outputs.token != ''
         env:

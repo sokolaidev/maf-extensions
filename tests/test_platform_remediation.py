@@ -763,6 +763,43 @@ def test_scan_worker_artifacts_require_complete_qualification(
     assert report["status"] == (
         "release-needed" if kind in {"apk-rebuild", "apk-vendor"} else "ready"
     )
+    if kind in {"apk-rebuild", "apk-vendor"}:
+        (request,) = report["replacementRequests"]
+        assert request["profile"] == "graphviz"
+        assert request["publishedVersion"] == "0.2.3"
+        assert request["imageId"] == images[-1]
+        assert request["fixes"] == [
+            {
+                "id": match["vulnerability"]["id"],
+                "component": match["artifact"]["name"],
+                "severity": match["vulnerability"]["severity"],
+            }
+        ]
+    else:
+        assert report["replacementRequests"] == []
+    if kind == "apk-rebuild":
+        monkeypatch.setattr(remediation, "ROOT", checkout)
+        monkeypatch.setattr(remediation, "current", lambda *_: None)
+        monkeypatch.setattr(remediation, "competing_pulls", lambda *_: [])
+        monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "outputs"))
+        args = ["--work", str(work), "--results", str(results)]
+        monkeypatch.setattr(sys, "argv", ["platform-remediation", "qualify", *args])
+        remediation.main()
+        assert (tmp_path / "outputs").read_text().splitlines() == ["ready=true"]
+        monkeypatch.setenv("GITHUB_RUN_ID", "123")
+        monkeypatch.setattr(
+            remediation, "publish_replacement", lambda *_: {"status": "created", "url": URL}
+        )
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["platform-remediation", "publish", *args, "--bot", BOT, "--artifact-id", "9"],
+        )
+        remediation.main()
+        assert read(work / "publication.json") == {
+            "status": "release-needed",
+            "replacementRequests": {"graphviz": {"status": "created", "url": URL}},
+        }
     if kind == "apk-vendor":
         candidate = report["scans"][-1]
         assert candidate["targetedFindings"] == 1
@@ -902,7 +939,98 @@ def test_fresh_main_already_fixed_keeps_release_needed_without_empty_pr(qualifie
             directory / "assessment.json",
             scan_result(report, IMAGE, AT, sbom=read(directory / "sbom.syft.json")),
         )
-    assert remediation.qualify(root, work, results)["status"] == "release-needed"
+    result = remediation.qualify(root, work, results)
+    assert result["status"] == "release-needed"
+    assert (
+        result["replacementRequests"] == []
+    )  # The inventory still contains the vulnerable version.
+
+
+@pytest.mark.parametrize("severity", ["High", "Critical", "Medium"])
+def test_partial_rebuild_requires_a_fixed_published_finding(checkout, tmp_path, severity):
+    fixed, remains = apk(), apk()
+    remains["vulnerability"]["id"] = "CVE-remaining"
+    expected = planner.plan(checkout, [retained(tmp_path, [fixed, remains], profile="graphviz")])
+    rows = expected["findings"]
+    next(row for row in rows if row["id"] == "CVE-apk")["severity"] = severity
+    artifact = apk(installed="2.43-r2")["artifact"]
+    assessment = {"findings": [{"id": "CVE-remaining", "severity": "Critical"}]}
+    request = remediation.rebuild_request(
+        expected["evidence"][0],
+        rows,
+        [remains],
+        {"artifacts": [artifact]},
+        assessment,
+        IMAGE,
+        "upstream",
+    )
+    if severity == "Medium":
+        assert request is None
+    else:
+        assert request is not None
+        assert request["fixes"] == [{"id": "CVE-apk", "component": "glibc", "severity": severity}]
+        assert request["residual"] == {"High": 0, "Critical": 1}
+
+
+def test_replacement_pr_retries_one_added_request_and_skips_reserved_version(monkeypatch, tmp_path):
+    class Client(FakeGitHub):
+        def request(self, endpoint, **kwargs):
+            raw = super().request(endpoint, **kwargs)
+            if "/compare/" in endpoint:
+                compared = json.loads(raw)
+                for item in compared["files"]:
+                    item["status"] = "added"
+                return json.dumps(compared).encode()
+            return raw
+
+    client = Client()
+    request = {
+        "profile": "antivirus",
+        "publishedVersion": "0.1.8",
+        "publishedDigest": IMAGE,
+        "bicepRoute": "upstream",
+        "imageId": IMAGE,
+        "residual": {"High": 12, "Critical": 0},
+        "fixes": [{"id": "CVE-fixed", "component": "libxml2", "severity": "High"}],
+    }
+    catalogue = {
+        "current": {"antivirus": "antivirus/0.1.8"},
+        "releases": {
+            "antivirus/0.1.8": {"registryDigest": IMAGE},
+            "antivirus/0.1.9": {"state": "abandoned"},
+        },
+    }
+    monkeypatch.setattr(remediation, "PlatformGitHub", lambda paths: client)
+    monkeypatch.setattr(remediation, "ROOT", tmp_path)
+    monkeypatch.setattr(remediation, "competing_pulls", lambda *_: [])
+    monkeypatch.setattr(
+        remediation,
+        "History",
+        lambda _: SimpleNamespace(head=lambda: SimpleNamespace(catalogue=catalogue)),
+    )
+
+    def fresh(client, receipt, *, unreserved):
+        assert unreserved == "antivirus/0.1.10"
+
+    monkeypatch.setattr(remediation, "current", fresh)
+    for status in ("created", "unchanged"):
+        result = remediation.publish_replacement(request, {"source": SOURCE}, BOT, URL)
+        assert result["status"] == status
+    assert len(client.pulls) == 1
+    assert "12 High and 0 Critical" in client.pulls[0]["body"]
+    assert URL in client.pulls[0]["body"]
+    assert client.pulls[0]["head"]["ref"] == "bot/replacement-image/antivirus/0.1.8"
+    assert client.head is not None
+    (entry,) = client.trees[client.commits[client.head]["tree"]["sha"]]
+    assert entry["path"] == "images/release-requests/antivirus/0.1.8.json"
+    assert json.loads(client.blobs[entry["sha"]])["version"] == "0.1.10"
+    merged = tmp_path / entry["path"]
+    merged.parent.mkdir(parents=True)
+    merged.write_bytes(client.blobs[entry["sha"]])
+    assert remediation.publish_replacement(request, {"source": SOURCE}, BOT, URL) == {
+        "status": "already-requested",
+        "version": "0.1.10",
+    }
 
 
 def test_vendor_probe_uses_signed_install_and_exact_pinned_base(checkout, tmp_path, monkeypatch):
