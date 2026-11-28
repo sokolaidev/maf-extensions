@@ -244,7 +244,7 @@ def _declined(
     layout_id: str | None = None,
     detail: str = "",
 ) -> None:
-    """Log why a layout was declined, by position, role and id only, and return None."""
+    """Log why a layout was declined, by position, role and id only."""
     fields = [
         f"at={at}" if at is not None else "",
         f"source={position}" if position is not None else "",
@@ -267,10 +267,12 @@ def resume_saved_view(
         if saved["version"] != _VERSION or saved["digest"] != _layout_digest(
             decisions, saved["layout"]
         ):
-            return _declined(DeclineReason.BINDING)
+            _declined(DeclineReason.BINDING)
+            return None
         match = _match(json.loads(saved["layout"]), current)
     except (AttributeError, KeyError, IndexError, TypeError, ValueError, RecursionError):
-        return _declined(DeclineReason.UNREADABLE)
+        _declined(DeclineReason.UNREADABLE)
+        return None
     if match is None:
         return None
     view, paired, consumed, assigned = match
@@ -281,10 +283,12 @@ def resume_saved_view(
     for at in hidden:
         properties = messages[at].additional_properties
         if properties.get(PRESERVED_KEY) and properties.get(PRESERVE_REASON_KEY) not in _OWN_HOLDS:
-            return _declined(DeclineReason.HELD, at=at, message=messages[at])
+            _declined(DeclineReason.HELD, at=at, message=messages[at])
+            return None
     resumed = apply_view(view, messages, current, paired, consumed, omitted=omitted)
     if resumed is None:
-        return _declined(DeclineReason.UNFIT)
+        _declined(DeclineReason.UNFIT)
+        return None
     for message, mid in assigned:
         if not message.message_id:
             message.message_id = mid
@@ -322,11 +326,13 @@ def _match(
         if "insert" in entry:
             message = Message.from_dict(entry["insert"])
             if not _insertable(message):
-                return _declined(DeclineReason.UNREADABLE, detail=f"insert={index}")
+                _declined(DeclineReason.UNREADABLE, detail=f"insert={index}")
+                return None
             inserted[index] = message
             digest = content_digest(message.contents)
             if digest is None:
-                return _declined(DeclineReason.UNREADABLE, detail=f"insert={index}")
+                _declined(DeclineReason.UNREADABLE, detail=f"insert={index}")
+                return None
             by_digest[digest].append(index)
         else:
             source_slots[entry["source"]] = index
@@ -340,7 +346,8 @@ def _match(
         position = len(matched)
         digest = current.digests[index]
         if digest is None:
-            return _declined(DeclineReason.UNREADABLE, at=index, message=message)
+            _declined(DeclineReason.UNREADABLE, at=index, message=message)
+            return None
         if position < len(sources) and digest == sources[position][0]:
             _, accepted, flags, known_links = sources[position]
             props = message.additional_properties
@@ -354,13 +361,15 @@ def _match(
                 else None
             )
             if reason is not None:
-                return _declined(reason, at=index, position=position, message=message)
+                _declined(reason, at=index, position=position, message=message)
+                return None
             matched.append(index)
             slot = source_slots.get(position)
         elif digest in by_digest:
             candidates = by_digest[digest]
             if len(candidates) != 1 or not _generated(message):
-                return _declined(DeclineReason.INSERT, at=index, message=message)
+                _declined(DeclineReason.INSERT, at=index, message=message)
+                return None
             slot = candidates.pop()
             previous = inserted[slot]
             if (
@@ -372,12 +381,13 @@ def _match(
                 or current.links[index] != _links(previous)
                 or not _insert_flags_match(message, previous)
             ):
-                return _declined(
+                _declined(
                     DeclineReason.INSERT,
                     at=index,
                     message=message,
                     layout_id=previous.message_id,
                 )
+                return None
             from_store[slot] = index
             inserted[slot] = _standing(
                 message, previous.message_id or numbered[index].message_id, _overlay(previous)
@@ -387,14 +397,15 @@ def _match(
             break
         if slot is not None:
             if slot <= last_slot:
-                return _declined(DeclineReason.ORDER, at=index, message=message)
+                _declined(DeclineReason.ORDER, at=index, message=message)
+                return None
             last_slot = slot
         consumed = index + 1
     if not matched or len(matched) < layout["required"]:
         # Where matching stopped: the handed message whose content fits neither the next source
         # nor an inserted message, against the id the layout recorded for that source.
         at, position = stopped if stopped is not None else (len(messages), len(matched))
-        return _declined(
+        _declined(
             DeclineReason.SHORT,
             at=at,
             position=position,
@@ -402,11 +413,14 @@ def _match(
             layout_id=source_ids.get(position),
             detail=f"matched={len(matched)} required={layout['required']} sources={len(sources)}",
         )
+        return None
     if len({id(message) for message in messages}) != len(messages):
-        return _declined(DeclineReason.DUPLICATE)
+        _declined(DeclineReason.DUPLICATE)
+        return None
     for at in range(consumed, len(messages)):
         if _generated(messages[at]) or current.digests[at] in by_digest:
-            return _declined(DeclineReason.TRAILING, at=at, message=messages[at])
+            _declined(DeclineReason.TRAILING, at=at, message=messages[at])
+            return None
     rebuilt: list[Message] = []
     paired: list[tuple[Message, Message, int]] = []
     taken = {m.message_id for m in numbered if m.message_id}
@@ -414,7 +428,8 @@ def _match(
         if index in inserted:
             member = inserted[index]
             if index not in from_store and member.message_id in taken:
-                return _declined(DeclineReason.INSERT_ID, layout_id=member.message_id)
+                _declined(DeclineReason.INSERT_ID, layout_id=member.message_id)
+                return None
             # On a positional collision the framework allocates from the length of the
             # list at insertion. A fresh replay on a longer history assigns a different ID.
             mid = member.message_id
@@ -424,7 +439,8 @@ def _match(
                 and not durable_message_id(mid)
                 and int(mid[4:]) > index
             ):
-                return _declined(DeclineReason.INSERT_ID, layout_id=mid)
+                _declined(DeclineReason.INSERT_ID, layout_id=mid)
+                return None
             if (
                 index not in from_store
                 and member.additional_properties.get(PRESERVE_REASON_KEY) in _OWN_HOLDS
@@ -439,13 +455,14 @@ def _match(
             at = matched[cast(int, entry["source"])]
             source = messages[at]
             if (source.message_id or entry["id"]) and numbered[at].message_id != entry["id"]:
-                return _declined(
+                _declined(
                     DeclineReason.SOURCE_ID,
                     at=at,
                     position=cast(int, entry["source"]),
                     message=numbered[at],
                     layout_id=entry["id"],
                 )
+                return None
             kept = _standing(source, entry["id"] or numbered[at].message_id, entry["overlay"])
             paired.append((kept, source, at))
             rebuilt.append(kept)
