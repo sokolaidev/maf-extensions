@@ -523,6 +523,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             gateway = processes.children[-1][0]
 
             def stop_worker() -> None:
+                # run() admits a worker restart on native Linux only. Said again here for the
+                # type checker, which knows no POSIX process groups on Windows (#3034).
+                if os.name == "nt":
+                    raise RuntimeError("Worker restart requires native Linux")
                 require(not containers(), "Fault must precede compiler admission")
                 require(gateway.poll() is None, "Gateway exited before the worker fault")
                 require(original_worker.poll() is None, "Worker exited before fault injection")
