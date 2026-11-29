@@ -37,6 +37,8 @@ def test_one_daily_schedule_starts_the_monitor_and_source_scan():
 )
 def test_daily_remediation_starts_once_after_monitor_completion(name):
     worker = workflow(name)
+    assert worker["concurrency"]["queue"] == "max"
+    assert worker["concurrency"]["cancel-in-progress"] is False
     assert set(worker[True]) == {"workflow_dispatch", "workflow_run"}
     assert worker[True]["workflow_run"] == {
         "workflows": [workflow("container-image-monitor")["name"]],
