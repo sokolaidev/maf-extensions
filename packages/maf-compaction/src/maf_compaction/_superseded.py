@@ -47,7 +47,10 @@ from ._occurrences import function_result_candidates
 from ._offload import off_loop
 from ._preserve import is_preserved
 from ._shed import durable_message_id
-from ._toolsummary import _last_reasoning_index  # pyright: ignore[reportPrivateUsage]
+from ._toolsummary import (  # pyright: ignore[reportPrivateUsage]
+    _last_reasoning_index,  # pyright: ignore[reportPrivateUsage]
+    _reasoning_prefix_guard_on,  # pyright: ignore[reportPrivateUsage]
+)
 from ._view_digest import json_digest
 
 __all__ = [
@@ -434,6 +437,10 @@ class SupersededResourceCompactionStrategy:
             if positions[id(owner.message)] <= barrier:
                 continue
             key = _edit_key(owner)
+            # Unrecorded, a later pass over stored originals would undo it under reasoning
+            # produced on the shortened prefix.
+            if (key is None or counts[key] != 1) and _reasoning_prefix_guard_on():
+                continue
             if not self._replace(owner, superseded_by):
                 continue
             changed = True

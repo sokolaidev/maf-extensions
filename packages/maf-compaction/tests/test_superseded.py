@@ -797,3 +797,20 @@ async def test_the_standalone_strategy_carries_its_accepted_edits_in_session_sta
     stored = [*deepcopy(original), _reasoning("think")]
     assert await rebuilt(stored)
     assert _stale(stored, "r1", by="w1")
+
+
+async def test_an_edit_no_pass_could_put_back_is_not_made_while_reasoning_is_guarded() -> None:
+    from maf_compaction._toolsummary import (  # pyright: ignore[reportPrivateUsage]
+        _reasoning_prefix_yields_to_budget,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    original = [*_read("r1"), *_write("w1")]
+    for message in original:
+        message.message_id = None
+    guarded = deepcopy(original)
+    assert not await _strategy()(guarded)
+    assert not _stale(guarded, "r1", by="w1")
+    unguarded = deepcopy(original)
+    with _reasoning_prefix_yields_to_budget():
+        assert await _strategy()(unguarded)
+    assert _stale(unguarded, "r1", by="w1")
