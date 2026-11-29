@@ -82,9 +82,42 @@ def documents(raw: IO[bytes]) -> dict[str, Any]:
     return result
 
 
+def scan_jobs(endpoint: str, attempt: str, started: datetime) -> dict[str, tuple[dict, str]]:
+    """Identify the producing attempt of each effective matrix job on a partial rerun."""
+    pages = json.loads(gh(f"{endpoint}/{attempt}/jobs?per_page=100", "--paginate", "--slurp"))
+    pending = {}
+    for page in pages:
+        for job in page["jobs"]:
+            match = re.fullmatch(r"Image security \(([a-z0-9-]+)\)", job["name"])
+            if not match or job.get("conclusion") == "skipped":
+                continue
+            if not job["started_at"] or not job["completed_at"]:
+                raise ValueError("Image scan job has no execution window")
+            if match[1] in pending:
+                raise ValueError("Ambiguous image scan job")
+            pending[match[1]] = job
+
+    jobs = {}
+    # GitHub relabels carried-over jobs with the requested attempt but keeps their timestamps.
+    for number in range(int(attempt), 0, -1):
+        if not pending:
+            break
+        if str(number) != attempt:
+            started = datetime.fromisoformat(
+                json.loads(gh(f"{endpoint}/{number}"))["run_started_at"]
+            )
+        for profile, job in list(pending.items()):
+            if datetime.fromisoformat(job["started_at"]) >= started:
+                jobs[profile] = (pending.pop(profile), str(number))
+    if pending:
+        raise ValueError("Image scan job predates its workflow run")
+    return jobs
+
+
 def collect(kind: str, repo: str, run_id: str, attempt: str) -> tuple[dict, dict]:
-    """Use artifacts from this trusted default-branch attempt only."""
-    run = json.loads(gh(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}"))
+    """Collect trusted workflow evidence for the jobs represented in this attempt."""
+    endpoint = f"repos/{repo}/actions/runs/{run_id}/attempts"
+    run = json.loads(gh(f"{endpoint}/{attempt}"))
     if (
         run["head_branch"] != "main"
         or run["head_repository"]["full_name"] != repo
@@ -93,17 +126,31 @@ def collect(kind: str, repo: str, run_id: str, attempt: str) -> tuple[dict, dict
     ):
         raise ValueError("Notification source must be the expected trusted main workflow")
     started = datetime.fromisoformat(run["run_started_at"])
+    jobs = scan_jobs(endpoint, attempt, started) if kind == "scan" else {}
     pages = json.loads(
         gh(f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100", "--paginate", "--slurp")
     )
     available = {}
     for page in pages:
         for item in page["artifacts"]:
-            if not item["expired"] and datetime.fromisoformat(item["created_at"]) >= started:
-                name = item["name"]
-                if name in available:
-                    raise ValueError("Ambiguous artifact for this attempt")
-                available[name] = item
+            if item["expired"]:
+                continue
+            name = item["name"]
+            created = datetime.fromisoformat(item["created_at"])
+            if kind == "scan":
+                profile = name.removeprefix("image-security-")
+                if not name.startswith("image-security-") or profile not in jobs:
+                    continue
+                job, _ = jobs[profile]
+                job_start = datetime.fromisoformat(job["started_at"])
+                job_end = datetime.fromisoformat(job["completed_at"])
+                if not job_start <= created <= job_end:
+                    continue
+            elif created < started:
+                continue
+            if name in available:
+                raise ValueError("Ambiguous artifact for this attempt")
+            available[name] = item
     result: dict[str, Any] = {}
     for name in artifact_names(kind, run_id, attempt, available):
         if name not in available:
@@ -128,30 +175,22 @@ def collect(kind: str, repo: str, run_id: str, attempt: str) -> tuple[dict, dict
                 raise ValueError("Notification artifact exceeds size limit")
             values = documents(raw)
         if kind == "scan":
-            result[name.removeprefix("image-security-")] = values
+            profile = name.removeprefix("image-security-")
+            values["source_attempt"] = jobs[profile][1]
+            result[profile] = values
         else:
             result.update(values)
-    if kind == "scan":
-        pages = json.loads(
-            gh(
-                f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
-                "--paginate",
-                "--slurp",
-            )
-        )
-        for page in pages:
-            for job in page["jobs"]:
-                matched = re.fullmatch(r"Image security \(([a-z0-9-]+)\)", job["name"])
-                if matched and any(
-                    step["name"] == "Enforce image vulnerability applicability"
-                    and step["conclusion"] == "failure"
-                    for step in job["steps"]
-                ):
-                    assessment = result.get(matched[1], {}).get("assessment.json", {})
-                    if assessment.get("outcome") != "vulnerable" or not assessment.get("findings"):
-                        raise ValueError("Failed vulnerability gate has no retained findings")
-                    if result[matched[1]].get("build.json", {}).get("profile") != matched[1]:
-                        raise ValueError("Retained findings belong to another profile")
+    for profile, (job, _) in jobs.items():
+        if any(
+            step["name"] == "Enforce image vulnerability applicability"
+            and step["conclusion"] == "failure"
+            for step in job["steps"]
+        ):
+            assessment = result.get(profile, {}).get("assessment.json", {})
+            if assessment.get("outcome") != "vulnerable" or not assessment.get("findings"):
+                raise ValueError("Failed vulnerability gate has no retained findings")
+            if result[profile].get("build.json", {}).get("profile") != profile:
+                raise ValueError("Retained findings belong to another profile")
     return run, result
 
 
@@ -161,7 +200,8 @@ def scan_rows(values: dict, run_id: str, attempt: str) -> list[dict]:
     if assessment.get("outcome") not in {"clean", "vulnerable"}:
         return []
     build = values["build.json"]
-    if str(build["run_id"]) != run_id or str(build["run_attempt"]) != attempt:
+    source_attempt = values.get("source_attempt", attempt)
+    if str(build["run_id"]) != run_id or str(build["run_attempt"]) != source_attempt:
         raise ValueError("Scan belongs to another attempt")
     excluded = {(row["id"], row["artifactId"]) for row in assessment.get("notAffected", [])}
     rows = []
@@ -197,7 +237,11 @@ def scan_observation(values: dict, run_id: str, attempt: str) -> tuple[str, int,
     collected = datetime.fromisoformat(values["assessment.json"]["assessedAt"])
     if collected.tzinfo is None:
         raise ValueError("Scan ordering requires a timezone-aware observation")
-    return collected.astimezone(UTC).isoformat(), int(run_id), int(attempt)
+    return (
+        collected.astimezone(UTC).isoformat(),
+        int(run_id),
+        int(values.get("source_attempt", attempt)),
+    )
 
 
 def retained_scan_order(repo: str) -> dict[str, tuple[str, int, int]]:
@@ -474,7 +518,6 @@ def notify(
         print("No retained findings require a new maintainer notification.")
         return
     endpoint = f"repos/{repo}/issues"
-    run_url = f"https://github.com/{repo}/actions/runs/{run_id}/attempts/{attempt}"
     for profile, findings in sorted(grouped.items()):
         if not re.fullmatch(r"[a-z0-9-]+", profile):
             raise ValueError("Invalid image profile")
@@ -546,6 +589,8 @@ def notify(
             if name in values:
                 context += f"\n\n{cell(name)}: {cell(json.dumps(values[name], sort_keys=True))}"
         status = "needs maintainer action" if findings else "has no pending action in this workflow"
+        evidence_attempt = observation[2] if observation is not None else attempt
+        run_url = f"https://github.com/{repo}/actions/runs/{run_id}/attempts/{evidence_attempt}"
         message = (
             f"{marker}\n{lane}\n\n**Describe the bug**\nImage `{profile}` {status} after {cell(run['name'])}. "
             f"[Run, logs and retained evidence]({run_url}).\n\n{details}{context}\n\n"
