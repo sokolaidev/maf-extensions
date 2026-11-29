@@ -141,10 +141,47 @@ def test_the_check_scores_stale_apart_from_missing() -> None:
     assert score.outcomes[0].current_in_prompt and not score.outcomes[1].current_in_prompt
     assert score.correctness == pytest.approx(1 / 3)
     # The body the failed write sent is a stale value, and current wins beside a stale one.
-    failed = score_file_answer(third.stale[-1], facts, final_prompt="")
+    failed = score_file_answer(f"{third.file_name}: {third.stale[-1]}", facts, final_prompt="")
     assert failed.outcomes[2].verdict is FileVerdict.STALE
-    both = score_file_answer(f"{third.stale[0]} then {third.current}", facts, final_prompt="")
+    both = score_file_answer(
+        f"{third.file_name}: {third.stale[0]}, no, {third.current}", facts, final_prompt=""
+    )
     assert both.outcomes[2].verdict is FileVerdict.CURRENT
+
+
+def test_a_value_counts_only_for_the_file_it_is_given_to() -> None:
+    facts = build_file_edit_scenario(salt="cell").facts
+    names = [fact.file_name for fact in facts]
+    currents = [fact.current for fact in facts]
+    swapped = "\n".join(
+        f"{name}: {value}" for name, value in zip(names, [*currents[1:], currents[0]], strict=True)
+    )
+    score = score_file_answer(swapped, facts, final_prompt="")
+    assert score.count(FileVerdict.CURRENT) == 0
+    # A stale value of this file given under the next file's name is not a stale answer here.
+    stale_elsewhere = f"{names[0]}: unsure\n{names[1]}: {facts[0].stale[0]}"
+    outcomes = score_file_answer(stale_elsewhere, facts, final_prompt="").outcomes
+    assert outcomes[0].verdict is FileVerdict.MISSING
+    # The base name is enough when the path is never written.
+    short = f"{names[2].rsplit('/', 1)[-1]}: {currents[2]}"
+    assert (
+        score_file_answer(short, facts, final_prompt="").outcomes[2].verdict is FileVerdict.CURRENT
+    )
+
+
+def test_a_file_holding_no_planted_value_is_never_current() -> None:
+    planned = build_file_edit_scenario(salt="cell").facts
+    workspace = FileWorkspace()
+    write = workspace.tools()[0]
+    write(planned[0].file_name, "current_value=SOMETHING-ELSE\n", True)
+    observed = workspace.facts(planned)
+    assert all(fact.current is None for fact in observed), "one invalid, two missing"
+    assert set(observed[0].stale) == {planned[0].current, *planned[0].stale}
+    answer = "\n".join(f"{fact.file_name}: {fact.current}" for fact in planned)
+    score = score_file_answer(answer, observed, final_prompt=answer)
+    assert score.count(FileVerdict.CURRENT) == 0
+    assert score.count(FileVerdict.STALE) == len(planned)
+    assert not any(outcome.current_in_prompt for outcome in score.outcomes)
 
 
 async def test_the_standalone_row_shortens_the_preset_and_keeps_every_current_copy() -> None:
@@ -277,10 +314,15 @@ class _FileModel(StubChatClient):
     third nothing, so each verdict is counted once per probe repeat.
     """
 
-    def __init__(self, arguments: list[dict[str, Any]], answer: str) -> None:
+    def __init__(
+        self, arguments: list[dict[str, Any]], answer: str, *, edit_on_probe: str | None = None
+    ) -> None:
         super().__init__(obey_tool_choice=True)
         self.arguments = list(arguments)
         self.answer = answer
+        #: A file each probe reads and then overwrites, as a probe allowed tools might.
+        self.edit_on_probe = edit_on_probe
+        self.probe_reads: list[str] = []
 
     def _inner_get_response(
         self, *, messages: Any, stream: bool, options: Any, **kwargs: Any
@@ -292,9 +334,42 @@ class _FileModel(StubChatClient):
         last = messages[-1]
         asked = last.role == "user" and "Final question" in (last.text or "")
 
+        questions = [
+            position
+            for position, message in enumerate(messages)
+            if message.role == "user" and "Final question" in (message.text or "")
+        ]
+        results = (
+            [
+                content
+                for message in messages[questions[-1] :]
+                for content in message.contents
+                if content.type == "function_result"
+            ]
+            if questions
+            else []
+        )
+        probing = self.edit_on_probe is not None and questions and len(results) < 2
+
         async def _go() -> ChatResponse:
-            if pinned:
+            if probing:
+                if results:
+                    self.probe_reads.append(str(results[0].result))
+                name, arguments = (
+                    (
+                        FileAccessProvider.WRITE_TOOL_NAME,
+                        {"file_name": self.edit_on_probe, "content": "probe\n", "overwrite": True},
+                    )
+                    if results
+                    else (FileAccessProvider.READ_TOOL_NAME, {"file_name": self.edit_on_probe})
+                )
                 contents: list[Any] = [
+                    Content.from_function_call(
+                        call_id=f"call_{index}", name=name, arguments=json.dumps(arguments)
+                    )
+                ]
+            elif pinned:
+                contents = [
                     Content.from_function_call(
                         call_id=f"call_{index}",
                         name=pinned,
@@ -396,3 +471,49 @@ def test_the_live_cli_selects_the_files_scenario_and_dry_runs_it(
     assert workload.scenario == Scenario.FILES
     assert workload.to_dict()["scenario"] == Scenario.FILES
     assert "scenario" not in _workload_settings(_live_parser().parse_args(["x"])).to_dict()
+
+
+async def test_every_probe_repeat_starts_from_the_seed_files() -> None:
+    scenario = build_live_file_scenario(salt="probe", body_tokens=200)
+    planted = _Planted.plant("probe", 200)
+    arguments = [_arguments(planted, op, index, version) for op, index, version in _PLAN]
+    first = scenario.file_facts[0]
+    model = _FileModel(arguments, "answer", edit_on_probe=first.file_name)
+    outcome = await run_live(
+        ProviderRuntime(client=model, model="stub"),
+        strategy_name="none",
+        options=_options(),
+        scenario=scenario,
+        probe_repeats=3,
+    )
+    assert outcome.error is None
+    assert len(model.probe_reads) == 3
+    assert all(read.startswith(f"current_value={first.current}") for read in model.probe_reads)
+
+
+async def test_main_accuracy_scores_the_value_a_failed_edit_left() -> None:
+    scenario = build_live_file_scenario(salt="fail", body_tokens=200)
+    planted = _Planted.plant("fail", 200)
+    arguments = [_arguments(planted, op, index, version) for op, index, version in _PLAN]
+    # The last edit of the second file names a line it does not hold, so it is refused.
+    last_edit = max(
+        position
+        for position, (op, index, _) in enumerate(_PLAN)
+        if index == 1 and op.value == "replace_line"
+    )
+    arguments[last_edit]["edits"][0]["expected_line"] = "current_value=WRONG\n"
+    first, second, third = scenario.file_facts
+    kept = second.stale[-1]
+    answer = f"{first.file_name}: {first.current}\n{second.file_name}: {kept}\n{third.file_name}: {third.current}"
+    outcome = await run_live(
+        ProviderRuntime(client=_FileModel(arguments, answer), model="stub"),
+        strategy_name="none",
+        options=_options(),
+        scenario=scenario,
+        probe_repeats=2,
+    )
+    assert outcome.error is None
+    assert outcome.file_facts[1].current == kept, "the refused edit left the earlier value"
+    record = _record(outcome, scenario, strategy="none")
+    assert record.correctness_samples == (1.0, 1.0)
+    assert (record.files_current, record.files_stale, record.files_missing) == (6, 0, 0)

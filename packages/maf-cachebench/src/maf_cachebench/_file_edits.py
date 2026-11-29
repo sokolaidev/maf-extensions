@@ -16,7 +16,7 @@ import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Final, NotRequired, TypedDict
+from typing import Any, Final, NotRequired, TypedDict, cast
 
 from agent_framework import (
     CharacterEstimatorTokenizer,
@@ -96,10 +96,14 @@ class FileVerdict(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class FileFact:
-    """One file's value as the conversation left it, and the values that stopped being true."""
+    """One file's value as the conversation left it, and the values that stopped being true.
+
+    ``current`` is None when the file is missing or its first line holds none of the planted
+    values: no answer can then be current, and every planted value is stale.
+    """
 
     file_name: str
-    current: str
+    current: str | None
     stale: tuple[str, ...]
 
 
@@ -493,7 +497,8 @@ def build_live_file_scenario(
         transcript=_transcript(_system(salt, system_tokens), turns, facts, None),
         facts=tuple(
             PlantedFact(
-                marker=fact.current,
+                # Planted facts always hold a value; only observed ones may not.
+                marker=cast(str, fact.current),
                 kind=FILE_FACT_KIND,
                 turn=len(_PLAN),
                 description=f"current {_VALUE_KEY} of {fact.file_name}",
@@ -541,13 +546,12 @@ class FileWorkspace:
         """Return the planted facts re-read against what each file holds now."""
         found: list[FileFact] = []
         for fact in planted:
-            values = (fact.current, *fact.stale)
+            values = (*((fact.current,) if fact.current is not None else ()), *fact.stale)
             text = self.files.get(fact.file_name, "")
             first = text.splitlines()[0] if text else ""
             held = next((value for value in values if first == f"{_VALUE_KEY}={value}"), None)
-            current = fact.current if held is None else held
             found.append(
-                FileFact(fact.file_name, current, tuple(v for v in values if v != current))
+                FileFact(fact.file_name, held, tuple(value for value in values if value != held))
             )
         return tuple(found)
 
@@ -614,13 +618,38 @@ class FileWorkspace:
         return tools
 
 
+def _mentions(answer: str, file_name: str) -> list[int]:
+    """Where ``file_name`` is named in a casefolded answer, by path or else by base name."""
+    for name in (file_name.casefold(), file_name.rsplit("/", 1)[-1].casefold()):
+        found = [index for index in range(len(answer)) if answer.startswith(name, index)]
+        if found:
+            return found
+    return []
+
+
+def _answer_parts(answer: str, file_names: Sequence[str]) -> list[str]:
+    """Each file's part of the answer: every span from its mention to the next file's."""
+    mentions = [
+        (index, owner) for owner, name in enumerate(file_names) for index in _mentions(answer, name)
+    ]
+    mentions.sort()
+    parts = [""] * len(file_names)
+    ends = [index for index, _ in mentions[1:]] + [len(answer)] if mentions else []
+    for (start, owner), end in zip(mentions, ends, strict=True):
+        parts[owner] += answer[start:end] + "\n"
+    return parts
+
+
 def score_file_answer(
     answer: str, facts: Sequence[FileFact], final_prompt: str, *, error: str | None = None
 ) -> FileEditScore:
     """Score each file: its current value, a stale value, or neither.
 
-    An answer giving the current value scores current even if it names a stale one beside it,
-    as ``Contradiction`` reads a correction mentioned with the claim it retracts.
+    Each file is scored on its own part of the answer: from each mention of its name (its path,
+    or its base name when the path is never written) to the next mention of another file, the
+    ``file: value`` lines the question asks for. A value given under another file's name does
+    not count for this one. Within its own part, the current value scores current even beside a
+    stale one, as ``Contradiction`` reads a correction mentioned with the claim it retracts.
 
     Args:
         answer: The model's final answer.
@@ -633,20 +662,21 @@ def score_file_answer(
     Returns:
         The score.
     """
-    folded = answer.casefold()
     prompt = final_prompt.casefold()
+    parts = _answer_parts(answer.casefold(), [fact.file_name for fact in facts])
     outcomes: list[FileOutcome] = []
-    for fact in facts:
-        if fact.current.casefold() in folded:
+    for fact, part in zip(facts, parts, strict=True):
+        current = None if fact.current is None else fact.current.casefold()
+        if current is not None and current in part:
             verdict = FileVerdict.CURRENT
-        elif any(value.casefold() in folded for value in fact.stale):
+        elif any(value.casefold() in part for value in fact.stale):
             verdict = FileVerdict.STALE
         else:
             verdict = FileVerdict.MISSING
         outcomes.append(
             FileOutcome(
                 fact=fact,
-                current_in_prompt=fact.current.casefold() in prompt,
+                current_in_prompt=current is not None and current in prompt,
                 stale_in_prompt=any(value.casefold() in prompt for value in fact.stale),
                 verdict=verdict,
             )

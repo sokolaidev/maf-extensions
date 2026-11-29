@@ -74,7 +74,14 @@ from maf_compaction import record_text as _record_text
 
 from ._behavior import BehaviorSnapshot, restore_behavior, snapshot_behavior
 from ._diagnostics import COUNTER_LABELS, OBSERVATION_LABELS
-from ._file_edits import FileFact, FileWorkspace
+from ._file_edits import (
+    FILE_FACT_KIND,
+    FILES_SCOPE,
+    FileFact,
+    FileVerdict,
+    FileWorkspace,
+    score_file_answer,
+)
 from ._lifecycle import (
     LiveBinding,
     SessionExperiment,
@@ -89,6 +96,7 @@ from ._providers import prompt_cache_key
 from ._recall import (
     COMBINED_SCOPE,
     FactOutcome,
+    PlantedFact,
     RecallScenario,
     build_recall_scenario,
     render_code,
@@ -2240,6 +2248,7 @@ async def run_live(
     decided = snapshot_decisions(strategy, recall_middleware)
     snapshot_prompt = serialize_history(agent, snapshot)
     file_facts = workspace.facts(scenario.file_facts) if workspace is not None else ()
+    seed_files = workspace.snapshot() if workspace is not None else None
 
     probes: list[ProbeOutcome] = []
     questions_done = 0
@@ -2263,6 +2272,9 @@ async def run_live(
                     session = AgentSession(session_id=snapshot_session_id)
                 experiment.restore_view(seed_view)
                 restore_state(session, snapshot, recall_middleware, strategy, decided)
+                # A probe allowed tools may edit the files; each repeat starts from the seed's.
+                if workspace is not None and seed_files is not None:
+                    workspace.restore(seed_files)
                 mark = len(recorder.calls)
                 response = await _send(
                     question,
@@ -2533,6 +2545,8 @@ def score_samples(
     Returns:
         One tuple of fact outcomes per probe repeat, in repeat order.
     """
+    if outcome.file_facts:
+        return _file_samples(outcome)
     if not outcome.probes:
         return (score_answer(outcome.answer, scenario.facts, outcome.snapshot_prompt),)
     samples: list[tuple[FactOutcome, ...]] = []
@@ -2546,6 +2560,46 @@ def score_samples(
             samples.append(
                 score_answer(chr(10).join(answers), scenario.facts, outcome.snapshot_prompt)
             )
+    return tuple(samples)
+
+
+#: A file holding no planted value has nothing to quote; a marker no answer contains.
+_NO_VALUE_MARKER: Final[str] = "[{file_name} holds no planted value]"
+
+
+def _file_samples(outcome: LiveOutcome) -> tuple[tuple[FactOutcome, ...], ...]:
+    """Score the file scenario's answers against the files as the seed left them.
+
+    The observed values rather than the script's, so a failed edit that left a file at an
+    earlier value is answered correctly by that value. A file holding no planted value can
+    never be recalled.
+    """
+    samples: list[tuple[FactOutcome, ...]] = []
+    for repeat in range(1, outcome.probe_repeats + 1):
+        scopes, answers = outcome.sample(repeat)
+        answer = chr(10).join(
+            text for scope, text in zip(scopes, answers, strict=False) if scope == FILES_SCOPE
+        )
+        if not answers:
+            continue
+        score = score_file_answer(answer, outcome.file_facts, outcome.snapshot_prompt)
+        samples.append(
+            tuple(
+                FactOutcome(
+                    fact=PlantedFact(
+                        marker=file.fact.current
+                        or _NO_VALUE_MARKER.format(file_name=file.fact.file_name),
+                        kind=FILE_FACT_KIND,
+                        turn=0,
+                        description=f"current value of {file.fact.file_name}",
+                        scope=FILES_SCOPE,
+                    ),
+                    survived=file.current_in_prompt,
+                    recalled=file.verdict is FileVerdict.CURRENT,
+                )
+                for file in score.outcomes
+            )
+        )
     return tuple(samples)
 
 
