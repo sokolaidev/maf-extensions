@@ -1054,7 +1054,7 @@ def test_source_reconciliation_requires_verified_evidence_and_comparison(
 
 
 @pytest.mark.parametrize("extra_component", [False, True])
-def test_reporter_reuses_issue_after_verified_recovery_and_recurrence(reporter, extra_component):
+def test_recurrence_creates_successor_after_verified_recovery(reporter, extra_component):
     client, current = reporter
     tracker.main()
     tracker.main()
@@ -1072,13 +1072,18 @@ def test_reporter_reuses_issue_after_verified_recovery_and_recurrence(reporter, 
     assert client.items[0]["state"] == "closed"
     tracker.main()
     assert len(client.calls) == 3
+    historical = copy.deepcopy(client.items[0])
     current["record"] = vulnerable_record(**replacement())
     current["observed"] = candidate(version="4", observedAt="2026-01-04T00:00:00Z")
     tracker.main()
     tracker.main()
-    assert len(client.items) == 1
-    assert client.items[0]["state"] == "open"
+    assert len(client.items) == 2
+    assert client.items[0] == historical
+    assert client.items[1]["state"] == "open"
+    assert "Earlier report: #1" in client.items[1]["body"]
     assert len(client.calls) == 4
+    assert client.calls[-1][1] == "POST"
+    assert not client.comments
 
 
 def test_unchanged_newer_observation_prevents_delayed_intermediate_scan(reporter):
