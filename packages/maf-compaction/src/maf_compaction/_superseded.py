@@ -270,6 +270,11 @@ def _edit_key(owner: _Owner) -> str | None:
     return json.dumps([half.value, message_id, slot, owner.content.call_id, digest])
 
 
+def _occurrence_of(key: str) -> str:
+    """An edit key without its source digest: the one occurrence it names."""
+    return json.dumps(json.loads(key)[:-1])
+
+
 class _EditHalf(StrEnum):
     RESULT = "result"
     ARGUMENTS = "arguments"
@@ -433,10 +438,15 @@ class SupersededResourceCompactionStrategy:
             recorded = self._accepted.get(key)
             if recorded is not None and counts[key] == 1 and not is_preserved(owner.message):
                 changed = self._replace(owner, recorded) or changed
+        # An accepted edit is final: editing its stand-in again would record a second step that
+        # replay over the originals, blocked by later reasoning, could not take.
+        edited = {_occurrence_of(key) for key in self._accepted}
         for owner, superseded_by in self._plan(messages):
             if positions[id(owner.message)] <= barrier:
                 continue
             key = _edit_key(owner)
+            if key is not None and _occurrence_of(key) in edited:
+                continue
             # Unrecorded, a later pass over stored originals would undo it under reasoning
             # produced on the shortened prefix.
             if (key is None or counts[key] != 1) and _reasoning_prefix_guard_on():

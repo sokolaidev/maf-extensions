@@ -814,3 +814,21 @@ async def test_an_edit_no_pass_could_put_back_is_not_made_while_reasoning_is_gua
     with _reasoning_prefix_yields_to_budget():
         assert await _strategy()(unguarded)
     assert _stale(unguarded, "r1", by="w1")
+
+
+async def test_an_accepted_edit_is_final_so_replay_rebuilds_the_last_prefix_sent() -> None:
+    strategy = _strategy()
+    history = [*_write("w1"), *_write("w2-longer-call-id")]
+    sent = deepcopy(history)
+    assert await strategy(sent)
+    for message in sent[2:4]:
+        message.additional_properties[EXCLUDED_KEY] = True
+    sent += _read("r9")
+    await strategy(sent)
+    last_sent = _arguments_of(sent, "w1")
+    stored = deepcopy(history)
+    for message in stored[2:4]:
+        message.additional_properties[EXCLUDED_KEY] = True
+    stored += [*_read("r9"), _reasoning("think")]
+    await strategy(stored)
+    assert _arguments_of(stored, "w1") == last_sent
