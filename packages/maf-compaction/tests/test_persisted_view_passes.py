@@ -706,6 +706,39 @@ async def test_a_pending_record_requests_bookkeeping_does_not_unbind_a_stored_vi
         assert strategy.has_saved_view, [r.getMessage() for r in caplog.records]
 
 
+def test_view_binding_distinguishes_merge_progress_from_policy_and_applied_merges() -> None:
+    from test_merge_coverage import _configured
+
+    strategy = _configured(merge_coverage_floor=0.7)
+    binding = strategy.persisted_view_binding("earlier", "current")
+    assert binding is not None
+    progress = strategy.session_state()
+    progress["searched_records"] = [["start", 1000, 2, "records", 2, True, None]]
+    progress["search_prompt"] = "prompt"
+    progress["record_input_fits"] = [["prompt", "record", 1000, True]]
+    progress["batch_resume"] = ["prompt", 1000, 4, "records", 2]
+    progress["pending_merges"] = [[2, "records", 1, "prompt", 1000]]
+    refused = {"transcript": "source text", "source_count": 2, "prompt": "prompt"}
+    progress["refused_merges"] = progress["split_merges"] = [refused]
+    progress["merge_coverage"].update(
+        current=0.75,
+        answers=[dict(sources="records", count=2, text="candidate", total=4, kept=3, guarded=True)],
+    )
+    progress["decisions"].update(
+        wait_since=3, anchor="last", quiet_through=4, declined_behind="old"
+    )
+    strategy.restore_session_state(progress)
+    assert strategy.persisted_view_binding("earlier", "current") == binding
+    assert strategy.session_state() == progress
+
+    reconfigured = _configured(merge_coverage_floor=0.6)
+    reconfigured.restore_session_state(progress)
+    assert reconfigured.persisted_view_binding("earlier", "current") != binding
+    progress["kept_records"] = [{"transcript": "source text", "source_count": 2, "text": "merged"}]
+    strategy.restore_session_state(progress)
+    assert strategy.persisted_view_binding("earlier", "current") != binding
+
+
 async def test_a_turn_whose_stack_was_evicted_keeps_its_handed_count() -> None:
     transcript = _transcript(14, 10, 6)
     store = InMemoryViewStore()
