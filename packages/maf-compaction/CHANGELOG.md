@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.22.1](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.22.0...maf-compaction-v0.22.1) (2026-11-29)
+
+
+### Fixes
+
+* **compaction:** resume persisted views after user folds and history rebuilds ([#3059](https://github.com/sokolaidev/maf-extensions/issues/3059)) ([a087a1b](https://github.com/sokolaidev/maf-extensions/commit/a087a1bff595a2d9e85a9783d6154a60bfde0445))
+
 ## [0.22.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.21.0...maf-compaction-v0.22.0) (2026-11-29)
 
 
