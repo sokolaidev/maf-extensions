@@ -26,10 +26,10 @@ from ._saved_view import _flags, _state  # pyright: ignore[reportPrivateUsage]
 from ._view_digest import canonical_json, json_digest
 
 #: Format of a serialized :class:`PersistedViewPart`; a part of another version is not read.
-VIEW_PART_VERSION: Final[int] = 1
+VIEW_PART_VERSION: Final[int] = 2
 _USER_ROLE: Final[str] = "user"
-#: A layout source: digest, accepted states, accepted flags, accepted link digests.
-_SOURCE_FIELDS: Final[int] = 4
+#: A layout source: digest, accepted states, accepted flags, accepted link digests, message id.
+_SOURCE_FIELDS: Final[int] = 5
 
 
 class ViewPart(StrEnum):
@@ -132,7 +132,7 @@ class InMemoryViewStore:
 def _parse_layout(layout: str) -> tuple[list[list[Any]], list[dict[str, Any]], int] | None:
     """A layout's sources, order and required count, or None for anything malformed.
 
-    Each source is ``[digest, accepted states, accepted flags, accepted link digests]``; each
+    Each source is ``[digest, accepted states, accepted flags, accepted link digests, id]``; each
     order entry is an ``insert`` mapping or a ``source`` index inside the sources.
     """
     try:
@@ -161,7 +161,8 @@ def _checked_layout(data: Any) -> tuple[list[list[Any]], list[dict[str, Any]], i
         if not (
             len(fields) == _SOURCE_FIELDS
             and isinstance(fields[0], str)
-            and all(isinstance(field, list) for field in fields[1:])
+            and all(isinstance(field, list) for field in fields[1:4])
+            and (fields[4] is None or isinstance(fields[4], str))
         ):
             return None
     for item in checked_order:
@@ -247,7 +248,7 @@ class PersistedViewPart:
             return MisfitReason.RANGE
         covered = messages[self.start : self.end]
         handed = Handed.take(covered)
-        for offset, (digest, accepted, flags, known_links) in enumerate(sources):
+        for offset, (digest, accepted, flags, known_links, _) in enumerate(sources):
             if handed.form(offset) != digest:
                 return MisfitReason.DIGEST
             properties = covered[offset].additional_properties
@@ -306,12 +307,8 @@ def source_turn_boundary(states: list[tuple[Any, ...]]) -> int:
     return 0
 
 
-def _covered_positions(insert: dict[str, Any], positions: dict[str, int]) -> list[int] | None:
-    """The source positions an inserted summary or note names as what it stands for.
-
-    Empty when it names none. None when it names a message the layout's order does not place
-    (``save_view`` leaves a replaced source out of the order): its side cannot be known.
-    """
+def _covered_ids(insert: dict[str, Any]) -> list[Any]:
+    """The ids an inserted summary or note names as what it stands for."""
     properties: Any = insert.get("additional_properties")
     if not isinstance(properties, dict):
         return []
@@ -321,10 +318,7 @@ def _covered_positions(insert: dict[str, Any], positions: dict[str, int]) -> lis
     ids: Any = cast(dict[str, Any], group).get(SUMMARY_OF_MESSAGE_IDS_KEY)
     if not isinstance(ids, list):
         return []
-    named = cast(list[Any], ids)
-    if not all(isinstance(mid, str) and mid in positions for mid in named):
-        return None
-    return [positions[mid] for mid in named]
+    return cast(list[Any], ids)
 
 
 def split_saved_layout(layout: str, boundary: int) -> tuple[str, str] | None:
@@ -339,7 +333,7 @@ def split_saved_layout(layout: str, boundary: int) -> tuple[str, str] | None:
 
     Returns None for a malformed layout, a boundary outside it, an insert that stands for
     sources on both sides of the boundary, which neither part can hold alone, or one that names
-    a source the order does not place, whose side cannot be known.
+    a source whose side cannot be determined.
     """
     parsed = _parse_layout(layout)
     if parsed is None:
@@ -368,40 +362,55 @@ def _split_checked(
     sources, order, required = parsed
     if not 0 <= boundary <= len(sources):
         return None
-    positions = {
-        str(entry["id"]): int(entry["source"])
-        for entry in order
-        if "source" in entry and isinstance(entry.get("id"), str)
-    }
-    earlier_order: list[dict[str, Any]] = []
-    current_order: list[dict[str, Any]] = []
-    in_current = False
+    sides: dict[str, bool | None] = {}
+    for position, source in enumerate(sources):
+        mid = source[4]
+        if mid is not None:
+            sides[mid] = position >= boundary if mid not in sides else None
+
+    # Unlinked inserts follow the preceding source. A fold precedes the summaries it covers,
+    # so resolve their links from the end of the view back towards the fold.
+    current_side: list[bool] = []
+    ambiguous: set[str] = set()
+    after_cut = False
     for entry in order:
         if "source" in entry:
-            in_current = int(entry["source"]) >= boundary
-            if in_current:
-                current_order.append({**entry, "source": int(entry["source"]) - boundary})
-            else:
-                earlier_order.append(entry)
+            after_cut = entry["source"] >= boundary
+        elif isinstance(mid := entry["insert"].get("message_id"), str):
+            if mid in sides:
+                ambiguous.add(mid)
+            sides[mid] = None
+        current_side.append(after_cut)
+    for index in reversed(range(len(order))):
+        insert = order[index].get("insert")
+        if insert is None:
             continue
-        covered = _covered_positions(entry["insert"], positions)
-        if covered is None:
-            return None
-        if covered:
-            sides = {position >= boundary for position in covered}
-            if len(sides) > 1:
+        named = _covered_ids(insert)
+        if named:
+            if not all(isinstance(mid, str) for mid in named):
                 return None
-            (current_order if sides.pop() else earlier_order).append(entry)
-        else:
-            (current_order if in_current else earlier_order).append(entry)
+            side = sides.get(named[0])
+            if side is None or any(sides.get(mid) != side for mid in named):
+                return None
+            current_side[index] = side
+        mid = insert.get("message_id")
+        if isinstance(mid, str) and mid not in ambiguous:
+            sides[mid] = current_side[index]
+
+    split = current_side.index(True) if True in current_side else len(order)
+    if not all(current_side[split:]):
+        return None  # Joining the parts must reproduce the original order.
     earlier = {
         "sources": sources[:boundary],
-        "order": earlier_order,
+        "order": order[:split],
         "required": min(required, boundary),
     }
     current = {
         "sources": sources[boundary:],
-        "order": current_order,
+        "order": [
+            {**entry, "source": entry["source"] - boundary} if "source" in entry else entry
+            for entry in order[split:]
+        ],
         "required": max(required - boundary, 0),
     }
     return earlier, current

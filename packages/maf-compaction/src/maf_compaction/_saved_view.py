@@ -52,7 +52,7 @@ from ._usersummary import PRESERVE_REASON as USER_PRESERVE_REASON
 from ._view_digest import canonical_json, content_digest, json_digest
 
 _EXCLUSIONS = (EXCLUDED_KEY, EXCLUDE_REASON_KEY)
-_VERSION = 5
+_VERSION = 6
 _LINKS = (SUMMARIZED_BY_SUMMARY_ID_KEY, SUMMARY_OF_GROUP_IDS_KEY, SUMMARY_OF_MESSAGE_IDS_KEY)
 _OWN_EXCLUSIONS = {
     ECHO_EXCLUDE_REASON,
@@ -198,6 +198,7 @@ def _layout_data(carried: CarriedView) -> dict[str, Any] | None:
                     sorted({_state(s) for s in accepted}),
                     sorted(flags, key=canonical_json),
                     sorted({json_digest(value) for value in known_links}),
+                    member.message_id if member is not None else carried.source_ids[i],
                 ]
             )
         previous = -1
@@ -212,9 +213,7 @@ def _layout_data(carried: CarriedView) -> dict[str, Any] | None:
                 if position <= previous:
                     return None
                 previous = position
-                order.append(
-                    {"source": position, "id": message.message_id, "overlay": _overlay(message)}
-                )
+                order.append({"source": position, "overlay": _overlay(message)})
         return {"sources": sources, "order": order, "required": required}
     except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
         return None
@@ -328,7 +327,6 @@ def _match(
     inserted: dict[int, Message] = {}
     by_digest: defaultdict[str, list[int]] = defaultdict(list)
     source_slots: dict[int, int] = {}
-    source_ids: dict[int, str | None] = {}
     for index, entry in enumerate(order):
         if "insert" in entry:
             message = Message.from_dict(entry["insert"])
@@ -343,7 +341,6 @@ def _match(
             by_digest[digest].append(index)
         else:
             source_slots[entry["source"]] = index
-            source_ids[entry["source"]] = entry.get("id")
     matched: list[int] = []
     consumed = 0
     from_store: dict[int, int] = {}
@@ -356,7 +353,7 @@ def _match(
             _declined(DeclineReason.UNREADABLE, at=index, message=message)
             return None
         if position < len(sources) and digest == sources[position][0]:
-            _, accepted, flags, known_links = sources[position]
+            _, accepted, flags, known_links, source_id = sources[position]
             props = message.additional_properties
             reason = (
                 DeclineReason.STATE
@@ -375,7 +372,16 @@ def _match(
                     at=index,
                     position=position,
                     message=message,
-                    layout_id=source_ids.get(position),
+                    layout_id=source_id,
+                )
+                return None
+            if (message.message_id or source_id) and numbered[index].message_id != source_id:
+                _declined(
+                    DeclineReason.SOURCE_ID,
+                    at=index,
+                    position=position,
+                    message=numbered[index],
+                    layout_id=source_id,
                 )
                 return None
             matched.append(index)
@@ -425,7 +431,7 @@ def _match(
             at=at,
             position=position,
             message=messages[at] if at < len(messages) else None,
-            layout_id=source_ids.get(position),
+            layout_id=sources[position][4] if position < len(sources) else None,
             detail=f"matched={len(matched)} required={layout['required']} sources={len(sources)}",
         )
         return None
@@ -469,16 +475,7 @@ def _match(
         elif entry["source"] < len(matched):
             at = matched[cast(int, entry["source"])]
             source = messages[at]
-            if (source.message_id or entry["id"]) and numbered[at].message_id != entry["id"]:
-                _declined(
-                    DeclineReason.SOURCE_ID,
-                    at=at,
-                    position=cast(int, entry["source"]),
-                    message=numbered[at],
-                    layout_id=entry["id"],
-                )
-                return None
-            kept = _standing(source, entry["id"] or numbered[at].message_id, entry["overlay"])
+            kept = _standing(source, numbered[at].message_id, entry["overlay"])
             paired.append((kept, source, at))
             rebuilt.append(kept)
     return rebuilt, paired, consumed, assigned

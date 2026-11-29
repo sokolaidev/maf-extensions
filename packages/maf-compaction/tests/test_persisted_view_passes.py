@@ -12,7 +12,7 @@ from typing import Any, cast
 import pytest
 from agent_framework import AgentSession, Content, Message
 from agent_framework._compaction import apply_compaction, project_included_messages
-from test_call_carryover import _budget, _Composed, _Rebuilding, _registry, _transcript
+from test_call_carryover import _answer, _budget, _Composed, _Rebuilding, _registry, _transcript
 
 from maf_compaction import (
     CompactionBudgetExceeded,
@@ -1011,6 +1011,91 @@ async def test_a_rewrite_on_an_earlier_call_of_the_run_is_recorded_as_first_hand
         assert _modes(caplog)[0] == "persisted view restored", _modes(caplog)
     else:
         assert _modes(caplog)[0] != "persisted view restored", _modes(caplog)
+
+
+async def test_a_fold_is_written_at_both_cuts_and_resumes_on_the_next_turn(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from test_user_summary_replay import Client, history, strategy, visible
+
+    users = strategy(Client(), "fold")
+    stored = history()
+    compacted = copy.deepcopy(stored)
+    assert await users(compacted)
+    growth = [Message("user", ["g" * 4_000], message_id=f"g{i}") for i in range(3)]
+    stored.extend(copy.deepcopy(growth))
+    compacted.extend(growth)
+    assert await users(compacted)
+    assert await users.fold_if_smaller(compacted) == "folded"
+
+    store = _CountingStore()
+    registry = _registry(100_000, [], view_store=store)
+    session = AgentSession(session_id="fold")
+    with registry.activate(session) as stack:
+        cast(_Composed, stack.strategy).user_turns.restore_session_state(users.session_state())
+    first = copy.deepcopy(stored)
+    await _run_pass(registry, session, first)
+    assert visible(first) == visible(compacted)
+    assert store.writes[ViewPart.CURRENT] == 1
+    await _run_pass(registry, session, [*copy.deepcopy(stored), *_answer(1)])
+    assert store.writes[ViewPart.CURRENT] == 2
+    await registry._end_turn(session.session_id)
+    stored.append(Message("user", ["Next question."], message_id="next"))
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _run_pass(_registry(100_000, [], view_store=store), session, stored)
+    assert _modes(caplog) == ["persisted view restored"]
+    assert store.writes[ViewPart.CURRENT] == 3
+
+
+@pytest.mark.parametrize("edit_stored", [False, True])
+async def test_a_rebuilt_history_matches_its_handed_form_across_calls_and_turns(
+    caplog: pytest.LogCaptureFixture, edit_stored: bool
+) -> None:
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = _CountingStore()
+    session = AgentSession(session_id="rebuilt")
+    registry = _registry(budget, [], view_store=store)
+
+    def collapse(messages: list[Message]) -> None:
+        messages[3].contents[0].text = (
+            "Same visible rewrite."
+            if edit_stored
+            else f"Collapsed on call of length {len(messages)}."
+        )
+
+    await _host_run_pass(registry, session, copy.deepcopy(transcript), collapse, noted=True)
+    assert store.writes[ViewPart.CURRENT] == 1
+    if edit_stored:
+        transcript[3].contents[0].text = "Changed in storage."
+    transcript.extend(_answer(1))
+    rebuilt = copy.deepcopy(transcript)
+    source = rebuilt[3]
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _host_run_pass(registry, session, rebuilt, collapse, noted=True)
+    if edit_stored:
+        assert _modes(caplog) == ["full (carried view declined)"]
+        assert store.writes[ViewPart.CURRENT] == 1
+        return
+    assert _modes(caplog) == ["carried view restored"]
+    standing = next(message for message in rebuilt if message.message_id == source.message_id)
+    assert standing.contents[0] is source.contents[0]
+    assert store.writes[ViewPart.CURRENT] == 2
+    transcript.extend(_answer(2))
+    await _host_run_pass(registry, session, copy.deepcopy(transcript), collapse, noted=True)
+    assert store.writes[ViewPart.CURRENT] == 3
+    await registry._end_turn(session.session_id)
+    caplog.clear()
+    transcript.append(Message("user", ["Next question."], message_id="next"))
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _host_run_pass(
+            _registry(budget, [], view_store=store),
+            session,
+            copy.deepcopy(transcript),
+            collapse,
+            noted=True,
+        )
+    assert _modes(caplog) == ["persisted view restored"]
 
 
 async def test_without_a_handed_form_block_the_handed_list_takes_no_second_digest() -> None:

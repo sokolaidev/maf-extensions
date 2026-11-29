@@ -19,7 +19,7 @@ the session's decisions; losing either form of the cache costs one full replay.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from copy import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, cast
@@ -266,6 +266,8 @@ class CarriedView:
         self.states: list[tuple[Any, ...]] = []
         self.links: list[Any] = []
         self.standing: list[Message | None] = []
+        # A summary can still name a source that has disappeared from the view.
+        self.source_ids: list[str | None] = []
         # A handed message the pass replaced is not in the view, so nothing shows what a host
         # does to it afterwards. The state the pass left it in is kept to tell the two apart.
         self.replaced: dict[int, tuple[Any, ...]] = {}
@@ -277,8 +279,9 @@ class CarriedView:
             self.states.extend(continuing.states)
             self.links.extend(continuing.links)
             self.replaced.update(continuing.replaced)
-            for standing in continuing.standing:
+            for standing, mid in zip(continuing.standing, continuing.source_ids, strict=True):
                 self.standing.append(self._member(standing, by_contents))
+                self.source_ids.append(standing.message_id if standing is not None else mid)
             start = len(continuing.view)
         for index in range(start, len(handed.messages)):
             message = handed.messages[index]
@@ -292,6 +295,7 @@ class CarriedView:
             self.states.append(handed.states[index])
             self.links.append(handed.links[index])
             self.standing.append(self._member(handed.stood[index], by_contents))
+            self.source_ids.append(handed.stood[index].message_id)
         self._inserted = self._members.difference(id(m) for m in self.standing if m is not None)
         self._completed = [self._member_state(message) for message in self.view]
 
@@ -370,41 +374,54 @@ class CarriedView:
         position = 0
         tail_start = len(messages)
         paired: list[tuple[Message, Message, int]] = []
+        refresh: set[int] = set()
         portable = self.portable
         for index, message in enumerate(messages):
-            if position < stored and _same_contents(message.contents, self.contents[position]):
-                if not self._unchanged(position, current.states[index]):
-                    return self._departed(
-                        f"stored message {position} of {stored} changed between calls"
-                    )
-                standing = self.standing[position]
-                if self.forms[position] != current.form(index):
-                    if standing is None or (_annotation(standing) or {}).get(
-                        SUMMARIZED_BY_SUMMARY_ID_KEY
-                    ):
-                        return self._departed(f"summary source {position} changed between calls")
-                    # A shared edit can still be visible in this live view. A later turn
-                    # must rebuild decisions whose sources no longer match the original pass.
-                    portable = False
-                if standing is not None:
-                    # A copy kept under an earlier list shows nothing a host wrote into this one.
-                    if not _same_contents(message.contents, standing.contents):
-                        return self._departed(
-                            f"stored message {position} of {stored} was rewritten after it was kept"
-                        )
-                    paired.append((standing, message, index))
-                position += 1
-            elif position == stored:
+            if position == stored:
                 tail_start = index
                 break
-            elif id(message) in members:
-                # The host kept something the pass inserted, and the view already holds it.
-                continue
-            else:
+            same_form = (
+                self.portable
+                and current.forms is not None
+                and current.forms[index] is not None
+                and current.forms[index] == self.forms[position]
+                and current.digests[index] is not None
+            )
+            if not same_form and not _same_contents(message.contents, self.contents[position]):
+                if id(message) in members:
+                    # The host kept something the pass inserted, and the view already holds it.
+                    continue
                 return self._departed(f"the list departs at stored message {position} of {stored}")
+            if not self._unchanged(position, current.states[index]):
+                return self._departed(
+                    f"stored message {position} of {stored} changed between calls"
+                )
+            standing = self.standing[position]
+            if self.forms[position] != current.form(index):
+                if current.forms is not None and any(
+                    new is not old
+                    for new, old in zip(message.contents, self.contents[position], strict=True)
+                ):
+                    return self._departed(f"rebuilt source {position} changed between calls")
+                if standing is None or (_annotation(standing) or {}).get(
+                    SUMMARIZED_BY_SUMMARY_ID_KEY
+                ):
+                    return self._departed(f"summary source {position} changed between calls")
+                # A shared edit can still be visible in this live view. A later turn
+                # must rebuild decisions whose sources no longer match the original pass.
+                portable = False
+            if standing is not None:
+                if same_form and message.contents is not standing.contents:
+                    refresh.add(index)
+                elif not _same_contents(message.contents, standing.contents):
+                    return self._departed(
+                        f"stored message {position} of {stored} was rewritten after it was kept"
+                    )
+                paired.append((standing, message, index))
+            position += 1
         if position < stored:
             return self._departed(f"{position} of the last call's {stored} messages were handed")
-        resumed = apply_view(self.view, messages, current, paired, tail_start)
+        resumed = apply_view(self.view, messages, current, paired, tail_start, refresh=refresh)
         if resumed is not None:
             current.portable = portable
         return resumed
@@ -422,6 +439,7 @@ def apply_view(
     tail_start: int,
     *,
     omitted: Iterable[int] = (),
+    refresh: Collection[int] = (),
 ) -> Resumed | None:
     """Commit a matched prefix, respecting this call's attribution, token counts and tail IDs."""
     excluded = {index for kept, _, index in paired if kept.additional_properties.get(EXCLUDED_KEY)}
@@ -429,23 +447,31 @@ def apply_view(
     if not _removals_fit(view, current.messages, excluded):
         return None
     tail = messages[tail_start:]
-    handed_now = {
-        id(standing): message
-        for standing, message, index in paired
-        if standing is not message
-        and current.states[index] == _host_state(standing)
-        and current.links[index] == _links(standing)
-    }
-    resumed = [handed_now.get(id(message), message) for message in view]
+    replacements: dict[int, Message] = {}
+    stands_for: dict[int, Message] = {}
     before = _sent(messages)
     for standing, message, index in paired:
         if standing is message:
             continue
-        if id(standing) in handed_now:
+        if current.states[index] == _host_state(standing) and current.links[index] == _links(
+            standing
+        ):
             # A positional id is this list's own; the view's is the one its notes refer to.
             message.message_id = standing.message_id
+            replacements[id(standing)] = message
             continue
+        if index in refresh:
+            # Keep the compaction annotations on this call's rewritten contents.
+            fresh = copy(standing)
+            fresh.contents = message.contents
+            fresh.additional_properties = dict(standing.additional_properties)
+            if (group := _annotation(standing)) is not None:
+                fresh.additional_properties[GROUP_ANNOTATION_KEY] = dict(group)
+            _drop_token_count(fresh)
+            replacements[id(standing)] = fresh
+            standing = fresh
         current.stood[index] = standing
+        stands_for[id(standing)] = message
         if _ATTRIBUTION_KEY in message.additional_properties:
             standing.additional_properties[_ATTRIBUTION_KEY] = message.additional_properties[
                 _ATTRIBUTION_KEY
@@ -455,13 +481,13 @@ def apply_view(
         # A count the host dropped is one it wants taken again.
         if _token_count(message) is None:
             _drop_token_count(standing)
+    resumed = [replacements.get(id(message), message) for message in view]
     taken = {message.message_id for message in resumed if message.message_id}
     for message in tail:
         # This list's positional ids were assigned without the view's, so they can collide.
         if message.message_id in taken and not durable_message_id(message.message_id):
             message.message_id = None
     messages[:] = [*resumed, *tail]
-    stands_for = {id(standing): message for standing, message, _ in paired}
     return Resumed(restored=True, changed=_sent(messages, stands_for) != before)
 
 

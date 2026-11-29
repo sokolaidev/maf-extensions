@@ -8,7 +8,7 @@ import pytest
 from agent_framework import Content, Message
 from agent_framework._compaction import GROUP_ANNOTATION_KEY, SUMMARY_OF_MESSAGE_IDS_KEY
 
-from maf_compaction._carryover import Handed
+from maf_compaction._carryover import CarriedView, Handed
 from maf_compaction._persisted_view import (
     VIEW_PART_VERSION,
     InMemoryViewStore,
@@ -17,10 +17,11 @@ from maf_compaction._persisted_view import (
     ViewKey,
     ViewPart,
     ViewWriteConflict,
+    join_layouts,
     split_saved_layout,
     turn_boundary,
 )
-from maf_compaction._saved_view import _flags, _state
+from maf_compaction._saved_view import _flags, _state, save_view
 from maf_compaction._view_digest import canonical_json, json_digest
 
 pytestmark = pytest.mark.anyio
@@ -44,6 +45,7 @@ def _layout(messages: list[Message], order: list[dict], required: int = 0) -> st
             [_state(handed.states[i])],
             [list(_flags(m.additional_properties))],
             [json_digest(handed.links[i])],
+            m.message_id,
         ]
         for i, m in enumerate(messages)
     ]
@@ -59,6 +61,7 @@ def test_a_part_round_trips_and_refuses_another_version() -> None:
     part = _part(_history(), 2, 4)
 
     assert PersistedViewPart.from_dict(json.loads(json.dumps(part.to_dict()))) == part
+    assert PersistedViewPart.from_dict({**part.to_dict(), "version": VIEW_PART_VERSION - 1}) is None
     assert PersistedViewPart.from_dict({**part.to_dict(), "version": VIEW_PART_VERSION + 1}) is None
     assert PersistedViewPart.from_dict({**part.to_dict(), "layout": "{not json"}) is None
 
@@ -134,9 +137,10 @@ async def test_a_stale_writer_is_refused_and_parts_are_kept_apart() -> None:
     [
         '{"sources": null, "order": [], "required": 0}',
         '{"sources": [[]], "order": [], "required": 0}',
-        '{"sources": [["d", [], [], []]], "order": [{"source": 3}], "required": 0}',
+        '{"sources": [["d", [], [], [], null]], "order": [{"source": 3}], "required": 0}',
+        '{"sources": [["d", [], [], [], {}]], "order": [], "required": 0}',
         '{"sources": [], "order": [7], "required": 0}',
-        '{"sources": [["d", [], [], []]], "order": [{"insert": {}, "source": "bad"}], "required": 0}',
+        '{"sources": [["d", [], [], [], null]], "order": [{"insert": {}, "source": "bad"}], "required": 0}',
         '{"sources": [], "order": [{}], "required": 0}',
         '{"sources": [], "order": [], "required": -1}',
         "[]",
@@ -173,7 +177,7 @@ def _summary(*ids: str) -> dict:
 
 def test_a_summary_inserted_before_its_sources_goes_with_the_part_holding_them() -> None:
     messages = _history()
-    sources = [{"source": i, "id": m.message_id} for i, m in enumerate(messages)]
+    sources = [{"source": i} for i in range(len(messages))]
     order = [sources[0], sources[1], {"insert": _summary("u2", "a2")}, sources[2], sources[3]]
 
     earlier, current = split_saved_layout(_layout(messages, order), 2) or ("", "")
@@ -184,19 +188,60 @@ def test_a_summary_inserted_before_its_sources_goes_with_the_part_holding_them()
 
 def test_a_summary_standing_for_sources_on_both_sides_is_refused() -> None:
     messages = _history()
-    sources = [{"source": i, "id": m.message_id} for i, m in enumerate(messages)]
+    sources = [{"source": i} for i in range(len(messages))]
     order = [sources[0], {"insert": _summary("a1", "u2")}, *sources[1:]]
 
     assert split_saved_layout(_layout(messages, order), 2) is None
 
 
-@pytest.mark.parametrize("named", [("a2",), ("u2", "a2")])
-def test_a_summary_naming_a_source_the_order_leaves_out_is_refused(named: tuple[str, ...]) -> None:
+@pytest.mark.parametrize("named", [("unknown",), ("u2", "unknown")])
+def test_a_summary_naming_an_unknown_source_is_refused(named: tuple[str, ...]) -> None:
     messages = _history()
-    sources = [{"source": i, "id": m.message_id} for i, m in enumerate(messages)]
+    sources = [{"source": i} for i in range(len(messages))]
     order = [*sources[:3], {"insert": _summary(*named)}]
 
     assert split_saved_layout(_layout(messages, order), 2) is None
+
+
+@pytest.mark.parametrize("cut", [0, 1, 2])
+def test_a_summary_follows_its_omitted_sources(cut: int) -> None:
+    from maf_compaction._usersummary import UserTurnAnchoredSummarizationCompactionStrategy
+
+    sources = [
+        Message("user", ["first"], message_id="msg_0"),
+        Message("user", ["second"], message_id="msg_1"),
+    ]
+    summary = UserTurnAnchoredSummarizationCompactionStrategy._summary_message(
+        sources, [{"group_id": "g0"}, {"group_id": "g1"}], "summary", summary_id="s"
+    )
+    saved = save_view(CarriedView(Handed.take(sources), [summary]), {})
+    assert saved is not None
+
+    parts = split_saved_layout(saved["layout"], cut)
+    if cut == 1:
+        assert parts is None
+    else:
+        assert parts is not None
+        earlier, current = parts
+        assert json.loads(current if cut == 0 else earlier)["order"] == [
+            {"insert": summary.to_dict()}
+        ]
+        assert join_layouts(*parts) == saved["layout"]
+
+
+def test_a_fold_cannot_span_the_cut_through_its_superseded_summaries() -> None:
+    earlier = {**_summary("u1"), "message_id": "summary-1"}
+    later = {**_summary("u2"), "message_id": "summary-2"}
+    order = [
+        {"insert": _summary("summary-1", "summary-2")},
+        {"insert": earlier},
+        {"source": 0},
+        {"source": 1},
+        {"insert": later},
+        {"source": 2},
+        {"source": 3},
+    ]
+    assert split_saved_layout(_layout(_history(), order), 2) is None
 
 
 async def test_a_reader_cannot_delete_a_view_published_after_it_read() -> None:
