@@ -177,7 +177,7 @@ def test_recovery_job_requires_full_default_branch_success_and_read_only_actions
     assert job["if"] == (
         "success() && needs.select.outputs.scan == 'true' && "
         "github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && "
-        "(github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.profile == 'all'))"
+        "github.event_name == 'workflow_dispatch' && inputs.profile == 'all'"
     )
     assert job["permissions"] == {"contents": "read", "actions": "read", "issues": "write"}
     assert job["steps"][0]["with"]["persist-credentials"] is False

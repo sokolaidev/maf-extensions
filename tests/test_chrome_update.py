@@ -533,7 +533,6 @@ def test_workflow_qualifies_and_retains_before_minting_write_identity():
     workflow = yaml.safe_load(
         (ROOT / ".github/workflows/chrome-image-update.yml").read_text("utf-8")
     )
-    assert workflow[True]["schedule"] == [{"cron": "30 4 * * *"}]
     job = workflow["jobs"]["update"]
     assert job["permissions"] == {
         "contents": "read",
@@ -586,7 +585,6 @@ def test_workflow_qualifies_and_retains_before_minting_write_identity():
     assert next(i for i, step in enumerate(steps) if step.get("id") == "retain") < app
     assert "inputs.deliver" in steps[app]["if"]
     assert "github.event_name == 'workflow_dispatch'" in steps[app]["if"]
-    assert "github.event_name == 'schedule'" in steps[app]["if"]
     assert "github.event_name == 'workflow_run'" in steps[app]["if"]
     assert "steps.authorize.outputs.deliver == 'true'" in steps[app]["if"]
     authorize = next(i for i, step in enumerate(steps) if step.get("id") == "authorize")

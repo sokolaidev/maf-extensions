@@ -643,23 +643,32 @@ def test_workflow_always_reports_selection_and_checks():
     triggers = workflow.get("on", workflow.get(True))
     assert "pull_request" in triggers
     assert "push" not in triggers
-    assert "schedule" in triggers and "workflow_dispatch" in triggers
+    assert triggers["workflow_run"] == {
+        "workflows": ["Daily image schedule"],
+        "types": ["completed"],
+        "branches": ["main"],
+    }
+    assert "workflow_dispatch" in triggers
     assert "github.event_name" in workflow["concurrency"]["group"]
     jobs = workflow["jobs"]
     selector = jobs["select"]
-    assert "if" not in selector
+    assert "workflow_run.head_repository.full_name == github.repository" in selector["if"]
+    assert ".github/workflows/daily-image-schedule.yml" in selector["if"]
     assert selector["steps"][0]["with"]["fetch-depth"] == 0
     selection = next(step for step in selector["steps"] if step.get("id") == "select")
     assert selection["env"]["BASE_SHA"] == (
         "${{ github.event.pull_request.base.sha || github.event.before }}"
     )
-    assert selection["run"] == "python3 scripts/select_image_security.py"
+    assert selection["env"]["SELECTION_EVENT"] == (
+        "${{ github.event_name == 'workflow_run' && 'schedule' || github.event_name }}"
+    )
+    assert selection["run"] == 'python3 scripts/select_image_security.py --event "$SELECTION_EVENT"'
     assert jobs["scan"]["needs"] == ["select", "python-packages"]
     assert "needs.select.outputs.scan == 'true'" in jobs["scan"]["if"]
     assert "needs.python-packages.result == 'success'" in jobs["scan"]["if"]
     assert jobs["check"]["needs"] == ["select", "python-packages", "scan"]
     assert jobs["check"]["if"] == "always()"
-    assert "event=schedule" in (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "event=workflow_run" in (ROOT / "README.md").read_text(encoding="utf-8")
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Production Bash check runs on Linux")

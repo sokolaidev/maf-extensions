@@ -319,7 +319,7 @@ def newer_profiles(client: GitHub, run: dict[str, Any], observed_at: dict[str, s
             other["id"] == run["id"]
             or other.get("head_repository", {}).get("full_name") != REPOSITORY
             or other.get("head_branch") != "main"
-            or other.get("event") not in {"schedule", "workflow_dispatch"}
+            or other.get("event") not in {"schedule", "workflow_dispatch", "workflow_run"}
             or other.get("path") != ".github/workflows/image-security.yml"
             or other.get("status") != "completed"
             or timestamp(other["updated_at"]) < min(timestamp(at) for at in observed_at.values())
