@@ -13,6 +13,7 @@ import zipfile
 from collections import Counter
 from collections.abc import Collection
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import IO, Any
 
 import image_security_issue as image_issue
@@ -37,9 +38,11 @@ DOCUMENTS = {
     "build.json",
     "assessment.json",
     "grype.json",
+    "scan-order.json",
 }
 REBUILD = {"rebuild-required", "source-pin-sufficient", "override-already-sufficient"}
 MAX_ARTIFACT = 150 * 1024**2
+SCAN_ORDER_ARTIFACT = "image-security-scan-order"
 
 
 def artifact_names(kind: str, run_id: str, attempt: str, available: Collection[str]) -> list[str]:
@@ -189,6 +192,112 @@ def scan_rows(values: dict, run_id: str, attempt: str) -> list[dict]:
     return rows
 
 
+def scan_observation(values: dict, run_id: str, attempt: str) -> tuple[str, int, int]:
+    """Order validated scan assessments consistently across workflow attempts."""
+    collected = datetime.fromisoformat(values["assessment.json"]["assessedAt"])
+    if collected.tzinfo is None:
+        raise ValueError("Scan ordering requires a timezone-aware observation")
+    return collected.astimezone(UTC).isoformat(), int(run_id), int(attempt)
+
+
+def retained_scan_order(repo: str) -> dict[str, tuple[str, int, int]]:
+    """Read the newest cumulative checkpoint from the trusted scan reporter."""
+    pages = json.loads(
+        gh(
+            f"repos/{repo}/actions/artifacts?name={SCAN_ORDER_ARTIFACT}&per_page=100",
+            "--paginate",
+            "--slurp",
+        )
+    )
+    artifacts = sorted(
+        (item for page in pages for item in page["artifacts"] if not item["expired"]),
+        key=lambda item: (item["created_at"], item["id"]),
+        reverse=True,
+    )
+    for artifact in artifacts:
+        if artifact["name"] != SCAN_ORDER_ARTIFACT:
+            continue
+        producer = artifact.get("workflow_run", {}).get("id")
+        if producer is None:
+            continue
+        source = json.loads(gh(f"repos/{repo}/actions/runs/{int(producer)}"))
+        if (
+            source["head_branch"] != "main"
+            or source["head_repository"]["full_name"] != repo
+            or source["event"] not in {"schedule", "workflow_dispatch", "workflow_run"}
+            or source["path"] != f".github/workflows/{WORKFLOWS['scan']}"
+        ):
+            continue
+        if artifact["size_in_bytes"] > 1024 * 1024:
+            raise ValueError("Scan ordering checkpoint exceeds size limit")
+        with tempfile.TemporaryFile() as raw:
+            subprocess.run(
+                ["gh", "api", f"repos/{repo}/actions/artifacts/{int(artifact['id'])}/zip"],
+                stdout=raw,
+                check=True,
+            )
+            if raw.seek(0, os.SEEK_END) > 1024 * 1024:
+                raise ValueError("Scan ordering checkpoint exceeds size limit")
+            checkpoint = documents(raw)["scan-order.json"]
+        if (
+            not isinstance(checkpoint, dict)
+            or checkpoint.get("schemaVersion") != 1
+            or checkpoint.get("repository") != repo
+            or checkpoint.get("runId") != producer
+            or type(checkpoint.get("runAttempt")) is not int
+            or not 1 <= checkpoint["runAttempt"] <= source["run_attempt"]
+            or not isinstance(checkpoint.get("observations"), dict)
+        ):
+            raise ValueError("Invalid scan ordering checkpoint identity")
+        result = {}
+        for profile, observation in checkpoint["observations"].items():
+            if (
+                not re.fullmatch(r"[a-z0-9-]+", profile)
+                or not isinstance(observation, list)
+                or len(observation) != 3
+                or not isinstance(observation[0], str)
+                or any(type(value) is not int or value < 1 for value in observation[1:])
+            ):
+                raise ValueError("Invalid scan ordering checkpoint observation")
+            result[profile] = scan_observation(
+                {"assessment.json": {"assessedAt": observation[0]}},
+                str(observation[1]),
+                str(observation[2]),
+            )
+        return result
+    return {}
+
+
+def retain_scan_order(
+    repo: str, values: dict, run_id: str, attempt: str, output: Path
+) -> dict[str, tuple[str, int, int]]:
+    """Checkpoint clean and vulnerable scans before notification; equal observations may retry."""
+    observations = retained_scan_order(repo)
+    for profile, evidence in values.items():
+        if evidence.get("assessment.json", {}).get("outcome") not in {"clean", "vulnerable"}:
+            continue
+        scan_rows(evidence, run_id, attempt)
+        if not re.fullmatch(r"[a-z0-9-]+", profile) or evidence["build.json"]["profile"] != profile:
+            raise ValueError("Retained findings belong to another profile")
+        observed = scan_observation(evidence, run_id, attempt)
+        observations[profile] = max(observations.get(profile, observed), observed)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "repository": repo,
+                "runId": int(run_id),
+                "runAttempt": int(attempt),
+                "observations": observations,
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    return observations
+
+
 def pending(values: dict, kind: str) -> list[dict]:
     """A delivered partial proposal covers only its update decisions."""
     publication = values.get("publication.json", {})
@@ -305,7 +414,16 @@ def retire_linked(endpoint: str, tracker: dict, profile: str, issues: list[dict]
             gh(f"{endpoint}/{previous['number']}", "--method", "PATCH", body=retired)
 
 
-def notify(kind: str, run: dict, values: dict, repo: str, run_id: str, attempt: str) -> None:
+def notify(
+    kind: str,
+    run: dict,
+    values: dict,
+    repo: str,
+    run_id: str,
+    attempt: str,
+    *,
+    scan_order: dict[str, tuple[str, int, int]] | None = None,
+) -> None:
     """Deduplicate notifications without treating source delivery as published recovery."""
     rows = (
         [row for data in values.values() for row in scan_rows(data, run_id, attempt)]
@@ -356,25 +474,36 @@ def notify(kind: str, run: dict, values: dict, repo: str, run_id: str, attempt: 
         print("No retained findings require a new maintainer notification.")
         return
     endpoint = f"repos/{repo}/issues"
-    pages = json.loads(
-        gh(f"{endpoint}?state=all&sort=created&direction=asc&per_page=100", "--paginate", "--slurp")
-    )
-    issues = [issue for page in pages for issue in page]
     run_url = f"https://github.com/{repo}/actions/runs/{run_id}/attempts/{attempt}"
     for profile, findings in sorted(grouped.items()):
         if not re.fullmatch(r"[a-z0-9-]+", profile):
             raise ValueError("Invalid image profile")
         marker = f"<!-- image-remediation-attention:{profile} -->"
         lane = f"<!-- image-remediation-workflow:{kind} -->"
+        pages = json.loads(
+            gh(
+                f"{endpoint}?state=all&sort=created&direction=asc&per_page=100",
+                "--paginate",
+                "--slurp",
+            )
+        )
+        issues = [issue for page in pages for issue in page]
         tracker = image_issue.select(issues, profile)
         observation = None
         if kind == "scan":
-            collected = datetime.fromisoformat(values[profile]["assessment.json"]["assessedAt"])
-            if collected.tzinfo is None:
-                raise ValueError("Scan ordering requires a timezone-aware observation")
-            observation = (collected.astimezone(UTC).isoformat(), int(run_id), int(attempt))
-            previous = image_issue.lanes(tracker).get(kind, {}).get("observation")
-            if previous is not None and observation <= tuple(previous):
+            observation = scan_observation(values[profile], run_id, attempt)
+            if scan_order is not None and observation < scan_order.get(profile, observation):
+                continue
+            previous = max(
+                (
+                    tuple(saved)
+                    for candidate in image_issue.matches(issues, profile)
+                    if (saved := image_issue.lanes(candidate).get(kind, {}).get("observation"))
+                    is not None
+                ),
+                default=None,
+            )
+            if previous is not None and observation <= previous:
                 if tracker is not None:
                     retire_linked(endpoint, tracker, profile, issues)
                 continue
@@ -467,7 +596,16 @@ def main() -> None:
     repo = os.environ["GITHUB_REPOSITORY"]
     run_id, attempt = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
     run, values = collect(args.kind, repo, run_id, attempt)
-    notify(args.kind, run, values, repo, run_id, attempt)
+    scan_order = None
+    if args.kind == "scan":
+        scan_order = retain_scan_order(
+            repo,
+            values,
+            run_id,
+            attempt,
+            Path(os.environ["RUNNER_TEMP"]) / "image-security-scan-order" / "scan-order.json",
+        )
+    notify(args.kind, run, values, repo, run_id, attempt, scan_order=scan_order)
 
 
 if __name__ == "__main__":

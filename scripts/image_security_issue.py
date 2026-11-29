@@ -19,7 +19,7 @@ def marker(profile: str) -> str:
 
 
 def matches(issues: list[dict], profile: str) -> list[dict]:
-    """Only adopt trackers owned by the reporting bot, including dismissed trackers."""
+    """Find bot-owned current and historical reports for one profile."""
     markers = (
         marker(profile),
         f"<!-- image-remediation-attention:{profile} -->",
@@ -35,13 +35,14 @@ def matches(issues: list[dict], profile: str) -> list[dict]:
 
 
 def select(issues: list[dict], profile: str) -> dict | None:
-    """Prefer the canonical issue, then an open maintainer tracker with its existing notes."""
-    candidates = matches(issues, profile)
+    """Select an open tracker, preserving closed reports as historical evidence."""
+    candidates = [
+        issue for issue in matches(issues, profile) if issue.get("state", "open") == "open"
+    ]
     return min(
         candidates,
         key=lambda issue: (
             marker(profile) not in (issue.get("body") or ""),
-            issue.get("state", "open") != "open",
             f"<!-- image-remediation-attention:{profile} -->" not in (issue.get("body") or ""),
             -issue["number"],
         ),
@@ -166,7 +167,11 @@ def update(
     related: list[dict] | None = None,
     observation: tuple[str, int, int] | None = None,
 ) -> dict[str, str] | None:
-    """Refresh evidence quietly; reopen the same dismissed issue only for new actionable facts."""
+    """Refresh an open tracker without mutating closed reports or creating empty ones."""
+    if issue is not None and issue.get("state") == "closed":
+        return None
+    if issue is None and not active:
+        return None
     saved = lanes(issue)
     old_body = (issue or {}).get("body") or ""
     if "release" not in saved:
@@ -176,6 +181,8 @@ def update(
             reverse=True,
         )
         for candidate in candidates:
+            if candidate.get("state") == "closed":
+                continue
             legacy_body = candidate.get("body") or ""
             legacy_release = re.search(
                 r"<!-- image-release-state\n(.*?)\n-->", legacy_body, re.DOTALL
@@ -187,7 +194,6 @@ def update(
                     if "<!-- image-release-state\n" not in old_body:
                         old_body += f"\n\n<!-- image-issue-section:release -->\n{legacy_body}\n<!-- /image-issue-section:release -->"
                     break
-    recovered = bool(saved) and not any(value["active"] for value in saved.values())
     legacy_active = any(
         value.get("state", "open") == "open"
         and f"<!-- image-remediation-attention:{profile} -->" in (value.get("body") or "")
@@ -196,9 +202,6 @@ def update(
     )
     if legacy_active:
         remember(saved, "legacy-remediation", set(), True)
-    known = {signal for value in saved.values() for signal in value["signals"]}
-    # Legacy trackers lack structured alert state. Preserve their dismissal on adoption.
-    novel = bool(saved and signals - known)
     remember(saved, lane, signals, active)
     if observation is not None:
         saved[lane]["observation"] = observation
@@ -236,10 +239,6 @@ def update(
         pending = any(value["active"] for value in saved.values())
         if not pending and lane == "release" and issue.get("state") != "closed":
             payload.update(state="closed", state_reason="completed")
-        elif issue.get("state") == "closed" and (
-            legacy_active or (active and (novel or recovered))
-        ):
-            payload.update(state="open")
         if all(issue.get(key) == value for key, value in payload.items()):
             return None
     return payload

@@ -950,15 +950,18 @@ def test_reporter_retires_drift_without_reopening_or_creating_successor(reporter
     tracker.main()
     current["observed"] = candidate(version="3", observedAt="2026-01-04T00:00:00Z")
     tracker.main()
-    assert len(client.items) == len(client.calls) == 1
+    assert len(client.items) == 1
+    assert len(client.calls) == (0 if closed else 1)
     assert client.items[0]["state"] == "closed"
-    assert "No replacement release is claimed" in client.items[0]["body"]
+    if not closed:
+        assert "No replacement release is claimed" in client.items[0]["body"]
     current["record"] = vulnerable_record()
     tracker.main()
     tracker.main()
-    assert len(client.items) == 1 and len(client.calls) == 2
-    assert client.items[0]["state"] == "open"
-    assert client.items[0]["title"] == "Image security needs attention: graphviz"
+    assert len(client.items) == 2 and len(client.calls) == (1 if closed else 2)
+    assert client.items[0]["state"] == "closed"
+    assert client.items[1]["state"] == "open"
+    assert client.items[1]["title"] == "Image security needs attention: graphviz"
 
 
 def test_reporter_does_not_open_drift_only_request(reporter):
@@ -1000,7 +1003,7 @@ def test_release_migrates_to_existing_remediation_issue_without_losing_blocker(r
     assert tracker.image_issue.lanes(shared)["legacy-remediation"]["active"] is True
 
 
-def test_reporter_respects_manual_dismissal_without_a_successor(reporter):
+def test_reporter_creates_one_successor_for_current_findings_after_manual_closure(reporter):
     client, current = reporter
     tracker.main()
     client.items[0]["state"] = "closed"
@@ -1009,8 +1012,11 @@ def test_reporter_respects_manual_dismissal_without_a_successor(reporter):
     tracker.main()
     tracker.main()
     assert client.items[0] == historical
-    assert len(client.items) == len(client.calls) == 1
+    assert len(client.items) == len(client.calls) == 2
     assert client.items[0]["state"] == "closed"
+    assert client.items[1]["state"] == "open"
+    assert "Earlier report: #1" in client.items[1]["body"]
+    assert not client.comments
 
 
 def test_reporter_opens_and_satisfies_package_requirement(reporter, monkeypatch):
@@ -1048,7 +1054,7 @@ def test_source_reconciliation_requires_verified_evidence_and_comparison(
 
 
 @pytest.mark.parametrize("extra_component", [False, True])
-def test_reporter_reuses_issue_after_verified_recovery_and_recurrence(reporter, extra_component):
+def test_recurrence_creates_successor_after_verified_recovery(reporter, extra_component):
     client, current = reporter
     tracker.main()
     tracker.main()
@@ -1066,13 +1072,18 @@ def test_reporter_reuses_issue_after_verified_recovery_and_recurrence(reporter, 
     assert client.items[0]["state"] == "closed"
     tracker.main()
     assert len(client.calls) == 3
+    historical = copy.deepcopy(client.items[0])
     current["record"] = vulnerable_record(**replacement())
     current["observed"] = candidate(version="4", observedAt="2026-01-04T00:00:00Z")
     tracker.main()
     tracker.main()
-    assert len(client.items) == 1
-    assert client.items[0]["state"] == "open"
+    assert len(client.items) == 2
+    assert client.items[0] == historical
+    assert client.items[1]["state"] == "open"
+    assert "Earlier report: #1" in client.items[1]["body"]
     assert len(client.calls) == 4
+    assert client.calls[-1][1] == "POST"
+    assert not client.comments
 
 
 def test_unchanged_newer_observation_prevents_delayed_intermediate_scan(reporter):
@@ -1200,9 +1211,11 @@ def test_uncertain_issue_creation_is_reconciled_without_duplicate(
         tracker.main()
     monkeypatch.setattr(client, "request", original)
     tracker.main()
-    assert len(client.items) == 1
+    assert len(client.items) == (2 if closed_predecessor else 1)
     assert len(client.calls) == (2 if closed_predecessor else 1)
-    assert client.items[0]["state"] == "open"
+    assert client.items[-1]["state"] == "open"
+    if closed_predecessor:
+        assert client.items[0]["state"] == "closed"
 
 
 def test_unavailable_baseline_preserves_existing_request(reporter, monkeypatch):
