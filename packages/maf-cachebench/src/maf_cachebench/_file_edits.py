@@ -477,8 +477,10 @@ def build_live_file_scenario(
                 Message(
                     role="user",
                     contents=[
-                        f"[turn {number}] {_instruction(planted, op, index, version)} "
-                        "Then reply with one short sentence."
+                        (
+                            f"[turn {number}] {_instruction(planted, op, index, version)} "
+                            "Then reply with one short sentence."
+                        )
                     ],
                 ),
             ),
