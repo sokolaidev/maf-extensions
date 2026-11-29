@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import re
@@ -41,7 +42,7 @@ from contextvars import ContextVar, copy_context
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from functools import partial
+from functools import WRAPPER_ASSIGNMENTS, partial
 from math import ceil, isfinite
 from time import monotonic
 from types import CodeType, ModuleType
@@ -614,8 +615,27 @@ def _mangled(kind: type, name: str) -> str:
     return name
 
 
+def _is_function(value: Any) -> bool:
+    """A function, method, builtin or class: fingerprinted by its name and code, not state.
+
+    Decided by type and never by ``__qualname__``, which ``functools.update_wrapper`` gives a
+    callable instance too.
+    """
+    return (
+        inspect.isfunction(value)
+        or inspect.ismethod(value)
+        or inspect.isbuiltin(value)
+        or inspect.isclass(value)
+    )
+
+
 def _instance_state(value: Any) -> dict[str, Any]:
-    """A callable instance's attributes and slots, by name, each of them a plain value."""
+    """A callable instance's attributes and slots, by name, each plain or itself a callable.
+
+    A callable attribute, such as the ``__wrapped__`` that ``functools.update_wrapper`` sets,
+    counts by its own fingerprint, and the attributes that call copies from it are left to
+    that fingerprint.
+    """
     state: dict[str, Any] = {}
     readable = False
     attributes = getattr(value, "__dict__", None)
@@ -634,10 +654,18 @@ def _instance_state(value: Any) -> dict[str, Any]:
                 state[stored] = getattr(value, stored)
     if not readable:
         raise _Unfingerprintable(f"{type(cast(object, value)).__qualname__} has no readable state")
-    for name, item in state.items():
-        if item is not None and not isinstance(item, (str, int, float, bool)):
+    if "__wrapped__" in state:
+        for name in WRAPPER_ASSIGNMENTS:
+            state.pop(name, None)
+    described: dict[str, Any] = {}
+    for name, item in sorted(state.items()):
+        if item is None or isinstance(item, (str, int, float, bool)):
+            described[name] = item
+        elif callable(item):
+            described[name] = _callable_fingerprint(item)
+        else:
             raise _Unfingerprintable(f"{name} holds a {type(item).__qualname__}")
-    return {name: _captured(item) for name, item in sorted(state.items())}
+    return described
 
 
 def _callable_fingerprint(value: Any) -> Any:
@@ -647,8 +675,9 @@ def _callable_fingerprint(value: Any) -> Any:
     one prompt rewriter resume under another. A function's defaults and the plain values its
     closure captures count too; a captured object counts by its type. A ``functools.partial``
     counts by its function and the arguments it binds, a bound method by its function and its
-    receiver, and a callable instance by its type and
-    its state, which must be plain values: an instance whose state cannot be read, or holds an
+    receiver, and a callable instance -- anything callable that is not a function, method,
+    builtin or class, whatever its ``__qualname__`` says -- by its type and its state, which
+    must be plain values or callables: an instance whose state cannot be read, or holds an
     object only its type could describe, raises :class:`_Unfingerprintable`, and the strategy
     then declines persisted views rather than bind one to settings it could not see.
     """
@@ -667,7 +696,7 @@ def _callable_fingerprint(value: Any) -> Any:
             "receiver": _bound(receiver),
         }
     qualname = getattr(value, "__qualname__", None)
-    if not isinstance(qualname, str):
+    if not _is_function(value) or not isinstance(qualname, str):
         kind = cast(type, type(cast(object, value)))
         return {
             "instance": f"{kind.__module__}.{kind.__qualname__}",

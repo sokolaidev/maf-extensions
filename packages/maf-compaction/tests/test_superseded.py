@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from copy import deepcopy
 from dataclasses import replace
-from functools import partial
+from functools import partial, update_wrapper
 from typing import Any
 
 import pytest
@@ -911,3 +911,25 @@ async def test_two_parallel_writes_of_one_file_both_keep_their_content() -> None
     stand_in = SUPERSEDED_ARGUMENT_TEMPLATE.format(call_id="r2")
     assert _arguments_of(messages, "w1")["content"] == stand_in
     assert _arguments_of(messages, "w2")["content"] == stand_in
+
+
+def _plain_key(tool: str, argument: str, value: Any) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+class _WrappedKey:
+    def __init__(self, fold: bool) -> None:
+        update_wrapper(self, _plain_key)
+        self.fold = fold
+
+    def __call__(self, tool: str, argument: str, value: Any) -> str | None:
+        key = _plain_key(tool, argument, value)
+        return key.casefold() if self.fold and key is not None else key
+
+
+def test_a_wrapped_hook_instance_is_fingerprinted_by_its_state() -> None:
+    assert _WrappedKey(True).__qualname__ == _plain_key.__qualname__
+    folding = _keyed_by(_WrappedKey(True)).configuration_fingerprint()
+    assert isinstance(folding, str)
+    assert folding == _keyed_by(_WrappedKey(True)).configuration_fingerprint()
+    assert folding != _keyed_by(_WrappedKey(False)).configuration_fingerprint()
