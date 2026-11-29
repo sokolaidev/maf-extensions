@@ -111,6 +111,11 @@ def member_key(message: Message) -> str | None:
     return None
 
 
+#: A projected record's own lineage, its span's length, and each keyed member's offset in it
+#: with its :func:`member_key`: enough to find the whole span again, unkeyed members included.
+RecordIdentity = tuple[str, int, tuple[tuple[int, str], ...]]
+
+
 @dataclass
 class BackgroundRecords:
     messages: list[Message]
@@ -121,9 +126,9 @@ class BackgroundRecords:
     #: (:func:`member_key`), by the record's identity: what a ready answer is applied by
     #: (#3001). Unlike the record's
     #: id, neither folds in the excluded reasoning after it, which later history moves.
-    identities: dict[int, tuple[str, tuple[str, ...]]] = field(
+    identities: dict[int, RecordIdentity] = field(
         # Typed, not ``dict``: strict pyright reads a bare ``dict`` factory as partially unknown.
-        default_factory=lambda: dict[int, tuple[str, tuple[str, ...]]]()
+        default_factory=lambda: dict[int, RecordIdentity]()
     )
 
     def annotate(self, tokenizer: TokenizerProtocol) -> None:
@@ -144,7 +149,7 @@ class BackgroundRecords:
         )
         messages: list[Message] = []
         originals: dict[int, dict[str, Any]] = {}
-        identities: dict[int, tuple[str, tuple[str, ...]]] = {}
+        identities: dict[int, RecordIdentity] = {}
         weights: list[int] = []
         # A later excluded reasoning block is part of the source certificate. Fold its
         # durable id into the suffix once for all preceding records.
@@ -191,10 +196,13 @@ class BackgroundRecords:
             if lineage and durable:
                 record.message_id = "record-" + lineage + suffix.hexdigest()
             if lineage:
-                keys = [
-                    member_key(member) for member in history[int(group["start_index"]) : last + 1]
-                ]
-                identities[id(record)] = (lineage, tuple(key for key in keys if key))
+                span = history[int(group["start_index"]) : last + 1]
+                keyed = tuple(
+                    (offset, key)
+                    for offset, member in enumerate(span)
+                    if (key := member_key(member)) is not None
+                )
+                identities[id(record)] = (lineage, len(span), keyed)
             originals[id(record)] = group
             messages.append(record)
             end = int(group["start_index"])

@@ -195,21 +195,22 @@ def _first_batch_with_sources(
 
 def _record_identities(
     records: BackgroundRecords, messages: list[Message], groups: list[dict[str, Any]]
-) -> tuple[tuple[str, ...], tuple[tuple[str, ...], ...]] | None:
-    """A projected batch's records by their own lineage, and each one's durable ids.
+) -> tuple[tuple[str, ...], tuple[tuple[int, tuple[tuple[int, str], ...]], ...]] | None:
+    """A projected batch's records by their own lineage, and how to find each one's span again.
 
     None when a record has no lineage of its own: one the worker inserted, or one whose source
     cannot be fingerprinted.
     """
     lineages: list[str] = []
-    ids: list[tuple[str, ...]] = []
+    spans: list[tuple[int, tuple[tuple[int, str], ...]]] = []
     for group in groups:
         identity = records.identities.get(id(messages[int(group["end_index"])]))
         if identity is None:
             return None
-        lineages.append(identity[0])
-        ids.append(identity[1])
-    return tuple(lineages), tuple(ids)
+        lineage, length, keyed = identity
+        lineages.append(lineage)
+        spans.append((length, keyed))
+    return tuple(lineages), tuple(spans)
 
 
 def _background_batch_with_records(
@@ -267,29 +268,45 @@ def _in_order(lineages: list[str | None], wanted: tuple[str, ...]) -> list[int] 
 def _changed_records(
     messages: list[Message],
     record_lineages: tuple[str, ...],
-    record_ids: tuple[tuple[str, ...], ...],
-) -> tuple[int, int]:
-    """How many of a batch's records the pass no longer holds, and how many it holds changed.
+    record_spans: tuple[tuple[int, tuple[tuple[int, str], ...]], ...],
+) -> tuple[int, int, int]:
+    """How many of a batch's records are gone, how many changed, and how many cannot be told.
 
-    Each record is found by its members' keys (a durable id, else its call's) and fingerprinted
-    where it now stands, whether or not it is eligible to merge, so a record the guard now
-    protects is not counted as changed.
+    Each record is placed where all its keyed members sit at their offsets in its span, so a
+    member without a key (positional reasoning before the record, say) is inside the span again,
+    and fingerprinted there whether or not it is eligible to merge. A record placed more than
+    one way -- two occurrences sharing a call id behind positional message ids -- is counted as
+    undetermined, never as edited.
     """
-    positions: dict[str, int] = {}
+    positions: dict[str, set[int]] = {}
     for index, message in enumerate(messages):
         key = member_key(message)
         if key is not None:
-            positions.setdefault(key, index)
-    missing = edited = 0
-    for lineage, ids in zip(record_lineages, record_ids, strict=True):
-        found = [positions[key] for key in ids if key in positions]
-        if not ids or len(found) != len(ids):
+            positions.setdefault(key, set()).add(index)
+    missing = edited = undetermined = 0
+    for lineage, (length, keyed) in zip(record_lineages, record_spans, strict=True):
+        if not keyed:
             missing += 1
-        elif source_lineage(messages, [{"start_index": min(found), "end_index": max(found)}]) != (
-            lineage
-        ):
-            edited += 1
-    return missing, edited
+            continue
+        last_offset, last_key = keyed[-1]
+        starts = {
+            anchor - last_offset
+            for anchor in positions.get(last_key, set())
+            if all(
+                anchor - last_offset + offset in positions.get(key, set()) for offset, key in keyed
+            )
+        }
+        starts = {start for start in starts if start >= 0 and start + length <= len(messages)}
+        if not starts:
+            missing += 1
+        elif len(starts) > 1:
+            undetermined += 1
+        else:
+            (start,) = starts
+            group = {"start_index": start, "end_index": start + length - 1}
+            if source_lineage(messages, [group]) != lineage:
+                edited += 1
+    return missing, edited, undetermined
 
 
 def _expected_record_groups(
@@ -375,7 +392,7 @@ class _PreparedMerge:
     #: The batch's records by their own lineage, which later history does not move (#3001),
     #: and the durable ids of the messages they stand for, which tell an edit from a removal.
     record_lineages: tuple[str, ...] = ()
-    record_ids: tuple[tuple[str, ...], ...] = ()
+    record_spans: tuple[tuple[int, tuple[tuple[int, str], ...]], ...] = ()
     #: The reasoning-prefix guard when the snapshot was captured and when the worker keyed the
     #: batch; None where the answer was prepared without a snapshot of its own.
     captured_guarded: bool | None = None
@@ -642,7 +659,7 @@ class _RecordMergeWork:
             transcript: str,
             answer: _RecordAnswer,
             record_lineages: tuple[str, ...],
-            record_ids: tuple[tuple[str, ...], ...],
+            record_spans: tuple[tuple[int, tuple[tuple[int, str], ...]], ...],
             searched_guarded: bool,
         ) -> None:
             if generation == self._generation:
@@ -654,7 +671,7 @@ class _RecordMergeWork:
                         answer,
                         prompt,
                         record_lineages=record_lineages,
-                        record_ids=record_ids,
+                        record_spans=record_spans,
                         captured_guarded=captured_guarded,
                         searched_guarded=searched_guarded,
                     )
@@ -1567,7 +1584,15 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._background: _RecordMergeWork | None = None
         self._record_answer_ready: (
             Callable[
-                [str, int, str, _RecordAnswer, tuple[str, ...], tuple[tuple[str, ...], ...]], None
+                [
+                    str,
+                    int,
+                    str,
+                    _RecordAnswer,
+                    tuple[str, ...],
+                    tuple[tuple[int, tuple[tuple[int, str], ...]], ...],
+                ],
+                None,
             ]
             | None
         ) = None
@@ -1586,7 +1611,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self,
         budget: int,
         ready: Callable[
-            [str, int, str, _RecordAnswer, tuple[str, ...], tuple[tuple[str, ...], ...], bool], None
+            [
+                str,
+                int,
+                str,
+                _RecordAnswer,
+                tuple[str, ...],
+                tuple[tuple[int, tuple[tuple[int, str], ...]], ...],
+                bool,
+            ],
+            None,
         ],
         current: Callable[[], bool],
     ) -> ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
@@ -1614,13 +1648,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         worker._chain_deadline = ContextVar("background_record_deadline", default=None)
         # Read where the worker keys the batch: ``ready`` itself runs in the run's context.
         worker._record_answer_ready = (
-            lambda sources, count, transcript, answer, record_lineages, record_ids: ready(
+            lambda sources, count, transcript, answer, record_lineages, record_spans: ready(
                 sources,
                 count,
                 transcript,
                 answer,
                 record_lineages,
-                record_ids,
+                record_spans,
                 _reasoning_prefix_guard_on(),
             )
         )
@@ -1744,8 +1778,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             )
             if batch is None:
                 detail = await off_loop(self._unavailable_detail, messages, item)
-                missing, edited = await off_loop(
-                    _changed_records, messages, item.record_lineages, item.record_ids
+                missing, edited, undetermined = await off_loop(
+                    _changed_records, messages, item.record_lineages, item.record_spans
                 )
                 total = len(item.record_lineages)
                 if missing:
@@ -1756,7 +1790,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 else:
                     # Every record is here unchanged: what moved is whether they may merge.
                     reason = "sources_ineligible"
-                    extent = f"records={total} unchanged, not eligible together"
+                    told = f", {undetermined} undetermined" if undetermined else ""
+                    extent = (
+                        f"records={total - undetermined} unchanged{told}, not eligible together"
+                    )
                 self._discard_ready_answer(item, reason, f"{extent}; {detail}")
                 continue
             # A batch the snapshot found eligible with the guard lifted stays eligible here.

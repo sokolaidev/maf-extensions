@@ -339,3 +339,78 @@ async def test_the_discard_diagnostic_reads_the_history_off_the_event_loop(monke
     assert not await work.apply_ready(messages)
     assert threads and all(thread != loop_thread for thread in threads)
     await work.close()
+
+
+def _positional_record(call_id: str, at: int, *, reasoning: bool = False) -> list[Message]:
+    """A record whose message ids are positional, optionally after unkeyed reasoning."""
+    members = []
+    if reasoning:
+        members.append(
+            Message(
+                "assistant",
+                [Content.from_text_reasoning(text="Keep these facts.")],
+                message_id=f"msg_{at}",
+            )
+        )
+    members += [
+        Message(
+            "assistant",
+            [Content.from_function_call(call_id=call_id, name="recall", arguments={"values": "v"})],
+            message_id=f"msg_{at + len(members)}",
+        ),
+        Message(
+            "tool",
+            [Content.from_function_result(call_id=call_id, result="v")],
+            message_id=f"msg_{at + len(members) + 1}",
+        ),
+    ]
+    return members
+
+
+def _span(
+    messages: list[Message], start: int, end: int
+) -> tuple[str, tuple[int, tuple[tuple[int, str], ...]]]:
+    from maf_compaction._background_records import member_key
+    from maf_compaction._record_replay import source_lineage
+
+    span = messages[start : end + 1]
+    keyed = tuple((o, k) for o, m in enumerate(span) if (k := member_key(m)) is not None)
+    lineage = source_lineage(messages, [{"start_index": start, "end_index": end}])
+    assert lineage is not None
+    return lineage, (len(span), keyed)
+
+
+def test_a_record_is_found_whole_with_its_unkeyed_preceding_reasoning():
+    """PR #3066 review: positional reasoning before a record has no key; the span is rebuilt
+    from its keyed members' offsets, so the unchanged record is not reported edited."""
+    from maf_compaction._composed import _changed_records
+
+    messages = [
+        Message("user", ["task"], message_id="task"),
+        *_positional_record("c1", 1, reasoning=True),
+    ]
+    lineage, span = _span(messages, 1, 3)
+    later = [*messages, Message("assistant", [Content.from_text_reasoning(text="later thought")])]
+
+    assert _changed_records(later, (lineage,), (span,)) == (0, 0, 0)
+    later[1].contents = [Content.from_text_reasoning(text="changed")]
+    assert _changed_records(later, (lineage,), (span,)) == (0, 1, 0), "an edit there still counts"
+
+
+def test_records_sharing_a_call_id_behind_positional_ids_are_undetermined_not_edited():
+    """PR #3066 review: two occurrences may reuse one service call id; their keys collide, so
+    the record cannot be placed one way and is never taken as edited."""
+    from maf_compaction._composed import _changed_records
+
+    messages = [
+        Message("user", ["task"], message_id="task"),
+        *_positional_record("shared", 1),
+        Message("user", ["between"], message_id="between"),
+        *_positional_record("shared", 4),
+    ]
+    lineage, span = _span(messages, 4, 5)
+
+    assert _changed_records(messages, (lineage,), (span,)) == (0, 0, 1)
+    assert _changed_records(messages[:4], (lineage,), (span,)) == (0, 0, 0), (
+        "with one occurrence left it is placed one way, and found unchanged"
+    )
