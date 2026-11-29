@@ -713,12 +713,19 @@ def _callable_fingerprint(value: Any) -> Any:
 
     cells = cast(tuple[Any, ...] | None, getattr(function, "__closure__", None)) or ()
     defaults = cast(tuple[Any, ...] | None, getattr(function, "__defaults__", None)) or ()
-    return {
+    shape: dict[str, Any] = {
         "name": name,
         "code": _code_shape(code),
         "defaults": [_captured(item) for item in defaults],
         "closure": [_captured(cell.cell_contents) for cell in cells],
     }
+    keyword_defaults = cast(dict[str, Any] | None, getattr(function, "__kwdefaults__", None))
+    # Added only when present, so a function without them keeps the fingerprint it had.
+    if keyword_defaults:
+        shape["kwdefaults"] = {
+            key: captured(item) for key, item in sorted(keyword_defaults.items())
+        }
+    return shape
 
 
 PASS_MODE_RESTORED: Final[str] = "restored"
