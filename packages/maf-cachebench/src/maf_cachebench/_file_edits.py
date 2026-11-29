@@ -309,21 +309,6 @@ def _arguments(planted: _Planted, op: _Op, index: int, version: int) -> dict[str
     return {FileAccessArgument.FILE_NAME.value: file_name, FileAccessArgument.EDITS.value: [edit]}
 
 
-def _scripted_result(planted: _Planted, op: _Op, index: int, version: int) -> str:
-    file_name = _FILES[index]
-    if op is _Op.WRITE:
-        return _WRITTEN.format(name=file_name)
-    if op is _Op.FAILED_WRITE:
-        return _EXISTS.format(name=file_name)
-    if op is _Op.READ:
-        return planted.bodies[index][version]
-    if op is _Op.SLICE:
-        return _numbered(planted.bodies[index][version], 1, _SLICE_END)
-    if op is _Op.REPLACE:
-        return _REPLACED.format(count=1, name=file_name)
-    return _LINES_REPLACED.format(count=1, name=file_name)
-
-
 #: What the prerecorded preset's user turns ask, naming the file and nothing it holds, so
 #: every planted value lives in tool data and its survival measures what compaction kept.
 _OPERATIONS: Final[dict[_Op, str]] = {
@@ -460,12 +445,17 @@ def build_file_edit_scenario(
     """
     planted = _Planted.plant(salt, body_tokens)
     script = _Script(user_tokens=user_tokens, assistant_tokens=assistant_tokens)
+    # Each result is what the live tools return for that call, so a partial edit changes only
+    # its line and the prerecorded and live conversations agree by construction.
+    workspace = FileWorkspace()
+    tools = {tool.__name__: tool for tool in workspace.tools()}
     for op, index, version in _PLAN:
+        arguments = _arguments(planted, op, index, version)
         script.exchange(
             _operation(op, index),
             _FUNCTIONS[op],
-            _arguments(planted, op, index, version),
-            _scripted_result(planted, op, index, version),
+            arguments,
+            tools[_FUNCTIONS[op]](**arguments),
         )
     facts = planted.facts()
     transcript = _transcript(_system(salt, system_tokens), script.turns, facts, tokenizer)

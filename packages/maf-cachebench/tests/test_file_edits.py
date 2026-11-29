@@ -43,6 +43,9 @@ from maf_cachebench._cli_selection import standalone_strategy_names
 from maf_cachebench._configuration import ResourceToolSet, add_compaction_arguments
 from maf_cachebench._diagnostics import COUNTER_LABELS, counters
 from maf_cachebench._file_edits import (
+    _FUNCTIONS as FUNCTIONS,
+)
+from maf_cachebench._file_edits import (
     _PLAN,
     FileWorkspace,
     _arguments,
@@ -140,6 +143,23 @@ def test_the_preset_keeps_every_value_in_tool_data() -> None:
     for fact in scenario.facts:
         assert fact.current is not None and fact.current not in rendered
         assert not any(value in rendered for value in fact.stale)
+
+
+def test_every_scripted_result_is_what_the_workspace_returns() -> None:
+    planted = _Planted.plant("cell", 350)
+    workspace = FileWorkspace()
+    tools = {tool.__name__: tool for tool in workspace.tools()}
+    expected = [
+        tools[FUNCTIONS[op]](**_arguments(planted, op, index, version))
+        for op, index, version in _PLAN
+    ]
+    scripted = [
+        str(content.result)
+        for message in _history()
+        for content in message.contents
+        if content.type == "function_result"
+    ]
+    assert scripted == expected
 
 
 def test_the_check_scores_stale_apart_from_missing() -> None:
