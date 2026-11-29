@@ -346,13 +346,14 @@ class CarriedView:
                 current.portable = False
             return self._departed("the kept view changed after compaction")
         if begins:
+            # As this call was handed them: a host rewrite inside the call is no edit between calls.
             digests = {
-                id(message): digest
-                for message, digest in zip(self.view, current.digests, strict=False)
+                id(message): current.form(index)
+                for index, message in enumerate(self.view[: len(current.messages)])
             }
             if any(
-                member is not None and digests[id(member)] != digest
-                for member, digest in zip(self.standing, self.digests, strict=True)
+                member is not None and digests[id(member)] != form
+                for member, form in zip(self.standing, self.forms, strict=True)
             ):
                 current.portable = False
                 return self._departed("a source in the kept list was edited between calls")
@@ -370,7 +371,7 @@ class CarriedView:
                         f"stored message {position} of {stored} changed between calls"
                     )
                 standing = self.standing[position]
-                if self.digests[position] != current.digests[index]:
+                if self.forms[position] != current.form(index):
                     if standing is None or (_annotation(standing) or {}).get(
                         SUMMARIZED_BY_SUMMARY_ID_KEY
                     ):

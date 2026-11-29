@@ -443,7 +443,7 @@ def host_strategy(package_strategy: Strategy) -> Strategy:
     return strategy
 ```
 
-A message added inside the block, or one whose identity another message reuses, is matched as it stands.
+A rewrite inside the block is no edit after handing, either: not to the view the pass writes, and not on the run's next call, which is handed the objects the block left, so an object left as it still is keeps the form it was first handed in, while one changed between blocks, by anything else, is read anew. A message or item added inside the block, or one whose identity another reuses, is read as it stands.
 
 The store is trusted storage, with the same boundary as session state: a stored part holds record, summary and note text that a resumed pass sends to the model, and the package does not authenticate it, just as it does not authenticate a saved view in session state. Keep it where only the host writes. A host implements `CompactedViewStore` (`read`, `write`, `delete` by `ViewKey(conversation, agent, part)`), and every `write` and `delete` names the version (`etag`) it expects, so a stale writer gets `ViewWriteConflict` instead of overwriting or removing a newer view. `InMemoryViewStore` is a process-local reference implementation. Each part records the stored messages it covers by content digest and the configuration that produced it, and reports why it no longer fits: `config`, `layout` (malformed), `range`, `digest` (a covered message's contents changed) or `identity` (the same contents under another id, role, author, flags or links). A part of another format version is refused when it is read.
 

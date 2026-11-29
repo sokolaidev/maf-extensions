@@ -32,6 +32,7 @@ from ._carryover import (
     _same_contents,  # pyright: ignore[reportPrivateUsage]
     apply_view,
 )
+from ._handed_form import handed_contents_digest
 from ._preserve import PRESERVE_REASON_KEY, PRESERVED_KEY
 from ._record_replay import RECORD_ANCHOR_EXCLUDE_REASON
 from ._shed import durable_message_id
@@ -156,7 +157,12 @@ def _layout_data(carried: CarriedView) -> dict[str, Any] | None:
     try:
         for i, items in enumerate(carried.contents):
             digest = carried.digests[i]
-            if digest is None or content_digest(items) != digest:
+            # Unchanged since it was recorded, or since this pass was handed it: a host rewrite
+            # inside this pass of what an earlier pass recorded is no edit after handing.
+            if digest is None or (
+                content_digest(items) != digest
+                and handed_contents_digest(items) != carried.forms[i]
+            ):
                 return None
             member = carried.standing[i]
             accepted = [carried.states[i]]
