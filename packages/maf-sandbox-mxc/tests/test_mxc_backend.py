@@ -615,6 +615,47 @@ def test_closed_admission_refuses_unsupported_policy_before_store_creation(confi
     asyncio.run(backend.aclose())
 
 
+@pytest.mark.parametrize("recover", [False, True], ids=["fresh", "after-restart"])
+def test_allowlist_refusal_preserves_closed_session(config, recover):
+    config = replace(config, persistent=recover)
+    requested = replace(SPEC, egress=Egress.ALLOWLIST, egress_allow=("example.com",))
+
+    async def check():
+        original = None
+        if recover:
+            first = MxcSandboxBackend(config)
+            try:
+                await first.initialize()
+                async with first.call_admission(KEY, SPEC, owner="seed", timeout=2):
+                    original = (await first.acquire(KEY, SPEC)).instance_id
+                    await first.work(lambda c: _seed_checkpoint(_local(c), original, "seed"))
+            finally:
+                await first.aclose()
+
+        backend = MxcSandboxBackend(config)
+        try:
+            with pytest.raises(ValueError, match="CLOSED networking only"):
+                async with backend.call_admission(KEY, requested, owner="retry", timeout=2):
+                    pytest.fail("allowlisted call was admitted")
+            if original is None:
+                assert not config.root.exists()
+                return
+            async with backend.call_admission(KEY, SPEC, owner="closed", timeout=2):
+                with pytest.raises(ValueError, match="CLOSED networking only"):
+                    await backend.acquire(KEY, requested)
+                restored = await backend.acquire(KEY, SPEC)
+                assert restored.instance_id == original
+                assert not restored.freshly_created
+                saved = await backend.work(
+                    lambda c: _local(c).stores[original].begin("seed", b"seed")
+                )
+                assert saved == b"saved"
+        finally:
+            await backend.aclose()
+
+    asyncio.run(check())
+
+
 def test_explicit_initialization_restart_and_policy_binding(config):
     async def check():
         backend = MxcSandboxBackend(config)
