@@ -108,7 +108,7 @@ async def test_an_answer_whose_record_was_edited_is_discarded_naming_the_edit(ca
     with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
         assert not await work.apply_ready(messages)
     assert "discarded a ready background merge of" in caplog.text
-    assert "sources_edited (records=" in caplog.text and "edited since asked" in caplog.text
+    assert "sources_edited (records=1 of 4 edited since asked" in caplog.text
     assert strategy.records_merged == 0
     await work.close()
 
@@ -120,7 +120,7 @@ async def test_an_answer_whose_record_is_gone_is_discarded_as_unavailable(caplog
     del messages[2:4]  # a record's call and result, no longer in the history
     with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
         assert not await work.apply_ready(messages)
-    assert "sources_unavailable (missing records=2" in caplog.text
+    assert "sources_unavailable (missing records=1 of 4" in caplog.text
     assert strategy.records_merged == 0
     await work.close()
 
@@ -282,3 +282,18 @@ def test_a_batchs_records_are_found_in_order_with_others_between():
     assert _in_order(["c", "a"], ("a", "c")) is None, "out of order is no match"
     assert _in_order(["a", "b"], ("a", "c")) is None
     assert _in_order(["a", "a", "c"], ("a", "c")) == [0, 2]
+
+
+async def test_unchanged_records_the_guard_now_protects_are_not_reported_edited(caplog):
+    """PR #3066 review: retained reasoning after the batch makes its records ineligible through
+    the reasoning-prefix guard, though none changed; the discard says so, not that one was edited."""
+    strategy, work, messages = await prepared()
+    await work.start(tool_reply())
+    await running(work)
+    messages.append(Message("assistant", [Content.from_text_reasoning(text="later thought")]))
+    with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+        assert not await work.apply_ready(messages)
+    assert "sources_ineligible (records=4 unchanged, not eligible together" in caplog.text
+    assert "sources_edited" not in caplog.text
+    assert strategy.records_merged == 0
+    await work.close()
