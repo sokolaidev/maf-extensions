@@ -370,10 +370,13 @@ class _Script:
                         call_id=call_id, name=tool, arguments=json.dumps(arguments)
                     )
                 ],
+                # Durable ids, as a host's stored history carries, so accepted edits replay.
+                message_id=f"{FILE_EDITS_PRESET}-{index}-call",
             ),
             Message(
                 role="tool",
                 contents=[Content.from_function_result(call_id=call_id, result=result)],
+                message_id=f"{FILE_EDITS_PRESET}-{index}-result",
             ),
             Message(
                 role="assistant",

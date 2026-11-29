@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from dataclasses import replace
 from typing import Any
 
@@ -552,3 +553,29 @@ async def test_main_accuracy_scores_the_value_a_failed_edit_left() -> None:
     record = _record(outcome, scenario, strategy="none")
     assert record.correctness_samples == (1.0, 1.0)
     assert (record.files_current, record.files_stale, record.files_missing) == (6, 0, 0)
+
+
+async def test_a_rebuilt_superseded_row_keeps_its_accepted_edits() -> None:
+    from maf_cachebench._behavior import restore_behavior, snapshot_behavior
+
+    scenario = build_file_edit_scenario(salt="restart")
+    history = [
+        scenario.transcript.system,
+        *(m for turn in scenario.transcript.turns for m in (*turn.request, *turn.reply)),
+    ]
+    first = build_strategy("superseded_resource", _options())
+    shortened = deepcopy(history)
+    assert await first(shortened)  # type: ignore[misc]
+    snapshot = snapshot_behavior(first, None)
+    assert snapshot.session_state
+    # The restart: a new row, its behaviour restored, over the stored originals with reasoning
+    # the model produced on the shortened prefix.
+    rebuilt = build_strategy("superseded_resource", _options())
+    restore_behavior(rebuilt, None, snapshot)
+    thinking = Message(
+        role="assistant", contents=[Content.from_text_reasoning(text="t", protected_data="s")]
+    )
+    stored = [*deepcopy(history), thinking]
+    await rebuilt(stored)  # type: ignore[misc]
+    sent = [m.to_dict() for m in stored[:-1]]
+    assert sent == [m.to_dict() for m in shortened]
