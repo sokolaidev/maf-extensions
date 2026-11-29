@@ -63,7 +63,7 @@ cachebench_live --from-jsonl runs/cell.jsonl
 
 ## Compaction controls and session experiments
 
-`cachebench_live` supports `maf-compaction>=0.22.0,<0.23`. Use `--view-mode persisted` on the composed strategy to benchmark restoring its compacted prompt from the two-part view store. Add `--session-mode restart` to rebuild the registry between requests.
+`cachebench_live` supports `maf-compaction>=0.23.0,<0.24`. Use `--view-mode persisted` on the composed strategy to benchmark restoring its compacted prompt from the two-part view store. Add `--session-mode restart` to rebuild the registry between requests.
 
 ```bash
 cachebench_live foundry:gpt-5.6-luna --dry-run \
