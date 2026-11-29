@@ -62,7 +62,7 @@ from ._anchored import (
     _is_marker,  # pyright: ignore[reportPrivateUsage]
 )
 from ._artifacts import coalesce_shed_notes, normalize_compaction_artifacts
-from ._background_records import BackgroundRecords, counted_history, has_records
+from ._background_records import BackgroundRecords, counted_history, has_records, member_key
 from ._carryover import CarriedView, Handed
 from ._media import annotate_token_counts, structural_counter
 from ._merge_coverage import LossyMerge, MergeCoverage
@@ -271,13 +271,18 @@ def _changed_records(
 ) -> tuple[int, int]:
     """How many of a batch's records the pass no longer holds, and how many it holds changed.
 
-    Each record is found by its durable ids and fingerprinted where it now stands, whether or
-    not it is eligible to merge, so a record the guard now protects is not counted as changed.
+    Each record is found by its members' keys (a durable id, else its call's) and fingerprinted
+    where it now stands, whether or not it is eligible to merge, so a record the guard now
+    protects is not counted as changed.
     """
-    positions = {message.message_id: index for index, message in enumerate(messages)}
+    positions: dict[str, int] = {}
+    for index, message in enumerate(messages):
+        key = member_key(message)
+        if key is not None:
+            positions.setdefault(key, index)
     missing = edited = 0
     for lineage, ids in zip(record_lineages, record_ids, strict=True):
-        found = [positions[mid] for mid in ids if mid in positions]
+        found = [positions[key] for key in ids if key in positions]
         if not ids or len(found) != len(ids):
             missing += 1
         elif source_lineage(messages, [{"start_index": min(found), "end_index": max(found)}]) != (
@@ -1739,7 +1744,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             )
             if batch is None:
                 detail = await off_loop(self._unavailable_detail, messages, item)
-                missing, edited = _changed_records(messages, item.record_lineages, item.record_ids)
+                missing, edited = await off_loop(
+                    _changed_records, messages, item.record_lineages, item.record_ids
+                )
                 total = len(item.record_lineages)
                 if missing:
                     reason, extent = "sources_unavailable", f"missing records={missing} of {total}"

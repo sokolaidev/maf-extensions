@@ -95,14 +95,31 @@ def counted_history(
     return messages
 
 
+def member_key(message: Message) -> str | None:
+    """A record member's identity in any later history: its durable id, else its call's.
+
+    A record whose message ids are positional is still identified by its function call and
+    result, as :func:`~._record_replay.source_lineage` identifies it, so it can be found again
+    after a pass renumbers its messages. None for a member with neither.
+    """
+    if durable_message_id(message.message_id):
+        return "m:" + str(message.message_id)
+    for content in message.contents:
+        call_id = getattr(content, "call_id", None)
+        if isinstance(call_id, str) and call_id:
+            return f"c:{content.type}:{call_id}"
+    return None
+
+
 @dataclass
 class BackgroundRecords:
     messages: list[Message]
     originals: dict[int, dict[str, Any]]
     held_tokens: int
     exclusions: dict[str, int]
-    #: Each projected record's own lineage and the durable ids of the messages it stands for,
-    #: by the record's identity: what a ready answer is applied by (#3001). Unlike the record's
+    #: Each projected record's own lineage and the keys of the messages it stands for
+    #: (:func:`member_key`), by the record's identity: what a ready answer is applied by
+    #: (#3001). Unlike the record's
     #: id, neither folds in the excluded reasoning after it, which later history moves.
     identities: dict[int, tuple[str, tuple[str, ...]]] = field(
         # Typed, not ``dict``: strict pyright reads a bare ``dict`` factory as partially unknown.
@@ -174,14 +191,10 @@ class BackgroundRecords:
             if lineage and durable:
                 record.message_id = "record-" + lineage + suffix.hexdigest()
             if lineage:
-                identities[id(record)] = (
-                    lineage,
-                    tuple(
-                        str(member.message_id)
-                        for member in history[int(group["start_index"]) : last + 1]
-                        if durable_message_id(member.message_id)
-                    ),
-                )
+                keys = [
+                    member_key(member) for member in history[int(group["start_index"]) : last + 1]
+                ]
+                identities[id(record)] = (lineage, tuple(key for key in keys if key))
             originals[id(record)] = group
             messages.append(record)
             end = int(group["start_index"])

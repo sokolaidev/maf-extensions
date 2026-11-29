@@ -297,3 +297,45 @@ async def test_unchanged_records_the_guard_now_protects_are_not_reported_edited(
     assert "sources_edited" not in caplog.text
     assert strategy.records_merged == 0
     await work.close()
+
+
+@pytest.mark.parametrize("positional", ["calls", "all"])
+async def test_records_with_positional_ids_are_found_by_their_calls(caplog, positional):
+    """PR #3066 review: a record whose message ids are positional is identified by its call and
+    result, so unchanged records the guard now protects are found whole, not edited or gone."""
+    strategy, work, messages = await prepared()
+    for index, message in enumerate(messages):
+        mid = message.message_id or ""
+        if mid.endswith("_call") or (positional == "all" and mid.endswith("_res")):
+            message.message_id = f"msg_{index}"
+    await work.start(tool_reply())
+    await running(work)
+    assert len(work._ready) == 1, "the premise: one answer is ready"
+    messages.append(Message("assistant", [Content.from_text_reasoning(text="later thought")]))
+    with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+        assert not await work.apply_ready(messages)
+    assert "sources_ineligible (records=4 unchanged" in caplog.text, caplog.text
+    await work.close()
+
+
+async def test_the_discard_diagnostic_reads_the_history_off_the_event_loop(monkeypatch):
+    import threading
+
+    from maf_compaction import _composed
+
+    loop_thread = threading.get_ident()
+    threads: list[int] = []
+    original = _composed._changed_records
+
+    def recorded(*args):
+        threads.append(threading.get_ident())
+        return original(*args)
+
+    monkeypatch.setattr(_composed, "_changed_records", recorded)
+    strategy, work, messages = await prepared()
+    await work.start(tool_reply())
+    await running(work)
+    messages[3].contents = [Content.from_text("changed under the worker")]
+    assert not await work.apply_ready(messages)
+    assert threads and all(thread != loop_thread for thread in threads)
+    await work.close()
