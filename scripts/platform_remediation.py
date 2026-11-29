@@ -8,16 +8,18 @@ import os
 import subprocess
 from collections import Counter
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import playwright_remediation as bundled
+import replacement_image_request as replacement
 import vendor_fix_evidence
 from bicep_source import policy
 from bicep_source import verify_inventory as verify_bicep_inventory
 from check_container_release_image import check
 from container_release import REPOSITORY, ROOT, read, scan_result, write
-from container_release_history import GitHub, HistoryAdvanced, positive_id
+from container_release_history import GitHub, History, HistoryAdvanced, positive_id
 from image_release_needed import git
 from image_remediation import acquisition_summary, outputs, remaining, verify_engine
 from image_remediation_evidence import EvidenceChanging, current, deferred, require_image_scope
@@ -243,38 +245,40 @@ def verify_packages(expected: dict[str, Any], sbom: dict[str, Any], profile: str
     for row in expected["findings"]:
         if not applies(row, profile) or row["status"] not in ACTIONABLE:
             continue
-        if row.get("owner") == "playwright":
-            bundled.verify(sbom, row)
-            continue
-        artifacts = [
-            item
-            for item in sbom["artifacts"]
-            if item.get("type") == row["type"] and item.get("name") == row["component"]
-        ]
-        target = version(row["target"], row["type"])
-        versions = [version(item["version"], row["type"]) for item in artifacts]
-        if not versions or any(value[:2] != target[:2] or value < target for value in versions):
-            raise ValueError("Targeted package fix is absent from the rebuilt inventory")
-        if any(
-            locations(item) != ["/usr/local/bin/bicep"]
-            if row["type"] == "dotnet"
-            else not apk_inventory(item)
-            for item in artifacts
-        ):
-            raise ValueError("Targeted package inventory identifies another component location")
-        if row["type"] == "apk":
-            vendor = "wolfi" if row["base"].startswith("cgr.dev/") else "alpine"
-            for item in artifacts:
-                if (
-                    row.get("vendorFix")
-                    and vendor_fix_evidence.source_package(item)
-                    != row["vendorFix"]["sourcePackage"]
-                ):
-                    raise ValueError(
-                        "Targeted package inventory differs from vendor advisory identity"
-                    )
-                if not vendor_fix_evidence.matches_apk_purl(item, vendor):
-                    raise ValueError("Targeted package inventory identifies another vendor")
+        verify_package(row, sbom)
+
+
+def verify_package(row: dict[str, Any], sbom: dict[str, Any]) -> None:
+    """Require the fixed version at the reviewed component location."""
+    if row.get("owner") == "playwright":
+        bundled.verify(sbom, row)
+        return
+    artifacts = [
+        item
+        for item in sbom["artifacts"]
+        if item.get("type") == row["type"] and item.get("name") == row["component"]
+    ]
+    target = version(row["target"], row["type"])
+    versions = [version(item["version"], row["type"]) for item in artifacts]
+    if not versions or any(value[:2] != target[:2] or value < target for value in versions):
+        raise ValueError("Targeted package fix is absent from the rebuilt inventory")
+    if any(
+        locations(item) != ["/usr/local/bin/bicep"]
+        if row["type"] == "dotnet"
+        else not apk_inventory(item)
+        for item in artifacts
+    ):
+        raise ValueError("Targeted package inventory identifies another component location")
+    if row["type"] == "apk":
+        vendor = "wolfi" if row["base"].startswith("cgr.dev/") else "alpine"
+        for item in artifacts:
+            if (
+                row.get("vendorFix")
+                and vendor_fix_evidence.source_package(item) != row["vendorFix"]["sourcePackage"]
+            ):
+                raise ValueError("Targeted package inventory differs from vendor advisory identity")
+            if not vendor_fix_evidence.matches_apk_purl(item, vendor):
+                raise ValueError("Targeted package inventory identifies another vendor")
 
 
 def vendor_resolutions(
@@ -335,6 +339,51 @@ def vendor_resolutions(
     return unresolved, resolved
 
 
+def rebuild_request(
+    published: dict[str, Any],
+    rows: list[dict[str, Any]],
+    found: list[dict[str, Any]],
+    sbom: dict[str, Any],
+    assessment: dict[str, Any],
+    image: str,
+    route: str,
+) -> dict[str, Any] | None:
+    """Count only published findings whose component fix is present in this unedited rebuild."""
+    profile = published["profile"]
+    outstanding, _ = vendor_resolutions(found, rows, sbom)
+    blocked = {(m["vulnerability"]["id"], m["artifact"]["name"]) for m in outstanding}
+    fixes = set()
+    for row in rows:
+        if (
+            row["profile"] != profile
+            or row["status"] not in ACTIONABLE
+            or row["severity"] not in {"High", "Critical"}
+            or (row["id"], row["component"]) in blocked
+        ):
+            continue
+        try:
+            verify_package(row, sbom)
+        except ValueError:
+            # The unedited build can still require a separate source update for this row.
+            continue
+        fixes.add((row["id"], row["component"], row["severity"]))
+    if not fixes:
+        return None
+    counts = Counter(item["severity"] for item in assessment["findings"])
+    return {
+        "profile": profile,
+        "publishedVersion": published["version"],
+        "publishedDigest": published["registryDigest"],
+        "bicepRoute": route,
+        "fixes": [
+            {"id": identifier, "component": name, "severity": severity}
+            for identifier, name, severity in sorted(fixes)
+        ],
+        "imageId": image,
+        "residual": {severity: counts[severity] for severity in ("High", "Critical")},
+    }
+
+
 def qualify(
     root: Path,
     work: Path,
@@ -348,6 +397,8 @@ def qualify(
     baseline_hashes = expected["inputs"]
     candidate_hashes = baseline_hashes | file_hashes(files)
     scans, unresolved = [], []
+    requests = []
+    published = {item["profile"]: item for item in expected["evidence"]}
     baseline_updates = 0
     bundled_baselines: dict[str, tuple[dict[str, Any], set[tuple[Any, ...]]]] = {}
     for variant in ("baseline", "candidate"):
@@ -458,6 +509,12 @@ def qualify(
                     unresolved.extend(outstanding)
                 else:
                     verify_packages(expected, sbom, profile)
+            if profile in published and variant == ("baseline" if files else "candidate"):
+                request = rebuild_request(
+                    published[profile], rows, found, sbom, assessment, image, route
+                )
+                if request is not None:
+                    requests.append(request)
             scans.append(
                 {
                     "profile": profile,
@@ -484,7 +541,56 @@ def qualify(
         "files": file_hashes(files),
         "scans": scans,
         "unresolved": unresolved,
+        "replacementRequests": requests,
     }
+
+
+def publish_replacement(
+    request: dict[str, Any], receipt: dict[str, Any], bot: str, evidence_url: str
+) -> dict[str, Any]:
+    """Deliver one guarded PR for the current digest and an unused patch version."""
+    profile = request["profile"]
+    branch, path = replacement.destination(profile, request["publishedVersion"])
+    client = PlatformGitHub({path})
+    client.branch = branch
+    conflicts = competing_pulls(client, {path})
+    if conflicts:
+        return {"status": "competing", "pulls": conflicts}
+    snapshot = History(client).head()
+    if snapshot is None:
+        raise ValueError("No completed image release catalogue")
+    released = f"{profile}/{request['publishedVersion']}"
+    if (
+        snapshot.catalogue["current"].get(profile) != released
+        or snapshot.catalogue["releases"][released]["registryDigest"] != request["publishedDigest"]
+    ):
+        raise EvidenceChanging("Replacement evidence identifies a superseded release")
+    intent = replacement.proposal(request, snapshot.catalogue)
+    request_path = ROOT / path
+    if request_path.is_file() and read(request_path) == intent:
+        return {"status": "already-requested", "version": intent["version"]}
+    client.title = (
+        f"build: replace {profile} {request['publishedVersion']} to remediate image findings"
+    )
+    files = replacement.files(intent)
+    report = {
+        "kind": "replacement-release",
+        "status": "ready",
+        "source": receipt["source"],
+        "files": file_hashes(files),
+        "request": intent,
+        "imageId": request["imageId"],
+        "residual": request["residual"],
+    }
+    return publish(
+        client,
+        receipt,
+        report,
+        files,
+        bot,
+        evidence_url,
+        freshness=partial(current, unreserved=f"{profile}/{intent['version']}"),
+    )
 
 
 def main() -> None:
@@ -574,25 +680,43 @@ def main() -> None:
                     stream.write(
                         "Unrelated findings remain in the retained assessments; image publication remains maintainer-controlled.\n"
                     )
-            outputs({"ready": "true" if report["status"] == "ready" else "false"})
+            ready = report["status"] == "ready" or bool(report["replacementRequests"])
+            outputs({"ready": "true" if ready else "false"})
         else:
             if args.bot is None or args.artifact_id is None:
                 parser.error("publish requires bot and artifact-id")
             if report != read(work / "qualified.json"):
                 raise ValueError("Platform qualification changed before publication")
+            evidence_url = (
+                f"https://github.com/{REPOSITORY}/actions/runs/{run_id}/artifacts/"
+                f"{positive_id(args.artifact_id)}"
+            )
+            receipt = read(work / "receipt.json")
+            result = {"status": report["status"]}
             try:
-                result = publish(
-                    PlatformGitHub(set(report["files"])),
-                    read(work / "receipt.json"),
-                    report,
-                    validate(ROOT, work)[1],
-                    args.bot,
-                    f"https://github.com/{REPOSITORY}/actions/runs/"
-                    f"{run_id}/artifacts/"
-                    f"{positive_id(args.artifact_id)}",
-                )
+                if report["status"] == "ready":
+                    result = publish(
+                        PlatformGitHub(set(report["files"])),
+                        receipt,
+                        report,
+                        validate(ROOT, work)[1],
+                        args.bot,
+                        evidence_url,
+                    )
+                if report["replacementRequests"]:
+                    deliveries = {}
+                    result["replacementRequests"] = deliveries
+                    for request in report["replacementRequests"]:
+                        deliveries[request["profile"]] = publish_replacement(
+                            request, receipt, args.bot, evidence_url
+                        )
+                        write(work / "publication.json", result)
             except (EvidenceChanging, HistoryAdvanced) as error:
-                result = deferred(work, error, "publish")
+                deferral = deferred(work, error, "publish")
+                if not result.get("url") and not result.get("replacementRequests"):
+                    result = deferral
+                else:
+                    result["deferral"] = deferral
             write(work / "publication.json", result)
             print(json.dumps(result))
 

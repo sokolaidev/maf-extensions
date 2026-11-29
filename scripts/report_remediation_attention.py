@@ -405,6 +405,14 @@ def notify(kind: str, run: dict, values: dict, repo: str, run_id: str, attempt: 
         if len(stable) > 40:
             details += f"\n\nShowing 40 of {len(stable)} finding/component records; the linked artifacts retain all findings."
         context = ""
+        replacement = (
+            values.get("publication.json", {}).get("replacementRequests", {}).get(profile, {})
+        )
+        url = replacement.get("url", "")
+        if replacement.get("status") in {"created", "updated", "unchanged"} and re.fullmatch(
+            rf"https://github\.com/{re.escape(repo)}/pull/[1-9][0-9]*", url
+        ):
+            context = f"\n\n[Replacement release PR]({url})"
         for name in ("deferral.json", "competing-pulls.json", "publication.json"):
             if name in values:
                 context += f"\n\n{cell(name)}: {cell(json.dumps(values[name], sort_keys=True))}"
