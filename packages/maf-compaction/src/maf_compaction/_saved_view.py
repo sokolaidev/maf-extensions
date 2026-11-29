@@ -187,7 +187,8 @@ def _layout_data(carried: CarriedView) -> dict[str, Any] | None:
             known_links.extend([_unlinked(value) for value in known_links])
             sources.append(
                 [
-                    digest,
+                    # As the host was handed it: a host strategy may rewrite it on a later turn.
+                    carried.forms[i],
                     sorted({_state(s) for s in accepted}),
                     sorted(flags, key=canonical_json),
                     sorted({json_digest(value) for value in known_links}),
@@ -344,7 +345,7 @@ def _match(
     stopped: tuple[int, int] | None = None
     for index, message in enumerate(messages):
         position = len(matched)
-        digest = current.digests[index]
+        digest = current.form(index)
         if digest is None:
             _declined(DeclineReason.UNREADABLE, at=index, message=message)
             return None
@@ -426,7 +427,7 @@ def _match(
         _declined(DeclineReason.DUPLICATE)
         return None
     for at in range(consumed, len(messages)):
-        if _generated(messages[at]) or current.digests[at] in by_digest:
+        if _generated(messages[at]) or current.form(at) in by_digest:
             _declined(DeclineReason.TRAILING, at=at, message=messages[at])
             return None
     rebuilt: list[Message] = []

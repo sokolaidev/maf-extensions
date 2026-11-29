@@ -42,6 +42,7 @@ from agent_framework._compaction import (
 
 from ._anchored import AnchoredCompactionStrategy, _is_marker  # pyright: ignore[reportPrivateUsage]
 from ._artifacts import shed_note_text
+from ._handed_form import handed_digest
 from ._media import MESSAGE_COUNTED
 from ._preserve import _ATTRIBUTION_KEY, removable_spans  # pyright: ignore[reportPrivateUsage]
 from ._request import RECALL_PROMPT_KEY
@@ -183,6 +184,9 @@ class Handed:
     #: The message put in the list for each one handed: itself, unless a kept one stood in.
     stood: list[Message]
     portable: bool = True
+    #: Each message's digest as the host was handed it (:func:`~._handed_form.handed_form`),
+    #: which a persisted view records and matches; ``digests`` is the list this call handed.
+    forms: list[str | None] | None = None
 
     @classmethod
     def take(cls, messages: list[Message]) -> Handed:
@@ -193,7 +197,12 @@ class Handed:
             [_host_state(message) for message in messages],
             [_links(message) for message in messages],
             list(messages),
+            forms=[handed_digest(message) for message in messages],
         )
+
+    def form(self, index: int) -> str | None:
+        """The digest a persisted view records and matches for the message at ``index``."""
+        return self.digests[index] if self.forms is None else self.forms[index]
 
     def sources_still_match(self) -> bool:
         """Check the sources and their stand-ins before the completed pass releases either."""
@@ -246,6 +255,7 @@ class CarriedView:
         by_contents = {id(message.contents): message for message in self.view}
         self.contents: list[tuple[Content, ...]] = []
         self.digests: list[str | None] = []
+        self.forms: list[str | None] = []
         self.states: list[tuple[Any, ...]] = []
         self.links: list[Any] = []
         self.standing: list[Message | None] = []
@@ -256,6 +266,7 @@ class CarriedView:
         if continuing is not None:
             self.contents.extend(continuing.contents)
             self.digests.extend(continuing.digests)
+            self.forms.extend(continuing.forms)
             self.states.extend(continuing.states)
             self.links.extend(continuing.links)
             self.replaced.update(continuing.replaced)
@@ -270,6 +281,7 @@ class CarriedView:
                 self.replaced[len(self.contents)] = _host_state(message)
             self.contents.append(handed.contents[index])
             self.digests.append(handed.digests[index])
+            self.forms.append(handed.form(index))
             self.states.append(handed.states[index])
             self.links.append(handed.links[index])
             self.standing.append(self._member(handed.stood[index], by_contents))

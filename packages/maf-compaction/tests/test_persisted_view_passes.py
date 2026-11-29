@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import logging
 import threading
@@ -9,11 +10,19 @@ from collections import Counter
 from typing import Any, cast
 
 import pytest
-from agent_framework import AgentSession, Message
+from agent_framework import AgentSession, Content, Message
 from agent_framework._compaction import apply_compaction, project_included_messages
 from test_call_carryover import _budget, _Composed, _Rebuilding, _registry, _transcript
 
-from maf_compaction import CompactionBudgetExceeded, InMemoryViewStore, ViewKey, ViewPart
+from maf_compaction import (
+    CompactionBudgetExceeded,
+    InMemoryViewStore,
+    ViewKey,
+    ViewPart,
+    handed_form,
+)
+from maf_compaction._handed_form import handed_digest
+from maf_compaction._view_digest import content_digest
 
 pytestmark = pytest.mark.anyio
 
@@ -820,3 +829,81 @@ async def test_a_renamed_message_declines_with_both_ids_in_the_log(
     (line,) = [r.getMessage() for r in caplog.records if "saved view declined" in r.getMessage()]
     assert "host state is not one the layout accepts" in line, line
     assert "handed_id=renamed-by-the-host" in line and f"layout_id={original_id}" in line, line
+
+
+async def _host_pass(
+    registry: Any,
+    session: AgentSession,
+    messages: list[Message],
+    rewrite: Any,
+    *,
+    noted: bool,
+) -> None:
+    """:func:`_pass` behind a host strategy that rewrites messages in place before the package."""
+
+    async def compact(messages: list[Message]) -> bool:
+        with registry.activate(session) as stack:
+            strategy = cast(_Composed, stack.strategy)
+            await registry._load_view(session.session_id, strategy)
+            try:
+                return await strategy.compact_before(messages, options={})
+            except CompactionBudgetExceeded:
+                return True
+            finally:
+                await registry._persist_view(session.session_id, strategy)
+
+    async def host(messages: list[Message]) -> bool:
+        with handed_form(messages) if noted else contextlib.nullcontext():
+            rewrite(messages)
+            return await compact(messages)
+
+    await apply_compaction(messages, strategy=host)
+
+
+@pytest.mark.parametrize("noted", [True, False])
+async def test_a_host_rewrite_of_an_old_message_keeps_the_view_only_when_the_handed_form_is_noted(
+    caplog: pytest.LogCaptureFixture, noted: bool
+) -> None:
+    """A host that collapses an earlier copy of a repeated result once a newer copy arrives
+    rewrites an old message on a later turn, although the message it stores never changed."""
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = InMemoryViewStore()
+    session = AgentSession(session_id=f"host-rewrite-{noted}")
+
+    def untouched(messages: list[Message]) -> None:
+        return None
+
+    def collapse(messages: list[Message]) -> None:
+        messages[3].contents[:] = [Content.from_text("See the newer copy of this result.")]
+
+    await _host_pass(
+        _registry(budget, [], view_store=store),
+        session,
+        copy.deepcopy(transcript),
+        untouched,
+        noted=noted,
+    )
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _host_pass(
+            _registry(budget, [], view_store=store),
+            session,
+            copy.deepcopy(transcript),
+            collapse,
+            noted=noted,
+        )
+
+    if noted:
+        assert _modes(caplog) == ["persisted view restored"], _modes(caplog)
+    else:
+        assert _modes(caplog) == ["full (persisted view declined)"], _modes(caplog)
+
+
+async def test_the_handed_form_is_dropped_when_the_block_ends_and_ignores_another_message() -> None:
+    first = Message("user", ["as handed"], message_id="m1")
+    other = Message("user", ["as handed"], message_id="m1")
+    with handed_form([first]):
+        first.contents[:] = [Content.from_text("rewritten")]
+        assert handed_digest(first) == content_digest([Content.from_text("as handed")])
+        assert handed_digest(other) == content_digest(other.contents)
+    assert handed_digest(first) == content_digest(first.contents)
