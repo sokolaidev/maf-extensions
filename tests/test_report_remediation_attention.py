@@ -499,7 +499,14 @@ def test_attention_runs_after_all_evidence_jobs_even_when_they_succeed(kind, fil
         "queue": "max",
         "cancel-in-progress": False,
     }
-    assert job["steps"][-1]["run"].endswith(f"--kind {kind}")
+    reporter = next(step for step in job["steps"] if step.get("run", "").endswith(f"--kind {kind}"))
+    assert "report_remediation_attention.py" in reporter["run"]
+    if kind == "scan":
+        checkpoint = job["steps"][-1]
+        assert checkpoint["if"] == "always()"
+        assert checkpoint["with"]["name"] == report.SCAN_ORDER_ARTIFACT
+        assert checkpoint["with"]["overwrite"] is True
+        assert checkpoint["with"]["retention-days"] == 30
     assert (
         "publish" if kind in {"platform", "go"} else "check" if kind == "scan" else "update"
     ) in job["needs"]
