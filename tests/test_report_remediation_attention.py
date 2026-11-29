@@ -237,35 +237,107 @@ def test_stale_or_inconsistent_scan_refuses_reporting():
         report.scan_rows(values, "123", "2")
 
 
-def test_failed_scan_cannot_report_success_without_retained_findings(monkeypatch):
+def scan_job(profile, hour, conclusion):
+    return {
+        "name": f"Image security ({profile})",
+        "started_at": f"2026-11-21T{hour}:01:00Z",
+        "completed_at": f"2026-11-21T{hour}:05:00Z",
+        "steps": [{"name": "Enforce image vulnerability applicability", "conclusion": conclusion}],
+    }
+
+
+@pytest.mark.parametrize("hour", ["14", "15"])
+def test_failed_scan_cannot_report_success_without_retained_findings(monkeypatch, hour):
     run = source_run(path=".github/workflows/image-security.yml")
 
     def api(endpoint, *args):
         if "/artifacts?" in endpoint:
             return json.dumps([{"artifacts": []}])
         if "/jobs?" in endpoint:
-            return json.dumps(
-                [
-                    {
-                        "jobs": [
-                            {
-                                "name": "Image security (antivirus)",
-                                "steps": [
-                                    {
-                                        "name": "Enforce image vulnerability applicability",
-                                        "conclusion": "failure",
-                                    }
-                                ],
-                            }
-                        ]
-                    }
-                ]
-            )
+            return json.dumps([{"jobs": [scan_job("antivirus", hour, "failure")]}])
+        if endpoint.endswith("/attempts/1"):
+            return json.dumps({**run, "run_started_at": "2026-11-21T14:00:00Z"})
         return json.dumps(run)
 
     monkeypatch.setattr(report, "gh", api)
     with pytest.raises(ValueError, match="no retained findings"):
         report.collect("scan", "example/repo", "123", "2")
+
+
+@pytest.mark.parametrize("attempt", ["2", "3"])
+def test_partial_scan_rerun_reports_each_producing_attempt(monkeypatch, tmp_path, attempt):
+    probe = scan()
+    probe["build.json"]["run_attempt"] = "1"
+    probe["assessment.json"]["assessedAt"] = "2026-11-21T14:03:00Z"
+    pricing = {
+        "build.json": {"profile": "azure-pricing", "run_id": "123", "run_attempt": "2"},
+        "assessment.json": {
+            "outcome": "clean",
+            "findings": [],
+            "assessedAt": "2026-11-21T15:03:00Z",
+        },
+        "grype.json": {"matches": []},
+    }
+    jobs = [
+        scan_job("hyperlight-aks-probe", "14", "failure"),
+        scan_job("azure-pricing", "15", "success"),
+    ]
+    artifacts = [
+        {
+            "name": f"image-security-{profile}",
+            "id": artifact_id,
+            "created_at": f"2026-11-21T{hour}:04:00Z",
+            "expired": False,
+            "size_in_bytes": 1000,
+        }
+        for profile, artifact_id, hour in [
+            ("azure-pricing", 1, "14"),
+            ("hyperlight-aks-probe", 2, "14"),
+            ("azure-pricing", 3, "15"),
+        ]
+    ]
+    notices = []
+
+    def api(endpoint, *args, body=None):
+        if "/jobs?" in endpoint:
+            return json.dumps([{"jobs": jobs}])
+        if "/artifacts?" in endpoint:
+            return json.dumps([{"artifacts": artifacts}])
+        if "/issues?" in endpoint:
+            return "[[]]"
+        if body is not None:
+            notices.append(body["body"])
+            return "{}"
+        hour = 13 + int(endpoint.rsplit("/", 1)[1])
+        return json.dumps(
+            source_run(
+                path=".github/workflows/image-security.yml",
+                run_started_at=f"2026-11-21T{hour}:00:00Z",
+            )
+        )
+
+    def download(args, *, stdout, check):
+        artifact_id = int(args[-1].split("/")[-2])
+        stdout.write(archive(**{2: probe, 3: pricing}[artifact_id]))
+
+    monkeypatch.setattr(report, "gh", api)
+    monkeypatch.setattr(report.subprocess, "run", download)
+    monkeypatch.setattr(report, "retained_scan_order", lambda repo: {})
+    run, values = report.collect("scan", "example/repo", "123", attempt)
+    order = report.retain_scan_order(
+        "example/repo", values, "123", attempt, tmp_path / "order.json"
+    )
+    assert order == {
+        "azure-pricing": ("2026-11-21T15:03:00+00:00", 123, 2),
+        "hyperlight-aks-probe": ("2026-11-21T14:03:00+00:00", 123, 1),
+    }
+    report.notify("scan", run, values, "example/repo", "123", attempt, scan_order=order)
+    assert len(notices) == 1
+    assert "CVE-test" in notices[0] and "/runs/123/attempts/1)" in notices[0]
+
+    values["hyperlight-aks-probe"]["build.json"]["run_attempt"] = attempt
+    with pytest.raises(ValueError, match="another attempt"):
+        report.retain_scan_order("example/repo", values, "123", attempt, tmp_path / "order.json")
 
 
 def test_archive_reader_ignores_nested_evidence_and_traversal():
