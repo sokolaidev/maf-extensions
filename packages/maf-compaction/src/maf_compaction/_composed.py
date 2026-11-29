@@ -310,30 +310,43 @@ PASS_MODE_SAVED: Final[str] = "saved view"
 PASS_MODE_PERSISTED: Final[str] = "persisted view"
 #: Where a persisted view's binding carries the configuration fingerprint.
 _VIEW_CONFIGURATION_KEY: Final[str] = "configuration"
-#: The records' bookkeeping for a pending record request: what that record should hold. It moves
-#: when a model answer adds a tool group, after the pass that wrote a view, and shapes later record
-#: judgments, never what a view keeps or inserts, so a persisted view is not bound to it.
-_UNBOUND_RECORD_DECISIONS: Final[tuple[str, ...]] = (
-    "value_targets",
-    "value_target_anchor",
-    "value_target_groups",
-)
+
+
+def _without(state: dict[str, Any], *keys: str) -> dict[str, Any]:
+    return {key: value for key, value in state.items() if key not in keys}
 
 
 def _view_decisions(state: dict[str, Any]) -> dict[str, Any]:
-    """A strategy's session state without what a persisted view is not bound to."""
-    decisions = state.get("decisions")
-    if not isinstance(decisions, dict):
-        return state
-    records = cast(dict[str, Any], decisions).get("records")
-    if not isinstance(records, dict):
-        return state
-    kept = {
-        key: value
-        for key, value in cast(dict[str, Any], records).items()
-        if key not in _UNBOUND_RECORD_DECISIONS
-    }
-    return {**state, "decisions": {**cast(dict[str, Any], decisions), "records": kept}}
+    """Bind applied edits and policy. A later pass can advance a search or wait on its own."""
+    kept = _without(
+        state,
+        "searched_records",
+        "search_prompt",
+        "record_input_fits",
+        "batch_resume",
+        "pending_merges",
+        "refused_merges",
+        "split_merges",
+    )
+    if isinstance(coverage := state.get("merge_coverage"), dict):
+        kept["merge_coverage"] = _without(cast(dict[str, Any], coverage), "current", "answers")
+    if isinstance(decisions := state.get("decisions"), dict):
+        chain = _without(
+            cast(dict[str, Any], decisions),
+            "wait_since",
+            "anchor",
+            "quiet_through",
+            "declined_behind",
+        )
+        if isinstance(records := chain.get("records"), dict):
+            chain["records"] = _without(
+                cast(dict[str, Any], records),
+                "value_targets",
+                "value_target_anchor",
+                "value_target_groups",
+            )
+        kept["decisions"] = chain
+    return kept
 
 
 def _code_shape(code: CodeType) -> list[Any]:
@@ -2357,8 +2370,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     def persisted_view_binding(self, earlier_digest: str, current: str) -> str | None:
         """What binds a current-turn part to these decisions and to its earlier-turns part.
 
-        Every decision is bound, as the saved view binds them, but only through the current part,
-        which is rewritten after every pass anyway; the earlier part is named by its digest.
+        The current part binds the layout decisions, configuration and earlier part's digest.
         None when the settings cannot be fingerprinted (:meth:`configuration_fingerprint`).
         """
         return self._view_binding(self.session_state(), earlier_digest, current)

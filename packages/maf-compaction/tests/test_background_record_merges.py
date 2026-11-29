@@ -35,6 +35,7 @@ from test_session import TOKENIZER, Model, build_stack
 
 from maf_compaction import (
     CompactionBudgetExceeded,
+    InMemoryViewStore,
     SessionCompactionProvider,
     SessionCompactionRegistry,
     SessionToolResultRecallMiddleware,
@@ -635,6 +636,41 @@ class ToolModel(Model):
             return response
 
         return answer()
+
+
+async def test_next_run_restores_the_view_after_a_background_survey(caplog):
+    registry = SessionCompactionRegistry(
+        lambda: build_stack(budget=100_000), view_store=InMemoryViewStore()
+    )
+    session = AgentSession()
+    transcript = _history(2)
+    transcript.insert(2, Message("assistant", ["Checking the figures."], message_id="old-answer"))
+    with registry.activate(session) as stack:
+        # A previous compaction shed this message from the history the host reloads.
+        stack.strategy._shed_ids.add("old-answer")
+    session.state["in_memory"] = {"messages": deepcopy(transcript)}
+
+    @tool
+    async def lookup() -> str:
+        """Look up one fact."""
+        await running(registry._merge_work[session.session_id][1])
+        return "found"
+
+    agent = background_harness(registry, ToolModel(), lookup)
+    first = Message("user", ["Continue."], message_id="first")
+    with (
+        caplog.at_level(logging.INFO, logger="maf_compaction"),
+        observe_record_merges(lambda *args: None),
+    ):
+        result = await agent.run(first, session=session)
+    assert "Compaction background worker finished: merge events: survey=1." in caplog.text
+    assert session.state[registry.state_key]["strategy"]["search_prompt"]
+
+    session.state["in_memory"] = {"messages": [*transcript, first, *result.messages]}
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="maf_compaction"):
+        await agent.run(Message("user", ["Next."], message_id="next"), session=session)
+    assert "Compaction pass: mode=persisted view restored;" in caplog.text
 
 
 @pytest.mark.parametrize("early_close", [False, True])
