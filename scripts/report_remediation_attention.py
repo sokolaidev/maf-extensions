@@ -356,16 +356,20 @@ def notify(kind: str, run: dict, values: dict, repo: str, run_id: str, attempt: 
         print("No retained findings require a new maintainer notification.")
         return
     endpoint = f"repos/{repo}/issues"
-    pages = json.loads(
-        gh(f"{endpoint}?state=all&sort=created&direction=asc&per_page=100", "--paginate", "--slurp")
-    )
-    issues = [issue for page in pages for issue in page]
     run_url = f"https://github.com/{repo}/actions/runs/{run_id}/attempts/{attempt}"
     for profile, findings in sorted(grouped.items()):
         if not re.fullmatch(r"[a-z0-9-]+", profile):
             raise ValueError("Invalid image profile")
         marker = f"<!-- image-remediation-attention:{profile} -->"
         lane = f"<!-- image-remediation-workflow:{kind} -->"
+        pages = json.loads(
+            gh(
+                f"{endpoint}?state=all&sort=created&direction=asc&per_page=100",
+                "--paginate",
+                "--slurp",
+            )
+        )
+        issues = [issue for page in pages for issue in page]
         tracker = image_issue.select(issues, profile)
         observation = None
         if kind == "scan":
@@ -373,8 +377,16 @@ def notify(kind: str, run: dict, values: dict, repo: str, run_id: str, attempt: 
             if collected.tzinfo is None:
                 raise ValueError("Scan ordering requires a timezone-aware observation")
             observation = (collected.astimezone(UTC).isoformat(), int(run_id), int(attempt))
-            previous = image_issue.lanes(tracker).get(kind, {}).get("observation")
-            if previous is not None and observation <= tuple(previous):
+            previous = max(
+                (
+                    tuple(saved)
+                    for candidate in image_issue.matches(issues, profile)
+                    if (saved := image_issue.lanes(candidate).get(kind, {}).get("observation"))
+                    is not None
+                ),
+                default=None,
+            )
+            if previous is not None and observation <= previous:
                 if tracker is not None:
                     retire_linked(endpoint, tracker, profile, issues)
                 continue

@@ -9,9 +9,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -96,6 +97,161 @@ class IssueAPI:
 
 
 class TestImageIssueReporting(unittest.TestCase):
+    def test_closed_reports_create_one_successor_across_reporters(self):
+        for kind in ("scan", "platform", "go", "chrome"):
+            for reason in ("completed", "not_planned"):
+                with self.subTest(kind=kind, reason=reason):
+                    api = IssueAPI()
+                    historical = observe(None, "release", {"finding:historical"}) | {
+                        "state": "closed",
+                        "state_reason": reason,
+                    }
+                    api.items.append(copy.deepcopy(historical))
+                    values = (
+                        scan("2")
+                        if kind == "scan"
+                        else {
+                            "receipt.json": {"before": "157", "package": {"version": "158"}},
+                            "delivery-requirement.json": {"kind": "security"},
+                        }
+                        if kind == "chrome"
+                        else {
+                            "plan.json": {
+                                "findings": [
+                                    FINDING
+                                    | {
+                                        "profile": "antivirus",
+                                        "component": "python",
+                                        "installed": "1",
+                                        "status": "unsupported-component",
+                                    }
+                                ]
+                            }
+                        }
+                    )
+                    if kind == "chrome":
+                        historical["body"] = historical["body"].replace(
+                            "antivirus", "document-export"
+                        )
+                        api.items[0] = copy.deepcopy(historical)
+                    with patch.object(attention, "gh", api.gh):
+                        attention.notify(kind, RUN, values, "example/repo", "2", "1")
+                        attention.notify(kind, RUN, values, "example/repo", "2", "1")
+                    self.assertEqual(len(api.items), 2)
+                    self.assertEqual(api.items[0], historical)
+                    self.assertEqual(api.items[1]["state"], "open")
+                    self.assertEqual(set(shared.lanes(api.items[1])), {kind})
+                    self.assertIn("Earlier report: #1", api.items[1]["body"])
+                    self.assertEqual(api.comments, [])
+                    self.assertEqual(len(api.writes), 1)
+
+    def test_release_refreshes_issue_selection_after_evidence_collection(self):
+        api = IssueAPI()
+        state = {
+            "resolved": False,
+            "currentVersion": "0.1.0",
+            "currentDigest": "sha256:" + "a" * 64,
+            "releaseEvidence": "release",
+            "status": "Blocked on remediation",
+            "reasons": {"vulnerabilities": {"findings": [FINDING], "evidence": "monitor"}},
+        }
+        release.reconcile(api, "antivirus", state, None)
+        api.writes.clear()
+        state["reasons"]["vulnerabilities"]["findings"].append(FINDING | {"id": "CVE-new"})
+        snapshot = SimpleNamespace(
+            reference="stable",
+            catalogue={
+                "current": {"antivirus": "current"},
+                "releases": {"current": {"sourceCommit": "a" * 40}},
+            },
+        )
+
+        def baseline(*_):
+            api.items[0]["state"] = "closed"
+            return {}
+
+        with ExitStack() as stack:
+            for name, value in (
+                ("package_requirements", {}),
+                ("candidates", {}),
+                ("changed_inputs", []),
+                ("git", "a" * 40),
+                ("desired", state),
+                ("GitHub", api),
+            ):
+                stack.enter_context(patch.object(release, name, return_value=value))
+            stack.enter_context(patch.object(release, "baseline", side_effect=baseline))
+            stack.enter_context(patch.object(release.History, "head", return_value=snapshot))
+            stack.enter_context(patch.object(sys, "argv", ["image_release_needed.py"]))
+            stack.enter_context(
+                patch.dict(
+                    release.os.environ,
+                    {
+                        "GITHUB_REPOSITORY": release.REPOSITORY,
+                        "GITHUB_REF": "refs/heads/main",
+                        "GITHUB_EVENT_NAME": "workflow_run",
+                    },
+                )
+            )
+            release.main()
+            historical = copy.deepcopy(api.items[0])
+            release.main()
+        self.assertEqual(len(api.items), 2)
+        self.assertEqual(api.items[0], historical)
+        self.assertEqual(api.items[1]["state"], "open")
+        self.assertEqual(api.comments, [])
+        self.assertEqual(len(api.writes), 1)
+        self.assertEqual(api.writes[0][0], f"repos/{release.REPOSITORY}/issues")
+        self.assertEqual(api.writes[0][1], "POST")
+
+    def test_profile_selection_observes_closure_during_another_profile_write(self):
+        api = IssueAPI()
+        graphviz = observe(None, "platform", {"finding:old"})
+        graphviz["body"] = graphviz["body"].replace("antivirus", "graphviz")
+        antivirus = observe(None, "platform", {"finding:CVE-test"}) | {"number": 2}
+        api.items = [graphviz, antivirus]
+
+        def gh(endpoint, *args, body=None):
+            if endpoint.endswith("/2") and "PATCH" in args:
+                api.items[0]["state"] = "closed"
+            return api.gh(endpoint, *args, body=body)
+
+        values = {
+            "plan.json": {
+                "findings": [
+                    FINDING
+                    | {
+                        "profile": profile,
+                        "component": "python",
+                        "installed": "1",
+                        "status": "unsupported-component",
+                    }
+                    for profile in ("antivirus", "graphviz")
+                ]
+            }
+        }
+        with patch.object(attention, "gh", gh):
+            attention.notify("platform", RUN, values, "example/repo", "2", "1")
+        self.assertEqual(len(api.items), 3)
+        self.assertEqual(api.items[0]["state"], "closed")
+        self.assertEqual(api.items[2]["state"], "open")
+        self.assertTrue(all(not endpoint.endswith("/1") for endpoint, _, _ in api.writes))
+        self.assertEqual(api.comments, [])
+
+    def test_closed_scan_watermark_blocks_stale_findings_without_opening_issue(self):
+        api = IssueAPI()
+        with patch.object(attention, "gh", api.gh):
+            attention.notify("scan", RUN, scan("3", clean=False), "example/repo", "3", "1")
+            attention.notify("scan", RUN, scan("4", clean=True), "example/repo", "4", "1")
+            api.items[0]["state"] = "closed"
+            historical = copy.deepcopy(api.items)
+            writes = len(api.writes)
+            attention.notify("scan", RUN, scan("2"), "example/repo", "2", "1")
+            attention.notify("scan", RUN, scan("4", clean=True), "example/repo", "4", "1")
+            attention.notify("scan", RUN, scan("5", clean=True), "example/repo", "5", "1")
+        self.assertEqual(api.items, historical)
+        self.assertEqual(len(api.writes), writes)
+        self.assertEqual(api.comments, [])
     def test_large_shared_reports_preserve_evidence_state_and_recovery_updates(self):
         tracker = None
         for lane in ("scan", "platform", "go", "chrome"):
@@ -180,7 +336,7 @@ class TestImageIssueReporting(unittest.TestCase):
         self.assertEqual(api.items[2]["state"], "open")
         self.assertEqual(api.comments, [])
 
-    def test_two_dismissed_legacy_reports_retain_the_latest_release_baseline(self):
+    def test_closed_legacy_reports_are_linked_without_inheriting_old_lanes(self):
         state = {
             "resolved": False,
             "reasons": {"vulnerabilities": {"findings": [FINDING, FINDING | {"id": "CVE-other"}]}},
@@ -198,15 +354,17 @@ class TestImageIssueReporting(unittest.TestCase):
             "body": "<!-- image-remediation-attention:antivirus -->",
         }
         selected = shared.select([legacy, remediation], "antivirus")
-        self.assertEqual(selected, remediation)
-        adopted = observe(selected, "platform", {"finding:CVE-test"}, related=[legacy])
-        self.assertEqual(adopted["state"], "closed")
-        self.assertIn("<!-- image-release-state", adopted["body"])
-        refreshed = observe(adopted, "release", shared.release_signals(state))
-        self.assertEqual(refreshed["state"], "closed")
-        self.assertIn("finding:CVE-other", shared.lanes(refreshed)["release"]["signals"])
+        self.assertIsNone(selected)
+        adopted = observe(
+            selected, "platform", {"finding:CVE-test"}, related=[legacy, remediation]
+        )
+        self.assertEqual(adopted["state"], "open")
+        self.assertNotIn("<!-- image-release-state", adopted["body"])
+        self.assertEqual(set(shared.lanes(adopted)), {"platform"})
+        self.assertIn("Earlier report: #9", adopted["body"])
+        self.assertIn("Earlier report: #10", adopted["body"])
 
-    def test_release_reconciliation_keeps_prose_edits_and_removal_quiet(self):
+    def test_release_reconciliation_creates_successor_without_editing_closed_report(self):
         packages = [
             {"package": "one", "minimumVersion": "1.0.0", "reason": "Original reason"},
             {"package": "two", "minimumVersion": "2.0.0", "reason": "Another reason"},
@@ -222,11 +380,15 @@ class TestImageIssueReporting(unittest.TestCase):
         api = IssueAPI()
         release.reconcile(api, "antivirus", state, None)
         api.items[0]["state"] = "closed"
+        historical = copy.deepcopy(api.items[0])
         packages[0]["reason"] = "Clarified reason"
         packages.pop()
         release.reconcile(api, "antivirus", state, api.items[0])
-        self.assertEqual(api.items[0]["state"], "closed")
-        self.assertIn("Clarified reason", api.items[0]["body"])
+        self.assertEqual(api.items[0], historical)
+        self.assertEqual(len(api.items), 2)
+        self.assertEqual(api.items[1]["state"], "open")
+        self.assertIn("Clarified reason", api.items[1]["body"])
+        self.assertIn("Earlier report: #1", api.items[1]["body"])
         self.assertEqual(api.comments, [])
 
     def test_stale_scan_cannot_replace_newer_findings_or_recovery(self):
@@ -261,7 +423,7 @@ class TestImageIssueReporting(unittest.TestCase):
         self.assertIsNone(shared.notice(tracker | {"state": "open"}, signals))
         packages[0]["minimumVersion"] = "1.1.0"
         self.assertEqual(
-            observe(tracker, "release", shared.release_signals(state))["state"], "open"
+            observe(tracker, "release", shared.release_signals(state)), tracker
         )
 
     def test_legacy_release_dismissal_survives_partial_remediation_adoption(self):
@@ -280,10 +442,10 @@ class TestImageIssueReporting(unittest.TestCase):
         self.assertEqual(adopted["state"], "closed")
         refreshed = observe(adopted, "release", shared.release_signals(state))
         self.assertEqual(refreshed["state"], "closed")
-        self.assertIn("finding:CVE-other", shared.lanes(refreshed)["release"]["signals"])
+        self.assertEqual(refreshed, legacy)
         state["reasons"]["vulnerabilities"]["findings"].append(FINDING | {"id": "CVE-new"})
         self.assertEqual(
-            observe(refreshed, "release", shared.release_signals(state))["state"], "open"
+            observe(refreshed, "release", shared.release_signals(state)), legacy
         )
 
     def test_chrome_advisory_signals_ignore_image_identity_and_installed_version(self):
@@ -309,7 +471,10 @@ class TestImageIssueReporting(unittest.TestCase):
             expected["findings"][0]["severity"] = "Critical"
             values["delivery-requirement.json"] = chrome_security.requirement(expected)
             attention.notify("chrome", RUN, values, "example/repo", "3", "1")
-        self.assertEqual(api.items[0]["state"], "open")
+        self.assertEqual(api.items[0]["state"], "closed")
+        self.assertEqual(len(api.items), 2)
+        self.assertEqual(api.items[1]["state"], "open")
+        self.assertEqual(len(api.comments), 1)
 
     def test_existing_canonical_state_imports_open_legacy_activity(self):
         legacy = {
@@ -321,9 +486,12 @@ class TestImageIssueReporting(unittest.TestCase):
             with self.subTest(state=state):
                 canonical = observe(None, "release", {"finding:CVE-test"}) | {"state": state}
                 updated = observe(canonical, "release", set(), active=False, related=[legacy])
-                self.assertEqual(updated["state"], "open")
-                self.assertTrue(shared.lanes(updated)["legacy-remediation"]["active"])
-                self.assertFalse(shared.lanes(updated)["release"]["active"])
+                if state == "closed":
+                    self.assertEqual(updated, canonical)
+                else:
+                    self.assertEqual(updated["state"], "open")
+                    self.assertTrue(shared.lanes(updated)["legacy-remediation"]["active"])
+                    self.assertFalse(shared.lanes(updated)["release"]["active"])
 
     def test_receipts_distinguish_recurrence_from_retry_and_evidence_refresh(self):
         first = observe(None, "scan", {"finding:A"})
@@ -389,9 +557,10 @@ class TestImageIssueReporting(unittest.TestCase):
                 )
                 self.assertEqual(rows[0]["severity"], "Critical")
                 updated = observe(high, "platform", shared.findings_signals(rows))
-                self.assertEqual(updated["state"], "open")
+                self.assertEqual(updated, high)
+                self.assertIn("critical:CVE-test", shared.findings_signals(rows))
 
-    def test_clean_scan_clears_only_its_section_and_recurrence_reopens(self):
+    def test_clean_scan_clears_only_its_section_and_recurrence_creates_successor(self):
         api = IssueAPI()
         with patch.object(attention, "gh", api.gh):
             attention.notify("scan", RUN, scan("1"), "example/repo", "1", "1")
@@ -401,8 +570,10 @@ class TestImageIssueReporting(unittest.TestCase):
             self.assertEqual(api.items[0]["state"], "open")
             api.items[0]["state"] = "closed"
             attention.notify("scan", RUN, scan("3"), "example/repo", "3", "1")
-        self.assertEqual(len(api.items), 1)
-        self.assertEqual(api.items[0]["state"], "open")
+        self.assertEqual(len(api.items), 2)
+        self.assertEqual(api.items[0]["state"], "closed")
+        self.assertEqual(api.items[1]["state"], "open")
+        self.assertEqual(api.comments, [])
 
     def test_missing_scan_does_not_clear_findings_or_other_reporters(self):
         api = IssueAPI()
