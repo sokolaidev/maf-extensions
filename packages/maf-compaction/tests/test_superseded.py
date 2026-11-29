@@ -722,3 +722,78 @@ async def test_an_edit_made_before_the_reasoning_is_put_back_on_the_stored_histo
     latched.restore_decisions(replace(latched.decision_state(), resources_latched=True))
     await latched(fresh)
     assert _result_of(fresh, "q1").result == BODY, "with no accepted edit, nothing before it"
+
+
+def _occurrence(message_id: str, call_id: str, file_name: str) -> list[Message]:
+    return [
+        Message(
+            role="assistant",
+            contents=[
+                Content.from_function_call(
+                    call_id=call_id, name=READ, arguments={"file_name": file_name}
+                )
+            ],
+            message_id=f"{message_id}-call",
+        ),
+        Message(
+            role="tool",
+            contents=[Content.from_function_result(call_id=call_id, result=BODY)],
+            message_id=f"{message_id}-result",
+        ),
+    ]
+
+
+async def test_a_reused_call_id_replays_only_the_occurrence_that_was_superseded() -> None:
+    strategy = _strategy()
+    first = [*_occurrence("ra", "call_0", "a.txt"), *_write("w1", "a.txt")]
+    assert await strategy(deepcopy(first))
+    later = [
+        *deepcopy(first),
+        *_occurrence("rb", "call_0", "b.txt"),
+        _reasoning("think"),
+        *_write("w2", "b.txt"),
+    ]
+    await strategy(later)
+    results = [c for m in later for c in m.contents if c.type == "function_result"]
+    assert results[0].result == SUPERSEDED_RESULT_TEMPLATE.format(call_id="w1")
+    assert results[2].result == BODY, "the other resource's read sits before the reasoning"
+
+
+async def test_an_ambiguous_occurrence_replays_nothing() -> None:
+    strategy = _strategy()
+    first = [*_occurrence("ra", "call_0", "a.txt"), *_write("w1", "a.txt")]
+    assert await strategy(deepcopy(first))
+    # The host's history now holds two messages under one id, with one call id and one text.
+    twice = [
+        *deepcopy(first[:2]),
+        *deepcopy(first[:2]),
+        _reasoning("think"),
+        *_write("w1", "a.txt"),
+    ]
+    await strategy(twice)
+    results = [c for m in twice for c in m.contents if c.type == "function_result"]
+    assert results[0].result == BODY and results[1].result == BODY
+
+
+async def test_an_accepted_edit_returns_after_its_superseder_is_excluded() -> None:
+    strategy = _strategy()
+    original = [*_read("r1"), *_write("w1")]
+    assert await strategy(deepcopy(original))
+    stored = [*deepcopy(original), _reasoning("think")]
+    for message in stored[2:4]:
+        message.additional_properties[EXCLUDED_KEY] = True
+    assert await strategy(stored)
+    assert _stale(stored, "r1", by="w1")
+
+
+async def test_the_standalone_strategy_carries_its_accepted_edits_in_session_state() -> None:
+    strategy = _strategy()
+    original = [*_read("r1"), *_write("w1")]
+    assert await strategy(deepcopy(original))
+    state = json.loads(json.dumps(strategy.session_state()))
+    rebuilt = _strategy()
+    rebuilt.restore_session_state(state)
+    assert rebuilt.accepted_edits == strategy.accepted_edits
+    stored = [*deepcopy(original), _reasoning("think")]
+    assert await rebuilt(stored)
+    assert _stale(stored, "r1", by="w1")

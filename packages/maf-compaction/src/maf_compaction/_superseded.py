@@ -22,8 +22,9 @@ superseded argument is replaced in place, so every call keeps its id, its name, 
 arguments and a JSON object of arguments. Nothing is excluded and no message is removed.
 Nothing at or before the last retained reasoning block is edited anew, since a signed
 reasoning block is bound to the prefix it was produced on; a replacement accepted before that
-reasoning existed is put back there from the strategy's accepted edits, which the composition
-keeps in its decisions. A stand-in is recognised by the provenance recorded on its message
+reasoning existed is put back there from the strategy's accepted edits, whatever the current
+plan says, and the composition keeps them in its decisions and the strategy alone in
+``session_state()``. A stand-in is recognised by the provenance recorded on its message
 (:data:`SUPERSEDED_RESULTS_KEY`), never by its text alone. Every other decision is a pure
 function of the messages, so a second pass over its own output changes nothing.
 """
@@ -32,6 +33,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
@@ -44,6 +46,7 @@ from ._carryover import _drop_token_count  # pyright: ignore[reportPrivateUsage]
 from ._occurrences import function_result_candidates
 from ._offload import off_loop
 from ._preserve import is_preserved
+from ._shed import durable_message_id
 from ._toolsummary import _last_reasoning_index  # pyright: ignore[reportPrivateUsage]
 from ._view_digest import json_digest
 
@@ -234,7 +237,21 @@ def _is_stand_in(message: Message, result: Content, text: str) -> bool:
 
 
 def _edit_key(owner: _Owner) -> str | None:
-    """What binds a replacement to its source: the call, which half, and the original's digest."""
+    """What binds a replacement to one occurrence and its source.
+
+    The owning message's durable id and the content's position in it name the occurrence,
+    since providers reuse call ids; the half, the call id and the original's digest name the
+    source. None when the message has no durable id, so nothing unidentifiable is replayed.
+    """
+    message_id = owner.message.message_id
+    if not durable_message_id(message_id):
+        return None
+    slot = next(
+        (index for index, content in enumerate(owner.message.contents) if content is owner.content),
+        None,
+    )
+    if slot is None:
+        return None
     if owner.is_result:
         source: Any = _result_text(owner.content)
     else:
@@ -247,7 +264,7 @@ def _edit_key(owner: _Owner) -> str | None:
     except (TypeError, ValueError):
         return None
     half = _EditHalf.RESULT if owner.is_result else _EditHalf.ARGUMENTS
-    return f"{half}:{owner.content.call_id}:{digest}"
+    return json.dumps([half.value, message_id, slot, owner.content.call_id, digest])
 
 
 class _EditHalf(StrEnum):
@@ -299,6 +316,7 @@ def _rewritable_result(content: Content) -> bool:
 
 
 _COMPACT: Final[tuple[str, str]] = (",", ":")
+_ACCEPTED_EDITS_KEY: Final[str] = "accepted_edits"
 #: The text item fields a stand-in carries over: its text and its properties.
 _STAND_IN_FIELDS: Final[set[str]] = {"text", "additional_properties"}
 
@@ -394,30 +412,71 @@ class SupersededResourceCompactionStrategy:
     def apply(self, messages: list[Message]) -> bool:
         """Replace what later calls superseded, in place, and report whether anything changed.
 
-        Nothing at or before the last retained reasoning block is edited anew: its signature is
-        bound to the prefix it was produced on. A replacement made before that reasoning existed
-        is put back there, from :attr:`accepted_edits`, so the reasoning still sees that prefix.
+        Accepted edits are put back first, wherever their source still stands, whatever the
+        current plan now says: each is a decision already sent, keyed to one occurrence (the
+        message's durable id and the content's position) and to the digest of what it
+        replaced, and a key two occurrences share is neither replayed nor recorded. Then new
+        edits are made, never at or before the last retained reasoning block, whose signature
+        is bound to the prefix it was produced on.
         """
         barrier = _last_reasoning_index(messages)
         positions = {id(message): index for index, message in enumerate(messages)}
+        occurrences = self._occurrences(messages)
+        counts = Counter(key for _, key in occurrences)
         changed = False
+        # An accepted edit is a decision already sent, so it is put back wherever its source
+        # still stands, whatever the current plan says about the call that superseded it.
+        for owner, key in occurrences:
+            recorded = self._accepted.get(key)
+            if recorded is not None and counts[key] == 1 and not is_preserved(owner.message):
+                changed = self._replace(owner, recorded) or changed
         for owner, superseded_by in self._plan(messages):
-            key = _edit_key(owner)
-            if key is None:
-                continue
             if positions[id(owner.message)] <= barrier:
-                recorded = self._accepted.get(key)
-                if recorded is None:
-                    continue
-                superseded_by = recorded
-            if owner.is_result:
-                replaced = self._replace_result(owner, superseded_by)
-            else:
-                replaced = self._replace_arguments(owner, superseded_by)
-            if replaced:
+                continue
+            key = _edit_key(owner)
+            if not self._replace(owner, superseded_by):
+                continue
+            changed = True
+            if key is not None and counts[key] == 1:
                 self._accepted[key] = superseded_by
-            changed = replaced or changed
         return changed
+
+    def _replace(self, owner: _Owner, superseded_by: str) -> bool:
+        if owner.is_result:
+            return self._replace_result(owner, superseded_by)
+        return self._replace_arguments(owner, superseded_by)
+
+    def _occurrences(self, messages: list[Message]) -> list[tuple[_Owner, str]]:
+        """Every included result and tracked call's content arguments, with its edit key."""
+        found: list[tuple[_Owner, str]] = []
+        for message in messages:
+            if _is_excluded(message):
+                continue
+            for content in message.contents:
+                if content.type == "function_result":
+                    owner = _Owner(message, content, is_result=True)
+                elif content.type == "function_call" and (
+                    spec := self._by_name.get(content.name or "")
+                ):
+                    if not spec.content_args:
+                        continue
+                    owner = _Owner(
+                        message, content, is_result=False, content_args=spec.content_args
+                    )
+                else:
+                    continue
+                if (key := _edit_key(owner)) is not None:
+                    found.append((owner, key))
+        return found
+
+    def session_state(self) -> dict[str, Any]:
+        """The accepted edits as JSON-safe state, for a host that rebuilds the strategy."""
+        return {_ACCEPTED_EDITS_KEY: [[key, by] for key, by in sorted(self._accepted.items())]}
+
+    def restore_session_state(self, data: Mapping[str, Any]) -> None:
+        """Put back state taken by :meth:`session_state`."""
+        edits = cast(list[list[str]], data.get(_ACCEPTED_EDITS_KEY, []))
+        self._accepted = {str(key): str(by) for key, by in edits}
 
     def _key(self, tool: str, argument: str, value: Any) -> str | None:
         if self.resource_key is not None:
