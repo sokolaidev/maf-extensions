@@ -15,6 +15,7 @@ from agent_framework import (
     ResponseStream,
     tool,
 )
+from agent_framework._compaction import EXCLUDED_KEY
 from test_background_record_merges import background_harness, prepared, running, tool_reply
 from test_record_budget import _history, _Summarizer
 from test_session import Model, build_stack
@@ -98,7 +99,8 @@ async def test_closing_with_work_unapplied_says_so_in_the_log(caplog):
     )
 
 
-async def test_a_discarded_ready_answer_says_so_in_the_log(caplog):
+async def test_an_answer_whose_record_was_edited_is_discarded_naming_the_edit(caplog):
+    """#3001: every record is still there under its id, so the discard says one was edited."""
     strategy, work, messages = await prepared()
     await work.start(tool_reply())
     await running(work)
@@ -106,8 +108,41 @@ async def test_a_discarded_ready_answer_says_so_in_the_log(caplog):
     with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
         assert not await work.apply_ready(messages)
     assert "discarded a ready background merge of" in caplog.text
-    assert "sources_unavailable" in caplog.text
+    assert "sources_edited (records=" in caplog.text and "edited since asked" in caplog.text
     assert strategy.records_merged == 0
+    await work.close()
+
+
+async def test_an_answer_whose_record_is_gone_is_discarded_as_unavailable(caplog):
+    strategy, work, messages = await prepared()
+    await work.start(tool_reply())
+    await running(work)
+    del messages[2:4]  # a record's call and result, no longer in the history
+    with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+        assert not await work.apply_ready(messages)
+    assert "sources_unavailable (missing records=2" in caplog.text
+    assert strategy.records_merged == 0
+    await work.close()
+
+
+@pytest.mark.parametrize("where", ["after_the_batch", "at_the_end"])
+async def test_an_answer_is_applied_after_a_later_pass_excludes_reasoning_after_its_batch(where):
+    """#3001: the old ``sources_unavailable`` loop. The batch's key folded in the excluded
+    reasoning after it, so the run's next call, whose pass excluded more, never matched it.
+    The answer is now applied by its records' own lineage, which later history does not move."""
+    strategy, work, messages = await prepared()
+    await work.start(tool_reply())
+    await running(work)
+    assert len(work._ready) == 1, "the premise: one answer is ready"
+    reasoning = Message(
+        "assistant", [Content.from_text_reasoning(text="the next step")], message_id="r-later"
+    )
+    reasoning.additional_properties[EXCLUDED_KEY] = True
+    handed = list(messages)
+    handed.insert(len(handed) - 1 if where == "after_the_batch" else len(handed), reasoning)
+
+    assert await work.apply_ready(handed)
+    assert strategy.records_merged == 1
     await work.close()
 
 

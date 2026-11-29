@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 
 from agent_framework import Message
@@ -101,6 +101,12 @@ class BackgroundRecords:
     originals: dict[int, dict[str, Any]]
     held_tokens: int
     exclusions: dict[str, int]
+    #: Each projected record's own lineage and the durable ids of the messages it stands for,
+    #: by the record's identity: what a ready answer is applied by (#3001). Unlike the record's
+    #: id, neither folds in the excluded reasoning after it, which later history moves.
+    identities: dict[int, tuple[str, tuple[str, ...]]] = field(
+        default_factory=lambda: dict[int, tuple[str, tuple[str, ...]]]()
+    )
 
     def annotate(self, tokenizer: TokenizerProtocol) -> None:
         """Keep the source weights on the projection and measure newly inserted records."""
@@ -120,6 +126,7 @@ class BackgroundRecords:
         )
         messages: list[Message] = []
         originals: dict[int, dict[str, Any]] = {}
+        identities: dict[int, tuple[str, tuple[str, ...]]] = {}
         weights: list[int] = []
         # A later excluded reasoning block is part of the source certificate. Fold its
         # durable id into the suffix once for all preceding records.
@@ -165,6 +172,15 @@ class BackgroundRecords:
             lineage = source_lineage(history, [group])
             if lineage and durable:
                 record.message_id = "record-" + lineage + suffix.hexdigest()
+            if lineage:
+                identities[id(record)] = (
+                    lineage,
+                    tuple(
+                        str(member.message_id)
+                        for member in history[int(group["start_index"]) : last + 1]
+                        if durable_message_id(member.message_id)
+                    ),
+                )
             originals[id(record)] = group
             messages.append(record)
             end = int(group["start_index"])
@@ -184,4 +200,4 @@ class BackgroundRecords:
             annotation = message.additional_properties[GROUP_ANNOTATION_KEY]
             annotation[GROUP_TOKEN_COUNT_KEY] = tokens
             annotation[GROUP_TOKEN_COUNT_BASIS_KEY] = TOKEN_COUNT_BASIS_VERSION
-        return cls(messages, originals, held, exclusions)
+        return cls(messages, originals, held, exclusions, identities)

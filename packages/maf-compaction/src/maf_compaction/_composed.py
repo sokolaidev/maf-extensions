@@ -193,27 +193,63 @@ def _first_batch_with_sources(
     return None
 
 
-def _background_batch_with_sources(
+def _record_identities(
+    records: BackgroundRecords, messages: list[Message], groups: list[dict[str, Any]]
+) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+    """A projected batch's records by their own lineage, and the durable ids behind them.
+
+    None when a record has no lineage of its own: one the worker inserted, or one whose source
+    cannot be fingerprinted.
+    """
+    lineages: list[str] = []
+    ids: list[str] = []
+    for group in groups:
+        identity = records.identities.get(id(messages[int(group["end_index"])]))
+        if identity is None:
+            return None
+        lineages.append(identity[0])
+        ids.extend(identity[1])
+    return tuple(lineages), tuple(ids)
+
+
+def _background_batch_with_records(
     messages: list[Message],
-    count: int,
-    sources: str,
+    record_lineages: tuple[str, ...],
     *,
     captured_guarded: bool | None = None,
     searched_guarded: bool | None = None,
 ) -> list[dict[str, Any]] | None:
-    """Find a background answer's batch, choosing records as the snapshot and its search did.
+    """Find a background answer's batch by its records' own lineages, in order (#3001).
 
-    Which records are eligible depends on the reasoning-prefix guard, and the gaps between them
-    are part of the key. A pass whose guard differs from the snapshot's would key other gaps.
+    The records are chosen as the snapshot and its search chose them: which are eligible
+    depends on the reasoning-prefix guard. What follows the batch -- reasoning a later pass
+    excluded, a turn the run added -- no longer moves the match; an edited record does.
     """
+    if not record_lineages:
+        return None
     with _guard_as(captured_guarded):
         records = BackgroundRecords.capture(messages)
     with _guard_as(searched_guarded):
         groups = consolidatable_record_groups(records.messages)
-    batch = _first_batch_with_sources(records.messages, groups, count, sources)
-    if batch is None:
-        return None
-    return [records.originals[id(records.messages[int(group["end_index"])])] for group in batch]
+    count = len(record_lineages)
+    for index in range(len(groups) - count + 1):
+        batch = groups[index : index + count]
+        found = _record_identities(records, records.messages, batch)
+        if found is not None and found[0] == record_lineages:
+            return [
+                records.originals[id(records.messages[int(group["end_index"])])] for group in batch
+            ]
+    return None
+
+
+def _missing_and_edited(messages: list[Message], record_ids: tuple[str, ...]) -> tuple[int, int]:
+    """How many of a batch's records the pass no longer holds, and how many it holds changed.
+
+    An answer whose batch is not found is discarded either way; the counts say which it was.
+    """
+    present = {message.message_id for message in messages if message.message_id}
+    missing = sum(1 for record_id in record_ids if record_id not in present)
+    return missing, len(record_ids) - missing
 
 
 def _expected_record_groups(
@@ -296,6 +332,10 @@ class _PreparedMerge:
     transcript: str
     answer: _RecordAnswer
     prompt: str
+    #: The batch's records by their own lineage, which later history does not move (#3001),
+    #: and the durable ids of the messages they stand for, which tell an edit from a removal.
+    record_lineages: tuple[str, ...] = ()
+    record_ids: tuple[str, ...] = ()
     #: The reasoning-prefix guard when the snapshot was captured and when the worker keyed the
     #: batch; None where the answer was prepared without a snapshot of its own.
     captured_guarded: bool | None = None
@@ -561,6 +601,8 @@ class _RecordMergeWork:
             count: int,
             transcript: str,
             answer: _RecordAnswer,
+            record_lineages: tuple[str, ...],
+            record_ids: tuple[str, ...],
             searched_guarded: bool,
         ) -> None:
             if generation == self._generation:
@@ -571,6 +613,8 @@ class _RecordMergeWork:
                         transcript,
                         answer,
                         prompt,
+                        record_lineages=record_lineages,
+                        record_ids=record_ids,
                         captured_guarded=captured_guarded,
                         searched_guarded=searched_guarded,
                     )
@@ -1481,7 +1525,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._refused_rewrites: dict[tuple[str, int, str], int] = {}
         self._background_records: BackgroundRecords | None = None
         self._background: _RecordMergeWork | None = None
-        self._record_answer_ready: Callable[[str, int, str, _RecordAnswer], None] | None = None
+        self._record_answer_ready: (
+            Callable[[str, int, str, _RecordAnswer, tuple[str, ...], tuple[str, ...]], None] | None
+        ) = None
         self._record_work_current: Callable[[], bool] | None = None
         self._background_requests: _BackgroundRequests | None = None
         # The list the last per-call pass left, for the next call to start from; see
@@ -1496,7 +1542,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     def _record_worker(
         self,
         budget: int,
-        ready: Callable[[str, int, str, _RecordAnswer, bool], None],
+        ready: Callable[
+            [str, int, str, _RecordAnswer, tuple[str, ...], tuple[str, ...], bool], None
+        ],
         current: Callable[[], bool],
     ) -> ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         worker = _worker_copy(
@@ -1522,8 +1570,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         worker._request_budget = ContextVar("background_record_budget", default=budget)
         worker._chain_deadline = ContextVar("background_record_deadline", default=None)
         # Read where the worker keys the batch: ``ready`` itself runs in the run's context.
-        worker._record_answer_ready = lambda sources, count, transcript, answer: ready(
-            sources, count, transcript, answer, _reasoning_prefix_guard_on()
+        worker._record_answer_ready = (
+            lambda sources, count, transcript, answer, record_lineages, record_ids: ready(
+                sources,
+                count,
+                transcript,
+                answer,
+                record_lineages,
+                record_ids,
+                _reasoning_prefix_guard_on(),
+            )
         )
         worker._record_work_current = current
         worker._background_requests = _BackgroundRequests(self.user_turns.summary_timeout_seconds)
@@ -1636,17 +1692,25 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 continue
             batch = await off_loop(
                 partial(
-                    _background_batch_with_sources,
+                    _background_batch_with_records,
                     captured_guarded=item.captured_guarded,
                     searched_guarded=item.searched_guarded,
                 ),
                 messages,
-                item.count,
-                item.sources,
+                item.record_lineages,
             )
             if batch is None:
                 detail = await off_loop(self._unavailable_detail, messages, item)
-                self._discard_ready_answer(item, "sources_unavailable", detail)
+                missing, kept = _missing_and_edited(messages, item.record_ids)
+                if item.record_ids and not missing:
+                    # Every record is still here, so one was changed after the answer was asked.
+                    self._discard_ready_answer(
+                        item, "sources_edited", f"records={kept} edited since asked; {detail}"
+                    )
+                else:
+                    self._discard_ready_answer(
+                        item, "sources_unavailable", f"missing records={missing}; {detail}"
+                    )
                 continue
             # A batch the snapshot found eligible with the guard lifted stays eligible here.
             with _lifted_if(item.captured_guarded):
@@ -4940,8 +5004,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             return "failed"
         if self._record_answer_ready is not None:
             prepared_sources = source_key(messages, groups)
-            if prepared_sources is not None:
-                self._record_answer_ready(prepared_sources, len(groups), transcript, answer)
+            identity = (
+                _record_identities(self._background_records, messages, groups)
+                if self._background_records is not None
+                and messages is self._background_records.messages
+                else None
+            )
+            if prepared_sources is not None and identity is not None:
+                self._record_answer_ready(
+                    prepared_sources, len(groups), transcript, answer, *identity
+                )
         if any(_record_has_external_hold(message) for message in sources):
             if merge:
                 self._merge_event("answer_discarded", phase=merge_phase, reason="external_hold")
