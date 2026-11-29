@@ -1112,3 +1112,27 @@ async def test_an_item_the_host_replaces_is_never_matched_as_the_one_it_replaced
         )
 
     assert _modes(caplog)[0] != "persisted view restored", _modes(caplog)
+
+
+async def test_an_edit_between_blocks_equal_only_to_python_is_read_anew() -> None:
+    """``1 == True == 1.0`` in Python, but each serializes, and digests, differently."""
+    item = Content.from_function_result(call_id="c1", result=0)
+    message = Message("tool", [item], message_id="r1")
+    async with handed_form([message]):
+        item.result = 1  # the host's rewrite
+    item.result = True  # someone else's edit, between blocks
+    async with handed_form([message]):
+        assert handed_digest(message, current=None) == content_digest(message.contents)
+
+
+async def test_a_block_inside_another_reads_each_item_as_the_enclosing_block_was_handed_it() -> (
+    None
+):
+    item = Content.from_text("as handed")
+    message = Message("tool", [item], message_id="r1")
+    handed = content_digest([Content.from_text("as handed")])
+    async with handed_form([message]):
+        item.text = "rewritten by the outer wrapper"
+        async with handed_form([message]):
+            item.text = "rewritten again by the inner one"
+            assert handed_digest(message, current=None) == handed

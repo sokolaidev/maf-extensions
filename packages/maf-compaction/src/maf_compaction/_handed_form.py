@@ -44,7 +44,8 @@ class _Carried:
     def handed(self, item: Any, current: Any) -> Any:
         with self._lock:
             entry = self._entries.get(id(item))
-        if entry is not None and entry[0]() is item and entry[2] == current:
+        # By canonical JSON: Python's equality takes 1, 1.0 and True for one another.
+        if entry is not None and entry[0]() is item and entry[2] == _digest(current):
             return entry[1]
         return current
 
@@ -52,7 +53,7 @@ class _Carried:
         key = id(item)
         ref = weakref.ref(item, self._forget(key))
         with self._lock:
-            self._entries[key] = (ref, handed, current)
+            self._entries[key] = (ref, handed, _digest(current))
 
     def _forget(self, key: int) -> Callable[[weakref.ref[Any]], None]:
         def forget(ref: weakref.ref[Any]) -> None:
@@ -82,12 +83,13 @@ async def handed_form(messages: Sequence[Message]) -> AsyncGenerator[None]:
     A rewrite inside the block is no edit after handing, either: not to the view the pass
     writes, and not on the run's next call, which is handed the items the block left, so an item
     left as it still is keeps the form it was first handed in, while one changed between blocks
-    is read anew. An item added inside the block, or put in place of another, is read as it
+    is read anew. A block entered inside another reads each item as the enclosing block was
+    handed it. An item added inside the block, or put in place of another, is read as it
     stands on a later call: what a host stores for it cannot be known, so a view recording it
     declines rather than matching something else. The history is read, on entry and exit, off
     the event loop.
     """
-    forms = await off_loop(_note, list(messages))
+    forms = await off_loop(_note, list(messages), _current.get())
     token = _current.set(forms)
     try:
         yield
@@ -96,7 +98,7 @@ async def handed_form(messages: Sequence[Message]) -> AsyncGenerator[None]:
         await off_loop(_leave, forms)
 
 
-def _note(messages: list[Message]) -> _Forms:
+def _note(messages: list[Message], enclosing: _Forms | None) -> _Forms:
     forms = _Forms()
     for message in messages:
         try:
@@ -106,7 +108,11 @@ def _note(messages: list[Message]) -> _Forms:
             continue
         handed: list[Any] = []
         for item, form in zip(message.contents, current, strict=True):
-            first = _carried.handed(item, form)
+            # Inside another block, an item reads as that block was handed it.
+            outer = None if enclosing is None else enclosing.items.get(id(item))
+            first = (
+                outer[1] if outer is not None and outer[0] is item else _carried.handed(item, form)
+            )
             forms.items[id(item)] = (item, first)
             handed.append(first)
         forms.messages[id(message)] = (message, _digest(handed))
