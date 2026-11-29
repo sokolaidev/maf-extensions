@@ -345,21 +345,24 @@ async def test_a_live_files_cell_edits_the_workspace_and_scores_each_file() -> N
 async def test_the_workspace_tools_answer_as_the_provider_does() -> None:
     workspace = FileWorkspace()
     write, read, read_lines, replace_text, replace_lines = workspace.tools()
-    assert write("a.txt", "current_value=A\nrest\n", True) == "File 'a.txt' written."
+    written = write("a.txt", "current_value=A\nrest\n", True)
+    assert written == "File 'a.txt' written."
     assert maf_file_access_succeeded(
         FileAccessProvider.WRITE_TOOL_NAME, {"file_name": "a.txt"}, "File 'a.txt' written."
     )
-    assert write("a.txt", "x", False).startswith("File 'a.txt' already exists.")
+    refused = write("a.txt", "x", False)
+    assert refused.startswith("File 'a.txt' already exists.")
     assert read("a.txt") == "current_value=A\nrest\n"
     assert read_lines("a.txt", 1, 1) == "1\tcurrent_value=A\n"
-    assert (
-        replace_text("a.txt", "current_value=A", "current_value=B")
-        == "Replaced 1 occurrence(s) in 'a.txt'."
-    )
-    assert replace_text("a.txt", "missing", "x").startswith("Could not replace")
+    replaced = replace_text("a.txt", "current_value=A", "current_value=B")
+    assert replaced == "Replaced 1 occurrence(s) in 'a.txt'."
+    not_replaced = replace_text("a.txt", "missing", "x")
+    assert not_replaced.startswith("Could not replace")
     edit = {"line_number": 1, "new_line": "current_value=C\n", "expected_line": "current_value=B"}
-    assert replace_lines("a.txt", [edit]) == "Replaced 1 line(s) in 'a.txt'."
-    assert replace_lines("a.txt", [edit]).startswith("Could not edit")
+    edited = replace_lines("a.txt", [edit])
+    assert edited == "Replaced 1 line(s) in 'a.txt'."
+    not_edited = replace_lines("a.txt", [edit])
+    assert not_edited.startswith("Could not edit")
     assert read("b.txt") == "File 'b.txt' not found."
     saved = workspace.snapshot()
     write("a.txt", "changed", True)
