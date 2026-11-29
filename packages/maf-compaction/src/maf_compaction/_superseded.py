@@ -245,6 +245,9 @@ def _rewritable_result(content: Content) -> bool:
     return all(item.additional_properties == items[0].additional_properties for item in items)
 
 
+_COMPACT: Final[tuple[str, str]] = (",", ":")
+
+
 def _value_text(value: Any) -> str:
     return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
 
@@ -292,6 +295,7 @@ class SupersededResourceCompactionStrategy:
         self._results_shortened = 0
         self._arguments_shortened = 0
         self._chars_reclaimed = 0
+        self._copies_visited = 0
 
     @property
     def resource_results_shortened(self) -> int:
@@ -346,8 +350,14 @@ class SupersededResourceCompactionStrategy:
     def _plan(self, messages: list[Message]) -> list[tuple[_Owner, str]]:
         """Return each piece to replace with the call that superseded it, in message order."""
         included = [message for message in messages if not _is_excluded(message)]
-        copies: dict[str, list[_Copy]] = {}
+        # Copies not yet superseded, per resource: a supersession visits only these, so each
+        # copy is retired once rather than rescanned by every later change.
+        pending_results: dict[str, list[_Copy]] = {}
+        pending_arguments: dict[str, list[_Copy]] = {}
+        # The newest whole copy per resource, the one the protection below may keep.
+        newest_whole: dict[str, _Copy] = {}
         owners: list[_Owner] = []
+        self._copies_visited = 0
         # The position of the latest successful whole change per resource.
         whole_changes: dict[str, int] = {}
         candidates = function_result_candidates(included)
@@ -379,25 +389,23 @@ class SupersededResourceCompactionStrategy:
                 read_keys = []
             if succeeded:
                 for key in change_keys:
-                    for copy in copies.get(key, []):
-                        # A partial change leaves an earlier edit's content current.
-                        replaced = owners[copy.owner].is_result or spec.whole
-                        if copy.superseded_by is None and replaced:
-                            copy.superseded_by = call.call_id
+                    self._retire(pending_results, key, call.call_id)
+                    # A partial change leaves an earlier edit's content current.
                     if spec.whole:
+                        self._retire(pending_arguments, key, call.call_id)
                         whole_changes[key] = position
             if spec.whole and read_keys:
                 for key in read_keys:
-                    for copy in copies.get(key, []):
-                        if copy.superseded_by is None and not owners[copy.owner].is_result:
-                            copy.superseded_by = call.call_id
+                    self._retire(pending_arguments, key, call.call_id)
             if read_keys and not change_keys:
                 owner = _Owner(included[result_index], result, is_result=True)
                 owners.append(owner)
                 for key in read_keys:
                     copy = _Copy(len(owners) - 1, position, spec.whole, current=True)
                     owner.copies.append(copy)
-                    copies.setdefault(key, []).append(copy)
+                    pending_results.setdefault(key, []).append(copy)
+                    if copy.whole:
+                        newest_whole[key] = copy
             if spec.content_args and change_keys:
                 owner = _Owner(
                     included[call_index], call, is_result=False, content_args=spec.content_args
@@ -406,17 +414,25 @@ class SupersededResourceCompactionStrategy:
                 for key in change_keys:
                     copy = _Copy(len(owners) - 1, position, spec.whole, current=succeeded)
                     owner.copies.append(copy)
-                    copies.setdefault(key, []).append(copy)
-        for key, entries in copies.items():
-            whole = [copy for copy in entries if copy.whole and copy.current]
-            if whole and whole[-1].position >= whole_changes.get(key, -1):
-                whole[-1].superseded_by = None
+                    pending_arguments.setdefault(key, []).append(copy)
+                    if copy.whole and copy.current:
+                        newest_whole[key] = copy
+        for key, copy in newest_whole.items():
+            if copy.position >= whole_changes.get(key, -1):
+                copy.superseded_by = None
         planned: list[tuple[_Owner, str]] = []
         for owner in owners:
             ids = [copy.superseded_by for copy in owner.copies]
             if ids and all(ids) and not is_preserved(owner.message):
                 planned.append((owner, cast(str, ids[-1])))
         return planned
+
+    def _retire(self, pending: dict[str, list[_Copy]], key: str, call_id: str) -> None:
+        """Supersede every pending copy of ``key`` in ``pending`` by ``call_id``."""
+        retired = pending.pop(key, [])
+        self._copies_visited += len(retired)
+        for copy in retired:
+            copy.superseded_by = call_id
 
     def _replace_result(self, owner: _Owner, superseded_by: str) -> bool:
         content = owner.content
@@ -443,6 +459,7 @@ class SupersededResourceCompactionStrategy:
             return False
         arguments, as_string = parsed
         text = SUPERSEDED_ARGUMENT_TEMPLATE.format(call_id=superseded_by)
+        replaced = 0
         reclaimed = 0
         for name in owner.content_args:
             if name not in arguments:
@@ -451,13 +468,21 @@ class SupersededResourceCompactionStrategy:
             if arguments[name] == text or len(text) >= len(current):
                 continue
             arguments[name] = text
+            replaced += 1
             reclaimed += len(current) - len(text)
-            self._arguments_shortened += 1
-        if not reclaimed:
+        if not replaced:
             return False
-        owner.content.arguments = (
-            json.dumps(arguments, ensure_ascii=False) if as_string else arguments
-        )
+        if as_string:
+            # Re-serializing can lengthen what the call sent, so the whole string must shrink.
+            original = cast(str, owner.content.arguments)
+            candidate = json.dumps(arguments, ensure_ascii=False, separators=_COMPACT)
+            if len(candidate) >= len(original):
+                return False
+            reclaimed = len(original) - len(candidate)
+            owner.content.arguments = candidate
+        else:
+            owner.content.arguments = arguments
+        self._arguments_shortened += replaced
         self._chars_reclaimed += reclaimed
         _drop_token_count(owner.message)
         return True

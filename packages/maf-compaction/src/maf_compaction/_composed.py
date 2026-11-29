@@ -578,7 +578,7 @@ _SUPERSEDE_KEY_SETTING: Final[str] = "supersede_key"
 
 
 def _captured(item: Any) -> Any:
-    """A plain value as itself, any other object by its type."""
+    """A value a callable carries: itself when plain, otherwise its type's qualified name."""
     if item is None or isinstance(item, (str, int, float, bool)):
         return item
     return f"{type(item).__module__}.{type(item).__qualname__}"
@@ -590,8 +590,7 @@ def _callable_fingerprint(value: Any) -> Any:
     Two lambdas share the name ``<lambda>``, so the name alone would let a view written under
     one prompt rewriter resume under another. A function's defaults and the plain values its
     closure captures count too; a captured object counts by its type. A ``functools.partial``
-    counts by its function and bound arguments, and a callable object, which has no qualified
-    name of its own, by its class and that class's ``__call__``.
+    counts by its function and the arguments it binds, and a callable instance by its type.
     """
     if isinstance(value, partial):
         bound = cast("partial[Any]", value)
@@ -600,14 +599,19 @@ def _callable_fingerprint(value: Any) -> Any:
             "args": [_captured(item) for item in bound.args],
             "keywords": {key: _captured(item) for key, item in sorted(bound.keywords.items())},
         }
-    owner = cast(Any, value if hasattr(value, "__qualname__") else type(value))
-    name = f"{owner.__module__}.{owner.__qualname__}"
+    qualname = getattr(value, "__qualname__", None)
+    if not isinstance(qualname, str):
+        kind = cast(type, type(cast(object, value)))
+        return {"instance": f"{kind.__module__}.{kind.__qualname__}"}
+    name = f"{getattr(value, '__module__', None)}.{qualname}"
     function = getattr(value, "__func__", value)
     if owner is not value:
         function = getattr(owner, "__call__", None)
     code = getattr(function, "__code__", None)
     if not isinstance(code, CodeType):
         return name
+    captured = _captured
+
     cells = cast(tuple[Any, ...] | None, getattr(function, "__closure__", None)) or ()
     defaults = cast(tuple[Any, ...] | None, getattr(function, "__defaults__", None)) or ()
     return {
@@ -2813,24 +2817,24 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if self._supersede_key is not None:
             composed[_SUPERSEDE_KEY_SETTING] = _callable_fingerprint(self._supersede_key)
         superseded = self._superseded
-        # Added only when on, so a configuration without it keeps the digest it had.
-        resources = (
-            {}
-            if superseded is None
-            else {
-                "superseded": {
-                    **superseded.settings(),
-                    **{
-                        name: None if hook is None else _callable_fingerprint(hook)
-                        for name, hook in (
-                            ("resource_key", superseded.resource_key),
-                            ("succeeded", superseded.succeeded),
-                        )
-                    },
-                }
-            }
-        )
         try:
+            # Added only when on, so a configuration without it keeps the digest it had.
+            resources = (
+                {}
+                if superseded is None
+                else {
+                    "superseded": {
+                        **superseded.settings(),
+                        **{
+                            name: None if hook is None else _callable_fingerprint(hook)
+                            for name, hook in (
+                                ("resource_key", superseded.resource_key),
+                                ("succeeded", superseded.succeeded),
+                            )
+                        },
+                    }
+                }
+            )
             return json_digest(
                 {
                     **resources,
@@ -2843,7 +2847,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     "user_turns": settings(self.user_turns),
                 }
             )
-        except (TypeError, ValueError, RecursionError):
+        except (AttributeError, TypeError, ValueError, RecursionError):
             return None
 
     def persisted_view_binding(self, earlier_digest: str, current: str) -> str | None:

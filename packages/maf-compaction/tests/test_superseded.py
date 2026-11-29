@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from functools import partial
 from typing import Any
 
 import pytest
@@ -274,6 +275,49 @@ async def test_arguments_keep_their_form(as_string: bool) -> None:
     assert rewritten["overwrite"] is True and rewritten["file_name"] == "a.txt"
 
 
+def _minified_write(call_id: str, content: str, extra: str = "") -> list[Message]:
+    arguments = f'{{"file_name":"a.txt","content":"{content}","overwrite":true{extra}}}'
+    return _exchange(call_id, WRITE, arguments, "File 'a.txt' written.")
+
+
+async def test_a_string_argument_is_replaced_only_when_the_whole_string_shrinks() -> None:
+    stand_in = SUPERSEDED_ARGUMENT_TEMPLATE.format(call_id="w2")
+    # One character longer than the stand-in, beside a number that re-serializes longer.
+    messages = [*_minified_write("w1", "c" * (len(stand_in) + 1), ',"n":1E5'), *_write("w2")]
+    original = messages[0].contents[0].arguments
+    strategy = _strategy()
+    assert not await strategy(messages)
+    assert messages[0].contents[0].arguments == original
+    assert strategy.resource_arguments_shortened == 0
+    assert strategy.resource_chars_reclaimed == 0
+
+
+async def test_a_string_argument_reports_what_its_string_lost() -> None:
+    stand_in = SUPERSEDED_ARGUMENT_TEMPLATE.format(call_id="w2")
+    messages = [*_minified_write("w1", "c" * (len(stand_in) + 1)), *_write("w2")]
+    original = str(messages[0].contents[0].arguments)
+    strategy = _strategy()
+    assert await strategy(messages)
+    rewritten = str(messages[0].contents[0].arguments)
+    assert len(rewritten) < len(original)
+    assert strategy.resource_chars_reclaimed == len(original) - len(rewritten)
+    assert strategy.resource_arguments_shortened == 1
+    assert json.loads(rewritten)["content"] == stand_in
+
+
+async def test_many_writes_to_one_resource_retire_each_copy_once() -> None:
+    writes = 40
+    messages = [m for index in range(writes) for m in _write(f"w{index}")]
+    strategy = _strategy()
+    assert await strategy(messages)
+    for index in range(writes - 1):
+        expected = SUPERSEDED_ARGUMENT_TEMPLATE.format(call_id=f"w{index + 1}")
+        assert _arguments_of(messages, f"w{index}")["content"] == expected
+    assert _arguments_of(messages, f"w{writes - 1}")["content"] == BODY
+    # Each earlier write is superseded once, by the next, and never visited again.
+    assert strategy._copies_visited == writes - 1  # pyright: ignore[reportPrivateUsage]
+
+
 async def test_items_and_result_are_both_rewritten_and_labels_kept() -> None:
     messages = [*_read("r1"), *_write("w1")]
     items = _result_of(messages, "r1").items
@@ -487,3 +531,27 @@ async def test_the_latch_holds_under_the_trigger_and_survives_a_restore() -> Non
 def test_the_fingerprint_names_the_stage_when_on() -> None:
     assert _on().configuration_fingerprint() != _composed().configuration_fingerprint()
     assert _on().configuration_fingerprint() == _on().configuration_fingerprint()
+
+
+def _keyed(prefix: str, tool: str, argument: str, value: Any) -> str | None:
+    return f"{prefix}{value}" if isinstance(value, str) else None
+
+
+class _Succeeded:
+    def __call__(self, tool: str, arguments: Any, text: str) -> bool:
+        return maf_file_access_succeeded(tool, arguments, text)
+
+
+def test_partial_and_instance_hooks_are_fingerprinted() -> None:
+    def build(prefix: str) -> ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
+        return _composed(
+            resource_tools=MAF_FILE_ACCESS_TOOLS,
+            resource_key=partial(_keyed, prefix),
+            resource_succeeded=_Succeeded(),
+        )
+
+    first = build("a/").configuration_fingerprint()
+    assert isinstance(first, str)
+    assert first == build("a/").configuration_fingerprint()
+    assert first != build("b/").configuration_fingerprint(), "the bound argument counts"
+    assert build("a/").persisted_view_binding("earlier", "current") is not None
