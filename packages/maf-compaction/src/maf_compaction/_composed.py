@@ -1516,7 +1516,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             trigger does not bring the stale copies back and break the cached prefix again.
             Passes then run in full rather than over a settled prefix.
         resource_key: That stage's ``resource_key`` hook.
-        resource_succeeded: That stage's ``succeeded`` hook; without it no change supersedes.
+        resource_succeeded: That stage's ``succeeded`` hook; without it nothing supersedes.
 
     Raises:
         ValueError: If the two phases measure against different ceilings or with different

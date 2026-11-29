@@ -188,6 +188,39 @@ async def test_a_failed_write_body_still_goes_once_a_whole_read_follows() -> Non
     )
 
 
+async def test_disjoint_partial_edits_keep_both_arguments() -> None:
+    first = {"file_name": "a.txt", "old_string": "v" * 200, "new_string": "w" * 200}
+    second = {"file_name": "a.txt", "old_string": "x" * 200, "new_string": "y" * 200}
+    done = "Replaced 1 occurrence(s) in 'a.txt'."
+    messages = [
+        *_read("r1"),
+        *_exchange("e1", REPLACE, first, done),
+        *_exchange("e2", REPLACE, second, done),
+    ]
+    assert not await _strategy()(messages)
+    assert _arguments_of(messages, "e1") == first
+    assert _arguments_of(messages, "e2") == second
+    assert _result_of(messages, "r1").result == BODY
+
+
+async def test_a_failed_read_is_no_copy() -> None:
+    failure = "Could not read file 'a.txt': " + "denied " * 80
+    messages = [*_write("w1"), *_exchange("r1", READ, {"file_name": "a.txt"}, failure)]
+    assert not await _strategy()(messages)
+    assert _arguments_of(messages, "w1")["content"] == BODY
+    # Nor is it shortened when a later change supersedes the file.
+    messages += _write("w2")
+    assert await _strategy()(messages)
+    assert _result_of(messages, "r1").result == failure
+    assert _arguments_of(messages, "w2")["content"] == BODY
+
+
+async def test_without_a_success_hook_a_read_supersedes_nothing() -> None:
+    messages = [*_write("w1"), *_read("r1")]
+    assert not await SupersededResourceCompactionStrategy(MAF_FILE_ACCESS_TOOLS)(messages)
+    assert _arguments_of(messages, "w1")["content"] == BODY
+
+
 async def test_without_a_success_hook_no_change_supersedes() -> None:
     messages = [*_read("r1"), *_write("w1")]
     strategy = SupersededResourceCompactionStrategy(MAF_FILE_ACCESS_TOOLS)
@@ -215,7 +248,7 @@ async def test_a_resource_key_of_none_is_not_tracked_and_keys_normalise() -> Non
         *_read("r2", file_name="B.TXT"),
         *_write("w2", file_name="b.txt"),
     ]
-    succeeded = lambda tool, arguments, text: text.endswith("written.")  # noqa: E731
+    succeeded = lambda tool, arguments, text: tool == READ or text.endswith("written.")  # noqa: E731
     assert await _strategy(resource_key=key, succeeded=succeeded)(messages)
     assert _result_of(messages, "r1").result == BODY
     assert _stale(messages, "r2", by="w2")
@@ -322,7 +355,13 @@ def test_specs_are_validated() -> None:
         (REPLACE_LINES, "Replaced 2 line(s) in 'a.txt'.", True),
         (REPLACE_LINES, "Replaced 0 line(s) in 'a.txt'.", False),
         (REPLACE, "Replaced 1 occurrence(s) in 'b.txt'.", False),
-        (READ, "anything", False),
+        (READ, "anything", True),
+        (READ, "File 'a.txt' not found.", False),
+        (READ, "Could not read file 'a.txt': denied", False),
+        (READ, "Error: Tool call invocation was rejected by user.", False),
+        (READ_LINES, "1\tline", True),
+        (READ_LINES, "Could not read lines from file 'a.txt': bad range", False),
+        (READ_LINES, "File 'a.txt' not found.", False),
     ],
 )
 def test_the_file_access_success_hook(tool: str, text: str, expected: bool) -> None:

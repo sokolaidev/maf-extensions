@@ -595,7 +595,7 @@ A changed follow-up budget, extra host-added content or another tool's fresh out
 
 ## Superseded files and resources
 
-Agents that edit files keep every version they touched. `SupersededResourceCompactionStrategy` replaces a read once a later successful change made it stale, and a write's body once a later whole read or change superseded it, always keeping the newest whole copy. The host declares which tools read or change which resource; the framework's `FileAccessProvider` tools come ready-made:
+Agents that edit files keep every version they touched. `SupersededResourceCompactionStrategy` replaces a read once a later successful change made it stale, and a write's body once a later successful whole read or whole change superseded it, always keeping the newest whole copy; a partial edit leaves an earlier edit's arguments alone, and a failed read counts for nothing. The host declares which tools read or change which resource; the framework's `FileAccessProvider` tools come ready-made:
 
 ```python
 from maf_compaction import (
@@ -616,7 +616,7 @@ composed = ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy(
 )
 ```
 
-In the composition it runs only once the prompt crosses the record trigger, before the record request, and then stays on for the conversation (the latch is kept in `session_state()`). Without a `resource_succeeded` hook no change supersedes anything. A host whose own copy tool reports success differently passes a hook that checks both. The rules and their limits are in the strategies documentation of the maf-extensions repository.
+In the composition it runs only once the prompt crosses the record trigger, before the record request, and then stays on for the conversation (the latch is kept in `session_state()`). Without a `resource_succeeded` hook nothing supersedes anything, reads included. A host whose own copy tool reports success differently passes a hook that checks both. The rules and their limits are in the strategies documentation of the maf-extensions repository.
 
 ## Shortening labelled tool results
 

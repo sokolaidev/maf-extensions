@@ -6,10 +6,13 @@ tools read or change which resource, so it declares them as :class:`ResourceTool
 :class:`SupersededResourceCompactionStrategy` applies these rules over the included messages
 in order (#3031):
 
+- only a call the ``succeeded`` hook accepts counts, reads included: a failed read is no
+  copy, supersedes nothing and is never shortened;
 - a successful change to a resource supersedes every earlier result that read it, whole or
   slice;
-- a whole read or a later successful change supersedes an earlier call's ``content_args``
-  for that resource;
+- a successful whole read or a successful whole change supersedes an earlier call's
+  ``content_args`` for that resource; a partial change does not, since two edits to different
+  parts of a resource are both still current;
 - a slice supersedes nothing;
 - the newest whole copy of a resource is never shortened, unless a successful whole change
   (a write or a delete) came after it.
@@ -131,7 +134,7 @@ MAF_FILE_ACCESS_TOOLS: Final[tuple[ResourceTool, ...]] = (
     ResourceTool(FileAccessProvider.DELETE_TOOL_NAME, changes=_FILE),
 )
 
-# The provider's success texts; every failure it reports is worded differently.
+# The provider's change success texts; every failure it reports is worded differently.
 _FILE_ACCESS_SUCCESS: Final[dict[str, str]] = {
     FileAccessProvider.WRITE_TOOL_NAME: "File '{name}' written.",
     FileAccessProvider.DELETE_TOOL_NAME: "File '{name}' deleted.",
@@ -141,20 +144,39 @@ _FILE_ACCESS_SUCCESS: Final[dict[str, str]] = {
 _FILE_ACCESS_PATTERNS: Final[frozenset[str]] = frozenset(
     {FileAccessProvider.REPLACE_TOOL_NAME, FileAccessProvider.REPLACE_LINES_TOOL_NAME}
 )
+# A read succeeds with the content itself, so a read is judged by the failures the provider
+# reports: these, and the framework's own ``Error: ...`` results (a rejected approval, a tool
+# that raised).
+_FILE_ACCESS_READ_FAILURES: Final[dict[str, tuple[str, ...]]] = {
+    FileAccessProvider.READ_TOOL_NAME: ("Could not read file '{name}':",),
+    FileAccessProvider.READ_LINES_TOOL_NAME: ("Could not read lines from file '{name}':",),
+}
+_FILE_NOT_FOUND: Final[str] = "File '{name}' not found."
+_FRAMEWORK_ERROR_PREFIX: Final[str] = "Error: "
 
 
 def maf_file_access_succeeded(tool: str, arguments: Mapping[str, Any], result_text: str) -> bool:
-    """Return whether a ``FileAccessProvider`` change call reported success.
+    """Return whether a ``FileAccessProvider`` call reported success.
 
-    The provider returns plain strings for failures as well as successes, so this matches its
-    success texts exactly; anything else, a refusal or an approval rejection included, is not a
-    success.
+    The provider returns plain strings for failures as well as successes. A change succeeds only
+    on its exact success text, so a refusal or an approval rejection is not a success. A read
+    returns the content itself, so it succeeds unless its result is one of the provider's read
+    failures (not found, could not read) or a framework ``Error: ...`` result.
     """
-    template = _FILE_ACCESS_SUCCESS.get(tool)
     name = arguments.get(FileAccessArgument.FILE_NAME)
-    if template is None or not isinstance(name, str):
+    if not isinstance(name, str):
         return False
     text = result_text.strip()
+    failures = _FILE_ACCESS_READ_FAILURES.get(tool)
+    if failures is not None:
+        return not (
+            text.startswith(_FRAMEWORK_ERROR_PREFIX)
+            or text == _FILE_NOT_FOUND.format(name=name)
+            or any(text.startswith(failure.format(name=name)) for failure in failures)
+        )
+    template = _FILE_ACCESS_SUCCESS.get(tool)
+    if template is None:
+        return False
     if tool in _FILE_ACCESS_PATTERNS:
         return re.fullmatch(template.format(name=re.escape(name)), text) is not None
     return text == template.format(name=name)
@@ -180,6 +202,14 @@ class _Owner:
     is_result: bool
     content_args: tuple[str, ...] = ()
     copies: list[_Copy] = field(default_factory=lambda: [])
+
+
+_STAND_IN_PREFIX, _STAND_IN_SUFFIX = SUPERSEDED_RESULT_TEMPLATE.split("{call_id}")
+
+
+def _is_stand_in(text: str) -> bool:
+    """A result this strategy already replaced: it was a successful read when it was."""
+    return text.startswith(_STAND_IN_PREFIX) and text.endswith(_STAND_IN_SUFFIX)
 
 
 def _is_excluded(message: Message) -> bool:
@@ -230,10 +260,11 @@ class SupersededResourceCompactionStrategy:
         resource_key: ``resource_key(tool, argument, value)`` normalises an argument value into
             a resource identity; None means the value is not tracked. The default takes a
             string value as it is and tracks nothing else.
-        succeeded: ``succeeded(tool, arguments, result_text)`` says whether a change call took
-            effect. ``arguments`` are the call's arguments without its ``content_args``, so the
-            answer cannot move once those are replaced. Without it no change supersedes
-            anything, so a failed or declined change cannot hide the last good read.
+        succeeded: ``succeeded(tool, arguments, result_text)`` says whether a call took
+            effect: a change that changed its resource, or a read that returned its content.
+            ``arguments`` are the call's arguments without its ``content_args``, so the answer
+            cannot move once those are replaced. Without it nothing supersedes anything, so a
+            failed or declined call cannot hide the last good copy.
 
     Results of calls that change a resource are never replaced, since the success hook reads
     them on every pass. A result holding media, or text items with differing additional
@@ -335,18 +366,23 @@ class SupersededResourceCompactionStrategy:
             arguments = parsed[0]
             read_keys = self._keys(spec.name, arguments, spec.reads)
             change_keys = self._keys(spec.name, arguments, spec.changes)
-            succeeded = bool(change_keys) and (
-                self.succeeded is not None
-                and self.succeeded(
+            text = _result_text(result)
+            succeeded = self.succeeded is not None and (
+                _is_stand_in(text)
+                or self.succeeded(
                     spec.name,
                     {k: v for k, v in arguments.items() if k not in spec.content_args},
-                    _result_text(result),
+                    text,
                 )
             )
+            if not succeeded:
+                read_keys = []
             if succeeded:
                 for key in change_keys:
                     for copy in copies.get(key, []):
-                        if copy.superseded_by is None:
+                        # A partial change leaves an earlier edit's content current.
+                        replaced = owners[copy.owner].is_result or spec.whole
+                        if copy.superseded_by is None and replaced:
                             copy.superseded_by = call.call_id
                     if spec.whole:
                         whole_changes[key] = position
