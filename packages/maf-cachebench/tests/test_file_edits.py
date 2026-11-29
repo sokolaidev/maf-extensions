@@ -127,6 +127,21 @@ def test_every_file_goes_stale_at_known_points() -> None:
     assert all(fact.file_name in question for fact in scenario.facts)
 
 
+def test_the_preset_keeps_every_value_in_tool_data() -> None:
+    scenario = build_file_edit_scenario(salt="cell")
+    without_tools = [
+        message
+        for message in _history()
+        if not any(
+            content.type in ("function_call", "function_result") for content in message.contents
+        )
+    ]
+    rendered = "\n".join(serialize_message(message) for message in without_tools)
+    for fact in scenario.facts:
+        assert fact.current is not None and fact.current not in rendered
+        assert not any(value in rendered for value in fact.stale)
+
+
 def test_the_check_scores_stale_apart_from_missing() -> None:
     facts = build_file_edit_scenario(salt="cell").facts
     first, second, third = facts

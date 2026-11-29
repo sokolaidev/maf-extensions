@@ -324,6 +324,23 @@ def _scripted_result(planted: _Planted, op: _Op, index: int, version: int) -> st
     return _LINES_REPLACED.format(count=1, name=file_name)
 
 
+#: What the prerecorded preset's user turns ask, naming the file and nothing it holds, so
+#: every planted value lives in tool data and its survival measures what compaction kept.
+_OPERATIONS: Final[dict[_Op, str]] = {
+    _Op.WRITE: "Write the new version of `{name}`, overwriting it.",
+    _Op.FAILED_WRITE: "Write the new version of `{name}` without overwriting it.",
+    _Op.READ: "Read `{name}`.",
+    _Op.SLICE: "Read the first lines of `{name}`.",
+    _Op.REPLACE: "Update the value in `{name}`.",
+    _Op.REPLACE_LINE: "Update the first line of `{name}`.",
+}
+
+
+def _operation(op: _Op, index: int) -> str:
+    """The prerecorded user turn: the operation and the file, never a body or a value."""
+    return _OPERATIONS[op].format(name=_FILES[index])
+
+
 def _instruction(planted: _Planted, op: _Op, index: int, version: int) -> str:
     """The user turn that directs the live model to make exactly this call."""
     file_name = _FILES[index]
@@ -445,7 +462,7 @@ def build_file_edit_scenario(
     script = _Script(user_tokens=user_tokens, assistant_tokens=assistant_tokens)
     for op, index, version in _PLAN:
         script.exchange(
-            _instruction(planted, op, index, version),
+            _operation(op, index),
             _FUNCTIONS[op],
             _arguments(planted, op, index, version),
             _scripted_result(planted, op, index, version),
