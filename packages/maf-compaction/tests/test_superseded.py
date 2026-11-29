@@ -928,7 +928,7 @@ class _WrappedKey:
 
 
 def test_a_wrapped_hook_instance_is_fingerprinted_by_its_state() -> None:
-    assert _WrappedKey(True).__qualname__ == _plain_key.__qualname__
+    assert getattr(_WrappedKey(True), "__qualname__", None) == _plain_key.__qualname__
     folding = _keyed_by(_WrappedKey(True)).configuration_fingerprint()
     assert isinstance(folding, str)
     assert folding == _keyed_by(_WrappedKey(True)).configuration_fingerprint()
