@@ -1136,3 +1136,13 @@ async def test_a_block_inside_another_reads_each_item_as_the_enclosing_block_was
         async with handed_form([message]):
             item.text = "rewritten again by the inner one"
             assert handed_digest(message, current=None) == handed
+
+
+async def test_two_forms_without_a_digest_are_no_proof_an_item_is_unchanged() -> None:
+    item = Content.from_function_result(call_id="c1", result=0)
+    message = Message("tool", [item], message_id="r1")
+    async with handed_form([message]):
+        item.result = float("nan")  # the host's rewrite leaves a form JSON cannot represent
+    item.result = float("inf")  # someone else's edit, between blocks: also without a digest
+    async with handed_form([message]):
+        assert handed_digest(message, current="now") is None  # read anew, not as first handed

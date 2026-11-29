@@ -44,8 +44,14 @@ class _Carried:
     def handed(self, item: Any, current: Any) -> Any:
         with self._lock:
             entry = self._entries.get(id(item))
-        # By canonical JSON: Python's equality takes 1, 1.0 and True for one another.
-        if entry is not None and entry[0]() is item and entry[2] == _digest(current):
+        # By canonical JSON: Python's equality takes 1, 1.0 and True for one another. A form JSON
+        # cannot represent has no digest, and two of those prove nothing about each other.
+        if (
+            entry is not None
+            and entry[0]() is item
+            and entry[2] is not None
+            and entry[2] == _digest(current)
+        ):
             return entry[1]
         return current
 
