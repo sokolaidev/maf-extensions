@@ -42,7 +42,7 @@ from agent_framework._compaction import (
 
 from ._anchored import AnchoredCompactionStrategy, _is_marker  # pyright: ignore[reportPrivateUsage]
 from ._artifacts import shed_note_text
-from ._handed_form import handed_digest
+from ._handed_form import handed_digest, noting
 from ._media import MESSAGE_COUNTED
 from ._preserve import _ATTRIBUTION_KEY, removable_spans  # pyright: ignore[reportPrivateUsage]
 from ._request import RECALL_PROMPT_KEY
@@ -190,14 +190,21 @@ class Handed:
 
     @classmethod
     def take(cls, messages: list[Message]) -> Handed:
+        digests = [content_digest(message.contents) for message in messages]
         return cls(
             list(messages),
             [tuple(message.contents) for message in messages],
-            [content_digest(message.contents) for message in messages],
+            digests,
             [_host_state(message) for message in messages],
             [_links(message) for message in messages],
             list(messages),
-            forms=[handed_digest(message) for message in messages],
+            # Only a host that noted its list can hand a form other than the contents.
+            forms=[
+                handed_digest(message, current=digest)
+                for message, digest in zip(messages, digests, strict=True)
+            ]
+            if noting()
+            else None,
         )
 
     def form(self, index: int) -> str | None:
