@@ -319,7 +319,7 @@ def newer_profiles(client: GitHub, run: dict[str, Any], observed_at: dict[str, s
             other["id"] == run["id"]
             or other.get("head_repository", {}).get("full_name") != REPOSITORY
             or other.get("head_branch") != "main"
-            or other.get("event") not in {"schedule", "workflow_dispatch"}
+            or other.get("event") not in {"schedule", "workflow_dispatch", "workflow_run"}
             or other.get("path") != ".github/workflows/image-security.yml"
             or other.get("status") != "completed"
             or timestamp(other["updated_at"]) < min(timestamp(at) for at in observed_at.values())
@@ -710,6 +710,9 @@ def reconcile(
     related: list[dict] | None = None,
 ) -> None:
     """Use one issue mutation per change so retries do not duplicate notifications."""
+    if issue is not None and issue.get("state") == "closed":
+        related = [*(related or []), issue]
+        issue = image_issue.select(related, profile)
     if state is None or (issue is None and state["resolved"]):
         return
     if not state["resolved"] and not required(state):
@@ -841,7 +844,16 @@ def main() -> None:
             if args.dry_run:
                 print(json.dumps({"profile": profile, "state": state}, sort_keys=True))
             else:
-                reconcile(client, profile, state, issue, image_issue.matches(issues, profile))
+                current_issues = client.pages(
+                    f"repos/{REPOSITORY}/issues?state=all&sort=created&direction=asc"
+                )
+                reconcile(
+                    client,
+                    profile,
+                    state,
+                    image_issue.select(current_issues, profile),
+                    image_issue.matches(current_issues, profile),
+                )
 
 
 if __name__ == "__main__":

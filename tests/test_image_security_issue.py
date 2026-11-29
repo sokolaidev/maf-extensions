@@ -1,4 +1,4 @@
-"""One image tracker preserves dismissal, evidence and independent recovery boundaries."""
+"""Open image trackers preserve evidence and independent recovery boundaries."""
 
 from __future__ import annotations
 
@@ -30,23 +30,25 @@ def observe(issue, signals, *, lane="scan", active=True, content="Evidence"):
 
 
 @pytest.mark.parametrize("reason", ["not_planned", "completed"])
-def test_dismissed_issue_is_not_replaced_or_reopened_for_fewer_findings(reason):
+def test_closed_issue_is_unchanged_for_fewer_findings(reason):
     issue = observe(None, {"finding:CVE-python", "finding:CVE-sqlite"})
     issue.update(state="closed", state_reason=reason)
     updated = observe(issue, {"finding:CVE-python"}, content="New run; SQLite excluded")
     assert updated["number"] == 7 and updated["state"] == "closed"
-    assert "SQLite excluded" in updated["body"]
+    assert updated == issue
+    assert issues.select([issue], "antivirus") is None
     assert issues.notice(issue, {"finding:CVE-python"}) is None
 
 
 @pytest.mark.parametrize(
     "added", ["finding:CVE-new", "fix:CVE-python:3.14.11", "publish:CVE-python"]
 )
-def test_new_finding_fix_or_publication_opportunity_reopens_same_issue(added):
+def test_new_finding_fix_or_publication_opportunity_leaves_closed_issue_unchanged(added):
     issue = observe(None, {"finding:CVE-python"})
     issue.update(state="closed", state_reason="not_planned")
     updated = observe(issue, {"finding:CVE-python", added})
-    assert updated["number"] == 7 and updated["state"] == "open"
+    assert updated == issue
+    assert issues.select([issue], "antivirus") is None
 
 
 def test_release_resolution_does_not_close_unresolved_remediation():
@@ -58,12 +60,13 @@ def test_release_resolution_does_not_close_unresolved_remediation():
     assert not issues.lanes(updated)["release"]["active"]
 
 
-def test_release_only_issue_can_close_and_reopen_after_verified_recovery():
+def test_release_only_issue_stays_closed_after_verified_recovery():
     issue = observe(None, {"finding:CVE-python"}, lane="release")
     updated = observe(issue, set(), lane="release", active=False)
     assert updated["state"] == "closed" and updated["state_reason"] == "completed"
-    updated = observe(updated, {"finding:CVE-python"}, lane="release")
-    assert updated["number"] == 7 and updated["state"] == "open"
+    closed = updated
+    updated = observe(closed, {"finding:CVE-python"}, lane="release")
+    assert updated == closed
 
 
 def test_legacy_dismissal_is_preserved_on_migration():
@@ -100,11 +103,11 @@ def test_migration_retains_notes_and_links_before_retiring_duplicates():
     assert "does not establish security recovery" in retired["body"]
 
 
-def test_canonical_identity_wins_over_newer_legacy_tracker():
+def test_open_legacy_tracker_wins_over_closed_canonical_tracker():
     canonical = observe(None, {"finding:CVE-python"})
     canonical.update(state="closed", state_reason="not_planned")
     legacy = tracker("<!-- image-release-needed:antivirus -->", number=99)
-    assert issues.select([legacy, canonical], "antivirus") == canonical
+    assert issues.select([legacy, canonical], "antivirus") == legacy
 
 
 def test_human_issues_pull_requests_and_other_profiles_are_not_adopted():

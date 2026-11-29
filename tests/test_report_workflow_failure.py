@@ -29,7 +29,13 @@ def scheduled_workflows() -> dict[str, dict]:
             continue
         workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
         triggers = workflow.get("on", workflow.get(True, {}))
-        if "schedule" in triggers:
+        if "schedule" in triggers or path.name in {
+            "chrome-image-update.yml",
+            "container-image-monitor.yml",
+            "image-remediation.yml",
+            "image-security.yml",
+            "platform-image-remediation.yml",
+        }:
             workflows[path.name] = workflow
     return workflows
 
@@ -219,6 +225,7 @@ def test_failure_opens_or_comments_on_its_own_tracker_across_all_pages(monkeypat
         else:
             assert "does not automatically close" in body["body"]
         expected_packages = {
+            "daily-image-schedule.yml": {"maf-sandbox"},
             "codeql.yml": {"maf-sandbox-docker", "maf-sandbox-wslc"},
             "bicep-catalog.yml": {"maf-sandbox-bicep"},
             "docker-live.yml": {
