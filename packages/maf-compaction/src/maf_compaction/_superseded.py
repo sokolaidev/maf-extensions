@@ -20,8 +20,12 @@ in order (#3031):
 A superseded result is replaced with a short stand-in naming the superseding call; a
 superseded argument is replaced in place, so every call keeps its id, its name, its resource
 arguments and a JSON object of arguments. Nothing is excluded and no message is removed.
-Every decision is a pure function of the messages, so a second pass over its own output
-changes nothing.
+Nothing at or before the last retained reasoning block is edited anew, since a signed
+reasoning block is bound to the prefix it was produced on; a replacement accepted before that
+reasoning existed is put back there from the strategy's accepted edits, which the composition
+keeps in its decisions. A stand-in is recognised by the provenance recorded on its message
+(:data:`SUPERSEDED_RESULTS_KEY`), never by its text alone. Every other decision is a pure
+function of the messages, so a second pass over its own output changes nothing.
 """
 
 from __future__ import annotations
@@ -40,10 +44,13 @@ from ._carryover import _drop_token_count  # pyright: ignore[reportPrivateUsage]
 from ._occurrences import function_result_candidates
 from ._offload import off_loop
 from ._preserve import is_preserved
+from ._toolsummary import _last_reasoning_index  # pyright: ignore[reportPrivateUsage]
+from ._view_digest import json_digest
 
 __all__ = [
     "MAF_FILE_ACCESS_TOOLS",
     "SUPERSEDED_ARGUMENT_TEMPLATE",
+    "SUPERSEDED_RESULTS_KEY",
     "SUPERSEDED_RESULT_TEMPLATE",
     "FileAccessArgument",
     "ResourceKey",
@@ -205,11 +212,47 @@ class _Owner:
 
 
 _STAND_IN_PREFIX, _STAND_IN_SUFFIX = SUPERSEDED_RESULT_TEMPLATE.split("{call_id}")
+#: On a tool message: the call ids whose results this strategy replaced with a stand-in.
+#: Message-level, as the package's other markers are, so it travels with saved and persisted
+#: views and is never part of what a provider is sent.
+SUPERSEDED_RESULTS_KEY: Final[str] = "maf_compaction_superseded_results"
 
 
-def _is_stand_in(text: str) -> bool:
-    """A result this strategy already replaced: it was a successful read when it was."""
-    return text.startswith(_STAND_IN_PREFIX) and text.endswith(_STAND_IN_SUFFIX)
+def _is_stand_in(message: Message, result: Content, text: str) -> bool:
+    """A result this strategy replaced: it was a successful read when it was.
+
+    Recognised by the provenance recorded when it was replaced, never by its text alone, so a
+    genuine read that happens to read like a stand-in still has to pass the hook.
+    """
+    marked = message.additional_properties.get(SUPERSEDED_RESULTS_KEY)
+    return (
+        isinstance(marked, list)
+        and result.call_id in cast(list[str], marked)
+        and text.startswith(_STAND_IN_PREFIX)
+        and text.endswith(_STAND_IN_SUFFIX)
+    )
+
+
+def _edit_key(owner: _Owner) -> str | None:
+    """What binds a replacement to its source: the call, which half, and the original's digest."""
+    if owner.is_result:
+        source: Any = _result_text(owner.content)
+    else:
+        parsed = _arguments(owner.content)
+        if parsed is None:
+            return None
+        source = {name: parsed[0].get(name) for name in owner.content_args}
+    try:
+        digest = json_digest(source)
+    except (TypeError, ValueError):
+        return None
+    half = _EditHalf.RESULT if owner.is_result else _EditHalf.ARGUMENTS
+    return f"{half}:{owner.content.call_id}:{digest}"
+
+
+class _EditHalf(StrEnum):
+    RESULT = "result"
+    ARGUMENTS = "arguments"
 
 
 def _is_excluded(message: Message) -> bool:
@@ -310,6 +353,7 @@ class SupersededResourceCompactionStrategy:
         self._arguments_shortened = 0
         self._chars_reclaimed = 0
         self._copies_visited = 0
+        self._accepted: dict[str, str] = {}
 
     @property
     def resource_results_shortened(self) -> int:
@@ -338,14 +382,41 @@ class SupersededResourceCompactionStrategy:
         """
         return await off_loop(self.apply, messages)
 
+    @property
+    def accepted_edits(self) -> dict[str, str]:
+        """Every replacement made, by its source-bound key, with the call that superseded it."""
+        return dict(self._accepted)
+
+    def restore_accepted_edits(self, edits: Mapping[str, str]) -> None:
+        """Put back replacements taken from :attr:`accepted_edits`."""
+        self._accepted = dict(edits)
+
     def apply(self, messages: list[Message]) -> bool:
-        """Replace what later calls superseded, in place, and report whether anything changed."""
+        """Replace what later calls superseded, in place, and report whether anything changed.
+
+        Nothing at or before the last retained reasoning block is edited anew: its signature is
+        bound to the prefix it was produced on. A replacement made before that reasoning existed
+        is put back there, from :attr:`accepted_edits`, so the reasoning still sees that prefix.
+        """
+        barrier = _last_reasoning_index(messages)
+        positions = {id(message): index for index, message in enumerate(messages)}
         changed = False
         for owner, superseded_by in self._plan(messages):
+            key = _edit_key(owner)
+            if key is None:
+                continue
+            if positions[id(owner.message)] <= barrier:
+                recorded = self._accepted.get(key)
+                if recorded is None:
+                    continue
+                superseded_by = recorded
             if owner.is_result:
-                changed = self._replace_result(owner, superseded_by) or changed
+                replaced = self._replace_result(owner, superseded_by)
             else:
-                changed = self._replace_arguments(owner, superseded_by) or changed
+                replaced = self._replace_arguments(owner, superseded_by)
+            if replaced:
+                self._accepted[key] = superseded_by
+            changed = replaced or changed
         return changed
 
     def _key(self, tool: str, argument: str, value: Any) -> str | None:
@@ -394,7 +465,7 @@ class SupersededResourceCompactionStrategy:
             # Only a read's result is ever replaced, so only a read may stand on its stand-in;
             # a changing call always has to pass the hook.
             succeeded = self.succeeded is not None and (
-                (not spec.changes and _is_stand_in(text))
+                (not spec.changes and _is_stand_in(included[result_index], result, text))
                 or self.succeeded(
                     spec.name,
                     {k: v for k, v in arguments.items() if k not in spec.content_args},
@@ -464,6 +535,12 @@ class SupersededResourceCompactionStrategy:
         content.result = text
         if content.items is not None:
             content.items = [Content.from_text(text, additional_properties=properties or None)]
+        marked = cast(
+            list[str], owner.message.additional_properties.get(SUPERSEDED_RESULTS_KEY, [])
+        )
+        owner.message.additional_properties[SUPERSEDED_RESULTS_KEY] = sorted(
+            {*marked, cast(str, content.call_id)}
+        )
         self._results_shortened += 1
         self._chars_reclaimed += len(current) - len(text)
         _drop_token_count(owner.message)

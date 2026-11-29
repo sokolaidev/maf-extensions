@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from dataclasses import replace
 from functools import partial
 from typing import Any
 
@@ -22,6 +23,7 @@ from maf_compaction import (
     MAF_FILE_ACCESS_TOOLS,
     SUPERSEDED_ARGUMENT_TEMPLATE,
     SUPERSEDED_RESULT_TEMPLATE,
+    SUPERSEDED_RESULTS_KEY,
     ChainDecisions,
     ResourceTool,
     SupersededResourceCompactionStrategy,
@@ -631,3 +633,92 @@ async def test_text_items_with_other_metadata_are_left_alone() -> None:
         before = deepcopy(messages[1].to_dict())
         assert not await _strategy()(messages), marked
         assert messages[1].to_dict() == before, marked
+
+
+class _PrivateKey:
+    __slots__ = ("__fold",)
+
+    def __init__(self, fold: bool) -> None:
+        self.__fold = fold
+
+    def __call__(self, tool: str, argument: str, value: Any) -> str | None:
+        return value.casefold() if self.__fold and isinstance(value, str) else value
+
+
+def test_a_private_slot_is_read_under_its_mangled_name() -> None:
+    folding = _keyed_by(_PrivateKey(True)).configuration_fingerprint()
+    assert isinstance(folding, str)
+    assert folding == _keyed_by(_PrivateKey(True)).configuration_fingerprint()
+    assert folding != _keyed_by(_PrivateKey(False)).configuration_fingerprint()
+
+
+def _reads_unless_stand_in(tool: str, arguments: Any, text: str) -> bool:
+    if tool in (READ, READ_LINES):
+        return not text.startswith("[Out of date")
+    return maf_file_access_succeeded(tool, arguments, text)
+
+
+async def test_a_read_that_only_looks_like_a_stand_in_must_pass_the_hook() -> None:
+    looks_stale = SUPERSEDED_RESULT_TEMPLATE.format(call_id="elsewhere")
+    messages = [*_write("w1"), *_read("r1", body=looks_stale)]
+    strategy = _strategy(succeeded=_reads_unless_stand_in)
+    assert not await strategy(messages)
+    assert _arguments_of(messages, "w1")["content"] == BODY
+
+
+async def test_a_real_stand_in_replays_after_a_round_trip() -> None:
+    messages = [*_write("w1"), *_read("read_one"), *_write("w2")]
+    strategy = _strategy(succeeded=_reads_unless_stand_in)
+    assert await strategy(messages)
+    assert _stale(messages, "read_one", by="w2")
+    stored = [Message.from_dict(message.to_dict()) for message in messages]
+    assert stored[3].additional_properties[SUPERSEDED_RESULTS_KEY] == ["read_one"]
+    once = [message.to_dict() for message in stored]
+    assert not await strategy(stored)
+    assert [message.to_dict() for message in stored] == once
+
+
+def _reasoning(message_id: str) -> Message:
+    return Message(
+        role="assistant",
+        contents=[Content.from_text_reasoning(text="thinking", protected_data="signed")],
+        message_id=message_id,
+    )
+
+
+async def test_nothing_at_or_before_retained_reasoning_is_rewritten() -> None:
+    before = [*_read("r1"), _reasoning("think"), *_write("w1")]
+    assert not await _strategy()(before)
+    assert _result_of(before, "r1").result == BODY
+    after = [_reasoning("think"), *_read("r1"), *_write("w1")]
+    assert await _strategy()(after)
+    assert _stale(after, "r1", by="w1")
+
+
+async def test_the_composed_stage_respects_reasoning_once_latched_and_below_budget() -> None:
+    strategy = _on()
+    strategy.restore_decisions(replace(strategy.decision_state(), resources_latched=True))
+    messages = [*_read("q1"), _reasoning("think"), *_write("q2")]
+    await strategy(messages)
+    assert _result_of(messages, "q1").result == BODY
+    assert strategy.resource_results_shortened == 0
+
+
+async def test_an_edit_made_before_the_reasoning_is_put_back_on_the_stored_history() -> None:
+    strategy = _on()
+    strategy.restore_decisions(replace(strategy.decision_state(), resources_latched=True))
+    original = [*_read("q1"), *_write("q2")]
+    first = deepcopy(original)
+    await strategy(first)
+    assert _stale(first, "q1", by="q2")
+    # The model then reasons over the shortened prefix; the host stores the originals.
+    stored = [*deepcopy(original), _reasoning("think")]
+    restored = _on()
+    restored.restore_session_state(strategy.session_state())
+    await restored(stored)
+    assert _stale(stored, "q1", by="q2"), "the prefix the reasoning was generated on"
+    fresh = [*deepcopy(original), _reasoning("think")]
+    latched = _on()
+    latched.restore_decisions(replace(latched.decision_state(), resources_latched=True))
+    await latched(fresh)
+    assert _result_of(fresh, "q1").result == BODY, "with no accepted edit, nothing before it"

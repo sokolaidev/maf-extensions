@@ -588,6 +588,18 @@ class _Unfingerprintable(TypeError):
     """A callable setting whose behaviour-affecting state cannot be represented."""
 
 
+def _mangled(kind: type, name: str) -> str:
+    """The attribute a slot named ``name`` declared on ``kind`` is stored under.
+
+    Python's private-name rule: ``__x`` not ending in ``__`` becomes ``_Kind__x``, the class
+    name stripped of leading underscores, unless that leaves nothing.
+    """
+    owner = kind.__name__.lstrip("_")
+    if name.startswith("__") and not name.endswith("__") and owner:
+        return f"_{owner}{name}"
+    return name
+
+
 def _instance_state(value: Any) -> dict[str, Any]:
     """A callable instance's attributes and slots, by name, each of them a plain value."""
     state: dict[str, Any] = {}
@@ -603,8 +615,9 @@ def _instance_state(value: Any) -> dict[str, Any]:
             if name in ("__dict__", "__weakref__"):
                 continue
             readable = True
-            if hasattr(value, name):
-                state[name] = getattr(value, name)
+            stored = _mangled(kind, name)
+            if hasattr(value, stored):
+                state[stored] = getattr(value, stored)
     if not readable:
         raise _Unfingerprintable(f"{type(cast(object, value)).__qualname__} has no readable state")
     for name, item in state.items():
@@ -1389,6 +1402,7 @@ class _ChainStart:
 
 
 _RESOURCES_LATCHED_KEY: Final[str] = "resources_latched"
+_RESOURCE_EDITS_KEY: Final[str] = "resource_edits"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1411,6 +1425,9 @@ class ChainDecisions:
     records: RecordDecisions
     #: The superseded-resource stage has fired for this conversation and stays on.
     resources_latched: bool = False
+    #: The replacements that stage made, by source-bound key, so a pass over the stored history
+    #: puts them back before reasoning generated on the shortened prefix.
+    resource_edits: tuple[tuple[str, str], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Return the wait and record decisions as independent JSON-safe values."""
@@ -1425,6 +1442,8 @@ class ChainDecisions:
         # Written only once set, so a conversation that never latched keeps its earlier shape.
         if self.resources_latched:
             data[_RESOURCES_LATCHED_KEY] = True
+        if self.resource_edits:
+            data[_RESOURCE_EDITS_KEY] = [list(edit) for edit in self.resource_edits]
         return data
 
     @classmethod
@@ -1447,6 +1466,10 @@ class ChainDecisions:
             data["declined_behind"],
             RecordDecisions.from_dict(data["records"]),
             data.get(_RESOURCES_LATCHED_KEY, False) is True,
+            tuple(
+                (str(key), str(by))
+                for key, by in cast(list[Any], data.get(_RESOURCE_EDITS_KEY, []))
+            ),
         )
 
 
@@ -2211,6 +2234,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             declined_behind=self._declined_behind,
             records=self.tool_results.decision_state(),
             resources_latched=self._resources_latched,
+            resource_edits=()
+            if self._superseded is None
+            else tuple(sorted(self._superseded.accepted_edits.items())),
         )
 
     def restore_decisions(self, decisions: ChainDecisions) -> None:
@@ -2229,6 +2255,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._quiet_through = decisions.quiet_through
         self._declined_behind = decisions.declined_behind
         self._resources_latched = decisions.resources_latched
+        if self._superseded is not None:
+            self._superseded.restore_accepted_edits(dict(decisions.resource_edits))
         self.tool_results.restore_decisions(decisions.records)
 
     def _record_edit_states(self) -> list[dict[str, Any]]:
