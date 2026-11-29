@@ -198,6 +198,7 @@ class TestImageIssueReporting(unittest.TestCase):
             {"path": ".github/workflows/other.yml"},
         ):
             with self.subTest(change=change):
+
                 def gh(endpoint, *args):
                     return json.dumps(
                         [{"artifacts": [artifact]}]
