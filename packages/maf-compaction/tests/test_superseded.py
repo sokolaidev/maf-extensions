@@ -933,3 +933,76 @@ def test_a_wrapped_hook_instance_is_fingerprinted_by_its_state() -> None:
     assert isinstance(folding, str)
     assert folding == _keyed_by(_WrappedKey(True)).configuration_fingerprint()
     assert folding != _keyed_by(_WrappedKey(False)).configuration_fingerprint()
+
+
+def _folding_key(fold: bool) -> Any:
+    def key(tool: str, argument: str, value: Any, *, fold: bool = fold) -> str | None:
+        return value.casefold() if fold and isinstance(value, str) else value
+
+    return key
+
+
+def test_a_hook_is_fingerprinted_by_its_keyword_only_defaults() -> None:
+    folding = _keyed_by(_folding_key(True)).configuration_fingerprint()
+    assert isinstance(folding, str)
+    assert folding == _keyed_by(_folding_key(True)).configuration_fingerprint()
+    assert folding != _keyed_by(_folding_key(False)).configuration_fingerprint()
+
+
+_PAIR_READ = "read_pair"
+_PAIR_WRITE = "write_pair"
+_PAIR_TOOLS = (
+    *MAF_FILE_ACCESS_TOOLS,
+    ResourceTool(_PAIR_READ, reads=("first", "second")),
+    ResourceTool(_PAIR_WRITE, changes=("first", "second"), content_args=("content",)),
+)
+
+
+def _first_only(tool: str, argument: str, value: Any) -> str | None:
+    return None if argument == "second" else value
+
+
+def _pair_succeeded(tool: str, arguments: Any, text: str) -> bool:
+    if tool in (_PAIR_READ, _PAIR_WRITE):
+        return True
+    return maf_file_access_succeeded(tool, arguments, text)
+
+
+def _pair_strategy() -> SupersededResourceCompactionStrategy:
+    return SupersededResourceCompactionStrategy(
+        _PAIR_TOOLS, resource_key=_first_only, succeeded=_pair_succeeded
+    )
+
+
+async def test_a_result_holding_an_untracked_resource_is_never_shortened() -> None:
+    write = {"file_name": "a.txt", "content": BODY, "overwrite": True}
+    messages = [
+        *_exchange("p1", _PAIR_READ, {"first": "a.txt", "second": "b.txt"}, BODY + BODY),
+        *_exchange("w1", WRITE, write, "File 'a.txt' written."),
+    ]
+    await _pair_strategy()(messages)
+    assert _result_of(messages, "p1").result == BODY + BODY
+
+
+async def test_content_holding_an_untracked_resource_is_never_shortened() -> None:
+    pair = {"first": "a.txt", "second": "b.txt", "content": BODY}
+    write = {"file_name": "a.txt", "content": BODY, "overwrite": True}
+    messages = [
+        *_exchange("p1", _PAIR_WRITE, pair, "ok"),
+        *_exchange("w1", WRITE, write, "File 'a.txt' written."),
+    ]
+    await _pair_strategy()(messages)
+    assert _arguments_of(messages, "p1")["content"] == BODY
+
+
+async def test_a_tracked_pair_is_still_shortened_once_both_change() -> None:
+    write_a = {"file_name": "a.txt", "content": BODY, "overwrite": True}
+    write_b = {"file_name": "b.txt", "content": BODY, "overwrite": True}
+    messages = [
+        *_exchange("p1", _PAIR_READ, {"first": "a.txt", "second": "b.txt"}, BODY + BODY),
+        *_exchange("w1", WRITE, write_a, "File 'a.txt' written."),
+        *_exchange("w2", WRITE, write_b, "File 'b.txt' written."),
+    ]
+    strategy = SupersededResourceCompactionStrategy(_PAIR_TOOLS, succeeded=_pair_succeeded)
+    assert await strategy(messages)
+    assert _stale(messages, "p1", by="w2")

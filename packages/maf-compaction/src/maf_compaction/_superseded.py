@@ -522,6 +522,12 @@ class SupersededResourceCompactionStrategy:
                     keys.append(key)
         return keys
 
+    def _untracked(self, tool: str, arguments: Mapping[str, Any], names: tuple[str, ...]) -> bool:
+        """Whether a resource argument the call carries names nothing this strategy tracks."""
+        return any(
+            name in arguments and self._key(tool, name, arguments[name]) is None for name in names
+        )
+
     def _plan(self, messages: list[Message]) -> list[tuple[_Owner, str]]:
         """Return each piece to replace with the call that superseded it, in message order."""
         included = [message for message in messages if not _is_excluded(message)]
@@ -577,7 +583,9 @@ class SupersededResourceCompactionStrategy:
             if spec.whole and read_keys:
                 for key in read_keys:
                     self._retire(pending_arguments, key, call.call_id, issued)
-            if read_keys and not change_keys:
+            # A payload that also holds an untracked resource may be its only current copy.
+            untracked = self._untracked(spec.name, arguments, (*spec.reads, *spec.changes))
+            if read_keys and not change_keys and not untracked:
                 owner = _Owner(included[result_index], result, is_result=True)
                 owners.append(owner)
                 for key in read_keys:
@@ -587,7 +595,7 @@ class SupersededResourceCompactionStrategy:
                     if copy.whole:
                         newest_whole[key] = copy
                         whole_copies.setdefault(key, []).append(copy)
-            if spec.content_args and change_keys:
+            if spec.content_args and change_keys and not untracked:
                 owner = _Owner(
                     included[call_index], call, is_result=False, content_args=spec.content_args
                 )
