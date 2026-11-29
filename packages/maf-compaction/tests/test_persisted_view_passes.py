@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import logging
 import threading
@@ -9,11 +10,19 @@ from collections import Counter
 from typing import Any, cast
 
 import pytest
-from agent_framework import AgentSession, Message
+from agent_framework import AgentSession, Content, Message
 from agent_framework._compaction import apply_compaction, project_included_messages
 from test_call_carryover import _budget, _Composed, _Rebuilding, _registry, _transcript
 
-from maf_compaction import CompactionBudgetExceeded, InMemoryViewStore, ViewKey, ViewPart
+from maf_compaction import (
+    CompactionBudgetExceeded,
+    InMemoryViewStore,
+    ViewKey,
+    ViewPart,
+    handed_form,
+)
+from maf_compaction._handed_form import handed_digest
+from maf_compaction._view_digest import content_digest
 
 pytestmark = pytest.mark.anyio
 
@@ -820,3 +829,320 @@ async def test_a_renamed_message_declines_with_both_ids_in_the_log(
     (line,) = [r.getMessage() for r in caplog.records if "saved view declined" in r.getMessage()]
     assert "host state is not one the layout accepts" in line, line
     assert "handed_id=renamed-by-the-host" in line and f"layout_id={original_id}" in line, line
+
+
+async def _host_pass(
+    registry: Any,
+    session: AgentSession,
+    messages: list[Message],
+    rewrite: Any,
+    *,
+    noted: bool,
+) -> None:
+    """:func:`_pass` behind a host strategy that rewrites messages in place before the package."""
+
+    async def compact(messages: list[Message]) -> bool:
+        with registry.activate(session) as stack:
+            strategy = cast(_Composed, stack.strategy)
+            await registry._load_view(session.session_id, strategy)
+            try:
+                return await strategy.compact_before(messages, options={})
+            except CompactionBudgetExceeded:
+                return True
+            finally:
+                await registry._persist_view(session.session_id, strategy)
+
+    async def host(messages: list[Message]) -> bool:
+        async with handed_form(messages) if noted else contextlib.nullcontext():
+            rewrite(messages)
+            return await compact(messages)
+
+    await apply_compaction(messages, strategy=host)
+
+
+@pytest.mark.parametrize("noted", [True, False])
+async def test_a_host_rewrite_of_an_old_message_keeps_the_view_only_when_the_handed_form_is_noted(
+    caplog: pytest.LogCaptureFixture, noted: bool
+) -> None:
+    """A host that collapses an earlier copy of a repeated result once a newer copy arrives
+    rewrites an old message on a later turn, although the message it stores never changed."""
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = InMemoryViewStore()
+    session = AgentSession(session_id=f"host-rewrite-{noted}")
+
+    def untouched(messages: list[Message]) -> None:
+        return None
+
+    def collapse(messages: list[Message]) -> None:
+        messages[3].contents[:] = [Content.from_text("See the newer copy of this result.")]
+
+    await _host_pass(
+        _registry(budget, [], view_store=store),
+        session,
+        copy.deepcopy(transcript),
+        untouched,
+        noted=noted,
+    )
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _host_pass(
+            _registry(budget, [], view_store=store),
+            session,
+            copy.deepcopy(transcript),
+            collapse,
+            noted=noted,
+        )
+
+    if noted:
+        assert _modes(caplog) == ["persisted view restored"], _modes(caplog)
+    else:
+        assert _modes(caplog) == ["full (persisted view declined)"], _modes(caplog)
+
+
+async def test_the_handed_form_is_dropped_when_the_block_ends_and_ignores_another_message() -> None:
+    first = Message("user", ["as handed"], message_id="m1")
+    other = Message("user", ["as handed"], message_id="m1")
+    async with handed_form([first]):
+        first.contents[:] = [Content.from_text("rewritten")]
+        assert handed_digest(first, current=None) == content_digest(
+            [Content.from_text("as handed")]
+        )
+        assert handed_digest(other, current="now") == "now"
+    assert handed_digest(first, current="now") == "now"
+
+
+async def _host_run_pass(
+    registry: Any, session: AgentSession, messages: list[Message], rewrite: Any, *, noted: bool
+) -> None:
+    """:func:`_run_pass` behind a host strategy that rewrites messages in place before it."""
+
+    async def host(messages: list[Message]) -> bool:
+        async with handed_form(messages) if noted else contextlib.nullcontext():
+            rewrite(messages)
+            with registry.activate(session) as stack:
+                strategy = cast(_Composed, stack.strategy)
+                await registry._load_view(session.session_id, strategy)
+                handed = list(messages)
+                try:
+                    return await strategy.compact_before(messages, options={})
+                except CompactionBudgetExceeded:
+                    return True
+                finally:
+                    handed_sources = registry._note_handed(
+                        session.session_id, strategy, handed, continued=strategy.pass_continued_view
+                    )
+                    if handed_sources is not None:
+                        await registry._persist_view(
+                            session.session_id, strategy, handed_sources=handed_sources
+                        )
+
+    await apply_compaction(messages, strategy=host)
+
+
+@pytest.mark.parametrize("noted", [True, False])
+async def test_a_later_pass_whose_host_rewrites_an_earlier_message_in_place_still_writes(
+    noted: bool,
+) -> None:
+    """Within a run the host's list keeps its objects, so a host strategy that rewrites an old
+    item in place on a later pass changes contents an earlier pass recorded as handed."""
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = _CountingStore()
+    session = AgentSession(session_id=f"in-run-rewrite-{noted}")
+    registry = _registry(budget, [], view_store=store)
+    in_run = copy.deepcopy(transcript)
+    item = next(c for c in in_run[3].contents if c.type == "text")
+
+    def untouched(messages: list[Message]) -> None:
+        return None
+
+    def collapse(messages: list[Message]) -> None:
+        item.text = "See the newer copy of this result."
+
+    await _host_run_pass(registry, session, in_run, untouched, noted=noted)
+    written = store.writes[ViewPart.CURRENT]
+    await _host_run_pass(
+        registry, session, [*in_run, *_call_pair("calls_run1", "{}", None)], collapse, noted=noted
+    )
+
+    assert store.writes[ViewPart.CURRENT] == written + (1 if noted else 0)
+
+
+@pytest.mark.parametrize("noted", [True, False])
+async def test_a_rewrite_on_an_earlier_call_of_the_run_is_recorded_as_first_handed(
+    caplog: pytest.LogCaptureFixture, noted: bool
+) -> None:
+    """The run's next call is handed the objects the host rewrote on the call before; the view
+    the turn leaves must still record what the host stores, which the next turn hands back."""
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = _CountingStore()
+    session = AgentSession(session_id=f"across-calls-{noted}")
+    registry = _registry(budget, [], view_store=store)
+    in_run = copy.deepcopy(transcript)
+    item = next(c for c in in_run[3].contents if c.type == "text")
+
+    def collapse(messages: list[Message]) -> None:
+        item.text = "See the newer copy of this result."
+
+    def untouched(messages: list[Message]) -> None:
+        return None
+
+    await _host_run_pass(registry, session, in_run, collapse, noted=noted)
+    written = store.writes[ViewPart.CURRENT]
+    await _host_run_pass(
+        registry, session, [*in_run, *_call_pair("calls_run1", "{}", None)], untouched, noted=noted
+    )
+    await registry._end_turn(session.session_id)
+    # The next call writes too: with the handed form, it does not read the rewrite as an edit.
+    assert store.writes[ViewPart.CURRENT] == written + 1
+
+    stored = [
+        *copy.deepcopy(transcript),
+        *_call_pair("calls_run1", "{}", None),
+        Message("user", ["Next question."], message_id="question-next"),
+    ]
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _host_run_pass(
+            _registry(budget, [], view_store=store), session, stored, untouched, noted=noted
+        )
+
+    if noted:
+        assert _modes(caplog)[0] == "persisted view restored", _modes(caplog)
+    else:
+        assert _modes(caplog)[0] != "persisted view restored", _modes(caplog)
+
+
+async def test_without_a_handed_form_block_the_handed_list_takes_no_second_digest() -> None:
+    from maf_compaction._carryover import Handed
+
+    messages = _transcript(14, 10, 6)
+
+    assert Handed.take(messages).forms is None
+    async with handed_form(messages):
+        noted = Handed.take(messages)
+    assert noted.forms == noted.digests
+
+
+async def test_the_handed_form_reads_the_history_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from maf_compaction import _handed_form
+
+    loop_thread = threading.get_ident()
+    threads: dict[str, int] = {}
+    for name in ("_note", "_leave"):
+        original = getattr(_handed_form, name)
+
+        def recorded(*args: Any, _name: str = name, _original: Any = original) -> Any:
+            threads[_name] = threading.get_ident()
+            return _original(*args)
+
+        monkeypatch.setattr(_handed_form, name, recorded)
+
+    async with handed_form(_transcript(14, 10, 6)):
+        pass
+
+    assert set(threads) == {"_note", "_leave"}
+    assert all(thread != loop_thread for thread in threads.values())
+
+
+async def test_a_message_reads_as_its_items_were_first_handed_and_an_item_edited_between_blocks_anew() -> (
+    None
+):
+    """Only items carry a form across blocks, so a message's form never disagrees with them."""
+    rewritten = Content.from_text("as handed")
+    other = Content.from_text("second item")
+    message = Message("tool", [rewritten, other], message_id="m1")
+    first = content_digest([Content.from_text("as handed")])
+
+    async with handed_form([message]):
+        rewritten.text = "collapsed by the host"
+    message.contents.remove(other)  # outside a block: the host's own edit
+    async with handed_form([message]):
+        assert handed_digest(message, current=None) == first
+
+    rewritten.text = "edited by something else"  # between blocks
+    async with handed_form([message]):
+        assert handed_digest(message, current=None) == content_digest(message.contents)
+
+
+@pytest.mark.parametrize("continued", [False, True])
+async def test_an_item_the_host_replaces_is_never_matched_as_the_one_it_replaced(
+    caplog: pytest.LogCaptureFixture, continued: bool
+) -> None:
+    """A replaced item is a new object, read as it stands: the view declines, and never fits a
+    turn whose stored message is something else."""
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = InMemoryViewStore()
+    session = AgentSession(session_id=f"replaced-{continued}")
+    registry = _registry(budget, [], view_store=store)
+    in_run = copy.deepcopy(transcript)
+
+    def replace(messages: list[Message]) -> None:
+        in_run[3].contents[:] = [Content.from_text("A stand-in the host put in its place.")]
+
+    def edit(messages: list[Message]) -> None:
+        item = next(c for c in in_run[3].contents if c.type == "text")
+        item.text = "The stand-in, edited again."
+
+    def untouched(messages: list[Message]) -> None:
+        return None
+
+    first, second = (untouched, replace) if continued else (replace, edit)
+    await _host_run_pass(registry, session, in_run, first, noted=True)
+    await _host_run_pass(
+        registry, session, [*in_run, *_call_pair("calls_run1", "{}", None)], second, noted=True
+    )
+    await registry._end_turn(session.session_id)
+
+    changed = copy.deepcopy(transcript)
+    changed[3] = Message(
+        changed[3].role, ["Something else entirely."], message_id=changed[3].message_id
+    )
+    stored = [
+        *changed,
+        *_call_pair("calls_run1", "{}", None),
+        Message("user", ["Next."], message_id="next"),
+    ]
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _host_run_pass(
+            _registry(budget, [], view_store=store), session, stored, untouched, noted=True
+        )
+
+    assert _modes(caplog)[0] != "persisted view restored", _modes(caplog)
+
+
+async def test_an_edit_between_blocks_equal_only_to_python_is_read_anew() -> None:
+    """``1 == True == 1.0`` in Python, but each serializes, and digests, differently."""
+    item = Content.from_function_result(call_id="c1", result=0)
+    message = Message("tool", [item], message_id="r1")
+    async with handed_form([message]):
+        item.result = 1  # the host's rewrite
+    item.result = True  # someone else's edit, between blocks
+    async with handed_form([message]):
+        assert handed_digest(message, current=None) == content_digest(message.contents)
+
+
+async def test_a_block_inside_another_reads_each_item_as_the_enclosing_block_was_handed_it() -> (
+    None
+):
+    item = Content.from_text("as handed")
+    message = Message("tool", [item], message_id="r1")
+    handed = content_digest([Content.from_text("as handed")])
+    async with handed_form([message]):
+        item.text = "rewritten by the outer wrapper"
+        async with handed_form([message]):
+            item.text = "rewritten again by the inner one"
+            assert handed_digest(message, current=None) == handed
+
+
+async def test_two_forms_without_a_digest_are_no_proof_an_item_is_unchanged() -> None:
+    item = Content.from_function_result(call_id="c1", result=0)
+    message = Message("tool", [item], message_id="r1")
+    async with handed_form([message]):
+        item.result = float("nan")  # the host's rewrite leaves a form JSON cannot represent
+    item.result = float("inf")  # someone else's edit, between blocks: also without a digest
+    async with handed_form([message]):
+        assert handed_digest(message, current="now") is None  # read anew, not as first handed

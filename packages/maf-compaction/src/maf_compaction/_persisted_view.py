@@ -248,7 +248,7 @@ class PersistedViewPart:
         covered = messages[self.start : self.end]
         handed = Handed.take(covered)
         for offset, (digest, accepted, flags, known_links) in enumerate(sources):
-            if handed.digests[offset] != digest:
+            if handed.form(offset) != digest:
                 return MisfitReason.DIGEST
             properties = covered[offset].additional_properties
             if (

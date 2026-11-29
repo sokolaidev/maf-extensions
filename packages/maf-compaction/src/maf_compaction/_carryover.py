@@ -42,6 +42,7 @@ from agent_framework._compaction import (
 
 from ._anchored import AnchoredCompactionStrategy, _is_marker  # pyright: ignore[reportPrivateUsage]
 from ._artifacts import shed_note_text
+from ._handed_form import handed_digest, noting
 from ._media import MESSAGE_COUNTED
 from ._preserve import _ATTRIBUTION_KEY, removable_spans  # pyright: ignore[reportPrivateUsage]
 from ._request import RECALL_PROMPT_KEY
@@ -183,17 +184,32 @@ class Handed:
     #: The message put in the list for each one handed: itself, unless a kept one stood in.
     stood: list[Message]
     portable: bool = True
+    #: Each message's digest as the host was handed it (:func:`~._handed_form.handed_form`),
+    #: which a persisted view records and matches; ``digests`` is the list this call handed.
+    forms: list[str | None] | None = None
 
     @classmethod
     def take(cls, messages: list[Message]) -> Handed:
+        digests = [content_digest(message.contents) for message in messages]
         return cls(
             list(messages),
             [tuple(message.contents) for message in messages],
-            [content_digest(message.contents) for message in messages],
+            digests,
             [_host_state(message) for message in messages],
             [_links(message) for message in messages],
             list(messages),
+            # Only a host that noted its list can hand a form other than the contents.
+            forms=[
+                handed_digest(message, current=digest)
+                for message, digest in zip(messages, digests, strict=True)
+            ]
+            if noting()
+            else None,
         )
+
+    def form(self, index: int) -> str | None:
+        """The digest a persisted view records and matches for the message at ``index``."""
+        return self.digests[index] if self.forms is None else self.forms[index]
 
     def sources_still_match(self) -> bool:
         """Check the sources and their stand-ins before the completed pass releases either."""
@@ -246,6 +262,7 @@ class CarriedView:
         by_contents = {id(message.contents): message for message in self.view}
         self.contents: list[tuple[Content, ...]] = []
         self.digests: list[str | None] = []
+        self.forms: list[str | None] = []
         self.states: list[tuple[Any, ...]] = []
         self.links: list[Any] = []
         self.standing: list[Message | None] = []
@@ -256,6 +273,7 @@ class CarriedView:
         if continuing is not None:
             self.contents.extend(continuing.contents)
             self.digests.extend(continuing.digests)
+            self.forms.extend(continuing.forms)
             self.states.extend(continuing.states)
             self.links.extend(continuing.links)
             self.replaced.update(continuing.replaced)
@@ -270,6 +288,7 @@ class CarriedView:
                 self.replaced[len(self.contents)] = _host_state(message)
             self.contents.append(handed.contents[index])
             self.digests.append(handed.digests[index])
+            self.forms.append(handed.form(index))
             self.states.append(handed.states[index])
             self.links.append(handed.links[index])
             self.standing.append(self._member(handed.stood[index], by_contents))
@@ -334,13 +353,14 @@ class CarriedView:
                 current.portable = False
             return self._departed("the kept view changed after compaction")
         if begins:
+            # As this call was handed them: a host rewrite inside the call is no edit between calls.
             digests = {
-                id(message): digest
-                for message, digest in zip(self.view, current.digests, strict=False)
+                id(message): current.form(index)
+                for index, message in enumerate(self.view[: len(current.messages)])
             }
             if any(
-                member is not None and digests[id(member)] != digest
-                for member, digest in zip(self.standing, self.digests, strict=True)
+                member is not None and digests[id(member)] != form
+                for member, form in zip(self.standing, self.forms, strict=True)
             ):
                 current.portable = False
                 return self._departed("a source in the kept list was edited between calls")
@@ -358,7 +378,7 @@ class CarriedView:
                         f"stored message {position} of {stored} changed between calls"
                     )
                 standing = self.standing[position]
-                if self.digests[position] != current.digests[index]:
+                if self.forms[position] != current.form(index):
                     if standing is None or (_annotation(standing) or {}).get(
                         SUMMARIZED_BY_SUMMARY_ID_KEY
                     ):
