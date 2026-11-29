@@ -487,7 +487,7 @@ def test_unusable_layout_leaves_handed_messages_intact(change: str) -> None:
     if change == "damaged":
         saved["layout"] = saved["layout"][:-2]
     if change == "legacy":
-        saved["version"] = 4
+        saved["version"] = 5
     before = [m.to_dict() for m in messages]
     assert resume_saved_view(saved, decisions, messages, Handed.take(messages)) is None
     assert [m.to_dict() for m in messages] == before
@@ -637,7 +637,7 @@ async def test_session_writes_one_separate_cache_at_turn_end(ending: str) -> Non
         assert key not in session.state
         registry.release(session.session_id)
     saved = session.state[key]
-    assert saved["version"] == 5
+    assert saved["version"] == 6
     assert "layout" not in json.dumps(session.state[registry.state_key])
     registry.release(session.session_id)
     assert session.state[key] is saved
