@@ -646,6 +646,9 @@ async def test_next_run_restores_the_view_after_a_background_survey(caplog):
     transcript = _history(2)
     transcript.insert(2, Message("assistant", ["Checking the figures."], message_id="old-answer"))
     with registry.activate(session) as stack:
+        assert isinstance(
+            stack.strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+        )
         # A previous compaction shed this message from the history the host reloads.
         stack.strategy._shed_ids.add("old-answer")
     session.state["in_memory"] = {"messages": deepcopy(transcript)}
