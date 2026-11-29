@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 
 from agent_framework import Message
@@ -95,12 +95,41 @@ def counted_history(
     return messages
 
 
+def member_key(message: Message) -> str | None:
+    """A record member's identity in any later history: its durable id, else its call's.
+
+    A record whose message ids are positional is still identified by its function call and
+    result, as :func:`~._record_replay.source_lineage` identifies it, so it can be found again
+    after a pass renumbers its messages. None for a member with neither.
+    """
+    if durable_message_id(message.message_id):
+        return "m:" + str(message.message_id)
+    for content in message.contents:
+        call_id = getattr(content, "call_id", None)
+        if isinstance(call_id, str) and call_id:
+            return f"c:{content.type}:{call_id}"
+    return None
+
+
+#: A projected record's own lineage, its span's length, and each keyed member's offset in it
+#: with its :func:`member_key`: enough to find the whole span again, unkeyed members included.
+RecordIdentity = tuple[str, int, tuple[tuple[int, str], ...]]
+
+
 @dataclass
 class BackgroundRecords:
     messages: list[Message]
     originals: dict[int, dict[str, Any]]
     held_tokens: int
     exclusions: dict[str, int]
+    #: Each projected record's own lineage and the keys of the messages it stands for
+    #: (:func:`member_key`), by the record's identity: what a ready answer is applied by
+    #: (#3001). Unlike the record's
+    #: id, neither folds in the excluded reasoning after it, which later history moves.
+    identities: dict[int, RecordIdentity] = field(
+        # Typed, not ``dict``: strict pyright reads a bare ``dict`` factory as partially unknown.
+        default_factory=lambda: dict[int, RecordIdentity]()
+    )
 
     def annotate(self, tokenizer: TokenizerProtocol) -> None:
         """Keep the source weights on the projection and measure newly inserted records."""
@@ -120,6 +149,7 @@ class BackgroundRecords:
         )
         messages: list[Message] = []
         originals: dict[int, dict[str, Any]] = {}
+        identities: dict[int, RecordIdentity] = {}
         weights: list[int] = []
         # A later excluded reasoning block is part of the source certificate. Fold its
         # durable id into the suffix once for all preceding records.
@@ -165,6 +195,14 @@ class BackgroundRecords:
             lineage = source_lineage(history, [group])
             if lineage and durable:
                 record.message_id = "record-" + lineage + suffix.hexdigest()
+            if lineage:
+                span = history[int(group["start_index"]) : last + 1]
+                keyed = tuple(
+                    (offset, key)
+                    for offset, member in enumerate(span)
+                    if (key := member_key(member)) is not None
+                )
+                identities[id(record)] = (lineage, len(span), keyed)
             originals[id(record)] = group
             messages.append(record)
             end = int(group["start_index"])
@@ -184,4 +222,4 @@ class BackgroundRecords:
             annotation = message.additional_properties[GROUP_ANNOTATION_KEY]
             annotation[GROUP_TOKEN_COUNT_KEY] = tokens
             annotation[GROUP_TOKEN_COUNT_BASIS_KEY] = TOKEN_COUNT_BASIS_VERSION
-        return cls(messages, originals, held, exclusions)
+        return cls(messages, originals, held, exclusions, identities)

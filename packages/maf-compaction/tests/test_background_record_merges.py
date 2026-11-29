@@ -101,7 +101,9 @@ async def test_background_does_not_mutate_live_history_or_decisions():
 
 
 @pytest.mark.parametrize("change_gap", [False, True])
-async def test_long_intervening_history_becomes_one_gap_and_is_revalidated(change_gap):
+async def test_long_intervening_history_becomes_one_gap_and_does_not_hold_the_answer(change_gap):
+    """An answer is applied by its records (#3001): history between them is not merged, so a
+    change there does not discard it. An edited record does, which the next test pins."""
     strategy, work, messages = await prepared()
     gap = [Message("user", ["old payload"], message_id=f"gap-{i}") for i in range(1000)]
     for message in gap:
@@ -120,8 +122,8 @@ async def test_long_intervening_history_becomes_one_gap_and_is_revalidated(chang
         assert len(work._ready) == 1
         if change_gap:
             gap[500].contents = [Content.from_text("changed after preparation")]
-        assert await work.apply_ready(messages) is (not change_gap)
-        assert strategy.records_merged == int(not change_gap)
+        assert await work.apply_ready(messages)
+        assert strategy.records_merged == 1
     finally:
         await work.close()
 
