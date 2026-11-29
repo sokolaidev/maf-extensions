@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.21.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.20.1...maf-compaction-v0.21.0) (2026-11-29)
+
+
+### Features
+
+* **compaction:** log why a saved or persisted view was declined ([#3030](https://github.com/sokolaidev/maf-extensions/issues/3030)) ([3851363](https://github.com/sokolaidev/maf-extensions/commit/38513635d26370347d3a9efb606dec03cd635154))
+
 ## [0.20.1](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.20.0...maf-compaction-v0.20.1) (2026-11-28)
 
 
