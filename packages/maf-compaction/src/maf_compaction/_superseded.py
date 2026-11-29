@@ -13,6 +13,10 @@ in order (#3031):
 - a successful whole read or a successful whole change supersedes an earlier call's
   ``content_args`` for that resource; a partial change does not, since two edits to different
   parts of a resource are both still current;
+- a call supersedes only copies whose result was already in the conversation when it was
+  issued; two exchanges that overlap, each call issued before the other's result, supersede
+  neither one another, and every whole copy overlapping the newest is kept, since which took
+  effect first is unknown;
 - a slice supersedes nothing;
 - the newest whole copy of a resource is never shortened, unless a successful whole change
   (a write or a delete) came after it.
@@ -197,10 +201,15 @@ def maf_file_access_succeeded(tool: str, arguments: Mapping[str, Any], result_te
 
 @dataclass(slots=True)
 class _Copy:
-    """A result that read a resource, or a call's content arguments for one."""
+    """A result that read a resource, or a call's content arguments for one.
+
+    ``call`` and ``result`` are where its exchange's call and result sit, as (message, slot),
+    so ordering is read from the conversation and not from the order results were delivered.
+    """
 
     owner: int
-    position: int
+    call: tuple[int, int]
+    result: tuple[int, int]
     whole: bool
     current: bool
     superseded_by: str | None = None
@@ -278,6 +287,11 @@ def _occurrence_of(key: str) -> str:
 class _EditHalf(StrEnum):
     RESULT = "result"
     ARGUMENTS = "arguments"
+
+
+def _overlap(first: _Copy, second: _Copy) -> bool:
+    """Whether two exchanges ran at once: each call issued before the other's result."""
+    return first.call < second.result and second.call < first.result
 
 
 def _is_excluded(message: Message) -> bool:
@@ -519,13 +533,16 @@ class SupersededResourceCompactionStrategy:
         newest_whole: dict[str, _Copy] = {}
         owners: list[_Owner] = []
         self._copies_visited = 0
-        # The position of the latest successful whole change per resource.
-        whole_changes: dict[str, int] = {}
+        # The latest call position of a successful whole change per resource.
+        whole_changes: dict[str, tuple[int, int]] = {}
+        # Every whole copy that may be current, per resource, for the protection below.
+        whole_copies: dict[str, list[_Copy]] = {}
         candidates = function_result_candidates(included)
-        for position, ((result_index, result_slot), calls) in enumerate(candidates.items()):
+        for (result_index, result_slot), calls in candidates.items():
             if len(calls) != 1:
                 continue
             call_index, call_slot = calls[0]
+            issued, answered = (call_index, call_slot), (result_index, result_slot)
             call = included[call_index].contents[call_slot]
             result = included[result_index].contents[result_slot]
             spec = self._by_name.get(call.name or "")
@@ -552,37 +569,45 @@ class SupersededResourceCompactionStrategy:
                 read_keys = []
             if succeeded:
                 for key in change_keys:
-                    self._retire(pending_results, key, call.call_id)
+                    self._retire(pending_results, key, call.call_id, issued)
                     # A partial change leaves an earlier edit's content current.
                     if spec.whole:
-                        self._retire(pending_arguments, key, call.call_id)
-                        whole_changes[key] = position
+                        self._retire(pending_arguments, key, call.call_id, issued)
+                        whole_changes[key] = max(whole_changes.get(key, issued), issued)
             if spec.whole and read_keys:
                 for key in read_keys:
-                    self._retire(pending_arguments, key, call.call_id)
+                    self._retire(pending_arguments, key, call.call_id, issued)
             if read_keys and not change_keys:
                 owner = _Owner(included[result_index], result, is_result=True)
                 owners.append(owner)
                 for key in read_keys:
-                    copy = _Copy(len(owners) - 1, position, spec.whole, current=True)
+                    copy = _Copy(len(owners) - 1, issued, answered, spec.whole, current=True)
                     owner.copies.append(copy)
                     pending_results.setdefault(key, []).append(copy)
                     if copy.whole:
                         newest_whole[key] = copy
+                        whole_copies.setdefault(key, []).append(copy)
             if spec.content_args and change_keys:
                 owner = _Owner(
                     included[call_index], call, is_result=False, content_args=spec.content_args
                 )
                 owners.append(owner)
                 for key in change_keys:
-                    copy = _Copy(len(owners) - 1, position, spec.whole, current=succeeded)
+                    copy = _Copy(len(owners) - 1, issued, answered, spec.whole, current=succeeded)
                     owner.copies.append(copy)
                     pending_arguments.setdefault(key, []).append(copy)
                     if copy.whole and copy.current:
                         newest_whole[key] = copy
-        for key, copy in newest_whole.items():
-            if copy.position >= whole_changes.get(key, -1):
-                copy.superseded_by = None
+                        whole_copies.setdefault(key, []).append(copy)
+        for key, newest in newest_whole.items():
+            # Kept unless a whole change was issued after it had answered.
+            later = whole_changes.get(key)
+            if later is not None and later > newest.result:
+                continue
+            # With their order unknown, every whole copy overlapping it may be the current one.
+            for copy in whole_copies[key]:
+                if copy is newest or _overlap(copy, newest):
+                    copy.superseded_by = None
         planned: list[tuple[_Owner, str]] = []
         for owner in owners:
             ids = [copy.superseded_by for copy in owner.copies]
@@ -590,12 +615,26 @@ class SupersededResourceCompactionStrategy:
                 planned.append((owner, cast(str, ids[-1])))
         return planned
 
-    def _retire(self, pending: dict[str, list[_Copy]], key: str, call_id: str) -> None:
-        """Supersede every pending copy of ``key`` in ``pending`` by ``call_id``."""
-        retired = pending.pop(key, [])
-        self._copies_visited += len(retired)
-        for copy in retired:
-            copy.superseded_by = call_id
+    def _retire(
+        self, pending: dict[str, list[_Copy]], key: str, call_id: str, issued: tuple[int, int]
+    ) -> None:
+        """Supersede the pending copies of ``key`` that had answered before ``call_id`` was issued.
+
+        A copy whose exchange overlaps this one, each call issued before the other's result,
+        stays pending: which took effect first is unknown, so it may still be current.
+        """
+        waiting = pending.get(key)
+        if not waiting:
+            return
+        kept = [copy for copy in waiting if copy.result > issued]
+        self._copies_visited += len(waiting) - len(kept)
+        for copy in waiting:
+            if copy.result < issued:
+                copy.superseded_by = call_id
+        if kept:
+            pending[key] = kept
+        else:
+            del pending[key]
 
     def _replace_result(self, owner: _Owner, superseded_by: str) -> bool:
         content = owner.content

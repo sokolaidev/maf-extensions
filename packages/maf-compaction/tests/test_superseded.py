@@ -866,3 +866,48 @@ def test_a_partial_binding_an_unrepresentable_object_declines_persisted_views() 
     strategy = _keyed_by(partial(_policy_key, policy))
     assert strategy.configuration_fingerprint() is None
     assert strategy.persisted_view_binding("earlier", "current") is None
+
+
+def _parallel(
+    *calls: tuple[str, str, dict[str, Any]], results: list[tuple[str, str]]
+) -> list[Message]:
+    """One assistant message issuing ``calls`` at once, then their results in ``results`` order."""
+    issued = Message(
+        role="assistant",
+        contents=[
+            Content.from_function_call(call_id=call_id, name=name, arguments=arguments)
+            for call_id, name, arguments in calls
+        ],
+        message_id="parallel",
+    )
+    return [issued, *(_result(call_id, text) for call_id, text in results)]
+
+
+async def test_a_read_answered_after_a_parallel_write_supersedes_nothing() -> None:
+    old = "value=" + "o" * 400
+    messages = _parallel(
+        ("r1", READ, {"file_name": "a.txt"}),
+        ("w1", WRITE, {"file_name": "a.txt", "content": BODY, "overwrite": True}),
+        results=[("w1", "File 'a.txt' written."), ("r1", old)],
+    )
+    assert not await _strategy()(messages)
+    assert _arguments_of(messages, "w1")["content"] == BODY
+    assert _result_of(messages, "r1").result == old
+
+
+async def test_two_parallel_writes_of_one_file_both_keep_their_content() -> None:
+    other = "value=" + "x" * 400
+    messages = _parallel(
+        ("w1", WRITE, {"file_name": "a.txt", "content": BODY, "overwrite": True}),
+        ("w2", WRITE, {"file_name": "a.txt", "content": other, "overwrite": True}),
+        results=[("w1", "File 'a.txt' written."), ("w2", "File 'a.txt' written.")],
+    )
+    assert not await _strategy()(messages)
+    assert _arguments_of(messages, "w1")["content"] == BODY
+    assert _arguments_of(messages, "w2")["content"] == other
+    # A read issued once both had answered still supersedes both.
+    messages += _read("r2")
+    assert await _strategy()(messages)
+    stand_in = SUPERSEDED_ARGUMENT_TEMPLATE.format(call_id="r2")
+    assert _arguments_of(messages, "w1")["content"] == stand_in
+    assert _arguments_of(messages, "w2")["content"] == stand_in
