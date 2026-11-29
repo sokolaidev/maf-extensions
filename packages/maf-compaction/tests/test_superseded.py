@@ -555,3 +555,79 @@ def test_partial_and_instance_hooks_are_fingerprinted() -> None:
     assert first == build("a/").configuration_fingerprint()
     assert first != build("b/").configuration_fingerprint(), "the bound argument counts"
     assert build("a/").persisted_view_binding("earlier", "current") is not None
+
+
+class _Key:
+    def __init__(self, fold: bool, helper: object = None) -> None:
+        self.fold = fold
+        self.helper = helper
+
+    def __call__(self, tool: str, argument: str, value: Any) -> str | None:
+        return value.casefold() if self.fold and isinstance(value, str) else value
+
+
+class _SlottedKey:
+    __slots__ = ("fold",)
+
+    def __init__(self, fold: bool) -> None:
+        self.fold = fold
+
+    def __call__(self, tool: str, argument: str, value: Any) -> str | None:
+        return value
+
+
+def _keyed_by(key: Any) -> ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
+    return _composed(
+        resource_tools=MAF_FILE_ACCESS_TOOLS,
+        resource_key=key,
+        resource_succeeded=maf_file_access_succeeded,
+    )
+
+
+def test_a_hook_instance_is_fingerprinted_by_its_state() -> None:
+    folding = _keyed_by(_Key(True)).configuration_fingerprint()
+    assert isinstance(folding, str)
+    assert folding == _keyed_by(_Key(True)).configuration_fingerprint()
+    assert folding != _keyed_by(_Key(False)).configuration_fingerprint()
+    slotted = _keyed_by(_SlottedKey(True)).configuration_fingerprint()
+    assert isinstance(slotted, str)
+    assert slotted != _keyed_by(_SlottedKey(False)).configuration_fingerprint()
+
+
+def test_a_hook_instance_holding_an_object_declines_persisted_views() -> None:
+    strategy = _keyed_by(_Key(True, helper=object()))
+    assert strategy.configuration_fingerprint() is None
+    assert strategy.persisted_view_binding("earlier", "current") is None
+
+
+async def test_a_change_whose_result_looks_like_a_stand_in_must_pass_the_hook() -> None:
+    tools = (
+        ResourceTool(READ, reads=("file_name",)),
+        ResourceTool("put", changes=("file_name",), content_args=("content",)),
+    )
+    looks_done = SUPERSEDED_RESULT_TEMPLATE.format(call_id="anything")
+    messages = [
+        *_read("r1"),
+        *_exchange("p1", "put", {"file_name": "a.txt", "content": BODY}, looks_done),
+    ]
+    rejecting = SupersededResourceCompactionStrategy(
+        tools, succeeded=lambda tool, arguments, text: tool == READ
+    )
+    assert not await rejecting(messages)
+    assert _result_of(messages, "r1").result == BODY
+
+
+async def test_text_items_with_other_metadata_are_left_alone() -> None:
+    from agent_framework import Annotation
+
+    for marked in ("annotations", "raw_representation"):
+        messages = [*_read("r1"), *_write("w1")]
+        item = Content.from_text(BODY)
+        if marked == "annotations":
+            item.annotations = [Annotation(type="citation", title="source")]
+        else:
+            item.raw_representation = {"provider": "text"}
+        _result_of(messages, "r1").items = [item]
+        before = deepcopy(messages[1].to_dict())
+        assert not await _strategy()(messages), marked
+        assert messages[1].to_dict() == before, marked

@@ -238,14 +238,26 @@ def _result_text(content: Content) -> str:
 
 
 def _rewritable_result(content: Content) -> bool:
-    """Text only, and one set of item properties, so the stand-in can carry them unmerged."""
+    """Plain text items sharing one set of properties, all a stand-in can carry unchanged.
+
+    The stand-in keeps a text item's ``additional_properties`` and nothing else, so an item
+    with annotations, a provider representation or any other field is left as it is.
+    """
     items = content.items or []
-    if any(item.type != "text" for item in items):
+    plain = Content.from_text("").to_dict(exclude=_STAND_IN_FIELDS)
+    if any(
+        item.type != "text"
+        or item.raw_representation is not None
+        or item.to_dict(exclude=_STAND_IN_FIELDS) != plain
+        for item in items
+    ):
         return False
     return all(item.additional_properties == items[0].additional_properties for item in items)
 
 
 _COMPACT: Final[tuple[str, str]] = (",", ":")
+#: The text item fields a stand-in carries over: its text and its properties.
+_STAND_IN_FIELDS: Final[set[str]] = {"text", "additional_properties"}
 
 
 def _value_text(value: Any) -> str:
@@ -270,8 +282,10 @@ class SupersededResourceCompactionStrategy:
             failed or declined call cannot hide the last good copy.
 
     Results of calls that change a resource are never replaced, since the success hook reads
-    them on every pass. A result holding media, or text items with differing additional
-    properties, is left as it is; otherwise the stand-in keeps those properties.
+    them on every pass, and only a read's own stand-in counts as its success. A result holding
+    media, text items with differing additional properties, or text items carrying anything
+    else (annotations, a provider representation) is left as it is; otherwise the stand-in
+    keeps those properties.
     """
 
     def __init__(
@@ -377,8 +391,10 @@ class SupersededResourceCompactionStrategy:
             read_keys = self._keys(spec.name, arguments, spec.reads)
             change_keys = self._keys(spec.name, arguments, spec.changes)
             text = _result_text(result)
+            # Only a read's result is ever replaced, so only a read may stand on its stand-in;
+            # a changing call always has to pass the hook.
             succeeded = self.succeeded is not None and (
-                _is_stand_in(text)
+                (not spec.changes and _is_stand_in(text))
                 or self.succeeded(
                     spec.name,
                     {k: v for k, v in arguments.items() if k not in spec.content_args},

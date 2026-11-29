@@ -584,13 +584,45 @@ def _captured(item: Any) -> Any:
     return f"{type(item).__module__}.{type(item).__qualname__}"
 
 
+class _Unfingerprintable(TypeError):
+    """A callable setting whose behaviour-affecting state cannot be represented."""
+
+
+def _instance_state(value: Any) -> dict[str, Any]:
+    """A callable instance's attributes and slots, by name, each of them a plain value."""
+    state: dict[str, Any] = {}
+    readable = False
+    attributes = getattr(value, "__dict__", None)
+    if isinstance(attributes, dict):
+        readable = True
+        state.update(cast(dict[str, Any], attributes))
+    for kind in type(cast(object, value)).__mro__:
+        slots = kind.__dict__.get("__slots__", ())
+        names = (slots,) if isinstance(slots, str) else tuple(cast(tuple[str, ...], slots))
+        for name in names:
+            if name in ("__dict__", "__weakref__"):
+                continue
+            readable = True
+            if hasattr(value, name):
+                state[name] = getattr(value, name)
+    if not readable:
+        raise _Unfingerprintable(f"{type(cast(object, value)).__qualname__} has no readable state")
+    for name, item in state.items():
+        if item is not None and not isinstance(item, (str, int, float, bool)):
+            raise _Unfingerprintable(f"{name} holds a {type(item).__qualname__}")
+    return {name: _captured(item) for name, item in sorted(state.items())}
+
+
 def _callable_fingerprint(value: Any) -> Any:
     """A callable setting by qualified name and, for a Python function, its code and captures.
 
     Two lambdas share the name ``<lambda>``, so the name alone would let a view written under
     one prompt rewriter resume under another. A function's defaults and the plain values its
     closure captures count too; a captured object counts by its type. A ``functools.partial``
-    counts by its function and the arguments it binds, and a callable instance by its type.
+    counts by its function and the arguments it binds, and a callable instance by its type and
+    its state, which must be plain values: an instance whose state cannot be read, or holds an
+    object only its type could describe, raises :class:`_Unfingerprintable`, and the strategy
+    then declines persisted views rather than bind one to settings it could not see.
     """
     if isinstance(value, partial):
         bound = cast("partial[Any]", value)
@@ -602,7 +634,10 @@ def _callable_fingerprint(value: Any) -> Any:
     qualname = getattr(value, "__qualname__", None)
     if not isinstance(qualname, str):
         kind = cast(type, type(cast(object, value)))
-        return {"instance": f"{kind.__module__}.{kind.__qualname__}"}
+        return {
+            "instance": f"{kind.__module__}.{kind.__qualname__}",
+            "state": _instance_state(value),
+        }
     name = f"{getattr(value, '__module__', None)}.{qualname}"
     function = getattr(value, "__func__", value)
     if owner is not value:
