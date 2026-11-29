@@ -361,8 +361,8 @@ def pending(values: dict, kind: str) -> list[dict]:
                     "fix": {"versions": []},
                     "reason": (
                         "Delivery is pending fresh source and monitoring evidence; "
-                        "security eligibility has not been established. Monitor completion "
-                        "and the daily schedule retry automatically. Inspect repeated deferrals."
+                        "security eligibility has not been established. The next monitor "
+                        "completion retries delivery. Inspect repeated deferrals."
                     ),
                 }
             )

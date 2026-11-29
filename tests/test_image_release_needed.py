@@ -847,7 +847,7 @@ def test_git_helper_preserves_output_whitespace(tmp_path):
 def test_pr_scans_and_tracker_cannot_publish():
     scan = yaml.safe_load((ROOT / ".github/workflows/image-security.yml").read_text())
     triggers = scan.get("on", scan.get(True))
-    assert set(triggers) == {"pull_request", "schedule", "workflow_dispatch"}
+    assert set(triggers) == {"pull_request", "workflow_run", "workflow_dispatch"}
     assert scan["permissions"] == {"contents": "read"}
     assert scan["jobs"]["scan"]["name"] == "Image security (${{ matrix.profile }})"
     workflow = yaml.safe_load((ROOT / ".github/workflows/image-release-needed.yml").read_text())
@@ -1641,6 +1641,7 @@ def test_no_issue_observation_still_prevents_older_scan_creating_request(
         ({"head_branch": "topic"}, "graphviz", set()),
         ({"head_repository": {"full_name": "other/repo"}}, "graphviz", set()),
         ({"status": "in_progress"}, "graphviz", set()),
+        ({"event": "workflow_run"}, "graphviz", {"graphviz"}),
         ({"event": "pull_request"}, "graphviz", set()),
         ({"path": ".github/workflows/other.yml"}, "graphviz", set()),
     ],

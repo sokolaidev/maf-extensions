@@ -42,7 +42,7 @@ def test_evidence_refuses_an_unidentified_or_uncovered_target(details, revision)
         record(details, revision, "bicep")
 
 
-@pytest.mark.parametrize("event", ["pull_request", "schedule", "workflow_dispatch"])
+@pytest.mark.parametrize("event", ["pull_request", "schedule", "workflow_dispatch", "workflow_run"])
 def test_workflow_output_identifies_the_same_image_as_the_retained_record(tmp_path, event):
     (tmp_path / "image-inspect.json").write_text(json.dumps([image()]))
     output = tmp_path / "output"

@@ -5,8 +5,6 @@ on:
     workflows: [Container image monitor]
     types: [completed]
     branches: [main]
-  schedule:
-    - cron: "30 4 * * *"
   workflow_dispatch:
     inputs:
       deliver:
@@ -101,7 +99,7 @@ jobs:
     needs: update
     if: >-
       needs.update.outputs.updates == 'true' &&
-      (github.event_name == 'schedule' || github.event_name == 'workflow_run' ||
+      (github.event_name == 'workflow_run' ||
        (github.event_name == 'workflow_dispatch' && inputs.deliver))
     concurrency:
       group: container-security-catalogue
@@ -131,7 +129,7 @@ jobs:
       - name: Verify the security or package delivery requirement
         id: authorize
         if: >-
-          (github.event_name == 'schedule' || github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && inputs.deliver))
+          (github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && inputs.deliver))
         env:
           UPDATE_REASON: ${{ inputs.reason || 'none' }}
           UPDATE_JUSTIFICATION: ${{ inputs.justification }}
@@ -154,7 +152,7 @@ jobs:
           success() &&
           vars.IMAGE_REMEDIATION_ENABLED == 'true' && vars.IMAGE_REMEDIATION_APP_CLIENT_ID != '' &&
           steps.authorize.outputs.deliver == 'true' &&
-          (github.event_name == 'schedule' || github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && inputs.deliver))
+          (github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && inputs.deliver))
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
           client-id: ${{ vars.IMAGE_REMEDIATION_APP_CLIENT_ID }}
