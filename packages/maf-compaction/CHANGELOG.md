@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.22.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.21.0...maf-compaction-v0.22.0) (2026-11-29)
+
+
+### Features
+
+* **compaction:** match a persisted view on the form the host was handed its messages in ([#3050](https://github.com/sokolaidev/maf-extensions/issues/3050)) ([283d725](https://github.com/sokolaidev/maf-extensions/commit/283d72529039a410739990f7629bd2bb52d08cb9))
+
 ## [0.21.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.20.1...maf-compaction-v0.21.0) (2026-11-29)
 
 
