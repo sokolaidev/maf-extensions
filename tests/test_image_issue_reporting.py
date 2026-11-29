@@ -252,6 +252,7 @@ class TestImageIssueReporting(unittest.TestCase):
         self.assertEqual(api.items, historical)
         self.assertEqual(len(api.writes), writes)
         self.assertEqual(api.comments, [])
+
     def test_large_shared_reports_preserve_evidence_state_and_recovery_updates(self):
         tracker = None
         for lane in ("scan", "platform", "go", "chrome"):
@@ -355,9 +356,7 @@ class TestImageIssueReporting(unittest.TestCase):
         }
         selected = shared.select([legacy, remediation], "antivirus")
         self.assertIsNone(selected)
-        adopted = observe(
-            selected, "platform", {"finding:CVE-test"}, related=[legacy, remediation]
-        )
+        adopted = observe(selected, "platform", {"finding:CVE-test"}, related=[legacy, remediation])
         self.assertEqual(adopted["state"], "open")
         self.assertNotIn("<!-- image-release-state", adopted["body"])
         self.assertEqual(set(shared.lanes(adopted)), {"platform"})
@@ -422,9 +421,7 @@ class TestImageIssueReporting(unittest.TestCase):
         self.assertEqual(observe(tracker, "release", signals)["state"], "closed")
         self.assertIsNone(shared.notice(tracker | {"state": "open"}, signals))
         packages[0]["minimumVersion"] = "1.1.0"
-        self.assertEqual(
-            observe(tracker, "release", shared.release_signals(state)), tracker
-        )
+        self.assertEqual(observe(tracker, "release", shared.release_signals(state)), tracker)
 
     def test_legacy_release_dismissal_survives_partial_remediation_adoption(self):
         state = {
@@ -444,9 +441,7 @@ class TestImageIssueReporting(unittest.TestCase):
         self.assertEqual(refreshed["state"], "closed")
         self.assertEqual(refreshed, legacy)
         state["reasons"]["vulnerabilities"]["findings"].append(FINDING | {"id": "CVE-new"})
-        self.assertEqual(
-            observe(refreshed, "release", shared.release_signals(state)), legacy
-        )
+        self.assertEqual(observe(refreshed, "release", shared.release_signals(state)), legacy)
 
     def test_chrome_advisory_signals_ignore_image_identity_and_installed_version(self):
         expected = {

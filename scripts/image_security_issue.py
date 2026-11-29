@@ -36,7 +36,9 @@ def matches(issues: list[dict], profile: str) -> list[dict]:
 
 def select(issues: list[dict], profile: str) -> dict | None:
     """Select an open tracker, preserving closed reports as historical evidence."""
-    candidates = [issue for issue in matches(issues, profile) if issue.get("state", "open") == "open"]
+    candidates = [
+        issue for issue in matches(issues, profile) if issue.get("state", "open") == "open"
+    ]
     return min(
         candidates,
         key=lambda issue: (
