@@ -105,6 +105,7 @@ class BackgroundRecords:
     #: by the record's identity: what a ready answer is applied by (#3001). Unlike the record's
     #: id, neither folds in the excluded reasoning after it, which later history moves.
     identities: dict[int, tuple[str, tuple[str, ...]]] = field(
+        # Typed, not ``dict``: strict pyright reads a bare ``dict`` factory as partially unknown.
         default_factory=lambda: dict[int, tuple[str, tuple[str, ...]]]()
     )
 

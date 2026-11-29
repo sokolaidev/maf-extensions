@@ -223,7 +223,8 @@ def _background_batch_with_records(
 
     The records are chosen as the snapshot and its search chose them: which are eligible
     depends on the reasoning-prefix guard. What follows the batch -- reasoning a later pass
-    excluded, a turn the run added -- no longer moves the match; an edited record does.
+    excluded, a turn the run added -- no longer moves the match, and neither does a record that
+    has become eligible between two of the batch's (:func:`_in_order`); an edited record does.
     """
     if not record_lineages:
         return None
@@ -231,15 +232,36 @@ def _background_batch_with_records(
         records = BackgroundRecords.capture(messages)
     with _guard_as(searched_guarded):
         groups = consolidatable_record_groups(records.messages)
-    count = len(record_lineages)
-    for index in range(len(groups) - count + 1):
-        batch = groups[index : index + count]
-        found = _record_identities(records, records.messages, batch)
-        if found is not None and found[0] == record_lineages:
-            return [
-                records.originals[id(records.messages[int(group["end_index"])])] for group in batch
-            ]
-    return None
+    lineages = [
+        identity[0] if (identity := records.identities.get(id(records.messages[end]))) else None
+        for end in (int(group["end_index"]) for group in groups)
+    ]
+    positions = _in_order(lineages, record_lineages)
+    if positions is None:
+        return None
+    return [
+        records.originals[id(records.messages[int(groups[position]["end_index"])])]
+        for position in positions
+    ]
+
+
+def _in_order(lineages: list[str | None], wanted: tuple[str, ...]) -> list[int] | None:
+    """Where ``wanted`` occurs in ``lineages`` in order, other records allowed between them.
+
+    A record between two of the batch's may be eligible now and not when the worker captured
+    the batch: reasoning in the turn then running, say, which a new turn completes. It sat in
+    the batch's gap then, as it does now, so the merge leaves it where it is (PR #3066 review).
+    """
+    positions: list[int] = []
+    start = 0
+    for lineage in wanted:
+        try:
+            position = lineages.index(lineage, start)
+        except ValueError:
+            return None
+        positions.append(position)
+        start = position + 1
+    return positions
 
 
 def _missing_and_edited(messages: list[Message], record_ids: tuple[str, ...]) -> tuple[int, int]:

@@ -249,3 +249,36 @@ async def test_no_accepted_background_merge_is_asked_again_in_a_later_run(roundt
     asked = Counter(summarizer.merges)
     assert asked, "the premise: the runs merged records"
     assert max(asked.values()) == 1, {body[:40]: n for body, n in asked.items() if n > 1}
+
+
+async def test_a_record_now_eligible_between_two_of_the_batchs_does_not_discard_the_answer():
+    """PR #3066 review: a record between two of the batch's sat in its gap when the worker
+    captured it -- reasoning in the then running turn, say, that a new turn made eligible. The
+    answer still applies, and the record in between is left where it is."""
+    from test_record_budget import _record_pair
+
+    strategy, work, messages = await prepared()
+    await work.start(tool_reply())
+    await running(work)
+    assert len(work._ready) == 1, "the premise: one answer is ready"
+    between = _record_pair(90, body="a record that became eligible after the batch was captured")
+    position = next(i for i, m in enumerate(messages) if m.message_id == "rec2_call")
+    handed = [*messages[:position], *between, *messages[position:]]
+
+    assert await work.apply_ready(handed)
+    assert strategy.records_merged == 1
+    assert [m.message_id for m in handed if m.message_id in {"rec90_call", "rec90_res"}] == [
+        "rec90_call",
+        "rec90_res",
+    ]
+    await work.close()
+
+
+def test_a_batchs_records_are_found_in_order_with_others_between():
+    from maf_compaction._composed import _in_order
+
+    assert _in_order(["a", "b", "c"], ("a", "c")) == [0, 2]
+    assert _in_order(["a", None, "c"], ("a", "c")) == [0, 2]
+    assert _in_order(["c", "a"], ("a", "c")) is None, "out of order is no match"
+    assert _in_order(["a", "b"], ("a", "c")) is None
+    assert _in_order(["a", "a", "c"], ("a", "c")) == [0, 2]
