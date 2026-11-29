@@ -44,7 +44,7 @@ from enum import StrEnum
 from functools import partial
 from math import ceil, isfinite
 from time import monotonic
-from types import CodeType
+from types import CodeType, ModuleType
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from weakref import ReferenceType, ref
 
@@ -584,6 +584,20 @@ def _captured(item: Any) -> Any:
     return f"{type(item).__module__}.{type(item).__qualname__}"
 
 
+def _bound(item: Any) -> Any:
+    """A partial's bound argument or a method's receiver, which must be fully representable.
+
+    Unlike a closure cell, these are the hook's settings, so an object is described by its
+    type and state, a callable by its own fingerprint, and anything else declines the view.
+    """
+    if item is None or isinstance(item, (str, int, float, bool)):
+        return item
+    if callable(item):
+        return _callable_fingerprint(item)
+    kind = cast(type, type(cast(object, item)))
+    return {"instance": f"{kind.__module__}.{kind.__qualname__}", "state": _instance_state(item)}
+
+
 class _Unfingerprintable(TypeError):
     """A callable setting whose behaviour-affecting state cannot be represented."""
 
@@ -632,7 +646,8 @@ def _callable_fingerprint(value: Any) -> Any:
     Two lambdas share the name ``<lambda>``, so the name alone would let a view written under
     one prompt rewriter resume under another. A function's defaults and the plain values its
     closure captures count too; a captured object counts by its type. A ``functools.partial``
-    counts by its function and the arguments it binds, and a callable instance by its type and
+    counts by its function and the arguments it binds, a bound method by its function and its
+    receiver, and a callable instance by its type and
     its state, which must be plain values: an instance whose state cannot be read, or holds an
     object only its type could describe, raises :class:`_Unfingerprintable`, and the strategy
     then declines persisted views rather than bind one to settings it could not see.
@@ -641,8 +656,15 @@ def _callable_fingerprint(value: Any) -> Any:
         bound = cast("partial[Any]", value)
         return {
             "partial": _callable_fingerprint(bound.func),
-            "args": [_captured(item) for item in bound.args],
-            "keywords": {key: _captured(item) for key, item in sorted(bound.keywords.items())},
+            "args": [_bound(item) for item in bound.args],
+            "keywords": {key: _bound(item) for key, item in sorted(bound.keywords.items())},
+        }
+    receiver = getattr(value, "__self__", None)
+    if receiver is not None and not isinstance(receiver, (ModuleType, type)):
+        return {
+            "method": _callable_fingerprint(getattr(value, "__func__", None) or type(value)),
+            "name": getattr(value, "__qualname__", None),
+            "receiver": _bound(receiver),
         }
     qualname = getattr(value, "__qualname__", None)
     if not isinstance(qualname, str):

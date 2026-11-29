@@ -832,3 +832,37 @@ async def test_an_accepted_edit_is_final_so_replay_rebuilds_the_last_prefix_sent
     stored += [*_read("r9"), _reasoning("think")]
     await strategy(stored)
     assert _arguments_of(stored, "w1") == last_sent
+
+
+class _Policy:
+    def __init__(self, fold: bool) -> None:
+        self.fold = fold
+
+    def key(self, tool: str, argument: str, value: Any) -> str | None:
+        return value.casefold() if self.fold and isinstance(value, str) else value
+
+
+def _policy_key(policy: _Policy, tool: str, argument: str, value: Any) -> str | None:
+    return policy.key(tool, argument, value)
+
+
+def test_a_bound_method_hook_is_fingerprinted_by_its_receiver_state() -> None:
+    folding = _keyed_by(_Policy(True).key).configuration_fingerprint()
+    assert isinstance(folding, str)
+    assert folding == _keyed_by(_Policy(True).key).configuration_fingerprint()
+    assert folding != _keyed_by(_Policy(False).key).configuration_fingerprint()
+
+
+def test_a_partial_binding_an_object_is_fingerprinted_by_its_state() -> None:
+    folding = _keyed_by(partial(_policy_key, _Policy(True))).configuration_fingerprint()
+    assert isinstance(folding, str)
+    assert folding == _keyed_by(partial(_policy_key, _Policy(True))).configuration_fingerprint()
+    assert folding != _keyed_by(partial(_policy_key, _Policy(False))).configuration_fingerprint()
+
+
+def test_a_partial_binding_an_unrepresentable_object_declines_persisted_views() -> None:
+    policy = _Policy(True)
+    policy.helper = object()  # type: ignore[attr-defined]
+    strategy = _keyed_by(partial(_policy_key, policy))
+    assert strategy.configuration_fingerprint() is None
+    assert strategy.persisted_view_binding("earlier", "current") is None
