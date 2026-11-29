@@ -243,11 +243,14 @@ async def test_arguments_keep_their_form(as_string: bool) -> None:
 
 async def test_items_and_result_are_both_rewritten_and_labels_kept() -> None:
     messages = [*_read("r1"), *_write("w1")]
-    item = _result_of(messages, "r1").items[0]
+    items = _result_of(messages, "r1").items
+    assert items is not None
+    item = items[0]
     item.additional_properties["security_label"] = {"integrity": "untrusted"}
     assert await _strategy()(messages)
     content = _result_of(messages, "r1")
     assert _stale(messages, "r1", by="w1")
+    assert content.items is not None
     assert content.items[0].additional_properties["security_label"] == {"integrity": "untrusted"}
 
 
