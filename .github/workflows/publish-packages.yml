@@ -97,6 +97,37 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  suite:
+    name: Offline suite (${{ matrix.group }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [repository, packages]
+    steps:
+      # Some offline tests read release tags from the checkout.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+
+      - name: Sync workspace
+        run: uv sync --locked
+
+      - name: Install Graphviz for draw.io layout tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends graphviz
+
+      - name: Tests
+        env:
+          OFFLINE_GROUP: ${{ matrix.group }}
+        run: >-
+          uv run python -m pytest -q -n auto -p scripts.offline_test_shards
+          --offline-group "$OFFLINE_GROUP" --durations=40
+
   build:
     name: Build + verify
     runs-on: ubuntu-latest
@@ -118,9 +149,6 @@ jobs:
       # time the core is public). See #337 for why the changelog flag is not the gate.
       breaking: ${{ steps.breaking.outputs.breaking }}
     steps:
-      # Full history, because this job runs the whole suite and part of that suite reads the
-      # repository's tags. A shallow checkout makes those tests answer about the checkout
-      # rather than about the code, which is how a green pull request became a failed publish.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -255,13 +283,8 @@ jobs:
           VERSION: ${{ steps.resolve.outputs.version }}
         run: python3 scripts/check_published_dependents_admit.py "$VERSION"
 
-      # The full gate again, on the exact commit being released. The Package and Sandbox Validation workflow already
-      # ran it on the branch, but a tag can point anywhere.
       - name: Sync workspace
         run: uv sync --locked
-
-      - name: Tests
-        run: uv run pytest -q
 
       - name: Types
         env:
@@ -542,7 +565,7 @@ jobs:
     # the requested one: these come from the build's own outputs, which is what will actually
     # be uploaded, and an upload is immutable.
     name: Publish ${{ needs.build.outputs.package }} ${{ needs.build.outputs.version }} to ${{ needs.build.outputs.target }}
-    needs: [build, smoke, published-cores, core-against-dependents]
+    needs: [suite, build, smoke, published-cores, core-against-dependents]
     runs-on: ubuntu-latest
     # Half of the trusted-publisher identity PyPI checks; must match what's registered
     # there. Also where a required reviewer can be configured.

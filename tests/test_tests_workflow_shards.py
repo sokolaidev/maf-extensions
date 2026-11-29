@@ -143,6 +143,27 @@ def test_offline_groups_keep_full_discovery_parallel_workers_and_required_result
     assert report["with"]["if-no-files-found"] == "error"
 
 
+def test_publish_requires_both_offline_groups_while_the_wheel_builds():
+    workflow = REPO_ROOT / ".github" / "workflows" / "publish-packages.yml"
+    jobs = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]
+    suite = jobs["suite"]
+    assert suite["strategy"] == JOBS["suite"]["strategy"]
+    assert "needs" not in suite and "needs" not in jobs["build"]
+    assert "if" not in suite and not suite.get("continue-on-error", False)
+    checkout = next(step for step in suite["steps"] if "actions/checkout@" in step.get("uses", ""))
+    assert checkout["with"]["fetch-depth"] == 0 and "ref" not in checkout["with"]
+    check = next(step for step in suite["steps"] if step.get("name") == "Tests")
+    assert "if" not in check and not check.get("continue-on-error", False)
+    assert check["env"] == {"OFFLINE_GROUP": "${{ matrix.group }}"}
+    assert check["run"] == (
+        "uv run python -m pytest -q -n auto -p scripts.offline_test_shards "
+        '--offline-group "$OFFLINE_GROUP" --durations=40'
+    )
+    assert all("pytest" not in step.get("run", "") for step in jobs["build"]["steps"])
+    upload = jobs["publish"]
+    assert "suite" in upload["needs"] and "if" not in upload
+
+
 def test_public_https_relay_requires_explicit_dispatch_opt_in():
     triggers = WORKFLOW.get("on", WORKFLOW.get(True))
     option = triggers["workflow_dispatch"]["inputs"]["hyperlight_https"]
