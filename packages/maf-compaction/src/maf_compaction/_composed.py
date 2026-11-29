@@ -298,7 +298,12 @@ def _changed_records(
         }
         starts = {start for start in starts if start >= 0 and start + length <= len(messages)}
         if not starts:
-            missing += 1
+            # Every key still there yet no placement fits: the record's own span was changed,
+            # something put between its members, say. A key that is gone is a missing record.
+            if all(key in positions for _, key in keyed):
+                edited += 1
+            else:
+                missing += 1
         elif len(starts) > 1:
             undetermined += 1
         else:

@@ -414,3 +414,20 @@ def test_records_sharing_a_call_id_behind_positional_ids_are_undetermined_not_ed
     assert _changed_records(messages[:4], (lineage,), (span,)) == (0, 0, 0), (
         "with one occurrence left it is placed one way, and found unchanged"
     )
+
+
+def test_a_message_put_between_a_records_members_is_an_edit_not_a_removal():
+    """PR #3066 review: both members survive, but no placement fits their offsets any more."""
+    from maf_compaction._composed import _changed_records
+
+    messages = [Message("user", ["task"], message_id="task"), *_positional_record("c1", 1)]
+    lineage, span = _span(messages, 1, 2)
+    between = Message(
+        "assistant", [Content.from_text_reasoning(text="inserted")], message_id="msg_9"
+    )
+    changed = [*messages[:2], between, *messages[2:]]
+
+    assert _changed_records(changed, (lineage,), (span,)) == (0, 1, 0)
+    assert _changed_records(messages[:2], (lineage,), (span,)) == (1, 0, 0), (
+        "a result gone is missing"
+    )
