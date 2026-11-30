@@ -523,9 +523,14 @@ class SupersededResourceCompactionStrategy:
         return keys
 
     def _untracked(self, tool: str, arguments: Mapping[str, Any], names: tuple[str, ...]) -> bool:
-        """Whether a resource argument the call carries names nothing this strategy tracks."""
+        """Whether a resource argument names nothing tracked, or is left to the tool's default.
+
+        A left-out argument may still name a resource the tool resolves by default, which the
+        payload then carries untracked.
+        """
         return any(
-            name in arguments and self._key(tool, name, arguments[name]) is None for name in names
+            name not in arguments or self._key(tool, name, arguments[name]) is None
+            for name in names
         )
 
     def _plan(self, messages: list[Message]) -> list[tuple[_Owner, str]]:

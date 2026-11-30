@@ -1006,3 +1006,14 @@ async def test_a_tracked_pair_is_still_shortened_once_both_change() -> None:
     strategy = SupersededResourceCompactionStrategy(_PAIR_TOOLS, succeeded=_pair_succeeded)
     assert await strategy(messages)
     assert _stale(messages, "p1", by="w2")
+
+
+async def test_a_result_that_leaves_a_resource_to_its_default_is_never_shortened() -> None:
+    write = {"file_name": "a.txt", "content": BODY, "overwrite": True}
+    messages = [
+        *_exchange("p1", _PAIR_READ, {"first": "a.txt"}, BODY + BODY),
+        *_exchange("w1", WRITE, write, "File 'a.txt' written."),
+    ]
+    strategy = SupersededResourceCompactionStrategy(_PAIR_TOOLS, succeeded=_pair_succeeded)
+    await strategy(messages)
+    assert _result_of(messages, "p1").result == BODY + BODY
