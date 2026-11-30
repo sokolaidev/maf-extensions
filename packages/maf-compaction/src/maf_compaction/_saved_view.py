@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from collections import defaultdict
+from collections import Counter, defaultdict, deque
 from copy import copy
 from enum import StrEnum
 from typing import Any, cast
@@ -325,7 +325,10 @@ def _match(
     sources = layout["sources"]
     order: list[dict[str, Any]] = layout["order"]
     inserted: dict[int, Message] = {}
-    by_digest: defaultdict[str, list[int]] = defaultdict(list)
+    # Inserted messages not matched yet, counted by digest, and queued by digest and id: a note's
+    # text is fixed, so notes of one text share a digest and differ by the id a copy keeps (#3067).
+    unmatched: Counter[str] = Counter()
+    by_id: defaultdict[tuple[str, str | None], deque[int]] = defaultdict(deque)
     source_slots: dict[int, int] = {}
     for index, entry in enumerate(order):
         if "insert" in entry:
@@ -338,7 +341,8 @@ def _match(
             if digest is None:
                 _declined(DeclineReason.UNREADABLE, detail=f"insert={index}")
                 return None
-            by_digest[digest].append(index)
+            unmatched[digest] += 1
+            by_id[digest, message.message_id].append(index)
         else:
             source_slots[entry["source"]] = index
     matched: list[int] = []
@@ -386,20 +390,23 @@ def _match(
                 return None
             matched.append(index)
             slot = source_slots.get(position)
-        # Only an inserted message not matched yet, by the id its stored copy keeps: a note's text
-        # is fixed, so notes of one text share a digest without being each other's copy (#3067).
-        elif candidates := by_digest.get(digest):
-            fitting = [s for s in candidates if _same_id(message, numbered[index], inserted[s])]
-            if not fitting or not _generated(message):
+        # Only an inserted message not matched yet, and the one of the id its stored copy keeps.
+        elif unmatched[digest]:
+            slot, behind = None, False
+            if _generated(message):
+                # An id-less copy is numbered here, and fits an id-less note too.
+                ids = [numbered[index].message_id]
+                if not message.message_id:
+                    ids.append(None)
+                slot, behind = _next_insert(by_id, digest, ids, last_slot)
+            if slot is None:
                 _declined(
-                    DeclineReason.INSERT,
+                    DeclineReason.ORDER if behind else DeclineReason.INSERT,
                     at=index,
                     message=message,
-                    layout_id=inserted[candidates[0]].message_id,
                 )
                 return None
-            slot = next((s for s in fitting if s > last_slot), fitting[0])
-            candidates.remove(slot)
+            unmatched[digest] -= 1
             previous = inserted[slot]
             if (
                 _state(current.states[index]) != _state(_host_state(previous))
@@ -444,7 +451,7 @@ def _match(
         return None
     for at in range(consumed, len(messages)):
         form = current.form(at)
-        if _generated(messages[at]) or (form is not None and by_digest.get(form)):
+        if _generated(messages[at]) or (form is not None and unmatched[form]):
             _declined(DeclineReason.TRAILING, at=at, message=messages[at])
             return None
     rebuilt: list[Message] = []
@@ -486,10 +493,28 @@ def _match(
     return rebuilt, paired, consumed, assigned
 
 
-def _same_id(message: Message, numbered: Message, inserted: Message) -> bool:
-    if not (message.message_id or inserted.message_id):
-        return True
-    return numbered.message_id == inserted.message_id
+def _next_insert(
+    by_id: dict[tuple[str, str | None], deque[int]],
+    digest: str,
+    ids: list[str | None],
+    after: int,
+) -> tuple[int | None, bool]:
+    """Take the first inserted message after slot ``after`` of ``digest`` and one of ``ids``.
+
+    Also returns whether one of them lay at or before ``after``: the copy came out of order.
+    """
+    behind = False
+    queues = [queue for key in ids if (queue := by_id.get((digest, key)))]
+    for queue in queues:
+        # Never a later copy's note: the match has passed it. It stays unmatched for the
+        # trailing check, which counts by digest.
+        while queue and queue[0] <= after:
+            queue.popleft()
+            behind = True
+    ready = [queue for queue in queues if queue]
+    if not ready:
+        return None, behind
+    return min(ready, key=lambda queue: queue[0]).popleft(), behind
 
 
 def _insert_flags_match(message: Message, inserted: Message) -> bool:
