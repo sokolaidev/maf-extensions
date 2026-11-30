@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.22.6](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.22.5...maf-compaction-v0.22.6) (2026-11-30)
+
+
+### Fixes
+
+* **compaction:** log why a carried view is released outside the pass that declines it ([#3083](https://github.com/sokolaidev/maf-extensions/issues/3083)) ([6fc223b](https://github.com/sokolaidev/maf-extensions/commit/6fc223b0993ca44616fb131091aa1a920e675c41))
+* **compaction:** log why a matched carried or saved view does not fit the history a call was handed ([#3082](https://github.com/sokolaidev/maf-extensions/issues/3082)) ([98d242f](https://github.com/sokolaidev/maf-extensions/commit/98d242f0f91a2df6fab8d6bb9a1d3f8cccb0e277))
+
 ## [0.22.5](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.22.4...maf-compaction-v0.22.5) (2026-11-30)
 
 
