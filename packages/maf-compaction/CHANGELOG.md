@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.22.7](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.22.6...maf-compaction-v0.22.7) (2026-11-30)
+
+
+### Fixes
+
+* **compaction:** check a kept view's notes against the list the call sends, so records a pass inserted do not decline it ([#3085](https://github.com/sokolaidev/maf-extensions/issues/3085)) ([bf3490e](https://github.com/sokolaidev/maf-extensions/commit/bf3490eaf7448d3d97f7b7e6af7f15acfb456fb2))
+* **compaction:** judge a record answer cut off at the output limit by its value coverage instead of refusing it whole ([#3087](https://github.com/sokolaidev/maf-extensions/issues/3087)) ([2a416e4](https://github.com/sokolaidev/maf-extensions/commit/2a416e4d555e268b36caa4222ceaaaaffc91b680))
+* **compaction:** name the session whose carried view the evicted and over-cap release lines let go ([#3090](https://github.com/sokolaidev/maf-extensions/issues/3090)) ([ae9559d](https://github.com/sokolaidev/maf-extensions/commit/ae9559d8dcbe1ed62a6097368223f30252e9c59e))
+
 ## [0.22.6](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.22.5...maf-compaction-v0.22.6) (2026-11-30)
 
 
