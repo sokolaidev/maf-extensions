@@ -493,6 +493,17 @@ def apply_view(
     return Resumed(restored=True, changed=_sent(messages, stands_for) != before)
 
 
+def _positions(indices: Iterable[int]) -> str:
+    """Positions as runs, ``1, 4-6``."""
+    runs: list[list[int]] = []
+    for index in sorted(indices):
+        if runs and index == runs[-1][1] + 1:
+            runs[-1][1] = index
+        else:
+            runs.append([index, index])
+    return ", ".join(str(first) if first == last else f"{first}-{last}" for first, last in runs)
+
+
 def _removals_unfit(view: list[Message], messages: list[Message], excluded: set[int]) -> str | None:
     """Why whole-group exclusions or their notes do not fit the history this call received.
 
@@ -511,11 +522,12 @@ def _removals_unfit(view: list[Message], messages: list[Message], excluded: set[
         members = range(start, end + 1)
         if not excluded.intersection(members):
             continue
-        where = f"excluded messages {start}-{end} ({group['kind']})"
+        where = f"the {group['kind']} group of messages {start}-{end}"
+        cut = _positions(excluded.intersection(members))
         if (why := blocked.get((start, end))) is not None:
-            return f"{where} cannot be removed whole: they {why}"
+            return f"{where}, excluded at {cut}, cannot be removed whole: it {why}"
         if not excluded.issuperset(members):
-            return f"{where} are only part of their group"
+            return f"{where} is only partly excluded, at {cut}"
     for note in notes:
         links = note.additional_properties[GROUP_ANNOTATION_KEY]
         group_ids = links[SUMMARY_OF_GROUP_IDS_KEY]

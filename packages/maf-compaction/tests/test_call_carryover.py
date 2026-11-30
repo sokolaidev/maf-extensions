@@ -68,7 +68,7 @@ from maf_compaction import (
     make_session_record_merge_middleware,
 )
 from maf_compaction._anchored import _is_marker
-from maf_compaction._carryover import CarriedView, Handed, _removals_unfit, apply_view
+from maf_compaction._carryover import CarriedView, Handed, _positions, _removals_unfit, apply_view
 from maf_compaction._preserve import IN_LINKED_GROUP, MIXED_ATTRIBUTION
 from maf_compaction._request import RECALL_PROMPT_KEY
 
@@ -1250,9 +1250,17 @@ def _round(call_id: str, *, between: bool = False, loaded_call: bool = False) ->
     ("layout", "excluded", "reason"),
     [
         ("adjacent", {1, 2}, None),
-        ("adjacent", {1}, "excluded messages 1-2 (tool_call) are only part of their group"),
-        ("linked", {1}, IN_LINKED_GROUP),
-        ("mixed", {1, 2}, MIXED_ATTRIBUTION),
+        ("adjacent", {1}, "the tool_call group of messages 1-2 is only partly excluded, at 1"),
+        (
+            "linked",
+            {1},
+            f"messages 1-1, excluded at 1, cannot be removed whole: it {IN_LINKED_GROUP}",
+        ),
+        (
+            "mixed",
+            {1, 2},
+            f"messages 1-2, excluded at 1-2, cannot be removed whole: it {MIXED_ATTRIBUTION}",
+        ),
     ],
 )
 def test_a_kept_view_whose_exclusions_do_not_fit_this_call_says_why(
@@ -1283,6 +1291,13 @@ def test_a_view_that_does_not_fit_this_call_logs_why_at_debug(
 
     assert resumed is None
     assert (
-        f"does not fit this call's history: excluded messages 1-1 (tool_call) cannot be removed whole: they {IN_LINKED_GROUP}"
-        in caplog.text
+        "does not fit this call's history: the tool_call group of messages 1-1, excluded at 1, "
+        f"cannot be removed whole: it {IN_LINKED_GROUP}." in caplog.text
     )
+
+
+@pytest.mark.parametrize(
+    ("indices", "shown"), [({1}, "1"), ({1, 2, 3}, "1-3"), ({6, 1, 4, 5}, "1, 4-6")]
+)
+def test_excluded_positions_are_shown_as_runs(indices: set[int], shown: str) -> None:
+    assert _positions(indices) == shown

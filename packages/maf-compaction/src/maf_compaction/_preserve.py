@@ -186,9 +186,9 @@ def removable_whole(
 
 
 #: Why a span cannot be removed whole (:func:`removal_blocks`).
-IN_LINKED_GROUP: Final[str] = "belong to a linked group"
-MIXED_ATTRIBUTION: Final[str] = "mix loaded and carried-in messages"
-SPLIT_FROM_RESULT: Final[str] = "hold a call or a result whose partner is in another span"
+IN_LINKED_GROUP: Final[str] = "belongs to a linked group"
+MIXED_ATTRIBUTION: Final[str] = "mixes loaded and carried-in messages"
+SPLIT_FROM_RESULT: Final[str] = "holds a call or a result whose partner is in another span"
 
 
 def removable_spans(
