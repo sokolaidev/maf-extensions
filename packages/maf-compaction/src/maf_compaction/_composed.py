@@ -64,6 +64,7 @@ from ._anchored import (
 from ._artifacts import coalesce_shed_notes, normalize_compaction_artifacts
 from ._background_records import BackgroundRecords, counted_history, has_records, member_key
 from ._carryover import CarriedView, Handed
+from ._handed_form import handed_form
 from ._media import annotate_token_counts, structural_counter
 from ._merge_coverage import LossyMerge, MergeCoverage
 from ._offload import off_loop, steps_locked
@@ -2546,8 +2547,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         the view. It does when it moved the decisions a persisted view is bound to: the view the
         last per-call pass carried no longer fits them, and the next turn would decline it
         (#3067). The list this pass leaves is what the host stores and hands the next turn.
+
+        An item a host rewrote in place on a call of the run, noted with
+        :func:`~._handed_form.handed_form`, is recorded in the form it was first handed, as the
+        per-call passes record it and the next turn matches it.
         """
-        handed = await off_loop(Handed.take, messages)
+        async with handed_form(messages):
+            handed = await off_loop(Handed.take, messages)
         bound = await off_loop(self._bound_decisions)
         changed = await self(messages)
         if await off_loop(self._bound_decisions) == bound:

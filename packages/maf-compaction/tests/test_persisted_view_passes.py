@@ -681,6 +681,52 @@ async def test_a_stored_history_pass_that_moves_the_decisions_writes_the_view_ag
     assert sent == expected
 
 
+async def test_a_stored_history_pass_records_an_item_the_host_rewrote_on_a_call_as_first_handed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """#3067: a host copies each stored message for a call, sharing its items, and its strategy
+    collapses an old item in place, noted. The stored item is rewritten with it, and the next
+    turn reads it in its first form."""
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = _CountingStore()
+    session = AgentSession(session_id="stored-rewrite")
+    first = _registry(budget, [], view_store=store)
+    history = copy.deepcopy(transcript)
+    item = next(c for c in history[3].contents if c.type == "text")
+
+    def hand(messages: list[Message]) -> list[Message]:
+        copies = [copy.copy(m) for m in messages]
+        for clone, message in zip(copies, messages, strict=True):
+            clone.additional_properties = dict(message.additional_properties)
+        return copies
+
+    def untouched(messages: list[Message]) -> None:
+        return None
+
+    def collapse(messages: list[Message]) -> None:
+        item.text = "See the newer copy of this result."
+
+    in_run = hand(history)
+    await _host_run_pass(first, session, in_run, untouched, noted=True)
+    pair = _call_pair("calls_run1", "{}", "af-call-1", size=20_000)
+    await _host_run_pass(first, session, [*in_run, *pair], collapse, noted=True)
+    stored = [*history, *copy.deepcopy(pair), Message("assistant", ["Done."], message_id="answer1")]
+    session.state["in_memory"] = {"messages": stored}
+    written = sum(store.writes.values())
+    provider = SessionCompactionProvider(first, tokenizer=TOKENIZER, before=False)
+    await provider.after_run(agent=None, session=session, context=None, state={})
+    assert sum(store.writes.values()) > written
+
+    next_turn = [*hand(stored), Message("user", ["Next."], message_id="question-next")]
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _host_run_pass(
+            _registry(budget, [], view_store=store), session, next_turn, untouched, noted=True
+        )
+
+    assert _modes(caplog)[0] == "persisted view restored", _modes(caplog)
+
+
 async def test_the_turns_handed_count_goes_with_a_released_view_and_an_invalidation() -> None:
     transcript = _transcript(14, 10, 6)
     registry = _registry(_budget(transcript, 0.6), [], view_store=InMemoryViewStore())
