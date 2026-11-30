@@ -44,7 +44,7 @@ from ._anchored import AnchoredCompactionStrategy, _is_marker  # pyright: ignore
 from ._artifacts import shed_note_text
 from ._handed_form import handed_digest, noting
 from ._media import MESSAGE_COUNTED
-from ._preserve import _ATTRIBUTION_KEY, removable_spans  # pyright: ignore[reportPrivateUsage]
+from ._preserve import _ATTRIBUTION_KEY, removal_blocks  # pyright: ignore[reportPrivateUsage]
 from ._request import RECALL_PROMPT_KEY
 from ._shed import durable_message_id
 from ._view_digest import content_digest
@@ -444,7 +444,9 @@ def apply_view(
     """Commit a matched prefix, respecting this call's attribution, token counts and tail IDs."""
     excluded = {index for kept, _, index in paired if kept.additional_properties.get(EXCLUDED_KEY)}
     excluded.update(omitted)
-    if not _removals_fit(view, current.messages, excluded):
+    if (unfit := _removals_unfit(view, current.messages, excluded)) is not None:
+        # The one way a matched view is still put back that the caller cannot name.
+        logger.debug("Compaction view does not fit this call's history: %s.", unfit)
         return None
     tail = messages[tail_start:]
     replacements: dict[int, Message] = {}
@@ -491,23 +493,29 @@ def apply_view(
     return Resumed(restored=True, changed=_sent(messages, stands_for) != before)
 
 
-def _removals_fit(view: list[Message], messages: list[Message], excluded: set[int]) -> bool:
-    """Check whole-group exclusions and their notes against the history this call received."""
+def _removals_unfit(view: list[Message], messages: list[Message], excluded: set[int]) -> str | None:
+    """Why whole-group exclusions or their notes do not fit the history this call received.
+
+    None when they fit. The reason names positions and group kinds only.
+    """
     notes = [message for message in view if _is_marker(message)]
     if not excluded and not notes:
-        return True
+        return None
     # Grouping assigns missing positional IDs. A rejected layout must leave the input untouched.
     history = [message if message.message_id else copy(message) for message in messages]
     groups = group_messages(history)
-    removable = removable_spans(history, groups)
+    blocked = removal_blocks(history, groups)
     by_id = {group["group_id"]: group for group in groups}
     for group in groups:
         start, end = group["start_index"], group["end_index"]
         members = range(start, end + 1)
-        if excluded.intersection(members) and (
-            (start, end) not in removable or not excluded.issuperset(members)
-        ):
-            return False
+        if not excluded.intersection(members):
+            continue
+        where = f"excluded messages {start}-{end} ({group['kind']})"
+        if (why := blocked.get((start, end))) is not None:
+            return f"{where} cannot be removed whole: they {why}"
+        if not excluded.issuperset(members):
+            return f"{where} are only part of their group"
     for note in notes:
         links = note.additional_properties[GROUP_ANNOTATION_KEY]
         group_ids = links[SUMMARY_OF_GROUP_IDS_KEY]
@@ -516,19 +524,21 @@ def _removals_fit(view: list[Message], messages: list[Message], excluded: set[in
         previous_end: int | None = None
         for group_id in group_ids:
             group = by_id.get(group_id)
-            if group is None or group["kind"] not in {"tool_call", "assistant_text"}:
-                return False
+            if group is None:
+                return "a note stands for a group this call's history does not hold"
             start, end = group["start_index"], group["end_index"]
+            if group["kind"] not in {"tool_call", "assistant_text"}:
+                return f"a note stands for messages {start}-{end}, a {group['kind']} group"
             if previous_end is not None and start <= previous_end:
-                return False
+                return f"a note's groups overlap at message {start}"
             previous_end = end
             text = AnchoredCompactionStrategy._note_for(history, group)  # pyright: ignore[reportPrivateUsage]
             if text is None:
-                return False
+                return f"a note stands for messages {start}-{end}, which no note describes"
             texts.append(text)
             source_ids.extend(m.message_id for m in history[start : end + 1])
-        if links[SUMMARY_OF_MESSAGE_IDS_KEY] != source_ids or note.text != shed_note_text(
-            texts, len(group_ids)
-        ):
-            return False
-    return True
+        if links[SUMMARY_OF_MESSAGE_IDS_KEY] != source_ids:
+            return "a note's source ids differ from this call's messages"
+        if note.text != shed_note_text(texts, len(group_ids)):
+            return "a note's text differs from the note its groups give"
+    return None
