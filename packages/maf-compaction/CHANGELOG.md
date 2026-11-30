@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.22.2](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.22.1...maf-compaction-v0.22.2) (2026-11-29)
+
+
+### Fixes
+
+* **compaction:** apply a ready background merge by its records' own lineage, not a key later history moves ([#3066](https://github.com/sokolaidev/maf-extensions/issues/3066)) ([0bd90b6](https://github.com/sokolaidev/maf-extensions/commit/0bd90b6bc432ec15200f438ca7daf1874a2b87a9))
+* **compaction:** restore persisted views after background record searches ([#3064](https://github.com/sokolaidev/maf-extensions/issues/3064)) ([412f791](https://github.com/sokolaidev/maf-extensions/commit/412f7910671c999f375227f153e774b148c59851))
+
 ## [0.22.1](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.22.0...maf-compaction-v0.22.1) (2026-11-29)
 
 
