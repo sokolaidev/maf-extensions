@@ -421,6 +421,35 @@ def test_a_later_note_with_the_text_of_a_matched_one_is_new_history(between: boo
     assert _match(layout, Handed.take(stored)) is not None
 
 
+@pytest.mark.parametrize("swapped", [False, True])
+def test_stored_notes_of_one_text_match_the_inserted_note_of_their_own_id(swapped: bool) -> None:
+    """#3067: a stored-history pass stores a note for each answered turn, all of one text. Each
+    stored copy is its own note, by the id it keeps; another note's id is no copy of it."""
+    sources = [
+        Message("user", ["Question 1"], message_id="u1"),
+        Message("assistant", ["Answer 1"], message_id="a1"),
+        Message("user", ["Question 2"], message_id="u2"),
+        Message("assistant", ["Answer 2"], message_id="a2"),
+        Message("user", ["Next"], message_id="next"),
+    ]
+    previous = _reload(sources)
+    handed = Handed.take(previous)
+    anchored = AnchoredCompactionStrategy(max_input_tokens=4000, tokenizer=TOKENIZER)
+    assert anchored.shed_again(previous, ["a1", "a2"])
+    saved = save_view(CarriedView(handed, previous), {})
+    assert saved
+    layout = json.loads(saved["layout"])
+    notes = [Message.from_dict(item["insert"]) for item in layout["order"] if "insert" in item]
+    assert len(notes) == 2 and {note.text for note in notes} == {ANSWERED_NOTE}
+
+    stored = _reload(previous)
+    if swapped:
+        first, second = (m for m in stored if m.text == ANSWERED_NOTE)
+        first.message_id, second.message_id = second.message_id, first.message_id
+
+    assert (_match(layout, Handed.take(stored)) is None) is swapped
+
+
 def test_a_saved_tool_run_validates_every_source_group() -> None:
     history = [m for i in range(3) for m in _tool_turn(i, 10)[:2]]
     previous = _reload(history)

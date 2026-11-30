@@ -386,20 +386,23 @@ def _match(
                 return None
             matched.append(index)
             slot = source_slots.get(position)
-        # Only an inserted message not matched yet: a note's text is fixed, so a later note can
-        # share the digest of one the list already matched without being its copy (#3067).
+        # Only an inserted message not matched yet, by the id its stored copy keeps: a note's text
+        # is fixed, so notes of one text share a digest without being each other's copy (#3067).
         elif candidates := by_digest.get(digest):
-            if len(candidates) != 1 or not _generated(message):
-                _declined(DeclineReason.INSERT, at=index, message=message)
+            fitting = [s for s in candidates if _same_id(message, numbered[index], inserted[s])]
+            if not fitting or not _generated(message):
+                _declined(
+                    DeclineReason.INSERT,
+                    at=index,
+                    message=message,
+                    layout_id=inserted[candidates[0]].message_id,
+                )
                 return None
-            slot = candidates.pop()
+            slot = next((s for s in fitting if s > last_slot), fitting[0])
+            candidates.remove(slot)
             previous = inserted[slot]
             if (
                 _state(current.states[index]) != _state(_host_state(previous))
-                or (
-                    (message.message_id or previous.message_id)
-                    and numbered[index].message_id != previous.message_id
-                )
                 or current.links[index] != _links(previous)
                 or not _insert_flags_match(message, previous)
             ):
@@ -440,7 +443,8 @@ def _match(
         _declined(DeclineReason.DUPLICATE)
         return None
     for at in range(consumed, len(messages)):
-        if _generated(messages[at]) or by_digest.get(current.form(at)):
+        form = current.form(at)
+        if _generated(messages[at]) or (form is not None and by_digest.get(form)):
             _declined(DeclineReason.TRAILING, at=at, message=messages[at])
             return None
     rebuilt: list[Message] = []
@@ -480,6 +484,12 @@ def _match(
             paired.append((kept, source, at))
             rebuilt.append(kept)
     return rebuilt, paired, consumed, assigned
+
+
+def _same_id(message: Message, numbered: Message, inserted: Message) -> bool:
+    if not (message.message_id or inserted.message_id):
+        return True
+    return numbered.message_id == inserted.message_id
 
 
 def _insert_flags_match(message: Message, inserted: Message) -> bool:
