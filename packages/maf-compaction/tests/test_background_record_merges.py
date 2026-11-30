@@ -30,7 +30,7 @@ from test_record_budget import (
     _Summarizer,
     _values,
 )
-from test_record_merge_limits import _batch_size
+from test_record_merge_limits import _KEPT, _batch_size, _CutOff
 from test_session import TOKENIZER, Model, build_stack
 
 from maf_compaction import (
@@ -128,13 +128,20 @@ async def test_long_intervening_history_becomes_one_gap_and_does_not_hold_the_an
         await work.close()
 
 
-async def test_merge_observer_separates_preparation_and_application():
+@pytest.mark.parametrize("cut_off", [False, True])
+async def test_merge_observer_separates_preparation_and_application(cut_off):
+    """A cut-off answer is applied without its last word, under the batch id it was prepared as."""
+    model = (
+        _CutOff(merge=lambda body: " ".join(sorted(set(_KEPT.findall(body)))) + " VAL-00")
+        if cut_off
+        else None
+    )
     events = []
     with observe_record_merges(
         lambda phase, event, details: events.append((phase, event, details)),
         tracked_values=_values(0),
     ):
-        strategy, work, messages = await prepared()
+        strategy, work, messages = await prepared(model)
         await work.start(tool_reply())
         await running(work)
         assert ("background", "answer_prepared") in [(p, e) for p, e, _ in events]

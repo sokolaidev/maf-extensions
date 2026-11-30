@@ -25,6 +25,7 @@ from test_record_budget import (
     _record_pair,
     _record_size,
     _sent,
+    _sent_text,
     _sent_values,
     _size,
     _strategy,
@@ -412,32 +413,80 @@ async def test_refused_children_are_remembered_through_restore_and_split_depth_i
     assert restored.record_merges_skipped == 7
 
 
-async def test_truncated_answer_is_split_even_when_it_keeps_every_value(
+#: Every value the records of ``_history`` hold: their lookup names and their codes.
+_KEPT = re.compile(r"lookup_\d+|VAL-\d{3}-\d")
+
+
+class _CutOff(_Summarizer):
+    """Answers a merge of more than two records as cut off at the output limit."""
+
+    async def get_response(self, messages: list[Message], **kwargs: Any) -> ChatResponse:
+        response = await super().get_response(messages, **kwargs)
+        response.finish_reason = "length" if _batch_size(self.merges[-1]) > 2 else "stop"
+        response.usage_details = UsageDetails(
+            input_token_count=500,
+            output_token_count=100,
+            reasoning_output_token_count=80,
+        )
+        return response
+
+
+async def test_truncated_answer_that_keeps_enough_values_is_accepted_without_its_cut_word(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    class Limited(_Summarizer):
-        async def get_response(self, messages: list[Message], **kwargs: Any) -> ChatResponse:
-            response = await super().get_response(messages, **kwargs)
-            response.finish_reason = "length" if _batch_size(self.merges[-1]) > 2 else "stop"
-            response.usage_details = UsageDetails(
-                input_token_count=500,
-                output_token_count=100,
-                reasoning_output_token_count=80,
-            )
-            return response
+    summarizer = _CutOff(merge=lambda body: " ".join(sorted(set(_KEPT.findall(body)))) + " VAL-00")
+    messages = _history(4)
+    values = {value for index in range(4) for value in _values(index)}
+    strategy = _strategy(summarizer, budget=_record_size(messages) - 200, share=0.01, cap=None)
+    strategy.user_turns.max_summary_input_tokens = 10_000
+    with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+        await strategy(messages)
+    assert [_batch_size(body) for body in summarizer.merges] == [4]
+    assert _sent_values(messages) == values
+    assert not re.search(r"VAL-00(?!\d)", _sent_text(messages))
+    assert "cut off at the output limit" in caplog.text
+    assert "values_total=20 kept=20 required=16" in caplog.text
+    assert not _VALUE.search(caplog.text)
 
-    summarizer = Limited()
+
+async def test_truncated_answer_that_drops_too_many_values_is_split(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    summarizer = _CutOff(merge=lambda body: " ".join(sorted(set(_VALUE.findall(body)))[:6]))
     messages = _history(4)
     strategy = _strategy(summarizer, budget=_record_size(messages) - 200, share=0.01, cap=None)
     strategy.user_turns.max_summary_input_tokens = 10_000
     with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
         await strategy(messages)
-    assert [_batch_size(body) for body in summarizer.merges] == [4, 2, 2]
-    assert strategy.record_consolidations_lossy == 0
-    assert "output limit" in caplog.text
+    assert [_batch_size(body) for body in summarizer.merges][:3] == [4, 2, 2]
+    assert "refused as output limit; values_total=20 kept=5" in caplog.text
+    assert "cut off at the output limit" not in caplog.text
     assert "finish_reason=length" in caplog.text
     assert "input_tokens=500 output_tokens=100 reasoning_tokens=80" in caplog.text
     assert not _VALUE.search(caplog.text)
+
+
+async def test_truncated_answer_that_keeps_every_value_but_saves_nothing_is_split(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    summarizer = _CutOff(merge=lambda body: " ".join([body] * 3) + " x")
+    messages = _history(4)
+    strategy = _strategy(summarizer, budget=_record_size(messages) - 200, share=0.01, cap=None)
+    strategy.user_turns.max_summary_input_tokens = 10_000
+    with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+        await strategy(messages)
+    assert [_batch_size(body) for body in summarizer.merges][:3] == [4, 2, 2]
+    assert "refused as output limit; values_total=20 kept=20" in caplog.text
+    assert "refused as no smaller" in caplog.text
+    assert "cut off at the output limit" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [("VAL-001-0 VAL-001-1 VAL-0", "VAL-001-0 VAL-001-1"), ("a b\n", "a b"), ("VAL-001", "")],
+)
+def test_a_cut_answer_loses_what_follows_its_last_whitespace(text: str, kept: str) -> None:
+    assert composed_module._before_cut(text) == kept  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.parametrize("retry", [False, True])

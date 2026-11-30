@@ -31,6 +31,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import threading
 from bisect import bisect_left
 from collections import Counter
@@ -423,6 +424,16 @@ class _BackgroundRequests:
             del self._deadlines[timeout]
         if timeout.expired():
             raise _RunFinished
+
+
+#: The last whitespace of a text and the word after it, which a cut can end inside.
+_CUT_WORD: Final[re.Pattern[str]] = re.compile(r"\s\S*\Z")
+
+
+def _before_cut(text: str) -> str:
+    """``text`` without what follows its last whitespace: a cut can end inside a value."""
+    cut = _CUT_WORD.search(text)
+    return text[: cut.start()].rstrip() if cut else ""
 
 
 @dataclass(frozen=True)
@@ -1058,10 +1069,10 @@ def record_answer_budget(max_tokens: int) -> str:
     """Return the sentence that tells the summarizer how long its record may be.
 
     ``max_tokens`` is a hard stop the provider applies and never shows the model, so without
-    this a model writes the record its prompt asks for and is cut off; a cut-off record is
-    refused, since it would lose values. Told the budget, the model can fit the record to it,
-    and keeping most values is better than keeping none: an answer that keeps the coverage
-    share is accepted, and one that does not is split like a cut-off one.
+    this a model writes the record its prompt asks for and is cut off, losing every value past
+    the cut. Told the budget, the model can fit the record to it, and keeping most values is
+    better than keeping none: an answer, cut off or not, that keeps the coverage share is
+    accepted, and one that does not is split.
 
     Args:
         max_tokens: The output cap the request is sent with.
@@ -1071,8 +1082,8 @@ def record_answer_budget(max_tokens: int) -> str:
     """
     budget = _record_answer_tokens(max_tokens)
     return (
-        f" Your reply is cut off after {max_tokens:,} tokens, and a reply that is cut off is "
-        f"discarded whole. Keep the record within about {budget:,} tokens, roughly "
+        f" Your reply is cut off after {max_tokens:,} tokens, and whatever does not fit is "
+        f"lost. Keep the record within about {budget:,} tokens, roughly "
         f"{int(budget * _RECORD_WORDS_PER_TOKEN):,} words; if every value cannot fit, keep as "
         "many as fit and cut everything else first, rather than run past it."
     )
@@ -1414,9 +1425,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         state_record_budget: Tell the summarizer the output cap a merge or rewrite request is
             sent with, by appending :func:`record_answer_budget` to its prompt. Default on: the
             cap is a hard stop the model never sees, so without it a record longer than the cap
-            is cut off and refused. Requests sent without a cap are unchanged, a retry that
-            drops the options included, and so is one the sentence would take over
-            ``max_summary_input_tokens``.
+            is cut off and loses every value past the cut. Requests sent without a cap are
+            unchanged, a retry that drops the options included, and so is one the sentence
+            would take over ``max_summary_input_tokens``.
         merge_answer_cache_bytes: Maximum serialized UTF-8 bytes of refused merge answers,
             default 1 MiB. Oldest answers are evicted first; zero disables retention.
 
@@ -5233,13 +5244,20 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if merge:
                 self._merge_event("answer_discarded", phase=merge_phase, reason="external_hold")
             return "skipped"
-        text = answer.text
+        text = _before_cut(answer.text) if answer.incomplete else answer.text
         bodies, total, kept, required, replaced_tokens, saved = await off_loop(
             self._assess_answer, messages, groups, text
         )
         outcome: _Consolidation = "accepted"
         reason = ""
-        if answer.incomplete:
+        acceptable = (
+            bool(text)
+            and saved > 0
+            and kept >= required
+            and _meets_gain_floor(saved, replaced_tokens, min_gain_fraction)
+        )
+        if answer.incomplete and not acceptable:
+            # Refused for any reason, a cut-off answer is split like one that kept too little.
             outcome, reason = "incomplete", "output limit"
         elif saved <= 0:
             outcome, reason = "rejected", "no smaller"
@@ -5296,6 +5314,15 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 total - kept,
                 required,
             )
+        if answer.incomplete:
+            logger.info(
+                "Compaction accepted a %s cut off at the output limit: it keeps enough values; "
+                "values_total=%d kept=%d required=%d.",
+                operation,
+                total,
+                kept,
+                required,
+            )
         edit = await off_loop(self._accept_record, messages, groups, text, transcript)
         if merge and record_merge_observer.get() is not None:
             tracked = set(tracked_merge_values.get())
@@ -5314,7 +5341,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 phase=merge_phase,
                 records=len(groups),
                 replacement=record_merge_identity(replacement) or "",
-                batch=_digest(f"{prepared_sources}:{text}") if prepared_sources else "",
+                batch=_digest(f"{prepared_sources}:{answer.text}") if prepared_sources else "",
                 values=total,
                 kept_values=kept,
                 tracked_values=len(tracked),
