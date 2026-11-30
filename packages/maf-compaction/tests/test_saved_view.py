@@ -29,6 +29,7 @@ from maf_compaction import (
     make_session_record_merge_middleware,
 )
 from maf_compaction._anchored import AnchoredCompactionStrategy
+from maf_compaction._artifacts import ANSWERED_NOTE
 from maf_compaction._carryover import CarriedView, Handed
 from maf_compaction._preserve import set_preserved
 from maf_compaction._saved_view import _match, resume_saved_view, save_view
@@ -390,6 +391,34 @@ def test_changed_following_message_replays_the_reply_note(original_tail: bool) -
     assert [m.to_dict() for m in current] == before
     assert anchored.shed_again(current, ["a"])
     assert any(m.text == "[compacted: an earlier assistant reply]" for m in current)
+
+
+@pytest.mark.parametrize("between", [False, True])
+def test_a_later_note_with_the_text_of_a_matched_one_is_new_history(between: bool) -> None:
+    """#3067: a note's text is fixed, so a note the storing pass left for the last run's reply,
+    stored under the host's own id, shares the digest of the view's note the list already
+    matched. It is new history after the view, not a copy of that note."""
+    sources = [
+        Message("user", ["Question"], message_id="u"),
+        Message("assistant", ["Answer"], message_id="a"),
+        Message("user", ["Next"], message_id="next"),
+    ]
+    previous = _reload(sources)
+    handed = Handed.take(previous)
+    anchored = AnchoredCompactionStrategy(max_input_tokens=4000, tokenizer=TOKENIZER)
+    assert anchored.shed_again(previous, ["a"])
+    saved = save_view(CarriedView(handed, previous), {})
+    assert saved
+    layout = json.loads(saved["layout"])
+    note = next(Message.from_dict(item["insert"]) for item in layout["order"] if "insert" in item)
+    assert note.text == ANSWERED_NOTE
+
+    stored = _reload(previous)
+    if between:
+        stored.append(Message("user", ["Another question"], message_id="u2"))
+    stored.append(Message("assistant", [ANSWERED_NOTE], message_id="host-assigned"))
+
+    assert _match(layout, Handed.take(stored)) is not None
 
 
 def test_a_saved_tool_run_validates_every_source_group() -> None:

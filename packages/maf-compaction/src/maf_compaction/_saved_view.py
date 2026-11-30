@@ -386,8 +386,9 @@ def _match(
                 return None
             matched.append(index)
             slot = source_slots.get(position)
-        elif digest in by_digest:
-            candidates = by_digest[digest]
+        # Only an inserted message not matched yet: a note's text is fixed, so a later note can
+        # share the digest of one the list already matched without being its copy (#3067).
+        elif candidates := by_digest.get(digest):
             if len(candidates) != 1 or not _generated(message):
                 _declined(DeclineReason.INSERT, at=index, message=message)
                 return None
@@ -439,7 +440,7 @@ def _match(
         _declined(DeclineReason.DUPLICATE)
         return None
     for at in range(consumed, len(messages)):
-        if _generated(messages[at]) or current.form(at) in by_digest:
+        if _generated(messages[at]) or by_digest.get(current.form(at)):
             _declined(DeclineReason.TRAILING, at=at, message=messages[at])
             return None
     rebuilt: list[Message] = []
