@@ -8,23 +8,18 @@ permissions:
   contents: read
 
 jobs:
-  monitor:
-    if: >-
-      github.repository == 'sokolaidev/maf-extensions' && github.ref == 'refs/heads/main' &&
-      vars.CONTAINER_IMAGE_MONITOR_ENABLED == 'true'
+  daily:
+    if: github.repository == 'sokolaidev/maf-extensions' && github.ref == 'refs/heads/main'
+    permissions: {}
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      actions: write
     steps:
-      - name: Start published-image monitoring
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh workflow run container-image-monitor.yml --repo "$GITHUB_REPOSITORY" --ref main
+      - name: Record the scheduled commit
+        run: echo "Daily image schedule for $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
 
   report-failure:
-    needs: monitor
-    if: always() && needs.monitor.result == 'failure'
+    needs: daily
+    if: always() && needs.daily.result == 'failure'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -34,13 +29,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Report a failed monitor dispatch
+      - name: Report a failed daily schedule
         env:
           GH_TOKEN: ${{ github.token }}
         run: >-
           python3 scripts/report_workflow_failure.py
           --marker '<!-- daily-image-schedule-failure-tracker -->'
-          --title 'Daily image monitoring could not start'
-          --reproduce 'Inspect the monitor dispatch step and the Container image monitor run history on main. If the monitor did not start, dispatch container-image-monitor.yml on main.'
-          --expected 'The daily coordinator starts the enabled published-image monitor, whose completion triggers image remediation.'
+          --title 'Daily image schedule failed'
+          --reproduce 'Inspect the daily schedule job and the Container image monitor and Image security run histories on main.'
+          --expected 'Completion of the daily schedule starts source-image scanning and enabled published-image monitoring on main.'
           --packages maf-sandbox

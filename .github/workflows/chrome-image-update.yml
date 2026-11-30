@@ -35,7 +35,8 @@ jobs:
       github.repository == 'sokolaidev/maf-extensions' && github.ref == 'refs/heads/main' &&
       (vars.IMAGE_REMEDIATION_ENABLED == 'true' || github.event_name == 'workflow_dispatch') &&
       (github.event_name != 'workflow_run' ||
-       (github.event.workflow_run.head_branch == 'main' &&
+       (vars.CONTAINER_IMAGE_MONITOR_ENABLED == 'true' &&
+        github.event.workflow_run.head_branch == 'main' &&
         github.event.workflow_run.head_repository.full_name == github.repository &&
         github.event.workflow_run.path == '.github/workflows/container-image-monitor.yml'))
     runs-on: ubuntu-latest-m
@@ -192,7 +193,8 @@ jobs:
     name: Report findings requiring maintainer action
     needs: [update, delivery]
     if: >-
-      always() && github.repository == 'sokolaidev/maf-extensions' &&
+      always() && needs.update.result != 'skipped' &&
+      github.repository == 'sokolaidev/maf-extensions' &&
       github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     concurrency:
       group: image-remediation-attention
