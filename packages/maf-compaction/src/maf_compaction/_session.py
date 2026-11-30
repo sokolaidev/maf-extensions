@@ -32,10 +32,14 @@ from agent_framework import (
 )
 
 from ._carryover import _is_transient  # pyright: ignore[reportPrivateUsage]
+from ._carryover import logger as _carryover_logger
 from ._composed import (
     PASS_MODE_PERSISTED,
+    SavedLayoutOutcome,
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
+    ViewReleaseReason,
     _RecordMergeWork,  # pyright: ignore[reportPrivateUsage]
+    log_view_release,
 )
 from ._offload import off_loop
 from ._persisted_view import (
@@ -248,7 +252,15 @@ class SessionCompactionRegistry:
             if self.saved_view_key is not None:
                 self._owners[session.session_id] = session
             while len(self._cache) > self.max_cached_sessions:
-                evicted, _ = self._cache.popitem(last=False)
+                evicted, evicted_stack = self._cache.popitem(last=False)
+                if (
+                    isinstance(
+                        evicted_stack.strategy,
+                        ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
+                    )
+                    and evicted_stack.strategy.carries_view
+                ):
+                    log_view_release(ViewReleaseReason.EVICTED)
                 self._owners.pop(evicted, None)
                 self._views.pop(evicted, None)
                 # Not the turn's handed count: a turn can go on after its stack is evicted, and
@@ -267,7 +279,7 @@ class SessionCompactionRegistry:
             ):
                 carried += 1
                 if carried > self.max_carried_views:
-                    strategy.forget_carried_view()
+                    strategy.forget_carried_view(reason=ViewReleaseReason.OVER_CAP)
 
     def release(self, session_id: str) -> None:
         """Drop a session's cached stack and carried view, preserving its saved state.
@@ -276,7 +288,7 @@ class SessionCompactionRegistry:
         """
         if session_id in self._active:
             raise RuntimeError("Cannot release a session during an active compaction phase.")
-        self.release_carried_view(session_id)
+        self._release_carried_view(session_id, reason=ViewReleaseReason.SESSION_RELEASED)
         self._cache.pop(session_id, None)
         self._owners.pop(session_id, None)
         self._views.pop(session_id, None)
@@ -294,6 +306,9 @@ class SessionCompactionRegistry:
 
         The turn's count of handed messages goes too: the next pass starts a turn of its own.
         """
+        self._release_carried_view(session_id, reason=ViewReleaseReason.TURN_ENDED)
+
+    def _release_carried_view(self, session_id: str, *, reason: ViewReleaseReason) -> None:
         self._handed.pop(session_id, None)
         stack = self._cache.get(session_id)
         if stack is None or not isinstance(
@@ -302,13 +317,20 @@ class SessionCompactionRegistry:
             return
         owner = self._owners.get(session_id)
         if self.saved_view_key is not None and owner is not None and stack.strategy.carries_view:
-            saved = stack.strategy.take_saved_view()
+            saved = stack.strategy.take_saved_view(reason=reason)
             if saved is not None:
                 owner.state[self.saved_view_key] = saved
+                _carryover_logger.debug("Compaction saved the released view's layout.")
             else:
                 owner.state.pop(self.saved_view_key, None)
+                _carryover_logger.debug("Compaction cleared the saved layout: none was returned.")
         else:
-            stack.strategy.forget_carried_view()
+            stack.strategy.forget_carried_view(
+                reason=reason,
+                outcome=SavedLayoutOutcome.NO_KEY
+                if self.saved_view_key is None
+                else SavedLayoutOutcome.NO_OWNER,
+            )
 
     async def _end_turn(self, session_id: str) -> None:
         if self.saved_view_key is None:
@@ -456,7 +478,7 @@ class SessionCompactionRegistry:
             # The versions this pass would write over were not observed before it ran (a store
             # read failed), so a write could overwrite a view published meanwhile. This
             # process's view may be the older one: drop it, and the next pass reads first.
-            strategy.forget_carried_view()
+            strategy.forget_carried_view(reason=ViewReleaseReason.VERSIONS_UNOBSERVED)
             self._views.pop(session_id, None)
             logger.info(
                 "Compaction persisted view not written: the stored versions were not observed "
@@ -495,7 +517,7 @@ class SessionCompactionRegistry:
                 # Another writer published a newer view. This process's view is now stale: it
                 # must not be written again, so drop it and what was observed, and the next
                 # pass reads the newer view or rebuilds.
-                strategy.forget_carried_view()
+                strategy.forget_carried_view(reason=ViewReleaseReason.NEWER_STORED)
                 self._views.pop(session_id, None)
                 logger.info("Compaction persisted view not written: another writer's is newer.")
                 return
@@ -524,7 +546,7 @@ class SessionCompactionRegistry:
         if stack is not None and isinstance(
             stack.strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
         ):
-            stack.strategy.forget_carried_view()
+            stack.strategy.forget_carried_view(reason=ViewReleaseReason.INVALIDATED)
         if self.saved_view_key is not None:
             for owner in (self._owners.get(session_id), session):
                 if isinstance(owner, AgentSession):
