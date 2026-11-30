@@ -35,6 +35,7 @@ from ._carryover import _is_transient  # pyright: ignore[reportPrivateUsage]
 from ._carryover import logger as _carryover_logger
 from ._composed import (
     PASS_MODE_PERSISTED,
+    SavedLayoutOutcome,
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     ViewReleaseReason,
     _RecordMergeWork,  # pyright: ignore[reportPrivateUsage]
@@ -316,7 +317,7 @@ class SessionCompactionRegistry:
             return
         owner = self._owners.get(session_id)
         if self.saved_view_key is not None and owner is not None and stack.strategy.carries_view:
-            saved = stack.strategy.take_saved_view()
+            saved = stack.strategy.take_saved_view(reason=reason)
             if saved is not None:
                 owner.state[self.saved_view_key] = saved
                 _carryover_logger.debug("Compaction saved the released view's layout.")
@@ -324,7 +325,12 @@ class SessionCompactionRegistry:
                 owner.state.pop(self.saved_view_key, None)
                 _carryover_logger.debug("Compaction cleared the saved layout: none was returned.")
         else:
-            stack.strategy.forget_carried_view(reason=reason)
+            stack.strategy.forget_carried_view(
+                reason=reason,
+                outcome=SavedLayoutOutcome.NO_KEY
+                if self.saved_view_key is None
+                else SavedLayoutOutcome.NO_OWNER,
+            )
 
     async def _end_turn(self, session_id: str) -> None:
         if self.saved_view_key is None:

@@ -64,7 +64,7 @@ from ._anchored import (
 )
 from ._artifacts import coalesce_shed_notes, normalize_compaction_artifacts
 from ._background_records import BackgroundRecords, counted_history, has_records, member_key
-from ._carryover import CarriedView, Handed
+from ._carryover import CarriedView, Handed, Resumed
 from ._carryover import logger as _carryover_logger
 from ._handed_form import handed_form
 from ._media import annotate_token_counts, structural_counter
@@ -192,10 +192,8 @@ class ViewReleaseReason(StrEnum):
     SAVED_OFFERED = "a saved layout was offered in its place"
     OVER_BUDGET_UNSETTLED = "the pass ran over budget before its phases settled"
     PASS_FAILED = "the pass that continued it failed or was cancelled"
-    TURN_ENDED_SAVED = "the turn ended and its layout was returned for saving"
-    TURN_ENDED_MOVED = "the turn ended after the decisions moved past its storing pass"
-    TURN_ENDED_UNREPRESENTABLE = "the turn ended and its layout cannot be represented"
-    TURN_ENDED = "the turn ended with no saved-view key to save it under"
+    CAPTURE_FAILED = "capturing the list the pass left failed or was cancelled"
+    TURN_ENDED = "the turn ended"
     SESSION_RELEASED = "the host released the session"
     EVICTED = "its session's stack was evicted from the cache"
     OVER_CAP = "more sessions carry a view than max_carried_views allows"
@@ -204,9 +202,27 @@ class ViewReleaseReason(StrEnum):
     INVALIDATED = "the host invalidated the session's view"
 
 
-def log_view_release(reason: str) -> None:
-    """Log at DEBUG on the carryover logger, which every carried-view line shares."""
-    _carryover_logger.debug("Compaction released the carried view: %s.", reason)
+class SavedLayoutOutcome(StrEnum):
+    """What became of a released view's layout, apart from why the view was released."""
+
+    RETURNED = "its layout was returned for saving"
+    MOVED = "the decisions moved past its storing pass, so no layout was returned"
+    UNREPRESENTABLE = "its layout cannot be represented"
+    NO_KEY = "no saved-view key to save its layout under"
+    NO_OWNER = "no live session to save its layout in"
+
+
+def log_view_release(reason: ViewReleaseReason, outcome: SavedLayoutOutcome | None = None) -> None:
+    """Log at DEBUG on the carryover logger, which every carried-view line shares.
+
+    Only the two enums are accepted, so a caller cannot write arbitrary text to the log.
+    """
+    if outcome is None:
+        _carryover_logger.debug("Compaction released the carried view: %s.", reason.value)
+    else:
+        _carryover_logger.debug(
+            "Compaction released the carried view: %s; %s.", reason.value, outcome.value
+        )
 
 
 type _PassResult = tuple[bool, list[tuple[str, list[Message]]], int]
@@ -2405,15 +2421,20 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """Whether a saved layout waits for the next pass to match it to history."""
         return self._saved_view is not None
 
-    def forget_carried_view(self, *, reason: str = ViewReleaseReason.HOST) -> None:
+    def forget_carried_view(
+        self,
+        *,
+        reason: ViewReleaseReason = ViewReleaseReason.HOST,
+        outcome: SavedLayoutOutcome | None = None,
+    ) -> None:
         """Release the list kept for the next call; the next pass puts its decisions back.
 
         The strategy's own restore methods do this for a state other than the one it holds. A
         host that restores one half on its own, through ``tool_results`` or ``user_turns``,
-        calls this itself. ``reason`` is logged at DEBUG when a view was held.
+        calls this itself. ``reason`` and ``outcome`` are logged at DEBUG when a view was held.
         """
         if self._carried is not None:
-            log_view_release(reason)
+            log_view_release(reason, outcome)
         self._carried = None
         self._saved_view = None
 
@@ -2607,8 +2628,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """A digest of the decisions a persisted view written now is bound to, settings aside."""
         return json_digest(_view_decisions(self.session_state()))
 
-    def take_saved_view(self) -> dict[str, Any] | None:
-        """Release the kept list and return its portable layout when it can be represented."""
+    def take_saved_view(
+        self, *, reason: ViewReleaseReason = ViewReleaseReason.TURN_ENDED
+    ) -> dict[str, Any] | None:
+        """Release the kept list and return its portable layout when it can be represented.
+
+        ``reason`` says why the list is released. It is logged at DEBUG with what became of the
+        layout, when a list was held.
+        """
         carried, self._carried = self._carried, None
         self._saved_view = None
         if carried is None:
@@ -2618,13 +2645,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             carried.decisions_before_storage is not None
             and carried.decisions_before_storage != decisions
         ):
-            log_view_release(ViewReleaseReason.TURN_ENDED_MOVED)
+            log_view_release(reason, SavedLayoutOutcome.MOVED)
             return None
         saved = save_view(carried, decisions)
         log_view_release(
-            ViewReleaseReason.TURN_ENDED_UNREPRESENTABLE
-            if saved is None
-            else ViewReleaseReason.TURN_ENDED_SAVED
+            reason,
+            SavedLayoutOutcome.UNREPRESENTABLE if saved is None else SavedLayoutOutcome.RETURNED,
         )
         return saved
 
@@ -2705,7 +2731,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         except CompactionBudgetExceeded:
             # The closing budget check refuses a list every phase has already worked on.
             if self._settled:
-                self._carried = await off_loop(CarriedView, handed, messages, continuing=continuing)
+                self._carried = await self._carry(
+                    handed, messages, continuing=continuing, resumed=resumed
+                )
             elif resumed is not None:
                 log_view_release(ViewReleaseReason.OVER_BUDGET_UNSETTLED)
             raise
@@ -2716,10 +2744,27 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         finally:
             self._request_budget.reset(token)
         if changed or resumed is not None:
-            self._carried = await off_loop(CarriedView, handed, messages, continuing=continuing)
-            if len(self._carried.view) == len(messages):
-                self._carried.settled_tools = steady
+            carried = await self._carry(handed, messages, continuing=continuing, resumed=resumed)
+            self._carried = carried
+            if len(carried.view) == len(messages):
+                carried.settled_tools = steady
         return changed or (resumed is not None and resumed.changed)
+
+    @staticmethod
+    async def _carry(
+        handed: Handed,
+        messages: list[Message],
+        *,
+        continuing: CarriedView | None,
+        resumed: Resumed | None,
+    ) -> CarriedView:
+        """Capture the list this pass left; a failed capture loses the view the pass continued."""
+        try:
+            return await off_loop(CarriedView, handed, messages, continuing=continuing)
+        except BaseException:
+            if resumed is not None:
+                log_view_release(ViewReleaseReason.CAPTURE_FAILED)
+            raise
 
     def _round_policy(self) -> tuple[Any, ...]:
         tool = self.tool_results

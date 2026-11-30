@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any, cast
@@ -14,7 +15,7 @@ from test_persisted_view_passes import _compactor, _pass
 from test_record_budget import _strategy, _Summarizer
 
 from maf_compaction import CompactionBudgetExceeded, InMemoryViewStore
-from maf_compaction._composed import ViewReleaseReason
+from maf_compaction._composed import SavedLayoutOutcome, ViewReleaseReason
 
 pytestmark = pytest.mark.anyio
 
@@ -32,6 +33,10 @@ def _released(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 def _messages(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [r.getMessage() for r in caplog.records if r.name == _LOGGER]
+
+
+def _with(reason: ViewReleaseReason, outcome: SavedLayoutOutcome) -> str:
+    return f"{reason.value}; {outcome.value}"
 
 
 def _fresh() -> _Composed:
@@ -118,16 +123,29 @@ async def test_taking_the_saved_view_logs_each_outcome(
     taken = strategy.take_saved_view()
     strategy.take_saved_view()
 
+    ended = ViewReleaseReason.TURN_ENDED
     assert (taken is not None) is (outcome == "saved")
     assert (
         _released(debug)
         == {
-            "saved": [ViewReleaseReason.TURN_ENDED_SAVED],
-            "moved": [ViewReleaseReason.TURN_ENDED_MOVED],
-            "unrepresentable": [ViewReleaseReason.TURN_ENDED_UNREPRESENTABLE],
+            "saved": [_with(ended, SavedLayoutOutcome.RETURNED)],
+            "moved": [_with(ended, SavedLayoutOutcome.MOVED)],
+            "unrepresentable": [_with(ended, SavedLayoutOutcome.UNREPRESENTABLE)],
             "none-held": [],
         }[outcome]
     )
+
+
+async def test_taking_the_saved_view_logs_the_callers_reason(
+    debug: pytest.LogCaptureFixture,
+) -> None:
+    strategy = await _carrying()
+
+    strategy.take_saved_view(reason=ViewReleaseReason.SESSION_RELEASED)
+
+    assert _released(debug) == [
+        _with(ViewReleaseReason.SESSION_RELEASED, SavedLayoutOutcome.RETURNED)
+    ]
 
 
 def _raising(error: BaseException) -> Callable[..., Awaitable[Any]]:
@@ -167,6 +185,61 @@ async def test_a_pass_that_ends_early_logs_the_view_it_continued(
 
     assert strategy.pass_continued_view is held
     assert _released(debug) == ([reason] if held else [])
+
+
+def _settled_then_over_budget() -> Callable[..., Awaitable[Any]]:
+    async def over(self: _Composed, *_: Any, **__: Any) -> Any:
+        self._settled = True  # pyright: ignore[reportPrivateUsage]
+        raise CompactionBudgetExceeded(2, 1)
+
+    return over
+
+
+async def _changed(*_: Any, **__: Any) -> Any:
+    return True
+
+
+async def _changed_continued(*_: Any, **__: Any) -> Any:
+    return True, None
+
+
+def _failing_capture(error: BaseException) -> Callable[..., Any]:
+    def capture(*_: Any, **__: Any) -> Any:
+        raise error
+
+    return capture
+
+
+@pytest.mark.parametrize("error", [RuntimeError("boom"), asyncio.CancelledError()])
+@pytest.mark.parametrize("route", ["completed", "settled-over-budget"])
+@pytest.mark.parametrize("held", [True, False])
+async def test_a_failed_capture_logs_the_view_the_pass_continued(
+    debug: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    error: BaseException,
+    route: str,
+    held: bool,
+) -> None:
+    transcript = _transcript(14, 10, 6)
+    host = _Rebuilding(transcript)
+    strategy = _fresh()
+    if held:
+        await _compact(strategy, host.hand())
+        host.answered(1)
+        assert strategy.carries_view
+    if route == "completed":
+        monkeypatch.setattr(_Composed, "__call__", _changed)
+        monkeypatch.setattr(_Composed, "_continued", _changed_continued)
+    else:
+        monkeypatch.setattr(_Composed, "__call__", _settled_then_over_budget())
+        monkeypatch.setattr(_Composed, "_continued", _settled_then_over_budget())
+    monkeypatch.setattr("maf_compaction._composed.CarriedView", _failing_capture(error))
+
+    with pytest.raises(type(error)):
+        await strategy.compact_before(host.hand(), options={})
+
+    assert not strategy.carries_view
+    assert _released(debug) == ([ViewReleaseReason.CAPTURE_FAILED] if held else [])
 
 
 async def _registry_pass(registry: Any, session: AgentSession) -> _Composed:
@@ -219,7 +292,9 @@ async def test_releasing_a_session_logs_the_view_it_carried(
     registry.release(session.session_id)
     registry.release(session.session_id)
 
-    assert _released(debug) == ([ViewReleaseReason.SESSION_RELEASED] if held else [])
+    assert _released(debug) == (
+        [_with(ViewReleaseReason.SESSION_RELEASED, SavedLayoutOutcome.NO_KEY)] if held else []
+    )
 
 
 @pytest.mark.parametrize("held", [True, False])
@@ -235,7 +310,9 @@ async def test_a_turn_end_without_a_saved_view_key_logs_the_release(
 
     registry.release_carried_view(session.session_id)
 
-    assert _released(debug) == ([ViewReleaseReason.TURN_ENDED] if held else [])
+    assert _released(debug) == (
+        [_with(ViewReleaseReason.TURN_ENDED, SavedLayoutOutcome.NO_KEY)] if held else []
+    )
 
 
 @pytest.mark.parametrize("saved", [True, False])
@@ -253,18 +330,36 @@ async def test_a_turn_end_with_a_saved_view_key_logs_whether_the_layout_was_save
     registry.release_carried_view(session.session_id)
 
     assert (key in session.state) is saved
+    ended = ViewReleaseReason.TURN_ENDED
     expected = (
         [
-            _PREFIX + ViewReleaseReason.TURN_ENDED_SAVED + ".",
+            _PREFIX + _with(ended, SavedLayoutOutcome.RETURNED) + ".",
             "Compaction saved the released view's layout.",
         ]
         if saved
         else [
-            _PREFIX + ViewReleaseReason.TURN_ENDED_UNREPRESENTABLE + ".",
+            _PREFIX + _with(ended, SavedLayoutOutcome.UNREPRESENTABLE) + ".",
             "Compaction cleared the saved layout: none was returned.",
         ]
     )
     assert _messages(debug) == expected
+
+
+async def test_releasing_a_session_with_a_saved_view_key_keeps_the_hosts_reason(
+    debug: pytest.LogCaptureFixture,
+) -> None:
+    key = "turn_view"
+    registry = _registry_for(saved_view_key=key)
+    session = AgentSession()
+    await _registry_pass(registry, session)
+
+    registry.release(session.session_id)
+
+    assert key in session.state
+    assert _messages(debug) == [
+        _PREFIX + _with(ViewReleaseReason.SESSION_RELEASED, SavedLayoutOutcome.RETURNED) + ".",
+        "Compaction saved the released view's layout.",
+    ]
 
 
 @pytest.mark.parametrize("held", [True, False])
