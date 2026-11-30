@@ -213,17 +213,24 @@ class SavedLayoutOutcome(StrEnum):
     NO_OWNER = "no live session to save its layout in"
 
 
-def log_view_release(reason: ViewReleaseReason, outcome: SavedLayoutOutcome | None = None) -> None:
+def log_view_release(
+    reason: ViewReleaseReason,
+    outcome: SavedLayoutOutcome | None = None,
+    *,
+    session_id: str | None = None,
+) -> None:
     """Log at DEBUG on the carryover logger, which every carried-view line shares.
 
     Only the two enums are accepted, so a caller cannot write arbitrary text to the log.
+    ``session_id`` names the session whose view is released when that is not the session whose
+    phase is running, as when the registry evicts or caps another session's view.
     """
-    if outcome is None:
-        _carryover_logger.debug("Compaction released the carried view: %s.", reason.value)
-    else:
-        _carryover_logger.debug(
-            "Compaction released the carried view: %s; %s.", reason.value, outcome.value
-        )
+    details = [reason.value]
+    if outcome is not None:
+        details.append(outcome.value)
+    if session_id is not None:
+        details.append(f"session={session_id}")
+    _carryover_logger.debug("Compaction released the carried view: %s.", "; ".join(details))
 
 
 type _PassResult = tuple[bool, list[tuple[str, list[Message]]], int]
@@ -2437,15 +2444,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         *,
         reason: ViewReleaseReason = ViewReleaseReason.HOST,
         outcome: SavedLayoutOutcome | None = None,
+        session_id: str | None = None,
     ) -> None:
         """Release the list kept for the next call; the next pass puts its decisions back.
 
         The strategy's own restore methods do this for a state other than the one it holds. A
         host that restores one half on its own, through ``tool_results`` or ``user_turns``,
-        calls this itself. ``reason`` and ``outcome`` are logged at DEBUG when a view was held.
+        calls this itself. ``reason`` and ``outcome`` are logged at DEBUG when a view was held,
+        with ``session_id`` when the caller releases a view on behalf of another session.
         """
         if self._carried is not None:
-            log_view_release(reason, outcome)
+            log_view_release(reason, outcome, session_id=session_id)
         self._carried = None
         self._saved_view = None
 

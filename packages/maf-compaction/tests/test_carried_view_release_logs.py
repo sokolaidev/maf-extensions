@@ -253,29 +253,33 @@ def _registry_for(**options: Any) -> Any:
     return _registry(_budget(_transcript(14, 10, 6), 0.6), [], **options)
 
 
-async def test_the_carried_view_cap_logs_each_view_it_lets_go(
+async def test_the_carried_view_cap_logs_each_view_it_lets_go_and_whose_it_was(
     debug: pytest.LogCaptureFixture,
 ) -> None:
     registry = _registry_for(max_carried_views=1)
+    older = AgentSession()
 
-    await _registry_pass(registry, AgentSession())
+    await _registry_pass(registry, older)
     assert _released(debug) == []
     await _registry_pass(registry, AgentSession())
 
-    assert _released(debug) == [ViewReleaseReason.OVER_CAP]
+    assert _released(debug) == [f"{ViewReleaseReason.OVER_CAP.value}; session={older.session_id}"]
 
 
-async def test_an_evicted_stack_logs_the_view_it_carried(debug: pytest.LogCaptureFixture) -> None:
+async def test_an_evicted_stack_logs_the_view_it_carried_and_whose_it_was(
+    debug: pytest.LogCaptureFixture,
+) -> None:
     registry = _registry_for(max_cached_sessions=1)
     first = await _registry_pass(registry, AgentSession())
     first.forget_carried_view()
     debug.clear()
+    evicted = AgentSession()
 
-    await _registry_pass(registry, AgentSession())
+    await _registry_pass(registry, evicted)
     assert _released(debug) == []
     await _registry_pass(registry, AgentSession())
 
-    assert _released(debug) == [ViewReleaseReason.EVICTED]
+    assert _released(debug) == [f"{ViewReleaseReason.EVICTED.value}; session={evicted.session_id}"]
 
 
 @pytest.mark.parametrize("held", [True, False])

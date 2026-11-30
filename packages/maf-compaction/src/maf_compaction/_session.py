@@ -260,7 +260,7 @@ class SessionCompactionRegistry:
                     )
                     and evicted_stack.strategy.carries_view
                 ):
-                    log_view_release(ViewReleaseReason.EVICTED)
+                    log_view_release(ViewReleaseReason.EVICTED, session_id=evicted)
                 self._owners.pop(evicted, None)
                 self._views.pop(evicted, None)
                 # Not the turn's handed count: a turn can go on after its stack is evicted, and
@@ -271,7 +271,7 @@ class SessionCompactionRegistry:
 
     def _release_carried_views(self) -> None:
         carried = 0
-        for stack in reversed(self._cache.values()):
+        for session_id, stack in reversed(self._cache.items()):
             strategy = stack.strategy
             if (
                 isinstance(strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy)
@@ -279,7 +279,9 @@ class SessionCompactionRegistry:
             ):
                 carried += 1
                 if carried > self.max_carried_views:
-                    strategy.forget_carried_view(reason=ViewReleaseReason.OVER_CAP)
+                    strategy.forget_carried_view(
+                        reason=ViewReleaseReason.OVER_CAP, session_id=session_id
+                    )
 
     def release(self, session_id: str) -> None:
         """Drop a session's cached stack and carried view, preserving its saved state.
