@@ -588,20 +588,25 @@ async def _run_pass(registry: Any, session: AgentSession, messages: list[Message
 
 
 def _call_pair(
-    message_id: str | None, arguments: str, occurrence: str | None, *, size: int = 400
+    message_id: str | None,
+    arguments: str,
+    occurrence: str | None,
+    *,
+    size: int = 400,
+    call_id: str = "run1",
 ) -> list[Message]:
     call: dict[str, Any] = {
         "type": "function_call",
-        "call_id": "run1",
+        "call_id": call_id,
         "name": "read",
         "arguments": arguments,
     }
-    result: dict[str, Any] = {"type": "function_result", "call_id": "run1", "result": "z" * size}
+    result: dict[str, Any] = {"type": "function_result", "call_id": call_id, "result": "z" * size}
     if occurrence is not None:
         call["id"] = result["id"] = occurrence
     return [
         Message("assistant", [call], message_id=message_id),
-        Message("tool", [result], message_id="results_run1"),
+        Message("tool", [result], message_id=f"results_{call_id}"),
     ]
 
 
@@ -680,6 +685,92 @@ async def test_a_stored_history_pass_that_moves_the_decisions_writes_the_view_ag
 
     assert _modes(caplog) == ["persisted view restored"]
     assert sent == expected
+
+
+async def _unwritten_pass(registry: Any, session: AgentSession, messages: list[Message]) -> None:
+    """A per-call pass that reads the view and decides, and writes nothing."""
+
+    async def compact(messages: list[Message]) -> bool:
+        with registry.activate(session) as stack:
+            strategy = cast(_Composed, stack.strategy)
+            await registry._load_view(session.session_id, strategy)
+            try:
+                return await strategy.compact_before(messages, options={})
+            except CompactionBudgetExceeded:
+                return True
+
+    await apply_compaction(messages, strategy=compact)
+
+
+async def test_a_stored_history_pass_writes_the_view_again_after_a_later_pass_moved_its_decisions(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """#3067: a pass after the turn's last write, one that wrote nothing, moved the decisions
+    that write is bound to, and the stored-history pass found nothing more to decide. The next
+    turn declined the view; what the view is bound to is what decides whether it is written."""
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = _CountingStore()
+    session = AgentSession(session_id="moved-after-write")
+    first = _registry(budget, [], view_store=store)
+    in_run = copy.deepcopy(transcript)
+    await _run_pass(first, session, in_run)
+    pair = _call_pair("calls_run1", "{}", "af-call-1", size=20_000)
+    await _run_pass(first, session, [*in_run, *pair])
+    later = _call_pair("calls_run2", "{}", "af-call-2", size=20_000, call_id="run2")
+    answer = Message("assistant", ["Done."], message_id="answer1")
+    await _unwritten_pass(first, session, [*in_run, *pair, *later, copy.deepcopy(answer)])
+    stored = [*copy.deepcopy(transcript), *copy.deepcopy(pair), *copy.deepcopy(later), answer]
+    session.state["in_memory"] = {"messages": stored}
+    with first.activate(session) as stack:
+        left = cast(_Composed, stack.strategy).view_decisions_digest()
+    written = sum(store.writes.values())
+    provider = SessionCompactionProvider(first, tokenizer=TOKENIZER, before=False)
+    await provider.after_run(agent=None, session=session, context=None, state={})
+    with first.activate(session) as stack:
+        assert cast(_Composed, stack.strategy).view_decisions_digest() == left
+    assert sum(store.writes.values()) > written
+
+    def next_turn() -> list[Message]:
+        return [*copy.deepcopy(stored), Message("user", ["Next."], message_id="question-next")]
+
+    rebuilt = AgentSession(session_id="rebuilt")
+    rebuilt.state.update(copy.deepcopy(session.state))
+    expected = await _pass(_registry(budget, []), rebuilt, next_turn())
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        sent = await _pass(_registry(budget, [], view_store=store), session, next_turn())
+
+    assert _modes(caplog) == ["persisted view restored"]
+    assert sent == expected
+
+
+async def test_a_stored_history_pass_writes_no_view_this_process_did_not_write_or_restore() -> None:
+    """Of a view this process neither wrote nor restored, the decisions it is bound to are not
+    known, and a turn whose passes wrote none has no view of its own to keep current."""
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = _CountingStore()
+    session = AgentSession(session_id="nothing-written")
+    first = _registry(budget, [], view_store=store)
+    in_run = copy.deepcopy(transcript)
+    await _unwritten_pass(first, session, in_run)
+    pair = _call_pair("calls_run1", "{}", "af-call-1", size=20_000)
+    session.state["in_memory"] = {
+        "messages": [
+            *copy.deepcopy(transcript),
+            *copy.deepcopy(pair),
+            Message("assistant", ["Done."], message_id="answer1"),
+        ]
+    }
+    with first.activate(session) as stack:
+        before = cast(_Composed, stack.strategy).view_decisions_digest()
+
+    provider = SessionCompactionProvider(first, tokenizer=TOKENIZER, before=False)
+    await provider.after_run(agent=None, session=session, context=None, state={})
+
+    with first.activate(session) as stack:
+        assert cast(_Composed, stack.strategy).view_decisions_digest() != before
+    assert sum(store.writes.values()) == 0
 
 
 async def test_a_stored_history_pass_records_an_item_the_host_rewrote_on_a_call_as_first_handed(
