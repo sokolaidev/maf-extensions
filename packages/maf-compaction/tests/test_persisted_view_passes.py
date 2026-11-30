@@ -21,6 +21,7 @@ from maf_compaction import (
     SessionCompactionProvider,
     ViewKey,
     ViewPart,
+    _handed_form,
     handed_form,
 )
 from maf_compaction._handed_form import handed_digest
@@ -1351,3 +1352,32 @@ async def test_two_forms_without_a_digest_are_no_proof_an_item_is_unchanged() ->
     item.result = float("inf")  # someone else's edit, between blocks: also without a digest
     async with handed_form([message]):
         assert handed_digest(message, current="now") is None  # read anew, not as first handed
+
+
+def test_an_item_freed_while_the_registry_notes_another_does_not_deadlock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A freed item's weakref callback runs on the thread that dropped it, also one that is
+    inside the registry: noting another item serializes its form, and a collection can run there."""
+    carried = _handed_form._Carried()
+
+    class _Item:
+        pass
+
+    freed: _Item | None = _Item()
+    carried.left(freed, {"form": 1}, {"form": 1})
+    digest = _handed_form._digest
+
+    def dropping(forms: list[Any]) -> str | None:
+        nonlocal freed
+        freed = None
+        return digest(forms)
+
+    monkeypatch.setattr(_handed_form, "_digest", dropping)
+    noting = threading.Thread(
+        target=carried.left, args=(_Item(), {"form": 2}, {"form": 2}), daemon=True
+    )
+    noting.start()
+    noting.join(timeout=10)
+
+    assert not noting.is_alive()
