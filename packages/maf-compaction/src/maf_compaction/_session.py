@@ -147,9 +147,9 @@ class SessionCompactionRegistry:
     ``max_carried_views`` most recently used sessions keep one; zero keeps none.
     Set ``saved_view_key`` to a separate session-state key to persist a layout at turn end.
     Set ``view_store`` to persist the view after every per-call pass instead, and after a
-    stored-history pass that moves its decisions (#3067), in an earlier-turns part and a
-    current-turn part, and to resume a session from it when this process holds no carried
-    view of it (#2995). ``view_agent`` keys this registry's views
+    stored-history pass that leaves other decisions than it is bound to (#3067), in an
+    earlier-turns part and a current-turn part, and to resume a session from it when this
+    process holds no carried view of it (#2995). ``view_agent`` keys this registry's views
     apart from other agents' views of the same conversation. The store must be trusted
     storage, as session state is: see :class:`CompactedViewStore`.
     """
@@ -317,20 +317,27 @@ class SessionCompactionRegistry:
             await off_loop(self.release_carried_view, session_id)
 
     async def _compact_stored(self, messages: list[Message]) -> bool:
-        """Compact stored history; a pass that moves the view's decisions writes it again.
+        """Compact stored history; a stored view its decisions left behind is written again.
 
-        The per-call passes wrote the view bound to the decisions they held. This pass also
-        decides on what the run produced, as the host stored it, so the next turn would decline
-        that view (#3067): the view of the list this pass leaves is written instead.
+        The stored view is bound to the decisions of its last write. A pass after it that
+        writes nothing, or this pass deciding on what the run produced, moves them, and the
+        next turn would decline that view (#3067): the view of the list this pass leaves is
+        written instead. Only a view this process wrote or restored is kept current: of any
+        other, the decisions it is bound to are not known here.
         """
         session, stack = self._active_phase()
         session_id = session.session_id
         strategy = stack.strategy
-        if session_id not in self._views or not isinstance(
-            strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+        state = self._views.get(session_id)
+        if (
+            state is None
+            or state.bound is None
+            or not isinstance(
+                strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+            )
         ):
             return await strategy(messages)
-        changed, carried = await strategy.compact_stored(messages)
+        changed, carried = await strategy.compact_stored(messages, bound=state.bound)
         if carried:
             await _guarded_view_io(self._persist_view(session_id, strategy))
         return changed
@@ -388,6 +395,8 @@ class SessionCompactionRegistry:
         state = self._views[session_id]
         state.earlier_digest = earlier_digest
         state.earlier_sources = earlier_sources
+        # Offered, so bound to the decisions this process holds.
+        state.bound = await off_loop(strategy.view_decisions_digest)
 
     def _note_handed(
         self,
@@ -465,6 +474,7 @@ class SessionCompactionRegistry:
         if view is None:
             return
         earlier, earlier_digest, current, binding = view
+        bound = await off_loop(strategy.view_decisions_digest)
         parts: list[PersistedViewPart] = []
         if earlier is None and state.earlier_sources is not None:
             earlier_sources = state.earlier_sources
@@ -493,6 +503,7 @@ class SessionCompactionRegistry:
             if part.part is ViewPart.EARLIER:
                 state.earlier_digest = earlier_digest
                 state.earlier_sources = earlier_sources
+        state.bound = bound
 
     async def invalidate_view(self, session: AgentSession | str) -> None:
         """Remove a session's stored view, so its next pass starts from the stored history.
@@ -732,6 +743,8 @@ class _ViewState:
     #: The earlier part this process last wrote, so an unchanged one is not written again.
     earlier_digest: str | None = None
     earlier_sources: int | None = None
+    #: The decisions the stored view is bound to, once this process wrote or restored it.
+    bound: str | None = None
 
 
 class _RecordMergeChatMiddleware(ChatMiddleware):

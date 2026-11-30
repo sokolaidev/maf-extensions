@@ -2540,13 +2540,18 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             "digest": _layout_digest(self.session_state(), joined),
         }
 
-    async def compact_stored(self, messages: list[Message]) -> tuple[bool, bool]:
+    async def compact_stored(
+        self, messages: list[Message], *, bound: str | None = None
+    ) -> tuple[bool, bool]:
         """Compact stored history as calling the strategy does, keeping a view of what it left.
 
         Returns whether the list changed, and whether the pass now carries the list it left as
-        the view. It does when it moved the decisions a persisted view is bound to: the view the
-        last per-call pass carried no longer fits them, and the next turn would decline it
-        (#3067). The list this pass leaves is what the host stores and hands the next turn.
+        the view. It does when the decisions it leaves differ from ``bound``
+        (:meth:`view_decisions_digest`), those the stored view is bound to, which the next turn
+        would decline it for (#3067). They move after the last per-call write too: a pass that
+        writes nothing, or this pass deciding on what the run produced. The list this pass
+        leaves is what the host stores and hands the next turn. Without ``bound``, the decisions
+        this pass began with stand in for it.
 
         An item a host rewrote in place on a call of the run, noted with
         :func:`~._handed_form.handed_form`, is recorded in the form it was first handed, as the
@@ -2554,15 +2559,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """
         async with handed_form(messages):
             handed = await off_loop(Handed.take, messages)
-        bound = await off_loop(self._bound_decisions)
+        if bound is None:
+            bound = await off_loop(self.view_decisions_digest)
         changed = await self(messages)
-        if await off_loop(self._bound_decisions) == bound:
+        if await off_loop(self.view_decisions_digest) == bound:
             return changed, False
         self._carried = await off_loop(CarriedView, handed, messages)
         self._saved_view = None
         return changed, True
 
-    def _bound_decisions(self) -> str:
+    def view_decisions_digest(self) -> str:
+        """A digest of the decisions a persisted view written now is bound to, settings aside."""
         return json_digest(_view_decisions(self.session_state()))
 
     def take_saved_view(self) -> dict[str, Any] | None:
