@@ -466,6 +466,21 @@ async def test_truncated_answer_that_drops_too_many_values_is_split(
     assert not _VALUE.search(caplog.text)
 
 
+async def test_truncated_answer_that_keeps_every_value_but_saves_nothing_is_split(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    summarizer = _CutOff(merge=lambda body: " ".join([body] * 3) + " x")
+    messages = _history(4)
+    strategy = _strategy(summarizer, budget=_record_size(messages) - 200, share=0.01, cap=None)
+    strategy.user_turns.max_summary_input_tokens = 10_000
+    with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+        await strategy(messages)
+    assert [_batch_size(body) for body in summarizer.merges][:3] == [4, 2, 2]
+    assert "refused as output limit; values_total=20 kept=20" in caplog.text
+    assert "refused as no smaller" in caplog.text
+    assert "cut off at the output limit" not in caplog.text
+
+
 @pytest.mark.parametrize(
     ("text", "kept"),
     [("VAL-001-0 VAL-001-1 VAL-0", "VAL-001-0 VAL-001-1"), ("a b\n", "a b"), ("VAL-001", "")],

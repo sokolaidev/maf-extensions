@@ -5250,7 +5250,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         )
         outcome: _Consolidation = "accepted"
         reason = ""
-        if answer.incomplete and (not text or kept < required):
+        acceptable = (
+            bool(text)
+            and saved > 0
+            and kept >= required
+            and _meets_gain_floor(saved, replaced_tokens, min_gain_fraction)
+        )
+        if answer.incomplete and not acceptable:
+            # Refused for any reason, a cut-off answer is split like one that kept too little.
             outcome, reason = "incomplete", "output limit"
         elif saved <= 0:
             outcome, reason = "rejected", "no smaller"
@@ -5334,7 +5341,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 phase=merge_phase,
                 records=len(groups),
                 replacement=record_merge_identity(replacement) or "",
-                batch=_digest(f"{prepared_sources}:{text}") if prepared_sources else "",
+                batch=_digest(f"{prepared_sources}:{answer.text}") if prepared_sources else "",
                 values=total,
                 kept_values=kept,
                 tracked_values=len(tracked),
