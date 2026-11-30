@@ -30,7 +30,7 @@ from maf_compaction import (
     make_session_record_merge_middleware,
 )
 from maf_compaction._anchored import AnchoredCompactionStrategy
-from maf_compaction._artifacts import ANSWERED_NOTE
+from maf_compaction._artifacts import ANSWERED_NOTE, is_compaction_echo
 from maf_compaction._carryover import CarriedView, Handed
 from maf_compaction._preserve import set_preserved
 from maf_compaction._saved_view import _match, resume_saved_view, save_view
@@ -478,6 +478,71 @@ def test_stored_notes_of_one_text_match_the_inserted_note_of_their_own_id(
         assert f"declined: {reason};" in caplog.text
 
 
+@pytest.mark.parametrize(
+    "after_the_view",
+    ["the reply alone", "a tool round, then the reply", "a stored copy of a note"],
+)
+def test_a_reply_echoing_a_note_after_the_view_is_new_history_and_a_stored_copy_is_not(
+    caplog: pytest.LogCaptureFixture, after_the_view: str
+) -> None:
+    """#3067: a host that rebuilds its history stores no copy of the view's notes, so each stays
+    unmatched. The model's next reply can repeat a note's fixed text; it is new history, which
+    the pass excludes as an echo, whether it follows the view at once or after the run's other
+    messages. A copy of a note, which keeps the note's own id, still is not."""
+    layout, previous = _answered_notes(2)
+    rebuilt = [m for m in _reload(previous) if m.text != ANSWERED_NOTE]
+    echo = Message("assistant", [ANSWERED_NOTE], message_id="model-reply")
+    if after_the_view == "a stored copy of a note":
+        rebuilt.append(_reload([m for m in previous if m.text == ANSWERED_NOTE][-1:])[0])
+    elif after_the_view == "a tool round, then the reply":
+        rebuilt.extend([*_tool_turn(7, 10)[:2], echo])
+    else:
+        rebuilt.append(echo)
+    rebuilt.append(Message("user", ["Next question"], message_id="u-next"))
+
+    with caplog.at_level(logging.INFO, logger="maf_compaction._saved_view"):
+        matched = _match(layout, Handed.take(rebuilt))
+
+    copied = after_the_view == "a stored copy of a note"
+    assert (matched is None) is copied
+    assert ("declined" in caplog.text) is copied
+
+
+async def test_a_restored_view_followed_by_an_echoed_note_sends_what_a_rebuild_sends() -> None:
+    history = _transcript(14, 10, 6)
+    budget = _budget(history, 0.6)
+    first = _strategy(_Summarizer(), budget=budget, policy="shed")
+    await first.compact_before(_reload(history), options={})
+    saved = first.take_saved_view()
+    assert saved
+    inserted = [
+        Message.from_dict(item["insert"])
+        for item in json.loads(saved["layout"])["order"]
+        if "insert" in item
+    ]
+    echo = Message("assistant", [inserted[-1].text], message_id="model-reply")
+    assert is_compaction_echo(echo)
+    history.extend([echo, Message("user", ["Next question."], message_id="u-next")])
+    outputs = []
+    for warm in (False, True):
+        strategy = _strategy(_Summarizer(), budget=budget, policy="shed")
+        strategy.restore_session_state(copy.deepcopy(first.session_state()))
+        if warm:
+            strategy.restore_saved_view(saved)
+        messages = _reload(history)
+        await strategy.compact_before(messages, options={})
+        if warm:
+            assert strategy.calls_resumed == 1
+        outputs.append(
+            [
+                (m.message_id, m.role, m.to_dict()["contents"])
+                for m in project_included_messages(messages)
+            ]
+        )
+    assert outputs[1] == outputs[0]
+    assert "model-reply" not in [mid for mid, _, _ in outputs[1]]
+
+
 def test_stored_records_of_one_text_without_ids_match_in_order() -> None:
     """Inserted messages and copies that carry no id are told apart by their order alone."""
     first = Message("user", ["one"], message_id="one")
@@ -652,11 +717,18 @@ def test_a_source_is_accepted_without_the_links_the_layout_restores_and_with_no_
         assert resume_saved_view(saved, {}, changed, Handed.take(changed)) is None
 
 
-def test_a_store_that_stripped_a_generated_records_identity_gets_full_replay() -> None:
+def test_a_record_stripped_of_its_identity_declines_among_sources_and_is_an_echo_after_them() -> (
+    None
+):
+    """Between the view's sources, a record's text without its identity stands where a stored
+    copy would: full replay. After every source it cannot be told from a model reply repeating
+    the record, which every pass excludes as an echo, so it is new history (#3067)."""
     saved, messages, record = _layout()
     bare = Message(record.role, record.contents)
-    for loaded in ([messages[0], bare, messages[1]], [*messages, Message("user", ["new"]), bare]):
-        assert resume_saved_view(saved, {}, loaded, Handed.take(loaded)) is None
+    among = [messages[0], bare, messages[1]]
+    after = [*messages, Message("user", ["new"]), bare]
+    assert resume_saved_view(saved, {}, among, Handed.take(among)) is None
+    assert resume_saved_view(saved, {}, after, Handed.take(after)) is not None
 
 
 @pytest.mark.parametrize("record", [False, True])
