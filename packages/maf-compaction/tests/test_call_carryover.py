@@ -1266,8 +1266,8 @@ def _round(call_id: str, *, between: bool = False, loaded_call: bool = False) ->
 def test_a_kept_view_whose_exclusions_do_not_fit_this_call_says_why(
     layout: str, excluded: set[int], reason: str | None
 ) -> None:
-    """The one way a matched view was put back without a reason: its exclusions no longer remove
-    whole groups of the history this call was handed (#3067)."""
+    """A kept view's exclusions must remove whole, removable groups of the history this call was
+    handed; when they do not, the reason names the group and the positions excluded in it."""
     messages = _round("c1", between=layout == "linked", loaded_call=layout == "mixed")
 
     unfit = _removals_unfit(list(messages), messages, excluded)

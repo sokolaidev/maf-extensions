@@ -445,7 +445,7 @@ def apply_view(
     excluded = {index for kept, _, index in paired if kept.additional_properties.get(EXCLUDED_KEY)}
     excluded.update(omitted)
     if (unfit := _removals_unfit(view, current.messages, excluded)) is not None:
-        # The one way a matched view is still put back that the caller cannot name.
+        # Only this check knows why; the caller sees only that nothing resumed.
         logger.debug("Compaction view does not fit this call's history: %s.", unfit)
         return None
     tail = messages[tail_start:]
