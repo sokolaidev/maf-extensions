@@ -67,10 +67,11 @@ from maf_compaction import (
     ToolResultRecallMiddleware,
     make_session_record_merge_middleware,
 )
-from maf_compaction._anchored import _is_marker
+from maf_compaction._anchored import AnchoredCompactionStrategy, _is_marker
 from maf_compaction._carryover import CarriedView, Handed, _positions, _removals_unfit, apply_view
 from maf_compaction._preserve import IN_LINKED_GROUP, MIXED_ATTRIBUTION
 from maf_compaction._request import RECALL_PROMPT_KEY
+from maf_compaction._toolsummary import build_record_message
 
 pytestmark = pytest.mark.anyio
 
@@ -1276,6 +1277,32 @@ def test_a_kept_view_whose_exclusions_do_not_fit_this_call_says_why(
         assert unfit is None
     else:
         assert unfit is not None and reason in unfit
+
+
+def test_a_view_resumes_on_a_history_without_the_records_its_notes_were_written_beside() -> None:
+    """A note is written from its neighbours in the view, which holds the records a pass inserted.
+    The history a later call loads need not hold them, and the view resumes all the same."""
+    history = [
+        *_round("c1"),
+        Message("assistant", ["Reading the next one."], message_id="narration"),
+        *_round("c2")[1:],
+    ]
+    view = copy.deepcopy(history)
+    for message in view[1:3]:
+        message.additional_properties[EXCLUDED_KEY] = True
+    view.insert(3, build_record_message("read: r"))
+    assert AnchoredCompactionStrategy(max_input_tokens=1, tokenizer=TOKENIZER).shed_again(
+        view, ["narration"]
+    )
+    assert any(_is_marker(message) for message in view)
+    messages = [*history, Message("user", ["Next."], message_id="next")]
+    standing = {message.message_id: message for message in view}
+    paired = [(standing[m.message_id], m, index) for index, m in enumerate(history)]
+
+    resumed = apply_view(view, messages, Handed.take(messages), paired, len(history))
+
+    assert resumed is not None and resumed.restored
+    assert [m.message_id for m in messages[-2:]] == ["result-c2", "next"]
 
 
 def test_a_view_that_does_not_fit_this_call_logs_why_at_debug(
