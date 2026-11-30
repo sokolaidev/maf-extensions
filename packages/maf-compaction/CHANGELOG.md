@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.22.3](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.22.2...maf-compaction-v0.22.3) (2026-11-30)
+
+
+### Fixes
+
+* **compaction:** restore the persisted view after a stored-history pass moves its decisions, and stop a handed_form deadlock ([#3071](https://github.com/sokolaidev/maf-extensions/issues/3071)) ([7e6ffe4](https://github.com/sokolaidev/maf-extensions/commit/7e6ffe4d8c45f5073a5b823ef26fde9d99c1d991))
+
 ## [0.22.2](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.22.1...maf-compaction-v0.22.2) (2026-11-29)
 
 
