@@ -10,6 +10,7 @@ sends, how much of a pass is spent putting decisions back, and what the store is
 from __future__ import annotations
 
 import copy
+import logging
 from collections import Counter
 from typing import Any, Final
 
@@ -67,7 +68,8 @@ from maf_compaction import (
     make_session_record_merge_middleware,
 )
 from maf_compaction._anchored import _is_marker
-from maf_compaction._carryover import CarriedView, Handed
+from maf_compaction._carryover import CarriedView, Handed, _positions, _removals_unfit, apply_view
+from maf_compaction._preserve import IN_LINKED_GROUP, MIXED_ATTRIBUTION
 from maf_compaction._request import RECALL_PROMPT_KEY
 
 pytestmark = pytest.mark.anyio
@@ -1226,3 +1228,76 @@ async def test_the_kept_list_is_no_part_of_a_session_snapshot() -> None:
     restored = _strategy(_Summarizer(), budget=budget, policy="shed")
     restored.restore_session_state(state)
     assert not restored.carries_view
+
+
+def _round(call_id: str, *, between: bool = False, loaded_call: bool = False) -> list[Message]:
+    """A user request, a call and its result, with a message between them when ``between``."""
+    call = Message(
+        "assistant",
+        [Content.from_function_call(call_id, "read", arguments="{}")],
+        message_id=f"call-{call_id}",
+    )
+    if loaded_call:
+        call.additional_properties[_ATTRIBUTION] = {"source_id": "in_memory"}
+    result = Message(
+        "tool", [Content.from_function_result(call_id, result="r")], message_id=f"result-{call_id}"
+    )
+    middle = [Message("user", ["Approved."], message_id=f"approve-{call_id}")] if between else []
+    return [Message("user", ["Read it."], message_id=f"ask-{call_id}"), call, *middle, result]
+
+
+@pytest.mark.parametrize(
+    ("layout", "excluded", "reason"),
+    [
+        ("adjacent", {1, 2}, None),
+        ("adjacent", {1}, "the tool_call group of messages 1-2 is only partly excluded, at 1"),
+        (
+            "linked",
+            {1},
+            f"messages 1-1, excluded at 1, cannot be removed whole: it {IN_LINKED_GROUP}",
+        ),
+        (
+            "mixed",
+            {1, 2},
+            f"messages 1-2, excluded at 1-2, cannot be removed whole: it {MIXED_ATTRIBUTION}",
+        ),
+    ],
+)
+def test_a_kept_view_whose_exclusions_do_not_fit_this_call_says_why(
+    layout: str, excluded: set[int], reason: str | None
+) -> None:
+    """A kept view's exclusions must remove whole, removable groups of the history this call was
+    handed; when they do not, the reason names the group and the positions excluded in it."""
+    messages = _round("c1", between=layout == "linked", loaded_call=layout == "mixed")
+
+    unfit = _removals_unfit(list(messages), messages, excluded)
+
+    if reason is None:
+        assert unfit is None
+    else:
+        assert unfit is not None and reason in unfit
+
+
+def test_a_view_that_does_not_fit_this_call_logs_why_at_debug(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    messages = _round("c1", between=True)
+    view = copy.deepcopy(messages)
+    view[1].additional_properties[EXCLUDED_KEY] = True
+    paired = [(kept, message, index) for index, (kept, message) in enumerate(zip(view, messages))]
+
+    with caplog.at_level(logging.DEBUG, logger="maf_compaction._carryover"):
+        resumed = apply_view(view, messages, Handed.take(messages), paired, len(messages))
+
+    assert resumed is None
+    assert (
+        "does not fit this call's history: the tool_call group of messages 1-1, excluded at 1, "
+        f"cannot be removed whole: it {IN_LINKED_GROUP}." in caplog.text
+    )
+
+
+@pytest.mark.parametrize(
+    ("indices", "shown"), [({1}, "1"), ({1, 2, 3}, "1-3"), ({6, 1, 4, 5}, "1, 4-6")]
+)
+def test_excluded_positions_are_shown_as_runs(indices: set[int], shown: str) -> None:
+    assert _positions(indices) == shown

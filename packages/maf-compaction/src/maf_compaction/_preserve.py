@@ -185,6 +185,12 @@ def removable_whole(
     return (span["start_index"], span["end_index"]) in removable_spans(messages, spans)
 
 
+#: Why a span cannot be removed whole (:func:`removal_blocks`).
+IN_LINKED_GROUP: Final[str] = "belongs to a linked group"
+MIXED_ATTRIBUTION: Final[str] = "mixes loaded and carried-in messages"
+SPLIT_FROM_RESULT: Final[str] = "holds a call or a result whose partner is in another span"
+
+
 def removable_spans(
     messages: Sequence[Message],
     spans: Sequence[Mapping[str, Any]],
@@ -192,29 +198,41 @@ def removable_spans(
     matches: Mapping[ContentPosition, tuple[ContentPosition, ...]] | None = None,
 ) -> set[tuple[int, int]]:
     """Compute whole-removal eligibility once for a pass whose message positions stay fixed."""
+    blocked = removal_blocks(messages, spans, matches=matches)
+    return {(span["start_index"], span["end_index"]) for span in spans}.difference(blocked)
+
+
+def removal_blocks(
+    messages: Sequence[Message],
+    spans: Sequence[Mapping[str, Any]],
+    *,
+    matches: Mapping[ContentPosition, tuple[ContentPosition, ...]] | None = None,
+) -> dict[tuple[int, int], str]:
+    """Why each span that cannot be removed whole is blocked; a span left out can be."""
     if matches is None:
         matches = function_result_candidates(messages)
     counts = Counter(span["group_id"] for span in spans)
     containing: dict[int, tuple[int, int]] = {}
-    allowed: set[tuple[int, int]] = set()
+    blocked: dict[tuple[int, int], str] = {}
     for span in spans:
         key = (span["start_index"], span["end_index"])
         loaded: set[bool] = set()
         for index in range(key[0], key[1] + 1):
             containing[index] = key
             loaded.add(_ATTRIBUTION_KEY in messages[index].additional_properties)
-        if counts[span["group_id"]] == 1 and len(loaded) <= 1:
-            allowed.add(key)
+        if counts[span["group_id"]] != 1:
+            blocked[key] = IN_LINKED_GROUP
+        elif len(loaded) > 1:
+            blocked[key] = MIXED_ATTRIBUTION
     for result, candidates in matches.items():
         result_span = containing.get(result[0])
         for call in candidates:
             call_span = containing.get(call[0])
             if call_span != result_span:
-                if result_span is not None:
-                    allowed.discard(result_span)
-                if call_span is not None:
-                    allowed.discard(call_span)
-    return allowed
+                for key in (result_span, call_span):
+                    if key is not None:
+                        blocked.setdefault(key, SPLIT_FROM_RESULT)
+    return blocked
 
 
 def pending_result_messages(messages: Sequence[Message]) -> tuple[Message, ...]:
