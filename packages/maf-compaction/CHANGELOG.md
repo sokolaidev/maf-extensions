@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.22.5](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.22.4...maf-compaction-v0.22.5) (2026-11-30)
+
+
+### Fixes
+
+* **compaction:** read a model reply that repeats a note or a record after a persisted view as new history, not a stored copy ([#3079](https://github.com/sokolaidev/maf-extensions/issues/3079)) ([0076c72](https://github.com/sokolaidev/maf-extensions/commit/0076c72bcdeb580b3b17535c5d30e901d2fbf1e6))
+
 ## [0.22.4](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.22.3...maf-compaction-v0.22.4) (2026-11-30)
 
 
