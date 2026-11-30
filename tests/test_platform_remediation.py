@@ -148,6 +148,22 @@ def test_bicep_never_invents_compatible_source_updates(
     assert not planner.proposal(checkout, plan)
 
 
+@pytest.mark.parametrize("fixed", [None, "4.0.4-r0"])
+def test_hyperlight_openssl_findings_are_planned_without_inventing_a_fix(checkout, tmp_path, fixed):
+    match = apk("openssl-4.0", "4.0.3-r8", fixed or "4.0.3-r8")
+    if fixed is None:
+        match["vulnerability"]["fix"] = {"state": "unknown", "versions": []}
+    expected = planner.plan(checkout, [retained(tmp_path, [match], profile="hyperlight-aks-probe")])
+    row = expected["findings"][0]
+    assert row["status"] == ("rebuild-required" if fixed else "no-compatible-fix")
+    assert expected["affectedProfiles"] == (["hyperlight-aks-probe"] if fixed else [])
+    assert planner.proposal(checkout, expected) == {}
+    if fixed:
+        assert remediation.vendor_requests(expected, "hyperlight-aks-probe") == [
+            (planner.runtime_base(checkout, "hyperlight-aks-probe"), "openssl-4.0", fixed)
+        ]
+
+
 def test_apk_rebuild_uses_exact_vendor_base_without_fabricating_edit(checkout, tmp_path):
     paths = [
         retained(tmp_path, [apk()], profile=profile, name=profile)
@@ -552,6 +568,9 @@ def test_publish_requires_an_actions_run_before_qualification(
     [
         ("bicep", "verified"),
         ("apk-pin", "verified"),
+        ("hyperlight", "verified"),
+        ("hyperlight", "inputs"),
+        ("hyperlight", "scope"),
         ("apk-rebuild", "verified"),
         ("apk-vendor", "verified"),
         ("apk-vendor", "nullable-fix"),
@@ -570,6 +589,7 @@ def test_scan_worker_artifacts_require_complete_qualification(
 ):
     profile, match = {
         "bicep": ("bicep", dotnet()),
+        "hyperlight": ("hyperlight-aks-probe", apk()),
         "apk-pin": ("antivirus", apk("clamav-scanner", "1.4.6-r0", "1.4.6-r1", "alpine")),
         "apk-rebuild": ("graphviz", apk()),
         "apk-vendor": ("graphviz", apk()),
@@ -611,7 +631,20 @@ def test_scan_worker_artifacts_require_complete_qualification(
                     return subprocess.CompletedProcess(command, 0, "container", "")
                 if command[:2] in (["docker", "rm"], ["docker", "ps"]):
                     return subprocess.CompletedProcess(command, 0, "", "")
-                assert command == ["bash", "scripts/build_scan_image.sh", profile]
+                if kind == "hyperlight":
+                    assert command[:5] == [
+                        "uv",
+                        "run",
+                        "--locked",
+                        "python",
+                        "scripts/build_hyperlight_aks_image.py",
+                    ]
+                    assert "--require-clean" not in command
+                    assert command[-2:] == ["--tag", "maf-image-scan:target"]
+                    context = Path(command[command.index("--output") + 1])
+                    write(context / "build-inputs.json", {"Dockerfile": "retained context"})
+                else:
+                    assert command == ["bash", "scripts/build_scan_image.sh", profile]
                 assert kwargs["cwd"] == worker
                 assert kwargs["env"]["BICEP_ROUTE"] == ("source" if kind == "bicep" else "upstream")
                 assert "MAF_PROVIDER_BUILDS" not in kwargs["env"]
@@ -641,6 +674,17 @@ def test_scan_worker_artifacts_require_complete_qualification(
                             **policy(worker / planner.BICEP / "source.json"),
                         }
                     }
+                if kind == "hyperlight":
+                    result.update(
+                        kind="packaging",
+                        hypervisorExecutionVerified=False,
+                        liveDeploymentVerified=False,
+                        result={
+                            "build_inputs_sha256": remediation.digest(
+                                directory / "hyperlight-build-inputs.json"
+                            ).removeprefix("sha256:")
+                        },
+                    )
                 return result
 
             def assess(directory, image_id, *, require_clean):
@@ -723,11 +767,24 @@ def test_scan_worker_artifacts_require_complete_qualification(
                 ]
                 receipt = read(directory / "runtime.json")
                 assert receipt["imageId"] == image
+            elif kind == "hyperlight":
+                assert calls[-1][0] == "uv"
             else:
                 assert calls[-1] == ["bash", "scripts/build_scan_image.sh", profile]
             assert len(calls) == (
                 1 + (kind != "bicep" and variant == "candidate") + 4 * (profile == "graphviz")
             )
+    if kind == "hyperlight" and cleanup != "verified":
+        directory = results / "candidate-hyperlight-aks-probe"
+        if cleanup == "inputs":
+            write(directory / "hyperlight-build-inputs.json", {"Dockerfile": "another context"})
+        else:
+            receipt = read(directory / "runtime.json")
+            receipt["liveDeploymentVerified"] = True
+            write(directory / "runtime.json", receipt)
+        with pytest.raises(ValueError, match="Hyperlight packaging evidence"):
+            remediation.qualify(checkout, work, results)
+        return
     if cleanup.startswith("vendor-"):
         directory = results / "candidate-graphviz"
         sbom = read(directory / "sbom.syft.json")
@@ -761,11 +818,13 @@ def test_scan_worker_artifacts_require_complete_qualification(
         return
     report = remediation.qualify(checkout, work, results)
     assert report["status"] == (
-        "release-needed" if kind in {"apk-rebuild", "apk-vendor"} else "ready"
+        "release-needed" if kind in {"apk-rebuild", "apk-vendor", "hyperlight"} else "ready"
     )
-    if kind in {"apk-rebuild", "apk-vendor"}:
+    if kind in {"apk-rebuild", "apk-vendor", "hyperlight"}:
         (request,) = report["replacementRequests"]
-        assert request["profile"] == "graphviz"
+        assert request["profile"] == (
+            "hyperlight-aks-probe" if kind == "hyperlight" else "graphviz"
+        )
         assert request["publishedVersion"] == "0.2.3"
         assert request["imageId"] == images[-1]
         assert request["fixes"] == [
@@ -777,7 +836,7 @@ def test_scan_worker_artifacts_require_complete_qualification(
         ]
     else:
         assert report["replacementRequests"] == []
-    if kind == "apk-rebuild":
+    if kind in {"apk-rebuild", "hyperlight"}:
         monkeypatch.setattr(remediation, "ROOT", checkout)
         monkeypatch.setattr(remediation, "current", lambda *_: None)
         monkeypatch.setattr(remediation, "competing_pulls", lambda *_: [])
@@ -798,7 +857,7 @@ def test_scan_worker_artifacts_require_complete_qualification(
         remediation.main()
         assert read(work / "publication.json") == {
             "status": "release-needed",
-            "replacementRequests": {"graphviz": {"status": "created", "url": URL}},
+            "replacementRequests": {profile: {"status": "created", "url": URL}},
         }
     if kind == "apk-vendor":
         candidate = report["scans"][-1]

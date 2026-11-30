@@ -1,11 +1,12 @@
 name: Image remediation
 
 on:
-  workflow_run:
-    workflows: [Container image monitor]
-    types: [completed]
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      monitor_run_id:
+        description: Triggering monitor to await before evidence acquisition (empty for manual runs)
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -19,11 +20,7 @@ jobs:
   acquire:
     if: >-
       github.repository == 'sokolaidev/maf-extensions' && github.ref == 'refs/heads/main' &&
-      (vars.IMAGE_REMEDIATION_ENABLED == 'true' || github.event_name == 'workflow_dispatch') &&
-      (github.event_name != 'workflow_run' ||
-       (vars.CONTAINER_IMAGE_MONITOR_ENABLED == 'true' &&
-        github.event.workflow_run.head_branch == 'main' &&
-        github.event.workflow_run.head_repository.full_name == github.repository))
+      (vars.IMAGE_REMEDIATION_ENABLED == 'true' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -42,6 +39,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - name: Wait for the triggering monitor to complete
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MONITOR_RUN_ID: ${{ inputs.monitor_run_id }}
+        run: python3 scripts/dispatch_image_remediation.py wait
       - name: Acquire authenticated current image evidence
         id: acquire
         env:

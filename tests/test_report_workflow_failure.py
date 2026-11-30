@@ -68,6 +68,8 @@ def test_every_scheduled_workflow_reports_even_setup_failure_or_timeout(name):
         reporters.add("report-attention")
     if name == "image-security.yml":
         reporters.add("report-recovery")
+    if name == "container-image-monitor.yml":
+        reporters.update({"remediate", "report-remediation-failure"})
     assert set(workflow["jobs"]) == {*sources, *reporters}
     condition = " || ".join(f"needs.{source}.result == 'failure'" for source in sources)
     if len(sources) > 1:

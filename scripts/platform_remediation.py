@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import subprocess
+import tempfile
 from collections import Counter
 from collections.abc import Callable
 from functools import partial
@@ -208,13 +209,37 @@ def scan(
     route = scan_route(profile, "policy")
     environment = {key: value for key, value in os.environ.items() if key != "MAF_PROVIDER_BUILDS"}
     environment["BICEP_ROUTE"] = route
-    subprocess.run(
-        ["bash", "scripts/build_scan_image.sh", profile],
-        cwd=root,
-        env=environment,
-        check=True,
-        timeout=14400,
-    )
+    if profile == "hyperlight-aks-probe":
+        with tempfile.TemporaryDirectory(prefix="maf-platform-hyperlight-") as temporary:
+            context = Path(temporary)
+            subprocess.run(
+                [
+                    "uv",
+                    "run",
+                    "--locked",
+                    "python",
+                    "scripts/build_hyperlight_aks_image.py",
+                    "--output",
+                    str(context),
+                    "--tag",
+                    "maf-image-scan:target",
+                ],
+                cwd=root,
+                env=environment,
+                check=True,
+                timeout=14400,
+            )
+            (output / "hyperlight-build-inputs.json").write_bytes(
+                (context / "build-inputs.json").read_bytes()
+            )
+    else:
+        subprocess.run(
+            ["bash", "scripts/build_scan_image.sh", profile],
+            cwd=root,
+            env=environment,
+            check=True,
+            timeout=14400,
+        )
     details = json.loads(
         subprocess.check_output(
             ["docker", "image", "inspect", "maf-image-scan:target"], text=True, timeout=60
@@ -431,6 +456,17 @@ def qualify(
                 or runtime.get(cleanup) != []
             ):
                 raise ValueError("Platform runtime qualification is incomplete")
+            if profile == "hyperlight-aks-probe":
+                result = runtime.get("result")
+                if (
+                    runtime.get("kind") != "packaging"
+                    or runtime.get("hypervisorExecutionVerified") is not False
+                    or runtime.get("liveDeploymentVerified") is not False
+                    or not isinstance(result, dict)
+                    or result.get("build_inputs_sha256")
+                    != digest(directory / "hyperlight-build-inputs.json").removeprefix("sha256:")
+                ):
+                    raise ValueError("Hyperlight packaging evidence differs from its build inputs")
             sbom, report, assessment = (
                 read(directory / name)
                 for name in ("sbom.syft.json", "grype.json", "assessment.json")
