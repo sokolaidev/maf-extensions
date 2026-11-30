@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.22.4](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.22.3...maf-compaction-v0.22.4) (2026-11-30)
+
+
+### Fixes
+
+* **compaction:** rewrite the persisted view after a stored-history pass only when its bound decisions changed, and only over a view this process wrote or restored ([#3076](https://github.com/sokolaidev/maf-extensions/issues/3076)) ([ebd9621](https://github.com/sokolaidev/maf-extensions/commit/ebd96210df93e510c1576f2b6bddfcc2c709d1fd))
+
 ## [0.22.3](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.22.2...maf-compaction-v0.22.3) (2026-11-30)
 
 
