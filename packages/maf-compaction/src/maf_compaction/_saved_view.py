@@ -22,7 +22,7 @@ from agent_framework._compaction import (
 )
 
 from ._anchored import EXCLUDE_REASON, _is_marker  # pyright: ignore[reportPrivateUsage]
-from ._artifacts import ECHO_EXCLUDE_REASON
+from ._artifacts import ECHO_EXCLUDE_REASON, is_compaction_echo
 from ._carryover import (
     CarriedView,
     Handed,
@@ -391,7 +391,10 @@ def _match(
             matched.append(index)
             slot = source_slots.get(position)
         # Only an inserted message not matched yet, and the one of the id its stored copy keeps.
-        elif unmatched[digest]:
+        # Once every source is matched, a model reply repeating a note or a record is no copy of
+        # one: it ends the matched part, as new history the pass excludes as an echo (#3067).
+        # Between sources it stands where a stored copy would, and is read as one.
+        elif unmatched[digest] and not (position >= len(sources) and is_compaction_echo(message)):
             slot, behind = None, False
             if _generated(message):
                 # An id-less copy is numbered here, and fits an id-less note too.
@@ -449,9 +452,15 @@ def _match(
     if len({id(message) for message in messages}) != len(messages):
         _declined(DeclineReason.DUPLICATE)
         return None
+    complete = len(matched) == len(sources)
     for at in range(consumed, len(messages)):
         form = current.form(at)
-        if _generated(messages[at]) or (form is not None and unmatched[form]):
+        # After every source, an echo is new history here too.
+        if _generated(messages[at]) or (
+            form is not None
+            and unmatched[form]
+            and not (complete and is_compaction_echo(messages[at]))
+        ):
             _declined(DeclineReason.TRAILING, at=at, message=messages[at])
             return None
     rebuilt: list[Message] = []
