@@ -69,8 +69,9 @@ def test_monitor_dispatches_workers_after_healthy_or_vulnerability_only_results(
     failure = monitor["jobs"]["report-remediation-failure"]
     assert failure["needs"] == "remediate"
     assert failure["if"] == "always() && needs.remediate.result == 'failure'"
-    assert "--marker '<!-- image-remediation-dispatch-failure-tracker -->'" in (
-        failure["steps"][-1]["run"]
+    assert (
+        "--marker '<!-- image-remediation-dispatch-failure-tracker -->'"
+        in (failure["steps"][-1]["run"])
     )
 
 

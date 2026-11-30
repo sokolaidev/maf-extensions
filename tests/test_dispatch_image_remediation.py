@@ -31,14 +31,24 @@ class RemediationDispatchTests(unittest.TestCase):
     def test_each_worker_receives_one_explicit_main_dispatch(self):
         for workflow in dispatch.WORKFLOWS:
             with self.subTest(workflow=workflow):
-                with patch.dict(os.environ, ENV, clear=True), patch.object(
-                    dispatch.subprocess, "run"
-                ) as run:
+                with (
+                    patch.dict(os.environ, ENV, clear=True),
+                    patch.object(dispatch.subprocess, "run") as run,
+                ):
                     dispatch.dispatch(workflow)
                 command = run.call_args.args[0]
                 self.assertEqual(
                     command[:8],
-                    ["gh", "workflow", "run", workflow, "--repo", dispatch.REPOSITORY, "--ref", "main"],
+                    [
+                        "gh",
+                        "workflow",
+                        "run",
+                        workflow,
+                        "--repo",
+                        dispatch.REPOSITORY,
+                        "--ref",
+                        "main",
+                    ],
                 )
                 self.assertEqual(command[8:10], ["--field", "monitor_run_id=123"])
                 run.assert_called_once()
@@ -46,7 +56,10 @@ class RemediationDispatchTests(unittest.TestCase):
                 self.assertEqual(run.call_args.kwargs["timeout"], 60)
 
     def test_chrome_requests_security_delivery_without_a_package_justification(self):
-        with patch.dict(os.environ, ENV, clear=True), patch.object(dispatch.subprocess, "run") as run:
+        with (
+            patch.dict(os.environ, ENV, clear=True),
+            patch.object(dispatch.subprocess, "run") as run,
+        ):
             dispatch.dispatch("chrome-image-update.yml")
         self.assertEqual(
             run.call_args.args[0][10:], ["--field", "deliver=true", "--field", "reason=security"]
@@ -56,16 +69,18 @@ class RemediationDispatchTests(unittest.TestCase):
         for workflow, flag in dispatch.WORKFLOWS.items():
             for disabled in ("", "false"):
                 with self.subTest(workflow=workflow, disabled=disabled):
-                    with patch.dict(os.environ, ENV | {flag: disabled}, clear=True), patch.object(
-                        dispatch.subprocess, "run"
-                    ) as run:
+                    with (
+                        patch.dict(os.environ, ENV | {flag: disabled}, clear=True),
+                        patch.object(dispatch.subprocess, "run") as run,
+                    ):
                         dispatch.dispatch(workflow)
                     run.assert_not_called()
 
     def test_platform_enable_flag_is_independent_of_go_and_chrome(self):
-        with patch.dict(
-            os.environ, ENV | {"IMAGE_REMEDIATION_ENABLED": "false"}, clear=True
-        ), patch.object(dispatch.subprocess, "run") as run:
+        with (
+            patch.dict(os.environ, ENV | {"IMAGE_REMEDIATION_ENABLED": "false"}, clear=True),
+            patch.object(dispatch.subprocess, "run") as run,
+        ):
             dispatch.dispatch("platform-image-remediation.yml")
         run.assert_called_once()
 
@@ -75,17 +90,22 @@ class RemediationDispatchTests(unittest.TestCase):
             {"GITHUB_REF": "refs/heads/topic"},
         ):
             with self.subTest(change=change):
-                with patch.dict(os.environ, ENV | change, clear=True), patch.object(
-                    dispatch.subprocess, "run"
-                ) as run:
+                with (
+                    patch.dict(os.environ, ENV | change, clear=True),
+                    patch.object(dispatch.subprocess, "run") as run,
+                ):
                     with self.assertRaisesRegex(ValueError, "trusted main"):
                         dispatch.dispatch("platform-image-remediation.yml")
                 run.assert_not_called()
 
     def test_api_failure_is_not_reported_as_success(self):
-        with patch.dict(os.environ, ENV, clear=True), patch.object(
-            dispatch.subprocess, "run", side_effect=subprocess.CalledProcessError(1, ["gh"])
-        ), patch("builtins.print") as printed:
+        with (
+            patch.dict(os.environ, ENV, clear=True),
+            patch.object(
+                dispatch.subprocess, "run", side_effect=subprocess.CalledProcessError(1, ["gh"])
+            ),
+            patch("builtins.print") as printed,
+        ):
             with self.assertRaises(subprocess.CalledProcessError):
                 dispatch.dispatch("platform-image-remediation.yml")
         printed.assert_not_called()
@@ -113,9 +133,12 @@ class MonitorCompletionTests(unittest.TestCase):
             self.run_record(status="in_progress", conclusion=None),
             self.run_record(),
         ]
-        with patch.object(
-            dispatch.subprocess, "check_output", side_effect=[json.dumps(r) for r in responses]
-        ) as request, patch.object(dispatch.time, "sleep") as sleep:
+        with (
+            patch.object(
+                dispatch.subprocess, "check_output", side_effect=[json.dumps(r) for r in responses]
+            ) as request,
+            patch.object(dispatch.time, "sleep") as sleep,
+        ):
             dispatch.wait_for_monitor("123")
         self.assertEqual(request.call_count, 2)
         sleep.assert_called_once_with(10)
@@ -129,24 +152,34 @@ class MonitorCompletionTests(unittest.TestCase):
             {"event": "pull_request"},
             {"conclusion": "cancelled"},
         ):
-            with self.subTest(change=change), patch.object(
-                dispatch.subprocess, "check_output", return_value=json.dumps(self.run_record(**change))
+            with (
+                self.subTest(change=change),
+                patch.object(
+                    dispatch.subprocess,
+                    "check_output",
+                    return_value=json.dumps(self.run_record(**change)),
+                ),
             ):
                 with self.assertRaises(ValueError):
                     dispatch.wait_for_monitor("123")
 
     def test_stalled_parent_times_out(self):
-        with patch.object(
-            dispatch.subprocess,
-            "check_output",
-            return_value=json.dumps(self.run_record(status="in_progress", conclusion=None)),
-        ), patch.object(dispatch.time, "monotonic", side_effect=[0, 601]):
+        with (
+            patch.object(
+                dispatch.subprocess,
+                "check_output",
+                return_value=json.dumps(self.run_record(status="in_progress", conclusion=None)),
+            ),
+            patch.object(dispatch.time, "monotonic", side_effect=[0, 601]),
+        ):
             with self.assertRaises(TimeoutError):
                 dispatch.wait_for_monitor("123")
 
     def test_api_failure_propagates(self):
         with patch.object(
-            dispatch.subprocess, "check_output", side_effect=subprocess.CalledProcessError(1, ["gh"])
+            dispatch.subprocess,
+            "check_output",
+            side_effect=subprocess.CalledProcessError(1, ["gh"]),
         ):
             with self.assertRaises(subprocess.CalledProcessError):
                 dispatch.wait_for_monitor("123")

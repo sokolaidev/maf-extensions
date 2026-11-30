@@ -822,7 +822,9 @@ def test_scan_worker_artifacts_require_complete_qualification(
     )
     if kind in {"apk-rebuild", "apk-vendor", "hyperlight"}:
         (request,) = report["replacementRequests"]
-        assert request["profile"] == ("hyperlight-aks-probe" if kind == "hyperlight" else "graphviz")
+        assert request["profile"] == (
+            "hyperlight-aks-probe" if kind == "hyperlight" else "graphviz"
+        )
         assert request["publishedVersion"] == "0.2.3"
         assert request["imageId"] == images[-1]
         assert request["fixes"] == [
