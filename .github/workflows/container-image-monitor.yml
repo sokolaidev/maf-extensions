@@ -224,3 +224,56 @@ jobs:
           --expected 'Current releases have no High or Critical findings, and every actively monitored digest has complete fresh evidence and durable delivery. Superseded-release findings remain historical warnings throughout their 90-day monitoring window; incomplete or abandoned public candidates still need attention.'
           --context 'Compare your deployed image digest with the entries below. Counts describe distinct scanner findings in image components. Workload exposure requires separate assessment. Add a verified mitigation or fixed image digest here when available. Send newly discovered workload exposure and reproduction details through the [private reporting channel](https://github.com/sokolaidev/maf-extensions/security/advisories/new).'
           --packages maf-sandbox maf-sandbox-docker maf-sandbox-bicep maf-sandbox-terraform maf-sandbox-document maf-sandbox-antivirus maf-sandbox-drawio maf-sandbox-hyperlight
+
+  remediate:
+    name: Dispatch remediation (${{ matrix.workflow }})
+    needs: [finish, result]
+    if: >-
+      always() && !cancelled() && github.repository == 'sokolaidev/maf-extensions' &&
+      github.ref == 'refs/heads/main' && needs.finish.result == 'success' &&
+      (needs.result.result == 'success' || needs.result.outputs.vulnerability_only == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        workflow: [chrome-image-update.yml, image-remediation.yml, platform-image-remediation.yml]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Dispatch the enabled remediation workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW: ${{ matrix.workflow }}
+          IMAGE_REMEDIATION_ENABLED: ${{ vars.IMAGE_REMEDIATION_ENABLED }}
+          PLATFORM_IMAGE_REMEDIATION_ENABLED: ${{ vars.PLATFORM_IMAGE_REMEDIATION_ENABLED }}
+        run: python3 scripts/dispatch_image_remediation.py dispatch "$WORKFLOW"
+
+  report-remediation-failure:
+    needs: remediate
+    if: always() && needs.remediate.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Report a failed remediation dispatch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 scripts/report_workflow_failure.py
+          --marker '<!-- image-remediation-dispatch-failure-tracker -->'
+          --title 'Image remediation could not start'
+          --reproduce 'Inspect the failed Dispatch remediation job and retry that job. Confirm a new run appears for the named workflow on main.'
+          --expected 'Each enabled remediation workflow starts after complete monitoring evidence is delivered, including when the monitor gate reports vulnerabilities.'
+          --packages maf-sandbox

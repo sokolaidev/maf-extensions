@@ -25,6 +25,7 @@ RUNTIME_RECIPES = {
     "bicep-avm": f"{BICEP}/source.Dockerfile",
     "bicep-docker-sbx": f"{BICEP}/source.Dockerfile",
     "graphviz": "images/graphviz-sandbox/Dockerfile",
+    "hyperlight-aks-probe": "images/hyperlight-sandbox/Dockerfile",
     "document": "images/document-sandbox/Dockerfile",
     "document-export": "images/document-export/Dockerfile",
     "drawio": "images/drawio-sandbox/Dockerfile",

@@ -1,12 +1,12 @@
 name: Chrome image updates
 
 on:
-  workflow_run:
-    workflows: [Container image monitor]
-    types: [completed]
-    branches: [main]
   workflow_dispatch:
     inputs:
+      monitor_run_id:
+        description: Triggering monitor to await before evidence acquisition (empty for manual runs)
+        type: string
+        default: ""
       deliver:
         description: Open or refresh a security or package-required Chrome PR
         type: boolean
@@ -33,12 +33,7 @@ jobs:
   update:
     if: >-
       github.repository == 'sokolaidev/maf-extensions' && github.ref == 'refs/heads/main' &&
-      (vars.IMAGE_REMEDIATION_ENABLED == 'true' || github.event_name == 'workflow_dispatch') &&
-      (github.event_name != 'workflow_run' ||
-       (vars.CONTAINER_IMAGE_MONITOR_ENABLED == 'true' &&
-        github.event.workflow_run.head_branch == 'main' &&
-        github.event.workflow_run.head_repository.full_name == github.repository &&
-        github.event.workflow_run.path == '.github/workflows/container-image-monitor.yml'))
+      (vars.IMAGE_REMEDIATION_ENABLED == 'true' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest-m
     timeout-minutes: 120
     outputs:
@@ -60,6 +55,11 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       - name: Install repository signature tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gnupg gpgv
+      - name: Wait for the triggering monitor to complete
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MONITOR_RUN_ID: ${{ inputs.monitor_run_id }}
+        run: python3 scripts/dispatch_image_remediation.py wait
       - name: Discover and authenticate a stable Chrome update
         id: acquire
         run: uv run --locked python scripts/chrome_update.py acquire --work "$RUNNER_TEMP/chrome-update"
@@ -100,8 +100,7 @@ jobs:
     needs: update
     if: >-
       needs.update.outputs.updates == 'true' &&
-      (github.event_name == 'workflow_run' ||
-       (github.event_name == 'workflow_dispatch' && inputs.deliver))
+      (github.event_name == 'workflow_dispatch' && inputs.deliver)
     concurrency:
       group: container-security-catalogue
       queue: max
@@ -130,7 +129,7 @@ jobs:
       - name: Verify the security or package delivery requirement
         id: authorize
         if: >-
-          (github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && inputs.deliver))
+          (github.event_name == 'workflow_dispatch' && inputs.deliver)
         env:
           UPDATE_REASON: ${{ inputs.reason || 'none' }}
           UPDATE_JUSTIFICATION: ${{ inputs.justification }}
@@ -153,7 +152,7 @@ jobs:
           success() &&
           vars.IMAGE_REMEDIATION_ENABLED == 'true' && vars.IMAGE_REMEDIATION_APP_CLIENT_ID != '' &&
           steps.authorize.outputs.deliver == 'true' &&
-          (github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && inputs.deliver))
+          (github.event_name == 'workflow_dispatch' && inputs.deliver)
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
           client-id: ${{ vars.IMAGE_REMEDIATION_APP_CLIENT_ID }}

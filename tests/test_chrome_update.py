@@ -570,13 +570,9 @@ def test_workflow_qualifies_and_retains_before_minting_write_identity():
         "path": "${{ runner.temp }}/chrome-update",
     }
     assert workflow["concurrency"]["queue"] == "max"
-    assert workflow[True]["workflow_run"] == {
-        "workflows": ["Container image monitor"],
-        "types": ["completed"],
-        "branches": ["main"],
-    }
+    assert set(workflow[True]) == {"workflow_dispatch"}
     assert "pull_request" not in workflow[True]
-    assert "head_repository.full_name == github.repository" in job["if"]
+    assert "github.repository == 'sokolaidev/maf-extensions'" in job["if"]
     assert "workflow_run.conclusion" not in job["if"]
     steps = delivery["steps"]
     app = next(i for i, step in enumerate(steps) if step.get("id") == "app")
@@ -585,7 +581,7 @@ def test_workflow_qualifies_and_retains_before_minting_write_identity():
     assert next(i for i, step in enumerate(steps) if step.get("id") == "retain") < app
     assert "inputs.deliver" in steps[app]["if"]
     assert "github.event_name == 'workflow_dispatch'" in steps[app]["if"]
-    assert "github.event_name == 'workflow_run'" in steps[app]["if"]
+    assert "workflow_run" not in steps[app]["if"]
     assert "steps.authorize.outputs.deliver == 'true'" in steps[app]["if"]
     authorize = next(i for i, step in enumerate(steps) if step.get("id") == "authorize")
     retain = next(i for i, step in enumerate(steps) if step.get("id") == "retain")
