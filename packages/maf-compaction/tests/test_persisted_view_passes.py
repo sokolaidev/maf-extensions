@@ -13,12 +13,15 @@ import pytest
 from agent_framework import AgentSession, Content, Message
 from agent_framework._compaction import apply_compaction, project_included_messages
 from test_call_carryover import _answer, _budget, _Composed, _Rebuilding, _registry, _transcript
+from test_record_budget import TOKENIZER
 
 from maf_compaction import (
     CompactionBudgetExceeded,
     InMemoryViewStore,
+    SessionCompactionProvider,
     ViewKey,
     ViewPart,
+    _handed_form,
     handed_form,
 )
 from maf_compaction._handed_form import handed_digest
@@ -638,6 +641,91 @@ async def test_a_turn_resumes_a_view_whose_run_produced_messages_the_host_stores
         await _run_pass(_registry(budget, [], view_store=store), session, replayed)
 
     assert _modes(caplog)[0].startswith("persisted view"), _modes(caplog)
+
+
+@pytest.mark.parametrize(("result_size", "moves"), [(400, False), (20_000, True)])
+async def test_a_stored_history_pass_that_moves_the_decisions_writes_the_view_again(
+    caplog: pytest.LogCaptureFixture, result_size: int, moves: bool
+) -> None:
+    """#3067: the stored-history pass decides on what the run produced, after its last per-call
+    write. The next turn declined that write as bound to other decisions."""
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = _CountingStore()
+    session = AgentSession(session_id="stored")
+    first = _registry(budget, [], view_store=store)
+    in_run = copy.deepcopy(transcript)
+    await _run_pass(first, session, in_run)
+    pair = _call_pair("calls_run1", "{}", "af-call-1", size=result_size)
+    await _run_pass(first, session, [*in_run, *pair])
+    stored = [
+        *copy.deepcopy(transcript),
+        *copy.deepcopy(pair),
+        Message("assistant", ["Done."], message_id="answer1"),
+    ]
+    session.state["in_memory"] = {"messages": stored}
+    written = sum(store.writes.values())
+    provider = SessionCompactionProvider(first, tokenizer=TOKENIZER, before=False)
+    await provider.after_run(agent=None, session=session, context=None, state={})
+    assert (sum(store.writes.values()) > written) is moves
+
+    def next_turn() -> list[Message]:
+        return [*copy.deepcopy(stored), Message("user", ["Next."], message_id="question-next")]
+
+    rebuilt = AgentSession(session_id="rebuilt")
+    rebuilt.state.update(copy.deepcopy(session.state))
+    expected = await _pass(_registry(budget, []), rebuilt, next_turn())
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        sent = await _pass(_registry(budget, [], view_store=store), session, next_turn())
+
+    assert _modes(caplog) == ["persisted view restored"]
+    assert sent == expected
+
+
+async def test_a_stored_history_pass_records_an_item_the_host_rewrote_on_a_call_as_first_handed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """#3067: a host copies each stored message for a call, sharing its items, and its strategy
+    collapses an old item in place, noted. The stored item is rewritten with it, and the next
+    turn reads it in its first form."""
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = _CountingStore()
+    session = AgentSession(session_id="stored-rewrite")
+    first = _registry(budget, [], view_store=store)
+    history = copy.deepcopy(transcript)
+    item = next(c for c in history[3].contents if c.type == "text")
+
+    def hand(messages: list[Message]) -> list[Message]:
+        copies = [copy.copy(m) for m in messages]
+        for clone, message in zip(copies, messages, strict=True):
+            clone.additional_properties = dict(message.additional_properties)
+        return copies
+
+    def untouched(messages: list[Message]) -> None:
+        return None
+
+    def collapse(messages: list[Message]) -> None:
+        item.text = "See the newer copy of this result."
+
+    in_run = hand(history)
+    await _host_run_pass(first, session, in_run, untouched, noted=True)
+    pair = _call_pair("calls_run1", "{}", "af-call-1", size=20_000)
+    await _host_run_pass(first, session, [*in_run, *pair], collapse, noted=True)
+    stored = [*history, *copy.deepcopy(pair), Message("assistant", ["Done."], message_id="answer1")]
+    session.state["in_memory"] = {"messages": stored}
+    written = sum(store.writes.values())
+    provider = SessionCompactionProvider(first, tokenizer=TOKENIZER, before=False)
+    await provider.after_run(agent=None, session=session, context=None, state={})
+    assert sum(store.writes.values()) > written
+
+    next_turn = [*hand(stored), Message("user", ["Next."], message_id="question-next")]
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _host_run_pass(
+            _registry(budget, [], view_store=store), session, next_turn, untouched, noted=True
+        )
+
+    assert _modes(caplog)[0] == "persisted view restored", _modes(caplog)
 
 
 async def test_the_turns_handed_count_goes_with_a_released_view_and_an_invalidation() -> None:
@@ -1264,3 +1352,32 @@ async def test_two_forms_without_a_digest_are_no_proof_an_item_is_unchanged() ->
     item.result = float("inf")  # someone else's edit, between blocks: also without a digest
     async with handed_form([message]):
         assert handed_digest(message, current="now") is None  # read anew, not as first handed
+
+
+def test_an_item_freed_while_the_registry_notes_another_does_not_deadlock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A freed item's weakref callback runs on the thread that dropped it, also one that is
+    inside the registry: noting another item serializes its form, and a collection can run there."""
+    carried = _handed_form._Carried()
+
+    class _Item:
+        pass
+
+    freed: _Item | None = _Item()
+    carried.left(freed, {"form": 1}, {"form": 1})
+    digest = _handed_form._digest
+
+    def dropping(forms: list[Any]) -> str | None:
+        nonlocal freed
+        freed = None
+        return digest(forms)
+
+    monkeypatch.setattr(_handed_form, "_digest", dropping)
+    noting = threading.Thread(
+        target=carried.left, args=(_Item(), {"form": 2}, {"form": 2}), daemon=True
+    )
+    noting.start()
+    noting.join(timeout=10)
+
+    assert not noting.is_alive()

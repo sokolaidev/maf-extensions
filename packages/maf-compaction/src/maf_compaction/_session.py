@@ -58,6 +58,9 @@ from ._view_digest import layout_text_digest
 #: Sessions whose strategy may keep the list its last per-call pass left.
 DEFAULT_MAX_CARRIED_VIEWS: Final[int] = 16
 
+#: Set while a provider compacts stored history, in its after phase.
+_STORED_PASS: ContextVar[bool] = ContextVar("maf_compaction_stored_pass", default=False)
+
 _Strategy = (
     ToolResultAnchoredSummarizationCompactionStrategy
     | ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
@@ -143,9 +146,10 @@ class SessionCompactionRegistry:
     put every decision back. That list holds a conversation's messages, so only the
     ``max_carried_views`` most recently used sessions keep one; zero keeps none.
     Set ``saved_view_key`` to a separate session-state key to persist a layout at turn end.
-    Set ``view_store`` to persist the view after every per-call pass instead, in an
-    earlier-turns part and a current-turn part, and to resume a session from it when this
-    process holds no carried view of it (#2995). ``view_agent`` keys this registry's views
+    Set ``view_store`` to persist the view after every per-call pass instead, and after a
+    stored-history pass that moves its decisions (#3067), in an earlier-turns part and a
+    current-turn part, and to resume a session from it when this process holds no carried
+    view of it (#2995). ``view_agent`` keys this registry's views
     apart from other agents' views of the same conversation. The store must be trusted
     storage, as session state is: see :class:`CompactedViewStore`.
     """
@@ -311,6 +315,25 @@ class SessionCompactionRegistry:
             self.release_carried_view(session_id)
         else:
             await off_loop(self.release_carried_view, session_id)
+
+    async def _compact_stored(self, messages: list[Message]) -> bool:
+        """Compact stored history; a pass that moves the view's decisions writes it again.
+
+        The per-call passes wrote the view bound to the decisions they held. This pass also
+        decides on what the run produced, as the host stored it, so the next turn would decline
+        that view (#3067): the view of the list this pass leaves is written instead.
+        """
+        session, stack = self._active_phase()
+        session_id = session.session_id
+        strategy = stack.strategy
+        if session_id not in self._views or not isinstance(
+            strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+        ):
+            return await strategy(messages)
+        changed, carried = await strategy.compact_stored(messages)
+        if carried:
+            await _guarded_view_io(self._persist_view(session_id, strategy))
+        return changed
 
     def _view_key(self, session_id: str, part: ViewPart) -> ViewKey:
         return ViewKey(session_id, self.view_agent, part)
@@ -510,6 +533,9 @@ class SessionCompactionRegistry:
 
     def current_stack(self) -> CompactionStack:
         """Return the active stack, refusing calls outside a session phase."""
+        return self._active_phase()[1]
+
+    def _active_phase(self) -> tuple[AgentSession, CompactionStack]:
         binding = self._current.get()
         if (
             binding is None
@@ -518,7 +544,7 @@ class SessionCompactionRegistry:
             or self._active.get(binding.session.session_id) is not binding
         ):
             raise RuntimeError("No active compaction session.")
-        return binding.stack
+        return binding.session, binding.stack
 
 
 class SessionCompactionProvider(CompactionProvider):
@@ -548,6 +574,8 @@ class SessionCompactionProvider(CompactionProvider):
         )
 
     async def _compact(self, messages: list[Message]) -> bool:
+        if _STORED_PASS.get():
+            return await self.registry._compact_stored(messages)  # pyright: ignore[reportPrivateUsage]
         return await self.registry.current_stack().strategy(messages)
 
     async def before_run(
@@ -560,7 +588,12 @@ class SessionCompactionProvider(CompactionProvider):
         self, *, agent: Any, session: Any, context: Any, state: dict[str, Any]
     ) -> None:
         with self.registry.activate(session):
-            await super().after_run(agent=agent, session=session, context=context, state=state)
+            # A host that wraps _compact still runs its own steps on the stored history first.
+            token = _STORED_PASS.set(True)
+            try:
+                await super().after_run(agent=agent, session=session, context=context, state=state)
+            finally:
+                _STORED_PASS.reset(token)
         await self.registry._end_turn(session.session_id)  # pyright: ignore[reportPrivateUsage]
 
 

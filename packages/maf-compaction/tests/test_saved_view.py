@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import logging
 from typing import Any
 
 import pytest
@@ -29,6 +30,7 @@ from maf_compaction import (
     make_session_record_merge_middleware,
 )
 from maf_compaction._anchored import AnchoredCompactionStrategy
+from maf_compaction._artifacts import ANSWERED_NOTE
 from maf_compaction._carryover import CarriedView, Handed
 from maf_compaction._preserve import set_preserved
 from maf_compaction._saved_view import _match, resume_saved_view, save_view
@@ -390,6 +392,119 @@ def test_changed_following_message_replays_the_reply_note(original_tail: bool) -
     assert [m.to_dict() for m in current] == before
     assert anchored.shed_again(current, ["a"])
     assert any(m.text == "[compacted: an earlier assistant reply]" for m in current)
+
+
+@pytest.mark.parametrize("between", [False, True])
+def test_a_later_note_with_the_text_of_a_matched_one_is_new_history(between: bool) -> None:
+    """#3067: a note's text is fixed, so a note the storing pass left for the last run's reply,
+    stored under the host's own id, shares the digest of the view's note the list already
+    matched. It is new history after the view, not a copy of that note."""
+    sources = [
+        Message("user", ["Question"], message_id="u"),
+        Message("assistant", ["Answer"], message_id="a"),
+        Message("user", ["Next"], message_id="next"),
+    ]
+    previous = _reload(sources)
+    handed = Handed.take(previous)
+    anchored = AnchoredCompactionStrategy(max_input_tokens=4000, tokenizer=TOKENIZER)
+    assert anchored.shed_again(previous, ["a"])
+    saved = save_view(CarriedView(handed, previous), {})
+    assert saved
+    layout = json.loads(saved["layout"])
+    note = next(Message.from_dict(item["insert"]) for item in layout["order"] if "insert" in item)
+    assert note.text == ANSWERED_NOTE
+
+    stored = _reload(previous)
+    if between:
+        stored.append(Message("user", ["Another question"], message_id="u2"))
+    stored.append(Message("assistant", [ANSWERED_NOTE], message_id="host-assigned"))
+
+    assert _match(layout, Handed.take(stored)) is not None
+
+
+def _answered_notes(turns: int) -> tuple[dict[str, Any], list[Message]]:
+    """A layout that left a note of one text for each of ``turns`` answered turns, and the list."""
+    sources = [
+        message
+        for turn in range(turns)
+        for message in (
+            Message("user", [f"Question {turn}"], message_id=f"u{turn}"),
+            Message("assistant", [f"Answer {turn}"], message_id=f"a{turn}"),
+        )
+    ]
+    sources.append(Message("user", ["Next"], message_id="next"))
+    previous = _reload(sources)
+    handed = Handed.take(previous)
+    anchored = AnchoredCompactionStrategy(max_input_tokens=400_000, tokenizer=TOKENIZER)
+    assert anchored.shed_again(previous, [f"a{turn}" for turn in range(turns)])
+    saved = save_view(CarriedView(handed, previous), {})
+    assert saved
+    layout = json.loads(saved["layout"])
+    notes = [Message.from_dict(item["insert"]) for item in layout["order"] if "insert" in item]
+    assert len(notes) == turns and {note.text for note in notes} == {ANSWERED_NOTE}
+    return layout, previous
+
+
+@pytest.mark.parametrize(
+    ("swap", "reason"),
+    [
+        (None, None),
+        ("ids", "a stored copy of an inserted message differs from it"),
+        ("places", "the handed messages come in another order"),
+    ],
+)
+def test_stored_notes_of_one_text_match_the_inserted_note_of_their_own_id(
+    caplog: pytest.LogCaptureFixture, swap: str | None, reason: str | None
+) -> None:
+    """#3067: a stored-history pass stores a note for each answered turn, all of one text. Each
+    stored copy is its own note, by the id it keeps; another note's id is no copy of it, and a
+    copy found ahead of its place is out of order."""
+    layout, previous = _answered_notes(2)
+    stored = _reload(previous)
+    first, second = (i for i, m in enumerate(stored) if m.text == ANSWERED_NOTE)
+    if swap == "ids":
+        stored[first].message_id, stored[second].message_id = (
+            stored[second].message_id,
+            stored[first].message_id,
+        )
+    elif swap == "places":
+        stored[first], stored[second] = stored[second], stored[first]
+
+    with caplog.at_level(logging.INFO, logger="maf_compaction._saved_view"):
+        matched = _match(layout, Handed.take(stored))
+
+    assert (matched is None) is (reason is not None)
+    if reason is not None:
+        assert f"declined: {reason};" in caplog.text
+
+
+def test_stored_records_of_one_text_without_ids_match_in_order() -> None:
+    """Inserted messages and copies that carry no id are told apart by their order alone."""
+    first = Message("user", ["one"], message_id="one")
+    second = Message("user", ["two"], message_id="two")
+    tail = Message("user", ["tail"], message_id="tail")
+    handed = Handed.take([first, second, tail])
+    records = [build_record_message("Remember 17."), build_record_message("Remember 17.")]
+    assert all(record.message_id is None for record in records)
+    view = [first, records[0], second, records[1], tail]
+    saved = save_view(CarriedView(handed, view), {})
+    assert saved
+
+    matched = _match(json.loads(saved["layout"]), Handed.take(_reload(view)))
+
+    assert matched is not None
+    assert [m.text for m in matched[0]] == [m.text for m in view]
+
+
+def test_many_stored_notes_of_one_text_each_match_their_own() -> None:
+    layout, previous = _answered_notes(300)
+    stored = _reload(previous)
+
+    matched = _match(layout, Handed.take(stored))
+
+    assert matched is not None
+    rebuilt = [m.message_id for m in matched[0] if m.text == ANSWERED_NOTE]
+    assert rebuilt == [m.message_id for m in previous if m.text == ANSWERED_NOTE]
 
 
 def test_a_saved_tool_run_validates_every_source_group() -> None:

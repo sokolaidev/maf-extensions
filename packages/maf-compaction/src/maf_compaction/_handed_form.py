@@ -39,7 +39,9 @@ class _Carried:
 
     def __init__(self) -> None:
         self._entries: dict[int, tuple[weakref.ref[Any], Any, Any]] = {}
-        self._lock = threading.Lock()
+        # Re-entrant: a freed item's callback runs on the thread that freed it, also on one
+        # inside this lock.
+        self._lock = threading.RLock()
 
     def handed(self, item: Any, current: Any) -> Any:
         with self._lock:
@@ -57,9 +59,9 @@ class _Carried:
 
     def left(self, item: Any, handed: Any, current: Any) -> None:
         key = id(item)
-        ref = weakref.ref(item, self._forget(key))
+        entry = (weakref.ref(item, self._forget(key)), handed, _digest(current))
         with self._lock:
-            self._entries[key] = (ref, handed, _digest(current))
+            self._entries[key] = entry
 
     def _forget(self, key: int) -> Callable[[weakref.ref[Any]], None]:
         def forget(ref: weakref.ref[Any]) -> None:
