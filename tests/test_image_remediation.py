@@ -1880,7 +1880,8 @@ def test_workflow_keeps_writes_after_all_read_only_gates():
         "permission-pull-requests": "write",
     }
     assert "vars.IMAGE_REMEDIATION_ENABLED == 'true'" in app["if"]
-    assert "head_repository.full_name == github.repository" in jobs["acquire"]["if"]
+    assert set(workflow[True]) == {"workflow_dispatch"}
+    assert "github.repository == 'sokolaidev/maf-extensions'" in jobs["acquire"]["if"]
     assert "github.ref == 'refs/heads/main'" in jobs["acquire"]["if"]
     assert jobs["prepare"]["needs"] == ["acquire", "providers"]
     assert "!cancelled()" in jobs["prepare"]["if"]
