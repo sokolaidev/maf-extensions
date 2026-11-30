@@ -138,6 +138,8 @@ dev = [
     "jsonschema>=4.26,<5",
     "pydantic>=2.11,<3",
     "pillow>=13,<14",
+    # maf-compaction's BlobViewStore: its strict pyright pass and its tests import the client.
+    "azure-storage-blob>=12.24,<13",
 ]
 
 # Lint rules for the tree *outside* packages/* — samples/, tests/, scripts/, which belong to no

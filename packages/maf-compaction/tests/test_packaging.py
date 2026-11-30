@@ -34,19 +34,23 @@ def _imported_top_levels(path: Path) -> set[str]:
 
 
 def _declared_import_names() -> set[str] | None:
-    """The import names of pyproject's dependencies, or None outside a source checkout."""
+    """The import names of pyproject's dependencies and extras, or None outside a checkout."""
     pyproject = _SRC.parent.parent / "pyproject.toml"
     if not pyproject.is_file():
         return None
     project = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]
     names: set[str] = set()
-    for requirement in project["dependencies"]:
+    extras = project.get("optional-dependencies", {}).values()
+    for requirement in [*project["dependencies"], *(r for extra in extras for r in extra)]:
         match = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)", requirement)
         if match:
             names.add(re.sub(r"[-.]+", "_", match.group(1)).lower())
     # agent-framework-core installs the `agent_framework` package.
     if "agent_framework_core" in names:
         names.add("agent_framework")
+    # azure-storage-blob installs into the `azure` namespace package.
+    if "azure_storage_blob" in names:
+        names.add("azure")
     return names
 
 
@@ -112,6 +116,17 @@ class TestOnlyDeclaredDependencies:
             if name not in allowed
         ]
         assert offenders == [], offenders
+
+    def test_the_package_imports_without_its_extras(self):
+        """An extra's packages are imported where they are used, never on package import."""
+        code = (
+            "import sys; sys.modules['azure'] = None; sys.modules['aiohttp'] = None; "
+            "import maf_compaction; maf_compaction.BlobViewStore; maf_compaction.FileViewStore"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, timeout=30
+        )
+        assert result.returncode == 0, result.stderr
 
     def test_the_benchmark_is_never_imported(self):
         """The strategies are what the benchmark measures, never its dependant."""

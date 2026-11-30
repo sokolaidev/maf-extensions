@@ -32,7 +32,7 @@ A host that keeps per-run state in preserved messages (a task list, say, with a 
 pip install maf-compaction
 ```
 
-The package depends on `agent-framework-core` alone. The summarising strategies take any framework chat client as their summarizer, so install the client package for your provider separately.
+The package depends on `agent-framework-core` alone; the `azure-blob` extra adds what `BlobViewStore` needs. The summarising strategies take any framework chat client as their summarizer, so install the client package for your provider separately.
 
 ## Quickstart
 
@@ -451,7 +451,22 @@ When a host rebuilds its history from storage on each call, `handed_form` matche
 
 User-turn folds stay with the stored messages they summarize, including when a fold combines earlier summaries. A fold covering both sides of the boundary prevents that write. On upgrade, the first pass rebuilds a view saved in the previous layout format.
 
-The store is trusted storage, with the same boundary as session state: a stored part holds record, summary and note text that a resumed pass sends to the model, and the package does not authenticate it, just as it does not authenticate a saved view in session state. Keep it where only the host writes. A host implements `CompactedViewStore` (`read`, `write`, `delete` by `ViewKey(conversation, agent, part)`), and every `write` and `delete` names the version (`etag`) it expects, so a stale writer gets `ViewWriteConflict` instead of overwriting or removing a newer view. `InMemoryViewStore` is a process-local reference implementation. Each part records the stored messages it covers by content digest and the configuration that produced it, and reports why it no longer fits: `config`, `layout` (malformed), `range`, `digest` (a covered message's contents changed) or `identity` (the same contents under another id, role, author, flags or links). A part of another format version is refused when it is read.
+The store is trusted storage, with the same boundary as session state: a stored part holds record, summary and note text that a resumed pass sends to the model, and the package does not authenticate it, just as it does not authenticate a saved view in session state. Keep it where only the host writes. A host implements `CompactedViewStore` (`read`, `write`, `delete` by `ViewKey(conversation, agent, part)`), and every `write` and `delete` names the version (`etag`) it expects, so a stale writer gets `ViewWriteConflict` instead of overwriting or removing a newer view. `InMemoryViewStore` is a process-local reference implementation, and two stores are ready to use (see below). Each part records the stored messages it covers by content digest and the configuration that produced it, and reports why it no longer fits: `config`, `layout` (malformed), `range`, `digest` (a covered message's contents changed) or `identity` (the same contents under another id, role, author, flags or links). A part of another format version is refused when it is read.
+
+#### Ready-made stores
+
+`FileViewStore(root)` keeps each part in a file under `root` and versions it by a digest of its bytes; a write replaces the file atomically. Its compare-and-replace lock is held within one process, so use it for one process or local runs. `BlobViewStore(container)` keeps each part in an Azure Blob Storage container, given as an async `azure.storage.blob.aio.ContainerClient`, and versions it by the blob's ETag, so any number of processes can share it. It needs the `azure-blob` extra (`pip install "maf-compaction[azure-blob]"`). A container that does not exist is raised, not read as a store holding no views.
+
+```python
+from azure.identity.aio import DefaultAzureCredential
+from azure.storage.blob.aio import ContainerClient
+from maf_compaction import BlobViewStore, SessionCompactionRegistry
+
+container = ContainerClient(account_url, "agent-state", credential=DefaultAzureCredential())
+registry = SessionCompactionRegistry(build_compaction, view_store=BlobViewStore(container))
+```
+
+Both stores lay a part out at `{prefix}/{conversation}/{agent}/{part}.json`, with `prefix` defaulting to `compaction-views`. `view_name(key)` returns that name. Each segment is percent-quoted with dots included, so no id leaves the store's root, and a segment too long for a file or blob name keeps its quoted start and ends with a digest of the whole id. A stored part holds conversation text, so delete it with the conversation: `purge_conversation(conversation)` removes every agent's parts of one conversation, whatever their versions.
 
 ## Per-call request budgets and chunked summaries
 
