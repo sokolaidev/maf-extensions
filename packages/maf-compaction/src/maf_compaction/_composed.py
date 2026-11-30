@@ -2539,6 +2539,26 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             "digest": _layout_digest(self.session_state(), joined),
         }
 
+    async def compact_stored(self, messages: list[Message]) -> tuple[bool, bool]:
+        """Compact stored history as calling the strategy does, keeping a view of what it left.
+
+        Returns whether the list changed, and whether the pass now carries the list it left as
+        the view. It does when it moved the decisions a persisted view is bound to: the view the
+        last per-call pass carried no longer fits them, and the next turn would decline it
+        (#3067). The list this pass leaves is what the host stores and hands the next turn.
+        """
+        handed = await off_loop(Handed.take, messages)
+        bound = await off_loop(self._bound_decisions)
+        changed = await self(messages)
+        if await off_loop(self._bound_decisions) == bound:
+            return changed, False
+        self._carried = await off_loop(CarriedView, handed, messages)
+        self._saved_view = None
+        return changed, True
+
+    def _bound_decisions(self) -> str:
+        return json_digest(_view_decisions(self.session_state()))
+
     def take_saved_view(self) -> dict[str, Any] | None:
         """Release the kept list and return its portable layout when it can be represented."""
         carried, self._carried = self._carried, None

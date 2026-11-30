@@ -13,10 +13,12 @@ import pytest
 from agent_framework import AgentSession, Content, Message
 from agent_framework._compaction import apply_compaction, project_included_messages
 from test_call_carryover import _answer, _budget, _Composed, _Rebuilding, _registry, _transcript
+from test_record_budget import TOKENIZER
 
 from maf_compaction import (
     CompactionBudgetExceeded,
     InMemoryViewStore,
+    SessionCompactionProvider,
     ViewKey,
     ViewPart,
     handed_form,
@@ -638,6 +640,45 @@ async def test_a_turn_resumes_a_view_whose_run_produced_messages_the_host_stores
         await _run_pass(_registry(budget, [], view_store=store), session, replayed)
 
     assert _modes(caplog)[0].startswith("persisted view"), _modes(caplog)
+
+
+@pytest.mark.parametrize(("result_size", "moves"), [(400, False), (20_000, True)])
+async def test_a_stored_history_pass_that_moves_the_decisions_writes_the_view_again(
+    caplog: pytest.LogCaptureFixture, result_size: int, moves: bool
+) -> None:
+    """#3067: the stored-history pass decides on what the run produced, after its last per-call
+    write. The next turn declined that write as bound to other decisions."""
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = _CountingStore()
+    session = AgentSession(session_id="stored")
+    first = _registry(budget, [], view_store=store)
+    in_run = copy.deepcopy(transcript)
+    await _run_pass(first, session, in_run)
+    pair = _call_pair("calls_run1", "{}", "af-call-1", size=result_size)
+    await _run_pass(first, session, [*in_run, *pair])
+    stored = [
+        *copy.deepcopy(transcript),
+        *copy.deepcopy(pair),
+        Message("assistant", ["Done."], message_id="answer1"),
+    ]
+    session.state["in_memory"] = {"messages": stored}
+    written = sum(store.writes.values())
+    provider = SessionCompactionProvider(first, tokenizer=TOKENIZER, before=False)
+    await provider.after_run(agent=None, session=session, context=None, state={})
+    assert (sum(store.writes.values()) > written) is moves
+
+    def next_turn() -> list[Message]:
+        return [*copy.deepcopy(stored), Message("user", ["Next."], message_id="question-next")]
+
+    rebuilt = AgentSession(session_id="rebuilt")
+    rebuilt.state.update(copy.deepcopy(session.state))
+    expected = await _pass(_registry(budget, []), rebuilt, next_turn())
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        sent = await _pass(_registry(budget, [], view_store=store), session, next_turn())
+
+    assert _modes(caplog) == ["persisted view restored"]
+    assert sent == expected
 
 
 async def test_the_turns_handed_count_goes_with_a_released_view_and_an_invalidation() -> None:
