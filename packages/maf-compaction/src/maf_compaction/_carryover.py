@@ -444,7 +444,8 @@ def apply_view(
     """Commit a matched prefix, respecting this call's attribution, token counts and tail IDs."""
     excluded = {index for kept, _, index in paired if kept.additional_properties.get(EXCLUDED_KEY)}
     excluded.update(omitted)
-    if (unfit := _removals_unfit(view, current.messages, excluded)) is not None:
+    unfit = _removals_unfit(view, current.messages, excluded, messages[tail_start:])
+    if unfit is not None:
         # Only this check knows why; the caller sees only that nothing resumed.
         logger.debug("Compaction view does not fit this call's history: %s.", unfit)
         return None
@@ -504,10 +505,21 @@ def _positions(indices: Iterable[int]) -> str:
     return ", ".join(str(first) if first == last else f"{first}-{last}" for first, last in runs)
 
 
-def _removals_unfit(view: list[Message], messages: list[Message], excluded: set[int]) -> str | None:
+def _removals_unfit(
+    view: list[Message],
+    messages: list[Message],
+    excluded: set[int],
+    tail: Sequence[Message] = (),
+) -> str | None:
     """Why whole-group exclusions or their notes do not fit the history this call received.
 
     None when they fit. The reason names positions and group kinds only.
+
+    Args:
+        view: The kept view.
+        messages: The list this call was handed.
+        excluded: Positions in ``messages`` the view leaves out.
+        tail: What this call adds after the view.
     """
     notes = [message for message in view if _is_marker(message)]
     if not excluded and not notes:
@@ -516,7 +528,10 @@ def _removals_unfit(view: list[Message], messages: list[Message], excluded: set[
     history = [message if message.message_id else copy(message) for message in messages]
     groups = group_messages(history)
     blocked = removal_blocks(history, groups)
-    by_id = {group["group_id"]: group for group in groups}
+    # A note is read off its neighbours in the list it was written into. The view still holds
+    # the records and notes the loaded history may lack, so notes are checked as the call sends.
+    sent = [message if message.message_id else copy(message) for message in [*view, *tail]]
+    by_id = {group["group_id"]: group for group in group_messages(sent)}
     for group in groups:
         start, end = group["start_index"], group["end_index"]
         members = range(start, end + 1)
@@ -544,11 +559,11 @@ def _removals_unfit(view: list[Message], messages: list[Message], excluded: set[
             if previous_end is not None and start <= previous_end:
                 return f"a note's groups overlap at message {start}"
             previous_end = end
-            text = AnchoredCompactionStrategy._note_for(history, group)  # pyright: ignore[reportPrivateUsage]
+            text = AnchoredCompactionStrategy._note_for(sent, group)  # pyright: ignore[reportPrivateUsage]
             if text is None:
                 return f"a note stands for messages {start}-{end}, which no note describes"
             texts.append(text)
-            source_ids.extend(m.message_id for m in history[start : end + 1])
+            source_ids.extend(m.message_id for m in sent[start : end + 1])
         if links[SUMMARY_OF_MESSAGE_IDS_KEY] != source_ids:
             return "a note's source ids differ from this call's messages"
         if note.text != shed_note_text(texts, len(group_ids)):
