@@ -121,6 +121,7 @@ jobs:
       attention: ${{ steps.finish.outputs.attention }}
       historical_warnings: ${{ steps.finish.outputs.historical_warnings }}
       notification: ${{ steps.finish.outputs.notification }}
+      evidence_attempt: ${{ steps.finish.outputs.evidence_attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -150,7 +151,9 @@ jobs:
         id: finish
         env:
           CONTAINER_RELEASE_TOKEN: ${{ steps.release-token.outputs.token }}
-        run: uv run --locked python scripts/container_release_monitor.py finish --directory "$RUNNER_TEMP/monitor"
+        run: |
+          uv run --locked python scripts/container_release_monitor.py finish --directory "$RUNNER_TEMP/monitor"
+          echo "evidence_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: monitor-diagnostics-${{ github.run_attempt }}
@@ -250,6 +253,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           WORKFLOW: ${{ matrix.workflow }}
+          MONITOR_EVIDENCE_ATTEMPT: ${{ needs.finish.outputs.evidence_attempt }}
           IMAGE_REMEDIATION_ENABLED: ${{ vars.IMAGE_REMEDIATION_ENABLED }}
           PLATFORM_IMAGE_REMEDIATION_ENABLED: ${{ vars.PLATFORM_IMAGE_REMEDIATION_ENABLED }}
         run: python3 scripts/dispatch_image_remediation.py dispatch "$WORKFLOW"
@@ -274,6 +278,6 @@ jobs:
           python3 scripts/report_workflow_failure.py
           --marker '<!-- image-remediation-dispatch-failure-tracker -->'
           --title 'Image remediation could not start'
-          --reproduce 'Inspect the failed Dispatch remediation job and retry that job. Confirm a new run appears for the named workflow on main.'
+          --reproduce 'Inspect the failed Dispatch remediation job, then rerun all monitor jobs or dispatch a new container-image-monitor.yml run from main. Retrying only the dispatch job cannot regenerate matching monitor evidence. Confirm new remediation runs appear after the complete monitor attempt.'
           --expected 'Each enabled remediation workflow starts after complete monitoring evidence is delivered, including when the monitor gate reports vulnerabilities.'
           --packages maf-sandbox

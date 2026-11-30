@@ -18,7 +18,7 @@ WORKFLOWS = {
 
 
 def dispatch(workflow: str) -> None:
-    """Dispatch one trusted-main worker; let failed requests fail its retryable job."""
+    """Dispatch one trusted-main worker only after this attempt delivered evidence."""
     if (
         os.environ.get("GITHUB_REPOSITORY") != REPOSITORY
         or os.environ.get("GITHUB_REF") != "refs/heads/main"
@@ -30,6 +30,15 @@ def dispatch(workflow: str) -> None:
     run_id = os.environ["GITHUB_RUN_ID"]
     if not re.fullmatch(r"[1-9][0-9]*", run_id):
         raise ValueError("Invalid triggering monitor run ID")
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
+    if (
+        not re.fullmatch(r"[1-9][0-9]*", attempt)
+        or os.environ.get("MONITOR_EVIDENCE_ATTEMPT") != attempt
+    ):
+        raise ValueError(
+            "Monitor evidence belongs to another attempt; rerun all monitor jobs "
+            "or dispatch a new monitor run"
+        )
     command = [
         "gh",
         "workflow",

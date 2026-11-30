@@ -1,4 +1,4 @@
-"""Monitor dispatches are explicit, independently retryable, and security-authorized."""
+"""Monitor dispatches require current-attempt evidence and security authorization."""
 
 from __future__ import annotations
 
@@ -22,6 +22,8 @@ ENV = {
     "GITHUB_REPOSITORY": dispatch.REPOSITORY,
     "GITHUB_REF": "refs/heads/main",
     "GITHUB_RUN_ID": "123",
+    "GITHUB_RUN_ATTEMPT": "1",
+    "MONITOR_EVIDENCE_ATTEMPT": "1",
     "IMAGE_REMEDIATION_ENABLED": "true",
     "PLATFORM_IMAGE_REMEDIATION_ENABLED": "true",
 }
@@ -97,6 +99,55 @@ class RemediationDispatchTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "trusted main"):
                         dispatch.dispatch("platform-image-remediation.yml")
                 run.assert_not_called()
+
+    def test_partial_rerun_refuses_dispatch_before_contacting_github(self):
+        for evidence_attempt in ("1", "", "invalid"):
+            for workflow in dispatch.WORKFLOWS:
+                with (
+                    self.subTest(evidence_attempt=evidence_attempt, workflow=workflow),
+                    patch.dict(
+                        os.environ,
+                        ENV
+                        | {
+                            "GITHUB_RUN_ATTEMPT": "2",
+                            "MONITOR_EVIDENCE_ATTEMPT": evidence_attempt,
+                        },
+                        clear=True,
+                    ),
+                    patch.object(dispatch.subprocess, "run") as run,
+                ):
+                    with self.assertRaisesRegex(ValueError, "rerun all monitor jobs"):
+                        dispatch.dispatch(workflow)
+                run.assert_not_called()
+
+    def test_full_rerun_dispatches_after_regenerating_evidence(self):
+        for workflow in dispatch.WORKFLOWS:
+            with (
+                self.subTest(workflow=workflow),
+                patch.dict(
+                    os.environ,
+                    ENV | {"GITHUB_RUN_ATTEMPT": "2", "MONITOR_EVIDENCE_ATTEMPT": "2"},
+                    clear=True,
+                ),
+                patch.object(dispatch.subprocess, "run") as run,
+            ):
+                dispatch.dispatch(workflow)
+            run.assert_called_once()
+
+    def test_missing_or_invalid_current_attempt_refuses_dispatch(self):
+        for attempt in ("", "0", "invalid"):
+            with (
+                self.subTest(attempt=attempt),
+                patch.dict(
+                    os.environ,
+                    ENV | {"GITHUB_RUN_ATTEMPT": attempt, "MONITOR_EVIDENCE_ATTEMPT": attempt},
+                    clear=True,
+                ),
+                patch.object(dispatch.subprocess, "run") as run,
+            ):
+                with self.assertRaisesRegex(ValueError, "rerun all monitor jobs"):
+                    dispatch.dispatch("platform-image-remediation.yml")
+            run.assert_not_called()
 
     def test_api_failure_is_not_reported_as_success(self):
         with (

@@ -66,8 +66,19 @@ def test_monitor_dispatches_workers_after_healthy_or_vulnerability_only_results(
         job["steps"][-1]["run"]
         == 'python3 scripts/dispatch_image_remediation.py dispatch "$WORKFLOW"'
     )
+    finish = monitor["jobs"]["finish"]
+    assert finish["outputs"]["evidence_attempt"] == "${{ steps.finish.outputs.evidence_attempt }}"
+    delivery = next(step for step in finish["steps"] if step.get("id") == "finish")
+    commands = delivery["run"].splitlines()
+    assert "container_release_monitor.py finish" in commands[0]
+    assert commands[1] == 'echo "evidence_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"'
+    assert job["steps"][-1]["env"]["MONITOR_EVIDENCE_ATTEMPT"] == (
+        "${{ needs.finish.outputs.evidence_attempt }}"
+    )
     failure = monitor["jobs"]["report-remediation-failure"]
     assert failure["needs"] == "remediate"
+    assert "rerun all monitor jobs" in failure["steps"][-1]["run"]
+    assert "retry that job" not in failure["steps"][-1]["run"]
     assert failure["if"] == "always() && needs.remediate.result == 'failure'"
     assert (
         "--marker '<!-- image-remediation-dispatch-failure-tracker -->'"
