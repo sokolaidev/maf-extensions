@@ -15,7 +15,7 @@ from test_persisted_view_passes import _compactor, _pass
 from test_record_budget import _strategy, _Summarizer
 
 from maf_compaction import CompactionBudgetExceeded, InMemoryViewStore
-from maf_compaction._composed import SavedLayoutOutcome, ViewReleaseReason
+from maf_compaction._composed import SavedLayoutOutcome, ViewReleaseReason, log_view_release
 
 pytestmark = pytest.mark.anyio
 
@@ -263,7 +263,7 @@ async def test_the_carried_view_cap_logs_each_view_it_lets_go_and_whose_it_was(
     assert _released(debug) == []
     await _registry_pass(registry, AgentSession())
 
-    assert _released(debug) == [f"{ViewReleaseReason.OVER_CAP.value}; session={older.session_id}"]
+    assert _released(debug) == [f"{ViewReleaseReason.OVER_CAP.value}; session={older.session_id!r}"]
 
 
 async def test_an_evicted_stack_logs_the_view_it_carried_and_whose_it_was(
@@ -279,7 +279,19 @@ async def test_an_evicted_stack_logs_the_view_it_carried_and_whose_it_was(
     assert _released(debug) == []
     await _registry_pass(registry, AgentSession())
 
-    assert _released(debug) == [f"{ViewReleaseReason.EVICTED.value}; session={evicted.session_id}"]
+    assert _released(debug) == [
+        f"{ViewReleaseReason.EVICTED.value}; session={evicted.session_id!r}"
+    ]
+
+
+def test_a_session_id_cannot_end_the_release_line(debug: pytest.LogCaptureFixture) -> None:
+    forged = "abc" + chr(10) + "Compaction released the carried view: forged."
+
+    log_view_release(ViewReleaseReason.EVICTED, session_id=forged)
+
+    [line] = _messages(debug)
+    assert chr(10) not in line
+    assert line.endswith(f"; session={forged!r}.")
 
 
 @pytest.mark.parametrize("held", [True, False])

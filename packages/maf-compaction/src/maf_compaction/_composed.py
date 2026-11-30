@@ -221,15 +221,17 @@ def log_view_release(
 ) -> None:
     """Log at DEBUG on the carryover logger, which every carried-view line shares.
 
-    Only the two enums are accepted, so a caller cannot write arbitrary text to the log.
+    Only the two enums are accepted as text, so a caller cannot write arbitrary text to the log.
     ``session_id`` names the session whose view is released when that is not the session whose
-    phase is running, as when the registry evicts or caps another session's view.
+    phase is running, as when the registry evicts or caps another session's view. It is a host's
+    string, so it is logged as its ``repr``: quoted, with line breaks and other control
+    characters escaped, so it cannot end the line or forge another.
     """
     details = [reason.value]
     if outcome is not None:
         details.append(outcome.value)
     if session_id is not None:
-        details.append(f"session={session_id}")
+        details.append(f"session={session_id!r}")
     _carryover_logger.debug("Compaction released the carried view: %s.", "; ".join(details))
 
 
