@@ -3,7 +3,7 @@ name: Container image monitor
 on:
   workflow_dispatch:
   workflow_run:
-    workflows: [1-Container image release, Container image storage recovery]
+    workflows: [Daily image schedule, 1-Container image release, Container image storage recovery]
     types: [completed]
     branches: [main]
 
@@ -21,7 +21,15 @@ env:
 
 jobs:
   begin:
-    if: github.repository == 'sokolaidev/maf-extensions' && github.ref == 'refs/heads/main' && vars.CONTAINER_IMAGE_MONITOR_ENABLED == 'true'
+    if: >-
+      github.repository == 'sokolaidev/maf-extensions' && github.ref == 'refs/heads/main' &&
+      vars.CONTAINER_IMAGE_MONITOR_ENABLED == 'true' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.head_repository.full_name == github.repository &&
+        (github.event.workflow_run.path == '.github/workflows/container-image-release.yml' ||
+         github.event.workflow_run.path == '.github/workflows/container-image-recover.yml' ||
+         (github.event.workflow_run.path == '.github/workflows/daily-image-schedule.yml' &&
+          github.event.workflow_run.event == 'schedule'))))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
