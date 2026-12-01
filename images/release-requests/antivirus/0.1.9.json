@@ -1,0 +1,59 @@
+{
+  "bicepRoute": "upstream",
+  "fixes": [
+    {
+      "component": "libcrypto3",
+      "id": "CVE-2026-107493",
+      "severity": "High"
+    },
+    {
+      "component": "libssl3",
+      "id": "CVE-2026-107493",
+      "severity": "High"
+    },
+    {
+      "component": "libcrypto3",
+      "id": "CVE-2026-107494",
+      "severity": "High"
+    },
+    {
+      "component": "libssl3",
+      "id": "CVE-2026-107494",
+      "severity": "High"
+    },
+    {
+      "component": "libcrypto3",
+      "id": "CVE-2026-121482",
+      "severity": "High"
+    },
+    {
+      "component": "libssl3",
+      "id": "CVE-2026-121482",
+      "severity": "High"
+    },
+    {
+      "component": "libcrypto3",
+      "id": "CVE-2026-124709",
+      "severity": "High"
+    },
+    {
+      "component": "libssl3",
+      "id": "CVE-2026-124709",
+      "severity": "High"
+    },
+    {
+      "component": "libcrypto3",
+      "id": "CVE-2026-84786",
+      "severity": "High"
+    },
+    {
+      "component": "libssl3",
+      "id": "CVE-2026-84786",
+      "severity": "High"
+    }
+  ],
+  "profile": "antivirus",
+  "publishedDigest": "sha256:b7c4b17efc43810be06e94f2e9d47b5049192d3b180a264c861309a3aa7bda3e",
+  "publishedVersion": "0.1.9",
+  "version": "0.1.10"
+}
