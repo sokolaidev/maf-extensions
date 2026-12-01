@@ -137,8 +137,10 @@ async def test_a_view_bound_to_other_decisions_is_not_offered(
 
     refused = [r.getMessage() for r in caplog.records if "bound to other" in r.getMessage()]
     assert refused == [
-        "Compaction persisted view not offered: it is bound to other decisions or settings "
-        "(decisions: shed_ids)."
+        (
+            "Compaction persisted view not offered: it is bound to other decisions or settings "
+            "(decisions: shed_ids)."
+        )
     ], refused
     assert _modes(caplog)[0].startswith("full")
 
@@ -269,8 +271,10 @@ async def test_a_view_written_under_other_settings_is_not_offered(
 
     refused = [r.getMessage() for r in caplog.records if "bound to other" in r.getMessage()]
     assert refused == [
-        "Compaction persisted view not offered: it is bound to other decisions or settings "
-        "(settings)."
+        (
+            "Compaction persisted view not offered: it is bound to other decisions or settings "
+            "(settings)."
+        )
     ], refused
 
 
@@ -1537,17 +1541,25 @@ async def test_each_turn_logs_one_info_line_of_how_it_began_and_what_it_wrote(
     lines = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
     turns = [line for line in lines if line.startswith("Compaction persisted view turn:")]
     assert turns == [
-        "Compaction persisted view turn: start=not offered, written=1, skipped=1 "
-        f"({ViewWriteSkip.TURN_UNMAPPED.value}: 1), conflicts=0, unobserved=0.",
-        "Compaction persisted view turn: start=not offered, written=1, skipped=0, "
-        "conflicts=0, unobserved=0.",
-        "Compaction persisted view turn: start=restored from the store, written=1, skipped=0, "
-        "conflicts=0, unobserved=0.",
+        (
+            "Compaction persisted view turn: start=not offered, written=1, skipped=1 "
+            f"({ViewWriteSkip.TURN_UNMAPPED.value}: 1), conflicts=0, unobserved=0."
+        ),
+        (
+            "Compaction persisted view turn: start=not offered, written=1, skipped=0, "
+            "conflicts=0, unobserved=0."
+        ),
+        (
+            "Compaction persisted view turn: start=restored from the store, written=1, "
+            "skipped=0, conflicts=0, unobserved=0."
+        ),
     ], turns
     refused = [line for line in lines if "bound to other" in line]
     assert refused == [
-        "Compaction persisted view not offered: it is bound to other decisions or settings "
-        "(decisions: kept_records, record_order, shed_ids)."
+        (
+            "Compaction persisted view not offered: it is bound to other decisions or settings "
+            "(decisions: kept_records, record_order, shed_ids)."
+        )
     ], refused
     assert "trend" not in registry._view_turns
 
