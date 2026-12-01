@@ -241,7 +241,7 @@ Forced recall responses are checked against the next request's sending budget be
 | The benchmark that produced the measurements | Implemented | [maf-cachebench](../../packages/maf-cachebench/README.md) |
 | Separating the three user-summary modes by measurement | Not started | untracked |
 | Summarising each tool result individually rather than all in one record | Not started | untracked |
-| Superseded resource reads and write arguments shortened from host tool specs, latched in the composition once over its trigger | Implemented | [#3031](https://github.com/sokolaidev/maf-extensions/issues/3031) |
+| Superseded resource reads and write arguments shortened from host tool specs, latched in the composition once over its trigger | Implemented | [#3031](https://github.com/sokolaidev/maf-extensions/issues/3031) (closed) by [#3037](https://github.com/sokolaidev/maf-extensions/pull/3037) (merged) |
 | Private-API dependency re-read on every core minor | Ongoing | [release-compatibility.md](../release-compatibility.md) |
 | Optional user-summary timeouts and consecutive-failure cooldowns | Implemented | [#1958](https://github.com/sokolaidev/maf-extensions/issues/1958) (closed) by [#1984](https://github.com/sokolaidev/maf-extensions/pull/1984) (merged) |
 | User-summary cooldowns retained across replica changes, restarts and stack-cache eviction | Implemented | [#2009](https://github.com/sokolaidev/maf-extensions/issues/2009) (closed) by [#2012](https://github.com/sokolaidev/maf-extensions/pull/2012) (merged) |
