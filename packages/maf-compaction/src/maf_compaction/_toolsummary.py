@@ -349,6 +349,14 @@ DEFAULT_RECORD_TARGET_TOKENS: Final[int] = 2_000
 #: record worse and gives it less time to pay for itself.
 DEFAULT_TRIGGER_FRACTION: Final[float] = 0.6
 
+#: Share of the sending budget the unrecorded tool groups after the newest record must hold
+#: before a record is asked for on a prompt that is already over that budget. Below it, what a
+#: record could release is too little to bring the prompt back, and the over-budget rule (no ask
+#: on a full prompt) stands. Measured: results of 10-30k tokens arriving one per call on a
+#: conversation whose records filled half the budget pushed every call over it, so no record was
+#: asked for, and each result was shed unrecorded when it left the fallback's anchored tail.
+DEFAULT_PENDING_RECORD_SHARE: Final[float] = 0.1
+
 #: Fraction of the ceiling at which the strategy stops waiting for a record and compacts
 #: without one.
 #:
@@ -1656,6 +1664,35 @@ def _droppable_groups_after(messages: list[Message], record_index: int | None) -
             continue
         count += 1
     return count
+
+
+def _releasable_tokens(messages: list[Message], record_index: int | None) -> int:
+    """Count the included tokens a record covering every pending tool group would release.
+
+    The groups are the ones :func:`_droppable_groups_after` counts: non-recall tool-call groups
+    after the newest record. A group something other than this strategy's own hold protects is
+    left out, since a record covering it would not let ``_drop_before`` remove it.
+
+    Args:
+        messages: The conversation, grouped and token-annotated.
+        record_index: Index of the newest record, or None when there is none.
+
+    Returns:
+        The included tokens of those groups.
+    """
+    boundary = -1 if record_index is None else record_index
+    total = 0
+    recalls = _recall_results(messages)
+    for group in group_messages(messages):
+        if group.get("kind") != "tool_call" or group["start_index"] <= boundary:
+            continue
+        if _is_recall_group(messages, group, recall_results=recalls):
+            continue
+        members = messages[group["start_index"] : group["end_index"] + 1]
+        if _claimed_elsewhere(members):
+            continue
+        total += included_token_count(members)
+    return total
 
 
 def _recall_triggered(
@@ -3308,6 +3345,14 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             With every tool on offer the model may answer with another tool instead; the
             prompted mode's two-ignored-asks rule bounds that. Takes precedence over
             ``supports_tool_choice``.
+        pending_record_share: On a prompt already over the sending budget, ask for a record
+            when the unrecorded tool groups after the newest record hold at least this share
+            of the budget and the rest of the prompt, plus ``record_max_tokens``, fits without
+            them. The size and group triggers stay off on a full prompt, since a record there
+            is only an addition; this is the case where it is not. The record lets the
+            strategy drop the groups it covers, and a group that leaves the fallback's anchored
+            tail unrecorded is shed whole, values and all. Defaults to
+            :data:`DEFAULT_PENDING_RECORD_SHARE`; ``None`` restores "no ask on a full prompt".
         max_groups_before_record: How many tool-call groups one record may be asked to cover
             before another is forced. ``None`` switches only this bound off; the size trigger
             and ``reforce`` still apply. It is a second trigger beside
@@ -3362,6 +3407,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         forced_call_timeout_seconds: float | None = None,
         supports_tool_choice: bool = True,
         preserve_prompt_cache: bool = False,
+        pending_record_share: float | None = DEFAULT_PENDING_RECORD_SHARE,
     ) -> None:
         """Validate and store the configuration.
 
@@ -3370,6 +3416,8 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         """
         if max_input_tokens <= 0:
             raise ValueError("max_input_tokens must be positive.")
+        if pending_record_share is not None and not 0.0 < pending_record_share <= 1.0:
+            raise ValueError("pending_record_share must be in (0.0, 1.0], or None to turn it off.")
         if not 0.0 < trigger_fraction <= 1.0:
             raise ValueError("trigger_fraction must be in (0.0, 1.0].")
         if record_max_tokens is not None and record_max_tokens <= 0:
@@ -3394,6 +3442,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         self.forced_call_timeout_seconds = forced_call_timeout_seconds
         self.supports_tool_choice = supports_tool_choice
         self.preserve_prompt_cache = preserve_prompt_cache
+        self.pending_record_share = pending_record_share
         self._feedback = ""
         self.arm = arm
         self.disarm = disarm
@@ -3853,9 +3902,14 @@ class ToolResultRecallMiddleware(ChatMiddleware):
                 raise _RecallPromptFull from None
             finally:
                 context.options = forced_options
-            if additions and included_token_count(projected) <= budget:
-                return
+            # Over the budget, credit what the record lets the strategy drop: the ask was made
+            # for exactly that (see ``pending_record_share``). Under it, nothing changes.
+            relief = 0
             if included_token_count(history) >= budget:
+                relief = self._pending_relief(history, find_record_index(history), budget)
+            if additions and included_token_count(projected) - relief <= budget:
+                return
+            if included_token_count(history) - relief >= budget:
                 raise _RecallPromptFull
             if additions:
                 raise _RecallTooLarge
@@ -4120,6 +4174,12 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         since its last record is *settled* -- there is nothing a second record could carry that
         the first does not -- and must be left alone until the agent does more tool work.
 
+        **A prompt already over the sending budget asks for nothing, with one exception.** A
+        record there is only an addition when the records themselves fill the budget, which is
+        what the rule exists for. When the pending groups are what push the prompt over, a
+        record covering them is what brings it back, so :meth:`_pending_relief` asks for one;
+        see ``pending_record_share``.
+
         Args:
             messages: The loaded conversation, already grouped and token-annotated.
             record_index: Index of the newest record, or None when there is none.
@@ -4130,6 +4190,8 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         if self.recall_disabled:
             return False
         if max_input_tokens is not None and included_token_count(messages) >= max_input_tokens:
+            if self._pending_relief(messages, record_index, max_input_tokens):
+                return True
             if self._defer_reforce is not None:
                 self._defer_reforce(False)
             return False
@@ -4137,6 +4199,32 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             self._reforce_next = True
             return True
         return self._trigger_due(messages, record_index, max_input_tokens=max_input_tokens)
+
+    def _pending_relief(
+        self, messages: list[Message], record_index: int | None, budget: int
+    ) -> int:
+        """Return the tokens a record would release from an over-budget prompt, or 0.
+
+        Nonzero only when ``pending_record_share`` is set, the unrecorded tool groups after the
+        newest record hold at least that share of ``budget``, and the rest of the prompt plus
+        ``record_max_tokens`` fits ``budget`` without them. Otherwise the prompt is over for
+        another reason -- records, or something a host preserved -- and a record cannot help.
+
+        Args:
+            messages: The conversation, grouped and token-annotated.
+            record_index: Index of the newest record, or None when there is none.
+            budget: The sending budget the prompt is measured against.
+
+        Returns:
+            The included tokens of those groups, or 0 when no record should be asked for.
+        """
+        if self.pending_record_share is None or budget <= 0:
+            return 0
+        releasable = _releasable_tokens(messages, record_index)
+        if releasable < self.pending_record_share * budget:
+            return 0
+        rest = included_token_count(messages) - releasable
+        return releasable if rest + (self.record_max_tokens or 0) < budget else 0
 
     def _trigger_due(
         self,
