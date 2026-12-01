@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Final, Protocol, cast
+from typing import Any, Final, Literal, Protocol, cast
 
 from agent_framework import Message
 from agent_framework._compaction import GROUP_ANNOTATION_KEY, SUMMARY_OF_MESSAGE_IDS_KEY
@@ -49,13 +49,23 @@ class MisfitReason(StrEnum):
     LAYOUT = "layout"
 
 
+class ViewInvalidationReason(StrEnum):
+    """Host events that require a fresh view of the stored history."""
+
+    HOST = "host"
+    BRANCH = "branch"
+    ROLLBACK = "rollback"
+    DELETION = "deletion"
+    RELABEL = "relabel"
+
+
 @dataclass(frozen=True)
 class ViewKey:
-    """Where one part of one agent's view of one conversation is stored."""
+    """Where a layout part or its host-invalidation record is stored."""
 
     conversation: str
     agent: str
-    part: ViewPart
+    part: ViewPart | Literal["invalidation"]
 
 
 @dataclass(frozen=True)
@@ -235,7 +245,8 @@ class PersistedViewPart:
             )
         except (KeyError, TypeError, ValueError):
             return None
-        if _parse_layout(part.layout) is None:
+        parsed = _parse_layout(part.layout)
+        if parsed is None or part.end - part.start != len(parsed[0]):
             return None
         return part if 0 <= part.start <= part.end else None
 
@@ -435,6 +446,7 @@ __all__ = [
     "MisfitReason",
     "PersistedViewPart",
     "StoredView",
+    "ViewInvalidationReason",
     "ViewKey",
     "ViewPart",
     "ViewWriteConflict",

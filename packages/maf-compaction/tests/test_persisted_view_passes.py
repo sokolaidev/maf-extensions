@@ -36,7 +36,7 @@ _LOGGER = "maf_compaction"
 class _CountingStore(InMemoryViewStore):
     def __init__(self) -> None:
         super().__init__()
-        self.writes: Counter[ViewPart] = Counter()
+        self.writes: Counter[str] = Counter()
 
     async def write(self, key: ViewKey, data: dict[str, Any], *, etag: str | None) -> str:
         self.writes[key.part] += 1
@@ -51,7 +51,9 @@ async def _pass(registry: Any, session: AgentSession, messages: list[Message]) -
             strategy = cast(_Composed, stack.strategy)
             await registry._load_view(session.session_id, strategy)
             try:
-                return await strategy.compact_before(messages, options={})
+                return await strategy.compact_before(
+                    messages, options={}, persisted=registry.view_store is not None
+                )
             except CompactionBudgetExceeded:
                 return True
             finally:
@@ -100,6 +102,125 @@ async def test_another_process_resumes_from_the_stored_view_and_sends_the_same(
 
     assert sent == expected
     assert _modes(caplog) == ["persisted view restored"]
+
+
+def _outcome(caplog: pytest.LogCaptureFixture) -> str:
+    (line,) = [
+        r.getMessage() for r in caplog.records if r.getMessage().startswith("Compaction pass:")
+    ]
+    return line.rsplit(". ", 1)[-1]
+
+
+@pytest.mark.parametrize("event", ["branch", "rollback", "deletion", "relabel"])
+@pytest.mark.parametrize("same_conversation", [False, True])
+async def test_host_event_is_visible_to_a_warm_registry_before_it_uses_the_view(
+    event: str, same_conversation: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    raw = _transcript(14, 10, 6)
+    budget = _budget(raw, 0.6)
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="watched")
+    owner = _registry(budget, [], view_store=store)
+    elsewhere = _registry(budget, [], view_store=store)
+    await _pass(owner, session, copy.deepcopy(raw))
+    expected = await _pass(_registry(budget, []), copy.deepcopy(session), copy.deepcopy(raw))
+    await elsewhere.invalidate_view("watched" if same_conversation else "other", reason=event)
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        sent = await _pass(owner, session, copy.deepcopy(raw))
+    assert _outcome(caplog) == (f"rebuild reason={event}" if same_conversation else "incremental")
+    assert sent == expected
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _pass(_registry(budget, [], view_store=store), session, copy.deepcopy(raw))
+    assert _outcome(caplog) == "incremental"
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("change", ["prompt", "settings", "unrelated"])
+async def test_only_view_settings_invalidate_a_warm_or_stored_view(
+    warm: bool, change: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    raw = _transcript(14, 10, 6)
+    budget = _budget(raw, 0.6)
+    session = AgentSession(session_id="settings")
+    store = InMemoryViewStore()
+    writer = _registry(budget, [], view_store=store)
+    await _pass(writer, session, copy.deepcopy(raw))
+    reader = writer if warm else _registry(budget, [], view_store=store)
+    reference = _registry(budget, [])
+    replay = copy.deepcopy(session)
+    for registry, target in ((reader, session), (reference, replay)):
+        with registry.activate(target) as stack:
+            strategy = cast(_Composed, stack.strategy)
+            if change == "prompt":
+                strategy.user_turns.prompt += " Use bullet points."
+            elif change == "settings":
+                strategy.tool_results.fallback.keep_tail_groups += 1
+            else:
+                target.state["unrelated"] = "host bookkeeping"
+    expected = await _pass(reference, replay, copy.deepcopy(raw))
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        sent = await _pass(reader, session, copy.deepcopy(raw))
+    assert _outcome(caplog) == (
+        "incremental" if change == "unrelated" else "rebuild reason=settings"
+    )
+    assert sent == expected
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("change", ["append", "edit", "delete", "relabel"])
+async def test_only_append_only_history_can_resume_the_covered_tail(
+    warm: bool, change: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    raw = _transcript(14, 10, 6)
+    raw.extend(Message("assistant", [f"Tail {i}"], message_id=f"tail-{i}") for i in range(3))
+    budget = _budget(raw, 0.6)
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="tail")
+    writer = _registry(budget, [], view_store=store)
+    await _pass(writer, session, copy.deepcopy(raw))
+    if change == "append":
+        raw.append(Message("user", ["A new turn."], message_id="new-turn"))
+    elif change == "edit":
+        raw[-1].contents[:] = [Content.from_text("Edited after storage.")]
+    elif change == "delete":
+        raw.pop()
+    else:
+        raw[-1].additional_properties["classification"] = "restricted"
+    reader = writer if warm else _registry(budget, [], view_store=store)
+    expected = await _pass(_registry(budget, []), copy.deepcopy(session), copy.deepcopy(raw))
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        sent = await _pass(reader, session, copy.deepcopy(raw))
+    assert _outcome(caplog) == (
+        "incremental" if change == "append" else "rebuild reason=history_mismatch"
+    )
+    assert sent == expected
+
+
+@pytest.mark.parametrize("bad", ["missing", "unreadable"])
+@pytest.mark.parametrize("same_agent", [False, True])
+async def test_missing_and_unreadable_parts_only_force_the_affected_agent_to_rebuild(
+    bad: str, same_agent: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    raw = _transcript(14, 10, 6)
+    budget = _budget(raw, 0.6)
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="parts")
+    await _pass(_registry(budget, [], view_store=store), session, copy.deepcopy(raw))
+    key = ViewKey("parts", "agent" if same_agent else "other", ViewPart.CURRENT)
+    stored = await store.read(key)
+    if bad == "missing":
+        if stored is not None:
+            await store.delete(key, etag=stored.etag)
+    else:
+        await store.write(key, {"version": "broken"}, etag=stored.etag if stored else None)
+    expected = await _pass(_registry(budget, []), copy.deepcopy(session), copy.deepcopy(raw))
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        sent = await _pass(_registry(budget, [], view_store=store), session, copy.deepcopy(raw))
+    assert _outcome(caplog) == (f"rebuild reason={bad}" if same_agent else "incremental")
+    assert sent == expected
 
 
 async def test_the_earlier_part_is_written_again_only_when_it_changes() -> None:

@@ -267,6 +267,8 @@ def resume_saved_view(
     decisions: dict[str, Any],
     messages: list[Message],
     current: Handed,
+    *,
+    require_all_sources: bool = False,
 ) -> Resumed | None:
     """Fit the layout to this turn without mutating the caller's list on a cache miss."""
     try:
@@ -275,7 +277,9 @@ def resume_saved_view(
         ):
             _declined(DeclineReason.BINDING)
             return None
-        match = _match(json.loads(saved["layout"]), current)
+        match = _match(
+            json.loads(saved["layout"]), current, require_all_sources=require_all_sources
+        )
     except (AttributeError, KeyError, IndexError, TypeError, ValueError, RecursionError):
         _declined(DeclineReason.UNREADABLE)
         return None
@@ -308,6 +312,8 @@ def _flags(properties: dict[str, Any]) -> tuple[bool, str | None]:
 def _match(
     layout: dict[str, Any],
     current: Handed,
+    *,
+    require_all_sources: bool = False,
 ) -> (
     tuple[list[Message], list[tuple[Message, Message, int]], int, list[tuple[Message, str | None]]]
     | None
@@ -436,7 +442,8 @@ def _match(
                 return None
             last_slot = slot
         consumed = index + 1
-    if not matched or len(matched) < layout["required"]:
+    required = len(sources) if require_all_sources else layout["required"]
+    if not matched or len(matched) < required:
         # Where matching stopped: the handed message whose content fits neither the next source
         # nor an inserted message, against the id the layout recorded for that source.
         at, position = stopped if stopped is not None else (len(messages), len(matched))
@@ -446,7 +453,7 @@ def _match(
             position=position,
             message=messages[at] if at < len(messages) else None,
             layout_id=sources[position][4] if position < len(sources) else None,
-            detail=f"matched={len(matched)} required={layout['required']} sources={len(sources)}",
+            detail=f"matched={len(matched)} required={required} sources={len(sources)}",
         )
         return None
     if len({id(message) for message in messages}) != len(messages):

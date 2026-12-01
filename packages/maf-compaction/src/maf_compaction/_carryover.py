@@ -332,7 +332,9 @@ class CarriedView:
             message is kept for message, kept in zip(messages, view, strict=False)
         )
 
-    def resume(self, messages: list[Message], current: Handed) -> Resumed | None:
+    def resume(
+        self, messages: list[Message], current: Handed, *, require_all_sources: bool = False
+    ) -> Resumed | None:
         """Replace the messages this view was built from with the view, keeping what is new.
 
         The list a call is handed says which messages are loaded copies and which the call
@@ -398,6 +400,8 @@ class CarriedView:
                 )
             standing = self.standing[position]
             if self.forms[position] != current.form(index):
+                if require_all_sources:
+                    return self._departed(f"stored source {position} changed between calls")
                 if current.forms is not None and any(
                     new is not old
                     for new, old in zip(message.contents, self.contents[position], strict=True)
