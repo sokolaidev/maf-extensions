@@ -672,7 +672,7 @@ async def test_a_real_stand_in_replays_after_a_round_trip() -> None:
     assert await strategy(messages)
     assert _stale(messages, "read_one", by="w2")
     stored = [Message.from_dict(message.to_dict()) for message in messages]
-    assert stored[3].additional_properties[SUPERSEDED_RESULTS_KEY] == ["read_one"]
+    assert stored[3].additional_properties[SUPERSEDED_RESULTS_KEY] == ["0:read_one"]
     once = [message.to_dict() for message in stored]
     assert not await strategy(stored)
     assert [message.to_dict() for message in stored] == once
@@ -1074,3 +1074,32 @@ def test_an_unrepresentable_supersede_key_declines_views_instead_of_raising() ->
     strategy = _composed(supersede_key=_StateKeyWithClient())
     assert strategy.configuration_fingerprint() is None
     assert strategy.persisted_view_binding("earlier", "current") is None
+
+
+async def test_a_mark_covers_only_the_result_it_was_made_on() -> None:
+    stand_in_text = SUPERSEDED_RESULT_TEMPLATE.format(call_id="w9")
+    batched_calls = Message(
+        role="assistant",
+        contents=[
+            Content.from_function_call(
+                call_id="call_0", name=READ, arguments={"file_name": "a.txt"}, id="x1"
+            ),
+            Content.from_function_call(
+                call_id="call_0", name=READ, arguments={"file_name": "b.txt"}, id="x2"
+            ),
+        ],
+        message_id="batched-calls",
+    )
+    batched_results = Message(
+        role="tool",
+        contents=[
+            Content.from_function_result(call_id="call_0", result=BODY, id="x1"),
+            Content.from_function_result(call_id="call_0", result=stand_in_text, id="x2"),
+        ],
+        message_id="batched-results",
+    )
+    messages = [*_write("w0", "b.txt"), batched_calls, batched_results, *_write("w1", "a.txt")]
+    strategy = _strategy(succeeded=_reads_unless_stand_in)
+    await strategy(messages)
+    await strategy(messages)
+    assert _arguments_of(messages, "w0")["content"] == BODY

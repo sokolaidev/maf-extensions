@@ -29,8 +29,9 @@ reasoning block is bound to the prefix it was produced on; a replacement accepte
 reasoning existed is put back there from the strategy's accepted edits, whatever the current
 plan says, and the composition keeps them in its decisions and the strategy alone in
 ``session_state()``. A stand-in is recognised by the provenance recorded on its message
-(:data:`SUPERSEDED_RESULTS_KEY`), never by its text alone. Every other decision is a pure
-function of the messages, so a second pass over its own output changes nothing.
+(:data:`SUPERSEDED_RESULTS_KEY`, per result: its position and call id), never by its text
+alone. Every other decision is a pure function of the messages, so a second pass over its
+own output changes nothing.
 """
 
 from __future__ import annotations
@@ -240,12 +241,22 @@ def _is_stand_in(message: Message, result: Content, text: str) -> bool:
     genuine read that happens to read like a stand-in still has to pass the hook.
     """
     marked = message.additional_properties.get(SUPERSEDED_RESULTS_KEY)
+    occurrence = _marked_occurrence(message, result)
     return (
         isinstance(marked, list)
-        and result.call_id in cast(list[str], marked)
+        and occurrence is not None
+        and occurrence in cast(list[str], marked)
         and text.startswith(_STAND_IN_PREFIX)
         and text.endswith(_STAND_IN_SUFFIX)
     )
+
+
+def _marked_occurrence(message: Message, result: Content) -> str | None:
+    """One result within its message, by position and call id: providers reuse call ids."""
+    slot = next(
+        (index for index, content in enumerate(message.contents) if content is result), None
+    )
+    return None if slot is None else f"{slot}:{result.call_id}"
 
 
 def _edit_key(owner: _Owner) -> str | None:
@@ -667,9 +678,11 @@ class SupersededResourceCompactionStrategy:
         marked = cast(
             list[str], owner.message.additional_properties.get(SUPERSEDED_RESULTS_KEY, [])
         )
-        owner.message.additional_properties[SUPERSEDED_RESULTS_KEY] = sorted(
-            {*marked, cast(str, content.call_id)}
-        )
+        occurrence = _marked_occurrence(owner.message, content)
+        if occurrence is not None:
+            owner.message.additional_properties[SUPERSEDED_RESULTS_KEY] = sorted(
+                {*marked, occurrence}
+            )
         self._results_shortened += 1
         self._chars_reclaimed += len(current) - len(text)
         _drop_token_count(owner.message)
