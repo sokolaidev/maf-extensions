@@ -45,7 +45,7 @@ jobs:
         with:
           persist-credentials: false
       - if: github.event_name == 'workflow_dispatch' && (inputs.mxc_stream_kernel || inputs.mxc_streams)
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.12"
       - name: Build pinned experimental kernel
@@ -83,7 +83,7 @@ jobs:
         with:
           persist-credentials: false
       - if: github.event_name == 'workflow_dispatch' && inputs.mxc_streams
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.12"
       - name: Permit runner-owned KVM access
@@ -146,7 +146,7 @@ jobs:
         with:
           persist-credentials: false
       - if: github.event_name == 'workflow_dispatch' && inputs.mxc_files
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.12"
       - name: Build pinned experimental kernel
@@ -184,7 +184,7 @@ jobs:
         with:
           persist-credentials: false
       - if: github.event_name == 'workflow_dispatch' && inputs.mxc_files
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.12"
       - name: Permit runner-owned KVM access
@@ -289,7 +289,7 @@ jobs:
         with:
           persist-credentials: false
       - if: github.event_name == 'workflow_dispatch' && inputs.mxc_v1 != 'off'
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.12"
       - name: Permit runner-owned KVM access
@@ -357,7 +357,7 @@ jobs:
         with:
           persist-credentials: false
       - if: github.event_name == 'workflow_dispatch' && inputs.mxc_v11 != 'off'
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.12"
       - name: Permit runner-owned KVM access
