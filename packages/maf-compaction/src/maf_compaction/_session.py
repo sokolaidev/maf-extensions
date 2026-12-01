@@ -627,11 +627,9 @@ class SessionCompactionRegistry:
     async def invalidate_view(self, session: AgentSession | str, *, reason: str = "host") -> None:
         """Remove a session's stored view, so its next pass starts from the stored history.
 
-        For a host event that makes the view wrong: a branch, a rollback, a deleted or
-        relabelled stored message. The view this process carries for the session, and a
-        layout waiting under ``saved_view_key``, go too, so nothing resumes or writes the
-        invalidated view again. Pass the session itself when it may have been released or
-        evicted: its saved layout lives in its state, which a session id alone cannot reach.
+        Other registries observe the shared invalidation record before reusing a view.
+        ``reason`` is a :class:`ViewInvalidationReason` value. Pass the session itself after
+        release or eviction to remove its layout under ``saved_view_key`` from session state.
         Each part is deleted at the version stored now, read afresh. Raises RuntimeError during
         the session's active phase, as :meth:`release` does, and ViewWriteConflict if a part
         keeps changing while it is deleted.

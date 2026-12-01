@@ -207,13 +207,18 @@ async def test_missing_and_unreadable_parts_only_force_the_affected_agent_to_reb
     store = InMemoryViewStore()
     session = AgentSession(session_id="parts")
     await _pass(_registry(budget, [], view_store=store), session, copy.deepcopy(raw))
+    await _pass(
+        _registry(budget, [], view_store=store, view_agent="other"),
+        AgentSession(session_id="parts"),
+        copy.deepcopy(raw),
+    )
     key = ViewKey("parts", "agent" if same_agent else "other", ViewPart.CURRENT)
     stored = await store.read(key)
+    assert stored is not None
     if bad == "missing":
-        if stored is not None:
-            await store.delete(key, etag=stored.etag)
+        await store.delete(key, etag=stored.etag)
     else:
-        await store.write(key, {"version": "broken"}, etag=stored.etag if stored else None)
+        await store.write(key, {"version": "broken"}, etag=stored.etag)
     expected = await _pass(_registry(budget, []), copy.deepcopy(session), copy.deepcopy(raw))
     with caplog.at_level(logging.INFO, logger=_LOGGER):
         sent = await _pass(_registry(budget, [], view_store=store), session, copy.deepcopy(raw))
