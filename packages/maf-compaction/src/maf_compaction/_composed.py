@@ -676,7 +676,8 @@ def _callable_fingerprint(value: Any) -> Any:
     closure captures count too; a captured object counts by its type. A ``functools.partial``
     counts by its function and the arguments it binds, a bound method by its function and its
     receiver, and a callable instance -- anything callable that is not a function, method,
-    builtin or class, whatever its ``__qualname__`` says -- by its type and its state, which
+    builtin or class, whatever its ``__qualname__`` says -- by its type, its class's
+    ``__call__`` and its state, which
     must be plain values or callables: an instance whose state cannot be read, or holds an
     object only its type could describe, raises :class:`_Unfingerprintable`, and the strategy
     then declines persisted views rather than bind one to settings it could not see.
@@ -700,12 +701,12 @@ def _callable_fingerprint(value: Any) -> Any:
         kind = cast(type, type(cast(object, value)))
         return {
             "instance": f"{kind.__module__}.{kind.__qualname__}",
+            # Two classes of one name can still differ in what they call.
+            "call": _callable_fingerprint(kind.__call__) if _is_function(kind.__call__) else None,
             "state": _instance_state(value),
         }
     name = f"{getattr(value, '__module__', None)}.{qualname}"
     function = getattr(value, "__func__", value)
-    if owner is not value:
-        function = getattr(owner, "__call__", None)
     code = getattr(function, "__code__", None)
     if not isinstance(code, CodeType):
         return name

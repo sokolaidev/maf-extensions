@@ -1027,3 +1027,36 @@ async def test_a_stored_history_pass_reports_the_view_moved_when_the_stage_edits
     assert changed and strategy.resources_latched and strategy.resource_results_shortened
     assert carried
     assert strategy.view_decisions_digest() != bound
+
+
+def _call_upper(self: Any, tool: str, argument: str, value: Any) -> str | None:
+    return value.upper() if isinstance(value, str) else None
+
+
+def _call_lower(self: Any, tool: str, argument: str, value: Any) -> str | None:
+    return value.lower() if isinstance(value, str) else None
+
+
+def test_two_hook_classes_of_one_name_differ_by_what_they_call() -> None:
+    upper = type("SameKey", (), {"__call__": _call_upper})()
+    lower = type("SameKey", (), {"__call__": _call_lower})()
+    assert type(upper).__qualname__ == type(lower).__qualname__
+    by_upper = _keyed_by(upper).configuration_fingerprint()
+    assert isinstance(by_upper, str)
+    assert by_upper != _keyed_by(lower).configuration_fingerprint()
+
+
+async def test_a_preserved_result_a_newer_copy_releases_is_still_never_shortened() -> None:
+    from maf_compaction._preserve import PRESERVED_KEY, superseding
+
+    messages = [*_read("r1"), *_write("w1"), *_read("r2")]
+    held, newer = messages[1], messages[5]
+    for message in (held, newer):
+        message.additional_properties[PRESERVED_KEY] = True
+
+    def state_key(message: Message) -> str | None:
+        return "a.txt" if message in (held, newer) else None
+
+    with superseding(messages, state_key):
+        await _strategy()(messages)
+    assert _result_of(messages, "r1").result == BODY

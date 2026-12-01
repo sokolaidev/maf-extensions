@@ -49,7 +49,7 @@ from agent_framework._compaction import EXCLUDED_KEY
 from ._carryover import _drop_token_count  # pyright: ignore[reportPrivateUsage]
 from ._occurrences import function_result_candidates
 from ._offload import off_loop
-from ._preserve import is_preserved
+from ._preserve import _marked as _host_preserved  # pyright: ignore[reportPrivateUsage]
 from ._shed import durable_message_id
 from ._toolsummary import (  # pyright: ignore[reportPrivateUsage]
     _last_reasoning_index,  # pyright: ignore[reportPrivateUsage]
@@ -450,7 +450,7 @@ class SupersededResourceCompactionStrategy:
         # still stands, whatever the current plan says about the call that superseded it.
         for owner, key in occurrences:
             recorded = self._accepted.get(key)
-            if recorded is not None and counts[key] == 1 and not is_preserved(owner.message):
+            if recorded is not None and counts[key] == 1 and not _host_preserved(owner.message):
                 changed = self._replace(owner, recorded) or changed
         # An accepted edit is final: editing its stand-in again would record a second step that
         # replay over the originals, blocked by later reasoning, could not take.
@@ -624,7 +624,8 @@ class SupersededResourceCompactionStrategy:
         planned: list[tuple[_Owner, str]] = []
         for owner in owners:
             ids = [copy.superseded_by for copy in owner.copies]
-            if ids and all(ids) and not is_preserved(owner.message):
+            # The host's mark, not a pass's release of it: an edit here is final and replayed.
+            if ids and all(ids) and not _host_preserved(owner.message):
                 planned.append((owner, cast(str, ids[-1])))
         return planned
 
