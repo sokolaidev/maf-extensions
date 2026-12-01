@@ -1673,3 +1673,32 @@ async def test_a_stored_layout_the_first_pass_declines_is_not_counted_as_restore
             "written=1, skipped=0, conflicts=0, unobserved=0."
         )
     ]
+
+
+async def test_an_offer_a_pass_never_matched_stays_unsettled(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pass that stops before matching, here on the call's overhead alone, settles nothing."""
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="unmatched")
+    await _run_pass(_registry(budget, [], view_store=store), session, copy.deepcopy(transcript))
+
+    def overhead_alone(self: _Composed, options: Any) -> int:
+        raise CompactionBudgetExceeded(2, 1)
+
+    monkeypatch.setattr(_Composed, "sending_budget", overhead_alone)
+    elsewhere = _registry(budget, [], view_store=store)
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _run_pass(elsewhere, session, copy.deepcopy(transcript))
+        elsewhere.release_carried_view("unmatched")
+
+    assert _modes(caplog) == ["undecided"], _modes(caplog)
+    assert _turn_lines(caplog) == [
+        (
+            "Compaction persisted view turn: start=offered by the store, no pass settled it, "
+            f"written=0, skipped=1 ({ViewWriteSkip.NO_CARRIED_VIEW.value}: 1), conflicts=0, "
+            "unobserved=0."
+        )
+    ], _turn_lines(caplog)

@@ -469,7 +469,8 @@ class SessionCompactionRegistry:
         """
         if self.view_store is None:
             return None
-        if (outcomes := self._view_turns.get(session_id)) is not None and outcomes.offered:
+        outcomes = self._view_turns.get(session_id)
+        if outcomes is not None and outcomes.offered and strategy.pass_decided:
             outcomes.offered = False
             outcomes.began(
                 _TurnStart.RESTORED if strategy.pass_resumed_saved_view else _TurnStart.DECLINED

@@ -2523,6 +2523,15 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._saved_view_source = source
 
     @property
+    def pass_decided(self) -> bool:
+        """Whether the last pass chose what to start from, before it failed or finished (#3094).
+
+        False for one that stopped earlier, as when the call's overhead alone exceeds the budget:
+        it never matched a layout it was offered.
+        """
+        return self._pass_mode != PASS_MODE_UNDECIDED
+
+    @property
     def pass_resumed_saved_view(self) -> bool:
         """Whether the last pass began from a saved or persisted layout it was offered (#3094).
 
