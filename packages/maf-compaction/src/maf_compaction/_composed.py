@@ -75,9 +75,11 @@ from ._persisted_view import join_layouts, source_turn_boundary, split_layout_da
 from ._preserve import (
     PRESERVE_REASON_KEY,
     STANDS_IN_KEY,
+    SupersedeKey,
     is_preserved,
     pending_result_messages,
     set_preserved,
+    superseding,
 )
 from ._record_diagnostics import (
     RecordMergePhase,
@@ -537,31 +539,48 @@ def _code_shape(code: CodeType) -> list[Any]:
     return [code.co_code.hex(), list(code.co_names), [constant(c) for c in code.co_consts]]
 
 
+#: Where a ``supersede_key`` is fingerprinted among the composition's settings.
+_SUPERSEDE_KEY_SETTING: Final[str] = "supersede_key"
+
+
+def _captured(item: Any) -> Any:
+    """A plain value as itself, any other object by its type."""
+    if item is None or isinstance(item, (str, int, float, bool)):
+        return item
+    return f"{type(item).__module__}.{type(item).__qualname__}"
+
+
 def _callable_fingerprint(value: Any) -> Any:
     """A callable setting by qualified name and, for a Python function, its code and captures.
 
     Two lambdas share the name ``<lambda>``, so the name alone would let a view written under
     one prompt rewriter resume under another. A function's defaults and the plain values its
-    closure captures count too; a captured object counts by its type.
+    closure captures count too; a captured object counts by its type. A ``functools.partial``
+    counts by its function and bound arguments, and a callable object, which has no qualified
+    name of its own, by its class and that class's ``__call__``.
     """
-    name = f"{value.__module__}.{value.__qualname__}"
+    if isinstance(value, partial):
+        bound = cast("partial[Any]", value)
+        return {
+            "partial": _callable_fingerprint(bound.func),
+            "args": [_captured(item) for item in bound.args],
+            "keywords": {key: _captured(item) for key, item in sorted(bound.keywords.items())},
+        }
+    owner = cast(Any, value if hasattr(value, "__qualname__") else type(value))
+    name = f"{owner.__module__}.{owner.__qualname__}"
     function = getattr(value, "__func__", value)
+    if owner is not value:
+        function = getattr(owner, "__call__", None)
     code = getattr(function, "__code__", None)
     if not isinstance(code, CodeType):
         return name
-
-    def captured(item: Any) -> Any:
-        if item is None or isinstance(item, (str, int, float, bool)):
-            return item
-        return f"{type(item).__module__}.{type(item).__qualname__}"
-
     cells = cast(tuple[Any, ...] | None, getattr(function, "__closure__", None)) or ()
     defaults = cast(tuple[Any, ...] | None, getattr(function, "__defaults__", None)) or ()
     return {
         "name": name,
         "code": _code_shape(code),
-        "defaults": [captured(item) for item in defaults],
-        "closure": [captured(cell.cell_contents) for cell in cells],
+        "defaults": [_captured(item) for item in defaults],
+        "closure": [_captured(cell.cell_contents) for cell in cells],
     }
 
 
@@ -1439,6 +1458,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             would take over ``max_summary_input_tokens``.
         merge_answer_cache_bytes: Maximum serialized UTF-8 bytes of refused merge answers,
             default 1 MiB. Oldest answers are evicted first; zero disables retention.
+        supersede_key: Names the state a preserved message holds
+            (:data:`~._preserve.SupersedeKey`). For each pass, a preserved message is read as
+            not preserved while a later preserved message in the same list has the same key, so
+            an outdated copy of a host's per-run state can be summarized or shed like any other
+            message; no message is changed. Default None: every mark holds.
 
     Raises:
         ValueError: If the two phases measure against different ceilings or with different
@@ -1482,6 +1506,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         merge_coverage_step: float = 0.05,
         merge_answer_cache_bytes: int = 1_048_576,
         state_record_budget: bool = True,
+        supersede_key: SupersedeKey | None = None,
     ) -> None:
         """Validate the pair and store it."""
         if tool_results.max_input_tokens != user_turns.max_input_tokens:
@@ -1549,6 +1574,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self.record_request_input_tokens = record_request_input_tokens
         self.merge_same_tool_first = merge_same_tool_first
         self.state_record_budget = state_record_budget
+        # Private so a strategy without one keeps the configuration fingerprint it had.
+        self._supersede_key = supersede_key
         self._chain_deadline: ContextVar[float | None] = ContextVar("chain_deadline", default=None)
         self._chain_timeouts = 0
         self.estimate_margin = estimate_margin
@@ -2584,10 +2611,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             return found
 
         fallback = self.tool_results.fallback
+        composed = settings(self)
+        if self._supersede_key is not None:
+            composed[_SUPERSEDE_KEY_SETTING] = _callable_fingerprint(self._supersede_key)
         try:
             return json_digest(
                 {
-                    "composed": settings(self),
+                    "composed": composed,
                     "tool_results": settings(self.tool_results),
                     "fallback": {
                         "type": f"{type(fallback).__module__}.{type(fallback).__qualname__}",
@@ -2698,7 +2728,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._pass_mode = PASS_MODE_UNDECIDED
         self._pass_continued = False
         try:
-            return await self._compact_before(messages, options=options)
+            # Bound before a view is resumed, which reads the marks of what it hides.
+            with superseding(messages, self._supersede_key):
+                return await self._compact_before(messages, options=options)
         finally:
             self._log_merge_events("Compaction pass", mode=self._pass_mode)
 
@@ -2882,8 +2914,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._merge_coverage.current = self._merge_coverage.start
             self._merge_coverage.answers = []
             return False
-        changed, _, _ = await self._compact_annotated(messages)
+        with superseding(messages, self._supersede_key):
+            changed, _, _ = await self._compact_annotated(messages)
         return changed
+
+    @property
+    def supersede_key(self) -> SupersedeKey | None:
+        """The ``supersede_key`` this strategy was built with."""
+        return self._supersede_key
 
     def _prepare_pass(self, messages: list[Message]) -> bool:
         changed = normalize_compaction_artifacts(messages)
