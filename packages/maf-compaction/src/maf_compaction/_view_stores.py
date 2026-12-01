@@ -18,6 +18,7 @@ import os
 import shutil
 import tempfile
 import threading
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import quote
@@ -39,8 +40,9 @@ _MAX_SEGMENT: Final = 240
 #: Starts the digest that stands in for what does not fit. ``quote`` never leaves an ``@``.
 _DIGEST_MARKER: Final = "@"
 _DIGEST_CHARS: Final = 32
-#: Hex characters of a stored file's SHA-256 kept as its version.
-_FILE_ETAG_CHARS: Final = 32
+#: A stored file's fields: the version its write minted, and the part.
+_FILE_ETAG: Final = "etag"
+_FILE_DATA: Final = "data"
 _WINDOWS_LONG_PATH: Final = "\\\\?\\"
 _WINDOWS_LONG_UNC: Final = "\\\\?\\UNC\\"
 _UNC_PREFIX: Final = "\\\\"
@@ -88,15 +90,13 @@ def _long_path(path: Path) -> Path:
     return Path(f"{_WINDOWS_LONG_PATH}{raw}")
 
 
-def _file_etag(body: bytes) -> str:
-    return hashlib.sha256(body).hexdigest()[:_FILE_ETAG_CHARS]
-
-
-def _read_bytes(path: Path) -> bytes | None:
+def _read_stored(path: Path) -> StoredView | None:
     try:
-        return path.read_bytes()
+        body = path.read_bytes()
     except FileNotFoundError:
         return None
+    stored = json.loads(body)
+    return StoredView(stored[_FILE_DATA], str(stored[_FILE_ETAG]))
 
 
 def _replace(path: Path, body: bytes) -> None:
@@ -119,7 +119,8 @@ def _missing_ok(function: object, path: str, error: BaseException) -> None:
 class FileViewStore:
     """A :class:`CompactedViewStore` in local files, for one process.
 
-    A version is a digest of the stored bytes, and a write replaces the file atomically. The
+    Every write mints a new version and replaces the file atomically, so a write of the same
+    bytes still makes a writer holding the older version conflict. The
     compare-and-replace holds a lock no other process sees, so processes that share a view
     need :class:`BlobViewStore` or a store of their own.
     """
@@ -136,12 +137,14 @@ class FileViewStore:
 
     async def read(self, key: ViewKey) -> StoredView | None:
         """Return the stored part, or None when there is none."""
-        body = await asyncio.to_thread(_read_bytes, self._path(key))
-        return None if body is None else StoredView(json.loads(body), _file_etag(body))
+        return await asyncio.to_thread(_read_stored, self._path(key))
 
     async def write(self, key: ViewKey, data: dict[str, Any], *, etag: str | None) -> str:
         """Store ``data`` if the stored version is ``etag``; raise ViewWriteConflict otherwise."""
-        return await asyncio.to_thread(self._write, key, _encode(data), etag)
+        new = uuid.uuid4().hex
+        body = _encode({_FILE_ETAG: new, _FILE_DATA: data})
+        await asyncio.to_thread(self._write, key, body, etag)
+        return new
 
     async def delete(self, key: ViewKey, *, etag: str) -> None:
         """Remove the part if the stored version is ``etag``; a part already gone is no error."""
@@ -151,22 +154,21 @@ class FileViewStore:
         """Delete every agent's parts of ``conversation``, whatever their versions."""
         await asyncio.to_thread(self._purge, conversation)
 
-    def _write(self, key: ViewKey, body: bytes, etag: str | None) -> str:
+    def _write(self, key: ViewKey, body: bytes, etag: str | None) -> None:
         path = self._path(key)
         with self._lock:
-            stored = _read_bytes(path)
-            if (None if stored is None else _file_etag(stored)) != etag:
+            stored = _read_stored(path)
+            if (None if stored is None else stored.etag) != etag:
                 raise _changed(key)
             _replace(path, body)
-        return _file_etag(body)
 
     def _delete(self, key: ViewKey, etag: str) -> None:
         path = self._path(key)
         with self._lock:
-            stored = _read_bytes(path)
+            stored = _read_stored(path)
             if stored is None:
                 return
-            if _file_etag(stored) != etag:
+            if stored.etag != etag:
                 raise _changed(key)
             path.unlink(missing_ok=True)
 

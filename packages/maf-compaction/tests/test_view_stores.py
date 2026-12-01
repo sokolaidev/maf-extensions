@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -160,6 +161,17 @@ async def test_a_write_replaces_only_the_version_it_read(store: Any) -> None:
     assert stored is not None and (stored.data, stored.etag) == (OTHER, second)
 
 
+async def test_rewriting_the_same_data_still_changes_the_version(store: Any) -> None:
+    first = await store.write(_key(), PART, etag=None)
+    second = await store.write(_key(), PART, etag=first)
+
+    assert second != first
+    with pytest.raises(ViewWriteConflict):
+        await store.write(_key(), OTHER, etag=first)
+    with pytest.raises(ViewWriteConflict):
+        await store.delete(_key(), etag=first)
+
+
 async def test_a_write_naming_a_vanished_part_conflicts(store: Any) -> None:
     etag = await store.write(_key(), PART, etag=None)
     await store.delete(_key(), etag=etag)
@@ -262,7 +274,7 @@ async def test_an_overlong_conversation_still_stores_and_purges(tmp_path: Path) 
     assert await store.read(key) is None
 
 
-async def test_the_file_store_versions_a_part_by_its_bytes_and_leaves_no_temporary(
+async def test_the_file_store_keeps_the_version_beside_the_part_and_leaves_no_temporary(
     tmp_path: Path,
 ) -> None:
     store = FileViewStore(tmp_path)
@@ -270,7 +282,7 @@ async def test_the_file_store_versions_a_part_by_its_bytes_and_leaves_no_tempora
     etag = await store.write(_key(), PART, etag=None)
 
     path = tmp_path / view_name(_key())
-    assert etag == hashlib.sha256(path.read_bytes()).hexdigest()[:32]
+    assert json.loads(path.read_bytes()) == {"etag": etag, "data": PART}
     assert [p.name for p in path.parent.iterdir()] == ["earlier.json"]
 
 
