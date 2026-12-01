@@ -543,31 +543,44 @@ def _code_shape(code: CodeType) -> list[Any]:
 _SUPERSEDE_KEY_SETTING: Final[str] = "supersede_key"
 
 
+def _captured(item: Any) -> Any:
+    """A plain value as itself, any other object by its type."""
+    if item is None or isinstance(item, (str, int, float, bool)):
+        return item
+    return f"{type(item).__module__}.{type(item).__qualname__}"
+
+
 def _callable_fingerprint(value: Any) -> Any:
     """A callable setting by qualified name and, for a Python function, its code and captures.
 
     Two lambdas share the name ``<lambda>``, so the name alone would let a view written under
     one prompt rewriter resume under another. A function's defaults and the plain values its
-    closure captures count too; a captured object counts by its type.
+    closure captures count too; a captured object counts by its type. A ``functools.partial``
+    counts by its function and bound arguments, and a callable object, which has no qualified
+    name of its own, by its class and that class's ``__call__``.
     """
-    name = f"{value.__module__}.{value.__qualname__}"
+    if isinstance(value, partial):
+        bound = cast("partial[Any]", value)
+        return {
+            "partial": _callable_fingerprint(bound.func),
+            "args": [_captured(item) for item in bound.args],
+            "keywords": {key: _captured(item) for key, item in sorted(bound.keywords.items())},
+        }
+    owner = cast(Any, value if hasattr(value, "__qualname__") else type(value))
+    name = f"{owner.__module__}.{owner.__qualname__}"
     function = getattr(value, "__func__", value)
+    if owner is not value:
+        function = getattr(owner, "__call__", None)
     code = getattr(function, "__code__", None)
     if not isinstance(code, CodeType):
         return name
-
-    def captured(item: Any) -> Any:
-        if item is None or isinstance(item, (str, int, float, bool)):
-            return item
-        return f"{type(item).__module__}.{type(item).__qualname__}"
-
     cells = cast(tuple[Any, ...] | None, getattr(function, "__closure__", None)) or ()
     defaults = cast(tuple[Any, ...] | None, getattr(function, "__defaults__", None)) or ()
     return {
         "name": name,
         "code": _code_shape(code),
-        "defaults": [captured(item) for item in defaults],
-        "closure": [captured(cell.cell_contents) for cell in cells],
+        "defaults": [_captured(item) for item in defaults],
+        "closure": [_captured(cell.cell_contents) for cell in cells],
     }
 
 

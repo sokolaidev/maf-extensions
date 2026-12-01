@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import functools
 import json
 import logging
 from collections.abc import Awaitable, Callable
@@ -82,7 +83,10 @@ def _with_state(transcript: list[Message]) -> list[Message]:
     return out
 
 
-def _keyed_strategy(budget: int, *, key: bool = True) -> _Composed:
+def _keyed_strategy(
+    budget: int, *, key: bool | Callable[[Message], str | None] = True
+) -> _Composed:
+    supersede_key = (_state_key if key else None) if isinstance(key, bool) else key
     return _Composed(
         tokenizer=TOKENIZER,
         tool_results=ToolResultAnchoredSummarizationCompactionStrategy(
@@ -105,7 +109,7 @@ def _keyed_strategy(budget: int, *, key: bool = True) -> _Composed:
         overflow_policy="shed",
         harder_attempts=0,
         record_budget_share=DEFAULT_RECORD_BUDGET_SHARE,
-        supersede_key=_state_key if key else None,
+        supersede_key=supersede_key,
     )
 
 
@@ -317,6 +321,48 @@ def test_a_key_is_part_of_the_settings_a_persisted_view_is_bound_to() -> None:
     assert _keyed_strategy(budget, key=False).configuration_fingerprint() == without
     assert _keyed_strategy(budget).configuration_fingerprint() not in {None, without}
     assert _keyed_strategy(budget).supersede_key is _state_key
+
+
+def _prefixed_key(prefix: str, message: Message) -> str | None:
+    name = _state_key(message)
+    return None if name is None else f"{prefix}{name}"
+
+
+class _KeyReader:
+    def __call__(self, message: Message) -> str | None:
+        return _state_key(message)
+
+
+class _OtherKeyReader:
+    def __call__(self, message: Message) -> str | None:
+        return _state_key(message)
+
+
+def test_a_partial_or_a_callable_object_key_is_fingerprinted_by_what_it_calls() -> None:
+    budget = 10_000
+
+    def fingerprint(key: Callable[[Message], str | None]) -> str | None:
+        return _keyed_strategy(budget, key=key).configuration_fingerprint()
+
+    by_a = fingerprint(functools.partial(_prefixed_key, "a:"))
+    by_b = fingerprint(functools.partial(_prefixed_key, "b:"))
+    by_object = fingerprint(_KeyReader())
+
+    assert None not in {by_a, by_b, by_object}
+    assert by_a == fingerprint(functools.partial(_prefixed_key, "a:"))
+    assert by_a != by_b
+    assert by_object == fingerprint(_KeyReader())
+    assert by_object != fingerprint(_OtherKeyReader())
+
+
+def test_the_newest_copy_stays_held_wherever_the_same_object_recurs() -> None:
+    older, newest = _copy(_TODO, 0), _copy(_TODO, 1)
+    messages = [older, newest, Message("assistant", ["noted"]), newest]
+
+    assert superseded_messages(messages, _state_key) == (older,)
+    with superseding(messages, _state_key):
+        assert not is_preserved(older)
+        assert is_preserved(newest)
 
 
 def _hiding(messages: list[Message], hidden: set[str]) -> dict[str, Any]:

@@ -175,17 +175,19 @@ def superseded_messages(messages: Sequence[Message], key: SupersedeKey) -> tuple
     Returns:
         The superseded messages, in conversation order.
     """
-    newest: set[str] = set()
-    released: list[Message] = []
+    # The newest copy per key, by identity: one object can sit at several places in a list, and
+    # the overlay releases by identity, so an earlier occurrence of the newest copy stays held.
+    newest: dict[str, int] = {}
+    released: dict[int, Message] = {}
     for message in reversed(messages):
         if not _marked(message) or (name := key(message)) is None:
             continue
         if name in newest:
-            released.append(message)
+            if id(message) != newest[name]:
+                released.setdefault(id(message), message)
         elif not message.additional_properties.get(EXCLUDED_KEY, False):
-            newest.add(name)
-    released.reverse()
-    return tuple(released)
+            newest[name] = id(message)
+    return tuple(m for m in messages if released.pop(id(m), None) is not None)
 
 
 @contextmanager
