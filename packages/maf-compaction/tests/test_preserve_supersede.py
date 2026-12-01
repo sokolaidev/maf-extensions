@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import json
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any, Final
 
 import pytest
 from agent_framework import AgentSession, Message
-from agent_framework._compaction import EXCLUDED_KEY
+from agent_framework._compaction import EXCLUDE_REASON_KEY, EXCLUDED_KEY
 from test_call_carryover import _budget, _compact, _Rebuilding, _transcript
 from test_persisted_view_passes import _modes, _pass
 from test_record_budget import TOKENIZER, _Summarizer
@@ -34,6 +35,9 @@ from maf_compaction import (
     superseded_messages,
     superseding,
 )
+from maf_compaction._carryover import CarriedView, Handed
+from maf_compaction._saved_view import DeclineReason, resume_saved_view, save_view
+from maf_compaction._usersummary import EXCLUDE_REASON as USER_EXCLUDE_REASON
 
 pytestmark = pytest.mark.anyio
 
@@ -313,3 +317,51 @@ def test_a_key_is_part_of_the_settings_a_persisted_view_is_bound_to() -> None:
     assert _keyed_strategy(budget, key=False).configuration_fingerprint() == without
     assert _keyed_strategy(budget).configuration_fingerprint() not in {None, without}
     assert _keyed_strategy(budget).supersede_key is _state_key
+
+
+def _hiding(messages: list[Message], hidden: set[str]) -> dict[str, Any]:
+    """A saved layout of ``messages`` that hides the copies named in ``hidden``."""
+    kept: list[Message] = []
+    for message in messages:
+        if message.message_id in hidden:
+            message = copy.copy(message)
+            message.additional_properties = {
+                **message.additional_properties,
+                EXCLUDED_KEY: True,
+                EXCLUDE_REASON_KEY: USER_EXCLUDE_REASON,
+            }
+        kept.append(message)
+    saved = save_view(CarriedView(Handed.take(messages), kept), {})
+    assert saved is not None
+    return json.loads(json.dumps(saved))
+
+
+@pytest.mark.parametrize(
+    ("hidden", "restored"),
+    [
+        pytest.param({f"{_TODO}0"}, True, id="older only"),
+        pytest.param({f"{_TODO}0", f"{_TODO}1"}, False, id="older and newest"),
+    ],
+)
+def test_a_layout_hiding_a_copy_resumes_only_while_its_superseder_is_still_sent(
+    caplog: pytest.LogCaptureFixture, hidden: set[str], restored: bool
+) -> None:
+    def handed() -> list[Message]:
+        return [
+            Message("user", ["Start."], message_id="task"),
+            _copy(_TODO, 0),
+            _copy(_TODO, 1),
+            Message("user", ["Next."], message_id="tail"),
+        ]
+
+    saved = _hiding(handed(), hidden)
+    messages = handed()
+
+    with (
+        caplog.at_level(logging.INFO, logger=_LOGGER),
+        superseding(messages, _state_key),
+    ):
+        resumed = resume_saved_view(saved, {}, messages, Handed.take(messages))
+
+    assert (resumed is not None) is restored
+    assert any(DeclineReason.HELD in r.getMessage() for r in caplog.records) is not restored
