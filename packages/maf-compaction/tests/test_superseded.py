@@ -1103,3 +1103,32 @@ async def test_a_mark_covers_only_the_result_it_was_made_on() -> None:
     await strategy(messages)
     await strategy(messages)
     assert _arguments_of(messages, "w0")["content"] == BODY
+
+
+def _renamed(messages: list[Message], call_id: str, file_name: str) -> list[Message]:
+    edited = deepcopy(messages)
+    for message in edited:
+        for content in message.contents:
+            if content.type == "function_call" and content.call_id == call_id:
+                arguments = _arguments_of(edited, call_id)
+                arguments["file_name"] = file_name
+                content.arguments = arguments
+    return edited
+
+
+async def test_a_write_whose_resource_the_history_changed_is_not_replayed() -> None:
+    strategy = _strategy()
+    original = [*_write("w1"), *_write("w2")]
+    assert await strategy(deepcopy(original))
+    edited = _renamed(original, "w1", "b.txt")
+    await strategy(edited)
+    assert _arguments_of(edited, "w1")["content"] == BODY
+
+
+async def test_a_read_whose_resource_the_history_changed_is_not_replayed() -> None:
+    strategy = _strategy()
+    original = [*_read("r1"), *_write("w1")]
+    assert await strategy(deepcopy(original))
+    edited = _renamed(original, "r1", "b.txt")
+    await strategy(edited)
+    assert _result_of(edited, "r1").result == BODY

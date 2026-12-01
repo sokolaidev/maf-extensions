@@ -225,6 +225,8 @@ class _Owner:
     is_result: bool
     content_args: tuple[str, ...] = ()
     copies: list[_Copy] = field(default_factory=lambda: [])
+    #: The call this piece belongs to: a result's call, or the call holding the arguments.
+    call: Content | None = None
 
 
 _STAND_IN_PREFIX, _STAND_IN_SUFFIX = SUPERSEDED_RESULT_TEMPLATE.split("{call_id}")
@@ -263,8 +265,9 @@ def _edit_key(owner: _Owner) -> str | None:
     """What binds a replacement to one occurrence and its source.
 
     The owning message's durable id and the content's position in it name the occurrence,
-    since providers reuse call ids; the half, the call id and the original's digest name the
-    source. None when the message has no durable id, so nothing unidentifiable is replayed.
+    since providers reuse call ids; the half, the call id and a digest of the call's tool, its
+    full original arguments and, for a result, its text name the source. None when the message
+    has no durable id or a result no single call, so nothing unidentifiable is replayed.
     """
     message_id = owner.message.message_id
     if not durable_message_id(message_id):
@@ -275,13 +278,15 @@ def _edit_key(owner: _Owner) -> str | None:
     )
     if slot is None:
         return None
+    # Bound to the call's tool and every original argument, not only what is replaced, so a
+    # history edit to the tool or a resource argument cannot inherit an earlier edit.
+    call = owner.call
+    parsed = None if call is None else _arguments(call)
+    if call is None or parsed is None:
+        return None
+    source: Any = {"tool": call.name, "arguments": parsed[0]}
     if owner.is_result:
-        source: Any = _result_text(owner.content)
-    else:
-        parsed = _arguments(owner.content)
-        if parsed is None:
-            return None
-        source = {name: parsed[0].get(name) for name in owner.content_args}
+        source["result"] = _result_text(owner.content)
     try:
         digest = json_digest(source)
     except (TypeError, ValueError):
@@ -491,19 +496,32 @@ class SupersededResourceCompactionStrategy:
     def _occurrences(self, messages: list[Message]) -> list[tuple[_Owner, str]]:
         """Every included result and tracked call's content arguments, with its edit key."""
         found: list[tuple[_Owner, str]] = []
-        for message in messages:
-            if _is_excluded(message):
-                continue
+        included = [message for message in messages if not _is_excluded(message)]
+        # A result is keyed with the one call it answers; without exactly one it has no key.
+        calls_of: dict[int, Content] = {}
+        for (result_index, result_slot), calls in function_result_candidates(included).items():
+            if len(calls) == 1:
+                call_index, call_slot = calls[0]
+                result = included[result_index].contents[result_slot]
+                calls_of[id(result)] = included[call_index].contents[call_slot]
+        for message in included:
             for content in message.contents:
                 if content.type == "function_result":
-                    owner = _Owner(message, content, is_result=True)
+                    call = calls_of.get(id(content))
+                    if call is None:
+                        continue
+                    owner = _Owner(message, content, is_result=True, call=call)
                 elif content.type == "function_call" and (
                     spec := self._by_name.get(content.name or "")
                 ):
                     if not spec.content_args:
                         continue
                     owner = _Owner(
-                        message, content, is_result=False, content_args=spec.content_args
+                        message,
+                        content,
+                        is_result=False,
+                        content_args=spec.content_args,
+                        call=content,
                     )
                 else:
                     continue
@@ -602,7 +620,7 @@ class SupersededResourceCompactionStrategy:
             # A payload that also holds an untracked resource may be its only current copy.
             untracked = self._untracked(spec.name, arguments, (*spec.reads, *spec.changes))
             if read_keys and not change_keys and not untracked:
-                owner = _Owner(included[result_index], result, is_result=True)
+                owner = _Owner(included[result_index], result, is_result=True, call=call)
                 owners.append(owner)
                 for key in read_keys:
                     copy = _Copy(len(owners) - 1, issued, answered, spec.whole, current=True)
@@ -613,7 +631,11 @@ class SupersededResourceCompactionStrategy:
                         whole_copies.setdefault(key, []).append(copy)
             if spec.content_args and change_keys and not untracked:
                 owner = _Owner(
-                    included[call_index], call, is_result=False, content_args=spec.content_args
+                    included[call_index],
+                    call,
+                    is_result=False,
+                    content_args=spec.content_args,
+                    call=call,
                 )
                 owners.append(owner)
                 for key in change_keys:
