@@ -435,14 +435,19 @@ def test_a_copy_of_a_superseded_copy_stays_released_and_a_copy_of_the_newest_sta
     assert is_preserved(older_copy)
 
 
-def test_an_id_the_newest_copy_also_carries_is_not_released_by_id() -> None:
+@pytest.mark.parametrize("sharer", ["newest copy", "unkeyed preserved message"])
+def test_an_id_another_preserved_message_carries_is_not_released_by_id(sharer: str) -> None:
     older, newest = _copy(_TODO, 0), _copy(_TODO, 1)
-    newest.message_id = older.message_id
+    if sharer == "newest copy":
+        shared = newest
+    else:
+        shared = _kept("unkeyed")
+    shared.message_id = older.message_id
 
-    with superseding([older, newest], _state_key):
+    with superseding([older, shared, newest], _state_key):
         assert not is_preserved(older)
-        assert is_preserved(newest)
-        assert is_preserved(copy.copy(newest))
+        assert is_preserved(shared)
+        assert is_preserved(copy.copy(shared))
 
 
 async def test_a_pass_that_replays_staged_record_edits_keeps_the_superseded_copy_released() -> None:

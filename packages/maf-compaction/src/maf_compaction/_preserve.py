@@ -205,8 +205,9 @@ def superseding(messages: Sequence[Message], key: SupersedeKey | None) -> Genera
     release the whole list made. With ``key`` None nothing changes. A host can wrap its own
     accounting in the same scope to see what a pass sees. A copy the pass makes of a released
     message (a replay view, say) stays released by its message id; a released message with no
-    id is recognised only as the object itself. An id a kept copy also carries is never released
-    by id, so a copy of the newest state stays protected.
+    id is recognised only as the object itself. An id any other preserved message carries, keyed
+    or not, is never released by id, so neither a copy of the newest state nor a message the
+    host never keyed loses its protection through a shared id.
     """
     if key is None:
         yield
@@ -221,10 +222,7 @@ def superseding(messages: Sequence[Message], key: SupersedeKey | None) -> Genera
     held_ids = {
         message.message_id
         for message in messages
-        if message.message_id is not None
-        and id(message) not in released_ids
-        and _marked(message)
-        and key(message) is not None
+        if message.message_id is not None and id(message) not in released_ids and _marked(message)
     }
     added_message_ids = {
         message.message_id
