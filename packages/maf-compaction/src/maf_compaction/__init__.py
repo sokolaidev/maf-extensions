@@ -25,7 +25,9 @@ as it can:
   record phase's fallback. Every replacement is kept only if it is smaller than what it
   replaces, and nothing is checked against content.
 - :func:`set_preserved` and :func:`is_preserved` mark a message no strategy may shorten, drop
-  or shed, which is how a record survives the fallback that trims tool results.
+  or shed, which is how a record survives the fallback that trims tool results. The composed
+  strategy's ``supersede_key`` reads an outdated copy of a host's per-run state as not
+  preserved for a pass while a newer preserved copy follows it (:func:`superseding`).
 - :func:`find_nested_strategy` and :func:`record_text` are for the code that wires a strategy
   up: finding the record half inside a composition, and reading the record it wrote.
 
@@ -78,9 +80,12 @@ from ._persistence import SessionPersistence, SessionResponseStream
 from ._preserve import (
     PRESERVE_REASON_KEY,
     PRESERVED_KEY,
+    SupersedeKey,
     any_preserved,
     is_preserved,
     set_preserved,
+    superseded_messages,
+    superseding,
 )
 from ._record_diagnostics import observe_record_merges, record_merge_identity
 from ._session import (
@@ -190,6 +195,7 @@ __all__ = [
     "StoredView",
     "SummaryRequestLimiter",
     "SummaryRequestStats",
+    "SupersedeKey",
     "ToolResultAnchoredSummarizationCompactionStrategy",
     "ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy",
     "ToolResultRecallMiddleware",
@@ -210,6 +216,8 @@ __all__ = [
     "record_merge_identity",
     "record_text",
     "set_preserved",
+    "superseded_messages",
+    "superseding",
 ]
 
 # Experimental package: importing it emits a warning, and catches it when `python -W error`

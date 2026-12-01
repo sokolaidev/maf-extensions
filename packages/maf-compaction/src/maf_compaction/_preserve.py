@@ -39,28 +39,63 @@ re-derived each time too. Whoever owns a message that must be protected therefor
 on every pass, as ``_toolsummary`` does when it observes a record, rather than marking it once
 and trusting it to persist. The one exception is a message a model call carries in rather than
 loads, whose flags are stored with it; :func:`removable_whole` is what that costs an exclusion.
+
+**A newer copy of the same state supersedes the older one, for one pass.** A host that keeps
+per-run state in a message (a task list, say) appends a new copy, preserved, each time the
+state changes, and must store every copy with the marks it had: a stored view records them,
+so releasing an old copy's mark would decline that view. A :data:`SupersedeKey` names the
+state a preserved message holds; :func:`superseding` binds, for the pass in hand, the copies a
+later preserved copy of the same state replaces, and :func:`is_preserved` reads those as not
+preserved. Nothing on any message changes: the release is a property of the list, recomputed
+from it on every pass, so the sending pass, the storing pass and a resumed view agree.
 """
 
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
+
+from agent_framework import Message
+from agent_framework._compaction import EXCLUDED_KEY
 
 from ._occurrences import ContentPosition, function_result_candidates
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
-
-    from agent_framework import Message
+    from collections.abc import Generator, Iterable, Mapping, Sequence
 
 __all__ = [
     "PRESERVED_KEY",
     "PRESERVE_REASON_KEY",
+    "SupersedeKey",
     "any_preserved",
     "is_preserved",
     "removable_whole",
     "set_preserved",
+    "superseded_messages",
+    "superseding",
 ]
+
+#: Names the state a preserved message holds, or None when it holds none. Called only on
+#: preserved messages, the package's own records included, so it returns None for any message
+#: the host did not mark. Must be deterministic: every pass over the same list must agree.
+type SupersedeKey = Callable[[Message], str | None]
+
+
+@dataclass(frozen=True, slots=True)
+class _Superseded:
+    ids: frozenset[int]
+    # Held so no id in ``ids`` can be reused by another object while the overlay is bound.
+    messages: tuple[Message, ...]
+
+
+_NONE_SUPERSEDED: Final = _Superseded(frozenset(), ())
+_SUPERSEDED: ContextVar[_Superseded] = ContextVar(
+    "maf_compaction_superseded", default=_NONE_SUPERSEDED
+)
 
 #: The key ``SessionContext.extend_messages`` stamps on the copy of every message a history
 #: provider loads. Read here to tell a message loaded for this call from one the call itself
@@ -96,8 +131,11 @@ def set_preserved(message: Message, *, preserved: bool, reason: str | None = Non
 
     Returns:
         True if the flag's value changed, matching ``set_excluded``'s contract so a caller can
-        fold it into a "did anything change" tally without a special case.
+        fold it into a "did anything change" tally without a special case. Always False for a
+        message superseded in the pass in hand (:func:`superseding`), which is never written.
     """
+    if id(message) in _SUPERSEDED.get().ids:
+        return False
     changed = bool(message.additional_properties.get(PRESERVED_KEY, False)) != preserved
     if changed:
         message.additional_properties[PRESERVED_KEY] = preserved
@@ -113,9 +151,68 @@ def is_preserved(message: Message) -> bool:
         message: The message to inspect.
 
     Returns:
-        True when the message carries the protection.
+        True when the message carries the protection and no later copy of the same state
+        supersedes it in the pass in hand (:func:`superseding`).
     """
+    return _marked(message) and id(message) not in _SUPERSEDED.get().ids
+
+
+def _marked(message: Message) -> bool:
     return bool(message.additional_properties.get(PRESERVED_KEY, False))
+
+
+def superseded_messages(messages: Sequence[Message], key: SupersedeKey) -> tuple[Message, ...]:
+    """Return the preserved messages a later preserved message with the same key supersedes.
+
+    Only preserved messages are keyed, so an unpreserved later copy releases nothing, and a later
+    copy that is excluded is not sent and releases nothing either. Read off the stored marks, not
+    any overlay already bound.
+
+    Args:
+        messages: The conversation, in order.
+        key: Names the state each preserved message holds.
+
+    Returns:
+        The superseded messages, in conversation order.
+    """
+    newest: set[str] = set()
+    released: list[Message] = []
+    for message in reversed(messages):
+        if not _marked(message) or (name := key(message)) is None:
+            continue
+        if name in newest:
+            released.append(message)
+        elif not message.additional_properties.get(EXCLUDED_KEY, False):
+            newest.add(name)
+    released.reverse()
+    return tuple(released)
+
+
+@contextmanager
+def superseding(messages: Sequence[Message], key: SupersedeKey | None) -> Generator[None]:
+    """Read superseded copies in ``messages`` as not preserved while the block runs.
+
+    Nested scopes add to the enclosing one, so a step handed part of the list keeps every
+    release the whole list made. With ``key`` None nothing changes. A host can wrap its own
+    accounting in the same scope to see what a pass sees.
+    """
+    if key is None:
+        yield
+        return
+    outer = _SUPERSEDED.get()
+    added = tuple(
+        message for message in superseded_messages(messages, key) if id(message) not in outer.ids
+    )
+    if not added:
+        yield
+        return
+    token = _SUPERSEDED.set(
+        _Superseded(outer.ids.union(id(message) for message in added), (*outer.messages, *added))
+    )
+    try:
+        yield
+    finally:
+        _SUPERSEDED.reset(token)
 
 
 def any_preserved(messages: Iterable[Message]) -> bool:

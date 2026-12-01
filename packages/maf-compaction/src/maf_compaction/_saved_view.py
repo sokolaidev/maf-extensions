@@ -33,7 +33,7 @@ from ._carryover import (
     apply_view,
 )
 from ._handed_form import handed_contents_digest
-from ._preserve import PRESERVE_REASON_KEY, PRESERVED_KEY
+from ._preserve import PRESERVE_REASON_KEY, PRESERVED_KEY, is_preserved
 from ._record_replay import RECORD_ANCHOR_EXCLUDE_REASON
 from ._shed import durable_message_id
 from ._toolsummary import (
@@ -288,7 +288,7 @@ def resume_saved_view(
     )
     for at in hidden:
         properties = messages[at].additional_properties
-        if properties.get(PRESERVED_KEY) and properties.get(PRESERVE_REASON_KEY) not in _OWN_HOLDS:
+        if is_preserved(messages[at]) and properties.get(PRESERVE_REASON_KEY) not in _OWN_HOLDS:
             _declined(DeclineReason.HELD, at=at, message=messages[at])
             return None
     resumed = apply_view(view, messages, current, paired, consumed, omitted=omitted)
