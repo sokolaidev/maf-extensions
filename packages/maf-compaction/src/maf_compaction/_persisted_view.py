@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Final, Literal, Protocol, cast
+from typing import Any, Final, Protocol, cast
 
 from agent_framework import Message
 from agent_framework._compaction import GROUP_ANNOTATION_KEY, SUMMARY_OF_MESSAGE_IDS_KEY
@@ -49,6 +49,12 @@ class MisfitReason(StrEnum):
     LAYOUT = "layout"
 
 
+class ViewMetadata(StrEnum):
+    """Store keys that carry metadata about both layout parts."""
+
+    INVALIDATION = "invalidation"
+
+
 class ViewInvalidationReason(StrEnum):
     """Host events that require a fresh view of the stored history."""
 
@@ -65,7 +71,7 @@ class ViewKey:
 
     conversation: str
     agent: str
-    part: ViewPart | Literal["invalidation"]
+    part: ViewPart | ViewMetadata
 
 
 @dataclass(frozen=True)
@@ -160,9 +166,13 @@ def _checked_layout(data: Any) -> tuple[list[list[Any]], list[dict[str, Any]], i
     sources, order, required = data.get("sources"), data.get("order"), data.get("required")
     if not isinstance(sources, list) or not isinstance(order, list):
         return None
-    if not isinstance(required, int) or isinstance(required, bool) or required < 0:
-        return None
     checked_sources = cast(list[Any], sources)
+    if (
+        not isinstance(required, int)
+        or isinstance(required, bool)
+        or not 0 <= required <= len(checked_sources)
+    ):
+        return None
     checked_order = cast(list[Any], order)
     for source in checked_sources:
         if not isinstance(source, list):
@@ -448,6 +458,7 @@ __all__ = [
     "StoredView",
     "ViewInvalidationReason",
     "ViewKey",
+    "ViewMetadata",
     "ViewPart",
     "ViewWriteConflict",
     "join_layouts",

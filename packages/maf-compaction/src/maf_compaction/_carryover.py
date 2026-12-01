@@ -187,6 +187,9 @@ class Handed:
     #: Each message's digest as the host was handed it (:func:`~._handed_form.handed_form`),
     #: which a persisted view records and matches; ``digests`` is the list this call handed.
     forms: list[str | None] | None = None
+    #: Persisted views must account for every covered source, including the unmodified tail.
+    require_all_sources: bool = False
+    rebuild_reason: str | None = None
 
     @classmethod
     def take(cls, messages: list[Message]) -> Handed:
@@ -332,9 +335,7 @@ class CarriedView:
             message is kept for message, kept in zip(messages, view, strict=False)
         )
 
-    def resume(
-        self, messages: list[Message], current: Handed, *, require_all_sources: bool = False
-    ) -> Resumed | None:
+    def resume(self, messages: list[Message], current: Handed) -> Resumed | None:
         """Replace the messages this view was built from with the view, keeping what is new.
 
         The list a call is handed says which messages are loaded copies and which the call
@@ -400,7 +401,7 @@ class CarriedView:
                 )
             standing = self.standing[position]
             if self.forms[position] != current.form(index):
-                if require_all_sources:
+                if current.require_all_sources:
                     return self._departed(f"stored source {position} changed between calls")
                 if current.forms is not None and any(
                     new is not old

@@ -64,6 +64,7 @@ def test_a_part_round_trips_and_refuses_another_version() -> None:
     assert PersistedViewPart.from_dict({**part.to_dict(), "version": VIEW_PART_VERSION - 1}) is None
     assert PersistedViewPart.from_dict({**part.to_dict(), "version": VIEW_PART_VERSION + 1}) is None
     assert PersistedViewPart.from_dict({**part.to_dict(), "layout": "{not json"}) is None
+    assert PersistedViewPart.from_dict({**part.to_dict(), "end": part.end + 1}) is None
 
 
 @pytest.mark.parametrize(
@@ -143,6 +144,7 @@ async def test_a_stale_writer_is_refused_and_parts_are_kept_apart() -> None:
         '{"sources": [["d", [], [], [], null]], "order": [{"insert": {}, "source": "bad"}], "required": 0}',
         '{"sources": [], "order": [{}], "required": 0}',
         '{"sources": [], "order": [], "required": -1}',
+        '{"sources": [], "order": [], "required": 1}',
         "[]",
     ],
 )

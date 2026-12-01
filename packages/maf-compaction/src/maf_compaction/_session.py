@@ -13,7 +13,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import partial
-from typing import Any, Final, Literal, cast
+from typing import Any, Final, cast
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
@@ -53,6 +53,7 @@ from ._persisted_view import (
     PersistedViewPart,
     ViewInvalidationReason,
     ViewKey,
+    ViewMetadata,
     ViewPart,
     ViewWriteConflict,
 )
@@ -382,7 +383,7 @@ class SessionCompactionRegistry:
             await _guarded_view_io(self._persist_view(session_id, strategy))
         return changed
 
-    def _view_key(self, session_id: str, part: ViewPart | Literal["invalidation"]) -> ViewKey:
+    def _view_key(self, session_id: str, part: ViewPart | ViewMetadata) -> ViewKey:
         return ViewKey(session_id, self.view_agent, part)
 
     async def _load_view(
@@ -396,6 +397,7 @@ class SessionCompactionRegistry:
         """
         if self.view_store is None:
             return
+        strategy._require_all_sources = True  # pyright: ignore[reportPrivateUsage]
         try:
             await self._offer_view(session_id, strategy, self.view_store)
         except Exception:
@@ -413,11 +415,14 @@ class SessionCompactionRegistry:
         # An offer stands for this pass only: one an earlier pass never matched is offered again
         # below, and a read that fails now offers nothing.
         turn.offered = False
-        marker = await store.read(self._view_key(session_id, "invalidation"))
+        marker = await store.read(self._view_key(session_id, ViewMetadata.INVALIDATION))
         generation = marker.etag if marker is not None else None
-        event = (
-            ViewInvalidationReason(marker.data["reason"]).value if marker is not None else "missing"
-        )
+        event = "missing"
+        if marker is not None:
+            try:
+                event = ViewInvalidationReason(marker.data.get("reason")).value
+            except ValueError:
+                event = "unreadable"
         config = await off_loop(strategy.configuration_fingerprint)
         known = self._views.get(session_id)
         held = strategy.carries_view or strategy.has_saved_view
@@ -453,14 +458,14 @@ class SessionCompactionRegistry:
                 turn.began(_TurnStart.NOT_OFFERED)
                 return
             strategy.forget_carried_view()
+        if current is not None and current.data.get("invalidation") != generation:
+            strategy.rebuild_view(event)
+            turn.began(_TurnStart.NOT_OFFERED)
+            return
         if earlier is None or current is None:
             reason = "none stored" if earlier is None and current is None else "a part is missing"
             strategy.rebuild_view(event if current is None and marker is not None else "missing")
             logger.info("Compaction persisted view not offered: %s.", reason)
-            turn.began(_TurnStart.NOT_OFFERED)
-            return
-        if current.data.get("invalidation") != generation:
-            strategy.rebuild_view(event)
             turn.began(_TurnStart.NOT_OFFERED)
             return
         # Parsing, hashing and joining the stored layout is history-wide: off the loop.
@@ -644,9 +649,11 @@ class SessionCompactionRegistry:
             for owner in (self._owners.get(session_id), session):
                 if isinstance(owner, AgentSession):
                     owner.state.pop(self.saved_view_key, None)
+        self._views.pop(session_id, None)
+        self._handed.pop(session_id, None)
         store = self.view_store
         if store is not None:
-            key = self._view_key(session_id, "invalidation")
+            key = self._view_key(session_id, ViewMetadata.INVALIDATION)
             # A content-addressed store must advance even for two successive rollbacks.
             marker = {"reason": event.value, "id": uuid4().hex}
             for attempt in range(_INVALIDATE_ATTEMPTS):
@@ -659,9 +666,6 @@ class SessionCompactionRegistry:
                         raise
             for part in ViewPart:
                 await _delete_stored(store, self._view_key(session_id, part))
-        self._views.pop(session_id, None)
-        # The turn's handed count belongs to the history being invalidated.
-        self._handed.pop(session_id, None)
         logger.info("Compaction persisted view invalidated by the host: %s.", event.value)
 
     def _remember_merge_state(self, session: AgentSession) -> None:
@@ -1048,9 +1052,7 @@ class SessionToolResultRecallMiddleware(ChatMiddleware):
                         handed = list(messages)
                         try:
                             return await strategy.compact_before(
-                                messages,
-                                options=context.options or {},
-                                persisted=self.registry.view_store is not None,
+                                messages, options=context.options or {}
                             )
                         finally:
                             handed_sources = self.registry._note_handed(  # pyright: ignore[reportPrivateUsage]

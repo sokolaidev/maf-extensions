@@ -1687,6 +1687,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._pass_mode = PASS_MODE_UNDECIDED
         self._pass_outcome = PASS_MODE_UNDECIDED
         self._rebuild_reason: str | None = None
+        self._require_all_sources = False
         self._pass_continued = False
         self._pass_resumed_saved = False
         # Only source-bound decisions may replay across retained reasoning.
@@ -2811,9 +2812,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             raise CompactionBudgetExceeded(overhead, available)
         return available - overhead
 
-    async def compact_before(
-        self, messages: list[Message], *, options: Mapping[str, Any], persisted: bool = False
-    ) -> bool:
+    async def compact_before(self, messages: list[Message], *, options: Mapping[str, Any]) -> bool:
         """Compact outgoing messages, optionally starting a turn from a previously saved view.
 
         Every pass logs its summary line, a pass that fails or is cancelled included: one that
@@ -2826,13 +2825,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         try:
             # Bound before a view is resumed, which reads the marks of what it hides.
             with superseding(messages, self._supersede_key):
-                return await self._compact_before(messages, options=options, persisted=persisted)
+                return await self._compact_before(messages, options=options)
         finally:
             self._log_merge_events("Compaction pass", mode=self._pass_mode)
 
-    async def _compact_before(
-        self, messages: list[Message], *, options: Mapping[str, Any], persisted: bool
-    ) -> bool:
+    async def _compact_before(self, messages: list[Message], *, options: Mapping[str, Any]) -> bool:
         saved_view, self._saved_view = self._saved_view, None
         try:
             budget = self.sending_budget(options)
@@ -2843,20 +2840,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 ) from exc
             raise
         handed = await off_loop(Handed.take, messages)
-        carried, self._carried = self._carried, None
-        resumed = (
-            await off_loop(carried.resume, messages, handed, require_all_sources=persisted)
-            if carried is not None
-            else None
+        handed.require_all_sources = self._require_all_sources or (
+            saved_view is not None and self._saved_view_source == PASS_MODE_PERSISTED
         )
+        carried, self._carried = self._carried, None
+        resumed = await off_loop(carried.resume, messages, handed) if carried is not None else None
         if carried is None and saved_view is not None:
             resumed = await off_loop(
-                resume_saved_view,
-                saved_view,
-                self.session_state(),
-                messages,
-                handed,
-                require_all_sources=persisted or self._saved_view_source == PASS_MODE_PERSISTED,
+                resume_saved_view, saved_view, self.session_state(), messages, handed
             )
         if resumed is not None and resumed.restored:
             self._calls_resumed += 1
@@ -2867,8 +2858,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             saved_source=self._saved_view_source,
         )
         self._pass_mode = mode
-        reason = self._rebuild_reason or (
-            "history_mismatch" if carried is not None or saved_view is not None else "missing"
+        reason = (
+            self._rebuild_reason
+            or handed.rebuild_reason
+            or ("history_mismatch" if carried is not None or saved_view is not None else "missing")
         )
         self._pass_outcome = "incremental" if resumed is not None else f"rebuild reason={reason}"
         self._rebuild_reason = None

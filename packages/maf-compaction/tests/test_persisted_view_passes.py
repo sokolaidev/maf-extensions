@@ -51,9 +51,7 @@ async def _pass(registry: Any, session: AgentSession, messages: list[Message]) -
             strategy = cast(_Composed, stack.strategy)
             await registry._load_view(session.session_id, strategy)
             try:
-                return await strategy.compact_before(
-                    messages, options={}, persisted=registry.view_store is not None
-                )
+                return await strategy.compact_before(messages, options={})
             except CompactionBudgetExceeded:
                 return True
             finally:
@@ -1835,6 +1833,47 @@ class _ReadFailsOnce(InMemoryViewStore):
             self.failing = False
             raise OSError("store unavailable")
         return await super().read(key)
+
+
+async def test_a_warm_registry_rebuilds_when_it_cannot_read_the_invalidation_record(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    raw = _transcript(14, 10, 6)
+    store = _ReadFailsOnce()
+    session = AgentSession(session_id="unobserved-event")
+    owner = _registry(_budget(raw, 0.6), [], view_store=store)
+    await _guarded_run_pass(owner, session, copy.deepcopy(raw))
+    before = await store.read(ViewKey(session.session_id, "agent", ViewPart.CURRENT))
+    assert before is not None
+    store.failing = True
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _guarded_run_pass(owner, session, copy.deepcopy(raw))
+    assert _outcome(caplog) == "rebuild reason=unreadable"
+    assert await store.read(ViewKey(session.session_id, "agent", ViewPart.CURRENT)) == before
+
+
+async def test_a_cold_reader_rejects_both_old_parts_after_interrupted_invalidation(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw = _transcript(14, 10, 6)
+    budget = _budget(raw, 0.6)
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="interrupted")
+    owner = _registry(budget, [], view_store=store)
+    await _pass(owner, session, copy.deepcopy(raw))
+
+    async def unavailable(key: ViewKey, *, etag: str) -> None:
+        raise OSError("store unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "delete", unavailable)
+        with pytest.raises(OSError):
+            await owner.invalidate_view(session, reason="rollback")
+    for part in ViewPart:
+        assert await store.read(ViewKey(session.session_id, "agent", part)) is not None
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _pass(_registry(budget, [], view_store=store), session, copy.deepcopy(raw))
+    assert _outcome(caplog) == "rebuild reason=rollback"
 
 
 async def _guarded_run_pass(registry: Any, session: AgentSession, messages: list[Message]) -> None:

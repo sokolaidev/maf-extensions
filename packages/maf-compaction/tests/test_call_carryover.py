@@ -180,7 +180,7 @@ async def _compact(strategy: _Composed, messages: list[Message]) -> list[Any]:
 
 
 def _without_carrying(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(CarriedView, "resume", lambda self, messages, current, **kwargs: None)
+    monkeypatch.setattr(CarriedView, "resume", lambda self, messages, current: None)
 
 
 async def _run(

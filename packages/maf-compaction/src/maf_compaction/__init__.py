@@ -74,6 +74,7 @@ from ._persisted_view import (
     StoredView,
     ViewInvalidationReason,
     ViewKey,
+    ViewMetadata,
     ViewPart,
     ViewWriteConflict,
 )
@@ -209,6 +210,7 @@ __all__ = [
     "ToolResultRecallMiddleware",
     "UserTurnAnchoredSummarizationCompactionStrategy",
     "ViewKey",
+    "ViewMetadata",
     "ViewPart",
     "ViewWriteConflict",
     "any_preserved",
