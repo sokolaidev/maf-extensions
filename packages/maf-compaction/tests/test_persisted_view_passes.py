@@ -24,6 +24,7 @@ from maf_compaction import (
     _handed_form,
     handed_form,
 )
+from maf_compaction._composed import ViewWriteSkip
 from maf_compaction._handed_form import handed_digest
 from maf_compaction._view_digest import content_digest
 
@@ -134,7 +135,11 @@ async def test_a_view_bound_to_other_decisions_is_not_offered(
             _registry(budget, [], view_store=store), session, _Rebuilding(transcript).hand()
         )
 
-    assert any("it is bound to other decisions" in r.getMessage() for r in caplog.records)
+    refused = [r.getMessage() for r in caplog.records if "bound to other" in r.getMessage()]
+    assert refused == [
+        "Compaction persisted view not offered: it is bound to other decisions or settings "
+        "(decisions: shed_ids)."
+    ], refused
     assert _modes(caplog)[0].startswith("full")
 
 
@@ -262,7 +267,11 @@ async def test_a_view_written_under_other_settings_is_not_offered(
             await reconfigured._load_view("settings", reconfiguring)
         assert not reconfiguring.has_saved_view
 
-    assert any("other decisions or settings" in r.getMessage() for r in caplog.records)
+    refused = [r.getMessage() for r in caplog.records if "bound to other" in r.getMessage()]
+    assert refused == [
+        "Compaction persisted view not offered: it is bound to other decisions or settings "
+        "(settings)."
+    ], refused
 
 
 def test_a_layout_json_refuses_is_no_saved_view_rather_than_an_error(
@@ -301,13 +310,13 @@ async def test_the_layout_is_built_off_the_event_loop(monkeypatch: pytest.Monkey
     transcript = _transcript(14, 10, 6)
     loop_thread = threading.get_ident()
     threads: list[int] = []
-    original = _Composed.persisted_view_parts
+    original = _Composed.persisted_view_parts_or_skip
 
     def recorded(self: _Composed, **kwargs: Any) -> Any:
         threads.append(threading.get_ident())
         return original(self, **kwargs)
 
-    monkeypatch.setattr(_Composed, "persisted_view_parts", recorded)
+    monkeypatch.setattr(_Composed, "persisted_view_parts_or_skip", recorded)
     registry = _registry(_budget(transcript, 0.6), [], view_store=InMemoryViewStore())
     await _pass(registry, AgentSession(session_id="off"), _Rebuilding(transcript).hand())
 
@@ -583,6 +592,8 @@ async def _run_pass(registry: Any, session: AgentSession, messages: list[Message
                     await registry._persist_view(
                         session.session_id, strategy, handed_sources=handed_sources
                     )
+                elif registry.view_store is not None:
+                    registry.note_view_skip(session.session_id, ViewWriteSkip.TURN_UNMAPPED)
 
     await apply_compaction(messages, strategy=compact)
 
@@ -1472,3 +1483,121 @@ def test_an_item_freed_while_the_registry_notes_another_does_not_deadlock(
     noting.join(timeout=10)
 
     assert not noting.is_alive()
+
+
+async def test_a_view_stored_without_its_binding_inputs_says_so_when_refused(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """#3094: a part written before the inputs were recorded cannot say what moved."""
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="unrecorded")
+    await _pass(_registry(budget, [], view_store=store), session, _Rebuilding(transcript).hand())
+    key = ViewKey("unrecorded", "agent", ViewPart.CURRENT)
+    stored = store._parts[key]
+    assert "inputs" in stored.data
+    stored.data.pop("inputs")
+    state = session.state["maf_compaction"]
+    state["strategy"]["shed_ids"] = [*state["strategy"]["shed_ids"], "phantom"]
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _pass(
+            _registry(budget, [], view_store=store), session, _Rebuilding(transcript).hand()
+        )
+
+    assert any(r.getMessage().endswith("(its inputs were not recorded).") for r in caplog.records)
+
+
+async def test_each_turn_logs_one_info_line_of_how_it_began_and_what_it_wrote(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """#3094: the turn line is the trend to follow.
+
+    A turn that lost its carried view mid-turn rebuilds, moving its decisions, and writes no
+    more; the next turn refuses the stored view and names the moved entries, then writes a view
+    of its own that the turn after it restores.
+    """
+    transcript = _transcript(14, 10, 6)
+    store = InMemoryViewStore()
+    registry = _registry(_budget(transcript, 0.6), [], view_store=store)
+    session = AgentSession(session_id="trend")
+    in_run = copy.deepcopy(transcript)
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _run_pass(registry, session, in_run)
+        cast(_Composed, registry._cache["trend"].strategy).forget_carried_view()
+        await _run_pass(
+            registry, session, [*in_run, *_call_pair("calls_run1", "{}", "af-call-1", size=20_000)]
+        )
+        await registry._end_turn("trend")
+        for _ in range(2):
+            await _run_pass(registry, session, copy.deepcopy(in_run))
+            await registry._end_turn("trend")
+
+    lines = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    turns = [line for line in lines if line.startswith("Compaction persisted view turn:")]
+    assert turns == [
+        "Compaction persisted view turn: start=not offered, written=1, skipped=1 "
+        f"({ViewWriteSkip.TURN_UNMAPPED.value}: 1), conflicts=0, unobserved=0.",
+        "Compaction persisted view turn: start=not offered, written=1, skipped=0, "
+        "conflicts=0, unobserved=0.",
+        "Compaction persisted view turn: start=restored from the store, written=1, skipped=0, "
+        "conflicts=0, unobserved=0.",
+    ], turns
+    refused = [line for line in lines if "bound to other" in line]
+    assert refused == [
+        "Compaction persisted view not offered: it is bound to other decisions or settings "
+        "(decisions: kept_records, record_order, shed_ids)."
+    ], refused
+    assert "trend" not in registry._view_turns
+
+
+async def test_a_pass_that_writes_or_skips_logs_it_at_debug_on_the_carryover_logger(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    transcript = _transcript(14, 10, 6)
+    registry = _registry(_budget(transcript, 0.6), [], view_store=InMemoryViewStore())
+    session = AgentSession(session_id="per-pass")
+    with caplog.at_level(logging.DEBUG, logger="maf_compaction._carryover"):
+        await _run_pass(registry, session, copy.deepcopy(transcript))
+        registry.note_view_skip("per-pass", ViewWriteSkip.DECISIONS_MOVED)
+
+    lines = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "maf_compaction._carryover" and "persisted view" in r.getMessage()
+    ]
+    assert len(lines) == 2, lines
+    assert lines[0].startswith("Compaction persisted view written: 2 part(s), ")
+    assert lines[1] == (
+        f"Compaction persisted view not written: {ViewWriteSkip.DECISIONS_MOVED.value}."
+    )
+
+
+async def test_release_drops_the_turns_view_outcomes() -> None:
+    transcript = _transcript(14, 10, 6)
+    registry = _registry(_budget(transcript, 0.6), [], view_store=InMemoryViewStore())
+    await _run_pass(registry, AgentSession(session_id="gone"), copy.deepcopy(transcript))
+    assert "gone" in registry._view_turns
+
+    registry.release("gone")
+
+    assert "gone" not in registry._view_turns
+
+
+def test_a_refusal_names_each_moved_input_and_caps_the_decision_names() -> None:
+    from maf_compaction._session import (
+        _MAX_NAMED_INPUTS,  # pyright: ignore[reportPrivateUsage]
+        _moved_inputs,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    names = [f"entry{i:02d}" for i in range(_MAX_NAMED_INPUTS + 3)]
+    stored = {"settings": "a", "earlier": "e", "decisions": {name: "x" for name in names}}
+    now = {"settings": "b", "earlier": "f", "decisions": {name: "y" for name in names}}
+
+    moved = _moved_inputs(stored, now)
+
+    shown = ", ".join(names[:_MAX_NAMED_INPUTS])
+    assert moved == f"settings; earlier part; decisions: {shown} and 3 more"
+    assert _moved_inputs(stored, stored) == "no recorded input differs"
+    assert _moved_inputs(stored, None) == "the settings cannot be fingerprinted"

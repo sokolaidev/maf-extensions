@@ -5,14 +5,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Generator
 from contextlib import AsyncExitStack, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field
+from enum import StrEnum
 from functools import partial
-from typing import Any, Final
+from typing import Any, Final, cast
 from weakref import WeakValueDictionary
 
 from agent_framework import (
@@ -35,9 +36,13 @@ from ._carryover import _is_transient  # pyright: ignore[reportPrivateUsage]
 from ._carryover import logger as _carryover_logger
 from ._composed import (
     PASS_MODE_PERSISTED,
+    VIEW_INPUT_DECISIONS,
+    VIEW_INPUT_EARLIER,
+    VIEW_INPUT_SETTINGS,
     SavedLayoutOutcome,
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     ViewReleaseReason,
+    ViewWriteSkip,
     _RecordMergeWork,  # pyright: ignore[reportPrivateUsage]
     log_view_release,
 )
@@ -138,6 +143,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_VIEW_AGENT: Final[str] = "agent"
 #: Reads and deletes an invalidation tries before a part that keeps changing raises.
 _INVALIDATE_ATTEMPTS: Final[int] = 3
+#: The most decision entries a refused view names before it counts the rest.
+_MAX_NAMED_INPUTS: Final[int] = 8
 
 
 class SessionCompactionRegistry:
@@ -189,6 +196,8 @@ class SessionCompactionRegistry:
         # Per session, how many sources the running turn's first pass was handed: what the
         # host has stored. Dropped with the turn's carried view, so bounded by running turns.
         self._handed: dict[str, _TurnSources] = {}
+        # Per session, the running turn's view-store outcomes, logged once when it ends (#3094).
+        self._view_turns: dict[str, _ViewTurn] = {}
         self._owners: WeakValueDictionary[str, AgentSession] = WeakValueDictionary()
         self._cache: OrderedDict[str, CompactionStack] = OrderedDict()
         self._active: dict[str, _Binding] = {}
@@ -263,6 +272,7 @@ class SessionCompactionRegistry:
                     log_view_release(ViewReleaseReason.EVICTED, session_id=evicted)
                 self._owners.pop(evicted, None)
                 self._views.pop(evicted, None)
+                self._view_turns.pop(evicted, None)
                 # Not the turn's handed count: a turn can go on after its stack is evicted, and
                 # a later pass would count the run's own messages as handed. It goes when the
                 # turn ends, which releases the view whether the stack is cached or not.
@@ -295,6 +305,7 @@ class SessionCompactionRegistry:
         self._owners.pop(session_id, None)
         self._views.pop(session_id, None)
         self._handed.pop(session_id, None)
+        self._view_turns.pop(session_id, None)
         self._discard_merge_work(session_id)
 
     def _discard_merge_work(self, session_id: str) -> None:
@@ -335,6 +346,8 @@ class SessionCompactionRegistry:
             )
 
     async def _end_turn(self, session_id: str) -> None:
+        if (turn := self._view_turns.pop(session_id, None)) is not None:
+            turn.log()
         if self.saved_view_key is None:
             self.release_carried_view(session_id)
         else:
@@ -390,7 +403,9 @@ class SessionCompactionRegistry:
         store = self.view_store
         if store is None:
             return
+        turn = self._view_turns.setdefault(session_id, _ViewTurn())
         if strategy.carries_view or strategy.has_saved_view:
+            turn.began(_TurnStart.CARRIED)
             known = self._views.get(session_id)
             if known is None or any(part not in known.etags for part in ViewPart):
                 await self._observe(session_id)
@@ -407,12 +422,15 @@ class SessionCompactionRegistry:
         if earlier is None or current is None:
             reason = "none stored" if earlier is None and current is None else "a part is missing"
             logger.info("Compaction persisted view not offered: %s.", reason)
+            turn.began(_TurnStart.NOT_OFFERED)
             return
         # Parsing, hashing and joining the stored layout is history-wide: off the loop.
         accepted = await off_loop(partial(_accepted_view, strategy, earlier.data, current.data))
         if isinstance(accepted, str):
             logger.info("Compaction persisted view not offered: %s.", accepted)
+            turn.began(_TurnStart.NOT_OFFERED)
             return
+        turn.began(_TurnStart.RESTORED)
         offer, earlier_digest, earlier_sources = accepted
         strategy.restore_saved_view(offer, source=PASS_MODE_PERSISTED)
         # The stored earlier part is this process's now, so an unchanged one is not rewritten.
@@ -482,6 +500,7 @@ class SessionCompactionRegistry:
             # process's view may be the older one: drop it, and the next pass reads first.
             strategy.forget_carried_view(reason=ViewReleaseReason.VERSIONS_UNOBSERVED)
             self._views.pop(session_id, None)
+            self._view_turn(session_id).unobserved += 1
             logger.info(
                 "Compaction persisted view not written: the stored versions were not observed "
                 "before the pass."
@@ -490,19 +509,21 @@ class SessionCompactionRegistry:
         # History-wide work: off the loop, as the pass's own steps are.
         view = await off_loop(
             partial(
-                strategy.persisted_view_parts,
+                strategy.persisted_view_parts_or_skip,
                 unchanged_earlier=state.earlier_digest,
                 handed_sources=handed_sources,
             )
         )
-        if view is None:
+        if isinstance(view, ViewWriteSkip):
+            self.note_view_skip(session_id, view)
             return
-        earlier, earlier_digest, current, binding = view
+        earlier, earlier_digest, current, binding, inputs = view
         bound = await off_loop(strategy.view_decisions_digest)
         parts: list[PersistedViewPart] = []
         if earlier is None and state.earlier_sources is not None:
             earlier_sources = state.earlier_sources
         elif earlier is None:
+            self.note_view_skip(session_id, ViewWriteSkip.EARLIER_UNCOUNTED)
             return
         else:
             earlier_sources = _source_count(earlier)
@@ -510,7 +531,9 @@ class SessionCompactionRegistry:
                 PersistedViewPart(ViewPart.EARLIER, 0, earlier_sources, earlier, earlier_digest)
             )
         end = earlier_sources + _source_count(current)
-        parts.append(PersistedViewPart(ViewPart.CURRENT, earlier_sources, end, current, binding))
+        parts.append(
+            PersistedViewPart(ViewPart.CURRENT, earlier_sources, end, current, binding, inputs)
+        )
         for part in parts:
             key = self._view_key(session_id, part.part)
             try:
@@ -521,6 +544,7 @@ class SessionCompactionRegistry:
                 # pass reads the newer view or rebuilds.
                 strategy.forget_carried_view(reason=ViewReleaseReason.NEWER_STORED)
                 self._views.pop(session_id, None)
+                self._view_turn(session_id).conflicts += 1
                 logger.info("Compaction persisted view not written: another writer's is newer.")
                 return
             state.etags[part.part] = etag
@@ -528,6 +552,18 @@ class SessionCompactionRegistry:
                 state.earlier_digest = earlier_digest
                 state.earlier_sources = earlier_sources
         state.bound = bound
+        self._view_turn(session_id).written += 1
+        _carryover_logger.debug(
+            "Compaction persisted view written: %d part(s), %d sources.", len(parts), end
+        )
+
+    def _view_turn(self, session_id: str) -> _ViewTurn:
+        return self._view_turns.setdefault(session_id, _ViewTurn())
+
+    def note_view_skip(self, session_id: str, reason: ViewWriteSkip) -> None:
+        """Count and log at DEBUG a pass that left the stored view as it was (#3094)."""
+        self._view_turn(session_id).skipped[reason] += 1
+        _carryover_logger.debug("Compaction persisted view not written: %s.", reason.value)
 
     async def invalidate_view(self, session: AgentSession | str) -> None:
         """Remove a session's stored view, so its next pass starts from the stored history.
@@ -714,7 +750,8 @@ def _accepted_view(
     if binding is None or second.config != binding:
         # Decisions or settings changed after the parts were written, or the earlier part is
         # not the one the current part was written with: an interrupted or overtaken write.
-        return "it is bound to other decisions or settings"
+        moved = _moved_inputs(second.inputs, strategy.view_binding_inputs(earlier_digest))
+        return f"it is bound to other decisions or settings ({moved})"
     offer = strategy.persisted_view_offer(first.layout, second.layout)
     if offer is None:
         return "its parts do not join"
@@ -735,6 +772,37 @@ async def _delete_stored(store: CompactedViewStore, key: ViewKey) -> None:
     raise ViewWriteConflict(f"{key.part} view of {key.agent!r} kept changing while invalidated")
 
 
+def _moved_inputs(stored: dict[str, Any] | None, now: dict[str, Any] | None) -> str:
+    """Which recorded binding inputs differ from this process's, as a short phrase (#3094).
+
+    Decision entries are named by this package's own keys, never a host's text.
+    """
+    if now is None:
+        return "the settings cannot be fingerprinted"
+    if stored is None:
+        return "its inputs were not recorded"
+    moved: list[str] = []
+    if stored.get(VIEW_INPUT_SETTINGS) != now[VIEW_INPUT_SETTINGS]:
+        moved.append("settings")
+    if stored.get(VIEW_INPUT_EARLIER) != now[VIEW_INPUT_EARLIER]:
+        moved.append("earlier part")
+    before = stored.get(VIEW_INPUT_DECISIONS)
+    after: dict[str, str] = now[VIEW_INPUT_DECISIONS]
+    if not isinstance(before, dict):
+        moved.append("decisions")
+    else:
+        recorded = cast(dict[str, Any], before)
+        names = sorted(
+            name for name in recorded.keys() | after.keys() if recorded.get(name) != after.get(name)
+        )
+        if names:
+            shown = names[:_MAX_NAMED_INPUTS]
+            more = len(names) - len(shown)
+            listed = ", ".join(shown) + (f" and {more} more" if more else "")
+            moved.append(f"decisions: {listed}")
+    return "; ".join(moved) if moved else "no recorded input differs"
+
+
 def _source_count(layout: str) -> int:
     return len(json.loads(layout)["sources"])
 
@@ -745,6 +813,46 @@ async def _guarded_view_io(io: Awaitable[None]) -> None:
         await io
     except Exception as error:  # noqa: BLE001 - the view is an optimisation, the pass is not
         logger.warning("Compaction persisted view store failed (%s).", type(error).__name__)
+
+
+class _TurnStart(StrEnum):
+    """How a turn's first pass found the view (#3094)."""
+
+    CARRIED = "carried by this process"
+    RESTORED = "restored from the store"
+    NOT_OFFERED = "not offered"
+
+
+@dataclass
+class _ViewTurn:
+    """One turn's view-store outcomes, logged at INFO once when the turn ends (#3094).
+
+    One line a turn, with counts and fixed phrases only, so a log query can follow how often a
+    conversation's turns resume from the store and why passes leave it unwritten.
+    """
+
+    start: _TurnStart | None = None
+    written: int = 0
+    skipped: Counter[ViewWriteSkip] = field(default_factory=lambda: Counter[ViewWriteSkip]())
+    conflicts: int = 0
+    unobserved: int = 0
+
+    def began(self, start: _TurnStart) -> None:
+        if self.start is None:
+            self.start = start
+
+    def log(self) -> None:
+        skipped = "; ".join(f"{reason.value}: {count}" for reason, count in self.skipped.items())
+        logger.info(
+            "Compaction persisted view turn: start=%s, written=%d, skipped=%d%s, "
+            "conflicts=%d, unobserved=%d.",
+            (self.start or _TurnStart.NOT_OFFERED).value,
+            self.written,
+            self.skipped.total(),
+            f" ({skipped})" if skipped else "",
+            self.conflicts,
+            self.unobserved,
+        )
 
 
 @dataclass
@@ -856,6 +964,10 @@ class SessionToolResultRecallMiddleware(ChatMiddleware):
                                     self.registry._persist_view(  # pyright: ignore[reportPrivateUsage]
                                         session.session_id, strategy, handed_sources=handed_sources
                                     )
+                                )
+                            elif self.registry.view_store is not None:
+                                self.registry.note_view_skip(
+                                    session.session_id, ViewWriteSkip.TURN_UNMAPPED
                                 )
                     return await stack.strategy(messages)
 
