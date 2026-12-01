@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.23.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.22.7...maf-compaction-v0.23.0) (2026-12-01)
+
+
+### Features
+
+* **compaction:** let a newer preserved copy of a host's state supersede the older ones for a pass ([#3093](https://github.com/sokolaidev/maf-extensions/issues/3093)) ([ff6fae8](https://github.com/sokolaidev/maf-extensions/commit/ff6fae883113ea2046a935d52c5fbc39074a5b35))
+* **compaction:** ship file and Azure Blob stores for the persisted view ([#3081](https://github.com/sokolaidev/maf-extensions/issues/3081)) ([4984619](https://github.com/sokolaidev/maf-extensions/commit/49846198db335e2bf9c4e79879de04250158a6a3))
+
+
+### Fixes
+
+* **compaction:** ask for a record when unrecorded tool groups push a prompt over its sending budget ([#3097](https://github.com/sokolaidev/maf-extensions/issues/3097)) ([d2fb15f](https://github.com/sokolaidev/maf-extensions/commit/d2fb15fe3328199548cad7b3c96900235ac0ec76))
+* **compaction:** rebuild invalidated views before reuse and log the reason ([#3099](https://github.com/sokolaidev/maf-extensions/issues/3099)) ([55ba1b5](https://github.com/sokolaidev/maf-extensions/commit/55ba1b5167d2d387d6464e6265037ba61c2f6abb))
+* **compaction:** say which input a refused persisted view was bound to, and log each turn's view outcomes ([#3095](https://github.com/sokolaidev/maf-extensions/issues/3095)) ([04e0b02](https://github.com/sokolaidev/maf-extensions/commit/04e0b0283375948f75dc495b2bcad656b55a21cb))
+
 ## [0.22.7](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.22.6...maf-compaction-v0.22.7) (2026-11-30)
 
 
