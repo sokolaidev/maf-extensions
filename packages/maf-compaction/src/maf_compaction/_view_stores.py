@@ -26,6 +26,7 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
+from ._offload import off_loop
 from ._persisted_view import StoredView, ViewKey, ViewWriteConflict
 
 if TYPE_CHECKING:
@@ -167,8 +168,11 @@ class FileViewStore:
     bytes still makes a writer holding the older version conflict. The compare-and-replace holds
     a lock shared by every file store in the process and seen by no other process, so processes
     that share a view need :class:`BlobViewStore` or a store of their own. Encoding, decoding and
-    file access, path resolution included, run off the event loop. ``prefix`` must be a relative
-    path that stays below ``root``; anything else raises ValueError.
+    file access, path resolution included, run off the event loop. A cancelled write, delete or
+    purge that has started finishes before the cancellation reaches the caller, so no abandoned
+    worker changes the files after the caller has moved on; one not yet started never runs.
+    ``prefix`` must be a relative path that stays below ``root``; anything else raises
+    ValueError.
     """
 
     def __init__(self, root: Path | str, *, prefix: str = VIEW_PREFIX) -> None:
@@ -184,15 +188,15 @@ class FileViewStore:
 
     async def write(self, key: ViewKey, data: dict[str, Any], *, etag: str | None) -> str:
         """Store ``data`` if the stored version is ``etag``; raise ViewWriteConflict otherwise."""
-        return await asyncio.to_thread(self._write, key, data, etag)
+        return await off_loop(self._write, key, data, etag)
 
     async def delete(self, key: ViewKey, *, etag: str) -> None:
         """Remove the part if the stored version is ``etag``; a part already gone is no error."""
-        await asyncio.to_thread(self._delete, key, etag)
+        await off_loop(self._delete, key, etag)
 
     async def purge_conversation(self, conversation: str) -> None:
         """Delete every agent's parts of ``conversation``, whatever their versions."""
-        await asyncio.to_thread(self._purge, conversation)
+        await off_loop(self._purge, conversation)
 
     def _read(self, key: ViewKey) -> StoredView | None:
         return _read_stored(self._path(key))

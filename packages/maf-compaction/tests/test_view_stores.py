@@ -410,6 +410,34 @@ async def test_encoding_and_decoding_run_off_the_event_loop(
     assert loop_thread not in threads["encode"] | threads["decode"]
 
 
+async def test_a_cancelled_write_finishes_before_the_caller_moves_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = FileViewStore(tmp_path)
+    entered, release = threading.Event(), threading.Event()
+    encode = _view_stores._encode  # pyright: ignore[reportPrivateUsage]
+
+    def slow_encode(data: dict[str, Any]) -> bytes:
+        entered.set()
+        release.wait(5)
+        return encode(data)
+
+    monkeypatch.setattr(_view_stores, "_encode", slow_encode)
+    writing = asyncio.ensure_future(store.write(_key(), PART, etag=None))
+    while not entered.is_set():
+        await asyncio.sleep(0.01)
+    writing.cancel()
+    asyncio.get_running_loop().call_later(0.2, release.set)
+
+    with pytest.raises(asyncio.CancelledError):
+        await writing
+    # The caller saw the cancellation only once the write was done, so this purge follows it.
+    await store.purge_conversation("c1")
+    await asyncio.sleep(0.5)
+
+    assert await store.read(_key()) is None
+
+
 async def test_a_store_prefix_places_every_part_under_it(tmp_path: Path) -> None:
     container = _FakeContainer()
     await _blob_store(container).write(_key(), PART, etag=None)
