@@ -2935,11 +2935,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             return found
 
         fallback = self.tool_results.fallback
-        composed = settings(self)
-        if self._supersede_key is not None:
-            composed[_SUPERSEDE_KEY_SETTING] = _callable_fingerprint(self._supersede_key)
         superseded = self._superseded
+        # Every callable setting is fingerprinted inside the boundary, so one that cannot be
+        # represented declines persisted views rather than failing the call.
         try:
+            composed = settings(self)
+            if self._supersede_key is not None:
+                composed[_SUPERSEDE_KEY_SETTING] = _callable_fingerprint(self._supersede_key)
             # Added only when on, so a configuration without it keeps the digest it had.
             resources = (
                 {}

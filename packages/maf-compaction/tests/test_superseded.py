@@ -1060,3 +1060,17 @@ async def test_a_preserved_result_a_newer_copy_releases_is_still_never_shortened
     with superseding(messages, state_key):
         await _strategy()(messages)
     assert _result_of(messages, "r1").result == BODY
+
+
+class _StateKeyWithClient:
+    def __init__(self) -> None:
+        self.client = object()
+
+    def __call__(self, message: Message) -> str | None:
+        return None
+
+
+def test_an_unrepresentable_supersede_key_declines_views_instead_of_raising() -> None:
+    strategy = _composed(supersede_key=_StateKeyWithClient())
+    assert strategy.configuration_fingerprint() is None
+    assert strategy.persisted_view_binding("earlier", "current") is None
