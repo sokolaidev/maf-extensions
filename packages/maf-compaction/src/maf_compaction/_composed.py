@@ -215,6 +215,29 @@ class SavedLayoutOutcome(StrEnum):
     NO_OWNER = "no live session to save its layout in"
 
 
+class ViewWriteSkip(StrEnum):
+    """Why a pass left the stored view as it was (#3094)."""
+
+    NO_CARRIED_VIEW = "the pass carries no view"
+    DECISIONS_MOVED = "the decisions moved past its storing pass"
+    UNREPRESENTABLE = "its layout cannot be represented"
+    PRODUCED_ACROSS_CUT = "a message the run produced stands for sources the host handed"
+    NO_TURN_SPLIT = "its layout does not split at the turn boundary"
+    NOT_SERIALIZABLE = "its layout cannot be serialized"
+    NO_FINGERPRINT = "the settings cannot be fingerprinted"
+    EARLIER_UNCOUNTED = "the unchanged earlier part's source count is not known"
+    TURN_UNMAPPED = "the turn's carried view was lost or declined after a pass carried one"
+
+
+#: Keys of a current part's recorded binding inputs (#3094).
+VIEW_INPUT_SETTINGS: Final[str] = "settings"
+VIEW_INPUT_EARLIER: Final[str] = "earlier"
+VIEW_INPUT_DECISIONS: Final[str] = "decisions"
+#: The decision entries whose own entries are fingerprinted one by one: their keys are names
+#: this package chose, never a host's ids, so a refused view can name them.
+_NAMED_DECISION_ENTRIES: Final[frozenset[str]] = frozenset({"decisions"})
+
+
 def log_view_release(
     reason: ViewReleaseReason,
     outcome: SavedLayoutOutcome | None = None,
@@ -1663,6 +1686,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._merge_event_lock = threading.Lock()
         self._pass_mode = PASS_MODE_UNDECIDED
         self._pass_continued = False
+        self._pass_resumed_saved = False
         # Only source-bound decisions may replay across retained reasoning.
         self._record_order: list[RecordEdit] = []
         self._shed_ids: set[str] = set()
@@ -2499,6 +2523,24 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._saved_view_source = source
 
     @property
+    def pass_decided(self) -> bool:
+        """Whether the last pass chose what to start from, before it failed or finished (#3094).
+
+        False for one that stopped earlier, as when the call's overhead alone exceeds the budget:
+        it never matched a layout it was offered.
+        """
+        return self._pass_mode != PASS_MODE_UNDECIDED
+
+    @property
+    def pass_resumed_saved_view(self) -> bool:
+        """Whether the last pass began from a saved or persisted layout it was offered (#3094).
+
+        False when it had none, declined the offered layout and rebuilt, or began from a view an
+        earlier pass carried.
+        """
+        return self._pass_resumed_saved
+
+    @property
     def pass_continued_view(self) -> bool:
         """Whether the last pass began from the view an earlier pass carried, restored or not.
 
@@ -2531,17 +2573,30 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         it is simply new history after the view. None when an inserted message stands for
         sources on both sides of that cut.
         """
+        parts = self.persisted_view_parts_or_skip(
+            unchanged_earlier=unchanged_earlier, handed_sources=handed_sources
+        )
+        return None if isinstance(parts, ViewWriteSkip) else parts[:4]
+
+    def persisted_view_parts_or_skip(
+        self, *, unchanged_earlier: str | None = None, handed_sources: int | None = None
+    ) -> tuple[str | None, str, str, str, dict[str, Any]] | ViewWriteSkip:
+        """:meth:`persisted_view_parts` with the binding's inputs, or why there is no view.
+
+        The inputs (:meth:`view_binding_inputs`) are stored with the current part, so a later
+        process that refuses the view can say which of them moved (#3094).
+        """
         carried = self._carried
         if carried is None:
-            return None
+            return ViewWriteSkip.NO_CARRIED_VIEW
         decisions = self.session_state()
         if carried.decisions_before_storage is not None and _view_decisions(
             carried.decisions_before_storage
         ) != _view_decisions(decisions):
-            return None
+            return ViewWriteSkip.DECISIONS_MOVED
         data = _layout_data(carried)
         if data is None:
-            return None
+            return ViewWriteSkip.UNREPRESENTABLE
         if handed_sources is not None and handed_sources < len(data["sources"]):
             handed = split_layout_data(data, handed_sources)
             # An inserted message in the part left out can stand for a handed source the kept
@@ -2549,24 +2604,52 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             # the split does not read: kept without it, the view would lose those facts. The
             # turn's earlier write, from before that message, stays the stored view.
             if handed is None or any("insert" in entry for entry in handed[1]["order"]):
-                return None
+                return ViewWriteSkip.PRODUCED_ACROSS_CUT
             data = handed[0]
         boundary = min(source_turn_boundary(carried.states), len(data["sources"]))
         parts = split_layout_data(data, boundary)
         del data
         if parts is None:
-            return None
+            return ViewWriteSkip.NO_TURN_SPLIT
         try:
             earlier_digest = streamed_layout_digest(parts[0])
             earlier = None if earlier_digest == unchanged_earlier else canonical_json(parts[0])
             current = canonical_json(parts[1])
         except (TypeError, ValueError, RecursionError):
-            return None
+            return ViewWriteSkip.NOT_SERIALIZABLE
         del parts
         binding = self._view_binding(decisions, earlier_digest, current)
-        if binding is None:
+        inputs = self.view_binding_inputs(earlier_digest, decisions)
+        if binding is None or inputs is None:
+            return ViewWriteSkip.NO_FINGERPRINT
+        return earlier, earlier_digest, current, binding, inputs
+
+    def view_binding_inputs(
+        self, earlier_digest: str, decisions: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
+        """Digests of what a current part's binding covers, one per input (#3094).
+
+        The binding is one digest of the decisions, the settings and the earlier part; these
+        keep them apart, each decision entry on its own, so a view refused as bound to other
+        decisions or settings can be told by what. None when the settings cannot be
+        fingerprinted, as the binding is.
+        """
+        fingerprint = self.configuration_fingerprint()
+        if fingerprint is None:
             return None
-        return earlier, earlier_digest, current, binding
+        bound = _view_decisions(self.session_state() if decisions is None else decisions)
+        entries: dict[str, str] = {}
+        for name, value in bound.items():
+            if name in _NAMED_DECISION_ENTRIES and isinstance(value, dict):
+                for inner, part in cast(dict[str, Any], value).items():
+                    entries[f"{name}.{inner}"] = json_digest(part)
+            else:
+                entries[name] = json_digest(value)
+        return {
+            VIEW_INPUT_SETTINGS: fingerprint,
+            VIEW_INPUT_EARLIER: earlier_digest,
+            VIEW_INPUT_DECISIONS: entries,
+        }
 
     def _view_binding(
         self, decisions: dict[str, Any], earlier_digest: str, current: str
@@ -2727,6 +2810,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """
         self._pass_mode = PASS_MODE_UNDECIDED
         self._pass_continued = False
+        self._pass_resumed_saved = False
         try:
             # Bound before a view is resumed, which reads the marks of what it hides.
             with superseding(messages, self._supersede_key):
@@ -2761,6 +2845,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         )
         self._pass_mode = mode
         self._pass_continued = carried is not None and resumed is not None
+        self._pass_resumed_saved = carried is None and resumed is not None
         # Handed back as the last pass left it, the list is no account of the stored messages.
         continuing = carried if resumed is not None and not resumed.restored else None
         self._settled = False

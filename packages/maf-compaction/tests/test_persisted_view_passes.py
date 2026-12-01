@@ -24,6 +24,7 @@ from maf_compaction import (
     _handed_form,
     handed_form,
 )
+from maf_compaction._composed import ViewWriteSkip
 from maf_compaction._handed_form import handed_digest
 from maf_compaction._view_digest import content_digest
 
@@ -134,7 +135,13 @@ async def test_a_view_bound_to_other_decisions_is_not_offered(
             _registry(budget, [], view_store=store), session, _Rebuilding(transcript).hand()
         )
 
-    assert any("it is bound to other decisions" in r.getMessage() for r in caplog.records)
+    refused = [r.getMessage() for r in caplog.records if "bound to other" in r.getMessage()]
+    assert refused == [
+        (
+            "Compaction persisted view not offered: it is bound to other decisions or settings "
+            "(decisions: shed_ids)."
+        )
+    ], refused
     assert _modes(caplog)[0].startswith("full")
 
 
@@ -262,7 +269,13 @@ async def test_a_view_written_under_other_settings_is_not_offered(
             await reconfigured._load_view("settings", reconfiguring)
         assert not reconfiguring.has_saved_view
 
-    assert any("other decisions or settings" in r.getMessage() for r in caplog.records)
+    refused = [r.getMessage() for r in caplog.records if "bound to other" in r.getMessage()]
+    assert refused == [
+        (
+            "Compaction persisted view not offered: it is bound to other decisions or settings "
+            "(settings)."
+        )
+    ], refused
 
 
 def test_a_layout_json_refuses_is_no_saved_view_rather_than_an_error(
@@ -301,13 +314,13 @@ async def test_the_layout_is_built_off_the_event_loop(monkeypatch: pytest.Monkey
     transcript = _transcript(14, 10, 6)
     loop_thread = threading.get_ident()
     threads: list[int] = []
-    original = _Composed.persisted_view_parts
+    original = _Composed.persisted_view_parts_or_skip
 
     def recorded(self: _Composed, **kwargs: Any) -> Any:
         threads.append(threading.get_ident())
         return original(self, **kwargs)
 
-    monkeypatch.setattr(_Composed, "persisted_view_parts", recorded)
+    monkeypatch.setattr(_Composed, "persisted_view_parts_or_skip", recorded)
     registry = _registry(_budget(transcript, 0.6), [], view_store=InMemoryViewStore())
     await _pass(registry, AgentSession(session_id="off"), _Rebuilding(transcript).hand())
 
@@ -583,6 +596,8 @@ async def _run_pass(registry: Any, session: AgentSession, messages: list[Message
                     await registry._persist_view(
                         session.session_id, strategy, handed_sources=handed_sources
                     )
+                elif registry.view_store is not None:
+                    registry.note_view_skip(session.session_id, ViewWriteSkip.TURN_UNMAPPED)
 
     await apply_compaction(messages, strategy=compact)
 
@@ -1472,3 +1487,344 @@ def test_an_item_freed_while_the_registry_notes_another_does_not_deadlock(
     noting.join(timeout=10)
 
     assert not noting.is_alive()
+
+
+async def test_a_view_stored_without_its_binding_inputs_says_so_when_refused(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """#3094: a part written before the inputs were recorded cannot say what moved."""
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="unrecorded")
+    await _pass(_registry(budget, [], view_store=store), session, _Rebuilding(transcript).hand())
+    key = ViewKey("unrecorded", "agent", ViewPart.CURRENT)
+    stored = store._parts[key]
+    assert "inputs" in stored.data
+    stored.data.pop("inputs")
+    state = session.state["maf_compaction"]
+    state["strategy"]["shed_ids"] = [*state["strategy"]["shed_ids"], "phantom"]
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _pass(
+            _registry(budget, [], view_store=store), session, _Rebuilding(transcript).hand()
+        )
+
+    assert any(r.getMessage().endswith("(its inputs were not recorded).") for r in caplog.records)
+
+
+async def test_each_turn_logs_one_info_line_of_how_it_began_and_what_it_wrote(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """#3094: the turn line is the trend to follow.
+
+    A turn that lost its carried view mid-turn rebuilds, moving its decisions, and writes no
+    more; the next turn refuses the stored view and names the moved entries, then writes a view
+    of its own that the turn after it restores.
+    """
+    transcript = _transcript(14, 10, 6)
+    store = InMemoryViewStore()
+    registry = _registry(_budget(transcript, 0.6), [], view_store=store)
+    session = AgentSession(session_id="trend")
+    in_run = copy.deepcopy(transcript)
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _run_pass(registry, session, in_run)
+        cast(_Composed, registry._cache["trend"].strategy).forget_carried_view()
+        await _run_pass(
+            registry, session, [*in_run, *_call_pair("calls_run1", "{}", "af-call-1", size=20_000)]
+        )
+        await registry._end_turn("trend")
+        for _ in range(2):
+            await _run_pass(registry, session, copy.deepcopy(in_run))
+            await registry._end_turn("trend")
+
+    lines = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    turns = [line for line in lines if line.startswith("Compaction persisted view turn:")]
+    assert turns == [
+        (
+            "Compaction persisted view turn: start=not offered, written=1, skipped=1 "
+            f"({ViewWriteSkip.TURN_UNMAPPED.value}: 1), conflicts=0, unobserved=0."
+        ),
+        (
+            "Compaction persisted view turn: start=not offered, written=1, skipped=0, "
+            "conflicts=0, unobserved=0."
+        ),
+        (
+            "Compaction persisted view turn: start=restored from the store, written=1, "
+            "skipped=0, conflicts=0, unobserved=0."
+        ),
+    ], turns
+    refused = [line for line in lines if "bound to other" in line]
+    assert refused == [
+        (
+            "Compaction persisted view not offered: it is bound to other decisions or settings "
+            "(decisions: kept_records, record_order, shed_ids)."
+        )
+    ], refused
+    assert "trend" not in registry._view_turns
+
+
+async def test_a_pass_that_writes_or_skips_logs_it_at_debug_on_the_carryover_logger(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    transcript = _transcript(14, 10, 6)
+    registry = _registry(_budget(transcript, 0.6), [], view_store=InMemoryViewStore())
+    session = AgentSession(session_id="per-pass")
+    with caplog.at_level(logging.DEBUG, logger="maf_compaction._carryover"):
+        await _run_pass(registry, session, copy.deepcopy(transcript))
+        registry.note_view_skip("per-pass", ViewWriteSkip.DECISIONS_MOVED)
+
+    lines = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "maf_compaction._carryover" and "persisted view" in r.getMessage()
+    ]
+    assert len(lines) == 2, lines
+    assert lines[0].startswith("Compaction persisted view written: 2 part(s), ")
+    assert lines[1] == (
+        f"Compaction persisted view not written: {ViewWriteSkip.DECISIONS_MOVED.value}."
+    )
+
+
+async def test_release_drops_the_turns_view_outcomes() -> None:
+    transcript = _transcript(14, 10, 6)
+    registry = _registry(_budget(transcript, 0.6), [], view_store=InMemoryViewStore())
+    await _run_pass(registry, AgentSession(session_id="gone"), copy.deepcopy(transcript))
+    assert "gone" in registry._view_turns
+
+    registry.release("gone")
+
+    assert "gone" not in registry._view_turns
+
+
+def test_a_refusal_names_each_moved_input_and_caps_the_decision_names() -> None:
+    from maf_compaction._session import (
+        _MAX_NAMED_INPUTS,  # pyright: ignore[reportPrivateUsage]
+        _moved_inputs,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    names = [f"entry{i:02d}" for i in range(_MAX_NAMED_INPUTS + 3)]
+    stored = {"settings": "a", "earlier": "e", "decisions": {name: "x" for name in names}}
+    now = {"settings": "b", "earlier": "f", "decisions": {name: "y" for name in names}}
+
+    moved = _moved_inputs(stored, now)
+
+    shown = ", ".join(names[:_MAX_NAMED_INPUTS])
+    assert moved == f"settings; earlier part; decisions: {shown} and 3 more"
+    assert _moved_inputs(stored, stored) == "no recorded input differs"
+    assert _moved_inputs(stored, None) == "the settings cannot be fingerprinted"
+
+
+def _turn_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.INFO
+        and r.getMessage().startswith("Compaction persisted view turn:")
+    ]
+
+
+async def test_turns_ended_through_release_carried_view_each_log_their_own_line(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The public turn-ending API logs the turn too, once, and the next turn counts afresh."""
+    transcript = _transcript(14, 10, 6)
+    registry = _registry(_budget(transcript, 0.6), [], view_store=InMemoryViewStore())
+    session = AgentSession(session_id="public")
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        for _ in range(2):
+            await _run_pass(registry, session, copy.deepcopy(transcript))
+            registry.release_carried_view("public")
+        registry.release_carried_view("public")
+
+    assert _turn_lines(caplog) == [
+        (
+            "Compaction persisted view turn: start=not offered, written=1, skipped=0, "
+            "conflicts=0, unobserved=0."
+        ),
+        (
+            "Compaction persisted view turn: start=restored from the store, written=1, "
+            "skipped=0, conflicts=0, unobserved=0."
+        ),
+    ]
+
+
+async def test_a_stored_layout_the_first_pass_declines_is_not_counted_as_restored(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Offered and declined reads apart from restored: the offer is settled by the pass."""
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="offered")
+    await _run_pass(_registry(budget, [], view_store=store), session, copy.deepcopy(transcript))
+    changed = copy.deepcopy(transcript)
+    changed[3].contents[:] = [Content.from_text("Rewritten by the host.")]
+    elsewhere = _registry(budget, [], view_store=store)
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _run_pass(elsewhere, session, changed)
+        elsewhere.release_carried_view("offered")
+
+    assert _modes(caplog) == ["full (persisted view declined)"], _modes(caplog)
+    assert _turn_lines(caplog) == [
+        (
+            "Compaction persisted view turn: start=offered by the store, declined by the pass, "
+            "written=1, skipped=0, conflicts=0, unobserved=0."
+        )
+    ]
+
+
+async def test_an_offer_a_pass_never_matched_stays_unsettled(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pass that stops before matching, here on the call's overhead alone, settles nothing."""
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="unmatched")
+    await _run_pass(_registry(budget, [], view_store=store), session, copy.deepcopy(transcript))
+
+    def overhead_alone(self: _Composed, options: Any) -> int:
+        raise CompactionBudgetExceeded(2, 1)
+
+    monkeypatch.setattr(_Composed, "sending_budget", overhead_alone)
+    elsewhere = _registry(budget, [], view_store=store)
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _run_pass(elsewhere, session, copy.deepcopy(transcript))
+        elsewhere.release_carried_view("unmatched")
+
+    assert _modes(caplog) == ["undecided"], _modes(caplog)
+    assert _turn_lines(caplog) == [
+        (
+            "Compaction persisted view turn: start=offered by the store, no pass settled it, "
+            f"written=0, skipped=1 ({ViewWriteSkip.NO_CARRIED_VIEW.value}: 1), conflicts=0, "
+            "unobserved=0."
+        )
+    ], _turn_lines(caplog)
+
+
+class _ReadFailsOnce(InMemoryViewStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failing = False
+
+    async def read(self, key: ViewKey) -> Any:
+        if self.failing:
+            self.failing = False
+            raise OSError("store unavailable")
+        return await super().read(key)
+
+
+async def _guarded_run_pass(registry: Any, session: AgentSession, messages: list[Message]) -> None:
+    """:func:`_run_pass` with view I/O guarded, as the session middleware runs it."""
+    from maf_compaction._session import _guarded_view_io
+
+    async def compact(messages: list[Message]) -> bool:
+        with registry.activate(session) as stack:
+            strategy = cast(_Composed, stack.strategy)
+            await _guarded_view_io(registry._load_view(session.session_id, strategy))
+            handed = list(messages)
+            try:
+                return await strategy.compact_before(messages, options={})
+            finally:
+                handed_sources = registry._note_handed(
+                    session.session_id, strategy, handed, continued=strategy.pass_continued_view
+                )
+                if handed_sources is not None:
+                    await _guarded_view_io(
+                        registry._persist_view(
+                            session.session_id, strategy, handed_sources=handed_sources
+                        )
+                    )
+
+    await apply_compaction(messages, strategy=compact)
+
+
+async def test_a_turn_whose_first_read_failed_began_not_offered_though_a_later_pass_restores(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The start is fixed by the first pass that chose what to start from, not the first offer."""
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = _ReadFailsOnce()
+    session = AgentSession(session_id="recovered")
+    await _guarded_run_pass(
+        _registry(budget, [], view_store=store), session, copy.deepcopy(transcript)
+    )
+    elsewhere = _registry(budget, [], view_store=store)
+
+    store.failing = True
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _guarded_run_pass(elsewhere, session, copy.deepcopy(transcript))
+        await _guarded_run_pass(elsewhere, session, copy.deepcopy(transcript))
+        elsewhere.release_carried_view("recovered")
+
+    modes = _modes(caplog)
+    assert modes[0] == "full (nothing carried or saved)", modes
+    assert _turn_lines(caplog)[0].startswith("Compaction persisted view turn: start=not offered,")
+
+
+async def test_an_unmatched_offer_does_not_outlive_the_pass_it_was_made_to(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An offer a stopped pass never matched, then a failed read: the rebuild was not offered."""
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = _ReadFailsOnce()
+    session = AgentSession(session_id="stale-offer")
+    await _guarded_run_pass(
+        _registry(budget, [], view_store=store), session, copy.deepcopy(transcript)
+    )
+    elsewhere = _registry(budget, [], view_store=store)
+    original = _Composed.sending_budget
+    stops = iter([True])
+
+    def overhead_once(self: _Composed, options: Any) -> int:
+        if next(stops, False):
+            raise CompactionBudgetExceeded(2, 1)
+        return original(self, options)
+
+    monkeypatch.setattr(_Composed, "sending_budget", overhead_once)
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        with contextlib.suppress(CompactionBudgetExceeded):
+            await _guarded_run_pass(elsewhere, session, copy.deepcopy(transcript))
+        store.failing = True
+        await _guarded_run_pass(elsewhere, session, copy.deepcopy(transcript))
+        elsewhere.release_carried_view("stale-offer")
+
+    assert _modes(caplog)[:2] == ["undecided", "full (nothing carried or saved)"], _modes(caplog)
+    assert _turn_lines(caplog)[0].startswith("Compaction persisted view turn: start=not offered,")
+
+
+async def test_a_turn_restored_after_a_pass_stopped_before_matching_reads_as_restored(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stopped pass settles nothing; the next load offers the layout again and the pass restores."""
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="stopped-then-restored")
+    await _guarded_run_pass(
+        _registry(budget, [], view_store=store), session, copy.deepcopy(transcript)
+    )
+    elsewhere = _registry(budget, [], view_store=store)
+    original = _Composed.sending_budget
+    stops = iter([True])
+
+    def overhead_once(self: _Composed, options: Any) -> int:
+        if next(stops, False):
+            raise CompactionBudgetExceeded(2, 1)
+        return original(self, options)
+
+    monkeypatch.setattr(_Composed, "sending_budget", overhead_once)
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        with contextlib.suppress(CompactionBudgetExceeded):
+            await _guarded_run_pass(elsewhere, session, copy.deepcopy(transcript))
+        await _guarded_run_pass(elsewhere, session, copy.deepcopy(transcript))
+        elsewhere.release_carried_view("stopped-then-restored")
+
+    assert _modes(caplog) == ["undecided", "persisted view restored"], _modes(caplog)
+    assert _turn_lines(caplog)[0].startswith(
+        "Compaction persisted view turn: start=restored from the store,"
+    )

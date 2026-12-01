@@ -184,12 +184,19 @@ def _checked_layout(data: Any) -> tuple[list[list[Any]], list[dict[str, Any]], i
     return checked_sources, cast(list[dict[str, Any]], checked_order), required
 
 
+def _inputs(value: Any) -> dict[str, Any] | None:
+    """A stored part's binding inputs, or None when absent or not a mapping."""
+    return cast(dict[str, Any], value) if isinstance(value, dict) else None
+
+
 @dataclass(frozen=True)
 class PersistedViewPart:
     """One part of the view: a saved-view layout over stored messages ``start`` to ``end``.
 
     ``layout`` is the saved view's canonical JSON with source positions counted from ``start``;
     ``config`` fingerprints the compaction configuration and prompts that produced it.
+    ``inputs`` keeps a current part's binding apart by what it covers, so a process that refuses
+    the part can say which input moved (#3094); None in a part written without them.
     """
 
     part: ViewPart
@@ -197,9 +204,10 @@ class PersistedViewPart:
     end: int
     layout: str
     config: str
+    inputs: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "version": VIEW_PART_VERSION,
             "part": str(self.part),
             "start": self.start,
@@ -207,6 +215,9 @@ class PersistedViewPart:
             "layout": self.layout,
             "config": self.config,
         }
+        if self.inputs is not None:
+            data["inputs"] = self.inputs
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PersistedViewPart | None:
@@ -220,6 +231,7 @@ class PersistedViewPart:
                 int(data["end"]),
                 str(data["layout"]),
                 str(data["config"]),
+                _inputs(data.get("inputs")),
             )
         except (KeyError, TypeError, ValueError):
             return None
