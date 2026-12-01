@@ -422,6 +422,62 @@ async def test_a_store_prefix_places_every_part_under_it(tmp_path: Path) -> None
     assert (tmp_path / view_name(_key(), prefix="views")).is_file()
 
 
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "",
+        "/",
+        "/abs",
+        "views/",
+        "/views",
+        "..",
+        "a/../b",
+        "a/./b",
+        ".",
+        "...",
+        "a//b",
+        "a\\b",
+        "c:/x",
+    ],
+)
+def test_a_prefix_that_could_leave_the_root_is_refused(prefix: str, tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="prefix"):
+        FileViewStore(tmp_path, prefix=prefix)
+    with pytest.raises(ValueError, match="prefix"):
+        BlobViewStore(_FakeContainer(), prefix=prefix)  # pyright: ignore[reportArgumentType]
+
+
+@pytest.mark.parametrize("prefix", ["views", "a/b", "v1.2", ".hidden", "a-b_c~d"])
+async def test_a_relative_prefix_stays_below_the_root(prefix: str, tmp_path: Path) -> None:
+    store = FileViewStore(tmp_path, prefix=prefix)
+    await store.write(_key(), PART, etag=None)
+
+    path = (tmp_path / view_name(_key(), prefix=prefix)).resolve()
+    assert path.is_file() and path.is_relative_to(tmp_path.resolve())
+
+
+async def test_file_paths_resolve_off_the_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loop_thread = threading.get_ident()
+    threads: set[int] = set()
+    long_path = _view_stores._long_path  # pyright: ignore[reportPrivateUsage]
+
+    def recorded(path: Path) -> Path:
+        threads.add(threading.get_ident())
+        return long_path(path)
+
+    monkeypatch.setattr(_view_stores, "_long_path", recorded)
+    store = FileViewStore(tmp_path)
+
+    etag = await store.write(_key(), PART, etag=None)
+    await store.read(_key())
+    await store.delete(_key(), etag=etag)
+    await store.purge_conversation("c1")
+
+    assert threads and loop_thread not in threads
+
+
 async def test_a_missing_container_is_raised_not_read_as_an_absent_view() -> None:
     class _NoContainer(_FakeContainer):
         def get_blob_client(self, name: str) -> Any:

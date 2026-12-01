@@ -17,6 +17,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import shutil
 import string
 import tempfile
@@ -53,6 +54,10 @@ _DIGEST_CHARS: Final = 32
 #: A stored file's fields: the version its write minted, and the part.
 _FILE_ETAG: Final = "etag"
 _FILE_DATA: Final = "data"
+#: A store prefix: one or more relative segments of plain characters, none of them ``.``-only.
+_PREFIX_PATTERN: Final = re.compile(
+    r"(?!\.+(?:/|$))[A-Za-z0-9_.~-]+(?:/(?!\.+(?:/|$))[A-Za-z0-9_.~-]+)*"
+)
 _WINDOWS_LONG_PATH: Final = "\\\\?\\"
 _WINDOWS_LONG_UNC: Final = "\\\\?\\UNC\\"
 _UNC_PREFIX: Final = "\\\\"
@@ -78,6 +83,16 @@ def _segment(value: str) -> str:
     digest = hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:_DIGEST_CHARS]
     kept = escaped[: _MAX_SEGMENT - len(_DIGEST_MARKER) - _DIGEST_CHARS]
     return f"{kept}{_DIGEST_MARKER}{digest}"
+
+
+def _checked_prefix(prefix: str) -> str:
+    """``prefix``, or ValueError unless it is a relative path that stays below a store's root."""
+    if _PREFIX_PATTERN.fullmatch(prefix) is None:
+        raise ValueError(
+            f"prefix {prefix!r} must be nonempty relative segments of letters, digits and ._~-, "
+            "none of them '.' or '..'"
+        )
+    return prefix
 
 
 def view_name(key: ViewKey, *, prefix: str = VIEW_PREFIX) -> str:
@@ -152,19 +167,20 @@ class FileViewStore:
     bytes still makes a writer holding the older version conflict. The compare-and-replace holds
     a lock shared by every file store in the process and seen by no other process, so processes
     that share a view need :class:`BlobViewStore` or a store of their own. Encoding, decoding and
-    file access run off the event loop.
+    file access, path resolution included, run off the event loop. ``prefix`` must be a relative
+    path that stays below ``root``; anything else raises ValueError.
     """
 
     def __init__(self, root: Path | str, *, prefix: str = VIEW_PREFIX) -> None:
         self._root = Path(root)
-        self._prefix = prefix
+        self._prefix = _checked_prefix(prefix)
 
     def _path(self, key: ViewKey) -> Path:
         return _long_path(self._root / view_name(key, prefix=self._prefix))
 
     async def read(self, key: ViewKey) -> StoredView | None:
         """Return the stored part, or None when there is none."""
-        return await asyncio.to_thread(_read_stored, self._path(key))
+        return await asyncio.to_thread(self._read, key)
 
     async def write(self, key: ViewKey, data: dict[str, Any], *, etag: str | None) -> str:
         """Store ``data`` if the stored version is ``etag``; raise ViewWriteConflict otherwise."""
@@ -177,6 +193,9 @@ class FileViewStore:
     async def purge_conversation(self, conversation: str) -> None:
         """Delete every agent's parts of ``conversation``, whatever their versions."""
         await asyncio.to_thread(self._purge, conversation)
+
+    def _read(self, key: ViewKey) -> StoredView | None:
+        return _read_stored(self._path(key))
 
     def _write(self, key: ViewKey, data: dict[str, Any], etag: str | None) -> str:
         path = self._path(key)
@@ -221,12 +240,12 @@ class BlobViewStore:
     delete sends ``If-Match``. A missing part reads as None and deletes as done. A missing
     container is raised, never read as an absent view, so a misprovisioned host does not run
     against a store that never holds anything. Encoding and decoding run off the event loop.
-    Needs the ``azure-blob`` extra.
+    ``prefix`` follows the file store's rule. Needs the ``azure-blob`` extra.
     """
 
     def __init__(self, container: ContainerClient, *, prefix: str = VIEW_PREFIX) -> None:
         self._container = container
-        self._prefix = prefix
+        self._prefix = _checked_prefix(prefix)
 
     def _blob(self, key: ViewKey) -> Any:
         return self._container.get_blob_client(view_name(key, prefix=self._prefix))
