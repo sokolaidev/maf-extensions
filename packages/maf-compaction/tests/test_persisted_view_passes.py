@@ -1795,3 +1795,36 @@ async def test_an_unmatched_offer_does_not_outlive_the_pass_it_was_made_to(
 
     assert _modes(caplog)[:2] == ["undecided", "full (nothing carried or saved)"], _modes(caplog)
     assert _turn_lines(caplog)[0].startswith("Compaction persisted view turn: start=not offered,")
+
+
+async def test_a_turn_restored_after_a_pass_stopped_before_matching_reads_as_restored(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stopped pass settles nothing; the next load offers the layout again and the pass restores."""
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="stopped-then-restored")
+    await _guarded_run_pass(
+        _registry(budget, [], view_store=store), session, copy.deepcopy(transcript)
+    )
+    elsewhere = _registry(budget, [], view_store=store)
+    original = _Composed.sending_budget
+    stops = iter([True])
+
+    def overhead_once(self: _Composed, options: Any) -> int:
+        if next(stops, False):
+            raise CompactionBudgetExceeded(2, 1)
+        return original(self, options)
+
+    monkeypatch.setattr(_Composed, "sending_budget", overhead_once)
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        with contextlib.suppress(CompactionBudgetExceeded):
+            await _guarded_run_pass(elsewhere, session, copy.deepcopy(transcript))
+        await _guarded_run_pass(elsewhere, session, copy.deepcopy(transcript))
+        elsewhere.release_carried_view("stopped-then-restored")
+
+    assert _modes(caplog) == ["undecided", "persisted view restored"], _modes(caplog)
+    assert _turn_lines(caplog)[0].startswith(
+        "Compaction persisted view turn: start=restored from the store,"
+    )
