@@ -1685,6 +1685,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._merge_event_counts: Counter[str] = Counter()
         self._merge_event_lock = threading.Lock()
         self._pass_mode = PASS_MODE_UNDECIDED
+        self._pass_outcome = PASS_MODE_UNDECIDED
+        self._rebuild_reason: str | None = None
+        self._require_all_sources = False
         self._pass_continued = False
         self._pass_resumed_saved = False
         # Only source-bound decisions may replay across retained reasoning.
@@ -1798,7 +1801,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if mode is None:
             logger.info("%s: merge events: %s.", prefix, events)
         else:
-            logger.info("%s: mode=%s; merge events: %s.", prefix, mode, events)
+            logger.info(
+                "%s: mode=%s; merge events: %s. %s", prefix, mode, events, self._pass_outcome
+            )
 
     def _merge_event(
         self,
@@ -2522,6 +2527,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._saved_view = saved
         self._saved_view_source = source
 
+    def rebuild_view(self, reason: str) -> None:
+        """Discard any pending view and attribute the next full pass to this reason."""
+        self.forget_carried_view(reason=ViewReleaseReason.INVALIDATED)
+        self._rebuild_reason = reason
+
     @property
     def pass_decided(self) -> bool:
         """Whether the last pass chose what to start from, before it failed or finished (#3094).
@@ -2809,6 +2819,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         stops before choosing what to start from is logged as undecided.
         """
         self._pass_mode = PASS_MODE_UNDECIDED
+        self._pass_outcome = PASS_MODE_UNDECIDED
         self._pass_continued = False
         self._pass_resumed_saved = False
         try:
@@ -2829,6 +2840,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 ) from exc
             raise
         handed = await off_loop(Handed.take, messages)
+        handed.require_all_sources = self._require_all_sources or (
+            saved_view is not None and self._saved_view_source == PASS_MODE_PERSISTED
+        )
         carried, self._carried = self._carried, None
         resumed = await off_loop(carried.resume, messages, handed) if carried is not None else None
         if carried is None and saved_view is not None:
@@ -2844,6 +2858,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             saved_source=self._saved_view_source,
         )
         self._pass_mode = mode
+        reason = (
+            self._rebuild_reason
+            or handed.rebuild_reason
+            or ("history_mismatch" if carried is not None or saved_view is not None else "missing")
+        )
+        self._pass_outcome = "incremental" if resumed is not None else f"rebuild reason={reason}"
+        self._rebuild_reason = None
         self._pass_continued = carried is not None and resumed is not None
         self._pass_resumed_saved = carried is None and resumed is not None
         # Handed back as the last pass left it, the list is no account of the stored messages.

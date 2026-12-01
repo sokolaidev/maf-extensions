@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import partial
 from typing import Any, Final, cast
+from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from agent_framework import (
@@ -50,7 +51,10 @@ from ._offload import off_loop
 from ._persisted_view import (
     CompactedViewStore,
     PersistedViewPart,
+    StoredView,
+    ViewInvalidationReason,
     ViewKey,
+    ViewMetadata,
     ViewPart,
     ViewWriteConflict,
 )
@@ -380,17 +384,8 @@ class SessionCompactionRegistry:
             await _guarded_view_io(self._persist_view(session_id, strategy))
         return changed
 
-    def _view_key(self, session_id: str, part: ViewPart) -> ViewKey:
+    def _view_key(self, session_id: str, part: ViewPart | ViewMetadata) -> ViewKey:
         return ViewKey(session_id, self.view_agent, part)
-
-    async def _observe(self, session_id: str) -> None:
-        """Record each stored part's version, absence included, as what this pass writes over."""
-        assert self.view_store is not None
-        etags: dict[ViewPart, str | None] = {}
-        for part in ViewPart:
-            stored = await self.view_store.read(self._view_key(session_id, part))
-            etags[part] = None if stored is None else stored.etag
-        self._views.setdefault(session_id, _ViewState()).etags = etags
 
     async def _load_view(
         self,
@@ -401,37 +396,90 @@ class SessionCompactionRegistry:
 
         Either way, the versions this pass will write over are observed before it runs.
         """
-        store = self.view_store
-        if store is None:
+        if self.view_store is None:
             return
+        strategy._require_all_sources = True  # pyright: ignore[reportPrivateUsage]
+        try:
+            await self._offer_view(session_id, strategy, self.view_store)
+        except Exception:
+            self._views.pop(session_id, None)
+            strategy.rebuild_view("unreadable")
+            raise
+
+    async def _offer_view(
+        self,
+        session_id: str,
+        strategy: ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
+        store: CompactedViewStore,
+    ) -> None:
         turn = self._view_turns.setdefault(session_id, _ViewTurn())
         # An offer stands for this pass only: one an earlier pass never matched is offered again
         # below, and a read that fails now offers nothing.
         turn.offered = False
-        if strategy.carries_view or strategy.has_saved_view:
+        marker = await store.read(self._view_key(session_id, ViewMetadata.INVALIDATION))
+        generation = marker.etag if marker is not None else None
+        pending = marker
+        event = "missing"
+        if marker is not None:
+            rebuilt = marker.data.get("rebuilt")
+            if isinstance(rebuilt, str):
+                generation = rebuilt
+                pending = None
+            try:
+                event = ViewInvalidationReason(marker.data.get("reason")).value
+            except ValueError:
+                event = "unreadable"
+        config = await off_loop(strategy.configuration_fingerprint)
+        known = self._views.get(session_id)
+        held = strategy.carries_view or strategy.has_saved_view
+        if (
+            strategy.carries_view
+            and known is not None
+            and known.generation == generation
+            and config is not None
+            and known.config == config
+        ):
             turn.began(_TurnStart.CARRIED)
-            known = self._views.get(session_id)
-            if known is None or any(part not in known.etags for part in ViewPart):
-                await self._observe(session_id)
             return
         earlier = await store.read(self._view_key(session_id, ViewPart.EARLIER))
         current = await store.read(self._view_key(session_id, ViewPart.CURRENT))
         # What this pass will write over, absence included, observed before it runs.
         self._views[session_id] = _ViewState(
+            generation=generation,
+            pending_invalidation=pending,
+            config=config,
             etags={
                 ViewPart.EARLIER: None if earlier is None else earlier.etag,
                 ViewPart.CURRENT: None if current is None else current.etag,
-            }
+            },
         )
+        if held:
+            # A local offer has no authority over a host event or the producing configuration.
+            if known is not None and known.generation != generation:
+                strategy.rebuild_view(event)
+                self._handed.pop(session_id, None)
+                turn.began(_TurnStart.NOT_OFFERED)
+                return
+            if known is not None and (config is None or known.config != config):
+                strategy.rebuild_view("settings")
+                turn.began(_TurnStart.NOT_OFFERED)
+                return
+            strategy.forget_carried_view()
+        if current is not None and current.data.get("invalidation") != generation:
+            strategy.rebuild_view(event if pending is not None else "unreadable")
+            turn.began(_TurnStart.NOT_OFFERED)
+            return
         if earlier is None or current is None:
             reason = "none stored" if earlier is None and current is None else "a part is missing"
+            strategy.rebuild_view(event if current is None and pending is not None else "missing")
             logger.info("Compaction persisted view not offered: %s.", reason)
             turn.began(_TurnStart.NOT_OFFERED)
             return
         # Parsing, hashing and joining the stored layout is history-wide: off the loop.
         accepted = await off_loop(partial(_accepted_view, strategy, earlier.data, current.data))
-        if isinstance(accepted, str):
-            logger.info("Compaction persisted view not offered: %s.", accepted)
+        if isinstance(accepted, _ViewRefusal):
+            strategy.rebuild_view(accepted.reason)
+            logger.info("Compaction persisted view not offered: %s.", accepted.detail)
             turn.began(_TurnStart.NOT_OFFERED)
             return
         turn.offered = True
@@ -509,7 +557,7 @@ class SessionCompactionRegistry:
         if store is None:
             return
         state = self._views.get(session_id)
-        if state is None or any(part not in state.etags for part in ViewPart):
+        if state is None:
             # The versions this pass would write over were not observed before it ran (a store
             # read failed), so a write could overwrite a view published meanwhile. This
             # process's view may be the older one: drop it, and the next pass reads first.
@@ -551,8 +599,11 @@ class SessionCompactionRegistry:
         )
         for part in parts:
             key = self._view_key(session_id, part.part)
+            data = part.to_dict()
+            if part.part is ViewPart.CURRENT and state.generation is not None:
+                data["invalidation"] = state.generation
             try:
-                etag = await store.write(key, part.to_dict(), etag=state.etags[part.part])
+                etag = await store.write(key, data, etag=state.etags[part.part])
             except ViewWriteConflict:
                 # Another writer published a newer view. This process's view is now stale: it
                 # must not be written again, so drop it and what was observed, and the next
@@ -568,6 +619,17 @@ class SessionCompactionRegistry:
                 state.earlier_sources = earlier_sources
         state.bound = bound
         self._view_turn(session_id).written += 1
+        if marker := state.pending_invalidation:
+            # Keep the generation visible to warm readers that missed the host event.
+            try:
+                await store.write(
+                    self._view_key(session_id, ViewMetadata.INVALIDATION),
+                    {**marker.data, "rebuilt": marker.etag},
+                    etag=marker.etag,
+                )
+            except ViewWriteConflict:
+                pass  # Another writer acknowledged it or the host recorded a newer event.
+            state.pending_invalidation = None
         _carryover_logger.debug(
             "Compaction persisted view written: %d part(s), %d sources.", len(parts), end
         )
@@ -580,18 +642,17 @@ class SessionCompactionRegistry:
         self._view_turn(session_id).skipped[reason] += 1
         _carryover_logger.debug("Compaction persisted view not written: %s.", reason.value)
 
-    async def invalidate_view(self, session: AgentSession | str) -> None:
+    async def invalidate_view(self, session: AgentSession | str, *, reason: str = "host") -> None:
         """Remove a session's stored view, so its next pass starts from the stored history.
 
-        For a host event that makes the view wrong: a branch, a rollback, a deleted or
-        relabelled stored message. The view this process carries for the session, and a
-        layout waiting under ``saved_view_key``, go too, so nothing resumes or writes the
-        invalidated view again. Pass the session itself when it may have been released or
-        evicted: its saved layout lives in its state, which a session id alone cannot reach.
+        Other registries observe the shared invalidation record before reusing a view.
+        ``reason`` is a :class:`ViewInvalidationReason` value. Pass the session itself after
+        release or eviction to remove its layout under ``saved_view_key`` from session state.
         Each part is deleted at the version stored now, read afresh. Raises RuntimeError during
         the session's active phase, as :meth:`release` does, and ViewWriteConflict if a part
         keeps changing while it is deleted.
         """
+        event = ViewInvalidationReason(reason)
         session_id = session if isinstance(session, str) else session.session_id
         if session_id in self._active:
             raise RuntimeError("Cannot invalidate a view during an active compaction phase.")
@@ -599,19 +660,29 @@ class SessionCompactionRegistry:
         if stack is not None and isinstance(
             stack.strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
         ):
-            stack.strategy.forget_carried_view(reason=ViewReleaseReason.INVALIDATED)
+            stack.strategy.rebuild_view(event.value)
         if self.saved_view_key is not None:
             for owner in (self._owners.get(session_id), session):
                 if isinstance(owner, AgentSession):
                     owner.state.pop(self.saved_view_key, None)
+        self._views.pop(session_id, None)
+        self._handed.pop(session_id, None)
         store = self.view_store
         if store is not None:
+            key = self._view_key(session_id, ViewMetadata.INVALIDATION)
+            # A content-addressed store must advance even for two successive rollbacks.
+            marker = {"reason": event.value, "id": uuid4().hex}
+            for attempt in range(_INVALIDATE_ATTEMPTS):
+                previous = await store.read(key)
+                try:
+                    await store.write(key, marker, etag=previous.etag if previous else None)
+                    break
+                except ViewWriteConflict:
+                    if attempt + 1 == _INVALIDATE_ATTEMPTS:
+                        raise
             for part in ViewPart:
                 await _delete_stored(store, self._view_key(session_id, part))
-        self._views.pop(session_id, None)
-        # The turn's handed count belongs to the history being invalidated.
-        self._handed.pop(session_id, None)
-        logger.info("Compaction persisted view invalidated by the host.")
+        logger.info("Compaction persisted view invalidated by the host: %s.", event.value)
 
     def _remember_merge_state(self, session: AgentSession) -> None:
         if entry := self._merge_work.get(session.session_id):
@@ -749,27 +820,48 @@ class _RecordMergeRunMiddleware(AgentMiddleware):
             await close(completed=True)
 
 
+@dataclass(frozen=True)
+class _ViewRefusal:
+    reason: str
+    detail: str
+
+
 def _accepted_view(
     strategy: ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     earlier: dict[str, Any],
     current: dict[str, Any],
-) -> tuple[dict[str, Any], str, int] | str:
+) -> tuple[dict[str, Any], str, int] | _ViewRefusal:
     """The stored parts as a layout this strategy can resume, its earlier part's digest and
     source count, or why the view is not offered."""
     first = PersistedViewPart.from_dict(earlier)
     second = PersistedViewPart.from_dict(current)
-    if first is None or second is None:
-        return "a part is unreadable"
+    if (
+        first is None
+        or second is None
+        or first.part is not ViewPart.EARLIER
+        or second.part is not ViewPart.CURRENT
+        or first.start != 0
+        or first.end != second.start
+    ):
+        return _ViewRefusal("unreadable", "a part is unreadable")
     earlier_digest = layout_text_digest(first.layout)
     binding = strategy.persisted_view_binding(earlier_digest, second.layout)
     if binding is None or second.config != binding:
         # Decisions or settings changed after the parts were written, or the earlier part is
         # not the one the current part was written with: an interrupted or overtaken write.
-        moved = _moved_inputs(second.inputs, strategy.view_binding_inputs(earlier_digest))
-        return f"it is bound to other decisions or settings ({moved})"
+        inputs = strategy.view_binding_inputs(earlier_digest)
+        moved = _moved_inputs(second.inputs, inputs)
+        settings_changed = inputs is None or (
+            second.inputs is not None
+            and second.inputs.get(VIEW_INPUT_SETTINGS) != inputs[VIEW_INPUT_SETTINGS]
+        )
+        return _ViewRefusal(
+            "settings" if settings_changed else "binding_mismatch",
+            f"it is bound to other decisions or settings ({moved})",
+        )
     offer = strategy.persisted_view_offer(first.layout, second.layout)
     if offer is None:
-        return "its parts do not join"
+        return _ViewRefusal("unreadable", "its parts do not join")
     return offer, earlier_digest, first.end
 
 
@@ -896,6 +988,9 @@ class _ViewState:
 
     #: Per part, the version a write must replace; None records an observed absence.
     etags: dict[ViewPart, str | None] = field(default_factory=lambda: {})
+    generation: str | None = None
+    pending_invalidation: StoredView | None = None
+    config: str | None = None
     #: The earlier part this process last wrote, so an unchanged one is not written again.
     earlier_digest: str | None = None
     earlier_sources: int | None = None

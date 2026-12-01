@@ -242,6 +242,7 @@ class DeclineReason(StrEnum):
 
 
 def _declined(
+    current: Handed,
     reason: DeclineReason,
     *,
     at: int | None = None,
@@ -251,6 +252,10 @@ def _declined(
     detail: str = "",
 ) -> None:
     """Log why a layout was declined, by position, role and id only."""
+    current.rebuild_reason = {
+        DeclineReason.UNREADABLE: "unreadable",
+        DeclineReason.BINDING: "binding_mismatch",
+    }.get(reason, "history_mismatch")
     fields = [
         f"at={at}" if at is not None else "",
         f"source={position}" if position is not None else "",
@@ -273,11 +278,11 @@ def resume_saved_view(
         if saved["version"] != _VERSION or saved["digest"] != _layout_digest(
             decisions, saved["layout"]
         ):
-            _declined(DeclineReason.BINDING)
+            _declined(current, DeclineReason.BINDING)
             return None
         match = _match(json.loads(saved["layout"]), current)
     except (AttributeError, KeyError, IndexError, TypeError, ValueError, RecursionError):
-        _declined(DeclineReason.UNREADABLE)
+        _declined(current, DeclineReason.UNREADABLE)
         return None
     if match is None:
         return None
@@ -289,11 +294,11 @@ def resume_saved_view(
     for at in hidden:
         properties = messages[at].additional_properties
         if is_preserved(messages[at]) and properties.get(PRESERVE_REASON_KEY) not in _OWN_HOLDS:
-            _declined(DeclineReason.HELD, at=at, message=messages[at])
+            _declined(current, DeclineReason.HELD, at=at, message=messages[at])
             return None
     resumed = apply_view(view, messages, current, paired, consumed, omitted=omitted)
     if resumed is None:
-        _declined(DeclineReason.UNFIT)
+        _declined(current, DeclineReason.UNFIT)
         return None
     for message, mid in assigned:
         if not message.message_id:
@@ -334,12 +339,12 @@ def _match(
         if "insert" in entry:
             message = Message.from_dict(entry["insert"])
             if not _insertable(message):
-                _declined(DeclineReason.UNREADABLE, detail=f"insert={index}")
+                _declined(current, DeclineReason.UNREADABLE, detail=f"insert={index}")
                 return None
             inserted[index] = message
             digest = content_digest(message.contents)
             if digest is None:
-                _declined(DeclineReason.UNREADABLE, detail=f"insert={index}")
+                _declined(current, DeclineReason.UNREADABLE, detail=f"insert={index}")
                 return None
             unmatched[digest] += 1
             by_id[digest, message.message_id].append(index)
@@ -354,7 +359,7 @@ def _match(
         position = len(matched)
         digest = current.form(index)
         if digest is None:
-            _declined(DeclineReason.UNREADABLE, at=index, message=message)
+            _declined(current, DeclineReason.UNREADABLE, at=index, message=message)
             return None
         if position < len(sources) and digest == sources[position][0]:
             _, accepted, flags, known_links, source_id = sources[position]
@@ -372,6 +377,7 @@ def _match(
                 # The layout's id too: a host state holds the durable id, so a renamed message
                 # declines here before the id check.
                 _declined(
+                    current,
                     reason,
                     at=index,
                     position=position,
@@ -381,6 +387,7 @@ def _match(
                 return None
             if (message.message_id or source_id) and numbered[index].message_id != source_id:
                 _declined(
+                    current,
                     DeclineReason.SOURCE_ID,
                     at=index,
                     position=position,
@@ -404,6 +411,7 @@ def _match(
                 slot, behind = _next_insert(by_id, digest, ids, last_slot)
             if slot is None:
                 _declined(
+                    current,
                     DeclineReason.ORDER if behind else DeclineReason.INSERT,
                     at=index,
                     message=message,
@@ -417,6 +425,7 @@ def _match(
                 or not _insert_flags_match(message, previous)
             ):
                 _declined(
+                    current,
                     DeclineReason.INSERT,
                     at=index,
                     message=message,
@@ -432,25 +441,27 @@ def _match(
             break
         if slot is not None:
             if slot <= last_slot:
-                _declined(DeclineReason.ORDER, at=index, message=message)
+                _declined(current, DeclineReason.ORDER, at=index, message=message)
                 return None
             last_slot = slot
         consumed = index + 1
-    if not matched or len(matched) < layout["required"]:
+    required = len(sources) if current.require_all_sources else layout["required"]
+    if not matched or len(matched) < required:
         # Where matching stopped: the handed message whose content fits neither the next source
         # nor an inserted message, against the id the layout recorded for that source.
         at, position = stopped if stopped is not None else (len(messages), len(matched))
         _declined(
+            current,
             DeclineReason.SHORT,
             at=at,
             position=position,
             message=messages[at] if at < len(messages) else None,
             layout_id=sources[position][4] if position < len(sources) else None,
-            detail=f"matched={len(matched)} required={layout['required']} sources={len(sources)}",
+            detail=f"matched={len(matched)} required={required} sources={len(sources)}",
         )
         return None
     if len({id(message) for message in messages}) != len(messages):
-        _declined(DeclineReason.DUPLICATE)
+        _declined(current, DeclineReason.DUPLICATE)
         return None
     complete = len(matched) == len(sources)
     for at in range(consumed, len(messages)):
@@ -461,7 +472,7 @@ def _match(
             and unmatched[form]
             and not (complete and is_compaction_echo(messages[at]))
         ):
-            _declined(DeclineReason.TRAILING, at=at, message=messages[at])
+            _declined(current, DeclineReason.TRAILING, at=at, message=messages[at])
             return None
     rebuilt: list[Message] = []
     paired: list[tuple[Message, Message, int]] = []
@@ -470,7 +481,7 @@ def _match(
         if index in inserted:
             member = inserted[index]
             if index not in from_store and member.message_id in taken:
-                _declined(DeclineReason.INSERT_ID, layout_id=member.message_id)
+                _declined(current, DeclineReason.INSERT_ID, layout_id=member.message_id)
                 return None
             # On a positional collision the framework allocates from the length of the
             # list at insertion. A fresh replay on a longer history assigns a different ID.
@@ -481,7 +492,7 @@ def _match(
                 and not durable_message_id(mid)
                 and int(mid[4:]) > index
             ):
-                _declined(DeclineReason.INSERT_ID, layout_id=mid)
+                _declined(current, DeclineReason.INSERT_ID, layout_id=mid)
                 return None
             if (
                 index not in from_store

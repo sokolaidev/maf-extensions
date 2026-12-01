@@ -49,13 +49,29 @@ class MisfitReason(StrEnum):
     LAYOUT = "layout"
 
 
+class ViewMetadata(StrEnum):
+    """Store keys that carry metadata about both layout parts."""
+
+    INVALIDATION = "invalidation"
+
+
+class ViewInvalidationReason(StrEnum):
+    """Host events that require a fresh view of the stored history."""
+
+    HOST = "host"
+    BRANCH = "branch"
+    ROLLBACK = "rollback"
+    DELETION = "deletion"
+    RELABEL = "relabel"
+
+
 @dataclass(frozen=True)
 class ViewKey:
-    """Where one part of one agent's view of one conversation is stored."""
+    """Where a layout part or its host-invalidation record is stored."""
 
     conversation: str
     agent: str
-    part: ViewPart
+    part: ViewPart | ViewMetadata
 
 
 @dataclass(frozen=True)
@@ -150,9 +166,13 @@ def _checked_layout(data: Any) -> tuple[list[list[Any]], list[dict[str, Any]], i
     sources, order, required = data.get("sources"), data.get("order"), data.get("required")
     if not isinstance(sources, list) or not isinstance(order, list):
         return None
-    if not isinstance(required, int) or isinstance(required, bool) or required < 0:
-        return None
     checked_sources = cast(list[Any], sources)
+    if (
+        not isinstance(required, int)
+        or isinstance(required, bool)
+        or not 0 <= required <= len(checked_sources)
+    ):
+        return None
     checked_order = cast(list[Any], order)
     for source in checked_sources:
         if not isinstance(source, list):
@@ -235,7 +255,8 @@ class PersistedViewPart:
             )
         except (KeyError, TypeError, ValueError):
             return None
-        if _parse_layout(part.layout) is None:
+        parsed = _parse_layout(part.layout)
+        if parsed is None or part.end - part.start != len(parsed[0]):
             return None
         return part if 0 <= part.start <= part.end else None
 
@@ -435,7 +456,9 @@ __all__ = [
     "MisfitReason",
     "PersistedViewPart",
     "StoredView",
+    "ViewInvalidationReason",
     "ViewKey",
+    "ViewMetadata",
     "ViewPart",
     "ViewWriteConflict",
     "join_layouts",
