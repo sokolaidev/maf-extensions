@@ -136,6 +136,7 @@ from ._usersummary import (
     USER_SUMMARY_MARKER,
     UserTurnAnchoredSummarizationCompactionStrategy,
 )
+from ._view_stores import VIEW_PREFIX, BlobViewStore, FileViewStore, view_name
 
 __all__ = [
     "DEFAULT_BAND_SHARE",
@@ -176,12 +177,15 @@ __all__ = [
     "SUMMARY_MODE_FOLD",
     "SUMMARY_MODE_RECOMPACT",
     "USER_SUMMARY_MARKER",
+    "VIEW_PREFIX",
     "AnchoredCompactionStrategy",
+    "BlobViewStore",
     "ChainDecisions",
     "CompactedViewStore",
     "CompactionStack",
     "CompactionBudgetExceeded",
     "CompactionPendingResultBudgetExceeded",
+    "FileViewStore",
     "InMemoryViewStore",
     "MafCompactionExperimentalWarning",
     "MinimumGainAnchoredCompactionStrategy",
@@ -220,6 +224,7 @@ __all__ = [
     "set_preserved",
     "superseded_messages",
     "superseding",
+    "view_name",
 ]
 
 # Experimental package: importing it emits a warning, and catches it when `python -W error`

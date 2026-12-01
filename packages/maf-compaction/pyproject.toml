@@ -33,6 +33,10 @@ dependencies = [
     "agent-framework-core>=1.25.0,<1.26",
 ]
 
+[project.optional-dependencies]
+# BlobViewStore: the async blob client, and the transport it runs on.
+azure-blob = ["azure-storage-blob>=12.24,<13", "aiohttp>=3.9,<4"]
+
 [project.urls]
 Homepage = "https://www.sokol.ai"
 Source = "https://github.com/sokolaidev/maf-extensions"
