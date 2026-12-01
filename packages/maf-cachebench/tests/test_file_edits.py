@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import pathlib
 from copy import deepcopy
 from dataclasses import replace
 from typing import Any
@@ -579,3 +580,24 @@ async def test_a_rebuilt_superseded_row_keeps_its_accepted_edits() -> None:
     await rebuilt(stored)  # type: ignore[misc]
     sent = [m.to_dict() for m in stored[:-1]]
     assert sent == [m.to_dict() for m in shortened]
+
+
+def test_record_merge_qualification_refuses_the_files_scenario_before_any_call(
+    tmp_path: pathlib.Path,
+) -> None:
+    from maf_cachebench._live_cli import main
+
+    with pytest.raises(SystemExit, match="lookup"):
+        main(
+            [
+                "foundry:gpt-5.6-luna",
+                "--dry-run",
+                "--scenario",
+                Scenario.FILES.value,
+                "--strategies",
+                "tool_and_user_summary_anchored",
+                "--qualify-record-merges",
+                "--results-jsonl",
+                str(tmp_path / "results.jsonl"),
+            ]
+        )

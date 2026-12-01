@@ -4093,6 +4093,11 @@ async def run_live_comparison(args: argparse.Namespace) -> int:
             raise SystemExit("Record merge qualification requires --results-jsonl.")
         if args.tool_turns < 3:
             raise SystemExit("Record merge qualification requires at least three lookup turns.")
+        if args.scenario == Scenario.FILES:
+            raise SystemExit(
+                "Record merge qualification requires the lookup scenario; --scenario files has "
+                "no lookup turns, so a paid run could never qualify."
+            )
         if args.no_force_tool_calls or args.server_history:
             raise SystemExit(
                 "Record merge qualification requires pinned lookups and client-side history."
