@@ -317,8 +317,11 @@ class SessionCompactionRegistry:
     def release_carried_view(self, session_id: str) -> None:
         """Release a turn's kept list, saving its layout when a saved_view_key is configured.
 
-        The turn's count of handed messages goes too: the next pass starts a turn of its own.
+        The turn's count of handed messages goes too: the next pass starts a turn of its own,
+        and the turn's view-store outcomes are logged once at INFO (#3094).
         """
+        if (turn := self._view_turns.pop(session_id, None)) is not None:
+            turn.log()
         self._release_carried_view(session_id, reason=ViewReleaseReason.TURN_ENDED)
 
     def _release_carried_view(self, session_id: str, *, reason: ViewReleaseReason) -> None:
@@ -346,8 +349,6 @@ class SessionCompactionRegistry:
             )
 
     async def _end_turn(self, session_id: str) -> None:
-        if (turn := self._view_turns.pop(session_id, None)) is not None:
-            turn.log()
         if self.saved_view_key is None:
             self.release_carried_view(session_id)
         else:
@@ -430,7 +431,7 @@ class SessionCompactionRegistry:
             logger.info("Compaction persisted view not offered: %s.", accepted)
             turn.began(_TurnStart.NOT_OFFERED)
             return
-        turn.began(_TurnStart.RESTORED)
+        turn.offered = True
         offer, earlier_digest, earlier_sources = accepted
         strategy.restore_saved_view(offer, source=PASS_MODE_PERSISTED)
         # The stored earlier part is this process's now, so an unchanged one is not rewritten.
@@ -468,6 +469,11 @@ class SessionCompactionRegistry:
         """
         if self.view_store is None:
             return None
+        if (outcomes := self._view_turns.get(session_id)) is not None and outcomes.offered:
+            outcomes.offered = False
+            outcomes.began(
+                _TurnStart.RESTORED if strategy.pass_resumed_saved_view else _TurnStart.DECLINED
+            )
         turn = self._handed.get(session_id)
         if turn is None:
             counted = strategy.carried_source_count
@@ -820,6 +826,8 @@ class _TurnStart(StrEnum):
 
     CARRIED = "carried by this process"
     RESTORED = "restored from the store"
+    DECLINED = "offered by the store, declined by the pass"
+    UNSETTLED = "offered by the store, no pass settled it"
     NOT_OFFERED = "not offered"
 
 
@@ -832,6 +840,8 @@ class _ViewTurn:
     """
 
     start: _TurnStart | None = None
+    #: A stored layout was offered and no pass has yet matched or declined it.
+    offered: bool = False
     written: int = 0
     skipped: Counter[ViewWriteSkip] = field(default_factory=lambda: Counter[ViewWriteSkip]())
     conflicts: int = 0
@@ -841,12 +851,17 @@ class _ViewTurn:
         if self.start is None:
             self.start = start
 
+    def _start(self) -> _TurnStart:
+        if self.start is not None:
+            return self.start
+        return _TurnStart.UNSETTLED if self.offered else _TurnStart.NOT_OFFERED
+
     def log(self) -> None:
         skipped = "; ".join(f"{reason.value}: {count}" for reason, count in self.skipped.items())
         logger.info(
             "Compaction persisted view turn: start=%s, written=%d, skipped=%d%s, "
             "conflicts=%d, unobserved=%d.",
-            (self.start or _TurnStart.NOT_OFFERED).value,
+            self._start().value,
             self.written,
             self.skipped.total(),
             f" ({skipped})" if skipped else "",

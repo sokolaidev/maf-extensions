@@ -1613,3 +1613,63 @@ def test_a_refusal_names_each_moved_input_and_caps_the_decision_names() -> None:
     assert moved == f"settings; earlier part; decisions: {shown} and 3 more"
     assert _moved_inputs(stored, stored) == "no recorded input differs"
     assert _moved_inputs(stored, None) == "the settings cannot be fingerprinted"
+
+
+def _turn_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.INFO
+        and r.getMessage().startswith("Compaction persisted view turn:")
+    ]
+
+
+async def test_turns_ended_through_release_carried_view_each_log_their_own_line(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The public turn-ending API logs the turn too, once, and the next turn counts afresh."""
+    transcript = _transcript(14, 10, 6)
+    registry = _registry(_budget(transcript, 0.6), [], view_store=InMemoryViewStore())
+    session = AgentSession(session_id="public")
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        for _ in range(2):
+            await _run_pass(registry, session, copy.deepcopy(transcript))
+            registry.release_carried_view("public")
+        registry.release_carried_view("public")
+
+    assert _turn_lines(caplog) == [
+        (
+            "Compaction persisted view turn: start=not offered, written=1, skipped=0, "
+            "conflicts=0, unobserved=0."
+        ),
+        (
+            "Compaction persisted view turn: start=restored from the store, written=1, "
+            "skipped=0, conflicts=0, unobserved=0."
+        ),
+    ]
+
+
+async def test_a_stored_layout_the_first_pass_declines_is_not_counted_as_restored(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Offered and declined reads apart from restored: the offer is settled by the pass."""
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="offered")
+    await _run_pass(_registry(budget, [], view_store=store), session, copy.deepcopy(transcript))
+    changed = copy.deepcopy(transcript)
+    changed[3].contents[:] = [Content.from_text("Rewritten by the host.")]
+    elsewhere = _registry(budget, [], view_store=store)
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _run_pass(elsewhere, session, changed)
+        elsewhere.release_carried_view("offered")
+
+    assert _modes(caplog) == ["full (persisted view declined)"], _modes(caplog)
+    assert _turn_lines(caplog) == [
+        (
+            "Compaction persisted view turn: start=offered by the store, declined by the pass, "
+            "written=1, skipped=0, conflicts=0, unobserved=0."
+        )
+    ]

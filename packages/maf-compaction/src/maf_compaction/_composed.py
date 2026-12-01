@@ -1686,6 +1686,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._merge_event_lock = threading.Lock()
         self._pass_mode = PASS_MODE_UNDECIDED
         self._pass_continued = False
+        self._pass_resumed_saved = False
         # Only source-bound decisions may replay across retained reasoning.
         self._record_order: list[RecordEdit] = []
         self._shed_ids: set[str] = set()
@@ -2522,6 +2523,15 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._saved_view_source = source
 
     @property
+    def pass_resumed_saved_view(self) -> bool:
+        """Whether the last pass began from a saved or persisted layout it was offered (#3094).
+
+        False when it had none, declined the offered layout and rebuilt, or began from a view an
+        earlier pass carried.
+        """
+        return self._pass_resumed_saved
+
+    @property
     def pass_continued_view(self) -> bool:
         """Whether the last pass began from the view an earlier pass carried, restored or not.
 
@@ -2791,6 +2801,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """
         self._pass_mode = PASS_MODE_UNDECIDED
         self._pass_continued = False
+        self._pass_resumed_saved = False
         try:
             # Bound before a view is resumed, which reads the marks of what it hides.
             with superseding(messages, self._supersede_key):
@@ -2825,6 +2836,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         )
         self._pass_mode = mode
         self._pass_continued = carried is not None and resumed is not None
+        self._pass_resumed_saved = carried is None and resumed is not None
         # Handed back as the last pass left it, the list is no account of the stored messages.
         continuing = carried if resumed is not None and not resumed.restored else None
         self._settled = False
