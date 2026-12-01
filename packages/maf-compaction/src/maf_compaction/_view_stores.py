@@ -1,9 +1,11 @@
 """Ready-made :class:`CompactedViewStore` implementations: local files and Azure Blob Storage.
 
-Both lay a part out at ``{prefix}/{conversation}/{agent}/{part}.json``. Each segment is
-percent-quoted with dots included, so no segment is ``.`` or ``..``, and quoting character by
-character keeps a quoted prefix a prefix. A segment longer than a file or blob name allows keeps
-its quoted start and ends with a digest of the whole value (:func:`view_name`).
+Both lay a part out at ``{prefix}/{conversation}/{agent}/{part}.json``. Each segment keeps
+lowercase ASCII letters, digits, ``-``, ``_`` and ``~`` and writes every other UTF-8 byte as
+``%xx`` in lowercase hex, so ids that differ only by case stay apart on a case-insensitive
+filesystem and no segment is ``.``, ``..`` or a Windows device name. An empty id is ``%``. A
+segment longer than a file or blob name allows keeps its escaped start and ends with a digest of
+the whole value (:func:`view_name`).
 
 :class:`FileViewStore` serves one process. :class:`BlobViewStore` is shared by any number of
 processes through blob ETags; it needs the ``azure-blob`` extra.
@@ -16,12 +18,12 @@ import hashlib
 import json
 import os
 import shutil
+import string
 import tempfile
 import threading
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
-from urllib.parse import quote
 
 from ._persisted_view import StoredView, ViewKey, ViewWriteConflict
 
@@ -33,11 +35,19 @@ if TYPE_CHECKING:
 VIEW_PREFIX: Final = "compaction-views"
 _PART_SUFFIX: Final = ".json"
 _SEPARATOR: Final = "/"
-_DOT: Final = "."
-_QUOTED_DOT: Final = "%2E"
+#: Characters a segment keeps as they are: none differs from another by case alone.
+_PLAIN: Final = frozenset(string.ascii_lowercase + string.digits + "-_~")
+_ESCAPE: Final = "%"
+#: The segment of an empty id. Every other escape is ``%`` and two hex digits.
+_EMPTY_SEGMENT: Final = _ESCAPE
+#: Names Windows reserves for devices in any directory; a segment that spells one is escaped.
+_WINDOWS_DEVICES: Final = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"{device}{digit}" for device in ("com", "lpt") for digit in string.digits}
+)
 #: The longest name segment either store writes: a file name may hold 255 bytes.
 _MAX_SEGMENT: Final = 240
-#: Starts the digest that stands in for what does not fit. ``quote`` never leaves an ``@``.
+#: Starts the digest that stands in for what does not fit. No escaped segment holds an ``@``.
 _DIGEST_MARKER: Final = "@"
 _DIGEST_CHARS: Final = 32
 #: A stored file's fields: the version its write minted, and the part.
@@ -48,16 +58,25 @@ _WINDOWS_LONG_UNC: Final = "\\\\?\\UNC\\"
 _UNC_PREFIX: Final = "\\\\"
 
 
-def _quoted(value: str) -> str:
-    return quote(value, safe="").replace(_DOT, _QUOTED_DOT)
+def _escaped_char(char: str) -> str:
+    return "".join(f"{_ESCAPE}{byte:02x}" for byte in char.encode("utf-8", "surrogatepass"))
+
+
+def _escaped(value: str) -> str:
+    if not value:
+        return _EMPTY_SEGMENT
+    escaped = "".join(char if char in _PLAIN else _escaped_char(char) for char in value)
+    if escaped in _WINDOWS_DEVICES:
+        return f"{_escaped_char(escaped[0])}{escaped[1:]}"
+    return escaped
 
 
 def _segment(value: str) -> str:
-    quoted = _quoted(value)
-    if len(quoted) <= _MAX_SEGMENT:
-        return quoted
+    escaped = _escaped(value)
+    if len(escaped) <= _MAX_SEGMENT:
+        return escaped
     digest = hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:_DIGEST_CHARS]
-    kept = quoted[: _MAX_SEGMENT - len(_DIGEST_MARKER) - _DIGEST_CHARS]
+    kept = escaped[: _MAX_SEGMENT - len(_DIGEST_MARKER) - _DIGEST_CHARS]
     return f"{kept}{_DIGEST_MARKER}{digest}"
 
 
@@ -76,12 +95,16 @@ def _encode(data: dict[str, Any]) -> bytes:
     return json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode()
 
 
+def _decode(body: bytes) -> Any:
+    return json.loads(body)
+
+
 def _changed(key: ViewKey) -> ViewWriteConflict:
     return ViewWriteConflict(f"{key.part} view of {key.agent!r} changed since it was read")
 
 
 def _long_path(path: Path) -> Path:
-    # Quoted ids make deep paths, which pass Windows' MAX_PATH without the long-path prefix.
+    # Escaped ids make deep paths, which pass Windows' MAX_PATH without the long-path prefix.
     raw = str(path.resolve())
     if os.name != "nt" or raw.startswith(_WINDOWS_LONG_PATH):
         return Path(raw)
@@ -95,7 +118,7 @@ def _read_stored(path: Path) -> StoredView | None:
         body = path.read_bytes()
     except FileNotFoundError:
         return None
-    stored = json.loads(body)
+    stored = _decode(body)
     return StoredView(stored[_FILE_DATA], str(stored[_FILE_ETAG]))
 
 
@@ -116,21 +139,25 @@ def _missing_ok(function: object, path: str, error: BaseException) -> None:
         raise error
 
 
+#: One lock for every file store in the process, so two stores over the same files fence each
+#: other. It is held inside the worker thread: a cancelled caller cannot release it while its
+#: worker still replaces the file.
+_FILE_LOCK: Final = threading.Lock()
+
+
 class FileViewStore:
     """A :class:`CompactedViewStore` in local files, for one process.
 
     Every write mints a new version and replaces the file atomically, so a write of the same
-    bytes still makes a writer holding the older version conflict. The
-    compare-and-replace holds a lock no other process sees, so processes that share a view
-    need :class:`BlobViewStore` or a store of their own.
+    bytes still makes a writer holding the older version conflict. The compare-and-replace holds
+    a lock shared by every file store in the process and seen by no other process, so processes
+    that share a view need :class:`BlobViewStore` or a store of their own. Encoding, decoding and
+    file access run off the event loop.
     """
 
     def __init__(self, root: Path | str, *, prefix: str = VIEW_PREFIX) -> None:
         self._root = Path(root)
         self._prefix = prefix
-        # A thread lock held inside the worker: a cancelled caller cannot release it while its
-        # worker still replaces the file.
-        self._lock = threading.Lock()
 
     def _path(self, key: ViewKey) -> Path:
         return _long_path(self._root / view_name(key, prefix=self._prefix))
@@ -141,10 +168,7 @@ class FileViewStore:
 
     async def write(self, key: ViewKey, data: dict[str, Any], *, etag: str | None) -> str:
         """Store ``data`` if the stored version is ``etag``; raise ViewWriteConflict otherwise."""
-        new = uuid.uuid4().hex
-        body = _encode({_FILE_ETAG: new, _FILE_DATA: data})
-        await asyncio.to_thread(self._write, key, body, etag)
-        return new
+        return await asyncio.to_thread(self._write, key, data, etag)
 
     async def delete(self, key: ViewKey, *, etag: str) -> None:
         """Remove the part if the stored version is ``etag``; a part already gone is no error."""
@@ -154,17 +178,20 @@ class FileViewStore:
         """Delete every agent's parts of ``conversation``, whatever their versions."""
         await asyncio.to_thread(self._purge, conversation)
 
-    def _write(self, key: ViewKey, body: bytes, etag: str | None) -> None:
+    def _write(self, key: ViewKey, data: dict[str, Any], etag: str | None) -> str:
         path = self._path(key)
-        with self._lock:
+        new = uuid.uuid4().hex
+        body = _encode({_FILE_ETAG: new, _FILE_DATA: data})
+        with _FILE_LOCK:
             stored = _read_stored(path)
             if (None if stored is None else stored.etag) != etag:
                 raise _changed(key)
             _replace(path, body)
+        return new
 
     def _delete(self, key: ViewKey, etag: str) -> None:
         path = self._path(key)
-        with self._lock:
+        with _FILE_LOCK:
             stored = _read_stored(path)
             if stored is None:
                 return
@@ -174,7 +201,7 @@ class FileViewStore:
 
     def _purge(self, conversation: str) -> None:
         directory = _long_path(self._root / _conversation_prefix(conversation, self._prefix))
-        with self._lock:
+        with _FILE_LOCK:
             shutil.rmtree(directory, onexc=_missing_ok)
 
 
@@ -193,7 +220,8 @@ class BlobViewStore:
     Versions are the blobs' ETags: a first write sends ``If-None-Match: *`` and a replace or
     delete sends ``If-Match``. A missing part reads as None and deletes as done. A missing
     container is raised, never read as an absent view, so a misprovisioned host does not run
-    against a store that never holds anything. Needs the ``azure-blob`` extra.
+    against a store that never holds anything. Encoding and decoding run off the event loop.
+    Needs the ``azure-blob`` extra.
     """
 
     def __init__(self, container: ContainerClient, *, prefix: str = VIEW_PREFIX) -> None:
@@ -214,7 +242,7 @@ class BlobViewStore:
             if _container_missing(exc):
                 raise
             return None
-        return StoredView(json.loads(body), str(download.properties.etag))
+        return StoredView(await asyncio.to_thread(_decode, body), str(download.properties.etag))
 
     async def write(self, key: ViewKey, data: dict[str, Any], *, etag: str | None) -> str:
         """Store ``data`` if the stored version is ``etag``; raise ViewWriteConflict otherwise."""
@@ -226,7 +254,7 @@ class BlobViewStore:
         )
 
         blob = self._blob(key)
-        body = _encode(data)
+        body = await asyncio.to_thread(_encode, data)
         try:
             if etag is None:
                 result = await blob.upload_blob(body, overwrite=False)

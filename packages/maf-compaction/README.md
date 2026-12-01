@@ -455,7 +455,7 @@ The store is trusted storage, with the same boundary as session state: a stored 
 
 #### Ready-made stores
 
-`FileViewStore(root)` keeps each part in a file under `root`, beside a version every write mints anew, so a write of identical bytes still makes a writer holding the older version conflict; a write replaces the file atomically. Its compare-and-replace lock is held within one process, so use it for one process or local runs. `BlobViewStore(container)` keeps each part in an Azure Blob Storage container, given as an async `azure.storage.blob.aio.ContainerClient`, and versions it by the blob's ETag, so any number of processes can share it. It needs the `azure-blob` extra (`pip install "maf-compaction[azure-blob]"`). A container that does not exist is raised, not read as a store holding no views.
+`FileViewStore(root)` keeps each part in a file under `root`, beside a version every write mints anew, so a write of identical bytes still makes a writer holding the older version conflict; a write replaces the file atomically. Its compare-and-replace lock is shared by every `FileViewStore` in the process but no other process, so use it for one process or local runs. `BlobViewStore(container)` keeps each part in an Azure Blob Storage container, given as an async `azure.storage.blob.aio.ContainerClient`, and versions it by the blob's ETag, so any number of processes can share it. It needs the `azure-blob` extra (`pip install "maf-compaction[azure-blob]"`). A container that does not exist is raised, not read as a store holding no views. Both stores encode and decode a part off the event loop.
 
 ```python
 from azure.identity.aio import DefaultAzureCredential
@@ -466,7 +466,7 @@ container = ContainerClient(account_url, "agent-state", credential=DefaultAzureC
 registry = SessionCompactionRegistry(build_compaction, view_store=BlobViewStore(container))
 ```
 
-Both stores lay a part out at `{prefix}/{conversation}/{agent}/{part}.json`, with `prefix` defaulting to `compaction-views`. `view_name(key)` returns that name. Each segment is percent-quoted with dots included, so no id leaves the store's root, and a segment too long for a file or blob name keeps its quoted start and ends with a digest of the whole id. A stored part holds conversation text, so delete it with the conversation: `purge_conversation(conversation)` removes every agent's parts of one conversation, whatever their versions.
+Both stores lay a part out at `{prefix}/{conversation}/{agent}/{part}.json`, with `prefix` defaulting to `compaction-views`. `view_name(key)` returns that name. Each segment keeps lowercase ASCII letters, digits, `-`, `_` and `~` and writes every other byte of the id's UTF-8 as `%xx` in lowercase hex, so no id leaves the store's root, ids that differ only by case stay apart on a case-insensitive filesystem, and no segment is a Windows device name such as `con`. An empty id is stored as `%`. A segment too long for a file or blob name keeps its escaped start and ends with a digest of the whole id. A stored part holds conversation text, so delete it with the conversation: `purge_conversation(conversation)` removes every agent's parts of one conversation, whatever their versions.
 
 ## Per-call request budgets and chunked summaries
 

@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import threading
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,6 +33,7 @@ from maf_compaction import (
     ViewKey,
     ViewPart,
     ViewWriteConflict,
+    _view_stores,
     view_name,
 )
 
@@ -172,6 +174,29 @@ async def test_rewriting_the_same_data_still_changes_the_version(store: Any) -> 
         await store.delete(_key(), etag=first)
 
 
+async def test_a_part_deleted_and_created_again_fences_out_the_first_version(store: Any) -> None:
+    first = await store.write(_key(), PART, etag=None)
+    await store.delete(_key(), etag=first)
+    again = await store.write(_key(), PART, etag=None)
+
+    assert again != first
+    with pytest.raises(ViewWriteConflict):
+        await store.write(_key(), PART, etag=first)
+    with pytest.raises(ViewWriteConflict):
+        await store.delete(_key(), etag=first)
+
+
+async def test_a_write_back_to_earlier_data_still_fences_out_the_middle_version(store: Any) -> None:
+    first = await store.write(_key(), PART, etag=None)
+    middle = await store.write(_key(), OTHER, etag=first)
+    await store.write(_key(), PART, etag=middle)
+
+    with pytest.raises(ViewWriteConflict):
+        await store.write(_key(), OTHER, etag=first)
+    with pytest.raises(ViewWriteConflict):
+        await store.write(_key(), OTHER, etag=middle)
+
+
 async def test_a_write_naming_a_vanished_part_conflicts(store: Any) -> None:
     etag = await store.write(_key(), PART, etag=None)
     await store.delete(_key(), etag=etag)
@@ -212,6 +237,28 @@ async def test_parts_are_kept_apart_by_conversation_agent_and_part(store: Any) -
         assert stored is not None and stored.data == {"index": index}
 
 
+@pytest.mark.parametrize(
+    "keys",
+    [
+        [_key("SessionA"), _key("sessiona"), _key("SESSIONA")],
+        [_key("c1", "Agent"), _key("c1", "agent")],
+        [_key(""), _key("%"), _key("%25")],
+        [_key("", "a"), _key("a", "")],
+        [_key("con"), _key("CON"), _key("%63on")],
+    ],
+    ids=["case-conversation", "case-agent", "empty", "empty-swapped", "device-name"],
+)
+async def test_ids_kept_apart_by_the_protocol_stay_apart_in_the_store(
+    store: Any, keys: list[ViewKey]
+) -> None:
+    for index, key in enumerate(keys):
+        await store.write(key, {"index": index}, etag=None)
+
+    for index, key in enumerate(keys):
+        stored = await store.read(key)
+        assert stored is not None and stored.data == {"index": index}
+
+
 async def test_a_read_hands_back_a_copy(store: Any) -> None:
     await store.write(_key(), {"nested": {"value": 1}}, etag=None)
     stored = await store.read(_key())
@@ -231,23 +278,45 @@ async def test_a_purge_removes_one_conversation_and_keeps_the_rest(purgeable: An
 
     await purgeable.purge_conversation("c1")
     await purgeable.purge_conversation("never-stored")
+    await purgeable.purge_conversation("C1")
 
     assert [await purgeable.read(key) for key in mine] == [None] * len(mine)
     assert all([await purgeable.read(key) is not None for key in others])
 
 
-def test_a_view_name_quotes_every_segment() -> None:
-    name = view_name(ViewKey("t1::a/b", "subagent:x.y", ViewPart.CURRENT))
+def test_a_view_name_escapes_every_segment_in_lowercase() -> None:
+    name = view_name(ViewKey("T1::a/b", "subagent:x.y", ViewPart.CURRENT))
 
-    assert name == f"{VIEW_PREFIX}/t1%3A%3Aa%2Fb/subagent%3Ax%2Ey/current.json"
+    assert name == f"{VIEW_PREFIX}/%541%3a%3aa%2fb/subagent%3ax%2ey/current.json"
+    assert name == name.lower()
 
 
-@pytest.mark.parametrize("value", [".", "..", "a/../b"])
+async def test_purging_an_empty_conversation_keeps_every_other(purgeable: Any) -> None:
+    keys = [_key(""), _key("c1"), _key("c2", "")]
+    for key in keys:
+        await purgeable.write(key, PART, etag=None)
+
+    await purgeable.purge_conversation("")
+
+    assert await purgeable.read(keys[0]) is None
+    assert all([await purgeable.read(key) is not None for key in keys[1:]])
+
+
+@pytest.mark.parametrize("value", ["con", "CON", "nul", "com1", "LPT9", "aux"])
+def test_no_segment_is_a_windows_device_name(value: str) -> None:
+    segment = view_name(ViewKey(value, "a", ViewPart.EARLIER)).split("/")[1]
+
+    assert segment.lower() not in {"con", "prn", "aux", "nul"} | {
+        f"{d}{n}" for d in ("com", "lpt") for n in "0123456789"
+    }
+
+
+@pytest.mark.parametrize("value", [".", "..", "a/../b", ""])
 def test_no_segment_leaves_the_store_root(value: str) -> None:
     segments = view_name(ViewKey(value, value, ViewPart.EARLIER)).split("/")
 
     assert len(segments) == 4
-    assert not {".", ".."} & set(segments)
+    assert not {".", "..", ""} & set(segments)
 
 
 def test_an_overlong_segment_keeps_its_start_and_ends_with_a_digest() -> None:
@@ -298,6 +367,47 @@ async def test_concurrent_file_creates_let_exactly_one_win(tmp_path: Path) -> No
     results = await asyncio.gather(*(create(index) for index in range(16)))
 
     assert sum(result is not None for result in results) == 1
+
+
+async def test_two_file_stores_over_one_root_fence_each_other(tmp_path: Path) -> None:
+    stores = [FileViewStore(tmp_path), FileViewStore(tmp_path)]
+
+    async def create(index: int) -> str | None:
+        try:
+            return await stores[index % 2].write(_key(), {"index": index}, etag=None)
+        except ViewWriteConflict:
+            return None
+
+    results = await asyncio.gather(*(create(index) for index in range(32)))
+
+    assert sum(result is not None for result in results) == 1
+
+
+@pytest.mark.parametrize("kind", ["file", "blob"])
+async def test_encoding_and_decoding_run_off_the_event_loop(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loop_thread = threading.get_ident()
+    threads: dict[str, set[int]] = {"encode": set(), "decode": set()}
+    encode, decode = _view_stores._encode, _view_stores._decode  # pyright: ignore[reportPrivateUsage]
+
+    def recorded_encode(data: dict[str, Any]) -> bytes:
+        threads["encode"].add(threading.get_ident())
+        return encode(data)
+
+    def recorded_decode(body: bytes) -> Any:
+        threads["decode"].add(threading.get_ident())
+        return decode(body)
+
+    monkeypatch.setattr(_view_stores, "_encode", recorded_encode)
+    monkeypatch.setattr(_view_stores, "_decode", recorded_decode)
+    store: Any = FileViewStore(tmp_path) if kind == "file" else _blob_store()
+
+    await store.write(_key(), PART, etag=None)
+    assert await store.read(_key()) is not None
+
+    assert threads["encode"] and threads["decode"]
+    assert loop_thread not in threads["encode"] | threads["decode"]
 
 
 async def test_a_store_prefix_places_every_part_under_it(tmp_path: Path) -> None:
