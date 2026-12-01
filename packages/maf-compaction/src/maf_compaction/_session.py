@@ -470,11 +470,16 @@ class SessionCompactionRegistry:
         if self.view_store is None:
             return None
         outcomes = self._view_turns.get(session_id)
-        if outcomes is not None and outcomes.offered and strategy.pass_decided:
-            outcomes.offered = False
-            outcomes.began(
-                _TurnStart.RESTORED if strategy.pass_resumed_saved_view else _TurnStart.DECLINED
-            )
+        if outcomes is not None and strategy.pass_decided:
+            # A pass that chose what to start from fixes how the turn began, offered or not: one
+            # whose store read failed rebuilt, though a later pass may restore.
+            if outcomes.offered:
+                outcomes.offered = False
+                outcomes.began(
+                    _TurnStart.RESTORED if strategy.pass_resumed_saved_view else _TurnStart.DECLINED
+                )
+            else:
+                outcomes.began(_TurnStart.NOT_OFFERED)
         turn = self._handed.get(session_id)
         if turn is None:
             counted = strategy.carried_source_count

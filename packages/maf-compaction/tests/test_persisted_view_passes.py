@@ -1702,3 +1702,64 @@ async def test_an_offer_a_pass_never_matched_stays_unsettled(
             "unobserved=0."
         )
     ], _turn_lines(caplog)
+
+
+class _ReadFailsOnce(InMemoryViewStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failing = False
+
+    async def read(self, key: ViewKey) -> Any:
+        if self.failing:
+            self.failing = False
+            raise OSError("store unavailable")
+        return await super().read(key)
+
+
+async def _guarded_run_pass(registry: Any, session: AgentSession, messages: list[Message]) -> None:
+    """:func:`_run_pass` with view I/O guarded, as the session middleware runs it."""
+    from maf_compaction._session import _guarded_view_io
+
+    async def compact(messages: list[Message]) -> bool:
+        with registry.activate(session) as stack:
+            strategy = cast(_Composed, stack.strategy)
+            await _guarded_view_io(registry._load_view(session.session_id, strategy))
+            handed = list(messages)
+            try:
+                return await strategy.compact_before(messages, options={})
+            finally:
+                handed_sources = registry._note_handed(
+                    session.session_id, strategy, handed, continued=strategy.pass_continued_view
+                )
+                if handed_sources is not None:
+                    await _guarded_view_io(
+                        registry._persist_view(
+                            session.session_id, strategy, handed_sources=handed_sources
+                        )
+                    )
+
+    await apply_compaction(messages, strategy=compact)
+
+
+async def test_a_turn_whose_first_read_failed_began_not_offered_though_a_later_pass_restores(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The start is fixed by the first pass that chose what to start from, not the first offer."""
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = _ReadFailsOnce()
+    session = AgentSession(session_id="recovered")
+    await _guarded_run_pass(
+        _registry(budget, [], view_store=store), session, copy.deepcopy(transcript)
+    )
+    elsewhere = _registry(budget, [], view_store=store)
+
+    store.failing = True
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _guarded_run_pass(elsewhere, session, copy.deepcopy(transcript))
+        await _guarded_run_pass(elsewhere, session, copy.deepcopy(transcript))
+        elsewhere.release_carried_view("recovered")
+
+    modes = _modes(caplog)
+    assert modes[0] == "full (nothing carried or saved)", modes
+    assert _turn_lines(caplog)[0].startswith("Compaction persisted view turn: start=not offered,")
