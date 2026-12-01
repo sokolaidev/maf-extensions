@@ -21,8 +21,14 @@ from agent_framework import (
 )
 from agent_framework._compaction import included_token_count
 
-from maf_compaction import DEFAULT_PENDING_RECORD_SHARE
-from maf_compaction._preserve import set_preserved
+from maf_compaction import (
+    DEFAULT_PENDING_RECORD_SHARE,
+    CompactionBudgetExceeded,
+    ToolResultAnchoredSummarizationCompactionStrategy,
+    ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
+    UserTurnAnchoredSummarizationCompactionStrategy,
+)
+from maf_compaction._preserve import _ATTRIBUTION_KEY, set_preserved
 from maf_compaction._toolsummary import (
     RECALL_TOOL_NAME,
     RecallGate,
@@ -240,3 +246,166 @@ async def test_the_asked_record_is_sent_although_the_prompt_is_over_its_budget()
 
     assert sent == [False, True]
     assert middleware.forced_calls == 1
+
+
+def test_a_group_in_the_record_strategys_protected_head_is_not_releasable() -> None:
+    # The record strategy never offers a head group to a record, so a record covering it would
+    # release nothing; crediting it could ask for a record that leaves the prompt over.
+    messages = _conversation(pending=3)
+    everything = _releasable_tokens(messages, None)
+    # Groups: system, context, then the three tool turns; a head of three takes the first turn.
+    first_turn = included_token_count(messages[2:4])
+
+    assert _releasable_tokens(messages, None, keep_head_groups=3) == everything - first_turn
+
+
+def test_a_group_that_cannot_leave_whole_is_not_releasable() -> None:
+    messages = _conversation(pending=3)
+    everything = _releasable_tokens(messages, None)
+    # A call loaded from history beside a result that was not: they would not leave together.
+    messages[2].additional_properties[_ATTRIBUTION_KEY] = "history"
+
+    assert _releasable_tokens(messages, None) == everything - included_token_count(messages[2:4])
+
+
+class _Summarizer:
+    async def get_response(self, messages: list[Message], **kwargs: Any) -> ChatResponse:
+        return ChatResponse(messages=[Message(role="assistant", contents=["summary"])])
+
+
+#: The composed fixture's ceiling, and its host context's share of it.
+COMPOSED_CEILING = 20_000
+COMPOSED_CONTEXT_CHARS = 32_000
+COMPOSED_RESULT_CHARS = 12_000
+
+
+def _composed_strategy() -> ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
+    return ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy(
+        tokenizer=TOKENIZER,
+        tool_results=ToolResultAnchoredSummarizationCompactionStrategy(
+            max_input_tokens=COMPOSED_CEILING, tokenizer=TOKENIZER
+        ),
+        user_turns=UserTurnAnchoredSummarizationCompactionStrategy(
+            max_input_tokens=COMPOSED_CEILING,
+            tokenizer=TOKENIZER,
+            client=_Summarizer(),
+            max_summary_input_tokens=100_000,
+        ),
+    )
+
+
+def _composed_history() -> list[Message]:
+    """A host-preserved context and six large tool rounds: over the budget after any shed."""
+    context = Message(
+        role="user", contents=["context " + "y" * COMPOSED_CONTEXT_CHARS], message_id="ctx"
+    )
+    set_preserved(context, preserved=True, reason="host_context")
+    history = [
+        Message(role="system", contents=["You are an assistant."], message_id="sys"),
+        context,
+    ]
+    for index in range(6):
+        call_id = f"call_{index}"
+        history += [
+            Message(
+                role="assistant",
+                contents=[Content.from_function_call(call_id=call_id, name=f"lookup_{index}")],
+                message_id=f"c{index}",
+            ),
+            Message(
+                role="tool",
+                contents=[
+                    Content.from_function_result(
+                        call_id=call_id,
+                        result=f"code_{index}=CODE-{index} " + "x" * COMPOSED_RESULT_CHARS,
+                    )
+                ],
+                message_id=f"r{index}",
+            ),
+        ]
+    return history
+
+
+def _record_reply() -> list[Content]:
+    return [
+        Content.from_function_call(
+            call_id="record",
+            name=RECALL_TOOL_NAME,
+            arguments={"values": " ".join(f"lookup_{i}: CODE-{i}." for i in range(6))},
+        )
+    ]
+
+
+async def test_a_host_tolerating_an_over_budget_composed_pass_gets_the_record_it_needs() -> None:
+    # The shape of a host that sends over the budget rather than fail a run: its own wrapper
+    # swallows ``CompactionBudgetExceeded``. The first call's exit asks; the second goes out
+    # pinned because the pre-send check credits what the record will release.
+    strategy = _composed_strategy()
+
+    async def tolerant(messages: list[Message]) -> bool:
+        try:
+            return await strategy(messages)
+        except CompactionBudgetExceeded:
+            return True
+
+    gate = RecallGate()
+    options = {"tools": [make_recall_tool(gate)]}
+    middleware = ToolResultRecallMiddleware(
+        max_input_tokens=COMPOSED_CEILING, tokenizer=TOKENIZER, arm=gate.arm, disarm=gate.disarm
+    )
+    strategy.tool_results.bind_recall(middleware)
+    budget = strategy.sending_budget({})
+    sent: list[bool] = []
+    sizes: list[int] = []
+
+    async def call(reply: list[Content]) -> None:
+        context = ChatContext(
+            None, _composed_history(), options, kwargs={"compaction_strategy": tolerant}
+        )
+
+        async def send() -> None:
+            await context.kwargs["compaction_strategy"](context.messages)
+            sizes.append(included_token_count(context.messages))
+            sent.append(context.options is not options)
+            context.result = ChatResponse(messages=Message("assistant", reply))
+
+        await middleware.process(context, send, request_budget=lambda: budget)
+
+    await call([Content.from_text("answer")])
+    await call(_record_reply())
+
+    assert sizes[0] > budget, "the fixture must leave the composed pass over its budget"
+    assert sent == [False, True]
+    assert middleware.forced_calls == 1
+    assert middleware.failed_forced_calls == 0
+
+
+async def test_an_owed_record_goes_out_pinned_although_the_composed_pass_raises() -> None:
+    # Nothing in the host catches: the composed strategy is the call's own, and its pass raises
+    # over the budget. The ask owed from an earlier run must not fail on that raise when a
+    # record covering the pending groups is what brings the prompt back.
+    strategy = _composed_strategy()
+    gate = RecallGate()
+    options = {"tools": [make_recall_tool(gate)]}
+    middleware = ToolResultRecallMiddleware(
+        max_input_tokens=COMPOSED_CEILING, tokenizer=TOKENIZER, arm=gate.arm, disarm=gate.disarm
+    )
+    saved = middleware.session_state()
+    saved["force_next"] = True
+    middleware.restore_session_state(saved)
+    sent: list[bool] = []
+    context = ChatContext(
+        None, _composed_history(), options, kwargs={"compaction_strategy": strategy}
+    )
+
+    async def send() -> None:
+        await context.kwargs["compaction_strategy"](context.messages)
+        sent.append(context.options is not options)
+        context.result = ChatResponse(messages=Message("assistant", _record_reply()))
+
+    await middleware.process(context, send)
+
+    assert sent == [True]
+    assert middleware.forced_calls == 1
+    assert middleware.failed_forced_calls == 0
+    assert not middleware.recall_disabled

@@ -1666,16 +1666,24 @@ def _droppable_groups_after(messages: list[Message], record_index: int | None) -
     return count
 
 
-def _releasable_tokens(messages: list[Message], record_index: int | None) -> int:
+def _releasable_tokens(
+    messages: list[Message], record_index: int | None, *, keep_head_groups: int = 0
+) -> int:
     """Count the included tokens a record covering every pending tool group would release.
 
-    The groups are the ones :func:`_droppable_groups_after` counts: non-recall tool-call groups
-    after the newest record. A group something other than this strategy's own hold protects is
-    left out, since a record covering it would not let ``_drop_before`` remove it.
+    The groups are the non-recall tool-call groups after the newest record that
+    :meth:`ToolResultAnchoredSummarizationCompactionStrategy._record_candidates` would offer to
+    the next record, by the same rules: a group in the first ``keep_head_groups`` positions, one
+    whose call and result would not leave together (:func:`~._preserve.removable_spans`), and one
+    something other than this strategy's own hold protects are left out, since no record lets
+    ``_drop_before`` remove them.
 
     Args:
         messages: The conversation, grouped and token-annotated.
         record_index: Index of the newest record, or None when there is none.
+
+    Keyword Args:
+        keep_head_groups: The record strategy's protected head, in groups.
 
     Returns:
         The included tokens of those groups.
@@ -1683,8 +1691,19 @@ def _releasable_tokens(messages: list[Message], record_index: int | None) -> int
     boundary = -1 if record_index is None else record_index
     total = 0
     recalls = _recall_results(messages)
-    for group in group_messages(messages):
+    groups = group_messages(messages)
+    removable = removable_spans(messages, groups)
+    counted = [
+        group
+        for group in groups
+        if not stands_in(messages[group["start_index"] : group["end_index"] + 1])
+    ]
+    head = {(group["start_index"], group["end_index"]) for group in counted[:keep_head_groups]}
+    for group in groups:
+        span = (group["start_index"], group["end_index"])
         if group.get("kind") != "tool_call" or group["start_index"] <= boundary:
+            continue
+        if span in head or span not in removable:
             continue
         if _is_recall_group(messages, group, recall_results=recalls):
             continue
@@ -2221,6 +2240,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         )
         middleware._defer_reforce = self._defer_reforce if middleware.reforce is not None else None  # pyright: ignore[reportPrivateUsage]
         middleware._capture_value_targets = self._capture_value_targets  # pyright: ignore[reportPrivateUsage]
+        middleware.record_head_groups = self.keep_head_groups
 
     def record_pending(
         self, messages: list[Message], *, max_input_tokens: int | None = None
@@ -3346,9 +3366,12 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             prompted mode's two-ignored-asks rule bounds that. Takes precedence over
             ``supports_tool_choice``.
         pending_record_share: On a prompt already over the sending budget, ask for a record
-            when the unrecorded tool groups after the newest record hold at least this share
-            of the budget and the rest of the prompt, plus ``record_max_tokens``, fits without
-            them. The size and group triggers stay off on a full prompt, since a record there
+            when the unrecorded tool groups after the newest record that a record could release
+            hold at least this share of the budget, and the rest of the prompt, plus
+            ``record_max_tokens``, fits without them. A group in the record strategy's protected
+            head, or one that cannot leave whole, is not counted, since no record releases it.
+            A composed pass that raises over the budget does not stop that ask: it goes out over
+            the budget. The size and group triggers stay off on a full prompt, since a record there
             is only an addition; this is the case where it is not. The record lets the
             strategy drop the groups it covers, and a group that leaves the fallback's anchored
             tail unrecorded is shed whole, values and all. Defaults to
@@ -3443,6 +3466,10 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         self.supports_tool_choice = supports_tool_choice
         self.preserve_prompt_cache = preserve_prompt_cache
         self.pending_record_share = pending_record_share
+        #: The record strategy's protected head, in groups: the over-budget relief credits no
+        #: group there. Set by the strategy's ``bind_recall``, or from the strategy a call
+        #: carries; 0 credits every position.
+        self.record_head_groups = 0
         self._feedback = ""
         self.arm = arm
         self.disarm = disarm
@@ -3836,6 +3863,10 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         strategy = context.kwargs.get(
             "compaction_strategy", getattr(context.client, "compaction_strategy", None)
         )
+        if isinstance(strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy):
+            self.record_head_groups = strategy.tool_results.keep_head_groups
+        elif isinstance(strategy, ToolResultAnchoredSummarizationCompactionStrategy):
+            self.record_head_groups = strategy.keep_head_groups
         prompt: Message | None = None
         outgoing: list[Message] | None = None
         # Whether the attempt going out asks for a record, and whether one was stopped unsent.
@@ -3866,10 +3897,14 @@ class ToolResultRecallMiddleware(ChatMiddleware):
                 if not asking:
                     raise
                 # Over the budget without the ask as well: a full prompt, so the ask waits. Over
-                # only with it: the refusal stays the failure it was.
+                # only with it: the refusal stays the failure it was. Over because of pending tool
+                # groups a record would release: the ask goes out over the budget, since the
+                # record is what brings the prompt back (``pending_record_share``).
                 unsent = True
-                check_record_budget([])
+                relief = check_record_budget([])
                 unsent = False
+                if relief:
+                    return True
                 raise
             if asking:
                 # The ask was due before this pass; a prompt it leaves full fits no record, so
@@ -3888,9 +3923,10 @@ class ToolResultRecallMiddleware(ChatMiddleware):
 
                 request_budget = sending_budget
 
-        def check_record_budget(additions: list[Message]) -> None:
+        def check_record_budget(additions: list[Message]) -> int:
+            """Raise when the record would not fit; return the over-budget credit it applied."""
             if request_budget is None or outgoing is None:
-                return
+                return 0
             history = _without_recall_prompt(outgoing)
             projected = history + additions
             annotate_token_counts(projected, tokenizer=self.tokenizer)
@@ -3908,11 +3944,12 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             if included_token_count(history) >= budget:
                 relief = self._pending_relief(history, find_record_index(history), budget)
             if additions and included_token_count(projected) - relief <= budget:
-                return
+                return relief
             if included_token_count(history) - relief >= budget:
                 raise _RecallPromptFull
             if additions:
                 raise _RecallTooLarge
+            return relief
 
         def observe(response: ChatResponse[Any]) -> bool:
             try:
@@ -4220,7 +4257,9 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         """
         if self.pending_record_share is None or budget <= 0:
             return 0
-        releasable = _releasable_tokens(messages, record_index)
+        releasable = _releasable_tokens(
+            messages, record_index, keep_head_groups=self.record_head_groups
+        )
         if releasable < self.pending_record_share * budget:
             return 0
         rest = included_token_count(messages) - releasable
