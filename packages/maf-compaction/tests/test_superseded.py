@@ -1017,3 +1017,13 @@ async def test_a_result_that_leaves_a_resource_to_its_default_is_never_shortened
     strategy = SupersededResourceCompactionStrategy(_PAIR_TOOLS, succeeded=_pair_succeeded)
     await strategy(messages)
     assert _result_of(messages, "p1").result == BODY + BODY
+
+
+async def test_a_stored_history_pass_reports_the_view_moved_when_the_stage_edits() -> None:
+    strategy = _on()
+    messages = _file_conversation()
+    bound = strategy.view_decisions_digest()
+    changed, carried = await strategy.compact_stored(messages, bound=bound)
+    assert changed and strategy.resources_latched and strategy.resource_results_shortened
+    assert carried
+    assert strategy.view_decisions_digest() != bound
