@@ -405,6 +405,9 @@ class SessionCompactionRegistry:
         if store is None:
             return
         turn = self._view_turns.setdefault(session_id, _ViewTurn())
+        # An offer stands for this pass only: one an earlier pass never matched is offered again
+        # below, and a read that fails now offers nothing.
+        turn.offered = False
         if strategy.carries_view or strategy.has_saved_view:
             turn.began(_TurnStart.CARRIED)
             known = self._views.get(session_id)
