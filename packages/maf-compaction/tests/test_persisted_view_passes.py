@@ -20,6 +20,7 @@ from maf_compaction import (
     InMemoryViewStore,
     SessionCompactionProvider,
     ViewKey,
+    ViewMetadata,
     ViewPart,
     _handed_form,
     handed_form,
@@ -133,6 +134,63 @@ async def test_host_event_is_visible_to_a_warm_registry_before_it_uses_the_view(
     with caplog.at_level(logging.INFO, logger=_LOGGER):
         await _pass(_registry(budget, [], view_store=store), session, copy.deepcopy(raw))
     assert _outcome(caplog) == "incremental"
+
+
+@pytest.mark.parametrize("lost", [(ViewPart.EARLIER,), (ViewPart.CURRENT,), tuple(ViewPart)])
+async def test_losing_parts_after_a_rollback_was_rebuilt_reports_missing(
+    lost: tuple[ViewPart, ...], caplog: pytest.LogCaptureFixture
+) -> None:
+    raw = _transcript(14, 10, 6)
+    budget = _budget(raw, 0.6)
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="rebuilt-rollback")
+    warm = _registry(budget, [], view_store=store)
+    await _pass(warm, session, copy.deepcopy(raw))
+    owner = _registry(budget, [], view_store=store)
+    await owner.invalidate_view(session, reason="rollback")
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _pass(owner, session, copy.deepcopy(raw))
+    assert _outcome(caplog) == "rebuild reason=rollback"
+
+    for part in lost:
+        key = ViewKey(session.session_id, "agent", part)
+        stored = await store.read(key)
+        assert stored is not None
+        await store.delete(key, etag=stored.etag)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _pass(_registry(budget, [], view_store=store), session, copy.deepcopy(raw))
+    assert _outcome(caplog) == "rebuild reason=missing"
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _pass(warm, session, copy.deepcopy(raw))
+    assert _outcome(caplog) == "rebuild reason=rollback"
+
+
+async def test_acknowledging_a_rebuild_preserves_a_concurrent_host_event(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class _ConcurrentInvalidation(InMemoryViewStore):
+        async def write(self, key: ViewKey, data: dict[str, Any], *, etag: str | None) -> str:
+            if key.part is ViewMetadata.INVALIDATION and "rebuilt" in data and self.interrupt:
+                self.interrupt = False
+                await owner.invalidate_view(session, reason="branch")
+            return await super().write(key, data, etag=etag)
+
+        interrupt = True
+
+    raw = _transcript(14, 10, 6)
+    budget = _budget(raw, 0.6)
+    store = _ConcurrentInvalidation()
+    session = AgentSession(session_id="concurrent-invalidation")
+    owner = _registry(budget, [], view_store=store)
+    await owner.invalidate_view(session, reason="rollback")
+    await _pass(_registry(budget, [], view_store=store), session, copy.deepcopy(raw))
+    assert not store.interrupt
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _pass(_registry(budget, [], view_store=store), session, copy.deepcopy(raw))
+    assert _outcome(caplog) == "rebuild reason=branch"
 
 
 @pytest.mark.parametrize("warm", [False, True])

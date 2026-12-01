@@ -51,6 +51,7 @@ from ._offload import off_loop
 from ._persisted_view import (
     CompactedViewStore,
     PersistedViewPart,
+    StoredView,
     ViewInvalidationReason,
     ViewKey,
     ViewMetadata,
@@ -417,8 +418,13 @@ class SessionCompactionRegistry:
         turn.offered = False
         marker = await store.read(self._view_key(session_id, ViewMetadata.INVALIDATION))
         generation = marker.etag if marker is not None else None
+        pending = marker
         event = "missing"
         if marker is not None:
+            rebuilt = marker.data.get("rebuilt")
+            if isinstance(rebuilt, str):
+                generation = rebuilt
+                pending = None
             try:
                 event = ViewInvalidationReason(marker.data.get("reason")).value
             except ValueError:
@@ -440,6 +446,7 @@ class SessionCompactionRegistry:
         # What this pass will write over, absence included, observed before it runs.
         self._views[session_id] = _ViewState(
             generation=generation,
+            pending_invalidation=pending,
             config=config,
             etags={
                 ViewPart.EARLIER: None if earlier is None else earlier.etag,
@@ -459,12 +466,12 @@ class SessionCompactionRegistry:
                 return
             strategy.forget_carried_view()
         if current is not None and current.data.get("invalidation") != generation:
-            strategy.rebuild_view(event)
+            strategy.rebuild_view(event if pending is not None else "unreadable")
             turn.began(_TurnStart.NOT_OFFERED)
             return
         if earlier is None or current is None:
             reason = "none stored" if earlier is None and current is None else "a part is missing"
-            strategy.rebuild_view(event if current is None and marker is not None else "missing")
+            strategy.rebuild_view(event if current is None and pending is not None else "missing")
             logger.info("Compaction persisted view not offered: %s.", reason)
             turn.began(_TurnStart.NOT_OFFERED)
             return
@@ -612,6 +619,17 @@ class SessionCompactionRegistry:
                 state.earlier_sources = earlier_sources
         state.bound = bound
         self._view_turn(session_id).written += 1
+        if marker := state.pending_invalidation:
+            # Keep the generation visible to warm readers that missed the host event.
+            try:
+                await store.write(
+                    self._view_key(session_id, ViewMetadata.INVALIDATION),
+                    {**marker.data, "rebuilt": marker.etag},
+                    etag=marker.etag,
+                )
+            except ViewWriteConflict:
+                pass  # Another writer acknowledged it or the host recorded a newer event.
+            state.pending_invalidation = None
         _carryover_logger.debug(
             "Compaction persisted view written: %d part(s), %d sources.", len(parts), end
         )
@@ -971,6 +989,7 @@ class _ViewState:
     #: Per part, the version a write must replace; None records an observed absence.
     etags: dict[ViewPart, str | None] = field(default_factory=lambda: {})
     generation: str | None = None
+    pending_invalidation: StoredView | None = None
     config: str | None = None
     #: The earlier part this process last wrote, so an unchanged one is not written again.
     earlier_digest: str | None = None
