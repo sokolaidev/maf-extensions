@@ -14,8 +14,9 @@ import pytest
 from agent_framework import AgentSession, Message
 from agent_framework._compaction import EXCLUDE_REASON_KEY, EXCLUDED_KEY
 from test_call_carryover import _budget, _compact, _Rebuilding, _transcript
+from test_pass_cost import _applied
 from test_persisted_view_passes import _modes, _pass
-from test_record_budget import TOKENIZER, _Summarizer
+from test_record_budget import TOKENIZER, _size, _Summarizer
 
 from maf_compaction import (
     DEFAULT_RECORD_BUDGET_SHARE,
@@ -37,6 +38,7 @@ from maf_compaction import (
     superseding,
 )
 from maf_compaction._carryover import CarriedView, Handed
+from maf_compaction._record_replay import ReplayView
 from maf_compaction._saved_view import DeclineReason, resume_saved_view, save_view
 from maf_compaction._usersummary import EXCLUDE_REASON as USER_EXCLUDE_REASON
 
@@ -411,3 +413,50 @@ def test_a_layout_hiding_a_copy_resumes_only_while_its_superseder_is_still_sent(
 
     assert (resumed is not None) is restored
     assert any(DeclineReason.HELD in r.getMessage() for r in caplog.records) is not restored
+
+
+def _by_id(messages: list[Message], message_id: str) -> Message:
+    return next(message for message in messages if message.message_id == message_id)
+
+
+def test_a_copy_of_a_superseded_copy_stays_released_and_a_copy_of_the_newest_stays_held() -> None:
+    older, newest = _copy(_TODO, 0), _copy(_TODO, 1)
+    messages = [older, newest]
+
+    with superseding(messages, _state_key):
+        older_copy, newest_copy = copy.copy(older), copy.copy(newest)
+        forked = ReplayView(list(messages)).fork().messages
+
+        assert not is_preserved(older_copy)
+        assert is_preserved(newest_copy)
+        assert not set_preserved(older_copy, preserved=True)
+        assert not is_preserved(_by_id(forked, f"{_TODO}0"))
+        assert is_preserved(_by_id(forked, f"{_TODO}1"))
+    assert is_preserved(older_copy)
+
+
+def test_an_id_the_newest_copy_also_carries_is_not_released_by_id() -> None:
+    older, newest = _copy(_TODO, 0), _copy(_TODO, 1)
+    newest.message_id = older.message_id
+
+    with superseding([older, newest], _state_key):
+        assert not is_preserved(older)
+        assert is_preserved(newest)
+        assert is_preserved(copy.copy(newest))
+
+
+async def test_a_pass_that_replays_staged_record_edits_keeps_the_superseded_copy_released() -> None:
+    strategy, _, _, handed = await _applied(records=12, narration=8)
+    older, newest = _copy(_TODO, 0), _copy(_TODO, 1)
+    rebuilt = copy.deepcopy(handed)
+    rebuilt[1:1] = [older, newest]
+    _size(rebuilt)
+
+    with superseding(rebuilt, _state_key):
+        assert strategy._replay_record_edits(rebuilt)  # pyright: ignore[reportPrivateUsage]
+
+        assert not is_preserved(_by_id(rebuilt, f"{_TODO}0"))
+        assert is_preserved(_by_id(rebuilt, f"{_TODO}1"))
+    assert all(
+        _by_id(rebuilt, name).additional_properties[PRESERVED_KEY] for name in ("todo0", "todo1")
+    )

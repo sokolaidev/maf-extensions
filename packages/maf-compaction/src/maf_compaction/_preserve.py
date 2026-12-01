@@ -90,9 +90,16 @@ class _Superseded:
     ids: frozenset[int]
     # Held so no id in ``ids`` can be reused by another object while the overlay is bound.
     messages: tuple[Message, ...]
+    # A pass copies messages (replay views, their forks); a copy keeps its message id.
+    message_ids: frozenset[str]
+
+    def releases(self, message: Message) -> bool:
+        return id(message) in self.ids or (
+            message.message_id is not None and message.message_id in self.message_ids
+        )
 
 
-_NONE_SUPERSEDED: Final = _Superseded(frozenset(), ())
+_NONE_SUPERSEDED: Final = _Superseded(frozenset(), (), frozenset())
 _SUPERSEDED: ContextVar[_Superseded] = ContextVar(
     "maf_compaction_superseded", default=_NONE_SUPERSEDED
 )
@@ -134,7 +141,7 @@ def set_preserved(message: Message, *, preserved: bool, reason: str | None = Non
         fold it into a "did anything change" tally without a special case. Always False for a
         message superseded in the pass in hand (:func:`superseding`), which is never written.
     """
-    if id(message) in _SUPERSEDED.get().ids:
+    if _SUPERSEDED.get().releases(message):
         return False
     changed = bool(message.additional_properties.get(PRESERVED_KEY, False)) != preserved
     if changed:
@@ -154,7 +161,7 @@ def is_preserved(message: Message) -> bool:
         True when the message carries the protection and no later copy of the same state
         supersedes it in the pass in hand (:func:`superseding`).
     """
-    return _marked(message) and id(message) not in _SUPERSEDED.get().ids
+    return _marked(message) and not _SUPERSEDED.get().releases(message)
 
 
 def _marked(message: Message) -> bool:
@@ -196,20 +203,40 @@ def superseding(messages: Sequence[Message], key: SupersedeKey | None) -> Genera
 
     Nested scopes add to the enclosing one, so a step handed part of the list keeps every
     release the whole list made. With ``key`` None nothing changes. A host can wrap its own
-    accounting in the same scope to see what a pass sees.
+    accounting in the same scope to see what a pass sees. A copy the pass makes of a released
+    message (a replay view, say) stays released by its message id; a released message with no
+    id is recognised only as the object itself. An id a kept copy also carries is never released
+    by id, so a copy of the newest state stays protected.
     """
     if key is None:
         yield
         return
     outer = _SUPERSEDED.get()
-    added = tuple(
-        message for message in superseded_messages(messages, key) if id(message) not in outer.ids
-    )
+    released = superseded_messages(messages, key)
+    added = tuple(message for message in released if id(message) not in outer.ids)
     if not added:
         yield
         return
+    released_ids = {id(message) for message in released}
+    held_ids = {
+        message.message_id
+        for message in messages
+        if message.message_id is not None
+        and id(message) not in released_ids
+        and _marked(message)
+        and key(message) is not None
+    }
+    added_message_ids = {
+        message.message_id
+        for message in added
+        if message.message_id is not None and message.message_id not in held_ids
+    }
     token = _SUPERSEDED.set(
-        _Superseded(outer.ids.union(id(message) for message in added), (*outer.messages, *added))
+        _Superseded(
+            outer.ids.union(id(message) for message in added),
+            (*outer.messages, *added),
+            outer.message_ids | added_message_ids,
+        )
     )
     try:
         yield
