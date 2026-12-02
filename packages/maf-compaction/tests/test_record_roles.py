@@ -127,25 +127,37 @@ async def test_native_questions_keep_record_text_in_the_named_evidence():
         assert all(other not in instructions for other in questions if other != name)
 
 
-@pytest.mark.parametrize(
-    ("share", "batch_size", "max_text_bytes", "max_requests", "expected", "pending"),
-    [
-        (0.49, 16, 32_768, 1, (8,), 0),
-        (0.45, 16, 32_768, 1, (8,), 9),
-        (0.45, 16, 32_768, 3, (8, 8, 1), 0),
-        (0.45, 1, 32_768, 17, (1,) * 17, 0),
-        (0.45, 32, 131_072, 1, (17,), 0),
-    ],
-)
-async def test_thousand_message_pass(
-    share, batch_size, max_text_bytes, max_requests, expected, pending
-):
+def _thousand_message_case(share):
     messages = _history(498)
     messages.insert(1, Message(role="assistant", contents=["Ready."], message_id="extra"))
     assert len(messages) == 1000
     model = _Summarizer()
     strategy = _strategy(model, budget=_record_size(messages) - 50, share=share, policy="shed")
     strategy.chain_seconds = None
+    return messages, model, strategy
+
+
+@pytest.mark.parametrize(("share", "merges"), [(0.49, 9), (0.45, 18)])
+async def test_thousand_message_pass_without_role_measurement(share, merges):
+    messages, model, strategy = _thousand_message_case(share)
+    await strategy(messages)
+    assert len(model.merges) == len(model.requests) == merges
+
+
+@pytest.mark.parametrize(
+    ("share", "batch_size", "max_text_bytes", "max_requests", "expected", "pending"),
+    [
+        (0.49, 16, 32_768, 1, (8,), 1),
+        (0.45, 16, 32_768, 1, (8,), 10),
+        (0.45, 16, 32_768, 3, (8, 8, 2), 0),
+        (0.45, 1, 32_768, 18, (1,) * 18, 0),
+        (0.45, 32, 131_072, 1, (18,), 0),
+    ],
+)
+async def test_thousand_message_pass(
+    share, batch_size, max_text_bytes, max_requests, expected, pending
+):
+    messages, model, strategy = _thousand_message_case(share)
     calls = []
 
     async def send(payload):

@@ -211,11 +211,11 @@ On a controlled 1,000-message history containing 498 tool-call/result pairs, the
 
 | Record share | Summarizer requests | Decision configuration | Decision requests (questions per request) | Candidates left unevaluated |
 | --- | ---: | --- | --- | ---: |
-| 49% | 8 | Defaults | 1 (8) | 0 |
-| 45% | 17 | Defaults | 1 (8) | 9 |
-| 45% | 17 | Up to 3 requests with the default size limits | 3 (8, 8, 1) | 0 |
-| 45% | 17 | Up to 32 questions and 131,072 text bytes | 1 (17) | 0 |
-| 45% | 17 | One question per request, up to 17 requests | 17 (1 each) | 0 |
+| 49% | 9 | Defaults | 1 (8) | 1 |
+| 45% | 18 | Defaults | 1 (8) | 10 |
+| 45% | 18 | Up to 3 requests with the default size limits | 3 (8, 8, 2) | 0 |
+| 45% | 18 | Up to 32 questions and 131,072 text bytes | 1 (18) | 0 |
+| 45% | 18 | One question per request, up to 18 requests | 18 (1 each) | 0 |
 
 ### Optional instruction on pinned record requests
 
