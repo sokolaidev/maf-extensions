@@ -265,10 +265,11 @@ __all__ = [
 # Schema 25 records reduction controls and background execution; older controls stay unknown.
 # Schema 26 distinguishes merge diagnostics and qualification from ordinary comparisons.
 # Schema 27 records the composed view mode and record request limits.
-# Schema 28 adds the superseded-resource counts and ``resource_tools``; older records read zero,
-# since no row before it could shorten a superseded result or argument. It also adds the
-# file-editing scenario and its current/stale/missing counts, zero on older records.
-SCHEMA_VERSION: Final[int] = 28
+# Schema 28 records the threshold for asking for a record above the sending budget.
+# Schema 29 adds the superseded-resource counts and ``resource_tools``; older records read
+# zero, since no row before it could shorten a superseded result or argument. It also adds
+# the file-editing scenario and its current/stale/missing counts, zero on older records.
+SCHEMA_VERSION: Final[int] = 29
 
 #: Versions this reader accepts, which is not only the current one.
 #:
@@ -550,7 +551,7 @@ class WorkloadSettings:
     """Which conversation ``--scenario`` selected: the planted-facts one, or file editing.
 
     Left off the serialized block when it is the planted-facts one, so a cell recorded before
-    schema 28, which could run nothing else, keys exactly as it did.
+    schema 29, which could run nothing else, keys exactly as it did.
     """
 
     def to_dict(self) -> dict[str, Any]:
@@ -1304,24 +1305,7 @@ class SeedRecord:
     schema 15 -- see :data:`SCHEMA_VERSION` for why that zero is a measurement rather than a gap.
     """
     records_in_conversation: int | None
-    """Recall records the conversation ended up carrying, at the strategy's highest reading.
-
-    The price of letting the size trigger ask more than once. Every record is preserved -- it
-    may be neither shortened nor dropped, by this strategy or by the fallback behind it -- and
-    nothing merges them, so each one raises a floor under the prompt that no later pass can
-    lower. A cell whose mean here is above one is a cell where part of what the money columns
-    show is that floor rather than the workload, and no other column says so: the message count
-    keeps rising and the compaction keeps looking as though it fired.
-
-    ``strategy_notes`` carries it as ``RECORDS:<n>``; the number is here so a cell can be meaned
-    on it, which is what separates "one seed's model volunteered twice" from "this cell
-    accumulates records".
-
-    ``None`` on a record written before schema 6, and not 1. Those runs could take at most one
-    record, but whether they took it depended on whether the model ever complied, and nobody
-    stored the answer as a number -- see :data:`SCHEMA_VERSION`. Zero from a live run means what
-    it says, including on the four strategies that take no record at all.
-    """
+    """Peak observed recall record count. The composed strategy may subsequently merge records."""
     user_compactions: int
     """Passes where ``user_summary_anchored`` replaced a band of user turns with a summary.
 
@@ -1448,7 +1432,7 @@ class SeedRecord:
     resource_results_shortened: int = 0
     """Tool results the superseded-resource stage replaced, over every pass: ``RESSHORT``.
 
-    Zero for every strategy without that stage, and on a record written before schema 28, which
+    Zero for every strategy without that stage, and on a record written before schema 29, which
     is what those runs did: no row could shorten a superseded result.
     """
     resource_arguments_shortened: int = 0
@@ -1459,7 +1443,7 @@ class SeedRecord:
     """File-scenario answers, over every probe repeat, that gave a file its current value.
 
     With the two below, one verdict per file per answer: ``FILES:<current>/<stale>/<missing>``
-    in the flags column. Zero outside ``--scenario files`` and on a record before schema 28.
+    in the flags column. Zero outside ``--scenario files`` and on a record before schema 29.
     """
     files_stale: int = 0
     """Answers that gave a file an earlier value, or the body of the write that failed."""

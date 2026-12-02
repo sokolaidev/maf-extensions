@@ -81,6 +81,7 @@ from maf_compaction import (
     ResourceSucceeded,
     ResourceTool,
     SupersededResourceCompactionStrategy,
+    SupersedeKey,
     ToolResultAnchoredSummarizationCompactionStrategy,
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     UserTurnAnchoredSummarizationCompactionStrategy,
@@ -477,7 +478,9 @@ def _build_superseded_resource(options: StrategyOptions) -> CompactionStrategy:
     )
 
 
-def _build_tool_and_user_summary_anchored(options: StrategyOptions) -> CompactionStrategy:
+def build_composed(
+    options: StrategyOptions, *, supersede_key: SupersedeKey | None = None
+) -> ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     """Return both summarising strategies over one conversation, the record one first.
 
     Built from the same two builders the single rows use rather than from two fresh
@@ -525,6 +528,7 @@ def _build_tool_and_user_summary_anchored(options: StrategyOptions) -> Compactio
         chain_seconds=options.compaction.chain_seconds,
         record_merge_split_depth=options.compaction.record_merge_split_depth,
         record_merge_max_records=options.compaction.record_merge_max_records,
+        supersede_key=supersede_key,
         record_request_input_tokens=options.compaction.record_request_input_tokens,
         rewrite_gain_fraction=options.compaction.rewrite_gain_fraction,
         **_resource_kwargs(options),
@@ -704,7 +708,7 @@ STRATEGY_BUILDERS: Final[dict[str, Callable[[StrategyOptions], CompactionStrateg
     "anchored": _build_anchored,
     "tool_summary_anchored": _build_tool_summary_anchored,
     "user_summary_anchored": _build_user_summary_anchored,
-    "tool_and_user_summary_anchored": _build_tool_and_user_summary_anchored,
+    "tool_and_user_summary_anchored": build_composed,
     "superseded_resource": _build_superseded_resource,
     "anchored_no_assistant": _build_anchored_no_assistant,
     "anchored_min_gain": _build_anchored_min_gain,

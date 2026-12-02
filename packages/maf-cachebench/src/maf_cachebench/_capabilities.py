@@ -34,7 +34,9 @@ from ._configuration import CompactionOptions
 from ._lifecycle import LiveBinding, SessionExperiment
 from ._live import UsageRecorder, build_live_agent
 from ._providers import ProviderRuntime
+from ._recall_pressure import pending_record_pressure
 from ._strategies import StrategyOptions, build_strategy
+from ._view_scenarios import file_view_rollback, superseded_state
 
 PERSISTENCE_SCENARIOS = (
     "fenced",
@@ -50,7 +52,18 @@ PERSISTENCE_SCENARIOS = (
 )
 MEDIA_SCENARIOS = ("media_preserve", "media_describe", "media_decline", "media_select_pdf")
 RESULT_SCENARIOS = ("result_preserve", "result_rewrite", "result_invalid")
-SCENARIOS = (*PERSISTENCE_SCENARIOS, "persisted_view", *MEDIA_SCENARIOS, *RESULT_SCENARIOS)
+COMPARISONS = {
+    "file_view_rollback": file_view_rollback,
+    "pending_record_pressure": pending_record_pressure,
+    "superseded_state": superseded_state,
+}
+SCENARIOS = (
+    *PERSISTENCE_SCENARIOS,
+    "persisted_view",
+    *COMPARISONS,
+    *MEDIA_SCENARIOS,
+    *RESULT_SCENARIOS,
+)
 
 
 @dataclass(frozen=True)
@@ -520,7 +533,10 @@ async def run_capability_scenario(
     checks: dict[str, bool] = {}
     error = None
     try:
-        if scenario in PERSISTENCE_SCENARIOS:
+        if scenario in COMPARISONS:
+            resolved, observations, checks = await COMPARISONS[scenario]()
+            configuration = {"fixture_version": 1}
+        elif scenario in PERSISTENCE_SCENARIOS:
             resolved, observations, checks = await _persistence(
                 scenario,
                 stream=stream,
@@ -549,6 +565,7 @@ async def run_capability_scenario(
         }
         | {"python": platform.python_version()},
         error=error,
+        evidence="offline_local_file" if scenario == "file_view_rollback" else "offline_simulated",
     )
 
 

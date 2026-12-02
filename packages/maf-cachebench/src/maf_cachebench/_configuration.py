@@ -73,6 +73,7 @@ class CompactionOptions:
     view_mode: str = "default"
     record_merge_max_records: int | None = None
     record_request_input_tokens: int | None = None
+    pending_record_share: float | None = maf_compaction.DEFAULT_PENDING_RECORD_SHARE
     resource_tools: str = ResourceToolSet.NONE.value
 
     def __post_init__(self) -> None:
@@ -111,6 +112,12 @@ class CompactionOptions:
             or not 0 < self.record_budget_share <= 1
         ):
             raise ValueError("record_budget_share must be finite and in (0, 1], or None.")
+        if self.pending_record_share is not None and (
+            isinstance(self.pending_record_share, bool)
+            or not isfinite(self.pending_record_share)
+            or not 0 < self.pending_record_share <= 1
+        ):
+            raise ValueError("pending_record_share must be in (0, 1], or None.")
         if (
             isinstance(self.rewrite_gain_fraction, bool)
             or not isfinite(self.rewrite_gain_fraction)
@@ -212,6 +219,7 @@ def add_compaction_arguments(parser: argparse.ArgumentParser) -> None:
         "view_mode": "Choose the composed strategy's per-call and cross-turn view storage.",
         "record_merge_max_records": "Maximum records per composed merge or rewrite request.",
         "record_request_input_tokens": "Input token limit per record merge or rewrite request.",
+        "pending_record_share": "Minimum releasable tool share for an over-budget recall; or none.",
         "resource_tools": "Tool specs for the composed row's superseded-resource stage.",
         "record_merge_diagnostics": "Retain count-only composed record merge diagnostics.",
         "qualify_record_merges": "Require a value-preserving merge in sent history for every seed.",
@@ -254,7 +262,7 @@ def add_compaction_arguments(parser: argparse.ArgumentParser) -> None:
             kwargs["choices"] = choices[field.name]
         if isinstance(default, bool):
             kwargs["action"] = argparse.BooleanOptionalAction
-        elif field.name in {"record_budget_share", "chain_seconds"}:
+        elif field.name in {"record_budget_share", "chain_seconds", "pending_record_share"}:
             kwargs["type"] = _optional_float
         elif field.name == "rewrite_gain_fraction":
             kwargs["type"] = float

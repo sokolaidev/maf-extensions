@@ -78,6 +78,23 @@ async def test_persisted_view_restores_the_compacted_prompt(stream, mode, histor
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("scenario", capabilities.COMPARISONS)
+async def test_compaction_comparisons_exercise_their_controls(scenario):
+    record = await capabilities.run_capability_scenario(scenario)
+    assert record.passed, record.to_dict()
+    if scenario == "pending_record_pressure":
+        enabled, disabled = (record.observations[arm] for arm in ("enabled", "disabled"))
+        assert (
+            enabled["requests"][-1]["sent_tokens_local"]
+            < disabled["requests"][-1]["sent_tokens_local"]
+        )
+    elif scenario == "file_view_rollback":
+        for row in record.observations["passes"]:
+            assert row["compaction_seconds"] >= 0
+        assert record.observations["passes"][2]["shared_prefix_tokens_local"] > 0
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     "scenario", (*capabilities.MEDIA_SCENARIOS, *capabilities.RESULT_SCENARIOS)
 )
