@@ -520,7 +520,7 @@ Three offline comparisons run with `cachebench_capabilities --scenario NAME`. Ea
 
 | Scenario | What the JSONL records |
 | --- | --- |
-| `file_view_rollback` | Independent registries sharing a temporary `FileViewStore` in one process. A host rewrites a message inside `handed_form`, then another registry invalidates the warm reader's view. Each pass reports its actual starting mode, shared prompt prefix and elapsed compaction time including local file I/O. |
+| `file_view_rollback` | Independent registries reload serialized session state and share a temporary `FileViewStore` in one process. A host rewrites a message inside `handed_form`, then another registry invalidates the warm reader's view. Each pass reports its actual starting mode, shared prompt prefix and elapsed compaction time including local file I/O. |
 | `pending_record_pressure` | The same oversized lookup history with the default rule and with it disabled. Each arm reports forced calls, local sent tokens and the planted facts present on each request. The fixture writes a record from the facts visible on its forced call. |
 | `superseded_state` | Five preserved versions of a task list, with and without a supersession key. Each arm reports whether the latest version reached the fixture client and how many local prompt tokens still represent obsolete versions. |
 

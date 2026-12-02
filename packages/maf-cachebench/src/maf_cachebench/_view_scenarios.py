@@ -24,6 +24,7 @@ from maf_compaction import (
 
 from ._capability_fixtures import FixtureClient, FixtureSummarizer
 from ._metrics import common_message_prefix, serialize_message
+from ._persistence_scenarios import snapshot
 from ._strategies import StrategyOptions, build_composed
 
 
@@ -123,6 +124,7 @@ async def file_view_rollback() -> tuple[dict[str, Any], dict[str, Any], dict[str
         writer, reader = _registry(Path(directory)), _registry(Path(directory))
         await run(writer, "seed", rewrite=False)
         writer.release(session.session_id)
+        session = AgentSession.from_dict(snapshot(session.to_dict()))
         await run(reader, "restart_and_rewrite", rewrite=True)
         await run(reader, "warm", rewrite=True)
         await writer.invalidate_view(session.session_id, reason="rollback")
@@ -132,6 +134,7 @@ async def file_view_rollback() -> tuple[dict[str, Any], dict[str, Any], dict[str
         raw[-1] = Message("user", ["Rolled back request."], message_id="replacement")
         await run(reader, "after_rollback", rewrite=True)
         reader.release(session.session_id)
+        session = AgentSession.from_dict(snapshot(session.to_dict()))
         await run(writer, "restart_after_rollback", rewrite=True)
         writer.release(session.session_id)
 
