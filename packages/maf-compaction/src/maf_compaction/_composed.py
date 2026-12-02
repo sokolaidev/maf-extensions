@@ -66,9 +66,9 @@ from ._anchored import (
 )
 from ._artifacts import coalesce_shed_notes, normalize_compaction_artifacts
 from ._background_records import (
-    TURN_START_KEY,
     BackgroundRecords,
     counted_history,
+    earlier_turn_records,
     has_records,
     member_key,
 )
@@ -78,12 +78,7 @@ from ._handed_form import handed_form
 from ._media import annotate_token_counts, structural_counter
 from ._merge_coverage import LossyMerge, MergeCoverage
 from ._offload import off_loop, steps_locked
-from ._persisted_view import (
-    join_layouts,
-    source_turn_boundary,
-    split_layout_data,
-    starts_turn,
-)
+from ._persisted_view import join_layouts, source_turn_boundary, split_layout_data
 from ._preserve import (
     PRESERVE_REASON_KEY,
     STANDS_IN_KEY,
@@ -1199,21 +1194,6 @@ def _transcript(
     they must for a kept answer to be put back at all.
     """
     return _numbered_records(record_bodies(messages, groups) if bodies is None else bodies)
-
-
-def _earlier_turn_records(messages: list[Message], groups: list[dict[str, Any]]) -> int:
-    """How many of ``groups``, in order, end before the current turn starts (#3102).
-
-    The turn starts at the last user message, as the persisted view cuts it
-    (:func:`~._persisted_view.turn_boundary`), or in a background projection at the gap marked
-    as holding it. A merge batch stays on one side, so a merged record belongs to one part of
-    the view. Zero when the turn starts before every record.
-    """
-    for index in range(len(messages) - 1, -1, -1):
-        message = messages[index]
-        if starts_turn(message) or message.additional_properties.get(TURN_START_KEY):
-            return sum(int(group["end_index"]) < index for group in groups)
-    return 0
 
 
 def _same_tool_segment_ends(tools: list[frozenset[str]]) -> list[int]:
@@ -4443,7 +4423,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 runs.append((runs[-1] * _RUN_BASE + value) % _RUN_MODULUS)
             while len(powers) <= len(groups):
                 powers.append(powers[-1] * _RUN_BASE % _RUN_MODULUS)
-            earlier = _earlier_turn_records(messages, groups)
+            earlier = earlier_turn_records(messages, groups)
             sides[:] = [earlier if index < earlier else len(groups) for index in range(len(groups))]
             ends[:] = (
                 _same_tool_segment_ends(covered_tools(messages, groups, active))
@@ -4587,7 +4567,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     continue
                 for first in range(len(groups) - pending.count + 1):
                     if chain(first, pending.count) == pending.records:
-                        matches.append((first, pending))
+                        # One saved before batches stopped at the turn boundary can cross it:
+                        # dropped, so fresh selection takes each side apart.
+                        if first + pending.count <= sides[first]:
+                            matches.append((first, pending))
                         break
             self._pending_merges = [pending for _, pending in matches]
             matches = [
@@ -5271,8 +5254,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 lineage = source_key_lineage(answer.sources)
                 if answer.guarded == guarded and lineage is not None:
                     lineages.setdefault(answer.count, set()).add(lineage)
+            earlier = earlier_turn_records(messages, groups)
             for count, wanted_lineages in lineages.items():
                 for first in range(len(groups) - count + 1):
+                    if first < earlier < first + count:
+                        # Remembered before batches stopped at the turn boundary.
+                        continue
                     batch = groups[first : first + count]
                     lineage = source_lineage(messages, batch, keys=keys)
                     if lineage is not None and lineage in wanted_lineages:
@@ -5429,7 +5416,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     def _bounded_records(
         self, messages: list[Message], prompt: str
     ) -> tuple[list[dict[str, Any]], list[str]]:
-        groups = consolidatable_record_groups(messages)[: self.record_merge_max_records]
+        groups = consolidatable_record_groups(messages)
+        # The oldest record's side of the turn boundary, as a merge batch stays on one.
+        earlier = earlier_turn_records(messages, groups)
+        groups = (groups[:earlier] if earlier else groups)[: self.record_merge_max_records]
         bodies = record_bodies(messages, groups)
         batch = bounded_prefix(
             groups,

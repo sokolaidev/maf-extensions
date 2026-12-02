@@ -10,11 +10,12 @@ from test_background_record_merges import running, tool_reply
 from test_merge_coverage import _configured
 from test_record_budget import _record_pair, _size, _Summarizer, _values
 
-from maf_compaction._background_records import TURN_START_KEY, BackgroundRecords
-from maf_compaction._composed import (
-    _earlier_turn_records,  # pyright: ignore[reportPrivateUsage]
-    _RecordMergeWork,  # pyright: ignore[reportPrivateUsage]
+from maf_compaction._background_records import (
+    TURN_START_KEY,
+    BackgroundRecords,
+    earlier_turn_records,
 )
+from maf_compaction._composed import _RecordMergeWork  # pyright: ignore[reportPrivateUsage]
 from maf_compaction._toolsummary import consolidatable_record_groups
 
 pytestmark = pytest.mark.anyio
@@ -77,7 +78,7 @@ async def test_one_earlier_record_leaves_the_single_merge_to_the_current_turn() 
 def test_a_background_projection_marks_where_the_current_turn_starts() -> None:
     messages = _two_turns(3, 2)
     groups = consolidatable_record_groups(messages)
-    assert _earlier_turn_records(messages, groups) == 3
+    assert earlier_turn_records(messages, groups) == 3
 
     records = BackgroundRecords.capture(messages)
 
@@ -85,18 +86,18 @@ def test_a_background_projection_marks_where_the_current_turn_starts() -> None:
     assert len(marked) == 1
     projected = consolidatable_record_groups(records.messages)
     assert len(projected) == len(groups)
-    assert _earlier_turn_records(records.messages, projected) == 3
+    assert earlier_turn_records(records.messages, projected) == 3
 
 
 def test_records_all_in_the_current_turn_have_no_earlier_side() -> None:
     messages = _two_turns(0, 4)
     groups = consolidatable_record_groups(messages)
 
-    assert _earlier_turn_records(messages, groups) == 0
+    assert earlier_turn_records(messages, groups) == 0
     records = BackgroundRecords.capture(messages)
     assert not any(m.additional_properties.get(TURN_START_KEY) for m in records.messages)
     assert (
-        _earlier_turn_records(records.messages, consolidatable_record_groups(records.messages)) == 0
+        earlier_turn_records(records.messages, consolidatable_record_groups(records.messages)) == 0
     )
 
 
@@ -153,3 +154,120 @@ async def test_the_batch_taken_across_same_tool_runs_stays_within_the_turn(
 
     assert merged is not turn_between
     assert len(summarizer.merges) == (0 if turn_between else 1)
+
+
+def _user_summary(message_id: str) -> Message:
+    """A user summary as a pass writes one: the user role, the marker text and source links."""
+    from agent_framework._compaction import (
+        GROUP_ANNOTATION_KEY,
+        SUMMARY_OF_GROUP_IDS_KEY,
+        SUMMARY_OF_MESSAGE_IDS_KEY,
+    )
+
+    from maf_compaction._artifacts import USER_SUMMARY_MARKER
+
+    summary = Message(
+        role="user", contents=[USER_SUMMARY_MARKER + " A summary."], message_id=message_id
+    )
+    summary.additional_properties[GROUP_ANNOTATION_KEY] = {
+        SUMMARY_OF_MESSAGE_IDS_KEY: ["earlier"],
+        SUMMARY_OF_GROUP_IDS_KEY: ["earlier"],
+    }
+    return summary
+
+
+def test_a_user_summary_after_the_turns_user_message_does_not_start_a_turn() -> None:
+    """The turn starts at the last message the host handed as the user's, not a pass's insert."""
+    from maf_compaction._artifacts import is_user_summary
+    from maf_compaction._background_records import turn_start
+
+    messages = _two_turns(2, 3)
+    summary = _user_summary("summary")
+    assert is_user_summary(summary)
+    last_record = consolidatable_record_groups(messages)[-1]
+    messages.insert(int(last_record["start_index"]), summary)
+    _size(messages)
+    groups = consolidatable_record_groups(messages)
+
+    assert messages[turn_start(messages) or 0].message_id == "turn"
+    assert earlier_turn_records(messages, groups) == 2
+    records = BackgroundRecords.capture(messages)
+    projected = consolidatable_record_groups(records.messages)
+    assert earlier_turn_records(records.messages, projected) == 2
+
+
+def test_a_remembered_answer_whose_window_crosses_the_turn_boundary_is_dropped() -> None:
+    """An answer remembered before batches stopped at the boundary must not apply across it."""
+    from maf_compaction import _record_replay as replay_module
+    from maf_compaction._merge_coverage import LossyMerge
+
+    strategy = _configured(merge_coverage_floor=0.7)
+    messages = _two_turns(2, 2)
+    groups = consolidatable_record_groups(messages)
+    crossing = LossyMerge(replay_module.source_key(messages, groups[1:3]) or "", 2, "x", 4, 3)
+    within = LossyMerge(replay_module.source_key(messages, groups[2:4]) or "", 2, "y", 4, 3)
+    strategy._merge_coverage.remember(crossing)
+    strategy._merge_coverage.remember(within)
+
+    matches = strategy._lossy_merge_matches(messages)
+
+    assert [answer for _, answer in matches] == [within]
+    assert strategy._merge_coverage.answers == [within]
+
+
+def test_a_harder_rewrite_takes_records_from_the_oldest_records_side_only() -> None:
+    strategy = _configured()
+    prompt = strategy.merge_prompt
+
+    one_earlier, _ = strategy._bounded_records(_two_turns(1, 3), prompt)
+    all_current, _ = strategy._bounded_records(_two_turns(0, 3), prompt)
+    two_earlier, _ = strategy._bounded_records(_two_turns(2, 3), prompt)
+
+    assert (len(one_earlier), len(all_current), len(two_earlier)) == (1, 3, 2)
+
+
+async def test_a_pending_split_child_that_crosses_the_turn_boundary_is_not_resumed() -> None:
+    """A child saved before batches stopped at the boundary is dropped and selected afresh."""
+    from test_parallel_record_merges import RateLimit, _batch_size, configured
+    from test_record_budget import _VALUE, _history
+
+    class LimitedSplit(_Summarizer):
+        limited = True
+
+        async def get_response(self, messages: list[Message], **kwargs: object) -> object:
+            body = messages[-1].text or ""
+            if self.limited and "VAL-000-0" in body and _batch_size(body) <= 2:
+                raise RateLimit()
+            return await super().get_response(messages, **kwargs)
+
+    model = LimitedSplit(
+        merge=lambda body: (
+            _VALUE.findall(body)[0]
+            if "VAL-000-0" in body and _batch_size(body) > 2
+            else " ".join(sorted(set(_VALUE.findall(body))))
+        )
+    )
+    strategy = configured(model)
+    messages = _history(8)
+    assert await strategy._merge_batches(messages, None, 0.001)
+    assert strategy._pending_merges
+    # The turn now starts inside the pending child: after record 0, before record 1.
+    messages.pop()
+    second = next(
+        index
+        for index, message in enumerate(messages)
+        if any(getattr(content, "call_id", None) == "rec1" for content in message.contents)
+    )
+    messages.insert(second, Message(role="user", contents=["Go on."], message_id="turn"))
+    _size(messages)
+    model.limited = False
+    asked = len(model.merges)
+
+    await strategy._merge_batches(messages, None, 0.001)
+
+    crossing = [
+        body
+        for body in model.merges[asked:]
+        if "VAL-000-0" in body and any(f"VAL-00{index}-0" in body for index in range(1, 8))
+    ]
+    assert not crossing, "record 0 is the only one before the turn and merges with none after it"
