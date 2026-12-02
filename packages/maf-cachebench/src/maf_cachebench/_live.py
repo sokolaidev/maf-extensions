@@ -674,23 +674,7 @@ class LiveOutcome:
     ``tool_summary_anchored`` and the composed row that runs it as a phase.
     """
     records_in_conversation: int = 0
-    """Records the conversation ended up carrying, at the most the strategy saw it hold.
-
-    Every record is a floor under the prompt: preserved, so it can be neither shortened nor
-    dropped, and nothing merges them. Reported as a number beside the ``RECORDS`` flag for the
-    reason ``groups_kept_uncovered`` is -- a flag says a row is affected, a number can be meaned
-    over the seeds of a cell and asked how far the floor rose.
-
-    Read it against ``FORCED``, not against one. A record per forced call is the mechanism
-    working, however many times the middleware asked; more records than asks is a defect, and
-    was one -- every trigger event wrote two, because the middleware re-decided on the exit of
-    the call it had pinned, where the record it asked for is not yet in the loaded history.
-    Runs taken before that was fixed carry the doubling, and ``FORCED:2, RECFORCED:1`` in the
-    archived flags is what it looks like.
-
-    Zero on every strategy that keeps no such count, which is all of them but
-    ``tool_summary_anchored`` and the composed row that runs it as a phase.
-    """
+    """Peak observed recall record count. The composed strategy may subsequently merge records."""
     user_compactions: int = 0
     """Passes where ``user_summary_anchored`` replaced a band of user turns with a summary.
 
@@ -1944,6 +1928,7 @@ async def run_live(
                 supports_tool_choice=options.compaction.supports_tool_choice,
                 forced_call_timeout_seconds=options.compaction.forced_call_timeout_seconds,
                 min_groups_before_repeat=options.compaction.min_groups_before_repeat,
+                pending_record_share=options.compaction.pending_record_share,
                 trigger_fraction=recording.trigger_fraction,
                 record_max_tokens=record_max_tokens,
                 max_groups_before_record=max_groups_before_record,
