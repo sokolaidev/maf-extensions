@@ -2128,7 +2128,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self.tool_results.restore_decisions(decisions.records)
 
     def _record_edit_states(self) -> list[dict[str, Any]]:
-        """The record edits for session state, each encoded once and copied out."""
+        """The record edits for session state, each encoded once and copied out, lists too.
+
+        A caller may change the state it is handed; the cached encoding must not change with it.
+        """
         states = self._edit_states
         edits = self._record_order
         kept = 0
@@ -2138,7 +2141,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         for index in range(kept, len(edits)):
             previous = edits[index - 1] if index else None
             states.append((edits[index], edit_state(edits[index], previous)))
-        return [dict(state) for _, state in states]
+        return [
+            {
+                key: list(cast("list[Any]", value)) if isinstance(value, list) else value
+                for key, value in state.items()
+            }
+            for _, state in states
+        ]
 
     def session_state(self) -> dict[str, Any]:
         """Return JSON-safe behavioral state for session persistence."""

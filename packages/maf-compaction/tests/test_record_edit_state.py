@@ -116,3 +116,20 @@ def test_an_edit_appended_after_a_read_is_stored_after_the_ones_before() -> None
     cold = _strategy(_Summarizer(), budget=100_000)
     cold.restore_session_state(json.loads(json.dumps(strategy.session_state())))
     assert [e.shed_ids for e in cold._record_order] == [e.shed_ids for e in edits]
+
+
+def test_a_change_to_one_read_of_session_state_reaches_no_later_read() -> None:
+    edits = _edits(4)
+    strategy = _strategy(_Summarizer(), budget=100_000)
+    strategy._record_order.extend(edits)
+    read = strategy.session_state()["record_edits"]
+    for entry in read:
+        for value in entry.values():
+            if isinstance(value, list):
+                value.append("changed by a host")
+
+    cold = _strategy(_Summarizer(), budget=100_000)
+    cold.restore_session_state(json.loads(json.dumps(strategy.session_state())))
+
+    assert [e.shed_ids for e in cold._record_order] == [e.shed_ids for e in edits]
+    assert [e.members for e in cold._record_order] == [e.members for e in edits]
