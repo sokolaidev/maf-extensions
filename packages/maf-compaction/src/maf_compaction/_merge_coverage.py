@@ -9,6 +9,8 @@ from fractions import Fraction
 from math import ceil
 from typing import Any
 
+from ._record_replay import source_key_lineage
+
 
 @dataclass(frozen=True)
 class LossyMerge:
@@ -84,7 +86,10 @@ class MergeCoverage:
     def remember(self, answer: LossyMerge) -> None:
         if not self.adaptive or answer.size + 2 > self.cache_bytes:
             return
-        self.answers = [item for item in self.answers if item.sources != answer.sources]
+        # One answer per batch: an answer for the same records under later history that moved
+        # replaces the earlier one, as both would match the same window (#3001).
+        same = _batch_of(answer)
+        self.answers = [item for item in self.answers if _batch_of(item) != same]
         self.answers.append(answer)
         size = sum(item.size + 2 for item in self.answers)
         while size > self.cache_bytes:
@@ -122,3 +127,8 @@ class MergeCoverage:
                 and (answer.guarded is None or type(answer.guarded) is bool)
             ):
                 self.remember(answer)
+
+
+def _batch_of(answer: LossyMerge) -> tuple[str, int]:
+    """The records an answer is about: its batch's lineage and size, or its key when unparsed."""
+    return source_key_lineage(answer.sources) or answer.sources, answer.count

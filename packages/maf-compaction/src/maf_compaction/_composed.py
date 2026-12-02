@@ -99,6 +99,7 @@ from ._record_replay import (
     replacement_identity,
     replay_match,
     source_key,
+    source_key_lineage,
     source_lineage,
     source_members,
 )
@@ -1842,7 +1843,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             with _yielding_when(over_budget=start is not None, policy=self.overflow_policy):
                 await self._merge_records(messages, start)
                 if self._merge_coverage.adaptive and self._merge_sweep_complete:
-                    self._completed_merge_sweep = self._merge_sweep_key(messages)
+                    records = self._background_records
+                    self._completed_merge_sweep = self._merge_sweep_key(
+                        messages,
+                        records if records is not None and records.messages is messages else None,
+                    )
                     self._completed_merge_sweep_guarded = _reasoning_prefix_guard_on()
         except _RunFinished:
             # Closing admission is expected. Prepared answers still belong to the foreground.
@@ -5052,11 +5057,30 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             return changed
         return await self._relax_merge_coverage(messages) or changed
 
-    def _merge_sweep_key(self, messages: list[Message]) -> str | None:
+    def _merge_sweep_key(
+        self, messages: list[Message], records: BackgroundRecords | None = None
+    ) -> str | None:
+        """What a completed sweep covered: its eligible records and the coverage policy.
+
+        Over a background projection, ``records`` names each record by its own lineage. A
+        projected record's id also carries the excluded reasoning after it, which must not void a
+        completed sweep, as it would not a ready answer (#3001); a record the worker wrote has
+        no lineage of its own, and such a sweep has no key.
+        """
         groups = consolidatable_record_groups(messages)
         if not groups:
             return None
-        sources = source_key(messages, groups)
+        if records is None:
+            sources = source_lineage(messages, groups)
+        else:
+            identities = [
+                records.identities.get(id(messages[int(group["end_index"])])) for group in groups
+            ]
+            sources = (
+                None
+                if any(identity is None for identity in identities)
+                else _digest(json.dumps([identity[0] for identity in identities if identity]))
+            )
         if sources is None:
             return None
         self._sync_merge_coverage()
@@ -5088,7 +5112,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             with _guard_as(captured_guarded):
                 records = BackgroundRecords.capture(messages)
             with _guard_as(worker._completed_merge_sweep_guarded):
-                return self._merge_sweep_key(records.messages)
+                return self._merge_sweep_key(records.messages, records)
 
         if worker._completed_merge_sweep is None or worker._completed_merge_sweep != await off_loop(
             sweep_key
@@ -5127,29 +5151,27 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         for guarded in {answer.guarded for answer in self._merge_coverage.answers}:
             with _lifted_if(guarded):
                 groups = consolidatable_record_groups(messages)
-            wanted = {
-                (answer.count, answer.sources)
-                for answer in self._merge_coverage.answers
-                if answer.guarded == guarded
-            }
+            # Matched by the batch's own lineage, as a ready background answer is: excluded
+            # reasoning after the batch moves its source key but not what the answer says. The
+            # merge, when applied, records the history as it stands then (#3001).
             lineages: dict[int, set[str]] = {}
-            for count, sources in wanted:
-                version, _, payload = sources.partition(":")
-                lineage, separator, _ = payload.partition(":")
-                if version == "v2" and separator:
-                    lineages.setdefault(count, set()).add(lineage)
+            for answer in self._merge_coverage.answers:
+                lineage = source_key_lineage(answer.sources)
+                if answer.guarded == guarded and lineage is not None:
+                    lineages.setdefault(answer.count, set()).add(lineage)
             for count, wanted_lineages in lineages.items():
                 for first in range(len(groups) - count + 1):
                     batch = groups[first : first + count]
-                    sources = source_key(
-                        messages, batch, keys=keys, wanted_lineages=wanted_lineages
-                    )
-                    if sources is not None and (count, sources) in wanted:
-                        key = guarded, count, sources
+                    lineage = source_lineage(messages, batch, keys=keys)
+                    if lineage is not None and lineage in wanted_lineages:
+                        key = guarded, count, lineage
                         windows[key] = None if key in windows else batch
         matches: list[tuple[list[dict[str, Any]], LossyMerge]] = []
         for answer in self._merge_coverage.answers:
-            batch = windows.get((answer.guarded, answer.count, answer.sources))
+            lineage = source_key_lineage(answer.sources)
+            batch = (
+                None if lineage is None else windows.get((answer.guarded, answer.count, lineage))
+            )
             if batch is not None:
                 matches.append((batch, answer))
         self._merge_coverage.answers = [answer for _, answer in matches]

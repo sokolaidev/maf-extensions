@@ -531,16 +531,30 @@ def _queue_index(queue: list[_Placed], placed: _Placed) -> int:
     return next(index for index, other in enumerate(queue) if other is placed)
 
 
+#: The version prefix of a :func:`source_key`.
+SOURCE_KEY_VERSION: Final[str] = "v2"
+
+
+def source_key_lineage(sources: str) -> str | None:
+    """The batch lineage a :func:`source_key` was built on, or None for another version.
+
+    It names the batch's own records whatever followed them, which is all an answer about the
+    batch depends on (#3001).
+    """
+    version, _, payload = sources.partition(":")
+    lineage, separator, _ = payload.partition(":")
+    return lineage if version == SOURCE_KEY_VERSION and separator and lineage else None
+
+
 def source_key(
     messages: list[Message],
     groups: list[dict[str, Any]],
     *,
     keys: MessageKeyCache | None = None,
-    wanted_lineages: set[str] | None = None,
 ) -> str | None:
     """Identify a replay's source window and originally excluded later reasoning."""
     key = source_lineage(messages, groups, keys=keys)
-    if key is None or (wanted_lineages is not None and key not in wanted_lineages):
+    if key is None:
         return None
     excluded_reasoning = {
         _reasoning_key(message)
@@ -551,7 +565,9 @@ def source_key(
     if None in excluded_reasoning:
         # Content cannot identify old reasoning once unrelated metadata changes.
         return None
-    return "v2:" + key + ":" + ",".join(sorted(value for value in excluded_reasoning if value))
+    return f"{SOURCE_KEY_VERSION}:{key}:" + ",".join(
+        sorted(value for value in excluded_reasoning if value)
+    )
 
 
 def source_members(
@@ -751,7 +767,7 @@ def replay_match(
     for certificate, count in accepted:
         version, _, payload = certificate.partition(":")
         key, separator, excluded = payload.partition(":")
-        if version == "v2" and separator and count > 0:
+        if version == SOURCE_KEY_VERSION and separator and count > 0:
             certificates.setdefault((key, count), []).append(
                 (certificate, set(excluded.split(",")) if excluded else set())
             )
