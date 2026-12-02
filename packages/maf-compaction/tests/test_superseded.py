@@ -1165,3 +1165,54 @@ def test_a_classmethod_hook_is_fingerprinted_by_its_class_settings() -> None:
         assert _keyed_by(_ClassPolicy.key).configuration_fingerprint() != folding
     finally:
         _ClassPolicy.fold = True
+
+
+class _AliasPolicy:
+    aliases: dict[str, str] = {"a.txt": "b.txt"}
+
+    def __call__(self, tool: str, argument: str, value: Any) -> str | None:
+        return self.aliases.get(value, value) if isinstance(value, str) else value
+
+    @classmethod
+    def key(cls, tool: str, argument: str, value: Any) -> str | None:
+        return cls.aliases.get(value, value) if isinstance(value, str) else value
+
+
+def test_a_class_alias_map_counts_in_the_fingerprint() -> None:
+    try:
+        aliased = _keyed_by(_AliasPolicy()).configuration_fingerprint()
+        aliased_method = _keyed_by(_AliasPolicy.key).configuration_fingerprint()
+        assert isinstance(aliased, str) and isinstance(aliased_method, str)
+        _AliasPolicy.aliases = {}
+        assert _keyed_by(_AliasPolicy()).configuration_fingerprint() != aliased
+        assert _keyed_by(_AliasPolicy.key).configuration_fingerprint() != aliased_method
+    finally:
+        _AliasPolicy.aliases = {"a.txt": "b.txt"}
+
+
+class _InstanceAliases:
+    def __init__(self, aliases: dict[str, str]) -> None:
+        self.aliases = aliases
+
+    def __call__(self, tool: str, argument: str, value: Any) -> str | None:
+        return self.aliases.get(value, value) if isinstance(value, str) else value
+
+
+def test_an_instance_alias_map_is_fingerprinted_rather_than_declined() -> None:
+    aliased = _keyed_by(_InstanceAliases({"a.txt": "b.txt"})).configuration_fingerprint()
+    assert isinstance(aliased, str)
+    assert aliased == _keyed_by(_InstanceAliases({"a.txt": "b.txt"})).configuration_fingerprint()
+    assert aliased != _keyed_by(_InstanceAliases({})).configuration_fingerprint()
+
+
+class _ClassHoldingAClient:
+    client = object()
+
+    def __call__(self, tool: str, argument: str, value: Any) -> str | None:
+        return value if isinstance(value, str) else None
+
+
+def test_class_data_that_cannot_be_represented_declines_persisted_views() -> None:
+    strategy = _keyed_by(_ClassHoldingAClient())
+    assert strategy.configuration_fingerprint() is None
+    assert strategy.persisted_view_binding("earlier", "current") is None

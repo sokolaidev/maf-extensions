@@ -633,12 +633,40 @@ def _is_function(value: Any) -> bool:
     )
 
 
-def _class_state(kind: type) -> dict[str, Any]:
-    """A class's plain-valued settings, by name, the nearest definition along its MRO first.
+def _represent(item: Any) -> Any:
+    """Data a hook holds, as JSON-safe values; anything else raises :class:`_Unfingerprintable`.
 
-    A hook can read its settings from its class, so they count beside its own state. Methods,
-    descriptors and containers are left out rather than refused, since nearly every class has
-    them and they rarely hold a policy.
+    Plain values stay as they are, so a hook holding only those keeps its fingerprint. Lists,
+    tuples, sets and dicts with plain keys are described by their contents, and a compiled
+    pattern by its pattern and flags, so an alias map or a matcher counts as the policy it is.
+    """
+    if item is None or isinstance(item, (str, int, float, bool)):
+        return item
+    if isinstance(item, (list, tuple)):
+        kind = type(cast(object, item)).__name__
+        return [kind, [_represent(member) for member in cast(Sequence[Any], item)]]
+    if isinstance(item, (set, frozenset)):
+        members = [_represent(member) for member in cast(Collection[Any], item)]
+        return ["set", sorted(members, key=json.dumps)]
+    if isinstance(item, dict):
+        entries: list[list[Any]] = []
+        for key, member in cast(dict[Any, Any], item).items():
+            if not (key is None or isinstance(key, (str, int, float, bool))):
+                raise _Unfingerprintable(f"a dict keyed by {type(key).__qualname__}")
+            entries.append([key, _represent(member)])
+        return ["dict", sorted(entries, key=lambda entry: json.dumps(entry[0]))]
+    if isinstance(item, re.Pattern):
+        pattern = cast("re.Pattern[Any]", item)
+        return ["pattern", pattern.pattern, pattern.flags]
+    raise _Unfingerprintable(f"holds a {type(item).__qualname__}")
+
+
+def _class_state(kind: type) -> dict[str, Any]:
+    """A class's data settings, by name, the nearest definition along its MRO first.
+
+    A hook can read its settings from its class, so they count beside its own state. Methods
+    and descriptors are behaviour, not settings, and are left out; any other class data must be
+    representable (:func:`_represent`), or the strategy declines persisted views.
     """
     found: dict[str, Any] = {}
     for owner in kind.__mro__:
@@ -647,8 +675,9 @@ def _class_state(kind: type) -> dict[str, Any]:
         for name, item in vars(owner).items():
             if name.startswith("__") or name in found:
                 continue
-            if item is None or isinstance(item, (str, int, float, bool)):
-                found[name] = item
+            if callable(item) or hasattr(type(cast(object, item)), "__get__"):
+                continue
+            found[name] = _represent(item)
     return dict(sorted(found.items()))
 
 
@@ -687,7 +716,7 @@ def _instance_state(value: Any) -> dict[str, Any]:
         elif callable(item):
             described[name] = _callable_fingerprint(item)
         else:
-            raise _Unfingerprintable(f"{name} holds a {type(item).__qualname__}")
+            described[name] = _represent(item)
     return described
 
 
@@ -700,8 +729,8 @@ def _callable_fingerprint(value: Any) -> Any:
     counts by its function and the arguments it binds, a bound method by its function and its
     receiver, and a callable instance -- anything callable that is not a function, method,
     builtin or class, whatever its ``__qualname__`` says -- by its type, its class's
-    ``__call__``, its class's plain-valued attributes and its state, which
-    must be plain values or callables: an instance whose state cannot be read, or holds an
+    ``__call__``, its class's data attributes and its state, which must be representable
+    (:func:`_represent`) or callables: an instance whose state cannot be read, or holds an
     object only its type could describe, raises :class:`_Unfingerprintable`, and the strategy
     then declines persisted views rather than bind one to settings it could not see.
     """
