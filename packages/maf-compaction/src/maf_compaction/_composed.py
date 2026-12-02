@@ -1843,7 +1843,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             with _yielding_when(over_budget=start is not None, policy=self.overflow_policy):
                 await self._merge_records(messages, start)
                 if self._merge_coverage.adaptive and self._merge_sweep_complete:
-                    self._completed_merge_sweep = self._merge_sweep_key(messages)
+                    records = self._background_records
+                    self._completed_merge_sweep = self._merge_sweep_key(
+                        messages,
+                        records if records is not None and records.messages is messages else None,
+                    )
                     self._completed_merge_sweep_guarded = _reasoning_prefix_guard_on()
         except _RunFinished:
             # Closing admission is expected. Prepared answers still belong to the foreground.
@@ -5053,13 +5057,30 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             return changed
         return await self._relax_merge_coverage(messages) or changed
 
-    def _merge_sweep_key(self, messages: list[Message]) -> str | None:
+    def _merge_sweep_key(
+        self, messages: list[Message], records: BackgroundRecords | None = None
+    ) -> str | None:
+        """What a completed sweep covered: its eligible records and the coverage policy.
+
+        Over a background projection, ``records`` names each record by its own lineage. A
+        projected record's id also carries the excluded reasoning after it, which must not void a
+        completed sweep, as it would not a ready answer (#3001); a record the worker wrote has
+        no lineage of its own, and such a sweep has no key.
+        """
         groups = consolidatable_record_groups(messages)
         if not groups:
             return None
-        # The records' own lineage: excluded reasoning after them must not void a completed
-        # sweep, as it would a ready answer (#3001).
-        sources = source_lineage(messages, groups)
+        if records is None:
+            sources = source_lineage(messages, groups)
+        else:
+            identities = [
+                records.identities.get(id(messages[int(group["end_index"])])) for group in groups
+            ]
+            sources = (
+                None
+                if any(identity is None for identity in identities)
+                else _digest(json.dumps([identity[0] for identity in identities if identity]))
+            )
         if sources is None:
             return None
         self._sync_merge_coverage()
@@ -5091,7 +5112,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             with _guard_as(captured_guarded):
                 records = BackgroundRecords.capture(messages)
             with _guard_as(worker._completed_merge_sweep_guarded):
-                return self._merge_sweep_key(records.messages)
+                return self._merge_sweep_key(records.messages, records)
 
         if worker._completed_merge_sweep is None or worker._completed_merge_sweep != await off_loop(
             sweep_key

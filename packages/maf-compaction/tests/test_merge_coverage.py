@@ -565,7 +565,8 @@ async def test_cached_answers_follow_over_budget_reasoning_policy(
 
 
 @pytest.mark.parametrize(
-    "change", [None, "sources", "held", "prompt", "coverage", "split_depth", "limit"]
+    "change",
+    [None, "later_reasoning", "sources", "held", "prompt", "coverage", "split_depth", "limit"],
 )
 @pytest.mark.parametrize("budget", [1000, 100_000])
 async def test_completed_background_sweep_relaxes_only_its_current_sources_and_policy(
@@ -585,7 +586,15 @@ async def test_completed_background_sweep_relaxes_only_its_current_sources_and_p
         assert work._worker is not None
         assert work._worker.current_merge_coverage_share == 0.8
         assert len(summarizer.merges) == 3
-        if change == "sources":
+        if change == "later_reasoning":
+            # #3001: reasoning a later pass excluded after the records moves the projection's
+            # record ids, not the records the sweep covered.
+            reasoning = Message(
+                "assistant", [Content.from_text_reasoning(text="later")], message_id="reasoning"
+            )
+            reasoning.additional_properties[EXCLUDED_KEY] = True
+            messages.append(reasoning)
+        elif change == "sources":
             messages[-1:-1] = _record_pair(9)
         elif change == "held":
             for group in consolidatable_record_groups(messages):
@@ -601,9 +610,10 @@ async def test_completed_background_sweep_relaxes_only_its_current_sources_and_p
             strategy.user_turns.max_summary_input_tokens -= 1
         _size(messages)
         await strategy._last_resort(messages)
-        assert strategy.records_merged == (1 if change is None else 0)
+        applied = change in {None, "later_reasoning"}
+        assert strategy.records_merged == (1 if applied else 0)
         assert strategy.current_merge_coverage_share == (
-            0.75 if change is None else 0.9 if change == "coverage" else 0.8
+            0.75 if applied else 0.9 if change == "coverage" else 0.8
         )
         assert len(summarizer.merges) == 3
         assert work.defer_merges
