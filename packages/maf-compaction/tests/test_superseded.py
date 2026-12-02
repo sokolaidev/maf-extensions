@@ -1132,3 +1132,36 @@ async def test_a_read_whose_resource_the_history_changed_is_not_replayed() -> No
     edited = _renamed(original, "r1", "b.txt")
     await strategy(edited)
     assert _result_of(edited, "r1").result == BODY
+
+
+class _ClassPolicy:
+    fold = True
+    aliases = {"a": "b"}
+
+    def __call__(self, tool: str, argument: str, value: Any) -> str | None:
+        return value.casefold() if self.fold and isinstance(value, str) else value
+
+    @classmethod
+    def key(cls, tool: str, argument: str, value: Any) -> str | None:
+        return value.casefold() if cls.fold and isinstance(value, str) else value
+
+
+def test_a_hook_instance_is_fingerprinted_by_its_class_settings_too() -> None:
+    try:
+        folding = _keyed_by(_ClassPolicy()).configuration_fingerprint()
+        assert isinstance(folding, str)
+        _ClassPolicy.fold = False
+        assert _keyed_by(_ClassPolicy()).configuration_fingerprint() != folding
+    finally:
+        _ClassPolicy.fold = True
+
+
+def test_a_classmethod_hook_is_fingerprinted_by_its_class_settings() -> None:
+    try:
+        folding = _keyed_by(_ClassPolicy.key).configuration_fingerprint()
+        assert isinstance(folding, str)
+        assert folding == _keyed_by(_ClassPolicy.key).configuration_fingerprint()
+        _ClassPolicy.fold = False
+        assert _keyed_by(_ClassPolicy.key).configuration_fingerprint() != folding
+    finally:
+        _ClassPolicy.fold = True

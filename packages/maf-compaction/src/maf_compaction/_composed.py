@@ -596,7 +596,11 @@ def _bound(item: Any) -> Any:
     if callable(item):
         return _callable_fingerprint(item)
     kind = cast(type, type(cast(object, item)))
-    return {"instance": f"{kind.__module__}.{kind.__qualname__}", "state": _instance_state(item)}
+    return {
+        "instance": f"{kind.__module__}.{kind.__qualname__}",
+        "class_state": _class_state(kind),
+        "state": _instance_state(item),
+    }
 
 
 class _Unfingerprintable(TypeError):
@@ -627,6 +631,25 @@ def _is_function(value: Any) -> bool:
         or inspect.isbuiltin(value)
         or inspect.isclass(value)
     )
+
+
+def _class_state(kind: type) -> dict[str, Any]:
+    """A class's plain-valued settings, by name, the nearest definition along its MRO first.
+
+    A hook can read its settings from its class, so they count beside its own state. Methods,
+    descriptors and containers are left out rather than refused, since nearly every class has
+    them and they rarely hold a policy.
+    """
+    found: dict[str, Any] = {}
+    for owner in kind.__mro__:
+        if owner is object:
+            continue
+        for name, item in vars(owner).items():
+            if name.startswith("__") or name in found:
+                continue
+            if item is None or isinstance(item, (str, int, float, bool)):
+                found[name] = item
+    return dict(sorted(found.items()))
 
 
 def _instance_state(value: Any) -> dict[str, Any]:
@@ -677,7 +700,7 @@ def _callable_fingerprint(value: Any) -> Any:
     counts by its function and the arguments it binds, a bound method by its function and its
     receiver, and a callable instance -- anything callable that is not a function, method,
     builtin or class, whatever its ``__qualname__`` says -- by its type, its class's
-    ``__call__`` and its state, which
+    ``__call__``, its class's plain-valued attributes and its state, which
     must be plain values or callables: an instance whose state cannot be read, or holds an
     object only its type could describe, raises :class:`_Unfingerprintable`, and the strategy
     then declines persisted views rather than bind one to settings it could not see.
@@ -690,7 +713,14 @@ def _callable_fingerprint(value: Any) -> Any:
             "keywords": {key: _bound(item) for key, item in sorted(bound.keywords.items())},
         }
     receiver = getattr(value, "__self__", None)
-    if receiver is not None and not isinstance(receiver, (ModuleType, type)):
+    if isinstance(receiver, type):
+        return {
+            "method": _callable_fingerprint(getattr(value, "__func__", None) or type(value)),
+            "name": getattr(value, "__qualname__", None),
+            "class": f"{receiver.__module__}.{receiver.__qualname__}",
+            "class_state": _class_state(receiver),
+        }
+    if receiver is not None and not isinstance(receiver, ModuleType):
         return {
             "method": _callable_fingerprint(getattr(value, "__func__", None) or type(value)),
             "name": getattr(value, "__qualname__", None),
@@ -703,6 +733,7 @@ def _callable_fingerprint(value: Any) -> Any:
             "instance": f"{kind.__module__}.{kind.__qualname__}",
             # Two classes of one name can still differ in what they call.
             "call": _callable_fingerprint(kind.__call__) if _is_function(kind.__call__) else None,
+            "class_state": _class_state(kind),
             "state": _instance_state(value),
         }
     name = f"{getattr(value, '__module__', None)}.{qualname}"
