@@ -304,7 +304,7 @@ async def test_partial_intermediate_record_exclusions_replay_in_order(
     before = [m.to_dict() for m in messages]
     state = json.loads(json.dumps(strategy.session_state()))
     if legacy:
-        for edit in state["record_order"]:
+        for edit in state["record_edits"]:
             edit.pop("members", None)
     cold = _strategy(_Summarizer(), budget=100_000, cap=None)
     cold.restore_session_state(state)
@@ -2132,9 +2132,9 @@ async def test_legacy_record_decisions_do_not_bypass_retained_reasoning(
         )
     state = json.loads(json.dumps(strategy.session_state()))
     if certificate == "missing":
-        state.pop("record_order", None)
+        state.pop("record_edits", None)
     else:
-        for entry in state["record_order"]:
+        for entry in state["record_edits"]:
             entry["sources"] = entry["sources"].removeprefix("v2:")
     cold = _strategy(_Summarizer(), budget=100_000)
     cold.restore_session_state(state)

@@ -39,7 +39,7 @@ from collections.abc import AsyncGenerator, Callable, Collection, Generator, Map
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
 from copy import copy, deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from functools import partial
 from math import ceil, isfinite
@@ -95,6 +95,8 @@ from ._record_replay import (
     RecordReplayIndex,
     ReplayUndo,
     ReplayView,
+    edit_state,
+    edits_from_state,
     keeps_state_in_dict,
     replacement_identity,
     replay_match,
@@ -1693,6 +1695,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._pass_resumed_saved = False
         # Only source-bound decisions may replay across retained reasoning.
         self._record_order: list[RecordEdit] = []
+        # Session state is read several times a pass; edits are only appended, so each is
+        # encoded once.
+        self._edit_states: list[tuple[RecordEdit, dict[str, Any]]] = []
         self._shed_ids: set[str] = set()
         self._shed_groups: set[str] = set()
         # Refusals apply to the same sources and prompt; accepted edits retain their history.
@@ -2122,6 +2127,28 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._declined_behind = decisions.declined_behind
         self.tool_results.restore_decisions(decisions.records)
 
+    def _record_edit_states(self) -> list[dict[str, Any]]:
+        """The record edits for session state, each encoded once and copied out, lists too.
+
+        A caller may change the state it is handed; the cached encoding must not change with it.
+        """
+        states = self._edit_states
+        edits = self._record_order
+        kept = 0
+        while kept < min(len(states), len(edits)) and states[kept][0] is edits[kept]:
+            kept += 1
+        del states[kept:]
+        for index in range(kept, len(edits)):
+            previous = edits[index - 1] if index else None
+            states.append((edits[index], edit_state(edits[index], previous)))
+        return [
+            {
+                key: list(cast("list[Any]", value)) if isinstance(value, list) else value
+                for key, value in state.items()
+            }
+            for _, state in states
+        ]
+
     def session_state(self) -> dict[str, Any]:
         """Return JSON-safe behavioral state for session persistence."""
         self._sync_merge_coverage()
@@ -2134,7 +2161,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 for (transcript, count), text in self._kept_records.items()
             ],
             "reshaped_records": sorted(self._reshaped),
-            "record_order": [asdict(edit) for edit in self._record_order],
+            "record_edits": self._record_edit_states(),
             "searched_records": [
                 [
                     start,
@@ -2204,7 +2231,15 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 for entry in kept_records
             }
         self._reshaped = set(data.get("reshaped_records", []))
-        self._record_order = [RecordEdit(**edit) for edit in data.get("record_order", [])]
+        if "record_edits" in data:
+            self._record_order = edits_from_state(data["record_edits"])
+        else:
+            # Written before an edit's shed state was kept as what changed since the one before.
+            self._record_order = [
+                replace(edit, shed_groups=sorted(edit.shed_groups))
+                for edit in (RecordEdit(**entry) for entry in data.get("record_order", []))
+            ]
+        self._edit_states = []
         # Earlier snapshots of this schema kept only searches that found nothing.
         searched = data.get("searched_records", data.get("unpaired_records", []))
         self._searched = {}
@@ -3496,14 +3531,15 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if sources is None:
             return None
         excluded = {message.message_id for message in messages if _is_excluded(message)}
+        # Sorted, as a restored edit's are, so the same edit compares equal after a restore.
         shed_groups = (
-            [
+            sorted(
                 key
                 for key, members in unique_shed_groups(
                     messages, keys=None if keys is None else keys.shed_groups
                 )
                 if key in self._shed_groups and all(_is_excluded(message) for message in members)
-            ]
+            )
             if self._shed_groups
             else []
         )

@@ -45,6 +45,56 @@ class RecordEdit:
     members: list[str] = field(default_factory=list[str])
 
 
+#: An edit's shed state in session state, as what changed since the edit before it. Each edit
+#: holds the whole conversation's shed state, so whole copies grow as edits times sheds.
+SHED_IDS_ADDED: Final[str] = "shed_ids_added"
+SHED_IDS_DROPPED: Final[str] = "shed_ids_dropped"
+SHED_GROUPS_ADDED: Final[str] = "shed_groups_added"
+SHED_GROUPS_DROPPED: Final[str] = "shed_groups_dropped"
+
+
+def edit_state(edit: RecordEdit, previous: RecordEdit | None) -> dict[str, Any]:
+    """``edit`` for session state, its shed state as what changed since ``previous``."""
+    ids_before = set(previous.shed_ids) if previous is not None else set[str]()
+    groups_before = set(previous.shed_groups) if previous is not None else set[str]()
+    ids, groups = set(edit.shed_ids), set(edit.shed_groups)
+    return {
+        "sources": edit.sources,
+        "count": edit.count,
+        "text": edit.text,
+        "summaries": list(edit.summaries),
+        "members": list(edit.members),
+        SHED_IDS_ADDED: sorted(ids - ids_before),
+        SHED_IDS_DROPPED: sorted(ids_before - ids),
+        SHED_GROUPS_ADDED: sorted(groups - groups_before),
+        SHED_GROUPS_DROPPED: sorted(groups_before - groups),
+    }
+
+
+def edits_from_state(entries: Collection[dict[str, Any]]) -> list[RecordEdit]:
+    """The edits :func:`edit_state` wrote, in order, each with its whole shed state again."""
+    shed_ids: set[str] = set()
+    shed_groups: set[str] = set()
+    edits: list[RecordEdit] = []
+    for entry in entries:
+        shed_ids.difference_update(entry[SHED_IDS_DROPPED])
+        shed_ids.update(entry[SHED_IDS_ADDED])
+        shed_groups.difference_update(entry[SHED_GROUPS_DROPPED])
+        shed_groups.update(entry[SHED_GROUPS_ADDED])
+        edits.append(
+            RecordEdit(
+                entry["sources"],
+                entry["count"],
+                entry["text"],
+                list(entry["summaries"]),
+                sorted(shed_ids),
+                sorted(shed_groups),
+                list(entry.get("members", [])),
+            )
+        )
+    return edits
+
+
 @dataclass
 class SummaryReplayCache:
     """Share content fingerprints across annotation-only candidate copies."""

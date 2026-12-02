@@ -164,7 +164,7 @@ async def test_out_of_order_answers_match_sequential_edits_and_replay(
     assert await sequential._merge_batches(sequential_messages, None, 0.001)
     assert _sent(messages) == _sent(sequential_messages)
     assert strategy.records_merged == sequential.records_merged
-    assert strategy.session_state()["record_order"] == sequential.session_state()["record_order"]
+    assert strategy.session_state()["record_edits"] == sequential.session_state()["record_edits"]
     assert strategy.user_turns.summary_limiter.stats.peak_concurrency == 3
     assert _sent_values(messages) == _sent_values(_history(18))
     restored = configured(_Summarizer())
