@@ -65,6 +65,7 @@ from ._composed import (
     CompactionPendingResultBudgetExceeded,
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
 )
+from ._decision_roles import make_decision_role_judge
 from ._handed_form import handed_form
 from ._media import MediaTokenEstimator
 from ._nested import find_nested_strategy
@@ -90,6 +91,16 @@ from ._preserve import (
     superseding,
 )
 from ._record_diagnostics import observe_record_merges, record_merge_identity
+from ._record_roles import (
+    RecordRoleBatch,
+    RecordRoleCandidate,
+    RecordRoleJudge,
+    RecordRoleObservation,
+    RecordRoleReport,
+    RecordRoleRequest,
+    RecordRoleResponse,
+    RecordRoleVerdict,
+)
 from ._session import (
     DEFAULT_MAX_CARRIED_VIEWS,
     CompactionStack,
@@ -194,6 +205,14 @@ __all__ = [
     "MediaTokenEstimator",
     "RecallGate",
     "RecordDecisions",
+    "RecordRoleBatch",
+    "RecordRoleCandidate",
+    "RecordRoleJudge",
+    "RecordRoleObservation",
+    "RecordRoleReport",
+    "RecordRoleRequest",
+    "RecordRoleResponse",
+    "RecordRoleVerdict",
     "ResultTextRewriter",
     "SessionCompactionProvider",
     "SessionCompactionRegistry",
@@ -219,6 +238,7 @@ __all__ = [
     "find_record_index",
     "is_compaction_echo",
     "is_preserved",
+    "make_decision_role_judge",
     "make_recall_tool",
     "make_session_recall_tool",
     "make_session_record_merge_middleware",
