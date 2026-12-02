@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.4](https://github.com/sokolaidev/maf-extensions/compare/maf-cachebench-v0.9.3...maf-cachebench-v0.9.4) (2026-12-02)
+
+
+### Fixes
+
+* **deps-dev:** bump the agent-framework group across 1 directory with 3 updates ([#3068](https://github.com/sokolaidev/maf-extensions/issues/3068)) ([dc3ee20](https://github.com/sokolaidev/maf-extensions/commit/dc3ee20901dea4c114d7f444a5605aaaa61a0b52))
+
 ## [0.9.3](https://github.com/sokolaidev/maf-extensions/compare/maf-cachebench-v0.9.2...maf-cachebench-v0.9.3) (2026-12-01)
 
 
