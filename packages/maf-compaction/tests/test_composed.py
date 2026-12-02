@@ -2970,7 +2970,9 @@ async def test_a_written_record_is_merged_again_and_rewritten_harder() -> None:
         await strategy(messages)
     assert _active_record_ids(messages) == [f"written:{_SHORT_RECORD}"]
 
-    messages += _record_messages("lookup_9: CODE-9.", call_id="rec9")
+    # In the turn the written record stands in: a merge batch never crosses the turn boundary.
+    turn = max(index for index, message in enumerate(messages) if message.role == "user")
+    messages[turn:turn] = _record_messages("lookup_9: CODE-9.", call_id="rec9")
     again = "lookup_1: CODE-1; lookup_2: CODE-2; lookup_9: CODE-9."
     summarizer.merge = lambda body: again
     with pytest.raises(CompactionBudgetExceeded):

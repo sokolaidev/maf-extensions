@@ -23,6 +23,7 @@ from agent_framework._compaction import (
 
 from ._artifacts import is_marker, is_user_summary
 from ._media import MESSAGE_COUNTED, annotate_token_counts, structural_counter
+from ._persisted_view import turn_boundary
 from ._record_replay import source_lineage, window_message_key
 from ._shed import durable_message_id
 from ._toolsummary import (
@@ -48,6 +49,11 @@ def has_records(messages: list[Message]) -> bool:
 
 #: The annotation keys that link a note or a summary to what it stands for.
 _SOURCE_LINK_KEYS: Final = (SUMMARY_OF_MESSAGE_IDS_KEY, SUMMARY_OF_GROUP_IDS_KEY)
+
+
+#: Marks the projected gap that holds the message the current turn starts at (#3102): the
+#: records after it are the current turn's, and no merge batch crosses it.
+TURN_START_KEY: Final[str] = "_maf_compaction_turn_start"
 
 
 def _left_out_of_gaps(message: Message) -> bool:
@@ -169,8 +175,14 @@ class BackgroundRecords:
         end = len(history)
         # The tokens of a gap holding only notes: no gap is left for them, but they are sent.
         carried = 0
+        # Where the current turn starts, kept on the gap holding it (TURN_START_KEY). A gap with
+        # nothing to fingerprint leaves the mark to the gap before it, which only reads one
+        # more record as the current turn's.
+        boundary = turn_boundary(history)
+        turn_starts = False
         for group in reversed(groups):
             last = int(group["end_index"])
+            turn_starts = turn_starts or last < boundary < end
             gap = hashlib.sha256()
             tokens = 0
             # A shed's note is not part of the gap, as it is not part of a batch's key: the list
@@ -187,7 +199,11 @@ class BackgroundRecords:
                     gap.update(bytes.fromhex(window_message_key(message, users=True)))
                 include_reasoning(message)
             if hashed:
-                messages.append(Message("system", [], message_id="gap-" + gap.hexdigest()))
+                marker = Message("system", [], message_id="gap-" + gap.hexdigest())
+                if turn_starts:
+                    marker.additional_properties[TURN_START_KEY] = True
+                    turn_starts = False
+                messages.append(marker)
                 weights.append(tokens)
             else:
                 carried += tokens
