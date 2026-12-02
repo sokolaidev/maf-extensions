@@ -115,3 +115,41 @@ async def test_the_background_worker_merges_each_side_on_its_own() -> None:
         assert sides and all(len(side) == 1 for side in sides), sides
     finally:
         await work.close()
+
+
+@pytest.mark.parametrize("turn_between", [False, True])
+async def test_the_batch_taken_across_same_tool_runs_stays_within_the_turn(
+    turn_between: bool,
+) -> None:
+    """Same-tool runs are a preference a sweep may cross; the turn boundary is not."""
+    from test_record_budget import _body, _history, _strategy
+    from test_record_merge_limits import _tool_then_record
+
+    from maf_compaction._composed import _numbered_records  # pyright: ignore[reportPrivateUsage]
+    from maf_compaction._summary_input import summary_input_tokens
+
+    large = _body(0) + " and its full listing" * 200
+    messages = _history(0)
+    closing = messages.pop()
+    for index, tool in enumerate(["docs_search", "docs_search", "file_write"]):
+        if turn_between and tool == "file_write":
+            messages.append(Message(role="user", contents=["Now write it."], message_id="turn"))
+        messages += _tool_then_record(
+            index,
+            tool,
+            None if tool == "file_write" else large.replace("lookup_0", f"lookup_{index}"),
+        )
+    if not turn_between:
+        messages.append(closing)
+    summarizer = _Summarizer()
+    strategy = _strategy(summarizer, budget=1_000_000, share=0.001, cap=None)
+    strategy.record_request_input_tokens = summary_input_tokens(
+        strategy.merge_prompt,
+        _numbered_records([large.replace("lookup_0", "lookup_1"), _body(2)]),
+        tokenizer=strategy.tokenizer,
+    )
+
+    merged = await strategy._merge_batches(messages, None, 0.001)
+
+    assert merged is not turn_between
+    assert len(summarizer.merges) == (0 if turn_between else 1)
