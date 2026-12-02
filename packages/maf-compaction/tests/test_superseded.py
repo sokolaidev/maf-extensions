@@ -25,6 +25,7 @@ from maf_compaction import (
     SUPERSEDED_RESULT_TEMPLATE,
     SUPERSEDED_RESULTS_KEY,
     ChainDecisions,
+    CompactionBudgetExceeded,
     ResourceTool,
     SupersededResourceCompactionStrategy,
     ToolResultAnchoredSummarizationCompactionStrategy,
@@ -1216,3 +1217,68 @@ def test_class_data_that_cannot_be_represented_declines_persisted_views() -> Non
     strategy = _keyed_by(_ClassHoldingAClient())
     assert strategy.configuration_fingerprint() is None
     assert strategy.persisted_view_binding("earlier", "current") is None
+
+
+def _reasoned_run(rounds: int = 4) -> list[Message]:
+    messages = [Message(role="user", contents=["Edit a.txt."], message_id="u0")]
+    for number in range(rounds):
+        for call_id, exchange in ((f"r{number}", _read), (f"w{number}", _write)):
+            call, result = exchange(call_id)
+            call.contents.insert(
+                0, Content.from_text_reasoning(text="thinking", protected_data="signed")
+            )
+            messages += [call, result]
+    return messages
+
+
+def _reasoned_stack(
+    ceiling: int, policy: str
+) -> ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
+    return ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy(
+        tokenizer=TOKENIZER,
+        tool_results=ToolResultAnchoredSummarizationCompactionStrategy(
+            max_input_tokens=ceiling, tokenizer=TOKENIZER
+        ),
+        user_turns=UserTurnAnchoredSummarizationCompactionStrategy(
+            max_input_tokens=ceiling,
+            tokenizer=TOKENIZER,
+            client=_Summarizer(),
+            max_summary_input_tokens=100_000,
+        ),
+        resource_tools=MAF_FILE_ACCESS_TOOLS,
+        resource_succeeded=maf_file_access_succeeded,
+        overflow_policy=policy,  # type: ignore[arg-type]
+    )
+
+
+async def test_over_budget_under_shed_the_stage_edits_across_reasoning_before_any_shed() -> None:
+    messages = _reasoned_run()
+    strategy = _reasoned_stack(int(_size(_reasoned_run()) * 0.8), "shed")
+    await strategy(messages)
+    assert strategy.resource_results_shortened and strategy.resource_arguments_shortened
+    assert not any(message.additional_properties.get(EXCLUDED_KEY) for message in messages)
+    assert _stale(messages, "r0", by="w0")
+
+
+async def test_under_budget_or_under_raise_the_stage_stays_behind_reasoning() -> None:
+    full = _size(_reasoned_run())
+    under = _reasoned_stack(int(full * 1.25), "shed")
+    await under(_reasoned_run())
+    assert under.resources_latched and not under.resource_results_shortened
+    refusing = _reasoned_stack(int(full * 0.8), "raise")
+    with pytest.raises(CompactionBudgetExceeded):
+        await refusing(_reasoned_run())
+    assert not refusing.resource_results_shortened
+
+
+async def test_an_edit_made_across_reasoning_is_put_back_once_under_budget_again() -> None:
+    full = _size(_reasoned_run())
+    pressed = _reasoned_stack(int(full * 0.8), "shed")
+    sent = _reasoned_run()
+    await pressed(sent)
+    roomy = _reasoned_stack(int(full * 1.25), "shed")
+    roomy.restore_session_state(json.loads(json.dumps(pressed.session_state())))
+    stored = _reasoned_run()
+    await roomy(stored)
+    assert _stale(stored, "r0", by="w0")
+    assert _result_of(stored, "r0").result == _result_of(sent, "r0").result

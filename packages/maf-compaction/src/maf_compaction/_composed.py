@@ -1696,6 +1696,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             :meth:`decision_state`, so a later summary that brings the prompt back under the
             trigger does not bring the stale copies back and break the cached prefix again.
             Passes then run in full rather than over a settled prefix.
+            New edits stay behind the last retained reasoning block, except in a pass that
+            begins over its sending budget under ``overflow_policy="shed"``, which is
+            about to edit that prefix anyway.
         resource_key: That stage's ``resource_key`` hook.
         resource_succeeded: That stage's ``succeeded`` hook; without it nothing supersedes.
 
@@ -3496,7 +3499,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if stage is None or not (self._resources_latched or entry_tokens > trigger_tokens):
             return False, entry_tokens
         self._resources_latched = True
-        if not stage.apply(messages):
+        # Over budget under "shed", the overflow policy is about to edit this prefix anyway, so
+        # the stale copies go first and losslessly, as the record edits' guard yields there.
+        yielding = entry_tokens > self._budget and self.overflow_policy == "shed"
+        if not stage.apply(messages, across_reasoning=yielding):
             return False, entry_tokens
         annotate_message_groups(messages)
         annotate_token_counts(messages, tokenizer=self.tokenizer, force_retokenize=True)

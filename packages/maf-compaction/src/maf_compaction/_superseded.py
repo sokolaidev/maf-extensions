@@ -447,7 +447,7 @@ class SupersededResourceCompactionStrategy:
         """Put back replacements taken from :attr:`accepted_edits`."""
         self._accepted = dict(edits)
 
-    def apply(self, messages: list[Message]) -> bool:
+    def apply(self, messages: list[Message], *, across_reasoning: bool = False) -> bool:
         """Replace what later calls superseded, in place, and report whether anything changed.
 
         Accepted edits are put back first, wherever their source still stands, whatever the
@@ -455,9 +455,11 @@ class SupersededResourceCompactionStrategy:
         message's durable id and the content's position) and to the digest of what it
         replaced, and a key two occurrences share is neither replayed nor recorded. Then new
         edits are made, never at or before the last retained reasoning block, whose signature
-        is bound to the prefix it was produced on.
+        is bound to the prefix it was produced on. ``across_reasoning`` lifts that boundary for
+        the pass, for a caller about to shed that prefix anyway; such an edit must still be
+        recordable, so later passes put it back.
         """
-        barrier = _last_reasoning_index(messages)
+        barrier = -1 if across_reasoning else _last_reasoning_index(messages)
         positions = {id(message): index for index, message in enumerate(messages)}
         occurrences = self._occurrences(messages)
         counts = Counter(key for _, key in occurrences)
