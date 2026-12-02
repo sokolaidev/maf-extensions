@@ -565,6 +565,7 @@ async def run_capability_scenario(
         }
         | {"python": platform.python_version()},
         error=error,
+        evidence="offline_local_file" if scenario == "file_view_rollback" else "offline_simulated",
     )
 
 

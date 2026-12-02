@@ -133,5 +133,7 @@ async def pending_record_pressure() -> tuple[dict[str, Any], dict[str, Any], dic
         "forced_only_when_enabled": arms["enabled"]["forced_calls"] == 1
         and arms["disabled"]["forced_calls"] == 0,
         "record_keeps_facts": arms["enabled"]["requests"][-1]["retained_facts"] == facts,
+        "record_relieves_pressure": arms["enabled"]["requests"][-1]["sent_tokens_local"]
+        < arms["disabled"]["requests"][-1]["sent_tokens_local"],
     }
     return {"sending_budget": budget, "record_max_tokens": 500}, arms, checks

@@ -126,6 +126,9 @@ async def file_view_rollback() -> tuple[dict[str, Any], dict[str, Any], dict[str
         await run(reader, "restart_and_rewrite", rewrite=True)
         await run(reader, "warm", rewrite=True)
         await writer.invalidate_view(session.session_id, reason="rollback")
+        # Identical input isolates the shared invalidation marker from history mismatch.
+        await run(reader, "invalidation_only", rewrite=True)
+        await writer.invalidate_view(session.session_id, reason="rollback")
         raw[-1] = Message("user", ["Rolled back request."], message_id="replacement")
         await run(reader, "after_rollback", rewrite=True)
         reader.release(session.session_id)
@@ -135,15 +138,15 @@ async def file_view_rollback() -> tuple[dict[str, Any], dict[str, Any], dict[str
     final = [message.text for message in model.requests[-1]]
     checks = {
         "pass_outcomes": [row["outcome"] for row in rows]
-        == ["rebuilt", "restored", "carried", "rebuilt", "restored"],
+        == ["rebuilt", "restored", "carried", "rebuilt", "rebuilt", "restored"],
         "handed_rewrite_sent": any(m.text == "Ready for lookup." for m in model.requests[1]),
         "stable_warm_prompt": rows[2]["shared_prefix_messages"]
         == rows[2]["sent_messages"]
         == rows[1]["sent_messages"],
         "rollback_visible": "Rolled back request." in final and "Original request." not in final,
-        "rebuilt_prompt_restores": rows[4]["shared_prefix_messages"]
-        == rows[4]["sent_messages"]
-        == rows[3]["sent_messages"],
+        "rebuilt_prompt_restores": rows[-1]["shared_prefix_messages"]
+        == rows[-1]["sent_messages"]
+        == rows[-2]["sent_messages"],
     }
     return {"store": "local_file", "registries": 2}, {"passes": rows}, checks
 
@@ -155,6 +158,7 @@ def _state_key(message: Message) -> str | None:
 async def superseded_state() -> tuple[dict[str, Any], dict[str, Any], dict[str, bool]]:
     """Compare sent tokens for old copies of the same host-preserved task list."""
     history = [Message("user", ["Track these tasks."], message_id="head")]
+    states: list[str] = []
     for index in range(5):
         state = Message(
             "user",
@@ -162,6 +166,7 @@ async def superseded_state() -> tuple[dict[str, Any], dict[str, Any], dict[str, 
             message_id=f"state-{index}",
             additional_properties={"cachebench_tasks": True},
         )
+        states.append(serialize_message(state))
         set_preserved(state, preserved=True, reason="host")
         history.extend([state, Message("assistant", ["Updated."], message_id=f"ack-{index}")])
     history.append(Message("user", ["Which state is current?"], message_id="tail"))
@@ -177,7 +182,7 @@ async def superseded_state() -> tuple[dict[str, Any], dict[str, Any], dict[str, 
         sent = [serialize_message(message) for message in model.requests[-1]]
         old = [text for text in sent if any(f"STATE-{i}:" in text for i in range(4))]
         arms[mode] = {
-            "latest_sent": any("STATE-4:" in text for text in sent),
+            "latest_sent": states[-1] in sent,
             "obsolete_messages": len(old),
             "obsolete_tokens_local": sum(options.tokenizer.count_tokens(text) for text in old),
             "sent_tokens_local": sum(options.tokenizer.count_tokens(text) for text in sent),
