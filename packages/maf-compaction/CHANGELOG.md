@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.23.1](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.23.0...maf-compaction-v0.23.1) (2026-12-02)
+
+
+### Fixes
+
+* **compaction:** match a remembered lossy answer and a completed background sweep by the records' lineage ([#3103](https://github.com/sokolaidev/maf-extensions/issues/3103)) ([7a7f8a1](https://github.com/sokolaidev/maf-extensions/commit/7a7f8a1edde14f11db0392a6e9cb08157430f13e))
+* **compaction:** store each record edit's shed state as what changed since the edit before, so session state grows with sheds rather than edits times sheds ([#3104](https://github.com/sokolaidev/maf-extensions/issues/3104)) ([1d964a7](https://github.com/sokolaidev/maf-extensions/commit/1d964a7fca4492fc9f482dc8c258076a6cc65c4a))
+
 ## [0.23.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.22.7...maf-compaction-v0.23.0) (2026-12-01)
 
 
