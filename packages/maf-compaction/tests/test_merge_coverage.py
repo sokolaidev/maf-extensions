@@ -392,19 +392,19 @@ async def test_cache_refresh_fingerprints_messages_once_and_windows_once_per_siz
     answers = list(strategy._merge_coverage.answers)
     assert len(answers) == 7
     source_calls = message_calls = 0
-    source_key, message_key = replay_module.source_key, replay_module._message_key
+    source_lineage, message_key = replay_module.source_lineage, replay_module._message_key
 
     def source(*args: Any, **kwargs: Any) -> str | None:
         nonlocal source_calls
         source_calls += 1
-        return source_key(*args, **kwargs)
+        return source_lineage(*args, **kwargs)
 
     def message(value: Message, **kwargs: Any) -> str:
         nonlocal message_calls
         message_calls += 1
         return message_key(value, **kwargs)
 
-    monkeypatch.setattr(composed_module, "source_key", source)
+    monkeypatch.setattr(composed_module, "source_lineage", source)
     monkeypatch.setattr(replay_module, "_message_key", message)
     matches = strategy._lossy_merge_matches(messages)
     assert len(matches) == len(answers)
@@ -413,9 +413,10 @@ async def test_cache_refresh_fingerprints_messages_once_and_windows_once_per_siz
 
 
 @pytest.mark.parametrize("count", [8, 32])
-def test_cache_refresh_checks_later_reasoning_only_for_matching_windows(
+def test_a_remembered_answer_matches_its_batch_whatever_excluded_reasoning_follows(
     count: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """#3001: an answer is about its batch's records, so later history does not void it."""
     strategy = _configured(merge_coverage_floor=0.7)
     messages = _records(count)
     reasoning = Message(
@@ -440,9 +441,14 @@ def test_cache_refresh_checks_later_reasoning_only_for_matching_windows(
 
     monkeypatch.setattr(replay_module, "_reasoning_key", key)
     assert strategy._lossy_merge_matches(messages) == [(pair, answer)]
-    assert reads == 1
     reasoning.message_id = "reasoning-2"
-    assert not strategy._lossy_merge_matches(messages)
+    later = Message(
+        "assistant", [Content.from_text_reasoning(text="more")], message_id="reasoning-3"
+    )
+    later.additional_properties[EXCLUDED_KEY] = True
+    messages.append(later)
+    assert strategy._lossy_merge_matches(messages) == [(pair, answer)]
+    assert reads == 0
 
 
 async def test_cached_answer_with_ambiguous_source_window_is_discarded() -> None:
@@ -724,3 +730,32 @@ def test_a_cached_answer_keeps_its_guard_across_restore(stored: Any, restored: l
     again.bind("prompt")
     again.restore(state)
     assert [answer.guarded for answer in again.answers] == restored
+
+
+def test_a_newer_answer_for_the_same_records_replaces_the_older_one() -> None:
+    """#3001: two keys of one batch under different later history are one batch's answers."""
+    strategy = _configured(merge_coverage_floor=0.7)
+    coverage = strategy._merge_coverage
+    older = LossyMerge("v2:lineage:reasoning-1", 2, "older", 4, 3)
+    newer = LossyMerge("v2:lineage:reasoning-1,reasoning-2", 2, "newer", 4, 3)
+    other = LossyMerge("v2:other:reasoning-1", 2, "other", 4, 3)
+
+    for answer in (older, other, newer):
+        coverage.remember(answer)
+
+    assert coverage.answers == [other, newer]
+
+
+def test_excluded_reasoning_after_the_records_does_not_move_the_sweep_key() -> None:
+    """#3001: a completed background sweep stays applicable when later reasoning is excluded."""
+    strategy = _configured(merge_coverage_floor=0.7)
+    messages = _records(4)
+    before = strategy._merge_sweep_key(messages)
+    reasoning = Message(
+        "assistant", [Content.from_text_reasoning(text="reasoning")], message_id="reasoning-1"
+    )
+    reasoning.additional_properties[EXCLUDED_KEY] = True
+    messages.append(reasoning)
+
+    assert before is not None
+    assert strategy._merge_sweep_key(messages) == before
