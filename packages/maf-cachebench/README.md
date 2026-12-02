@@ -121,7 +121,7 @@ The held-out gate requires zero false accepts, zero false refusals and zero fall
 
 ### Offline capability scenarios
 
-`cachebench_capabilities` supplies the content, model responses and storage faults needed to exercise these paths without credentials or external I/O. Persistence cases use the same agent builder and session runner as `cachebench_live`; media and result cases use the shared strategy builders directly. The command writes one JSON object per scenario and exits nonzero if any contract check fails. Expected injected failures pass only when their observed commit, cleanup and ordering outcomes match the contract.
+`cachebench_capabilities` supplies the content, model responses and storage faults needed to exercise these paths without credentials or a network service. Persistence cases use the same agent builder and session runner as `cachebench_live`; media and result cases use the shared strategy builders directly. The command writes one JSON object per scenario and exits nonzero if any contract check fails. Expected injected failures pass only when their observed commit, cleanup and ordering outcomes match the contract.
 
 ```bash
 uv run cachebench_capabilities --scenario all --output capabilities.jsonl
@@ -132,11 +132,14 @@ uv run cachebench_capabilities --scenario media_select_pdf --media-tokens 800
 uv run cachebench_capabilities --scenario result_invalid
 ```
 
-Choose a new output filename for each run. Each row identifies itself as `cachebench_capability`, schema 1, with `offline_simulated` evidence, fixture version, package/Python versions, resolved controls, observations and individual checks. Live cost and cache records use schema 27. The reader accepts schemas 2–26 and preserves the settings recorded by each writer.
+Choose a new output filename for each run. Each row identifies itself as `cachebench_capability`, schema 1, with its evidence type, fixture version, package/Python versions, resolved controls, observations and individual checks. The file-backed comparison records `offline_local_file` evidence. The other fixtures use `offline_simulated`. Live cost and cache records use schema 28. The reader accepts schemas 2–27 and preserves the settings recorded by each writer.
 
 | Scenario | Observation |
 | --- | --- |
 | `fenced`, `stale` | Non-None token forwarding and atomic simulated stale-token rejection |
+| `file_view_rollback` | A file-backed restart, in-place host rewrite, warm reuse and rollback. Reports pass mode, shared prefix and elapsed compaction time. |
+| `pending_record_pressure` | Forced calls, locally estimated sent tokens and retained lookup values with over-budget recall enabled and disabled. Use `--pending-record-share 0.1` or `--pending-record-share none` in the live runner. |
+| `superseded_state` | Current task-list retention and tokens occupied by older versions with and without a supersession key. |
 | `persisted_view` | Both parts written, the same compacted prefix sent on the next request, a stale write rejected, and both parts removed on invalidation |
 | `branch` | Separate source/destination IDs, unchanged source, retained history and restorable compaction state |
 | `migrate`, `invalid_migration` | Migration before validation, including rejection before model work |

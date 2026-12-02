@@ -220,6 +220,7 @@ The composed row reads `--trigger-fraction`, `--fallback-fraction`, `--coverage-
 | `--record-merge-split-depth` | 2 | Maximum recursive halvings of a lossy or truncated merge batch. Zero disables splitting. |
 | `--rewrite-gain-fraction` | 0.1 | Minimum fraction of source-record tokens a harder rewrite must remove, in addition to the size and value checks. Zero permits any smaller answer. |
 | `--background-record-merges` | off | Prepare record merges during tools with session-owned middleware. Completed answers are revalidated on the next foreground pass; unfinished work never delays that pass. |
+| `--pending-record-share` | `0.1` | Minimum share of the sending budget that releasable tool groups must occupy to ask for a record above budget. Use `none` to disable the exception. Schema 28 records the setting in the cell identity. |
 | `--view-mode` | `default` | On the composed row, compare session middleware carrying a view between calls (`carried`), saving it in session state at turn end (`saved`), or writing it to an in-memory store after each eligible pass (`persisted`). Background merges can be enabled independently. |
 | `--log-compaction` | off | Write the package's INFO diagnostics to stderr. The per-call middleware reports the actual pass mode and merge-event counts. Each background worker also reports its counts when it finishes. |
 | `--record-merge-max-records`, `--record-request-input-tokens` | unset | Bound the number of source records and the input tokens in one composed merge or rewrite. The summarizer's configured maximum input still applies. |
@@ -370,7 +371,7 @@ The `flags` column is where a row says it is not measuring what its name claims.
 | `S<n>` | summarizer failures. The strategy catches its own errors and returns `False`, so a broken summarizer produces a run that never compacted and therefore scores *perfect* recall. A row with this flag is not evidence that summarization preserves anything |
 | `<n>/<n>t` | turns completed |
 | `REC:<n>` | whether the model ever wrote a record at all. Saturates at 1 and answers compliance, not quantity |
-| `RECORDS:<n>` | how many records the conversation ended up carrying. Every record is preserved — unshrinkable, undroppable, never merged — so each one raises a floor under the prompt that no later pass can lower, and a row above 1 has money columns that are partly that floor rather than the workload |
+| `RECORDS:<n>` | peak record count observed between requests. The composed strategy can reshape, merge, or rewrite records under budget pressure. Read this count alongside `RECSHAPE`, `RECMERGE`, and `RECHARDER` when interpreting prompt size |
 | `FORCED:<n>` | how many times a record was asked for. One record per ask is the mechanism working; more records than asks is a defect, and it was one |
 | `TRUNCATED:<n>` | forced calls the provider cut at `--record-max-tokens`, so that record may cover only part of what it was asked to preserve, and the missing part is scored as compaction damage |
 | `UNCOVERED:<n>` | tool-call groups the record never named, which the strategy therefore refused to delete. **Alone, a cost rather than a loss**: those groups are still in the prompt, so the row paid for tokens a complete record would have replaced and lost nothing. **Beside `RECFALLBACK`, the opposite**: a kept group is not preserved, and the fallback that runs when the record leaves the prompt over the ceiling shortens and sheds the band's tool groups. A row with `UNCOVERED` alone is measuring the strategy declining to guess; a row with both is measuring the fallback deciding for it |
@@ -514,6 +515,14 @@ Cost scales with `sizes` × `strategies` × `providers` × `repeats` in replay, 
 Concurrency has to be sized against **strategies per invocation**, not invocations. Five parallel runs of four rows each was clean; the same parallelism at eighteen rows each rate-limited 18 of 90 records, including the control in every seed, and cost that run its entire cost axis.
 
 ## Compaction and session coverage
+
+Three offline comparisons run with `cachebench_capabilities --scenario NAME`. Each uses a fixed local workload.
+
+| Scenario | What the JSONL records |
+| --- | --- |
+| `file_view_rollback` | Independent registries reload serialized session state and share a temporary `FileViewStore` in one process. A host rewrites a message inside `handed_form`, then another registry invalidates the warm reader's view. Each pass reports its actual starting mode, shared prompt prefix and elapsed compaction time including local file I/O. |
+| `pending_record_pressure` | The same oversized lookup history with the default rule and with it disabled. Each arm reports forced calls, local sent tokens and the planted facts present on each request. The fixture writes a record from the facts visible on its forced call. |
+| `superseded_state` | Five preserved versions of a task list, with and without a supersession key. Each arm reports whether the latest version reached the fixture client and how many local prompt tokens still represent obsolete versions. |
 
 The live runner exposes recall cache preservation, pin capability and timeout controls; bounded or chunked summaries, summary request options, retry/backoff and custom prompts; and the composed strategy's overflow policy and estimate margin. See the [control reference](../../packages/maf-cachebench/README.md#compaction-controls-and-session-experiments) for flags and version requirements. Existing record coverage, renewal, user retention and fold controls continue to select the strategy behavior.
 

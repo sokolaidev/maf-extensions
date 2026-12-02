@@ -46,6 +46,8 @@ def test_record_controls_reach_cli_strategy_and_saved_identity(share, seconds):
             "azure",
             "--record-budget-share",
             share,
+            "--pending-record-share",
+            share,
             "--chain-seconds",
             seconds,
             "--record-merge-split-depth",
@@ -80,9 +82,11 @@ def test_record_controls_reach_cli_strategy_and_saved_identity(share, seconds):
     settings = _strategy_settings(args, options, summarizer=None)
     assert _settings_from_dict(settings.to_dict()) == settings
     assert settings.compaction == controls
+    assert controls.pending_record_share == (None if share == "none" else 0.2)
     assert controls.tool_delay_seconds == 0.25
     for name, value in {
         "record_budget_share": 0.3,
+        "pending_record_share": 0.4,
         "chain_seconds": 6.0,
         "record_merge_split_depth": 0,
         "rewrite_gain_fraction": 0.0,
@@ -105,6 +109,7 @@ def test_older_record_controls_remain_absent_on_roundtrip():
     options = _strategy_options(args, CharacterEstimatorTokenizer(), summarizer=None)
     data = _strategy_settings(args, options, summarizer=None).to_dict()
     for name in (
+        "pending_record_share",
         "record_budget_share",
         "chain_seconds",
         "record_merge_split_depth",
@@ -124,7 +129,8 @@ def test_older_record_controls_remain_absent_on_roundtrip():
     assert "qualify_record_merges" in restored.unrecorded_compaction_fields
     assert hash(restored) == hash(_settings_from_dict(data))
     assert "view_mode" in restored.unrecorded_compaction_fields
-    assert SCHEMA_VERSION == 27
+    assert "pending_record_share" in restored.unrecorded_compaction_fields
+    assert SCHEMA_VERSION == 28
 
 
 def test_worker_acceptance_does_not_qualify_and_observed_fingerprints_stay_private():
@@ -266,6 +272,9 @@ async def test_qualification_checkpoint_adds_pressure_once():
         ("record_merge_max_records", 1),
         ("record_merge_max_records", True),
         ("record_request_input_tokens", 0),
+        ("pending_record_share", 0),
+        ("pending_record_share", 1.1),
+        ("pending_record_share", float("nan")),
         ("view_mode", "other"),
         ("rewrite_gain_fraction", -0.1),
         ("rewrite_gain_fraction", 1),
