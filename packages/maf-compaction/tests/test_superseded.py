@@ -1282,3 +1282,49 @@ async def test_an_edit_made_across_reasoning_is_put_back_once_under_budget_again
     await roomy(stored)
     assert _stale(stored, "r0", by="w0")
     assert _result_of(stored, "r0").result == _result_of(sent, "r0").result
+
+
+def _closure_key(aliases: dict[str, str]) -> Any:
+    def key(tool: str, argument: str, value: Any) -> str | None:
+        return aliases.get(value, value) if isinstance(value, str) else value
+
+    return key
+
+
+def _default_key(aliases: dict[str, str]) -> Any:
+    def key(tool: str, argument: str, value: Any, table: dict[str, str] = aliases) -> str | None:
+        return table.get(value, value) if isinstance(value, str) else value
+
+    return key
+
+
+@pytest.mark.parametrize("build", [_closure_key, _default_key])
+def test_a_function_hook_is_fingerprinted_by_the_containers_it_captures(build: Any) -> None:
+    aliased = _keyed_by(build({"a.txt": "b.txt"})).configuration_fingerprint()
+    assert isinstance(aliased, str)
+    assert aliased == _keyed_by(build({"a.txt": "b.txt"})).configuration_fingerprint()
+    assert aliased != _keyed_by(build({})).configuration_fingerprint()
+
+
+def test_a_function_hook_capturing_an_object_still_counts_it_by_type() -> None:
+    helper = object()
+
+    def key(tool: str, argument: str, value: Any) -> str | None:
+        return value if helper and isinstance(value, str) else None
+
+    assert isinstance(_keyed_by(key).configuration_fingerprint(), str)
+
+
+async def test_the_shed_the_stage_replaces_already_changed_retained_reasonings_prefix() -> None:
+    messages = _reasoned_run()
+    without = _reasoned_stack(int(_size(_reasoned_run()) * 0.8), "shed")
+    without._superseded = None  # pyright: ignore[reportPrivateUsage]
+    await without(messages)
+    shed = [i for i, m in enumerate(messages) if m.additional_properties.get(EXCLUDED_KEY)]
+    assert shed
+    assert any(
+        index > shed[0]
+        and not message.additional_properties.get(EXCLUDED_KEY)
+        and any(content.type == "text_reasoning" for content in message.contents)
+        for index, message in enumerate(messages)
+    )

@@ -579,10 +579,16 @@ _SUPERSEDE_KEY_SETTING: Final[str] = "supersede_key"
 
 
 def _captured(item: Any) -> Any:
-    """A value a callable carries: itself when plain, otherwise its type's qualified name."""
-    if item is None or isinstance(item, (str, int, float, bool)):
-        return item
-    return f"{type(item).__module__}.{type(item).__qualname__}"
+    """A value a function carries: by value when representable, otherwise by its type.
+
+    A closure cell or default holding a list, set or plain-keyed dict is a setting, such as an
+    alias map, so it counts by its contents (:func:`_represent`). Any other object counts by
+    its type's qualified name, as it always has.
+    """
+    try:
+        return _represent(item)
+    except _Unfingerprintable:
+        return f"{type(item).__module__}.{type(item).__qualname__}"
 
 
 def _bound(item: Any) -> Any:
