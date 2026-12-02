@@ -1740,7 +1740,7 @@ async def test_each_turn_logs_one_info_line_of_how_it_began_and_what_it_wrote(
     assert refused == [
         (
             "Compaction persisted view not offered: it is bound to other decisions or settings "
-            "(decisions: kept_records, record_order, shed_ids)."
+            "(decisions: kept_records, record_edits, shed_ids)."
         )
     ], refused
     assert "trend" not in registry._view_turns

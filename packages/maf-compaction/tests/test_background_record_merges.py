@@ -174,7 +174,7 @@ async def test_observer_failure_preserves_merge_journal_and_worker_cleanup():
         await work.close()
     assert task.done()
     assert strategy._background is None
-    assert len(strategy.session_state()["record_order"]) == 1
+    assert len(strategy.session_state()["record_edits"]) == 1
     assert len(strategy.session_state()["kept_records"]) == 1
 
 
