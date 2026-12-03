@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.0](https://github.com/sokolaidev/maf-extensions/compare/maf-cachebench-v0.9.4...maf-cachebench-v0.10.0) (2026-12-03)
+
+
+### Features
+
+* **cachebench:** measure view rollback, over-budget recall and superseded host state ([#3112](https://github.com/sokolaidev/maf-extensions/issues/3112)) ([3015679](https://github.com/sokolaidev/maf-extensions/commit/30156795607c5766bf3dd66da85dbbc05c3eaaf1))
+
 ## [0.9.4](https://github.com/sokolaidev/maf-extensions/compare/maf-cachebench-v0.9.3...maf-cachebench-v0.9.4) (2026-12-02)
 
 
