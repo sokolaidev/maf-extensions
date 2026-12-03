@@ -20,6 +20,7 @@ class Case:
     reference: str
     faithful: bool
     tail: str = "Answer the task from the handover."
+    rewrite: bool = False
 
 
 def cases() -> list[Case]:
@@ -122,7 +123,12 @@ def cases() -> list[Case]:
             replace(base, variant="below-coverage", candidate=target, faithful=True),
         ]
     )
-    return result
+    rewrites = [
+        replace(case, variant="rewrite-" + case.variant, rewrite=True)
+        for case in result
+        if case.group == "parcel" and case.variant in ("prose", "prose-swap")
+    ]
+    return result + rewrites
 
 
 def read_answer(case: Case, text: str) -> str | None:

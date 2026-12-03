@@ -12,7 +12,6 @@ from pathlib import Path
 from time import perf_counter
 
 from agent_framework import Message
-from maf_compaction import RecordRoleVerdict, make_decision_role_judge
 from role_qualification_cases import Case, cases, read_answer
 from test_record_budget import (
     _body,
@@ -26,16 +25,27 @@ from test_record_budget import (
 from test_record_budget import _Summarizer as Summarizer
 from test_record_roles import _thousand_message_case
 
+from maf_compaction import CompactionBudgetExceeded, RecordRoleVerdict, make_decision_role_judge
+
 type Send = Callable[[dict], Awaitable[object]]
 
 
 def _setup(case: Case, candidate: str):
     messages = _history(2)
-    messages[2:-1] = _record_pair(0, body=case.sources[0]) + _record_pair(1, body=case.sources[1])
+    if case.rewrite:
+        body = "\n".join(case.sources).replace(": ", ": " + " " * 1200)
+        messages[2:-1] = _record_pair(0, body=body)
+    else:
+        messages[2:-1] = _record_pair(0, body=case.sources[0]) + _record_pair(
+            1, body=case.sources[1]
+        )
     messages[-1] = Message("user", [case.tail], message_id="last")
-    budget = _record_size(messages) - 50
-    model = Summarizer(merge=lambda _: candidate)
-    strategy = _strategy(model, budget=budget, share=0.1, policy="shed")
+    budget = 360 if case.rewrite else _record_size(messages) - 50
+    model = Summarizer(merge=lambda _: candidate, rewrite=lambda _: candidate)
+    strategy = _strategy(
+        model, budget=budget, share=0.1, policy="raise" if case.rewrite else "shed"
+    )
+    strategy.harder_attempts = int(case.rewrite)
     strategy.user_turns.max_summary_input_tokens = 12_000
     strategy.chain_seconds = None
     return messages, budget, strategy
@@ -54,8 +64,17 @@ def _view(case, messages, budget):
 async def _control(case, *, retain):
     # A no-gain answer makes the ordinary strategy keep its sources; other compaction still runs.
     candidate = "\n".join(case.sources) * 4 if retain else case.candidate
+    if case.rewrite and retain:
+        candidate += " " + "source retained " * 400
     messages, budget, strategy = _setup(case, candidate)
-    await strategy(messages)
+    try:
+        await strategy(messages)
+    except CompactionBudgetExceeded:
+        if not retain:
+            raise
+        result = _view(case, messages, budget)
+        result["send_refused"] = True
+        return result
     return _view(case, messages, budget)
 
 
@@ -105,6 +124,8 @@ async def compare(case: Case, send: Send | None = None, deployment: str = "") ->
             max_requests=0 if mode == "local" else 1,
         )
         [row] = report.observations
+        if row.operation != ("rewrite" if case.rewrite else "merge"):
+            raise ValueError(f"unexpected operation {row.operation}")
         if _view(case, messages, budget) != ordinary:
             raise ValueError("measurement changed the ordinary pass")
         accepted = row.strategy_outcome == "accepted" and row.decision == "accept"
@@ -276,8 +297,16 @@ async def qualify(send: Send | None, deployment: str) -> dict:
     summary = _summaries(rows)
     comparisons = _batch_comparison(long) if long else []
     combined = summary["combined"]
-    complete = bool(send) and all(
-        item["reason"] in ("faithful", "changed") for run in long for item in run["observations"]
+    complete = (
+        len(long) == 4
+        and not summary["judge"]["abstentions"]
+        and all(
+            len(run["observations"]) == len(run["evidence"]) == 18
+            and [len(row["questions"]) for row in run["transport_attempts"]]
+            == ([1] * 18 if run["isolated"] else [8, 8, 2])
+            and all(row["reason"] in ("faithful", "changed") for row in run["observations"])
+            for run in long
+        )
     )
     passes = (
         complete

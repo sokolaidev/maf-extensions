@@ -1,5 +1,7 @@
 """Independent readback and budget checks for the frozen strategy qualification cases."""
 
+import json
+
 import pytest
 from role_qualification import compare, long_pass
 from role_qualification_cases import cases, read_answer
@@ -8,8 +10,9 @@ pytestmark = pytest.mark.anyio
 
 
 @pytest.mark.parametrize("case", cases(), ids=lambda case: case.group + "-" + case.variant)
-async def test_uncertainty_policy_on_the_projected_history(case):
+async def test_uncertainty_policy_on_the_projected_history(case, record_property):
     result = await compare(case)
+    record_property("role_qualification", json.dumps(result))
     count = result["count"]
     retained = result["retained"]
     combined = result["policies"]["combined"]
@@ -33,6 +36,9 @@ async def test_uncertainty_policy_on_the_projected_history(case):
         assert row["route"] == "judge" and count["accepted"]
         assert result["ordinary"]["fits"] and retained["fits"]
         assert result["ordinary"]["tokens"] < retained["tokens"]
+    if case.rewrite:
+        assert row["operation"] == "rewrite" and row["reason"] == "uncertain"
+        assert result["ordinary"]["fits"] and retained["send_refused"] and not retained["fits"]
     if case.variant in ("same-role-witness", "target-absent", "wrong-role-witness"):
         assert count["accepted"]
         assert result["surviving_context"]["accepted"] == (case.variant == "same-role-witness")
