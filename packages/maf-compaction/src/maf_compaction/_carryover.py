@@ -195,7 +195,8 @@ class Handed:
     #: the edit reads as a host rewrite noted before handing does, and no other edit does.
     staged: dict[int, str] = field(default_factory=dict[int, str])
     #: By position, the digest a source was handed with, where a package edit reached only the
-    #: stand-in, whose contents the source does not share; ``digests`` then follows the stand-in.
+    #: stand-in, which then shares neither its source's contents nor the items edited;
+    #: ``digests`` then follows the stand-in.
     _apart: dict[int, str] = field(default_factory=dict[int, str], repr=False)
     _editing: dict[int, str | None] = field(default_factory=dict[int, str | None], repr=False)
     _by_contents: dict[int, int] | None = field(default=None, repr=False)
@@ -245,8 +246,9 @@ class Handed:
         """Take the edits made since :meth:`editing` as the package's own.
 
         Only for a message that stood as it was handed until the edit, so a change by anyone
-        else, before or after, still shows in :meth:`sources_still_match`. A stand-in that does
-        not share its source's contents is edited alone, and the source stays as handed.
+        else, before or after, still shows in :meth:`sources_still_match`. The source tells
+        whether the edit reached it: it does through a contents list or items the stand-in
+        shares, and otherwise the stand-in is edited alone and the source stays as handed.
         """
         editing, self._editing = self._editing, {}
         for index, before in editing.items():
@@ -254,10 +256,14 @@ class Handed:
                 continue
             if self.forms is None:
                 self.forms = list(self.digests)
-            used = self.stood[index]
-            if used.contents is not self.messages[index].contents:
-                self._apart.setdefault(index, before)
-            after = content_digest(used.contents)
+            after = content_digest(self.stood[index].contents)
+            # A source left in neither form was changed by someone else, and stays unaccounted.
+            if (
+                index not in self._apart
+                and after != before
+                and content_digest(self.messages[index].contents) == before
+            ):
+                self._apart[index] = before
             self.digests[index] = after
             if after is None:
                 self.staged.pop(index, None)

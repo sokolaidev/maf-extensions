@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import logging
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -253,41 +254,58 @@ def _handed_apart(sent: list[Message]) -> list[Message]:
     ]
 
 
-async def _a_stand_in_kept_apart(strategy: _Strategy) -> tuple[list[Message], Message]:
+def _handed_same_items(sent: list[Message]) -> list[Message]:
+    """What a call sent, as a host keeping its items hands it: new lists of the same items."""
+    return [
+        Message(role=message.role, contents=list(message.contents), message_id=message.message_id)
+        for message in sent
+    ]
+
+
+_Host = Callable[[list[Message]], list[Message]]
+_hosts = pytest.mark.parametrize("host", [_handed_apart, _handed_same_items])
+
+
+async def _a_stand_in_kept_apart(
+    strategy: _Strategy, host: _Host = _handed_apart
+) -> tuple[list[Message], Message]:
     """A call whose list keeps the last view's ``results`` message over the copy it is handed."""
     first = _two_reads_then_a_write()
     await strategy.compact_before(first, options={})
     assert _stale(first, "r1", by="w1")
     assert not isinstance(_parts(strategy), ViewWriteSkip)
-    handed = [*_handed_apart(first), *_write("w2", "b.txt")]
+    handed = [*host(first), *_write("w2", "b.txt")]
     return handed, handed[_RESULTS]
 
 
-async def test_an_edit_of_a_stand_in_alone_still_leaves_a_view_to_persist() -> None:
+@_hosts
+async def test_an_edit_of_a_stand_in_alone_still_leaves_a_view_to_persist(host: _Host) -> None:
+    """The edit reaches the source too where the two lists hold the same items."""
     strategy = _on()
-    handed, source = await _a_stand_in_kept_apart(strategy)
+    handed, source = await _a_stand_in_kept_apart(strategy, host)
     await strategy.compact_before(handed, options={})
 
     assert strategy.pass_continued_view
     assert handed[_RESULTS].contents is not source.contents
     assert _stale(handed, "r2", by="w2")
-    assert _result_of([source], "r2").result == _LARGE
+    assert (_result_of([source], "r2").result == _LARGE) is (host is _handed_apart)
     assert not isinstance(_parts(strategy), ViewWriteSkip)
 
-    await strategy.compact_before(_handed_apart(handed), options={})
+    await strategy.compact_before(host(handed), options={})
     assert strategy.pass_continued_view
     assert not isinstance(_parts(strategy), ViewWriteSkip)
 
 
+@_hosts
 async def test_another_process_restores_the_view_an_edited_stand_in_left(
-    caplog: pytest.LogCaptureFixture,
+    host: _Host, caplog: pytest.LogCaptureFixture
 ) -> None:
     store = InMemoryViewStore()
     session = AgentSession(session_id="apart")
     registry = _stage_registry(store)
     first = _two_reads_then_a_write()
     await _pass(registry, session, first)
-    await _pass(registry, session, [*_handed_apart(first), *_write("w2", "b.txt")])
+    await _pass(registry, session, [*host(first), *_write("w2", "b.txt")])
 
     def next_turn() -> list[Message]:
         return [
@@ -309,14 +327,16 @@ async def test_another_process_restores_the_view_an_edited_stand_in_left(
     assert _stale(handed, "r2", by="w2")
 
 
+@_hosts
+@pytest.mark.parametrize("in_place", [False, True])
 @pytest.mark.parametrize("of_the_source", [False, True])
 @pytest.mark.parametrize("before_the_stage", [False, True])
 async def test_a_host_edit_beside_an_edited_stand_in_still_leaves_no_view_to_persist(
-    of_the_source: bool, before_the_stage: bool
+    host: _Host, in_place: bool, of_the_source: bool, before_the_stage: bool
 ) -> None:
-    """The stage edits the stand-in alone, so its source and the stand-in are each held to."""
+    """The source and the stand-in are each held to, whether or not they hold the same items."""
     strategy = _on()
-    handed, source = await _a_stand_in_kept_apart(strategy)
+    handed, source = await _a_stand_in_kept_apart(strategy, host)
     stage = strategy._superseded
     assert stage is not None
     apply, record_phase = stage.apply, strategy.tool_results.compact_against
@@ -324,7 +344,12 @@ async def test_a_host_edit_beside_an_edited_stand_in_still_leaves_no_view_to_per
     def host_edit(history: list[Message]) -> None:
         stood = history[_RESULTS]
         assert stood.contents is not source.contents
-        _retext(_result_of([source if of_the_source else stood], "r2"), "Read again.")
+        edited = source if of_the_source else stood
+        if in_place:
+            _retext(_result_of([edited], "r2"), "Read again.")
+            return
+        at = edited.contents.index(_result_of([edited], "r2"))
+        edited.contents[at] = Content.from_function_result(call_id="r2", result="Read again.")
 
     def edited_first(history: list[Message], **kwargs: Any) -> bool:
         host_edit(history)
