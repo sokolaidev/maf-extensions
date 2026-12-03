@@ -2051,3 +2051,34 @@ async def test_a_turn_restored_after_a_pass_stopped_before_matching_reads_as_res
     assert _turn_lines(caplog)[0].startswith(
         "Compaction persisted view turn: start=restored from the store,"
     )
+
+
+async def test_recall_between_incremental_passes_never_rebuilds_the_view(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """#3000: a record the model writes through the recall tool is new history after the view.
+
+    Recall writes from the results still in the prompt and reads nothing the view dropped, so no
+    pass after the turn's first rebuilds: each continues the view the pass before it left.
+    """
+    from test_record_budget import _record_pair
+
+    transcript = _transcript(14, 10, 6)
+    registry = _registry(_budget(transcript, 0.6), [], view_store=InMemoryViewStore())
+    session = AgentSession(session_id="recall")
+    in_run = copy.deepcopy(transcript)
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _run_pass(registry, session, in_run)
+        for index in range(4):
+            in_run = [*in_run, *_record_pair(100 + index)]
+            await _run_pass(registry, session, in_run)
+
+    modes = _modes(caplog)
+    assert modes[0].startswith("full"), modes
+    assert modes[1:] == ["carried view continued"] * 4, modes
+    passes = [
+        r.getMessage() for r in caplog.records if r.getMessage().startswith("Compaction pass:")
+    ]
+    assert [("incremental" in line, "rebuild reason" in line) for line in passes[1:]] == [
+        (True, False)
+    ] * 4, passes
