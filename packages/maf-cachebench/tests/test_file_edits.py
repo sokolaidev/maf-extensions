@@ -601,3 +601,20 @@ def test_record_merge_qualification_refuses_the_files_scenario_before_any_call(
                 str(tmp_path / "results.jsonl"),
             ]
         )
+
+
+async def test_the_workspace_refuses_duplicate_and_empty_line_edits_as_the_provider_does() -> None:
+    workspace = FileWorkspace()
+    write, read, _read_lines, _replace_text, replace_lines = workspace.tools()
+    original = "current_value=A\nrest\n"
+    write("a.txt", original, True)
+    first = {"line_number": 1, "new_line": "current_value=B\n"}
+    second = {"line_number": 1, "new_line": "current_value=C\n"}
+    twice = replace_lines("a.txt", [first, second])
+    assert twice.startswith("Could not edit")
+    nothing = replace_lines("a.txt", [])
+    assert nothing.startswith("Could not edit")
+    assert read("a.txt") == original
+    assert not maf_file_access_succeeded(
+        FileAccessProvider.REPLACE_LINES_TOOL_NAME, {"file_name": "a.txt"}, twice
+    )

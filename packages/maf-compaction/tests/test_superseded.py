@@ -1071,10 +1071,32 @@ class _StateKeyWithClient:
         return None
 
 
-def test_an_unrepresentable_supersede_key_declines_views_instead_of_raising() -> None:
+def test_a_supersede_key_object_keeps_the_fingerprint_it_had_before_resource_hooks() -> None:
     strategy = _composed(supersede_key=_StateKeyWithClient())
-    assert strategy.configuration_fingerprint() is None
-    assert strategy.persisted_view_binding("earlier", "current") is None
+    fingerprint = strategy.configuration_fingerprint()
+    assert isinstance(fingerprint, str)
+    assert fingerprint == _composed(supersede_key=_StateKeyWithClient()).configuration_fingerprint()
+
+
+def _state_key_capturing(table: dict[str, str]) -> Any:
+    def key(message: Message) -> str | None:
+        return table.get("state")
+
+    return key
+
+
+def test_settings_other_than_resource_hooks_keep_their_fingerprint_across_the_upgrade() -> None:
+    held = _composed(supersede_key=_state_key_capturing({"state": "a"}))
+    other = _composed(supersede_key=_state_key_capturing({}))
+    assert isinstance(held.configuration_fingerprint(), str)
+    assert held.configuration_fingerprint() == other.configuration_fingerprint()
+
+
+async def test_a_result_of_an_untracked_tool_is_never_keyed() -> None:
+    strategy = _strategy()
+    messages = [*_exchange("x1", "search_web", {"query": "q"}, BODY), *_read("r1"), *_write("w1")]
+    keyed = [owner.content.call_id for owner, _ in strategy._occurrences(messages)]  # pyright: ignore[reportPrivateUsage]
+    assert "x1" not in keyed and "r1" in keyed
 
 
 async def test_a_mark_covers_only_the_result_it_was_made_on() -> None:

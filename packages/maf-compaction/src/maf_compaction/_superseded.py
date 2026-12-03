@@ -510,7 +510,8 @@ class SupersededResourceCompactionStrategy:
             for content in message.contents:
                 if content.type == "function_result":
                     call = calls_of.get(id(content))
-                    if call is None:
+                    # A tool without a spec is never rewritten, so its result is not hashed.
+                    if call is None or (call.name or "") not in self._by_name:
                         continue
                     owner = _Owner(message, content, is_result=True, call=call)
                 elif content.type == "function_call" and (

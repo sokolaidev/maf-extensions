@@ -585,6 +585,50 @@ _SUPERSEDE_KEY_SETTING: Final[str] = "supersede_key"
 
 
 def _captured(item: Any) -> Any:
+    """A plain value as itself, any other object by its type."""
+    if item is None or isinstance(item, (str, int, float, bool)):
+        return item
+    return f"{type(item).__module__}.{type(item).__qualname__}"
+
+
+def _callable_fingerprint(value: Any) -> Any:
+    """A callable setting by qualified name and, for a Python function, its code and captures.
+
+    Two lambdas share the name ``<lambda>``, so the name alone would let a view written under
+    one prompt rewriter resume under another. A function's defaults and the plain values its
+    closure captures count too; a captured object counts by its type. A ``functools.partial``
+    counts by its function and bound arguments, and a callable object, which has no qualified
+    name of its own, by its class and that class's ``__call__``.
+    """
+    if isinstance(value, partial):
+        bound = cast("partial[Any]", value)
+        return {
+            "partial": _callable_fingerprint(bound.func),
+            "args": [_captured(item) for item in bound.args],
+            "keywords": {key: _captured(item) for key, item in sorted(bound.keywords.items())},
+        }
+    owner = cast(Any, value if hasattr(value, "__qualname__") else type(value))
+    name = f"{owner.__module__}.{owner.__qualname__}"
+    function = getattr(value, "__func__", value)
+    if owner is not value:
+        function = getattr(owner, "__call__", None)
+    code = getattr(function, "__code__", None)
+    if not isinstance(code, CodeType):
+        return name
+    cells = cast(tuple[Any, ...] | None, getattr(function, "__closure__", None)) or ()
+    defaults = cast(tuple[Any, ...] | None, getattr(function, "__defaults__", None)) or ()
+    return {
+        "name": name,
+        "code": _code_shape(code),
+        "defaults": [_captured(item) for item in defaults],
+        "closure": [_captured(cell.cell_contents) for cell in cells],
+    }
+
+
+# Resource hooks decide which resource a call names, so their fingerprint counts everything
+# that can change that answer. Every other callable setting keeps the fingerprint above,
+# unchanged, so a configuration without resource tools binds the views it always did.
+def _hook_captured(item: Any) -> Any:
     """A value a function carries: by value when representable, otherwise by its type.
 
     A closure cell or default holding a list, set or plain-keyed dict is a setting, such as an
@@ -609,7 +653,7 @@ def _bound(item: Any) -> Any:
     if isinstance(item, (list, tuple, set, frozenset, dict, re.Pattern)):
         return _represent(item)
     if callable(item):
-        return _callable_fingerprint(item)
+        return _hook_fingerprint(item)
     kind = cast(type, type(cast(object, item)))
     return {
         "instance": f"{kind.__module__}.{kind.__qualname__}",
@@ -729,13 +773,13 @@ def _instance_state(value: Any) -> dict[str, Any]:
         if item is None or isinstance(item, (str, int, float, bool)):
             described[name] = item
         elif callable(item):
-            described[name] = _callable_fingerprint(item)
+            described[name] = _hook_fingerprint(item)
         else:
             described[name] = _represent(item)
     return described
 
 
-def _callable_fingerprint(value: Any) -> Any:
+def _hook_fingerprint(value: Any) -> Any:
     """A callable setting by qualified name and, for a Python function, its code and captures.
 
     Two lambdas share the name ``<lambda>``, so the name alone would let a view written under
@@ -752,21 +796,21 @@ def _callable_fingerprint(value: Any) -> Any:
     if isinstance(value, partial):
         bound = cast("partial[Any]", value)
         return {
-            "partial": _callable_fingerprint(bound.func),
+            "partial": _hook_fingerprint(bound.func),
             "args": [_bound(item) for item in bound.args],
             "keywords": {key: _bound(item) for key, item in sorted(bound.keywords.items())},
         }
     receiver = getattr(value, "__self__", None)
     if isinstance(receiver, type):
         return {
-            "method": _callable_fingerprint(getattr(value, "__func__", None) or type(value)),
+            "method": _hook_fingerprint(getattr(value, "__func__", None) or type(value)),
             "name": getattr(value, "__qualname__", None),
             "class": f"{receiver.__module__}.{receiver.__qualname__}",
             "class_state": _class_state(receiver),
         }
     if receiver is not None and not isinstance(receiver, ModuleType):
         return {
-            "method": _callable_fingerprint(getattr(value, "__func__", None) or type(value)),
+            "method": _hook_fingerprint(getattr(value, "__func__", None) or type(value)),
             "name": getattr(value, "__qualname__", None),
             "receiver": _bound(receiver),
         }
@@ -776,7 +820,7 @@ def _callable_fingerprint(value: Any) -> Any:
         return {
             "instance": f"{kind.__module__}.{kind.__qualname__}",
             # Two classes of one name can still differ in what they call.
-            "call": _callable_fingerprint(kind.__call__) if _is_function(kind.__call__) else None,
+            "call": _hook_fingerprint(kind.__call__) if _is_function(kind.__call__) else None,
             "class_state": _class_state(kind),
             "state": _instance_state(value),
         }
@@ -785,15 +829,15 @@ def _callable_fingerprint(value: Any) -> Any:
     code = getattr(function, "__code__", None)
     if not isinstance(code, CodeType):
         return name
-    captured = _captured
+    captured = _hook_captured
 
     cells = cast(tuple[Any, ...] | None, getattr(function, "__closure__", None)) or ()
     defaults = cast(tuple[Any, ...] | None, getattr(function, "__defaults__", None)) or ()
     shape: dict[str, Any] = {
         "name": name,
         "code": _code_shape(code),
-        "defaults": [_captured(item) for item in defaults],
-        "closure": [_captured(cell.cell_contents) for cell in cells],
+        "defaults": [_hook_captured(item) for item in defaults],
+        "closure": [_hook_captured(cell.cell_contents) for cell in cells],
     }
     keyword_defaults = cast(dict[str, Any] | None, getattr(function, "__kwdefaults__", None))
     # Added only when present, so a function without them keeps the fingerprint it had.
@@ -3028,7 +3072,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     "superseded": {
                         **superseded.settings(),
                         **{
-                            name: None if hook is None else _callable_fingerprint(hook)
+                            name: None if hook is None else _hook_fingerprint(hook)
                             for name, hook in (
                                 ("resource_key", superseded.resource_key),
                                 ("succeeded", superseded.succeeded),

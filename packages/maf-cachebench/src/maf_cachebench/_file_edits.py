@@ -607,6 +607,10 @@ class FileWorkspace:
             if file_name not in self.files:
                 return _NOT_FOUND.format(name=file_name)
             lines = self.files[file_name].splitlines(keepends=True)
+            numbers = [edit["line_number"] for edit in edits]
+            # The provider refuses an empty list and a line targeted twice, whole.
+            if not numbers or len(set(numbers)) != len(numbers):
+                return _NOT_EDITED.format(name=file_name)
             for edit in edits:
                 number, expected = edit["line_number"], edit.get("expected_line")
                 if not 1 <= number <= len(lines) or (
