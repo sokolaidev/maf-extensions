@@ -12,6 +12,8 @@ from typing import Any
 import maf_compaction
 
 VIEW_MODES = ("default", "carried", "persisted")
+# Modes older records carry but this version no longer runs.
+RETIRED_VIEW_MODES = ("saved",)
 
 
 class ResourceToolSet(StrEnum):
@@ -135,7 +137,7 @@ class CompactionOptions:
             ("overflow_policy", ("shed", "raise")),
             ("session_mode", ("memory", "roundtrip", "restart")),
             ("history_mode", ("incremental", "replay")),
-            ("view_mode", VIEW_MODES),
+            ("view_mode", (*VIEW_MODES, *RETIRED_VIEW_MODES)),
             ("resource_tools", RESOURCE_TOOL_SETS),
             (
                 "persistence_scenario",
@@ -298,6 +300,11 @@ def compaction_options(args: argparse.Namespace) -> CompactionOptions:
 
 def validate_session_support(options: CompactionOptions, *, has_recall: bool) -> None:
     """Reject unsupported persistence experiments before any comparison row makes calls."""
+    if options.view_mode in RETIRED_VIEW_MODES:
+        raise ValueError(
+            f"view_mode {options.view_mode!r} is kept only to read older records; "
+            f"run one of {VIEW_MODES}."
+        )
     if options.session_mode != "memory" and has_recall:
         if not hasattr(maf_compaction, "SessionPersistence"):
             raise ValueError(
