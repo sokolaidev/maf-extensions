@@ -11,7 +11,7 @@
   "packages/maf-sandbox-wslc": "0.32.0",
   "packages/maf-sandbox-drawio": "0.9.0",
   "packages/maf-sandbox-tui": "0.7.0",
-  "packages/maf-sandbox-docker-sbx": "0.10.0",
+  "packages/maf-sandbox-docker-sbx": "0.10.1",
   "packages/maf-sandbox-bubblewrap": "0.6.0",
   "packages/maf-compaction": "0.24.0",
   "packages/maf-cachebench": "0.11.0",
