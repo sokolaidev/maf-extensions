@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.0](https://github.com/sokolaidev/maf-extensions/compare/maf-cachebench-v0.10.0...maf-cachebench-v0.11.0) (2026-12-03)
+
+
+### Features
+
+* **compaction:** shorten superseded resource reads and write arguments, driven by host-supplied tool specs ([#3037](https://github.com/sokolaidev/maf-extensions/issues/3037)) ([99d9472](https://github.com/sokolaidev/maf-extensions/commit/99d9472ca035b246754f2ee5e80929f7a4ddc95b))
+
 ## [0.10.0](https://github.com/sokolaidev/maf-extensions/compare/maf-cachebench-v0.9.4...maf-cachebench-v0.10.0) (2026-12-03)
 
 
