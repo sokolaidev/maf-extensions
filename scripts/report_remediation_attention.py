@@ -445,6 +445,27 @@ def cell(value: Any) -> str:
     return escaped if len(escaped) <= 240 else escaped[:237] + "..."
 
 
+def publication_context(publication: dict, profile: str, repo: str) -> str:
+    """Keep shared delivery details and only this image's replacement request."""
+    if not publication:
+        return ""
+    delivery = publication.copy()
+    requests = delivery.pop("replacementRequests", {})
+    replacement = requests.get(profile, {})
+    if replacement:
+        delivery["replacementRequests"] = {profile: replacement}
+    elif "replacementRequests" in publication and delivery.keys() <= {"status"}:
+        return ""
+
+    url = replacement.get("url", "")
+    context = ""
+    if replacement.get("status") in {"created", "updated", "unchanged"} and re.fullmatch(
+        rf"https://github\.com/{re.escape(repo)}/pull/[1-9][0-9]*", url
+    ):
+        context = f"\n\n[Replacement release PR]({url})"
+    return f"{context}\n\npublication.json: {cell(json.dumps(delivery, sort_keys=True))}"
+
+
 def retire_linked(endpoint: str, tracker: dict, profile: str, issues: list[dict]) -> None:
     """Retry consolidation only after the saved canonical body links the earlier report."""
     for previous in image_issue.matches(issues, profile):
@@ -577,17 +598,10 @@ def notify(
         if len(stable) > 40:
             details += f"\n\nShowing 40 of {len(stable)} finding/component records; the linked artifacts retain all findings."
         context = ""
-        replacement = (
-            values.get("publication.json", {}).get("replacementRequests", {}).get(profile, {})
-        )
-        url = replacement.get("url", "")
-        if replacement.get("status") in {"created", "updated", "unchanged"} and re.fullmatch(
-            rf"https://github\.com/{re.escape(repo)}/pull/[1-9][0-9]*", url
-        ):
-            context = f"\n\n[Replacement release PR]({url})"
-        for name in ("deferral.json", "competing-pulls.json", "publication.json"):
+        for name in ("deferral.json", "competing-pulls.json"):
             if name in values:
                 context += f"\n\n{cell(name)}: {cell(json.dumps(values[name], sort_keys=True))}"
+        context += publication_context(values.get("publication.json", {}), profile, repo)
         status = "needs maintainer action" if findings else "has no pending action in this workflow"
         evidence_attempt = observation[2] if observation is not None else attempt
         run_url = f"https://github.com/{repo}/actions/runs/{run_id}/attempts/{evidence_attempt}"
