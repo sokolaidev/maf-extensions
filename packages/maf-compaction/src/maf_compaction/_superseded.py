@@ -447,7 +447,13 @@ class SupersededResourceCompactionStrategy:
         """Put back replacements taken from :attr:`accepted_edits`."""
         self._accepted = dict(edits)
 
-    def apply(self, messages: list[Message], *, across_reasoning: bool = False) -> bool:
+    def apply(
+        self,
+        messages: list[Message],
+        *,
+        across_reasoning: bool = False,
+        before_edit: Callable[[Message], None] | None = None,
+    ) -> bool:
         """Replace what later calls superseded, in place, and report whether anything changed.
 
         Accepted edits are put back first, wherever their source still stands, whatever the
@@ -457,7 +463,9 @@ class SupersededResourceCompactionStrategy:
         edits are made, never at or before the last retained reasoning block, whose signature
         is bound to the prefix it was produced on. ``across_reasoning`` lifts that boundary for
         the pass, for a caller about to shed that prefix anyway; such an edit must still be
-        recordable, so later passes put it back.
+        recordable, so later passes put it back. ``before_edit`` is called with a message just
+        before one of its items is rewritten, for a caller that tells this strategy's edits
+        from anyone else's.
         """
         barrier = -1 if across_reasoning else _last_reasoning_index(messages)
         positions = {id(message): index for index, message in enumerate(messages)}
@@ -469,7 +477,7 @@ class SupersededResourceCompactionStrategy:
         for owner, key in occurrences:
             recorded = self._accepted.get(key)
             if recorded is not None and counts[key] == 1 and not _host_preserved(owner.message):
-                changed = self._replace(owner, recorded) or changed
+                changed = self._replace(owner, recorded, before_edit) or changed
         # An accepted edit is final: editing its stand-in again would record a second step that
         # replay over the originals, blocked by later reasoning, could not take.
         edited = {_occurrence_of(key) for key in self._accepted}
@@ -483,17 +491,19 @@ class SupersededResourceCompactionStrategy:
             # produced on the shortened prefix.
             if (key is None or counts[key] != 1) and _reasoning_prefix_guard_on():
                 continue
-            if not self._replace(owner, superseded_by):
+            if not self._replace(owner, superseded_by, before_edit):
                 continue
             changed = True
             if key is not None and counts[key] == 1:
                 self._accepted[key] = superseded_by
         return changed
 
-    def _replace(self, owner: _Owner, superseded_by: str) -> bool:
+    def _replace(
+        self, owner: _Owner, superseded_by: str, before_edit: Callable[[Message], None] | None
+    ) -> bool:
         if owner.is_result:
-            return self._replace_result(owner, superseded_by)
-        return self._replace_arguments(owner, superseded_by)
+            return self._replace_result(owner, superseded_by, before_edit)
+        return self._replace_arguments(owner, superseded_by, before_edit)
 
     def _occurrences(self, messages: list[Message]) -> list[tuple[_Owner, str]]:
         """Every included result and tracked call's content arguments, with its edit key."""
@@ -686,7 +696,9 @@ class SupersededResourceCompactionStrategy:
         else:
             del pending[key]
 
-    def _replace_result(self, owner: _Owner, superseded_by: str) -> bool:
+    def _replace_result(
+        self, owner: _Owner, superseded_by: str, before_edit: Callable[[Message], None] | None
+    ) -> bool:
         content = owner.content
         if not _rewritable_result(content):
             return False
@@ -697,6 +709,8 @@ class SupersededResourceCompactionStrategy:
         if synced or len(text) >= len(current):
             return False
         properties = dict(items[0].additional_properties or {}) if items else {}
+        if before_edit is not None:
+            before_edit(owner.message)
         content.result = text
         if content.items is not None:
             content.items = [Content.from_text(text, additional_properties=properties or None)]
@@ -713,7 +727,9 @@ class SupersededResourceCompactionStrategy:
         _drop_token_count(owner.message)
         return True
 
-    def _replace_arguments(self, owner: _Owner, superseded_by: str) -> bool:
+    def _replace_arguments(
+        self, owner: _Owner, superseded_by: str, before_edit: Callable[[Message], None] | None
+    ) -> bool:
         parsed = _arguments(owner.content)
         if parsed is None:
             return False
@@ -732,6 +748,7 @@ class SupersededResourceCompactionStrategy:
             reclaimed += len(current) - len(text)
         if not replaced:
             return False
+        candidate: Any = arguments
         if as_string:
             # Re-serializing can lengthen what the call sent, so the whole string must shrink.
             original = cast(str, owner.content.arguments)
@@ -739,9 +756,9 @@ class SupersededResourceCompactionStrategy:
             if len(candidate) >= len(original):
                 return False
             reclaimed = len(original) - len(candidate)
-            owner.content.arguments = candidate
-        else:
-            owner.content.arguments = arguments
+        if before_edit is not None:
+            before_edit(owner.message)
+        owner.content.arguments = candidate
         self._arguments_shortened += replaced
         self._chars_reclaimed += reclaimed
         _drop_token_count(owner.message)

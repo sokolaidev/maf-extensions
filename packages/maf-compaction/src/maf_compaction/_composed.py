@@ -2013,6 +2013,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # The list the last per-call pass left, for the next call to start from; see
         # ``_carryover``. Process-local, and never part of ``session_state``.
         self._carried: CarriedView | None = None
+        self._pass_handed: Handed | None = None
         self._saved_view: dict[str, Any] | None = None
         self._saved_view_source = PASS_MODE_SAVED
         self._calls_resumed = 0
@@ -2083,17 +2084,22 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         worker._background_requests = _BackgroundRequests(self.user_turns.summary_timeout_seconds)
         return worker
 
-    def _log_merge_events(self, prefix: str, *, mode: str | None = None) -> None:
+    def _log_merge_events(
+        self, prefix: str, *, mode: str | None = None, resource_edits: tuple[int, int] = (0, 0)
+    ) -> None:
         """Log, at INFO, how many of each merge event this pass or worker sent, by reason code.
 
         The events reach only an observer, so without this a host cannot see why background
         merges stall: how many batches a worker selected, skipped and why, or whether it ran out
-        of time. Names and reason codes only, never values.
+        of time. Names and reason codes only, never values. ``resource_edits`` are the results
+        and arguments the superseded-resource stage shortened in the pass, named when any.
         """
         with self._merge_event_lock:
             counts = sorted(self._merge_event_counts.items())
             self._merge_event_counts.clear()
         events = " ".join(f"{name}={count}" for name, count in counts) or "none"
+        if any(resource_edits):
+            events += "; resource edits: results={} arguments={}".format(*resource_edits)
         if mode is None:
             logger.info("%s: merge events: %s.", prefix, events)
         else:
@@ -3150,7 +3156,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             handed = await off_loop(Handed.take, messages)
         if bound is None:
             bound = await off_loop(self.view_decisions_digest)
-        changed = await self(messages)
+        self._pass_handed = handed
+        try:
+            changed = await self(messages)
+        finally:
+            self._pass_handed = None
         if await off_loop(self.view_decisions_digest) == bound:
             return changed, False
         self._carried = await off_loop(CarriedView, handed, messages)
@@ -3210,12 +3220,20 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._pass_outcome = PASS_MODE_UNDECIDED
         self._pass_continued = False
         self._pass_resumed_saved = False
+        results, arguments = self.resource_results_shortened, self.resource_arguments_shortened
         try:
             # Bound before a view is resumed, which reads the marks of what it hides.
             with superseding(messages, self._supersede_key):
                 return await self._compact_before(messages, options=options)
         finally:
-            self._log_merge_events("Compaction pass", mode=self._pass_mode)
+            self._log_merge_events(
+                "Compaction pass",
+                mode=self._pass_mode,
+                resource_edits=(
+                    self.resource_results_shortened - results,
+                    self.resource_arguments_shortened - arguments,
+                ),
+            )
 
     async def _compact_before(self, messages: list[Message], *, options: Mapping[str, Any]) -> bool:
         saved_view, self._saved_view = self._saved_view, None
@@ -3260,6 +3278,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._settled = False
         token = self._request_budget.set(budget)
         steady = carried.settled_tools if resumed is not None and carried is not None else None
+        self._pass_handed = handed
         try:
             if (
                 messages
@@ -3291,6 +3310,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 log_view_release(ViewReleaseReason.PASS_FAILED)
             raise
         finally:
+            self._pass_handed = None
             self._request_budget.reset(token)
         if changed or resumed is not None:
             carried = await self._carry(handed, messages, continuing=continuing, resumed=resumed)
@@ -3575,7 +3595,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # Over budget under "shed", the overflow policy is about to edit this prefix anyway, so
         # the stale copies go first and losslessly, as the record edits' guard yields there.
         yielding = entry_tokens > self._budget and self.overflow_policy == "shed"
-        if not stage.apply(messages, across_reasoning=yielding):
+        # Its edits follow the handing, and are told from a host's by the list as handed.
+        handed = self._pass_handed
+        edited = stage.apply(
+            messages,
+            across_reasoning=yielding,
+            before_edit=None if handed is None else handed.editing,
+        )
+        if handed is not None:
+            handed.edited()
+        if not edited:
             return False, entry_tokens
         annotate_message_groups(messages)
         annotate_token_counts(messages, tokenizer=self.tokenizer, force_retokenize=True)
