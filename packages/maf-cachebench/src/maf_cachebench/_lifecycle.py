@@ -127,9 +127,6 @@ class SessionExperiment:
             max_cached_sessions=1,
             view_store=self.view_store,
             view_agent="cachebench",
-            saved_view_key="cachebench_saved_view"
-            if self.options.view_mode == "saved" and self.session_build is not None
-            else None,
         )
 
     def release_session(self) -> None:

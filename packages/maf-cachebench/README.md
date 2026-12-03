@@ -82,7 +82,7 @@ cachebench_live foundry:gpt-5.6-luna --dry-run \
 | Summary prompts | `--user-summary-prompt`, `--user-fold-prompt`, `--record-merge-prompt` |
 | Composed overflow | `--overflow-policy shed\|raise`, `--estimate-margin` |
 | Request lifecycle | `--session-mode memory\|roundtrip\|restart`, `--history-mode incremental\|replay`, `--stream` |
-| Composed views | `--view-mode default\|carried\|saved\|persisted`, `--log-compaction` |
+| Composed views | `--view-mode default\|carried\|persisted`, `--log-compaction` |
 | Record merge and rewrite limits | `--record-merge-max-records` (at least two), `--record-request-input-tokens` (positive) |
 | Superseded resources | `--resource-tools none\|maf_file_access` on the composed row; see [Superseded files](#superseded-files) |
 | Simulated storage | `--persistence-scenario none\|fenced\|stale\|branch\|migrate\|invalid_migration\|after_save\|save_failure\|after_save_failure` |

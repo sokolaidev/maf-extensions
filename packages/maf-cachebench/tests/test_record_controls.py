@@ -24,7 +24,7 @@ from maf_cachebench import (
     build_strategy,
     run_live,
 )
-from maf_cachebench._configuration import compaction_options
+from maf_cachebench._configuration import compaction_options, validate_session_support
 from maf_cachebench._lifecycle import SessionExperiment
 from maf_cachebench._live_cli import _strategy_options, _strategy_settings, build_parser
 from maf_cachebench._merge_evidence import MergeEvidence
@@ -91,7 +91,7 @@ def test_record_controls_reach_cli_strategy_and_saved_identity(share, seconds):
         "record_merge_split_depth": 0,
         "rewrite_gain_fraction": 0.0,
         "background_record_merges": False,
-        "view_mode": "saved",
+        "view_mode": "carried",
         "record_merge_max_records": None,
         "record_request_input_tokens": None,
         "record_merge_diagnostics": True,
@@ -133,6 +133,21 @@ def test_older_record_controls_remain_absent_on_roundtrip():
     assert "pending_record_share" in restored.unrecorded_compaction_fields
     assert "resource_tools" in restored.unrecorded_compaction_fields
     assert SCHEMA_VERSION == 29
+
+
+def test_a_record_of_the_retired_saved_view_mode_still_loads_but_cannot_run():
+    args = build_parser().parse_args(["azure"])
+    options = _strategy_options(args, CharacterEstimatorTokenizer(), summarizer=None)
+    data = _strategy_settings(args, options, summarizer=None).to_dict()
+    data["compaction"]["view_mode"] = "saved"
+    restored = _settings_from_dict(data)
+    assert restored.to_dict() == data
+    assert restored.compaction is not None
+    assert restored.compaction.view_mode == "saved"
+    with pytest.raises(ValueError, match="older records"):
+        validate_session_support(restored.compaction, has_recall=False)
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["azure", "--view-mode", "saved"])
 
 
 def test_worker_acceptance_does_not_qualify_and_observed_fingerprints_stay_private():

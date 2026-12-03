@@ -403,7 +403,7 @@ async def test_run_live_exposes_modes_and_reproduces_costs(mode, strategy, backg
 
 
 @pytest.mark.parametrize("kind", ["plain", "harness"])
-@pytest.mark.parametrize("view_mode", ["carried", "saved", "persisted"])
+@pytest.mark.parametrize("view_mode", ["carried", "persisted"])
 async def test_composed_view_modes_reach_repeated_probes(caplog, kind, view_mode):
     options = StrategyOptions(
         tokenizer=CharacterEstimatorTokenizer(),
@@ -435,9 +435,8 @@ async def test_composed_view_modes_reach_repeated_probes(caplog, kind, view_mode
     diagnostics = outcome.compaction_diagnostics
     assert diagnostics["view_mode"] == view_mode
     assert diagnostics["background_record_merges"] is False
-    if view_mode in {"saved", "persisted"}:
-        assert f"mode={view_mode} view restored" in caplog.text
     if view_mode == "persisted":
+        assert "mode=persisted view restored" in caplog.text
         assert all(diagnostics["view_store"]["writes"][part] > 0 for part in ("earlier", "current"))
     else:
         assert "view_store" not in diagnostics
