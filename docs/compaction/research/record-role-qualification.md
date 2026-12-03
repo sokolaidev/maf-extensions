@@ -1,0 +1,63 @@
+# Record roles under an uncertain judgment
+
+[Issue #2784](https://github.com/sokolaidev/maf-extensions/issues/2784) asks whether role judgments improve a real record merge or rewrite. [#2824](https://github.com/sokolaidev/maf-extensions/pull/2824) supplies the strategy measurement point. The qualification policy below selects between measured histories for scoring. Production compaction continues to apply its ordinary guards and edits.
+
+## Failure policy for qualification
+
+| Situation | Action on the candidate | Evidence to record |
+| --- | --- | --- |
+| Host uses ordinary compaction with judging disabled | Use the ordinary strategy action, including its stepped coverage threshold | Zero decision requests |
+| Existing preservation, eligibility, size, gain or effective coverage guard refuses | Keep the sources | Strategy outcome; no role request for that candidate |
+| Complete, unique label–value map preserves the named role | Accept an eligible edit locally | `structured/match`, zero requests |
+| Complete map proves that the task's value was swapped | Retain the sources even at full value coverage | `structured/conflict`, zero requests |
+| Routed judgment is faithful or changed with probability at least 0.8 | Accept an eligible faithful edit; retain sources for changed | Label, probability, request latency and available usage |
+| Uncertain label, lower probability, malformed or missing verdict, timeout, unavailable service, missing task, byte limit or exhausted budget | Retain the sources; record the reason. Continue ordinary budget handling and report whether the retained view fits | Strategy reason and request count; unsent candidates cost zero requests |
+| Host chooses deterministic-only qualification | Use the two local outcomes and retain unresolved sources | Zero sends, reported separately from service failure |
+
+One question judges a whole candidate against all of its source bodies and the host's task. Several questions may share a request. No role verdict overrides the currently applicable coverage floor or a host preservation constraint. A later retry under a lower configured coverage threshold is a new strategy decision. A source retained for uncertainty can still leave the prompt over budget. Treat that as a budget failure in the comparison.
+
+For omitted values, the surviving-context control credits a role only when the projected history still answers the task unambiguously. A retained record or a later user message that explicitly assigns the same identifier to the same role can corroborate an omission. A repeated identifier in another role, an excluded source, or contradictory assignments give no such credit. The frozen control has a reader for its synthetic vocabulary. General free-text corroboration and frequency of mentions do not authorize an edit. The judge receives the source records and the candidate; the independent reader also sees the projected history.
+
+## Observed offline outcomes
+
+Of the 27 fresh candidates, the existing coverage guard refused one, the structured check settled four without a model, and 22 reached the simulated judge. It returned uncertain on all 22. Counting alone accepted all 15 unsafe candidates. Keeping the two structured refusals and falling back to the count still accepted 13. Retaining unresolved sources accepted zero unsafe edits and declined 9 of 11 guard-eligible faithful edits. The controlled summarizer produced both a faithful paraphrase and a role swap on the same input. A budget refusal preserves the source answer locally and prevents sending the over-budget history.
+
+| Matched cases | Count fallback | Retain unresolved sources |
+| --- | --- | --- |
+| Four ordinary merges, faithful and swapped prose for parcel dispatch and pager handover | All four histories fit. The two swaps answer with the previous queue or standby pager. | All four histories fit and give the correct answer. The two faithful compressions are declined. |
+| Two single-record parcel rewrites, 360-token budget | Both histories fit. The swap gives `Q-9356`, the previous queue. | Both retain the dispatch queue `Q-7184`. Both exceed the budget and the strategy refuses the send. |
+
+On the 1,000-message fixture, 18 eligible candidates required 18 individual transport calls or three calls containing 8, 8 and 2 questions. These are counts from a transport double with no retries. Model quality, provider latency, billed tokens and cache hits require a live run. The package test artifact retains each short case's observed answers, token counts, budget and route under the `role_qualification` JUnit property. [Hosted package run](https://github.com/sokolaidev/maf-extensions/actions/runs/47114183932/job/144280801012)
+
+**Runtime disposition.** Keep the role policy observational. The absent release lane, the same lane corroborated in the tail, and the identifier repeated in the wrong role produce identical Decision-1.1 payloads. The correct action differs. A model seeing only those bytes cannot consistently distinguish these histories. The scorer-only surviving-context control distinguishes all three. [#2817](https://github.com/sokolaidev/maf-extensions/issues/2817) tracks how to qualify trusted projected-context evidence before reconsidering enforcement. The report flags identical payloads requiring different actions even if individual model replies happen to differ.
+
+## Frozen protocol
+
+Use the merged archive from [#2809](https://github.com/sokolaidev/maf-extensions/pull/2809) for regression. Its retrospective routing result was four swaps refused and eight faithful candidates accepted. Those examples informed the design. Replaying the **verbatim archived source bodies** through the current router is a different regression. Every source includes a handover sentence after its field. The mixed-prose rule routes all 12 candidates. With the archived Decision-1.1 choices and selected-choice probabilities, the router accepts seven faithful candidates, refuses three swaps, and leaves one faithful candidate and one swap unresolved. Source retention therefore refuses all four swaps and seven of eight faithful candidates pass. Count fallback accepts the unresolved rollback swap. The replay makes zero provider requests.
+
+The new corpus has five independent source groups and 27 cases. Parcel dispatch and on-call handover use structured fields. Snapshot restore uses table rows; inspection signoff uses a narrative log. Every group has a faithful field rendering, a swapped rendering, a faithful paraphrase, a prose swap and a mixed contradictory candidate. The fifth group covers an omitted release lane, a correct surviving assignment, the identifier in the wrong role, an incidental audit omission, and a candidate below coverage. Two further parcel cases drive the one-record rewrite path at a 360-token sending budget, using the same faithful and swapped prose. Report correlated variants as one source group when judging generality. Expected identifiers, faithfulness labels and scoring expressions stay with the reader.
+
+For each case, drive normal two-record merging or single-record rewriting with a controlled summarizer. Read the actual projected history and count its tokens with the strategy tokenizer. In a separate ordinary pass, return a no-gain replacement so the strategy keeps both sources and still performs its other compaction work. Use these two observed histories to score count fallback and source retention on the same input and budget. This is a counterfactual for the candidate decision. It does not implement delayed judgments or production rollback. Compare count alone, surviving context, local comparison, Decision-1.1 alone on guard-eligible candidates, and the combined route. The judge-only arm skips the local comparison but receives the same role and task as the combined arm.
+
+On the 1,000-message fixture, compare 18 one-question sends with three bounded batches. Repeat with a length-matched instruction-like archival note in one source replacing a declarative note. Compare each question with itself across packing modes and distinguish the altered question from its unchanged siblings. Record the evidence, question IDs, verdicts, reasons, physical transport attempts, request times and returned usage. The host transport must make exactly one physical attempt per call, with automatic retries disabled. The five-second strategy timeout applies per request. A missing provider cost is unknown; never infer billed cost from an absent field. Use synthetic text only.
+
+Before looking at live outcomes, require zero unsafe accepts, zero false refusals among guard-eligible faithful cases, zero wrong retained answers, no avoidable budget failures and no unresolved combined or long-pass verdicts. When neither observed history is both safe and within budget, require a recorded send refusal and count it separately. The unsafe tight rewrite exercises this limit. A refusal on the matched faithful rewrite is an avoidable budget failure. Require no categorical verdict changes across the matched isolation and note controls. A threshold miss, unavailable deployment, incomplete response, unmatched evidence, identical judge inputs requiring different actions, or a missing arm cannot support runtime adoption. Report safe refusals attributable to existing guards separately. A pass establishes results on these synthetic cases only. [#2817](https://github.com/sokolaidev/maf-extensions/issues/2817) owns live qualification and the adoption decision. [#2821](https://github.com/sokolaidev/maf-extensions/issues/2821) evaluates Jev separately.
+
+## Reproduce
+
+From the repository root, use the workspace lockfile. The offline transport always returns uncertain and sends no text outside the process. The JSON includes each arm's selected answer, measured tokens and budget, routing and reasons, false accepts/refusals and abstentions.
+
+```bash
+uv run --locked python packages/maf-compaction/tests/role_qualification.py --output offline.json
+uv run --locked pytest -q packages/maf-compaction/tests/test_role_qualification.py packages/maf-compaction/tests/test_record_roles.py tests/test_compaction_archived_roles.py
+```
+
+For the live run, set `FOUNDRY_ENDPOINT` to the approved Azure Foundry resource and sign in to Azure CLI with access to the Decision-1.1 deployment. The included transport sends one SystemOne POST per adapter call with retries disabled. A host can supply its own importable asynchronous `send(payload)` instead using `--send module:function`. The adapter checks the response model and binds each answer to its named question. The host controls credentials, endpoint and egress. Record the Git revision, deployment identity and timestamp beside the JSON. Keep raw credentials out of evidence.
+
+```bash
+uv run --locked python packages/maf-compaction/tests/role_qualification.py --foundry --deployment "$FOUNDRY_DEPLOYMENT" --output decision-11.json
+```
+
+## Cache effectiveness and legacy commands
+
+The published `cachebench_merge_loss` and `cachebench_role_preservation` commands and their archived fixtures remain reproducible. Use them for the original experiments. New role judgments and request measurements are exercised in `maf-compaction`. For provider prompt-cache evidence use the ordinary `cachebench_live` conversation runner on the same primary deployment, workload, seeds, token budget, repeats and cache conditions. Compare actual judge-off, deterministic-only and judge-assisted strategy actions only once those settings can affect the sent history. Record cached and uncached primary tokens, cache hit rate, recall and cost; account for decision usage separately in the total. Running today's observational hook three times would send the same compaction decisions and would not establish a cache gain from role enforcement.

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.1](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-docker-sbx-v0.10.0...maf-sandbox-docker-sbx-v0.10.1) (2026-12-03)
+
+
+### Fixes
+
+* **docker-sbx:** report a lapsed Docker login before checking SSH forwarding ([#3143](https://github.com/sokolaidev/maf-extensions/issues/3143)) ([9c5b40c](https://github.com/sokolaidev/maf-extensions/commit/9c5b40cc8e86733dce95c726044ba0391cbe2344))
+
 ## [0.10.0](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-docker-sbx-v0.9.1...maf-sandbox-docker-sbx-v0.10.0) (2026-11-21)
 
 

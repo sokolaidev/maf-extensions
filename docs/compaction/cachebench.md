@@ -26,6 +26,8 @@ That puts five executables on the path. Note the **underscores** — `pyproject.
 | `cachebench_recall` | what each strategy destroys, on one planted conversation |
 | `cachebench_summary` | cost and correctness together on one conversation, with a recommendation |
 
+The historical `cachebench_merge_loss` and `cachebench_role_preservation` commands replay their original synthetic fixtures. For new strategy-level measurements and the frozen Decision-1.1 protocol, see [record-role qualification](research/record-role-qualification.md).
+
 Everything below covers the first two. The advisor, recall and summary commands accept only strategies that need neither a summarizer nor live-agent recall middleware; their `--help` lists those choices. Use `cachebench_live` for the full strategy set. Replay excludes the three strategies requiring live record or user-summary middleware. Its `summarization` and `token_budget_summarize` strategies require `--summarizer-provider` and cannot run under `--dry-run`, which makes no provider calls. The advisor resolves prices before measurement, including catalogue lookup for the resolved OpenRouter model.
 
 ## Credentials and provider selection
