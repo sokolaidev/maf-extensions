@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from role_qualification import _conflicting_inputs, compare, long_pass
+from role_qualification import _conflicting_inputs, _summaries, compare, long_pass
 from role_qualification_cases import cases, read_answer
 
 pytestmark = pytest.mark.anyio
@@ -44,6 +44,9 @@ async def test_uncertainty_policy_on_the_projected_history(case, record_property
     if case.rewrite:
         assert row["operation"] == "rewrite" and row["reason"] == "uncertain"
         assert result["ordinary"]["fits"] and retained["send_refused"] and not retained["fits"]
+        totals = _summaries([result])["combined"]
+        assert totals["avoidable_budget_failures"] == int(case.faithful)
+        assert totals["required_send_refusals"] == int(not case.faithful)
     if case.variant in ("same-role-witness", "target-absent", "wrong-role-witness"):
         assert count["accepted"]
         assert result["surviving_context"]["accepted"] == (case.variant == "same-role-witness")
@@ -53,15 +56,8 @@ async def test_uncertainty_policy_on_the_projected_history(case, record_property
 
 
 async def test_identical_judge_payloads_need_different_actions_with_surviving_context():
-    async def unavailable(_):
-        return {}
-
     selected = {"same-role-witness", "target-absent", "wrong-role-witness"}
-    rows = [
-        await compare(case, unavailable, "test-deployment")
-        for case in cases()
-        if case.variant in selected
-    ]
+    rows = [await compare(case) for case in cases() if case.variant in selected]
     [conflict] = _conflicting_inputs(rows)
     assert {(variant, faithful) for _, variant, faithful in conflict} == {
         ("same-role-witness", True),

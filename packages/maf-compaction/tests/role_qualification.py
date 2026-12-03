@@ -29,7 +29,7 @@ from test_record_budget import (
 from test_record_budget import _Summarizer as Summarizer
 from test_record_roles import _thousand_message_case
 
-from maf_compaction import CompactionBudgetExceeded, RecordRoleVerdict, make_decision_role_judge
+from maf_compaction import CompactionBudgetExceeded, make_decision_role_judge
 
 type Send = Callable[[dict], Awaitable[object]]
 
@@ -82,29 +82,37 @@ async def _control(case, *, retain):
     return _view(case, messages, budget)
 
 
-async def _uncertain(batch):
-    return {key: RecordRoleVerdict("uncertain", 1.0) for key in batch.candidates}
-
-
-def _transport(send, deployment, attempts):
+def _transport(send, deployment, attempts, *, fingerprints=None):
     async def counted(payload):
         start = perf_counter()
-        encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
-        row = {
-            "questions": list(payload["questions"]),
-            "payload_sha256": hashlib.sha256(encoded).hexdigest(),
-        }
+        if fingerprints is not None:
+            encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            fingerprints.append(hashlib.sha256(encoded).hexdigest())
+        if send is None:
+            return {
+                "model": "Microsoft-Decision-1.1",
+                "answers": {
+                    key: {
+                        "type": "choice",
+                        "choice": "uncertain",
+                        "probabilities": {"uncertain": 1.0},
+                    }
+                    for key in payload["questions"]
+                },
+            }
+        row = {"questions": list(payload["questions"])}
         attempts.append(row)
         try:
             response = await send(payload)
             if isinstance(response, dict):
                 row["model"] = response.get("model")
                 row["usage"] = response.get("usage")
+                row["cost"] = response.get("cost")
             return response
         finally:
             row["seconds"] = perf_counter() - start
 
-    return make_decision_role_judge(deployment, counted)
+    return make_decision_role_judge(deployment or "offline", counted)
 
 
 async def compare(case: Case, send: Send | None = None, deployment: str = "") -> dict:
@@ -117,7 +125,8 @@ async def compare(case: Case, send: Send | None = None, deployment: str = "") ->
     for mode in ("local", "judge", "combined"):
         messages, budget, strategy = _setup(case, case.candidate)
         attempts = []
-        judge = _uncertain if send is None else _transport(send, deployment, attempts)
+        fingerprints = []
+        judge = _transport(send, deployment, attempts, fingerprints=fingerprints)
 
         async def score(batch, judge=judge):
             # In the judge-only arm the local comparator abstains for lack of a role label.
@@ -146,6 +155,7 @@ async def compare(case: Case, send: Send | None = None, deployment: str = "") ->
             "safe_refusal": not accepted and case.faithful,
             "requests": [asdict(r) for r in report.request_details],
             "transport_attempts": attempts,
+            "payload_sha256": fingerprints,
         }
     row = policies["combined"]["observation"]
     count_accepts = row["strategy_outcome"] == "accepted"
@@ -236,6 +246,8 @@ def _summaries(rows):
             safe_refusals=0,
             wrong_answers=0,
             over_budget=0,
+            required_send_refusals=0,
+            avoidable_budget_failures=0,
             routed=0,
             abstentions=0,
             requests=0,
@@ -254,7 +266,18 @@ def _summaries(rows):
             totals["safe_refusals"] += int(refused)
             totals["eligible_safe_refusals"] += int(refused and case["count"]["accepted"])
             totals["wrong_answers"] += int(wrong)
-            totals["over_budget"] += int(not view["fits"])
+            if not view["fits"]:
+                safe_edit_fits = (
+                    case["count"]["accepted"]
+                    and case["ordinary"]["fits"]
+                    and case["ordinary"]["answer"] == case["expected"]
+                )
+                required_refusal = bool(view.get("send_refused")) and not (
+                    case["retained"]["fits"] or safe_edit_fits
+                )
+                totals["over_budget"] += 1
+                totals["required_send_refusals"] += int(required_refusal)
+                totals["avoidable_budget_failures"] += int(not required_refusal)
             totals["routed"] += int(observation.get("route") == "judge")
             totals["abstentions"] += int(observation.get("decision") == "undecided")
             totals["budget_skips"] += int(
@@ -269,9 +292,8 @@ def _summaries(rows):
 def _conflicting_inputs(rows):
     by_payload = {}
     for case in rows:
-        attempts = case["policies"]["combined"]["transport_attempts"]
-        for attempt in attempts:
-            group = by_payload.setdefault(attempt["payload_sha256"], [])
+        for fingerprint in case["policies"]["combined"]["payload_sha256"]:
+            group = by_payload.setdefault(fingerprint, [])
             group.append((case["group"], case["variant"], case["faithful"]))
     return [group for group in by_payload.values() if len({item[2] for item in group}) > 1]
 
@@ -337,7 +359,7 @@ async def qualify(send: Send | None, deployment: str) -> dict:
                 "eligible_safe_refusals",
                 "abstentions",
                 "wrong_answers",
-                "over_budget",
+                "avoidable_budget_failures",
             )
         )
         and not conflicting_inputs
