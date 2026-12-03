@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.24.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.23.1...maf-compaction-v0.24.0) (2026-12-03)
+
+
+### Features
+
+* **compaction:** let the stored-history pass cut its view at what the host handed the turn ([#3127](https://github.com/sokolaidev/maf-extensions/issues/3127)) ([6a862a6](https://github.com/sokolaidev/maf-extensions/commit/6a862a6a5168b6664f6b20027a7929fe33c94af8))
+* **compaction:** measure record role preservation with bounded decision requests ([#2824](https://github.com/sokolaidev/maf-extensions/issues/2824)) ([9009856](https://github.com/sokolaidev/maf-extensions/commit/90098568a91606e097447c7f996e3f7fc2df62fd))
+* **compaction:** never form a record merge batch across the turn boundary ([#3109](https://github.com/sokolaidev/maf-extensions/issues/3109)) ([2fe73b2](https://github.com/sokolaidev/maf-extensions/commit/2fe73b2b3148bb2c86648852d10880ce5bf2099f))
+* **compaction:** shorten superseded resource reads and write arguments, driven by host-supplied tool specs ([#3037](https://github.com/sokolaidev/maf-extensions/issues/3037)) ([99d9472](https://github.com/sokolaidev/maf-extensions/commit/99d9472ca035b246754f2ee5e80929f7a4ddc95b))
+
+
+### Fixes
+
+* **compaction:** keep a sound carried view when a new message was numbered with a positional id the view holds ([#3121](https://github.com/sokolaidev/maf-extensions/issues/3121)) ([f59917a](https://github.com/sokolaidev/maf-extensions/commit/f59917aaf14cf301abe7e0ae4d6976c08dfc9e8d))
+* **compaction:** write the persisted view when a pass rewrites the run's own records ([#3120](https://github.com/sokolaidev/maf-extensions/issues/3120)) ([3d47be5](https://github.com/sokolaidev/maf-extensions/commit/3d47be528af498591a3898d6b615ee4b873389d2))
+
 ## [0.23.1](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.23.0...maf-compaction-v0.23.1) (2026-12-02)
 
 
