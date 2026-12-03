@@ -294,6 +294,11 @@ class PersistedViewPart:
         return None
 
 
+def starts_turn(message: Message) -> bool:
+    """Whether a turn starts at ``message``: a user message."""
+    return message.role == _USER_ROLE
+
+
 def turn_boundary(messages: list[Message]) -> int:
     """Index of the message the current turn starts at: the last user message, or 0.
 
@@ -302,7 +307,7 @@ def turn_boundary(messages: list[Message]) -> int:
     copies of inserted messages, which are not sources, and its indexes can differ.
     """
     for index in range(len(messages) - 1, -1, -1):
-        if messages[index].role == _USER_ROLE:
+        if starts_turn(messages[index]):
             return index
     return 0
 

@@ -23,6 +23,7 @@ from agent_framework._compaction import (
 
 from ._artifacts import is_marker, is_user_summary
 from ._media import MESSAGE_COUNTED, annotate_token_counts, structural_counter
+from ._persisted_view import starts_turn
 from ._record_replay import source_lineage, window_message_key
 from ._shed import durable_message_id
 from ._toolsummary import (
@@ -48,6 +49,37 @@ def has_records(messages: list[Message]) -> bool:
 
 #: The annotation keys that link a note or a summary to what it stands for.
 _SOURCE_LINK_KEYS: Final = (SUMMARY_OF_MESSAGE_IDS_KEY, SUMMARY_OF_GROUP_IDS_KEY)
+
+
+#: Marks the projected gap that holds the message the current turn starts at (#3102): the
+#: records after it are the current turn's, and no merge batch crosses it.
+TURN_START_KEY: Final[str] = "_maf_compaction_turn_start"
+
+
+def turn_start(messages: list[Message]) -> int | None:
+    """Index of the message the current turn starts at, or None when no turn has started.
+
+    The last user message the host handed: a user summary is a pass's own insert, which the
+    persisted view does not cut at and a projected gap leaves out. In a background projection,
+    which keeps no user messages, the gap marked as holding that message.
+    """
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if message.additional_properties.get(TURN_START_KEY) or (
+            starts_turn(message) and not is_user_summary(message)
+        ):
+            return index
+    return None
+
+
+def earlier_turn_records(messages: list[Message], groups: list[dict[str, Any]]) -> int:
+    """How many of ``groups``, in order, end before the current turn starts (#3102).
+
+    A merge batch stays on one side of :func:`turn_start`, so a merged record belongs to one
+    part of the persisted view. Zero when the turn starts before every record, or none has.
+    """
+    start = turn_start(messages)
+    return 0 if start is None else sum(int(group["end_index"]) < start for group in groups)
 
 
 def _left_out_of_gaps(message: Message) -> bool:
@@ -169,8 +201,12 @@ class BackgroundRecords:
         end = len(history)
         # The tokens of a gap holding only notes: no gap is left for them, but they are sent.
         carried = 0
+        # Where the current turn starts, kept on the gap holding it (TURN_START_KEY). That
+        # message is never left out of its gap (:func:`turn_start`), so the gap always stands.
+        boundary = turn_start(history)
         for group in reversed(groups):
             last = int(group["end_index"])
+            turn_starts = boundary is not None and last < boundary < end
             gap = hashlib.sha256()
             tokens = 0
             # A shed's note is not part of the gap, as it is not part of a batch's key: the list
@@ -187,7 +223,10 @@ class BackgroundRecords:
                     gap.update(bytes.fromhex(window_message_key(message, users=True)))
                 include_reasoning(message)
             if hashed:
-                messages.append(Message("system", [], message_id="gap-" + gap.hexdigest()))
+                marker = Message("system", [], message_id="gap-" + gap.hexdigest())
+                if turn_starts:
+                    marker.additional_properties[TURN_START_KEY] = True
+                messages.append(marker)
                 weights.append(tokens)
             else:
                 carried += tokens
