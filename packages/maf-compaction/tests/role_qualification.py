@@ -5,11 +5,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, replace
+from datetime import UTC, datetime
 from importlib import import_module
 from pathlib import Path
 from time import perf_counter
+from urllib.parse import urlsplit
 
 from agent_framework import Message
 from role_qualification_cases import Case, cases, read_answer
@@ -288,6 +291,7 @@ def _batch_comparison(runs):
 
 async def qualify(send: Send | None, deployment: str) -> dict:
     """Run all frozen cases; the offline judge always abstains and makes no network requests."""
+    started = datetime.now(UTC).isoformat()
     rows = [await compare(case, send, deployment) for case in cases()]
     long = []
     if send is not None:
@@ -324,6 +328,8 @@ async def qualify(send: Send | None, deployment: str) -> dict:
     )
     return {
         "protocol": "record-role-qualification-v1",
+        "started_utc": started,
+        "finished_utc": datetime.now(UTC).isoformat(),
         "deployment": deployment or None,
         "mode": "live" if send else "offline-uncertain",
         "cases": rows,
@@ -334,23 +340,56 @@ async def qualify(send: Send | None, deployment: str) -> dict:
     }
 
 
+async def _foundry(deployment: str) -> dict:
+    import httpx
+    from azure.identity import AzureCliCredential
+
+    endpoint = urlsplit(os.environ["FOUNDRY_ENDPOINT"])
+    host = endpoint.hostname or ""
+    if endpoint.scheme != "https" or not host.endswith(
+        (".services.ai.azure.com", ".cognitiveservices.azure.com")
+    ):
+        raise ValueError("FOUNDRY_ENDPOINT must name an Azure Foundry resource over HTTPS")
+    url = f"https://{host}/providers/microsoft/v1/systemone"
+    with AzureCliCredential() as credential:
+        token = credential.get_token("https://cognitiveservices.azure.com/.default").token
+    async with httpx.AsyncClient(headers={"Authorization": f"Bearer {token}"}) as client:
+
+        async def send(payload):
+            response = await client.post(url, json=payload)
+            response.raise_for_status()
+            return response.json()
+
+        return await qualify(send, deployment)
+
+
 def main() -> None:
     """Write a synthetic-only report using an optional host-owned Decision-1.1 transport."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--send", help="host async send(payload) as module:function; one attempt")
+    transport = parser.add_mutually_exclusive_group()
+    transport.add_argument(
+        "--foundry", action="store_true", help="use FOUNDRY_ENDPOINT and Azure CLI"
+    )
+    transport.add_argument(
+        "--send", help="host async send(payload) as module:function; one attempt"
+    )
     parser.add_argument("--deployment", help="host's Microsoft-Decision-1.1 deployment")
     args = parser.parse_args()
-    if bool(args.send) != bool(args.deployment):
-        parser.error("--send and --deployment must be supplied together")
+    if bool(args.foundry or args.send) != bool(args.deployment):
+        parser.error("live transport and --deployment must be supplied together")
+    if args.output.exists():
+        parser.error("choose a new output file for each run")
     send = None
     if args.send:
         module, separator, name = args.send.partition(":")
         if not separator:
             parser.error("--send must have the form module:function")
         send = getattr(import_module(module), name)
-    result = asyncio.run(qualify(send, args.deployment or ""))
-    args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    run = _foundry(args.deployment) if args.foundry else qualify(send, args.deployment or "")
+    result = asyncio.run(run)
+    with args.output.open("x", encoding="utf-8") as stream:
+        print(json.dumps(result, indent=2, allow_nan=False), file=stream)
 
 
 if __name__ == "__main__":

@@ -20,7 +20,7 @@ For omitted values, the surviving-context control credits a role only when the p
 
 ## Frozen protocol
 
-Use the merged archive from [#2809](https://github.com/sokolaidev/maf-extensions/pull/2809) for regression. Its retrospective routing result was four swaps refused and eight faithful candidates accepted. Those examples informed the design. Keep all fresh results separate.
+Use the merged archive from [#2809](https://github.com/sokolaidev/maf-extensions/pull/2809) for regression. Its retrospective routing result was four swaps refused and eight faithful candidates accepted. Those examples informed the design. Replaying the **verbatim archived source bodies** through the current router is a different regression. Every source includes a handover sentence after its field. The mixed-prose rule routes all 12 candidates. With the archived Decision-1.1 choices and selected-choice probabilities, the router accepts seven faithful candidates, refuses three swaps, and leaves one faithful candidate and one swap unresolved. Source retention therefore refuses all four swaps and seven of eight faithful candidates pass. Count fallback accepts the unresolved rollback swap. The replay makes zero provider requests.
 
 The new corpus has five independent source groups and 27 cases. Parcel dispatch and on-call handover use structured fields. Snapshot restore uses table rows; inspection signoff uses a narrative log. Every group has a faithful field rendering, a swapped rendering, a faithful paraphrase, a prose swap and a mixed contradictory candidate. The fifth group covers an omitted release lane, a correct surviving assignment, the identifier in the wrong role, an incidental audit omission, and a candidate below coverage. Two further parcel cases drive the one-record rewrite path at a 360-token sending budget, using the same faithful and swapped prose. Report correlated variants as one source group when judging generality. Expected identifiers, faithfulness labels and scoring expressions stay with the reader.
 
@@ -36,13 +36,13 @@ From the repository root, use the workspace lockfile. The offline transport alwa
 
 ```bash
 uv run --locked python packages/maf-compaction/tests/role_qualification.py --output offline.json
-uv run --locked pytest -q packages/maf-compaction/tests/test_role_qualification.py packages/maf-compaction/tests/test_record_roles.py
+uv run --locked pytest -q packages/maf-compaction/tests/test_role_qualification.py packages/maf-compaction/tests/test_record_roles.py tests/test_compaction_archived_roles.py
 ```
 
-For the live run, provide an authenticated host module exposing an asynchronous `send(payload)` for the Microsoft-Decision-1.1 SystemOne deployment. Make the module importable in the workspace environment. The adapter checks the response model and binds each answer to its named question. The host controls credentials, endpoint and egress. Record the Git revision, deployment identity and timestamp beside the JSON. Keep raw credentials out of evidence.
+For the live run, set `FOUNDRY_ENDPOINT` to the approved Azure Foundry resource and sign in to Azure CLI with access to the Decision-1.1 deployment. The included transport sends one SystemOne POST per adapter call with retries disabled. A host can supply its own importable asynchronous `send(payload)` instead using `--send module:function`. The adapter checks the response model and binds each answer to its named question. The host controls credentials, endpoint and egress. Record the Git revision, deployment identity and timestamp beside the JSON. Keep raw credentials out of evidence.
 
 ```bash
-uv run --locked python packages/maf-compaction/tests/role_qualification.py --send my_host:send --deployment my-decision-11 --output decision-11.json
+uv run --locked python packages/maf-compaction/tests/role_qualification.py --foundry --deployment "$FOUNDRY_DEPLOYMENT" --output decision-11.json
 ```
 
 ## Cache effectiveness and legacy commands
