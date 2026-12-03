@@ -13,6 +13,7 @@ from test_persisted_view_passes import _LOGGER, _modes, _pass
 from test_superseded import (
     BODY,
     CEILING,
+    READ,
     TOKENIZER,
     WRITE,
     _exchange,
@@ -209,3 +210,136 @@ async def test_a_stored_history_pass_whose_stage_edited_leaves_a_view_to_persist
     assert changed and carried and strategy.resource_results_shortened
     assert _stale(messages, "r1", by="w1")
     assert not isinstance(_parts(strategy), ViewWriteSkip)
+
+
+def _two_reads_then_a_write() -> list[Message]:
+    """Reads of a.txt and b.txt answered in one tool message, then a write of a.txt."""
+    issued = Message(
+        role="assistant",
+        contents=[
+            Content.from_function_call(call_id=call_id, name=READ, arguments={"file_name": name})
+            for call_id, name in (("r1", "a.txt"), ("r2", "b.txt"))
+        ],
+        message_id="reads",
+    )
+    answered = Message(
+        role="tool",
+        contents=[
+            Content.from_function_result(call_id=call_id, result=_LARGE) for call_id in ("r1", "r2")
+        ],
+        message_id="results",
+    )
+    return [
+        Message(role="system", contents=["You edit files."], message_id="sys"),
+        Message(role="user", contents=["Edit both files."], message_id="u0"),
+        issued,
+        answered,
+        *_write("w1"),
+    ]
+
+
+_RESULTS = 3
+
+
+def _handed_apart(sent: list[Message]) -> list[Message]:
+    """What a call sent, as a host storing role, contents and id hands it: nothing shared."""
+    return [
+        Message(
+            role=message.role,
+            contents=copy.deepcopy(message.contents),
+            message_id=message.message_id,
+        )
+        for message in sent
+    ]
+
+
+async def _a_stand_in_kept_apart(strategy: _Strategy) -> tuple[list[Message], Message]:
+    """A call whose list keeps the last view's ``results`` message over the copy it is handed."""
+    first = _two_reads_then_a_write()
+    await strategy.compact_before(first, options={})
+    assert _stale(first, "r1", by="w1")
+    assert not isinstance(_parts(strategy), ViewWriteSkip)
+    handed = [*_handed_apart(first), *_write("w2", "b.txt")]
+    return handed, handed[_RESULTS]
+
+
+async def test_an_edit_of_a_stand_in_alone_still_leaves_a_view_to_persist() -> None:
+    strategy = _on()
+    handed, source = await _a_stand_in_kept_apart(strategy)
+    await strategy.compact_before(handed, options={})
+
+    assert strategy.pass_continued_view
+    assert handed[_RESULTS].contents is not source.contents
+    assert _stale(handed, "r2", by="w2")
+    assert _result_of([source], "r2").result == _LARGE
+    assert not isinstance(_parts(strategy), ViewWriteSkip)
+
+    await strategy.compact_before(_handed_apart(handed), options={})
+    assert strategy.pass_continued_view
+    assert not isinstance(_parts(strategy), ViewWriteSkip)
+
+
+async def test_another_process_restores_the_view_an_edited_stand_in_left(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="apart")
+    registry = _stage_registry(store)
+    first = _two_reads_then_a_write()
+    await _pass(registry, session, first)
+    await _pass(registry, session, [*_handed_apart(first), *_write("w2", "b.txt")])
+
+    def next_turn() -> list[Message]:
+        return [
+            *_two_reads_then_a_write(),
+            *_write("w2", "b.txt"),
+            Message("user", ["Next."], message_id="u1"),
+        ]
+
+    rebuilt = AgentSession(session_id="rebuilt")
+    rebuilt.state.update(copy.deepcopy(session.state))
+    expected = await _pass(_stage_registry(None), rebuilt, next_turn())
+    handed = next_turn()
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        sent = await _pass(_stage_registry(store), session, handed)
+
+    assert _modes(caplog) == ["persisted view restored"]
+    assert sent == expected
+    assert _stale(handed, "r1", by="w1")
+    assert _stale(handed, "r2", by="w2")
+
+
+@pytest.mark.parametrize("of_the_source", [False, True])
+@pytest.mark.parametrize("before_the_stage", [False, True])
+async def test_a_host_edit_beside_an_edited_stand_in_still_leaves_no_view_to_persist(
+    of_the_source: bool, before_the_stage: bool
+) -> None:
+    """The stage edits the stand-in alone, so its source and the stand-in are each held to."""
+    strategy = _on()
+    handed, source = await _a_stand_in_kept_apart(strategy)
+    stage = strategy._superseded
+    assert stage is not None
+    apply, record_phase = stage.apply, strategy.tool_results.compact_against
+
+    def host_edit(history: list[Message]) -> None:
+        stood = history[_RESULTS]
+        assert stood.contents is not source.contents
+        _retext(_result_of([source if of_the_source else stood], "r2"), "Read again.")
+
+    def edited_first(history: list[Message], **kwargs: Any) -> bool:
+        host_edit(history)
+        return apply(history, **kwargs)
+
+    async def edited_after(history: list[Message], **kwargs: Any) -> bool:
+        host_edit(history)
+        return await record_phase(history, **kwargs)
+
+    if before_the_stage:
+        stage.apply = edited_first  # type: ignore[method-assign]
+    else:
+        strategy.tool_results.compact_against = edited_after  # type: ignore[method-assign]
+    await strategy.compact_before(handed, options={})
+
+    assert strategy.pass_continued_view
+    assert _result_of(handed, "r2").result != _LARGE
+    assert _parts(strategy) is ViewWriteSkip.UNREPRESENTABLE

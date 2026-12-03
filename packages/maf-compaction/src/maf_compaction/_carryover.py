@@ -194,6 +194,9 @@ class Handed:
     #: handed. ``digests`` follows such an edit while ``forms`` keeps the message as handed, so
     #: the edit reads as a host rewrite noted before handing does, and no other edit does.
     staged: dict[int, str] = field(default_factory=dict[int, str])
+    #: By position, the digest a source was handed with, where a package edit reached only the
+    #: stand-in, whose contents the source does not share; ``digests`` then follows the stand-in.
+    _apart: dict[int, str] = field(default_factory=dict[int, str], repr=False)
     _editing: dict[int, str | None] = field(default_factory=dict[int, str | None], repr=False)
     _by_contents: dict[int, int] | None = field(default=None, repr=False)
 
@@ -220,14 +223,19 @@ class Handed:
         """The digest a persisted view records and matches for the message at ``index``."""
         return self.digests[index] if self.forms is None else self.forms[index]
 
+    def items(self, index: int) -> tuple[Content, ...]:
+        """The items a kept view holds for the message at ``index``, which ``digests`` reads."""
+        if index in self._apart:
+            return tuple(self.stood[index].contents)
+        return self.contents[index]
+
     def editing(self, message: Message) -> None:
         """Note ``message`` as it stands, before the package edits one of its items in place."""
         if self._by_contents is None:
-            # Built once the list is resumed: a pass's copies share their source's contents list.
+            # Built once the list is resumed, from what it then holds: a pass's copies share the
+            # contents list of the message they stand for, and a source set aside is not edited.
             self._by_contents = {
-                id(member.contents): index
-                for members in (self.stood, self.messages)
-                for index, member in enumerate(members)
+                id(member.contents): index for index, member in enumerate(self.stood)
             }
         index = self._by_contents.get(id(message.contents))
         if index is not None and index not in self._editing:
@@ -237,7 +245,8 @@ class Handed:
         """Take the edits made since :meth:`editing` as the package's own.
 
         Only for a message that stood as it was handed until the edit, so a change by anyone
-        else, before or after, still shows in :meth:`sources_still_match`.
+        else, before or after, still shows in :meth:`sources_still_match`. A stand-in that does
+        not share its source's contents is edited alone, and the source stays as handed.
         """
         editing, self._editing = self._editing, {}
         for index, before in editing.items():
@@ -245,7 +254,10 @@ class Handed:
                 continue
             if self.forms is None:
                 self.forms = list(self.digests)
-            after = content_digest(self.stood[index].contents)
+            used = self.stood[index]
+            if used.contents is not self.messages[index].contents:
+                self._apart.setdefault(index, before)
+            after = content_digest(used.contents)
             self.digests[index] = after
             if after is None:
                 self.staged.pop(index, None)
@@ -265,10 +277,14 @@ class Handed:
 
     def sources_still_match(self) -> bool:
         """Check the sources and their stand-ins before the completed pass releases either."""
-        for source, used, expected in zip(self.messages, self.stood, self.digests, strict=True):
+        for index, (source, used, expected) in enumerate(
+            zip(self.messages, self.stood, self.digests, strict=True)
+        ):
             if _is_transient(source):
                 continue
-            if expected is None or content_digest(source.contents) != expected:
+            if expected is None:
+                return False
+            if content_digest(source.contents) != self._apart.get(index, expected):
                 return False
             if used.contents is not source.contents and content_digest(used.contents) != expected:
                 return False
@@ -358,7 +374,7 @@ class CarriedView:
                 self.replaced[len(self.contents)] = _host_state(message)
             if index in handed.staged:
                 self.staged[len(self.contents)] = handed.staged[index]
-            self.contents.append(handed.contents[index])
+            self.contents.append(handed.items(index))
             self.digests.append(handed.digests[index])
             self.forms.append(handed.form(index))
             self.states.append(handed.states[index])
