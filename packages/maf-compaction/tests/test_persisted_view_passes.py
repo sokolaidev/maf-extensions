@@ -2248,3 +2248,60 @@ async def test_a_users_message_that_starts_with_the_summary_marker_still_starts_
     monkeypatch.setattr(_composed, "_layout_data", with_record_after_the_run)
 
     assert strategy.persisted_view_parts(handed_sources=handed) is not None
+
+
+@pytest.mark.parametrize("covers_run", [False, True])
+async def test_a_host_that_rebuilds_its_history_resumes_the_stored_passs_view_cut_at_the_handed(
+    caplog: pytest.LogCaptureFixture, covers_run: bool
+) -> None:
+    """#3075: the next turn is handed the run's messages in another form than the pass saw.
+
+    The stored-history pass decides on the run's tool result and writes the view again. A view
+    of the whole stored list holds the run's messages as that list had them, so the rebuilt
+    ones do not fit and the turn rebuilds. Cut at what the host handed the turn, the view fits,
+    the run's messages are new history after it, and the turn sends what a full rebuild sends.
+    """
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = _CountingStore()
+    session = AgentSession(session_id="rebuilding-host")
+    first = _registry(budget, [], view_store=store, stored_view_covers_run=covers_run)
+    in_run = copy.deepcopy(transcript)
+    await _run_pass(first, session, in_run)
+    pair = _call_pair("calls_run1", "{}", "af-call-1", size=20_000)
+    await _run_pass(first, session, [*in_run, *pair])
+    stored = [
+        *copy.deepcopy(transcript),
+        *copy.deepcopy(pair),
+        Message("assistant", ["Done."], message_id="answer1"),
+    ]
+    session.state["in_memory"] = {"messages": stored}
+    written = sum(store.writes.values())
+    provider = SessionCompactionProvider(first, tokenizer=TOKENIZER, before=False)
+    await provider.after_run(agent=None, session=session, context=None, state={})
+    assert sum(store.writes.values()) > written
+
+    def next_turn() -> list[Message]:
+        """As a host that rebuilds its history hands it: the run's call under its own id."""
+        return [
+            *copy.deepcopy(transcript),
+            *_call_pair("host-rebuilt-id", "{}", "af-call-1", size=20_000),
+            Message("assistant", ["Done."], message_id="answer1"),
+            Message("user", ["Next."], message_id="question-next"),
+        ]
+
+    rebuilt = AgentSession(session_id="rebuilt")
+    rebuilt.state.update(copy.deepcopy(session.state))
+    expected = await _pass(_registry(budget, []), rebuilt, next_turn())
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        sent = await _pass(
+            _registry(budget, [], view_store=store, stored_view_covers_run=covers_run),
+            session,
+            next_turn(),
+        )
+
+    if covers_run:
+        assert _modes(caplog) == ["full (persisted view declined)"], _modes(caplog)
+    else:
+        assert _modes(caplog) == ["persisted view restored"], _modes(caplog)
+    assert sent == expected
