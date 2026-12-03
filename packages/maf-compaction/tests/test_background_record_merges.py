@@ -604,10 +604,8 @@ async def test_cancelled_lossy_answer_cannot_start_child_requests():
     assert not work._ready
 
 
-def background_harness(registry, model, lookup, *outer_middleware):
+def background_harness(registry, model, lookup, *outer_middleware, todo=True):
     provider = SessionCompactionProvider(registry, tokenizer=TOKENIZER, before=False)
-    recall = SessionToolResultRecallMiddleware(registry, compact_before=True)
-    in_provider = __import__("os").environ["WIRING"] == "provider"
     agent = create_harness_agent(
         model,
         name="background-merges",
@@ -615,12 +613,14 @@ def background_harness(registry, model, lookup, *outer_middleware):
         disable_file_memory=True,
         disable_web_search=True,
         disable_tool_auto_approval=True,
-        context_providers=[provider, *([CompactionMiddlewareProvider([recall])] if in_provider else [])],
-        middleware=[
-            *outer_middleware,
-            make_session_record_merge_middleware(registry),
-            *([] if in_provider else [recall]),
+        disable_todo=not todo,
+        context_providers=[
+            provider,
+            CompactionMiddlewareProvider(
+                [SessionToolResultRecallMiddleware(registry, compact_before=True)]
+            ),
         ],
+        middleware=[*outer_middleware, make_session_record_merge_middleware(registry)],
         tools=[make_session_recall_tool(registry), lookup],
     )
     agent.context_providers.remove(provider)
@@ -650,18 +650,8 @@ class ToolModel(Model):
         return answer()
 
 
-async def test_next_run_restores_the_view_after_a_background_survey(caplog, monkeypatch):
-    from maf_compaction import _saved_view
-    def brief(m):
-        return [m.role, m.message_id, m.text[:32], [i.type for i in m.contents]]
-    real_match = _saved_view._match
-    def traced_match(layout, current):
-        print("LAYOUT", [source[4] for source in layout["sources"]])
-        print("HANDED", [brief(m) for m in current.messages])
-        return real_match(layout, current)
-    monkeypatch.setattr(_saved_view, "_match", traced_match)
-    def brief_history(ms):
-        return [brief(m if isinstance(m, Message) else Message.from_dict(m)) for m in ms]
+@pytest.mark.parametrize("todo", [False, True], ids=["stable-history", "moving-todo"])
+async def test_next_run_matches_handed_history_after_a_background_survey(caplog, todo):
     registry = SessionCompactionRegistry(
         lambda: build_stack(budget=100_000), view_store=InMemoryViewStore()
     )
@@ -682,7 +672,8 @@ async def test_next_run_restores_the_view_after_a_background_survey(caplog, monk
         await running(registry._merge_work[session.session_id][1])
         return "found"
 
-    agent = background_harness(registry, ToolModel(), lookup)
+    model = ToolModel()
+    agent = background_harness(registry, model, lookup, todo=todo)
     first = Message("user", ["Continue."], message_id="first")
     with (
         caplog.at_level(logging.INFO, logger="maf_compaction"),
@@ -692,15 +683,19 @@ async def test_next_run_restores_the_view_after_a_background_survey(caplog, monk
     assert "Compaction background worker finished: merge events: survey=1." in caplog.text
     assert session.state[registry.state_key]["strategy"]["search_prompt"]
 
-    print("RESULT", brief_history(result.messages))
-    print("STORED", brief_history(session.state["in_memory"]["messages"]))
-    print("REBUILT", brief_history([*transcript, first, *result.messages]))
-    if __import__("os").environ["HISTORY"] == "rebuilt":
-        session.state["in_memory"] = {"messages": [*transcript, first, *result.messages]}
+    session.state["in_memory"] = {"messages": [*transcript, first, *result.messages]}
     caplog.clear()
     with caplog.at_level(logging.INFO, logger="maf_compaction"):
         await agent.run(Message("user", ["Next."], message_id="next"), session=session)
-    assert "Compaction pass: mode=persisted view restored;" in caplog.text
+    if todo:
+        assert "Compaction pass: mode=full (persisted view declined);" in caplog.text
+        assert "rebuild reason=history_mismatch" in caplog.text
+    else:
+        assert "Compaction pass: mode=persisted view restored;" in caplog.text
+    assert [m.text for m in model.prompts[-1] if m.message_id in {"first", "next"}] == [
+        "Continue.",
+        "Next.",
+    ]
 
 
 @pytest.mark.parametrize("early_close", [False, True])
