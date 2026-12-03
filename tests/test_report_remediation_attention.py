@@ -515,7 +515,8 @@ def test_notifications_create_or_update_only_the_owned_profile_tracker(monkeypat
     values = {"plan.json": {"findings": [finding()]}, "deferral.json": {"reason": "main advanced"}}
     values["publication.json"] = {
         "replacementRequests": {
-            "antivirus": {"status": "created", "url": "https://github.com/example/repo/pull/42"}
+            "antivirus": {"status": "created", "url": "https://github.com/example/repo/pull/42"},
+            "hyperlight-aks-probe": {"status": "already-requested", "version": "0.2.12"},
         }
     }
     report.notify("platform", source_run(), values, "example/repo", "123", "2")
@@ -525,6 +526,42 @@ def test_notifications_create_or_update_only_the_owned_profile_tracker(monkeypat
     assert "/runs/123/attempts/2" in body["body"] and "main advanced" in body["body"]
     assert "does not publish images" in body["body"]
     assert "[Replacement release PR](https://github.com/example/repo/pull/42)" in body["body"]
+    assert "hyperlight-aks-probe" not in body["body"]
+
+
+@pytest.mark.parametrize("source_pr", [False, True])
+def test_replacement_request_is_reported_only_for_its_image(monkeypatch, source_pr):
+    bodies = {}
+
+    def gh(*args, body=None):
+        if body:
+            bodies[body["title"]] = body["body"]
+        return "[]"
+
+    monkeypatch.setattr(report, "gh", gh)
+    probe = "hyperlight-aks-probe"
+    source_url = "https://github.com/example/repo/pull/42"
+    values = {
+        "plan.json": {"findings": [finding(), finding("rebuild-required", profile=probe)]},
+        "publication.json": {
+            **(
+                {"status": "created", "url": source_url}
+                if source_pr
+                else {"status": "release-needed"}
+            ),
+            "replacementRequests": {probe: {"status": "already-requested", "version": "0.2.12"}},
+        },
+    }
+
+    report.notify("platform", source_run(), values, "example/repo", "123", "1")
+
+    antivirus = bodies["Image security needs attention: antivirus"]
+    assert "unsupported-component" in antivirus and "/runs/123/attempts/1" in antivirus
+    assert probe not in antivirus and "already-requested" not in antivirus
+    assert ("publication.json" in antivirus) == source_pr
+    assert (source_url in antivirus) == source_pr
+    probe_body = bodies[f"Image security needs attention: {probe}"]
+    assert "already-requested" in probe_body and "0.2.12" in probe_body
 
 
 def test_identical_findings_across_runs_do_not_comment_again(monkeypatch):
