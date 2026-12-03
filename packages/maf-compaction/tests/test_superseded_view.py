@@ -1,0 +1,211 @@
+"""The superseded-resource stage's in-place edits and the persisted compacted view (#3151)."""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import logging
+from typing import Any
+
+import pytest
+from agent_framework import AgentSession, Content, Message
+from test_persisted_view_passes import _LOGGER, _modes, _pass
+from test_superseded import (
+    BODY,
+    CEILING,
+    TOKENIZER,
+    WRITE,
+    _exchange,
+    _file_conversation,
+    _on,
+    _read,
+    _result_of,
+    _stale,
+    _write,
+)
+
+from maf_compaction import (
+    CompactionStack,
+    InMemoryViewStore,
+    RecallGate,
+    SessionCompactionRegistry,
+    ToolResultRecallMiddleware,
+    handed_form,
+)
+from maf_compaction._composed import ViewWriteSkip
+
+pytestmark = pytest.mark.anyio
+
+_LARGE = "value=" + "v" * 3_000
+_PASS_LINE = "Compaction pass:"
+_Strategy = Any
+
+
+def _write_then_read() -> list[Message]:
+    arguments = {"file_name": "a.txt", "content": _LARGE, "overwrite": True}
+    return [
+        Message(role="system", contents=["You edit files."], message_id="sys"),
+        Message(role="user", contents=["Edit a.txt."], message_id="u0"),
+        *_exchange("w1", WRITE, arguments, "File 'a.txt' written."),
+        *_read("r1", body=_LARGE),
+    ]
+
+
+def _parts(strategy: _Strategy) -> Any:
+    return strategy.persisted_view_parts_or_skip()
+
+
+def _handed_again(stored: list[Message]) -> list[Message]:
+    """The stored messages as a host on per-call history persistence hands them: as copies."""
+    copies: list[Message] = []
+    for message in stored:
+        clone = copy.copy(message)
+        clone.additional_properties = dict(message.additional_properties)
+        copies.append(clone)
+    return copies
+
+
+@pytest.mark.parametrize(
+    ("conversation", "results", "arguments"),
+    [(_file_conversation, 1, 1), (_write_then_read, 0, 1)],
+)
+@pytest.mark.parametrize("noted", [False, True])
+async def test_a_pass_whose_stage_edited_still_leaves_a_view_to_persist(
+    conversation: Any, results: int, arguments: int, noted: bool
+) -> None:
+    strategy = _on()
+    messages = conversation()
+    async with handed_form(messages) if noted else contextlib.nullcontext():
+        await strategy.compact_before(messages, options={})
+    assert strategy.resource_results_shortened == results
+    assert strategy.resource_arguments_shortened == arguments
+    assert not isinstance(_parts(strategy), ViewWriteSkip)
+
+
+def _stage_registry(store: InMemoryViewStore | None) -> SessionCompactionRegistry:
+    def build() -> CompactionStack:
+        gate = RecallGate()
+        recall = ToolResultRecallMiddleware(
+            max_input_tokens=CEILING, tokenizer=TOKENIZER, arm=gate.arm, disarm=gate.disarm
+        )
+        return CompactionStack(_on(), gate, recall)
+
+    return SessionCompactionRegistry(build, view_store=store)
+
+
+async def test_another_process_restores_the_view_a_stage_edit_left_on_the_unedited_history(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="edited")
+    turn = _file_conversation()
+    await _pass(_stage_registry(store), session, turn)
+    assert _stale(turn, "r1", by="w1")
+
+    def next_turn() -> list[Message]:
+        return [*_file_conversation(), Message("user", ["Next."], message_id="u1")]
+
+    rebuilt = AgentSession(session_id="rebuilt")
+    rebuilt.state.update(copy.deepcopy(session.state))
+    expected = await _pass(_stage_registry(None), rebuilt, next_turn())
+    handed = next_turn()
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        sent = await _pass(_stage_registry(store), session, handed)
+
+    assert _modes(caplog) == ["persisted view restored"]
+    assert sent == expected
+    assert _stale(handed, "r1", by="w1")
+    (line,) = [r.getMessage() for r in caplog.records if r.getMessage().startswith(_PASS_LINE)]
+    assert "; resource edits: results=1 arguments=1. incremental" in line, line
+
+
+async def test_a_pass_line_names_resource_edits_only_when_its_stage_made_some(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    strategy = _on()
+    messages = _file_conversation()
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await strategy.compact_before(messages, options={})
+        await strategy.compact_before(messages, options={})
+    first, second = [
+        r.getMessage() for r in caplog.records if r.getMessage().startswith(_PASS_LINE)
+    ]
+    assert "; resource edits: results=1 arguments=1. rebuild reason=missing" in first, first
+    assert "resource edits" not in second, second
+
+
+@pytest.mark.parametrize("rebuilt", [False, True])
+@pytest.mark.parametrize("edits_again", [False, True])
+async def test_a_later_call_of_the_turn_still_leaves_a_view_to_persist(
+    rebuilt: bool, edits_again: bool
+) -> None:
+    strategy = _on()
+    messages = _file_conversation()
+    stored = list(messages)
+    await strategy.compact_before(messages, options={})
+    assert not isinstance(_parts(strategy), ViewWriteSkip)
+    shortened = strategy.resource_results_shortened
+
+    added = _write("w2") if edits_again else _read("q1", "b.txt")
+    later = [*_handed_again(stored), *added] if rebuilt else messages
+    if not rebuilt:
+        messages.extend(added)
+    await strategy.compact_before(later, options={})
+
+    assert strategy.pass_continued_view
+    assert (strategy.resource_results_shortened > shortened) is edits_again
+    assert not isinstance(_parts(strategy), ViewWriteSkip)
+    await strategy.compact_before(
+        [*_handed_again(stored), *added] if rebuilt else later, options={}
+    )
+    assert strategy.pass_continued_view
+    assert not isinstance(_parts(strategy), ViewWriteSkip)
+
+
+def _retext(content: Content, text: str) -> None:
+    content.result = text
+    content.items = [Content.from_text(text)]
+
+
+@pytest.mark.parametrize("call_id", ["r1", "w1"])
+@pytest.mark.parametrize("before_the_stage", [False, True])
+async def test_a_source_the_host_edits_during_a_pass_still_leaves_no_view_to_persist(
+    call_id: str, before_the_stage: bool
+) -> None:
+    """Only the stage's own edit is no edit after handing: r1 is the result it shortens."""
+    strategy = _on()
+    messages = _file_conversation()
+    stage = strategy._superseded
+    assert stage is not None
+    apply, record_phase = stage.apply, strategy.tool_results.compact_against
+
+    def host_edit() -> None:
+        _retext(_result_of(messages, call_id), "File 'a.txt' written. " + BODY)
+
+    def edited_first(history: list[Message], **kwargs: Any) -> bool:
+        host_edit()
+        return apply(history, **kwargs)
+
+    async def edited_after(history: list[Message], **kwargs: Any) -> bool:
+        host_edit()
+        return await record_phase(history, **kwargs)
+
+    if before_the_stage:
+        stage.apply = edited_first  # type: ignore[method-assign]
+    else:
+        strategy.tool_results.compact_against = edited_after  # type: ignore[method-assign]
+    await strategy.compact_before(messages, options={})
+
+    assert _stale(messages, "r1", by="w1") is ((call_id == "r1") is before_the_stage)
+    assert _parts(strategy) is ViewWriteSkip.UNREPRESENTABLE
+
+
+async def test_a_stored_history_pass_whose_stage_edited_leaves_a_view_to_persist() -> None:
+    strategy = _on()
+    messages = _file_conversation()
+    changed, carried = await strategy.compact_stored(
+        messages, bound=strategy.view_decisions_digest()
+    )
+    assert changed and carried and strategy.resource_results_shortened
+    assert _stale(messages, "r1", by="w1")
+    assert not isinstance(_parts(strategy), ViewWriteSkip)
