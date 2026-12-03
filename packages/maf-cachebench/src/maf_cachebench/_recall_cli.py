@@ -6,8 +6,10 @@ import argparse
 import asyncio
 from collections.abc import Sequence
 from contextlib import AsyncExitStack
+from dataclasses import dataclass
+from typing import Any
 
-from agent_framework import Message, apply_compaction
+from agent_framework import CompactionStrategy, Message, TokenizerProtocol, apply_compaction
 
 from ._cli_selection import (
     preflight_strategies,
@@ -17,6 +19,8 @@ from ._cli_selection import (
     validate_recall_counts,
     validate_timing_options,
 )
+from ._configuration import Scenario
+from ._file_edits import FileEditScore, FileVerdict, build_file_edit_scenario, score_file_answer
 from ._metrics import serialize_message
 from ._providers import build_provider, parse_provider_selector, provider_names
 from ._recall import RecallScore, build_recall_scenario, score_answer
@@ -24,10 +28,23 @@ from ._run_identity import new_run_id
 from ._runner import ProviderCaller
 from ._strategies import StrategyOptions, build_strategy
 from ._tokenizers import TOKENIZER_NAMES, build_tokenizer
+from ._types import Transcript
 
-__all__ = ["build_parser", "main", "run_recall"]
+__all__ = ["FileProbe", "Scenario", "build_parser", "main", "run_recall"]
 
 _DEFAULT_STRATEGIES = "none,truncation,context_window,context_window_aggressive"
+
+
+@dataclass(frozen=True, slots=True)
+class FileProbe:
+    """One file-scenario probe: the three-way score and what the strategy shortened."""
+
+    score: FileEditScore
+    messages_left: int
+    messages_total: int
+    results_shortened: int
+    arguments_shortened: int
+    chars_reclaimed: int
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -78,7 +95,111 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--show-answers", action="store_true", help="Print each final answer in full."
     )
+    parser.add_argument(
+        "--scenario",
+        default=Scenario.RECALL.value,
+        choices=[scenario.value for scenario in Scenario],
+        help="recall plants facts and a correction; files edits files and asks their values.",
+    )
     return parser
+
+
+async def _replay(
+    transcript: Transcript, strategy: CompactionStrategy | None, tokenizer: TokenizerProtocol
+) -> tuple[list[Message], list[Message]]:
+    """Replay every turn but the last, compacting before each, and return the final prompt."""
+    history: list[Message] = [transcript.system]
+    turns = transcript.turns
+    for turn in turns[:-1]:
+        history.extend(turn.request)
+        # Compaction runs on every turn, exactly as it would in a real agent loop, so the
+        # final prompt reflects the cumulative damage rather than a single trim.
+        await apply_compaction(history, strategy=strategy, tokenizer=tokenizer)
+        history.extend(turn.reply)
+    history.extend(turns[-1].request)
+    projected = await apply_compaction(history, strategy=strategy, tokenizer=tokenizer)
+    return history, projected
+
+
+def _count(strategy: Any, name: str) -> int:
+    value = getattr(strategy, name, 0)
+    return value if isinstance(value, int) else 0
+
+
+async def _probe_files(
+    args: argparse.Namespace,
+    provider: str,
+    model_override: str | None,
+    strategy_name: str,
+    repeat: int,
+) -> FileProbe:
+    """Replay the file-editing scenario under one strategy and score each file's value."""
+    tokenizer = build_tokenizer(args.tokenizer)
+    scenario = build_file_edit_scenario(
+        salt=f"{new_run_id()}-{strategy_name}-{repeat}", tokenizer=tokenizer
+    )
+    options = StrategyOptions(
+        tokenizer=tokenizer,
+        max_context_window_tokens=args.context_window,
+        max_output_tokens=args.max_output_tokens,
+    )
+    strategy = build_strategy(strategy_name, options)
+    async with AsyncExitStack() as resources:
+        runtime = await resources.enter_async_context(
+            build_provider(
+                provider,
+                temperature=None if args.no_temperature else 0.0,
+                response_max_tokens=args.answer_max_tokens,
+                model=model_override,
+            )
+        )
+        caller = ProviderCaller(runtime, request_timeout=args.request_timeout or None)
+        history, projected = await _replay(scenario.transcript, strategy, tokenizer)
+        final_prompt = "\n".join(serialize_message(message) for message in projected)
+        outcome = await caller(projected)
+        return FileProbe(
+            score=score_file_answer(
+                outcome.text or "", scenario.facts, final_prompt, error=outcome.error
+            ),
+            messages_left=len(projected),
+            messages_total=len(history),
+            results_shortened=_count(strategy, "resource_results_shortened"),
+            arguments_shortened=_count(strategy, "resource_arguments_shortened"),
+            chars_reclaimed=_count(strategy, "resource_chars_reclaimed"),
+        )
+
+
+def _render_files(rows: list[tuple[str, int, FileProbe]], *, show_answers: bool) -> str:
+    """Render the file-scenario results."""
+    header = (
+        f"{'strategy':<28}{'msgs_left':>11}{'current':>9}{'stale':>7}{'missing':>9}"
+        f"{'results':>9}{'args':>6}{'chars':>9}"
+    )
+    lines = ["", header, "-" * len(header)]
+    for strategy, _repeat, probe in rows:
+        score = probe.score
+        if score.error:
+            lines.append(f"{strategy:<28}{'ERROR':>11}  {score.error[:40]}")
+            continue
+        left = f"{probe.messages_left}/{probe.messages_total}"
+        lines.append(
+            f"{strategy:<28}{left:>11}"
+            f"{score.count(FileVerdict.CURRENT):>9}{score.count(FileVerdict.STALE):>7}"
+            f"{score.count(FileVerdict.MISSING):>9}{probe.results_shortened:>9}"
+            f"{probe.arguments_shortened:>6}{probe.chars_reclaimed:>9}"
+        )
+    lines += [
+        "",
+        "current = files answered with the value they hold now",
+        "stale   = files answered with an earlier value, or the body of the write that failed",
+        "missing = files answered with no value of theirs at all",
+        "results/args/chars = tool results and call arguments the superseded-resource stage",
+        "          replaced, and the characters that removed",
+    ]
+    if show_answers:
+        for strategy, repeat, probe in rows:
+            lines += ["", f"--- {strategy} #{repeat} ---", probe.score.answer or "(no answer)"]
+    return "\n".join(lines)
 
 
 async def _probe(
@@ -113,18 +234,7 @@ async def _probe(
             )
         )
         caller = ProviderCaller(runtime, request_timeout=args.request_timeout or None)
-
-        history: list[Message] = [scenario.transcript.system]
-        turns = scenario.transcript.turns
-        for turn in turns[:-1]:
-            history.extend(turn.request)
-            # Compaction runs on every turn, exactly as it would in a real agent loop, so the
-            # final prompt reflects the cumulative damage rather than a single trim.
-            await apply_compaction(history, strategy=strategy, tokenizer=tokenizer)
-            history.extend(turn.reply)
-
-        history.extend(turns[-1].request)
-        projected = await apply_compaction(history, strategy=strategy, tokenizer=tokenizer)
+        history, projected = await _replay(scenario.transcript, strategy, tokenizer)
         final_prompt = "\n".join(serialize_message(message) for message in projected)
 
         outcome = await caller(projected)
@@ -214,6 +324,16 @@ async def run_recall(args: argparse.Namespace) -> int:
             max_output_tokens=args.max_output_tokens,
         ),
     )
+
+    if args.scenario == Scenario.FILES:
+        file_rows: list[tuple[str, int, FileProbe]] = []
+        for strategy_name in strategies:
+            for repeat in range(1, args.repeats + 1):
+                print(f"-> {strategy_name} #{repeat}", flush=True)
+                probe = await _probe_files(args, provider, model_override, strategy_name, repeat)
+                file_rows.append((strategy_name, repeat, probe))
+        print(_render_files(file_rows, show_answers=args.show_answers))
+        return 0
 
     rows: list[tuple[str, int, RecallScore]] = []
     for strategy_name in strategies:

@@ -5,12 +5,32 @@ from __future__ import annotations
 import argparse
 import json
 from dataclasses import dataclass, fields
+from enum import StrEnum
 from math import isfinite
 from typing import Any
 
 import maf_compaction
 
 VIEW_MODES = ("default", "carried", "saved", "persisted")
+
+
+class ResourceToolSet(StrEnum):
+    """Named tool-spec sets ``--resource-tools`` selects for the composed row's superseded stage."""
+
+    NONE = "none"
+    MAF_FILE_ACCESS = "maf_file_access"
+
+
+RESOURCE_TOOL_SETS = tuple(choice.value for choice in ResourceToolSet)
+
+
+class Scenario(StrEnum):
+    """What the probe plants and asks about."""
+
+    RECALL = "recall"
+    """Requirements, a correction and tool results, asked for in one closing question."""
+    FILES = "files"
+    """Files written, read and edited with the framework's file tools, asked for by value."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +74,7 @@ class CompactionOptions:
     record_merge_max_records: int | None = None
     record_request_input_tokens: int | None = None
     pending_record_share: float | None = maf_compaction.DEFAULT_PENDING_RECORD_SHARE
+    resource_tools: str = ResourceToolSet.NONE.value
 
     def __post_init__(self) -> None:
         """Reject invalid controls before a provider is contacted."""
@@ -115,6 +136,7 @@ class CompactionOptions:
             ("session_mode", ("memory", "roundtrip", "restart")),
             ("history_mode", ("incremental", "replay")),
             ("view_mode", VIEW_MODES),
+            ("resource_tools", RESOURCE_TOOL_SETS),
             (
                 "persistence_scenario",
                 (
@@ -198,6 +220,7 @@ def add_compaction_arguments(parser: argparse.ArgumentParser) -> None:
         "record_merge_max_records": "Maximum records per composed merge or rewrite request.",
         "record_request_input_tokens": "Input token limit per record merge or rewrite request.",
         "pending_record_share": "Minimum releasable tool share for an over-budget recall; or none.",
+        "resource_tools": "Tool specs for the composed row's superseded-resource stage.",
         "record_merge_diagnostics": "Retain count-only composed record merge diagnostics.",
         "qualify_record_merges": "Require a value-preserving merge in sent history for every seed.",
         "tool_delay_seconds": "Simulated async lookup latency, applied equally to every live row.",
@@ -215,6 +238,7 @@ def add_compaction_arguments(parser: argparse.ArgumentParser) -> None:
         "session_mode": ("memory", "roundtrip", "restart"),
         "history_mode": ("incremental", "replay"),
         "view_mode": VIEW_MODES,
+        "resource_tools": RESOURCE_TOOL_SETS,
         "persistence_scenario": (
             "none",
             "fenced",

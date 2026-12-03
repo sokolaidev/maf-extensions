@@ -29,22 +29,23 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import re
 import threading
 from bisect import bisect_left
 from collections import Counter
-from collections.abc import AsyncGenerator, Callable, Collection, Generator, Mapping
+from collections.abc import AsyncGenerator, Callable, Collection, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from functools import partial
+from functools import WRAPPER_ASSIGNMENTS, partial
 from math import ceil, isfinite
 from time import monotonic
-from types import CodeType
+from types import CodeType, ModuleType
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from weakref import ReferenceType, ref
 
@@ -130,6 +131,12 @@ from ._summary_input import (
     versioned_prompt,
 )
 from ._summary_limiter import SummaryRateLimited
+from ._superseded import (
+    ResourceKey,
+    ResourceSucceeded,
+    ResourceTool,
+    SupersededResourceCompactionStrategy,
+)
 from ._tool_rounds import SettledTools
 from ._toolsummary import (
     CONSOLIDATE_EXCLUDE_REASON,
@@ -616,6 +623,229 @@ def _callable_fingerprint(value: Any) -> Any:
         "defaults": [_captured(item) for item in defaults],
         "closure": [_captured(cell.cell_contents) for cell in cells],
     }
+
+
+# Resource hooks decide which resource a call names, so their fingerprint counts everything
+# that can change that answer. Every other callable setting keeps the fingerprint above,
+# unchanged, so a configuration without resource tools binds the views it always did.
+def _hook_captured(item: Any) -> Any:
+    """A value a function carries: by value when representable, otherwise by its type.
+
+    A closure cell or default holding a list, set or plain-keyed dict is a setting, such as an
+    alias map, so it counts by its contents (:func:`_represent`). Any other object counts by
+    its type's qualified name, as it always has.
+    """
+    try:
+        return _represent(item)
+    except _Unfingerprintable:
+        return f"{type(item).__module__}.{type(item).__qualname__}"
+
+
+def _bound(item: Any) -> Any:
+    """A partial's bound argument or a method's receiver, which must be fully representable.
+
+    Unlike a closure cell, these are the hook's settings, so an object is described by its
+    type and state, a callable by its own fingerprint, and anything else declines the view.
+    A bound list, tuple, set, plain-keyed dict or compiled pattern counts by value.
+    """
+    if item is None or isinstance(item, (str, int, float, bool)):
+        return item
+    if isinstance(item, (list, tuple, set, frozenset, dict, re.Pattern)):
+        return _represent(item)
+    if callable(item):
+        return _hook_fingerprint(item)
+    kind = cast(type, type(cast(object, item)))
+    return {
+        "instance": f"{kind.__module__}.{kind.__qualname__}",
+        "class_state": _class_state(kind),
+        "state": _instance_state(item),
+    }
+
+
+class _Unfingerprintable(TypeError):
+    """A callable setting whose behaviour-affecting state cannot be represented."""
+
+
+def _mangled(kind: type, name: str) -> str:
+    """The attribute a slot named ``name`` declared on ``kind`` is stored under.
+
+    Python's private-name rule: ``__x`` not ending in ``__`` becomes ``_Kind__x``, the class
+    name stripped of leading underscores, unless that leaves nothing.
+    """
+    owner = kind.__name__.lstrip("_")
+    if name.startswith("__") and not name.endswith("__") and owner:
+        return f"_{owner}{name}"
+    return name
+
+
+def _is_function(value: Any) -> bool:
+    """A function, method, builtin or class: fingerprinted by its name and code, not state.
+
+    Decided by type and never by ``__qualname__``, which ``functools.update_wrapper`` gives a
+    callable instance too.
+    """
+    return (
+        inspect.isfunction(value)
+        or inspect.ismethod(value)
+        or inspect.isbuiltin(value)
+        or inspect.isclass(value)
+    )
+
+
+def _represent(item: Any) -> Any:
+    """Data a hook holds, as JSON-safe values; anything else raises :class:`_Unfingerprintable`.
+
+    Plain values stay as they are, so a hook holding only those keeps its fingerprint. Lists,
+    tuples, sets and dicts with plain keys are described by their contents, and a compiled
+    pattern by its pattern and flags, so an alias map or a matcher counts as the policy it is.
+    """
+    if item is None or isinstance(item, (str, int, float, bool)):
+        return item
+    if isinstance(item, (list, tuple)):
+        kind = type(cast(object, item)).__name__
+        return [kind, [_represent(member) for member in cast(Sequence[Any], item)]]
+    if isinstance(item, (set, frozenset)):
+        members = [_represent(member) for member in cast(Collection[Any], item)]
+        return ["set", sorted(members, key=json.dumps)]
+    if isinstance(item, dict):
+        entries: list[list[Any]] = []
+        for key, member in cast(dict[Any, Any], item).items():
+            if not (key is None or isinstance(key, (str, int, float, bool))):
+                raise _Unfingerprintable(f"a dict keyed by {type(key).__qualname__}")
+            entries.append([key, _represent(member)])
+        return ["dict", sorted(entries, key=lambda entry: json.dumps(entry[0]))]
+    if isinstance(item, re.Pattern):
+        pattern = cast("re.Pattern[Any]", item)
+        return ["pattern", pattern.pattern, pattern.flags]
+    raise _Unfingerprintable(f"holds a {type(item).__qualname__}")
+
+
+def _class_state(kind: type) -> dict[str, Any]:
+    """A class's data settings, by name, the nearest definition along its MRO first.
+
+    A hook can read its settings from its class, so they count beside its own state. Methods
+    and descriptors are behaviour, not settings, and are left out; any other class data must be
+    representable (:func:`_represent`), or the strategy declines persisted views.
+    """
+    found: dict[str, Any] = {}
+    for owner in kind.__mro__:
+        if owner is object:
+            continue
+        for name, item in vars(owner).items():
+            if name.startswith("__") or name in found:
+                continue
+            if callable(item) or hasattr(type(cast(object, item)), "__get__"):
+                continue
+            found[name] = _represent(item)
+    return dict(sorted(found.items()))
+
+
+def _instance_state(value: Any) -> dict[str, Any]:
+    """A callable instance's attributes and slots, by name, each plain or itself a callable.
+
+    A callable attribute, such as the ``__wrapped__`` that ``functools.update_wrapper`` sets,
+    counts by its own fingerprint, and the attributes that call copies from it are left to
+    that fingerprint.
+    """
+    state: dict[str, Any] = {}
+    readable = False
+    attributes = getattr(value, "__dict__", None)
+    if isinstance(attributes, dict):
+        readable = True
+        state.update(cast(dict[str, Any], attributes))
+    for kind in type(cast(object, value)).__mro__:
+        slots = kind.__dict__.get("__slots__", ())
+        names = (slots,) if isinstance(slots, str) else tuple(cast(tuple[str, ...], slots))
+        for name in names:
+            if name in ("__dict__", "__weakref__"):
+                continue
+            readable = True
+            stored = _mangled(kind, name)
+            if hasattr(value, stored):
+                state[stored] = getattr(value, stored)
+    if not readable:
+        raise _Unfingerprintable(f"{type(cast(object, value)).__qualname__} has no readable state")
+    if "__wrapped__" in state:
+        for name in WRAPPER_ASSIGNMENTS:
+            state.pop(name, None)
+    described: dict[str, Any] = {}
+    for name, item in sorted(state.items()):
+        if item is None or isinstance(item, (str, int, float, bool)):
+            described[name] = item
+        elif callable(item):
+            described[name] = _hook_fingerprint(item)
+        else:
+            described[name] = _represent(item)
+    return described
+
+
+def _hook_fingerprint(value: Any) -> Any:
+    """A callable setting by qualified name and, for a Python function, its code and captures.
+
+    Two lambdas share the name ``<lambda>``, so the name alone would let a view written under
+    one prompt rewriter resume under another. A function's defaults and the plain values its
+    closure captures count too; a captured object counts by its type. A ``functools.partial``
+    counts by its function and the arguments it binds, a bound method by its function and its
+    receiver, and a callable instance -- anything callable that is not a function, method,
+    builtin or class, whatever its ``__qualname__`` says -- by its type, its class's
+    ``__call__``, its class's data attributes and its state, which must be representable
+    (:func:`_represent`) or callables: an instance whose state cannot be read, or holds an
+    object only its type could describe, raises :class:`_Unfingerprintable`, and the strategy
+    then declines persisted views rather than bind one to settings it could not see.
+    """
+    if isinstance(value, partial):
+        bound = cast("partial[Any]", value)
+        return {
+            "partial": _hook_fingerprint(bound.func),
+            "args": [_bound(item) for item in bound.args],
+            "keywords": {key: _bound(item) for key, item in sorted(bound.keywords.items())},
+        }
+    receiver = getattr(value, "__self__", None)
+    if isinstance(receiver, type):
+        return {
+            "method": _hook_fingerprint(getattr(value, "__func__", None) or type(value)),
+            "name": getattr(value, "__qualname__", None),
+            "class": f"{receiver.__module__}.{receiver.__qualname__}",
+            "class_state": _class_state(receiver),
+        }
+    if receiver is not None and not isinstance(receiver, ModuleType):
+        return {
+            "method": _hook_fingerprint(getattr(value, "__func__", None) or type(value)),
+            "name": getattr(value, "__qualname__", None),
+            "receiver": _bound(receiver),
+        }
+    qualname = getattr(value, "__qualname__", None)
+    if not _is_function(value) or not isinstance(qualname, str):
+        kind = cast(type, type(cast(object, value)))
+        return {
+            "instance": f"{kind.__module__}.{kind.__qualname__}",
+            # Two classes of one name can still differ in what they call.
+            "call": _hook_fingerprint(kind.__call__) if _is_function(kind.__call__) else None,
+            "class_state": _class_state(kind),
+            "state": _instance_state(value),
+        }
+    name = f"{getattr(value, '__module__', None)}.{qualname}"
+    function = getattr(value, "__func__", value)
+    code = getattr(function, "__code__", None)
+    if not isinstance(code, CodeType):
+        return name
+    captured = _hook_captured
+
+    cells = cast(tuple[Any, ...] | None, getattr(function, "__closure__", None)) or ()
+    defaults = cast(tuple[Any, ...] | None, getattr(function, "__defaults__", None)) or ()
+    shape: dict[str, Any] = {
+        "name": name,
+        "code": _code_shape(code),
+        "defaults": [_hook_captured(item) for item in defaults],
+        "closure": [_hook_captured(cell.cell_contents) for cell in cells],
+    }
+    keyword_defaults = cast(dict[str, Any] | None, getattr(function, "__kwdefaults__", None))
+    # Added only when present, so a function without them keeps the fingerprint it had.
+    if keyword_defaults:
+        shape["kwdefaults"] = {
+            key: captured(item) for key, item in sorted(keyword_defaults.items())
+        }
+    return shape
 
 
 PASS_MODE_RESTORED: Final[str] = "restored"
@@ -1349,6 +1579,10 @@ class _ChainStart:
         return None if len(messages) == len(self.messages) else self.behind[len(messages)]
 
 
+_RESOURCES_LATCHED_KEY: Final[str] = "resources_latched"
+_RESOURCE_EDITS_KEY: Final[str] = "resource_edits"
+
+
 @dataclass(frozen=True, slots=True)
 class ChainDecisions:
     """The composed chain's carried decisions, with the record half's, as one restorable value.
@@ -1367,10 +1601,15 @@ class ChainDecisions:
     quiet_through: int
     declined_behind: str | None
     records: RecordDecisions
+    #: The superseded-resource stage has fired for this conversation and stays on.
+    resources_latched: bool = False
+    #: The replacements that stage made, by source-bound key, so a pass over the stored history
+    #: puts them back before reasoning generated on the shortened prefix.
+    resource_edits: tuple[tuple[str, str], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Return the wait and record decisions as independent JSON-safe values."""
-        return {
+        data: dict[str, Any] = {
             "record_identity_version": 2,
             "wait_since": self.wait_since,
             "anchor": self.anchor,
@@ -1378,6 +1617,12 @@ class ChainDecisions:
             "declined_behind": self.declined_behind,
             "records": self.records.to_dict(),
         }
+        # Written only once set, so a conversation that never latched keeps its earlier shape.
+        if self.resources_latched:
+            data[_RESOURCES_LATCHED_KEY] = True
+        if self.resource_edits:
+            data[_RESOURCE_EDITS_KEY] = [list(edit) for edit in self.resource_edits]
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ChainDecisions:
@@ -1398,6 +1643,11 @@ class ChainDecisions:
             data["quiet_through"],
             data["declined_behind"],
             RecordDecisions.from_dict(data["records"]),
+            data.get(_RESOURCES_LATCHED_KEY, False) is True,
+            tuple(
+                (str(key), str(by))
+                for key, by in cast(list[Any], data.get(_RESOURCE_EDITS_KEY, []))
+            ),
         )
 
 
@@ -1497,6 +1747,19 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             not preserved while a later preserved message in the same list has the same key, so
             an outdated copy of a host's per-run state can be summarized or shed like any other
             message; no message is changed. Default None: every mark holds.
+        resource_tools: Tool specs for a
+            :class:`~._superseded.SupersededResourceCompactionStrategy` stage. Empty, the
+            default, switches it off. On, it runs once the prompt is over the record trigger, as
+            the first stage before the record request, and the prompt is measured again before
+            the record phase decides. Once it has fired it stays on for the conversation, kept in
+            :meth:`decision_state`, so a later summary that brings the prompt back under the
+            trigger does not bring the stale copies back and break the cached prefix again.
+            Passes then run in full rather than over a settled prefix.
+            New edits stay behind the last retained reasoning block, except in a pass that
+            begins over its sending budget under ``overflow_policy="shed"``, which is
+            about to edit that prefix anyway.
+        resource_key: That stage's ``resource_key`` hook.
+        resource_succeeded: That stage's ``succeeded`` hook; without it nothing supersedes.
 
     Raises:
         ValueError: If the two phases measure against different ceilings or with different
@@ -1541,6 +1804,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         merge_answer_cache_bytes: int = 1_048_576,
         state_record_budget: bool = True,
         supersede_key: SupersedeKey | None = None,
+        resource_tools: Sequence[ResourceTool] = (),
+        resource_key: ResourceKey | None = None,
+        resource_succeeded: ResourceSucceeded | None = None,
     ) -> None:
         """Validate the pair and store it."""
         if tool_results.max_input_tokens != user_turns.max_input_tokens:
@@ -1748,6 +2014,15 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._calls_resumed = 0
         # Every phase of the pass in hand has run, and only the budget verdict is left.
         self._settled = False
+        # Private, so the configuration fingerprint reads it only through its own settings.
+        self._superseded = (
+            SupersededResourceCompactionStrategy(
+                resource_tools, resource_key=resource_key, succeeded=resource_succeeded
+            )
+            if resource_tools
+            else None
+        )
+        self._resources_latched = False
 
     def _record_worker(
         self,
@@ -2111,6 +2386,26 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """:attr:`~._usersummary.UserTurnAnchoredSummarizationCompactionStrategy.user_passes_declined`."""
         return self.user_turns.user_passes_declined
 
+    @property
+    def resources_latched(self) -> bool:
+        """Whether the superseded-resource stage has fired for this conversation."""
+        return self._resources_latched
+
+    @property
+    def resource_results_shortened(self) -> int:
+        """Results the superseded-resource stage replaced with a stand-in."""
+        return 0 if self._superseded is None else self._superseded.resource_results_shortened
+
+    @property
+    def resource_arguments_shortened(self) -> int:
+        """Call arguments the superseded-resource stage replaced with a stand-in."""
+        return 0 if self._superseded is None else self._superseded.resource_arguments_shortened
+
+    @property
+    def resource_chars_reclaimed(self) -> int:
+        """Characters the superseded-resource stage's replacements removed."""
+        return 0 if self._superseded is None else self._superseded.resource_chars_reclaimed
+
     def decision_state(self) -> ChainDecisions:
         """Return the chain's carried decisions and the record half's, independent of both."""
         return ChainDecisions(
@@ -2119,6 +2414,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             quiet_through=self._quiet_through,
             declined_behind=self._declined_behind,
             records=self.tool_results.decision_state(),
+            resources_latched=self._resources_latched,
+            resource_edits=()
+            if self._superseded is None
+            else tuple(sorted(self._superseded.accepted_edits.items())),
         )
 
     def restore_decisions(self, decisions: ChainDecisions) -> None:
@@ -2136,6 +2435,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._anchor = decisions.anchor
         self._quiet_through = decisions.quiet_through
         self._declined_behind = decisions.declined_behind
+        self._resources_latched = decisions.resources_latched
+        if self._superseded is not None:
+            self._superseded.restore_accepted_edits(dict(decisions.resource_edits))
         self.tool_results.restore_decisions(decisions.records)
 
     def _record_edit_states(self) -> list[dict[str, Any]]:
@@ -2755,12 +3057,33 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             return found
 
         fallback = self.tool_results.fallback
-        composed = settings(self)
-        if self._supersede_key is not None:
-            composed[_SUPERSEDE_KEY_SETTING] = _callable_fingerprint(self._supersede_key)
+        superseded = self._superseded
+        # Every callable setting is fingerprinted inside the boundary, so one that cannot be
+        # represented declines persisted views rather than failing the call.
         try:
+            composed = settings(self)
+            if self._supersede_key is not None:
+                composed[_SUPERSEDE_KEY_SETTING] = _callable_fingerprint(self._supersede_key)
+            # Added only when on, so a configuration without it keeps the digest it had.
+            resources = (
+                {}
+                if superseded is None
+                else {
+                    "superseded": {
+                        **superseded.settings(),
+                        **{
+                            name: None if hook is None else _hook_fingerprint(hook)
+                            for name, hook in (
+                                ("resource_key", superseded.resource_key),
+                                ("succeeded", superseded.succeeded),
+                            )
+                        },
+                    }
+                }
+            )
             return json_digest(
                 {
+                    **resources,
                     "composed": composed,
                     "tool_results": settings(self.tool_results),
                     "fallback": {
@@ -2770,7 +3093,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     "user_turns": settings(self.user_turns),
                 }
             )
-        except (TypeError, ValueError, RecursionError):
+        except (AttributeError, TypeError, ValueError, RecursionError):
             return None
 
     def persisted_view_binding(self, earlier_digest: str, current: str) -> str | None:
@@ -2932,6 +3255,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 and type(self.user_turns) is UserTurnAnchoredSummarizationCompactionStrategy
                 and type(self.tool_results.fallback) is AnchoredCompactionStrategy
                 and self.tool_results.rewrite_result_text is None
+                and self._superseded is None
                 and self.tool_results.tokenizer is self.tokenizer
                 and structural_counter(self.tokenizer) is None
             ):
@@ -3135,12 +3459,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     ) -> _PassResult:
         """Apply all phases within the caller's replay-refusal scope."""
         decisions_kept = self._decisions_kept
+        superseded = False
         if steady is None:
             replayed, shed_sources, entry_tokens = await off_loop(self._enter_pass, messages)
+            trigger_tokens = int(self._budget * self.tool_results.trigger_fraction)
+            superseded, entry_tokens = await off_loop(
+                self._supersede, messages, entry_tokens, trigger_tokens
+            )
             changed = await self.tool_results.compact_against(
                 messages,
                 prompt_tokens=entry_tokens,
-                trigger_tokens=int(self._budget * self.tool_results.trigger_fraction),
+                trigger_tokens=trigger_tokens,
                 fallback_after_record=False,
                 fallback_without_record=False,
                 ceiling=self._request_budget.get(),
@@ -3198,7 +3527,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if self._background is not None:
                 self._background.remember(messages, self._budget)
         return (
-            replayed or replay.changed or changed or compacted or chained or fitted,
+            replayed or superseded or replay.changed or changed or compacted or chained or fitted,
             shed_sources,
             entry_tokens,
         )
@@ -3217,6 +3546,26 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # never both counted.
         replayed = self._reshape_records(messages, replay=True) or replayed
         return replayed, positional_shed_sources(messages), included_token_count(messages)
+
+    def _supersede(
+        self, messages: list[Message], entry_tokens: int, trigger_tokens: int
+    ) -> tuple[bool, int]:
+        """Run the superseded-resource stage once over the trigger, and from then on.
+
+        Returns whether it changed anything and the prompt's size the record phase decides on.
+        """
+        stage = self._superseded
+        if stage is None or not (self._resources_latched or entry_tokens > trigger_tokens):
+            return False, entry_tokens
+        self._resources_latched = True
+        # Over budget under "shed", the overflow policy is about to edit this prefix anyway, so
+        # the stale copies go first and losslessly, as the record edits' guard yields there.
+        yielding = entry_tokens > self._budget and self.overflow_policy == "shed"
+        if not stage.apply(messages, across_reasoning=yielding):
+            return False, entry_tokens
+        annotate_message_groups(messages)
+        annotate_token_counts(messages, tokenizer=self.tokenizer, force_retokenize=True)
+        return True, included_token_count(messages)
 
     def _after_record_phase(
         self,

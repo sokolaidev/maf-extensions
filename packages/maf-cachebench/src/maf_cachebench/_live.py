@@ -28,6 +28,7 @@ after phase belongs on the provider.
 from __future__ import annotations
 
 import asyncio
+import functools
 import random
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
@@ -73,6 +74,14 @@ from maf_compaction import record_text as _record_text
 
 from ._behavior import BehaviorSnapshot, restore_behavior, snapshot_behavior
 from ._diagnostics import COUNTER_LABELS, OBSERVATION_LABELS
+from ._file_edits import (
+    FILE_FACT_KIND,
+    FILES_SCOPE,
+    FileFact,
+    FileVerdict,
+    FileWorkspace,
+    score_file_answer,
+)
 from ._lifecycle import (
     LiveBinding,
     SessionExperiment,
@@ -87,6 +96,7 @@ from ._providers import prompt_cache_key
 from ._recall import (
     COMBINED_SCOPE,
     FactOutcome,
+    PlantedFact,
     RecallScenario,
     build_recall_scenario,
     render_code,
@@ -597,6 +607,12 @@ class LiveOutcome:
     A run that dropped ``tool_choice`` is not comparable with one that kept it: the model
     picked its own tool calls, so it gathered its own set of facts.
     """
+    file_facts: tuple[FileFact, ...] = ()
+    """Each file's planted values re-read against the workspace at the snapshot.
+
+    Empty outside the file-editing scenario. What the files actually hold, rather than what the
+    script planned, so a call the model made differently is scored as what it did.
+    """
     scopes_called: tuple[str, ...] = ()
     """Tool scopes the agent actually asked for.
 
@@ -762,6 +778,20 @@ class LiveOutcome:
     ``USERCOMPACT``, which moves when it ran out or the record was not enough. ``USERWAIT`` in
     ``strategy_notes``; zero on every other strategy.
     """
+    resource_results_shortened: int = 0
+    """Tool results the superseded-resource stage replaced with a stand-in, over every pass.
+
+    A read a later successful change made stale. ``RESSHORT`` in ``strategy_notes``; zero on every
+    strategy without that stage, and on the composed row until ``--resource-tools`` is set and
+    the prompt has crossed its trigger.
+    """
+    resource_arguments_shortened: int = 0
+    """Call arguments that stage replaced: a write's body a later read or change superseded.
+
+    ``ARGSHORT`` in ``strategy_notes``.
+    """
+    resource_chars_reclaimed: int = 0
+    """Characters of result text and argument values those replacements removed. ``RESCHARS``."""
     compaction_diagnostics: dict[str, Any] = field(default_factory=dict[str, Any])
     record_text: str = ""
     """The recall record the run produced, exactly as the model wrote it.
@@ -1055,6 +1085,9 @@ def _strategy_notes(strategy: Any) -> tuple[str, ...]:
         ("chain_targets_reached", "CHAINTARGET"),
         ("chain_targets_missed", "CHAINSHORT"),
         ("chain_decisions_kept", "CHAINKEPT"),
+        ("resource_results_shortened", "RESSHORT"),
+        ("resource_arguments_shortened", "ARGSHORT"),
+        ("resource_chars_reclaimed", "RESCHARS"),
     ):
         value = getattr(strategy, attribute, None)
         if isinstance(value, int) and value:
@@ -1894,13 +1927,27 @@ async def run_live(
         wrapped.__doc__ = inner.__doc__
         return wrapped
 
-    scope_tools = [
+    scope_tools: list[Callable[..., Any]] = [
         _wrap(name.removeprefix("lookup_"), fn)
         for fn in make_scope_tools(
             scenario.tool_lookups, tool_result_tokens, narration=narration, placement=fact_placement
         )
         if (name := fn.__name__)
     ]
+    # One store for the whole run, shared by every rebuilt agent, as a host's files would be.
+    workspace = FileWorkspace() if scenario.file_facts else None
+    if workspace is not None:
+
+        def _counted(inner: Callable[..., str]) -> Callable[..., str]:
+            @functools.wraps(inner)
+            def counted(*args: Any, **kwargs: Any) -> str:
+                nonlocal tool_calls
+                tool_calls += 1
+                return inner(*args, **kwargs)
+
+            return counted
+
+        scope_tools += [_counted(fn) for fn in workspace.tools()]
 
     def build_binding(registry: SessionCompactionRegistry | None = None) -> LiveBinding:
         strategy = build_strategy(strategy_name, options)
@@ -1981,7 +2028,12 @@ async def run_live(
 
     error: str | None = None
     replies: list[str] = []
-    forced: dict[int, str] = dict(scenario.tool_turn_scopes) if force_tool_calls else {}
+    forced: dict[int, str] = (
+        {index: f"lookup_{scope}" for index, scope in scenario.tool_turn_scopes.items()}
+        | dict(scenario.forced_functions)
+        if force_tool_calls
+        else {}
+    )
     dropped: list[str] = []
     retries = 0
     throttled = 0.0
@@ -1993,6 +2045,7 @@ async def run_live(
         turn_options: dict[str, Any],
         before: Mapping[str, Any],
         before_decisions: Any | None,
+        before_files: dict[str, str] | None = None,
     ) -> Any:
         """Send one turn, waiting out throttling and dropped connections while the bounds allow.
 
@@ -2069,6 +2122,8 @@ async def run_live(
                     await sleep(delay)
                     await experiment.invalidate_view(session)
                     restore_state(session, before, recall_middleware, strategy, before_decisions)
+                    if workspace is not None and before_files is not None:
+                        workspace.restore(before_files)
         finally:
             # In a ``finally`` because the turn's spend is the turn's spend either way: a seed
             # that failed after four re-sends has to report them, and that is exactly the row
@@ -2101,6 +2156,7 @@ async def run_live(
         # session and strategy state before retrying, so no unmatched tool call survives.
         before = snapshot_state(session)
         before_decisions = snapshot_decisions(strategy, recall_middleware)
+        before_files = workspace.snapshot() if workspace is not None else None
         # Allow one correction per runtime option, plus tool_choice and max_tokens, then success.
         # Restore the session before resending a turn that may have persisted a partial tool call.
         extra = runtime_options.get("extra_body")
@@ -2120,13 +2176,13 @@ async def run_live(
                     # Requiring a function by name pins the scope as well as the call.
                     turn_options["tool_choice"] = {
                         "mode": "required",
-                        "required_function_name": f"lookup_{forced[turn_index]}",
+                        "required_function_name": forced[turn_index],
                     }
                 elif force_tool_calls:
                     # Forbid extra tool work outside the scripted lookup turns.
                     turn_options["tool_choice"] = "none"
             try:
-                return await _attempt(text, turn_options, before, before_decisions)
+                return await _attempt(text, turn_options, before, before_decisions, before_files)
             except Exception as exc:
                 option = None if isinstance(exc, ScenarioFailure) else unsupported_option(exc)
                 if (
@@ -2145,6 +2201,8 @@ async def run_live(
                     forced = {}
                 await experiment.invalidate_view(session)
                 restore_state(session, before, recall_middleware, strategy, before_decisions)
+                if workspace is not None and before_files is not None:
+                    workspace.restore(before_files)
         return None
 
     seeded = 0
@@ -2174,6 +2232,8 @@ async def run_live(
     seed_view = experiment.view_store.parts if experiment.view_store is not None else None
     decided = snapshot_decisions(strategy, recall_middleware)
     snapshot_prompt = serialize_history(agent, snapshot)
+    file_facts = workspace.facts(scenario.file_facts) if workspace is not None else ()
+    seed_files = workspace.snapshot() if workspace is not None else None
 
     probes: list[ProbeOutcome] = []
     questions_done = 0
@@ -2197,6 +2257,9 @@ async def run_live(
                     session = AgentSession(session_id=snapshot_session_id)
                 experiment.restore_view(seed_view)
                 restore_state(session, snapshot, recall_middleware, strategy, decided)
+                # A probe allowed tools may edit the files; each repeat starts from the seed's.
+                if workspace is not None and seed_files is not None:
+                    workspace.restore(seed_files)
                 mark = len(recorder.calls)
                 response = await _send(
                     question,
@@ -2245,6 +2308,7 @@ async def run_live(
         strategy, UserTurnAnchoredSummarizationCompactionStrategy
     )
     outcome = LiveOutcome(
+        file_facts=file_facts,
         strategy=strategy_name,
         calls=tuple(recorder.calls),
         answer=chr(10).join(probe.answer for probe in probes),
@@ -2292,6 +2356,9 @@ async def run_live(
         record_rewrites_skipped=_count(strategy, "record_rewrites_skipped"),
         last_resort_fallbacks=_count(strategy, "last_resort_fallbacks"),
         user_passes_waited=_count(strategy, "user_passes_waited"),
+        resource_results_shortened=_count(strategy, "resource_results_shortened"),
+        resource_arguments_shortened=_count(strategy, "resource_arguments_shortened"),
+        resource_chars_reclaimed=_count(strategy, "resource_chars_reclaimed"),
         # Taken from the snapshot rather than from the live session, so it is the record the
         # probes were answered from and not one a probe's own compaction pass moved.
         record_text=recall_record_text(agent, snapshot),
@@ -2463,6 +2530,8 @@ def score_samples(
     Returns:
         One tuple of fact outcomes per probe repeat, in repeat order.
     """
+    if outcome.file_facts:
+        return _file_samples(outcome)
     if not outcome.probes:
         return (score_answer(outcome.answer, scenario.facts, outcome.snapshot_prompt),)
     samples: list[tuple[FactOutcome, ...]] = []
@@ -2476,6 +2545,46 @@ def score_samples(
             samples.append(
                 score_answer(chr(10).join(answers), scenario.facts, outcome.snapshot_prompt)
             )
+    return tuple(samples)
+
+
+#: A file holding no planted value has nothing to quote; a marker no answer contains.
+_NO_VALUE_MARKER: Final[str] = "[{file_name} holds no planted value]"
+
+
+def _file_samples(outcome: LiveOutcome) -> tuple[tuple[FactOutcome, ...], ...]:
+    """Score the file scenario's answers against the files as the seed left them.
+
+    The observed values rather than the script's, so a failed edit that left a file at an
+    earlier value is answered correctly by that value. A file holding no planted value can
+    never be recalled.
+    """
+    samples: list[tuple[FactOutcome, ...]] = []
+    for repeat in range(1, outcome.probe_repeats + 1):
+        scopes, answers = outcome.sample(repeat)
+        answer = chr(10).join(
+            text for scope, text in zip(scopes, answers, strict=False) if scope == FILES_SCOPE
+        )
+        if not answers:
+            continue
+        score = score_file_answer(answer, outcome.file_facts, outcome.snapshot_prompt)
+        samples.append(
+            tuple(
+                FactOutcome(
+                    fact=PlantedFact(
+                        marker=file.fact.current
+                        or _NO_VALUE_MARKER.format(file_name=file.fact.file_name),
+                        kind=FILE_FACT_KIND,
+                        turn=0,
+                        description=f"current value of {file.fact.file_name}",
+                        scope=FILES_SCOPE,
+                    ),
+                    survived=file.current_in_prompt,
+                    recalled=file.verdict is FileVerdict.CURRENT,
+                )
+                for file in score.outcomes
+            )
+        )
     return tuple(samples)
 
 

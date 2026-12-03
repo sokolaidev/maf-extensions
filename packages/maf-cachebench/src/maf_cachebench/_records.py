@@ -19,7 +19,7 @@ from maf_compaction import (
 )
 
 from ._advisor import ModelPricing
-from ._configuration import CompactionOptions
+from ._configuration import CompactionOptions, Scenario
 from ._fill import FillPlan
 from ._summary import DEFAULT_MIN_CORRECTNESS
 
@@ -266,7 +266,10 @@ __all__ = [
 # Schema 26 distinguishes merge diagnostics and qualification from ordinary comparisons.
 # Schema 27 records the composed view mode and record request limits.
 # Schema 28 records the threshold for asking for a record above the sending budget.
-SCHEMA_VERSION: Final[int] = 28
+# Schema 29 adds the superseded-resource counts and ``resource_tools``; older records read
+# zero, since no row before it could shorten a superseded result or argument. It also adds
+# the file-editing scenario and its current/stale/missing counts, zero on older records.
+SCHEMA_VERSION: Final[int] = 29
 
 #: Versions this reader accepts, which is not only the current one.
 #:
@@ -544,6 +547,12 @@ class WorkloadSettings:
     """Requested reasoning effort, when the agent call overrides the provider default."""
     scenario_seed: int | None = None
     """Fixed input seed for pairing experiments across independent cache prefixes."""
+    scenario: str = Scenario.RECALL.value
+    """Which conversation ``--scenario`` selected: the planted-facts one, or file editing.
+
+    Left off the serialized block when it is the planted-facts one, so a cell recorded before
+    schema 29, which could run nothing else, keys exactly as it did.
+    """
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable mapping of these flags."""
@@ -551,6 +560,8 @@ class WorkloadSettings:
         for optional in ("agent_reasoning_effort", "scenario_seed"):
             if result[optional] is None:
                 del result[optional]
+        if result["scenario"] == Scenario.RECALL:
+            del result["scenario"]
         return result
 
 
@@ -576,6 +587,7 @@ def _workload_from_dict(data: Mapping[str, Any]) -> WorkloadSettings:
         server_history=bool(data["server_history"]),
         agent_reasoning_effort=data.get("agent_reasoning_effort"),
         scenario_seed=data.get("scenario_seed"),
+        scenario=str(data.get("scenario", Scenario.RECALL.value)),
     )
 
 
@@ -1417,6 +1429,26 @@ class SeedRecord:
     probe_long_output_tokens: int = 0
     cache_reported: bool | None = None
     """Whether every call reported cache reads; unknown on records before schema 22."""
+    resource_results_shortened: int = 0
+    """Tool results the superseded-resource stage replaced, over every pass: ``RESSHORT``.
+
+    Zero for every strategy without that stage, and on a record written before schema 29, which
+    is what those runs did: no row could shorten a superseded result.
+    """
+    resource_arguments_shortened: int = 0
+    """Call arguments that stage replaced, over every pass: ``ARGSHORT``."""
+    resource_chars_reclaimed: int = 0
+    """Characters of result text and argument values those replacements removed: ``RESCHARS``."""
+    files_current: int = 0
+    """File-scenario answers, over every probe repeat, that gave a file its current value.
+
+    With the two below, one verdict per file per answer: ``FILES:<current>/<stale>/<missing>``
+    in the flags column. Zero outside ``--scenario files`` and on a record before schema 29.
+    """
+    files_stale: int = 0
+    """Answers that gave a file an earlier value, or the body of the write that failed."""
+    files_missing: int = 0
+    """Answers that gave a file no value of its own at all."""
     error: str | None = None
     compaction_diagnostics: dict[str, Any] | None = None
     schema: int = SCHEMA_VERSION

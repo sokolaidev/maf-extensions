@@ -27,12 +27,15 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from agent_framework import Content, Message
 
 from ._transcripts import TRUE_CHARS_PER_TOKEN, filler_text, sized_text
 from ._types import Transcript, TranscriptTurn
+
+if TYPE_CHECKING:
+    from ._file_edits import FileFact
 
 __all__ = [
     "COMBINED_SCOPE",
@@ -269,6 +272,14 @@ class RecallScenario:
     has to call a real function instead, and it must return the same markers or the two
     modes would be scoring different conversations.
     """
+    forced_functions: Mapping[int, str] = field(default_factory=dict[int, str])
+    """Turn index mapped to the function name that turn pins, beside the lookup scopes.
+
+    For a scenario whose tools are not ``lookup_<scope>``: the file-editing one pins each
+    file tool by its own name.
+    """
+    file_facts: tuple[FileFact, ...] = ()
+    """The file-editing scenario's planted values, scored current, stale or missing."""
 
 
 def render_codes(codes: tuple[str, ...]) -> str:
