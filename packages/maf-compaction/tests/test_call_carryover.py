@@ -1323,6 +1323,96 @@ def test_a_view_that_does_not_fit_this_call_logs_why_at_debug(
     )
 
 
+def _called(call_id: str, message_id: str | None) -> list[Message]:
+    return [
+        Message(
+            "assistant",
+            [Content.from_function_call(call_id, "read", arguments="{}")],
+            message_id=message_id,
+        ),
+        Message(
+            "tool", [Content.from_function_result(call_id, result="r")], message_id=f"r-{call_id}"
+        ),
+    ]
+
+
+def _noted_view(first_id: str) -> tuple[list[Message], list[Message]]:
+    """A history of two tool rounds, and its view with both shed into one note."""
+    history = [
+        Message("user", ["Read them."], message_id="ask"),
+        *_called("a", first_id),
+        *_called("b", "call-b"),
+        Message("user", ["Next."], message_id="next"),
+    ]
+    view = copy.deepcopy(history)
+    assert AnchoredCompactionStrategy(max_input_tokens=1, tokenizer=TOKENIZER).shed_again(
+        view, [first_id, "r-a", "call-b", "r-b"]
+    )
+    (note,) = [message for message in view if _is_marker(message)]
+    assert note.additional_properties[GROUP_ANNOTATION_KEY][SUMMARY_OF_GROUP_IDS_KEY] == [
+        f"group_{first_id}",
+        "group_call-b",
+    ]
+    return history, view
+
+
+def test_a_view_resumes_when_this_call_numbered_a_new_message_with_an_id_the_view_holds() -> None:
+    """A list's positional ids are assigned without the view's. A reply this call added can be
+    numbered ``msg_6`` while a message of the view kept ``msg_6`` from a list numbered otherwise;
+    the reply gives that id up once it follows the view, and the view still fits."""
+    history, view = _noted_view("msg_6")
+    handed = copy.deepcopy(history)
+    handed[1].message_id = "msg_1"
+    messages = [*handed, *_called("c", "msg_6")]
+    standing = {message.message_id: message for message in view}
+    paired = [
+        (standing[kept.message_id], message, index)
+        for index, (kept, message) in enumerate(zip(history, handed, strict=True))
+    ]
+
+    assert _removals_unfit(view, messages, {1, 2, 3, 4}, messages[len(handed) :]) is None
+    resumed = apply_view(view, messages, Handed.take(messages), paired, len(handed))
+
+    assert resumed is not None and resumed.restored
+    assert messages[len(view)].message_id != "msg_6"
+    assert [m.message_id for m in messages].count("msg_6") == 1
+
+
+async def test_stored_positional_ids_from_another_numbering_cost_no_full_pass(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Stored messages that kept positional ids from an older list take the ids the framework
+    would give the store's id-less replies, which then number past the list's end, where the
+    next call's new reply is numbered: every later call resumes all the same."""
+    transcript = _transcript(0, 0, 12)
+    for pair in range(2):
+        transcript[3 + 2 * pair].message_id = f"msg_{len(transcript) + 2 + 2 * pair}"
+    strategy = _strategy(_Summarizer(), budget=_budget(transcript, 0.3), policy="shed")
+    host = _Rebuilding(transcript)
+    calls = 12
+
+    with caplog.at_level(logging.DEBUG, logger="maf_compaction._carryover"):
+        await _run(host, strategy, calls)
+
+    assert "does not fit this call's history" not in caplog.text
+    assert strategy.calls_resumed == calls - 1
+
+
+def test_a_view_holding_one_id_twice_names_both_groups_when_its_note_overlaps() -> None:
+    """A view that itself holds one positional id twice does not fit; the reason names the
+    groups the note's ids resolved to, and how many groups hold the shared id."""
+    history, view = _noted_view("msg_6")
+    view.extend(_called("c", "msg_6"))
+
+    unfit = _removals_unfit(view, history, set())
+
+    assert unfit == (
+        "a note's groups overlap at message 4: "
+        "group_msg_6 (tool_call 7-8, one of 2 groups with that id), "
+        "then group_call-b (tool_call 4-5)"
+    )
+
+
 @pytest.mark.parametrize(
     ("indices", "shown"), [({1}, "1"), ({1, 2, 3}, "1-3"), ({6, 1, 4, 5}, "1, 4-6")]
 )

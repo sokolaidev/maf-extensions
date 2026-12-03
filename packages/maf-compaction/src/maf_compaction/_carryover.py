@@ -492,11 +492,19 @@ def apply_view(
     resumed = [replacements.get(id(message), message) for message in view]
     taken = {message.message_id for message in resumed if message.message_id}
     for message in tail:
-        # This list's positional ids were assigned without the view's, so they can collide.
-        if message.message_id in taken and not durable_message_id(message.message_id):
+        if _taken_by_view(message, taken):
             message.message_id = None
     messages[:] = [*resumed, *tail]
     return Resumed(restored=True, changed=_sent(messages, stands_for) != before)
+
+
+def _taken_by_view(message: Message, taken: Collection[str]) -> bool:
+    """Whether a message handed after the view carries a positional id the view already holds.
+
+    This list's positional ids were assigned without the view's, so they can collide. Such a
+    message gives its id up once it follows the view, and grouping numbers it afresh.
+    """
+    return message.message_id in taken and not durable_message_id(message.message_id)
 
 
 def _positions(indices: Iterable[int]) -> str:
@@ -510,6 +518,15 @@ def _positions(indices: Iterable[int]) -> str:
     return ", ".join(str(first) if first == last else f"{first}-{last}" for first, last in runs)
 
 
+def _named(group: dict[str, Any], holding: dict[str, list[dict[str, Any]]]) -> str:
+    """A group by its id, kind and positions, and how many groups of the list share that id."""
+    group_id = group["group_id"]
+    named = f"{group_id} ({group['kind']} {group['start_index']}-{group['end_index']}"
+    if (shared := len(holding[group_id])) > 1:
+        named += f", one of {shared} groups with that id"
+    return f"{named})"
+
+
 def _removals_unfit(
     view: list[Message],
     messages: list[Message],
@@ -518,7 +535,7 @@ def _removals_unfit(
 ) -> str | None:
     """Why whole-group exclusions or their notes do not fit the history this call received.
 
-    None when they fit. The reason names positions and group kinds only.
+    None when they fit. The reason names positions, group kinds and group ids, never content.
 
     Args:
         view: The kept view.
@@ -534,9 +551,22 @@ def _removals_unfit(
     groups = group_messages(history)
     blocked = removal_blocks(history, groups)
     # A note is read off its neighbours in the list it was written into. The view still holds
-    # the records and notes the loaded history may lack, so notes are checked as the call sends.
-    sent = [message if message.message_id else copy(message) for message in [*view, *tail]]
-    by_id = {group["group_id"]: group for group in group_messages(sent)}
+    # the records and notes the loaded history may lack, so notes are checked as the call sends:
+    # with the tail's colliding positional ids given up, as ``apply_view`` gives them up.
+    taken = {message.message_id for message in view if message.message_id}
+    sent = [message if message.message_id else copy(message) for message in view]
+    for message in tail:
+        sending = message if message.message_id else copy(message)
+        if _taken_by_view(message, taken):
+            sending = copy(message)
+            sending.message_id = None
+        sent.append(sending)
+    # The framework gives a tool result it links to an earlier call its call's group id, so one
+    # id can name several groups.
+    holding: dict[str, list[dict[str, Any]]] = {}
+    for group in group_messages(sent):
+        holding.setdefault(group["group_id"], []).append(group)
+    by_id = {group_id: groups[-1] for group_id, groups in holding.items()}
     for group in groups:
         start, end = group["start_index"], group["end_index"]
         members = range(start, end + 1)
@@ -553,7 +583,7 @@ def _removals_unfit(
         group_ids = links[SUMMARY_OF_GROUP_IDS_KEY]
         source_ids: list[str | None] = []
         texts: list[str] = []
-        previous_end: int | None = None
+        previous: dict[str, Any] | None = None
         for group_id in group_ids:
             group = by_id.get(group_id)
             if group is None:
@@ -561,9 +591,12 @@ def _removals_unfit(
             start, end = group["start_index"], group["end_index"]
             if group["kind"] not in {"tool_call", "assistant_text"}:
                 return f"a note stands for messages {start}-{end}, a {group['kind']} group"
-            if previous_end is not None and start <= previous_end:
-                return f"a note's groups overlap at message {start}"
-            previous_end = end
+            if previous is not None and start <= previous["end_index"]:
+                return (
+                    f"a note's groups overlap at message {start}: "
+                    f"{_named(previous, holding)}, then {_named(group, holding)}"
+                )
+            previous = group
             text = AnchoredCompactionStrategy._note_for(sent, group)  # pyright: ignore[reportPrivateUsage]
             if text is None:
                 return f"a note stands for messages {start}-{end}, which no note describes"
