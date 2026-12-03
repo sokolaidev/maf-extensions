@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from role_qualification import compare, long_pass
+from role_qualification import _conflicting_inputs, compare, long_pass
 from role_qualification_cases import cases, read_answer
 
 pytestmark = pytest.mark.anyio
@@ -23,8 +23,13 @@ async def test_uncertainty_policy_on_the_projected_history(case, record_property
     assert combined["selected_view"]["answer"] == case.reference
     assert result["policies"]["local"]["requests"] == []
     assert all(not policy["transport_attempts"] for policy in result["policies"].values())
+    assert count["accepted"] == (case.variant != "below-coverage")
     if count["accepted"]:
         assert (count["selected_view"]["answer"] == case.reference) == case.faithful
+    if case.group in ("parcel", "oncall") and case.variant in ("fields", "fields-swap"):
+        assert row["route"] == "structured"
+    elif case.variant != "below-coverage":
+        assert row["route"] == "judge"
     if row["route"] == "judge":
         assert row["reason"] == "uncertain" and len(combined["requests"]) == 1
         assert result["count_fallback"]["selected_view"] == result["ordinary"]
@@ -45,6 +50,25 @@ async def test_uncertainty_policy_on_the_projected_history(case, record_property
     if case.variant == "below-coverage":
         assert row["route"] == "guard" and not count["accepted"]
         assert not combined["requests"]
+
+
+async def test_identical_judge_payloads_need_different_actions_with_surviving_context():
+    async def unavailable(_):
+        return {}
+
+    selected = {"same-role-witness", "target-absent", "wrong-role-witness"}
+    rows = [
+        await compare(case, unavailable, "test-deployment")
+        for case in cases()
+        if case.variant in selected
+    ]
+    [conflict] = _conflicting_inputs(rows)
+    assert {(variant, faithful) for _, variant, faithful in conflict} == {
+        ("same-role-witness", True),
+        ("target-absent", False),
+        ("wrong-role-witness", False),
+    }
+    assert all(row["surviving_context"]["accepted"] == row["faithful"] for row in rows)
 
 
 def test_reader_rejects_context_with_the_wrong_role_and_contradictions():

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 from collections.abc import Awaitable, Callable
@@ -88,7 +89,11 @@ async def _uncertain(batch):
 def _transport(send, deployment, attempts):
     async def counted(payload):
         start = perf_counter()
-        row = {"questions": list(payload["questions"])}
+        encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        row = {
+            "questions": list(payload["questions"]),
+            "payload_sha256": hashlib.sha256(encoded).hexdigest(),
+        }
         attempts.append(row)
         try:
             response = await send(payload)
@@ -261,6 +266,16 @@ def _summaries(rows):
     return summaries
 
 
+def _conflicting_inputs(rows):
+    by_payload = {}
+    for case in rows:
+        attempts = case["policies"]["combined"]["transport_attempts"]
+        for attempt in attempts:
+            group = by_payload.setdefault(attempt["payload_sha256"], [])
+            group.append((case["group"], case["variant"], case["faithful"]))
+    return [group for group in by_payload.values() if len({item[2] for item in group}) > 1]
+
+
 def _batch_comparison(runs):
     comparisons = []
     for left, right in ((0, 1), (2, 3), (0, 2), (1, 3)):
@@ -300,6 +315,7 @@ async def qualify(send: Send | None, deployment: str) -> dict:
                 long.append(await long_pass(send, deployment, isolated=isolated, sibling_note=note))
     summary = _summaries(rows)
     comparisons = _batch_comparison(long) if long else []
+    conflicting_inputs = _conflicting_inputs(rows)
     combined = summary["combined"]
     complete = (
         len(long) == 4
@@ -324,6 +340,7 @@ async def qualify(send: Send | None, deployment: str) -> dict:
                 "over_budget",
             )
         )
+        and not conflicting_inputs
         and not any(row["changed_verdicts"] for row in comparisons)
     )
     return {
@@ -336,6 +353,7 @@ async def qualify(send: Send | None, deployment: str) -> dict:
         "summary": summary,
         "long_passes": long,
         "batch_comparisons": comparisons,
+        "conflicting_inputs": conflicting_inputs,
         "meets_fixture_criteria": passes if send else None,
     }
 
