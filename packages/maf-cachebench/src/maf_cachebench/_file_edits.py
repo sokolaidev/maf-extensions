@@ -161,8 +161,17 @@ def _body(value: str, seed: int, body_tokens: int) -> str:
     return _value_line(value) + sized_text("", seed=seed, token_target=body_tokens) + "\n"
 
 
+def _split_lines(text: str) -> list[str]:
+    """Lines as the framework's file tools count them: split on a newline only, terminator kept.
+
+    Content ending in a newline has a final empty line, and empty content is one empty line.
+    """
+    segments = text.split(chr(10))
+    return [*(segment + chr(10) for segment in segments[:-1]), segments[-1]]
+
+
 def _numbered(text: str, start: int, end: int) -> str:
-    lines = text.splitlines(keepends=True)[start - 1 : end]
+    lines = _split_lines(text)[start - 1 : end]
     return "".join(f"{number}\t{line}" for number, line in enumerate(lines, start))
 
 
@@ -586,7 +595,7 @@ class FileWorkspace:
             if file_name not in self.files:
                 return _NOT_FOUND.format(name=file_name)
             text = self.files[file_name]
-            last = end_line if end_line is not None else len(text.splitlines())
+            last = end_line if end_line is not None else len(_split_lines(text))
             return _numbered(text, start_line, last)
 
         def file_access_replace(
@@ -606,7 +615,7 @@ class FileWorkspace:
             """Replace whole lines of a file by 1-based line number."""
             if file_name not in self.files:
                 return _NOT_FOUND.format(name=file_name)
-            lines = self.files[file_name].splitlines(keepends=True)
+            lines = _split_lines(self.files[file_name])
             numbers = [edit["line_number"] for edit in edits]
             # The provider refuses an empty list and a line targeted twice, whole.
             if not numbers or len(set(numbers)) != len(numbers):
