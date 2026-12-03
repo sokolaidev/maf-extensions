@@ -66,7 +66,13 @@ from ._anchored import (
     _is_marker,  # pyright: ignore[reportPrivateUsage]
 )
 from ._artifacts import coalesce_shed_notes, normalize_compaction_artifacts
-from ._background_records import BackgroundRecords, counted_history, has_records, member_key
+from ._background_records import (
+    BackgroundRecords,
+    counted_history,
+    earlier_turn_records,
+    has_records,
+    member_key,
+)
 from ._carryover import CarriedView, Handed, Resumed
 from ._carryover import logger as _carryover_logger
 from ._handed_form import handed_form
@@ -4688,6 +4694,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         powers: list[int] = [1]
         # Per record, where the run a batch from it may take ends (``merge_same_tool_first``).
         ends: list[int] = []
+        # Per record, where its side of the turn boundary ends: a limit, never a preference.
+        sides: list[int] = []
         probes = 0
         changed = False
 
@@ -4720,11 +4728,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 runs.append((runs[-1] * _RUN_BASE + value) % _RUN_MODULUS)
             while len(powers) <= len(groups):
                 powers.append(powers[-1] * _RUN_BASE % _RUN_MODULUS)
+            earlier = earlier_turn_records(messages, groups)
+            sides[:] = [earlier if index < earlier else len(groups) for index in range(len(groups))]
             ends[:] = (
                 _same_tool_segment_ends(covered_tools(messages, groups, active))
                 if self.merge_same_tool_first
                 else [len(groups)] * len(groups)
             )
+            ends[:] = [min(end, side) for end, side in zip(ends, sides, strict=True)]
             inputs = {(prompt_digest, digests[last(group)], limit) for group in groups}
             self._record_input_fits = {
                 key: fits for key, fits in self._record_input_fits.items() if key in inputs
@@ -4861,7 +4872,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     continue
                 for first in range(len(groups) - pending.count + 1):
                     if chain(first, pending.count) == pending.records:
-                        matches.append((first, pending))
+                        # One saved before batches stopped at the turn boundary can cross it:
+                        # dropped, so fresh selection takes each side apart.
+                        if first + pending.count <= sides[first]:
+                            matches.append((first, pending))
                         break
             self._pending_merges = [pending for _, pending in matches]
             matches = [
@@ -4935,6 +4949,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if share is None:
             if not over:
                 return False
+            # One side of the turn boundary: the earlier turns' records when two or more stand
+            # there, else the current turn's.
+            earlier = sides[0] if sides else 0
+            groups = groups[:earlier] if earlier >= 2 else groups[earlier:]
             groups, _ = await async_bounded_prefix_extent(
                 groups[: self.record_merge_max_records],
                 render=lambda prefix: _numbered_records([bodies[last(group)] for group in prefix]),
@@ -4991,12 +5009,18 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     batch = await capped(await search(cursor))
                     run = ends[cursor] - cursor
                     if len(batch) > run:
-                        found = batch
+                        # Across same-tool runs at most, never across the turn boundary.
+                        side = sides[cursor] - cursor
+                        found = batch[:side]
+                        if len(found) < len(batch) and (
+                            len(found) < 2 or await off_loop(size, found) > limit
+                        ):
+                            found = []
                         batch = batch[:run] if run >= 2 else []
                         # A shorter run need not fit where a longer one did.
                         if batch and await off_loop(size, batch) > limit:
                             batch = []
-                        if not batch and across is None:
+                        if not batch and across is None and found:
                             across = found
                 except _BatchProbesSpent:
                     interrupted = True
@@ -5535,8 +5559,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 lineage = source_key_lineage(answer.sources)
                 if answer.guarded == guarded and lineage is not None:
                     lineages.setdefault(answer.count, set()).add(lineage)
+            earlier = earlier_turn_records(messages, groups)
             for count, wanted_lineages in lineages.items():
                 for first in range(len(groups) - count + 1):
+                    if first < earlier < first + count:
+                        # Remembered before batches stopped at the turn boundary.
+                        continue
                     batch = groups[first : first + count]
                     lineage = source_lineage(messages, batch, keys=keys)
                     if lineage is not None and lineage in wanted_lineages:
@@ -5693,7 +5721,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     def _bounded_records(
         self, messages: list[Message], prompt: str
     ) -> tuple[list[dict[str, Any]], list[str]]:
-        groups = consolidatable_record_groups(messages)[: self.record_merge_max_records]
+        groups = consolidatable_record_groups(messages)
+        # The oldest record's side of the turn boundary, as a merge batch stays on one.
+        earlier = earlier_turn_records(messages, groups)
+        groups = (groups[:earlier] if earlier else groups)[: self.record_merge_max_records]
         bodies = record_bodies(messages, groups)
         batch = bounded_prefix(
             groups,
