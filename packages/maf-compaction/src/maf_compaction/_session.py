@@ -165,7 +165,11 @@ class SessionCompactionRegistry:
     stored-history pass that leaves other decisions than it is bound to (#3067), in an
     earlier-turns part and a current-turn part, and to resume a session from it when this
     process holds no carried view of it (#2995). ``view_agent`` keys this registry's views
-    apart from other agents' views of the same conversation. The store must be trusted
+    apart from other agents' views of the same conversation. ``stored_view_covers_run`` says
+    which list the stored-history pass's view covers: the whole stored list, the default, for a
+    host that hands the next turn that list as the pass left it, or only what the host handed
+    the turn, for a host that rebuilds its history and hands the run's messages back in another
+    form (#3075). The store must be trusted
     storage, as session state is: see :class:`CompactedViewStore`.
     """
 
@@ -179,6 +183,7 @@ class SessionCompactionRegistry:
         saved_view_key: str | None = None,
         view_store: CompactedViewStore | None = None,
         view_agent: str = DEFAULT_VIEW_AGENT,
+        stored_view_covers_run: bool = True,
     ) -> None:
         if max_cached_sessions < 0:
             raise ValueError("max_cached_sessions must be non-negative.")
@@ -195,6 +200,7 @@ class SessionCompactionRegistry:
         self.saved_view_key = saved_view_key
         self.view_store = view_store
         self.view_agent = view_agent
+        self.stored_view_covers_run = stored_view_covers_run
         # What this process knows of each session's stored view; dropped with the session.
         self._views: dict[str, _ViewState] = {}
         # Per session, how many sources the running turn's first pass was handed: what the
@@ -364,8 +370,12 @@ class SessionCompactionRegistry:
         The stored view is bound to the decisions of its last write. A pass after it that
         writes nothing, or this pass deciding on what the run produced, moves them, and the
         next turn would decline that view (#3067): the view of the list this pass leaves is
-        written instead. Only a view this process wrote or restored is kept current: of any
-        other, the decisions it is bound to are not known here.
+        written instead. With ``stored_view_covers_run`` it covers the whole stored list, for a
+        host that hands the next turn that list as this pass left it. Without it the view is
+        cut at what the host handed the turn, as a per-call write is: a host that rebuilds its
+        history hands the run's own messages back in another form, which a view of the whole
+        stored list does not fit (#3075). Only a view this process wrote or restored is kept
+        current: of any other, the decisions it is bound to are not known here.
         """
         session, stack = self._active_phase()
         session_id = session.session_id
@@ -381,7 +391,17 @@ class SessionCompactionRegistry:
             return await strategy(messages)
         changed, carried = await strategy.compact_stored(messages, bound=state.bound)
         if carried:
-            await _guarded_view_io(self._persist_view(session_id, strategy))
+            turn = None if self.stored_view_covers_run else self._handed.get(session_id)
+            if turn is not None and not turn.mapped:
+                # The count no longer names the handed sources (:meth:`_note_handed`), so the
+                # cut cannot be made: the turn's earlier write stays, as after a per-call pass.
+                self.note_view_skip(session_id, ViewWriteSkip.TURN_UNMAPPED)
+            else:
+                await _guarded_view_io(
+                    self._persist_view(
+                        session_id, strategy, handed_sources=None if turn is None else turn.count
+                    )
+                )
         return changed
 
     def _view_key(self, session_id: str, part: ViewPart | ViewMetadata) -> ViewKey:
