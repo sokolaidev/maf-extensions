@@ -79,7 +79,13 @@ from ._handed_form import handed_form
 from ._media import annotate_token_counts, structural_counter
 from ._merge_coverage import LossyMerge, MergeCoverage
 from ._offload import off_loop, steps_locked
-from ._persisted_view import join_layouts, source_turn_boundary, split_layout_data
+from ._persisted_view import (
+    join_layouts,
+    names_sources,
+    source_turn_boundary,
+    source_turn_start,
+    split_layout_data,
+)
 from ._preserve import (
     PRESERVE_REASON_KEY,
     STANDS_IN_KEY,
@@ -2962,11 +2968,21 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             return ViewWriteSkip.UNREPRESENTABLE
         if handed_sources is not None and handed_sources < len(data["sources"]):
             handed = split_layout_data(data, handed_sources)
-            # An inserted message in the part left out can stand for a handed source the kept
-            # part shows excluded, a merge of handed and produced records by its lineage, which
-            # the split does not read: kept without it, the view would lose those facts. The
-            # turn's earlier write, from before that message, stays the stored view.
-            if handed is None or any("insert" in entry for entry in handed[1]["order"]):
+            # The split refuses an insert that names sources on both sides. One that names none
+            # is a written record, which a merge of handed and produced records would leave in
+            # the part left out while the kept part shows the handed one excluded: kept without
+            # it, the view would lose those facts. A record stands for records on its own side
+            # of the turn boundary only, so that can happen only when the host handed part of
+            # the current turn (#3115), or no turn has started and every record is on one side;
+            # then the turn's earlier write stays the stored view.
+            turn_start = source_turn_start(carried.states, carried.contents, carried.links)
+            if handed is None or (
+                (turn_start is None or handed_sources > turn_start + 1)
+                and any(
+                    "insert" in entry and not names_sources(entry["insert"])
+                    for entry in handed[1]["order"]
+                )
+            ):
                 return ViewWriteSkip.PRODUCED_ACROSS_CUT
             data = handed[0]
         boundary = min(source_turn_boundary(carried.states), len(data["sources"]))

@@ -1032,15 +1032,30 @@ async def test_the_turns_handed_count_goes_with_a_released_view_and_an_invalidat
     assert "counted" not in registry._handed
 
 
-async def test_a_cut_that_would_leave_out_an_inserted_message_is_not_written(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("resumed", "user_messages"), [(True, True), (False, True), (False, False)]
+)
+async def test_a_cut_that_would_leave_out_a_record_of_handed_sources_is_not_written(
+    monkeypatch: pytest.MonkeyPatch, resumed: bool, user_messages: bool
 ) -> None:
+    """A record left out of the cut can stand for a handed source only in a resumed turn.
+
+    A record stands for records on its own side of the turn boundary. When the host handed
+    part of the current turn, as a run resumed after an approval is, a record after the run's
+    messages may stand for one of those handed sources, and the view is not written. When the
+    handed list ends at the turn's user message it cannot, and the view is written (#3115).
+    With no user message no turn has started, every record is on one side, and it is not written.
+    """
     from maf_compaction import _composed, _saved_view
 
     transcript = _transcript(14, 10, 6)
     registry = _registry(_budget(transcript, 0.6), [], view_store=InMemoryViewStore())
     session = AgentSession(session_id="merged")
     in_run = copy.deepcopy(transcript)
+    if not user_messages:
+        in_run = [message for message in in_run if message.role != "user"]
+    if resumed:
+        in_run += _call_pair("calls_run0", "{}", "af-call-0", call_id="run0")
     await _run_pass(registry, session, in_run)
     handed = registry._handed["merged"].count
     await _run_pass(registry, session, [*in_run, *_call_pair("calls_run1", "{}", "af-call-1")])
@@ -1050,6 +1065,61 @@ async def test_a_cut_that_would_leave_out_an_inserted_message_is_not_written(
     def with_merge_after_the_run(carried: Any) -> Any:
         # A merged record placed after the run's own messages, as a merge spanning handed and
         # produced records is; it names no summary sources, so the split puts it after them.
+        data = layout_data(carried)
+        assert data is not None
+        merged = Message("assistant", ["Merged record."], message_id="merge1").to_dict()
+        return {**data, "order": [*data["order"], {"insert": merged}]}
+
+    monkeypatch.setattr(_composed, "_layout_data", with_merge_after_the_run)
+
+    skipped = resumed or not user_messages
+    assert (strategy.persisted_view_parts(handed_sources=handed) is None) is skipped
+    if not user_messages:
+        # One handed source and no user message: source 0 is no turn's start.
+        assert strategy.persisted_view_parts(handed_sources=1) is None
+    assert strategy.persisted_view_parts() is not None
+
+
+async def test_a_stored_user_summary_ending_the_handed_list_is_no_turn_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The handed list ends with a stored user summary after a record of the current turn.
+
+    Merge batching passes a user summary over when it looks for the turn's start, so the
+    handed record before it is the current turn's and a record after the run's messages may
+    stand for it: the write is skipped, as for any resumed turn.
+    """
+    from agent_framework._compaction import (
+        GROUP_ANNOTATION_KEY,
+        SUMMARY_OF_GROUP_IDS_KEY,
+        SUMMARY_OF_MESSAGE_IDS_KEY,
+    )
+
+    from maf_compaction import _composed, _saved_view
+    from maf_compaction._artifacts import USER_SUMMARY_MARKER
+
+    transcript = _transcript(14, 10, 6)
+    registry = _registry(_budget(transcript, 0.6), [], view_store=InMemoryViewStore())
+    session = AgentSession(session_id="summary-last")
+    summary = Message(
+        role="user", contents=[USER_SUMMARY_MARKER + " A summary."], message_id="stored-summary"
+    )
+    summary.additional_properties[GROUP_ANNOTATION_KEY] = {
+        SUMMARY_OF_MESSAGE_IDS_KEY: ["earlier"],
+        SUMMARY_OF_GROUP_IDS_KEY: ["earlier"],
+    }
+    in_run = [
+        *copy.deepcopy(transcript),
+        *_call_pair("calls_run0", "{}", "af-call-0", call_id="run0"),
+        summary,
+    ]
+    await _run_pass(registry, session, in_run)
+    handed = registry._handed["summary-last"].count
+    await _run_pass(registry, session, [*in_run, *_call_pair("calls_run1", "{}", "af-call-1")])
+    strategy = cast(_Composed, registry._cache["summary-last"].strategy)
+    layout_data = _saved_view._layout_data
+
+    def with_merge_after_the_run(carried: Any) -> Any:
         data = layout_data(carried)
         assert data is not None
         merged = Message("assistant", ["Merged record."], message_id="merge1").to_dict()
@@ -2053,6 +2123,65 @@ async def test_a_turn_restored_after_a_pass_stopped_before_matching_reads_as_res
     )
 
 
+async def test_a_turn_that_rewrites_the_runs_own_records_leaves_a_view_the_next_turn_restores(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """#3115: a written record in the run's part stands for the run's records alone.
+
+    The host handed nothing of the current turn but its user message, and a record never stands
+    for records across the turn boundary, so each pass writes the handed part with the decisions
+    it left. The next turn restores it and sends what a full rebuild from the same decisions
+    sends.
+    """
+    from test_record_budget import _record_pair
+
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="reshaped")
+    first = _registry(budget, [], view_store=store)
+    in_run = copy.deepcopy(transcript)
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _run_pass(first, session, in_run)
+        for index in range(4):
+            in_run = [*in_run, *_record_pair(100 + index)]
+            await _run_pass(first, session, in_run)
+        first.release_carried_view("reshaped")
+    assert _turn_lines(caplog) == [
+        (
+            "Compaction persisted view turn: start=not offered, written=5, skipped=0, "
+            "conflicts=0, unobserved=0."
+        )
+    ], _turn_lines(caplog)
+
+    def next_turn() -> list[Message]:
+        """The stored history as a host hands it: no message a pass inserted, then the user."""
+        return [
+            *copy.deepcopy(transcript),
+            *(message for index in range(4) for message in _record_pair(100 + index)),
+            Message(role="user", contents=["And then?"], message_id="turn-next"),
+        ]
+
+    async def sent(registry: Any, running: AgentSession) -> list[Any]:
+        messages = next_turn()
+        await _run_pass(registry, running, messages)
+        return [
+            (m.message_id, m.role, [c.to_dict() for c in m.contents])
+            for m in project_included_messages(messages)
+        ]
+
+    rebuilding = AgentSession(session_id="reshaped")
+    rebuilding.state.update(copy.deepcopy(session.state))
+    expected = await sent(_registry(budget, [], view_store=InMemoryViewStore()), rebuilding)
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        restored = await sent(_registry(budget, [], view_store=store), session)
+
+    assert _modes(caplog) == ["persisted view restored"], _modes(caplog)
+    assert restored == expected
+
+
 async def test_recall_between_incremental_passes_never_rebuilds_the_view(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -2082,3 +2211,40 @@ async def test_recall_between_incremental_passes_never_rebuilds_the_view(
     assert [("incremental" in line, "rebuild reason" in line) for line in passes[1:]] == [
         (True, False)
     ] * 4, passes
+
+
+async def test_a_users_message_that_starts_with_the_summary_marker_still_starts_the_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A summary is told by its marker and its source links together, never the text alone.
+
+    The handed list ends at a user's own message whose text starts with the marker. It carries
+    no summary links, so the turn starts there and a record after the run's messages stands for
+    the run's own: the view is written.
+    """
+    from maf_compaction import _composed, _saved_view
+    from maf_compaction._artifacts import USER_SUMMARY_MARKER
+
+    transcript = _transcript(14, 10, 6)
+    assert transcript[-1].role == "user"
+    in_run = copy.deepcopy(transcript)
+    in_run[-1] = Message(
+        role="user", contents=[USER_SUMMARY_MARKER + " is how my note begins."], message_id="mine"
+    )
+    registry = _registry(_budget(in_run, 0.6), [], view_store=InMemoryViewStore())
+    session = AgentSession(session_id="literal-marker")
+    await _run_pass(registry, session, in_run)
+    handed = registry._handed["literal-marker"].count
+    await _run_pass(registry, session, [*in_run, *_call_pair("calls_run1", "{}", "af-call-1")])
+    strategy = cast(_Composed, registry._cache["literal-marker"].strategy)
+    layout_data = _saved_view._layout_data
+
+    def with_record_after_the_run(carried: Any) -> Any:
+        data = layout_data(carried)
+        assert data is not None
+        merged = Message("assistant", ["Merged record."], message_id="merge1").to_dict()
+        return {**data, "order": [*data["order"], {"insert": merged}]}
+
+    monkeypatch.setattr(_composed, "_layout_data", with_record_after_the_run)
+
+    assert strategy.persisted_view_parts(handed_sources=handed) is not None

@@ -14,13 +14,19 @@ overwrite or remove a newer view: the loser gets :class:`ViewWriteConflict` and 
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Final, Protocol, cast
 
 from agent_framework import Message
-from agent_framework._compaction import GROUP_ANNOTATION_KEY, SUMMARY_OF_MESSAGE_IDS_KEY
+from agent_framework._compaction import (
+    GROUP_ANNOTATION_KEY,
+    SUMMARY_OF_GROUP_IDS_KEY,
+    SUMMARY_OF_MESSAGE_IDS_KEY,
+)
 
+from ._artifacts import USER_SUMMARY_MARKER
 from ._carryover import Handed
 from ._saved_view import _flags, _state  # pyright: ignore[reportPrivateUsage]
 from ._view_digest import canonical_json, json_digest
@@ -337,12 +343,65 @@ def join_layouts(earlier: str, current: str) -> str | None:
     )
 
 
-def source_turn_boundary(states: list[tuple[Any, ...]]) -> int:
-    """:func:`turn_boundary` over a carried view's source states, whose first field is the role."""
+def source_turn_start(
+    states: list[tuple[Any, ...]],
+    contents: Sequence[Sequence[Any]] | None = None,
+    links: Sequence[Any] | None = None,
+) -> int | None:
+    """Index of the source the current turn starts at, or None when no source is a user message.
+
+    Over a carried view's source states, whose first field is the role. With the sources'
+    ``contents`` and captured ``links``, a stored copy of a user summary is passed over, as
+    merge batching passes one over (:func:`~._background_records.turn_start`): it is a pass's
+    insert, not the user's. A summary is told as :func:`~._artifacts.is_user_summary` tells
+    one, by its marker text and its source links together, so a user's own message that starts
+    with the marker still starts a turn.
+    """
     for index in range(len(states) - 1, -1, -1):
-        if str(states[index][0]) == _USER_ROLE:
-            return index
-    return 0
+        if str(states[index][0]) != _USER_ROLE:
+            continue
+        if (
+            contents is not None
+            and links is not None
+            and _reads_as_user_summary(contents[index], links[index])
+        ):
+            continue
+        return index
+    return None
+
+
+def _reads_as_user_summary(items: Sequence[Any], links: Any) -> bool:
+    """Whether a source is a stored user summary: the marker text and its source links."""
+    text = next((item.text for item in items if getattr(item, "text", None)), "")
+    return str(text).startswith(USER_SUMMARY_MARKER) and _names_summary_sources(links)
+
+
+def _names_summary_sources(links: Any) -> bool:
+    """Whether captured links hold nonempty message and group ids, as a summary's do.
+
+    ``links`` is a source's frozen group annotation: pairs of a key and its frozen value.
+    """
+    if not isinstance(links, tuple):
+        return False
+    found: dict[str, Any] = {}
+    for pair in cast(tuple[Any, ...], links):
+        if isinstance(pair, tuple):
+            entry = cast(tuple[Any, ...], pair)
+            if len(entry) == 2:
+                found[str(entry[0])] = entry[1]
+    for key in (SUMMARY_OF_MESSAGE_IDS_KEY, SUMMARY_OF_GROUP_IDS_KEY):
+        ids: Any = found.get(key)
+        if not isinstance(ids, tuple) or not ids:
+            return False
+        values = cast(tuple[Any, ...], ids)
+        if not all(isinstance(value, str) and bool(value) for value in values):
+            return False
+    return True
+
+
+def source_turn_boundary(states: list[tuple[Any, ...]]) -> int:
+    """:func:`turn_boundary` over a carried view's source states: the turn's start, or 0."""
+    return source_turn_start(states) or 0
 
 
 def _covered_ids(insert: dict[str, Any]) -> list[Any]:
@@ -357,6 +416,15 @@ def _covered_ids(insert: dict[str, Any]) -> list[Any]:
     if not isinstance(ids, list):
         return []
     return cast(list[Any], ids)
+
+
+def names_sources(insert: dict[str, Any]) -> bool:
+    """Whether an inserted message names what it stands for, as a summary or a note does.
+
+    A written record names none: it stands for the records before it on its own side of the
+    turn boundary.
+    """
+    return bool(_covered_ids(insert))
 
 
 def split_saved_layout(layout: str, boundary: int) -> tuple[str, str] | None:
