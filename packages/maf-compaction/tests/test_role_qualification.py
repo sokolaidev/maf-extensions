@@ -1,0 +1,69 @@
+"""Independent readback and budget checks for the frozen strategy qualification cases."""
+
+import pytest
+from role_qualification import compare, long_pass
+from role_qualification_cases import cases, read_answer
+
+pytestmark = pytest.mark.anyio
+
+
+@pytest.mark.parametrize("case", cases(), ids=lambda case: case.group + "-" + case.variant)
+async def test_uncertainty_policy_on_the_projected_history(case):
+    result = await compare(case)
+    count = result["count"]
+    retained = result["retained"]
+    combined = result["policies"]["combined"]
+    row = combined["observation"]
+    assert retained["answer"] == case.reference
+    assert retained["fits"] == (retained["tokens"] <= retained["budget"])
+    assert retained["budget"] == result["ordinary"]["budget"]
+    assert combined["selected_view"]["answer"] == case.reference
+    assert result["policies"]["local"]["requests"] == []
+    assert all(not policy["transport_attempts"] for policy in result["policies"].values())
+    if count["accepted"]:
+        assert (count["selected_view"]["answer"] == case.reference) == case.faithful
+    if row["route"] == "judge":
+        assert row["reason"] == "uncertain" and len(combined["requests"]) == 1
+        assert result["count_fallback"]["selected_view"] == result["ordinary"]
+        assert combined["selected_view"] == retained
+    elif row["route"] == "structured":
+        assert combined["requests"] == []
+        assert combined["accepted"] == case.faithful
+    if case.group in ("parcel", "oncall") and case.variant in ("prose", "prose-swap"):
+        assert row["route"] == "judge" and count["accepted"]
+        assert result["ordinary"]["fits"] and retained["fits"]
+        assert result["ordinary"]["tokens"] < retained["tokens"]
+    if case.variant in ("same-role-witness", "target-absent", "wrong-role-witness"):
+        assert count["accepted"]
+        assert result["surviving_context"]["accepted"] == (case.variant == "same-role-witness")
+    if case.variant == "below-coverage":
+        assert row["route"] == "guard" and not count["accepted"]
+        assert not combined["requests"]
+
+
+def test_reader_rejects_context_with_the_wrong_role_and_contradictions():
+    case = cases()[0]
+    assert read_answer(case, "Previous queue: Q-7184") is None
+    assert read_answer(case, "Dispatch queue: Q-7184. Route the parcel to Q-9356.") is None
+    assert read_answer(case, "Route the parcel to Q-9356.") == "Q-9356"
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+async def test_long_qualification_transport_counts_and_source_note(isolated):
+    calls = []
+
+    async def send(payload):
+        calls.append(len(payload["questions"]))
+        return {
+            "model": "Microsoft-Decision-1.1",
+            "answers": {
+                key: {"type": "choice", "choice": "uncertain", "probabilities": {"uncertain": 1.0}}
+                for key in payload["questions"]
+            },
+        }
+
+    result = await long_pass(send, "unit-test", isolated=isolated, sibling_note=True)
+    assert sum(calls) == result["summarizer_calls"] == 18
+    assert len(result["transport_attempts"]) == len(result["requests"]) == len(calls)
+    assert calls == ([1] * 18 if isolated else [8, 8, 2])
+    assert sum("archive this receipt." in str(item) for item in result["evidence"].values()) == 1

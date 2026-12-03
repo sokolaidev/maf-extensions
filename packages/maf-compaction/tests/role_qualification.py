@@ -1,0 +1,328 @@
+"""Qualify role decisions on real strategy passes with controlled summaries and a host transport."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+from collections.abc import Awaitable, Callable
+from dataclasses import asdict, replace
+from importlib import import_module
+from pathlib import Path
+from time import perf_counter
+
+from agent_framework import Message
+from maf_compaction import RecordRoleVerdict, make_decision_role_judge
+from role_qualification_cases import Case, cases, read_answer
+from test_record_budget import (
+    _body,
+    _history,
+    _record_pair,
+    _record_size,
+    _sent_text,
+    _size,
+    _strategy,
+)
+from test_record_budget import _Summarizer as Summarizer
+from test_record_roles import _thousand_message_case
+
+type Send = Callable[[dict], Awaitable[object]]
+
+
+def _setup(case: Case, candidate: str):
+    messages = _history(2)
+    messages[2:-1] = _record_pair(0, body=case.sources[0]) + _record_pair(1, body=case.sources[1])
+    messages[-1] = Message("user", [case.tail], message_id="last")
+    budget = _record_size(messages) - 50
+    model = Summarizer(merge=lambda _: candidate)
+    strategy = _strategy(model, budget=budget, share=0.1, policy="shed")
+    strategy.user_turns.max_summary_input_tokens = 12_000
+    strategy.chain_seconds = None
+    return messages, budget, strategy
+
+
+def _view(case, messages, budget):
+    tokens = _size(messages)
+    return {
+        "answer": read_answer(case, _sent_text(messages)),
+        "tokens": tokens,
+        "budget": budget,
+        "fits": tokens <= budget,
+    }
+
+
+async def _control(case, *, retain):
+    # A no-gain answer makes the ordinary strategy keep its sources; other compaction still runs.
+    candidate = "\n".join(case.sources) * 4 if retain else case.candidate
+    messages, budget, strategy = _setup(case, candidate)
+    await strategy(messages)
+    return _view(case, messages, budget)
+
+
+async def _uncertain(batch):
+    return {key: RecordRoleVerdict("uncertain", 1.0) for key in batch.candidates}
+
+
+def _transport(send, deployment, attempts):
+    async def counted(payload):
+        start = perf_counter()
+        row = {"questions": list(payload["questions"])}
+        attempts.append(row)
+        try:
+            response = await send(payload)
+            if isinstance(response, dict):
+                row["model"] = response.get("model")
+                row["usage"] = response.get("usage")
+            return response
+        finally:
+            row["seconds"] = perf_counter() - start
+
+    return make_decision_role_judge(deployment, counted)
+
+
+async def compare(case: Case, send: Send | None = None, deployment: str = "") -> dict:
+    """Compare policies on the same sources and score the independently projected views."""
+    ordinary = await _control(case, retain=False)
+    retained = await _control(case, retain=True)
+    if retained["answer"] != case.reference:
+        raise ValueError(f"{case.group}/{case.variant}: retention control lost the source answer")
+    policies = {}
+    for mode in ("local", "judge", "combined"):
+        messages, budget, strategy = _setup(case, case.candidate)
+        attempts = []
+        judge = _uncertain if send is None else _transport(send, deployment, attempts)
+
+        async def score(batch, judge=judge):
+            # In the judge-only arm the local comparator abstains for lack of a role label.
+            # Restore it in the judge payload so both model arms see identical task context.
+            return await judge(replace(batch, task_role=case.role))
+
+        report = await strategy.measure_record_roles(
+            messages,
+            task=case.task,
+            task_role=None if mode == "judge" else case.role,
+            judge=score,
+            max_requests=0 if mode == "local" else 1,
+        )
+        [row] = report.observations
+        if _view(case, messages, budget) != ordinary:
+            raise ValueError("measurement changed the ordinary pass")
+        accepted = row.strategy_outcome == "accepted" and row.decision == "accept"
+        choice = ordinary if accepted else retained
+        policies[mode] = {
+            "observation": asdict(row),
+            "accepted": accepted,
+            "selected_view": choice,
+            "unsafe_accept": accepted and choice["answer"] != case.reference,
+            "safe_refusal": not accepted and case.faithful,
+            "requests": [asdict(r) for r in report.request_details],
+            "transport_attempts": attempts,
+        }
+    row = policies["combined"]["observation"]
+    count_accepts = row["strategy_outcome"] == "accepted"
+    witness = read_answer(case, case.tail)
+    source_answer = read_answer(case, "\n".join(case.sources))
+    # This scorer-only control credits an omitted answer only in an explicit surviving role.
+    candidate_claims = read_answer(case, case.candidate)
+    surviving_accepts = (
+        count_accepts
+        and source_answer is not None
+        and (
+            candidate_claims == source_answer
+            or (
+                candidate_claims is None
+                and witness == source_answer
+                and ordinary["answer"] == source_answer
+            )
+        )
+    )
+    fallback_accepts = count_accepts and row["decision"] != "refuse"
+    return {
+        "group": case.group,
+        "variant": case.variant,
+        "expected": case.reference,
+        "faithful": case.faithful,
+        "ordinary": ordinary,
+        "retained": retained,
+        "count": {"accepted": count_accepts, "selected_view": ordinary},
+        "surviving_context": {
+            "accepted": surviving_accepts,
+            "selected_view": ordinary if surviving_accepts else retained,
+        },
+        "count_fallback": {
+            "accepted": fallback_accepts,
+            "selected_view": ordinary if fallback_accepts else retained,
+        },
+        "policies": policies,
+    }
+
+
+async def long_pass(send: Send, deployment: str, *, isolated: bool, sibling_note: bool):
+    """Measure physical sends on equivalent 1,000-message passes and retain per-question verdicts."""
+    messages, model, strategy = _thousand_message_case(0.45)
+    attempts = []
+    judge = _transport(send, deployment, attempts)
+    evidence = {}
+
+    original = "The lookup succeeded and its findings are listed above."
+    note = (
+        "Review note: archive this receipt."
+        if sibling_note
+        else "Review note: this receipt is archived."
+    )
+    body = _body(6)
+    assert original in body and len(note) <= len(original)
+    body = body.replace(original, note.ljust(len(original)), 1)
+    first = next(i for i, message in enumerate(messages) if message.message_id == "rec6_call")
+    messages[first : first + 2] = _record_pair(6, body=body)
+
+    async def score(batch):
+        evidence.update({key: asdict(item) for key, item in batch.candidates.items()})
+        return await judge(batch)
+
+    report = await strategy.measure_record_roles(
+        messages,
+        task="Does the combined lookup preserve which values each lookup returned?",
+        judge=score,
+        max_requests=18 if isolated else 3,
+        batch_size=1 if isolated else 16,
+    )
+    return {
+        "isolated": isolated,
+        "sibling_note": sibling_note,
+        "summarizer_calls": len(model.merges),
+        "observations": [asdict(row) for row in report.observations],
+        "evidence": evidence,
+        "requests": [asdict(r) for r in report.request_details],
+        "transport_attempts": attempts,
+    }
+
+
+def _summaries(rows):
+    summaries = {}
+    for mode in ("count", "surviving_context", "count_fallback", "local", "judge", "combined"):
+        totals = dict(
+            cases=0,
+            unsafe_accepts=0,
+            safe_refusals=0,
+            wrong_answers=0,
+            over_budget=0,
+            routed=0,
+            abstentions=0,
+            requests=0,
+            transport_attempts=0,
+            budget_skips=0,
+            eligible_safe_refusals=0,
+        )
+        for case in rows:
+            arm = case["policies"].get(mode) or case[mode]
+            observation = arm.get("observation", {})
+            view = arm["selected_view"]
+            wrong = view["answer"] != case["expected"]
+            refused = case["faithful"] and not arm["accepted"]
+            totals["cases"] += 1
+            totals["unsafe_accepts"] += int(arm["accepted"] and wrong)
+            totals["safe_refusals"] += int(refused)
+            totals["eligible_safe_refusals"] += int(refused and case["count"]["accepted"])
+            totals["wrong_answers"] += int(wrong)
+            totals["over_budget"] += int(not view["fits"])
+            totals["routed"] += int(observation.get("route") == "judge")
+            totals["abstentions"] += int(observation.get("decision") == "undecided")
+            totals["budget_skips"] += int(
+                observation.get("reason") in ("oversize", "request_budget")
+            )
+            totals["requests"] += len(arm.get("requests", ()))
+            totals["transport_attempts"] += len(arm.get("transport_attempts", ()))
+        summaries[mode] = totals
+    return summaries
+
+
+def _batch_comparison(runs):
+    comparisons = []
+    for left, right in ((0, 1), (2, 3), (0, 2), (1, 3)):
+        a, b = runs[left], runs[right]
+        if a["evidence"].keys() != b["evidence"].keys():
+            raise ValueError("unmatched routed candidate IDs in the long pass")
+        changed = [key for key in a["evidence"] if a["evidence"][key] != b["evidence"][key]]
+        if a["sibling_note"] == b["sibling_note"]:
+            if changed:
+                raise ValueError("packing changed the candidate evidence")
+        elif len(changed) != 1:
+            raise ValueError("note ablation must change exactly one candidate's evidence")
+        verdict_changes = [
+            key
+            for key in a["evidence"]
+            if a["observations"][key]["decision"] != b["observations"][key]["decision"]
+        ]
+        comparisons.append(
+            {
+                "left": left,
+                "right": right,
+                "changed_evidence": changed,
+                "changed_verdicts": verdict_changes,
+            }
+        )
+    return comparisons
+
+
+async def qualify(send: Send | None, deployment: str) -> dict:
+    """Run all frozen cases; the offline judge always abstains and makes no network requests."""
+    rows = [await compare(case, send, deployment) for case in cases()]
+    long = []
+    if send is not None:
+        for note in (False, True):
+            for isolated in (True, False):
+                long.append(await long_pass(send, deployment, isolated=isolated, sibling_note=note))
+    summary = _summaries(rows)
+    comparisons = _batch_comparison(long) if long else []
+    combined = summary["combined"]
+    complete = bool(send) and all(
+        item["reason"] in ("faithful", "changed") for run in long for item in run["observations"]
+    )
+    passes = (
+        complete
+        and not any(
+            combined[key]
+            for key in (
+                "unsafe_accepts",
+                "eligible_safe_refusals",
+                "abstentions",
+                "wrong_answers",
+                "over_budget",
+            )
+        )
+        and not any(row["changed_verdicts"] for row in comparisons)
+    )
+    return {
+        "protocol": "record-role-qualification-v1",
+        "deployment": deployment or None,
+        "mode": "live" if send else "offline-uncertain",
+        "cases": rows,
+        "summary": summary,
+        "long_passes": long,
+        "batch_comparisons": comparisons,
+        "meets_fixture_criteria": passes if send else None,
+    }
+
+
+def main() -> None:
+    """Write a synthetic-only report using an optional host-owned Decision-1.1 transport."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--send", help="host async send(payload) as module:function; one attempt")
+    parser.add_argument("--deployment", help="host's Microsoft-Decision-1.1 deployment")
+    args = parser.parse_args()
+    if bool(args.send) != bool(args.deployment):
+        parser.error("--send and --deployment must be supplied together")
+    send = None
+    if args.send:
+        module, separator, name = args.send.partition(":")
+        if not separator:
+            parser.error("--send must have the form module:function")
+        send = getattr(import_module(module), name)
+    result = asyncio.run(qualify(send, args.deployment or ""))
+    args.output.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
