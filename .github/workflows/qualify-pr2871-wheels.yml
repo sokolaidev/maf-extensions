@@ -1,78 +1,24 @@
-name: MAF 1.26 installed-wheel compatibility
+name: Diagnose background survey restore
 on:
   push:
     branches: ['verify/pr2871-wheels-b3b9f9eb']
 permissions:
   contents: read
 jobs:
-  wheels:
-    name: Installed wheels on Python ${{ matrix.python }}
+  compare:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.12', '3.13', '3.14']
+        wiring: [legacy, provider]
+        history: [stored, rebuilt]
     env:
-      PYTHON_LINE: ${{ matrix.python }}
+      WIRING: ${{ matrix.wiring }}
+      HISTORY: ${{ matrix.history }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: b3b9f9eb70baa112d1cd10f7037747cb73d64e0d
           persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-      - name: Build and install the branch wheels with the prepared core overrides
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "b3b9f9eb70baa112d1cd10f7037747cb73d64e0d"
-          uv python install "$PYTHON_LINE"
-          uv lock --check
-          uv build --all-packages --wheel --python "$PYTHON_LINE"
-          uv venv --python "$PYTHON_LINE" "$RUNNER_TEMP/consumer"
-          py="$RUNNER_TEMP/consumer/bin/python"
-          "$py" - <<'PY'
-          from pathlib import Path
-          import os, tomllib
-          wheels = Path("dist")
-          overrides = []
-          for name in ("maf-sandbox", "maf-compaction"):
-              wheel, = wheels.glob(name.replace("-", "_") + "-*.whl")
-              overrides.append(f"{name} @ {wheel.resolve().as_uri()}")
-          temp = Path(os.environ["RUNNER_TEMP"])
-          (temp / "cores.txt").write_text("\n".join(overrides) + "\n")
-          packages = tomllib.loads(Path("uv.lock").read_text())["package"]
-          pins = {f"{p['name']}=={p['version']}" for p in packages if p["name"].startswith("agent-framework-") or p["name"] == "pytest"}
-          (temp / "framework.txt").write_text("\n".join(sorted(pins)) + "\n")
-          PY
-          uv pip install --python "$py" --overrides "$RUNNER_TEMP/cores.txt" \
-            --constraints "$RUNNER_TEMP/framework.txt" dist/*.whl \
-            'maf-cachebench[openai,foundry,mistral,ollama]' 'maf-compaction[azure-blob]' pytest
-          "$py" - <<'PY'
-          import json, os, sys, tomllib
-          from importlib.metadata import distribution, version
-          from pathlib import Path
-          assert ".".join(map(str, sys.version_info[:2])) == os.environ["PYTHON_LINE"]
-          for path in sorted(Path("packages").glob("*/pyproject.toml")):
-              project = tomllib.loads(path.read_text())["project"]
-              d = distribution(project["name"])
-              assert d.version == project["version"]
-              assert json.loads(d.read_text("direct_url.json"))["url"].endswith(".whl")
-              print(d.metadata["Name"], d.version)
-          for package in tomllib.loads(Path("uv.lock").read_text())["package"]:
-              if package["name"].startswith("agent-framework-"):
-                  assert version(package["name"]) == package["version"]
-                  print(package["name"], package["version"])
-          PY
-      - name: Exercise framework, middleware, Cachebench and view-store contracts
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          consumer/bin/python -m pytest -q \
-            "$GITHUB_WORKSPACE/tests/test_maf_126_compatibility.py" \
-            "$GITHUB_WORKSPACE/tests/test_maf_126_security.py" \
-            "$GITHUB_WORKSPACE/packages/maf-compaction/tests/test_middleware_provider.py" \
-            "$GITHUB_WORKSPACE/packages/maf-compaction/tests/test_view_stores.py" \
-            "$GITHUB_WORKSPACE/packages/maf-cachebench/tests/test_record_controls.py" \
-            "$GITHUB_WORKSPACE/packages/maf-cachebench/tests/test_compaction_features.py"
+      - run: uv sync --locked --python 3.14
+      - run: uv run --no-sync pytest -qs packages/maf-compaction/tests/test_background_record_merges.py -k next_run_restores_the_view_after_a_background_survey

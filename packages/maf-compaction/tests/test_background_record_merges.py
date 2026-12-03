@@ -35,6 +35,7 @@ from test_session import TOKENIZER, Model, build_stack
 
 from maf_compaction import (
     CompactionBudgetExceeded,
+    CompactionMiddlewareProvider,
     InMemoryViewStore,
     SessionCompactionProvider,
     SessionCompactionRegistry,
@@ -605,6 +606,8 @@ async def test_cancelled_lossy_answer_cannot_start_child_requests():
 
 def background_harness(registry, model, lookup, *outer_middleware):
     provider = SessionCompactionProvider(registry, tokenizer=TOKENIZER, before=False)
+    recall = SessionToolResultRecallMiddleware(registry, compact_before=True)
+    in_provider = __import__("os").environ["WIRING"] == "provider"
     agent = create_harness_agent(
         model,
         name="background-merges",
@@ -612,11 +615,11 @@ def background_harness(registry, model, lookup, *outer_middleware):
         disable_file_memory=True,
         disable_web_search=True,
         disable_tool_auto_approval=True,
-        context_providers=[provider],
+        context_providers=[provider, *([CompactionMiddlewareProvider([recall])] if in_provider else [])],
         middleware=[
             *outer_middleware,
             make_session_record_merge_middleware(registry),
-            SessionToolResultRecallMiddleware(registry, compact_before=True),
+            *([] if in_provider else [recall]),
         ],
         tools=[make_session_recall_tool(registry), lookup],
     )
@@ -647,7 +650,18 @@ class ToolModel(Model):
         return answer()
 
 
-async def test_next_run_restores_the_view_after_a_background_survey(caplog):
+async def test_next_run_restores_the_view_after_a_background_survey(caplog, monkeypatch):
+    from maf_compaction import _saved_view
+    def brief(m):
+        return [m.role, m.message_id, m.text[:32], [i.type for i in m.contents]]
+    real_match = _saved_view._match
+    def traced_match(layout, current):
+        print("LAYOUT", [source[4] for source in layout["sources"]])
+        print("HANDED", [brief(m) for m in current.messages])
+        return real_match(layout, current)
+    monkeypatch.setattr(_saved_view, "_match", traced_match)
+    def brief_history(ms):
+        return [brief(m if isinstance(m, Message) else Message.from_dict(m)) for m in ms]
     registry = SessionCompactionRegistry(
         lambda: build_stack(budget=100_000), view_store=InMemoryViewStore()
     )
@@ -678,7 +692,11 @@ async def test_next_run_restores_the_view_after_a_background_survey(caplog):
     assert "Compaction background worker finished: merge events: survey=1." in caplog.text
     assert session.state[registry.state_key]["strategy"]["search_prompt"]
 
-    session.state["in_memory"] = {"messages": [*transcript, first, *result.messages]}
+    print("RESULT", brief_history(result.messages))
+    print("STORED", brief_history(session.state["in_memory"]["messages"]))
+    print("REBUILT", brief_history([*transcript, first, *result.messages]))
+    if __import__("os").environ["HISTORY"] == "rebuilt":
+        session.state["in_memory"] = {"messages": [*transcript, first, *result.messages]}
     caplog.clear()
     with caplog.at_level(logging.INFO, logger="maf_compaction"):
         await agent.run(Message("user", ["Next."], message_id="next"), session=session)
