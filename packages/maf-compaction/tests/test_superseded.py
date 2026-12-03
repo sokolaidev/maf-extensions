@@ -1328,3 +1328,17 @@ async def test_the_shed_the_stage_replaces_already_changed_retained_reasonings_p
         and any(content.type == "text_reasoning" for content in message.contents)
         for index, message in enumerate(messages)
     )
+
+
+def _aliased_key(tool: str, argument: str, value: Any, *, aliases: dict[str, str]) -> str | None:
+    return aliases.get(value, value) if isinstance(value, str) else value
+
+
+def test_a_partial_bound_to_an_alias_map_is_fingerprinted_by_its_contents() -> None:
+    def fingerprint(aliases: dict[str, str]) -> str | None:
+        return _keyed_by(partial(_aliased_key, aliases=aliases)).configuration_fingerprint()
+
+    aliased = fingerprint({"a.txt": "b.txt"})
+    assert isinstance(aliased, str)
+    assert aliased == fingerprint({"a.txt": "b.txt"})
+    assert aliased != fingerprint({})

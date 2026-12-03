@@ -596,9 +596,12 @@ def _bound(item: Any) -> Any:
 
     Unlike a closure cell, these are the hook's settings, so an object is described by its
     type and state, a callable by its own fingerprint, and anything else declines the view.
+    A bound list, tuple, set, plain-keyed dict or compiled pattern counts by value.
     """
     if item is None or isinstance(item, (str, int, float, bool)):
         return item
+    if isinstance(item, (list, tuple, set, frozenset, dict, re.Pattern)):
+        return _represent(item)
     if callable(item):
         return _callable_fingerprint(item)
     kind = cast(type, type(cast(object, item)))
