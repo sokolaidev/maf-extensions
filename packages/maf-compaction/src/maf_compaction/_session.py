@@ -392,11 +392,16 @@ class SessionCompactionRegistry:
         changed, carried = await strategy.compact_stored(messages, bound=state.bound)
         if carried:
             turn = None if self.stored_view_covers_run else self._handed.get(session_id)
-            await _guarded_view_io(
-                self._persist_view(
-                    session_id, strategy, handed_sources=None if turn is None else turn.count
+            if turn is not None and not turn.mapped:
+                # The count no longer names the handed sources (:meth:`_note_handed`), so the
+                # cut cannot be made: the turn's earlier write stays, as after a per-call pass.
+                self.note_view_skip(session_id, ViewWriteSkip.TURN_UNMAPPED)
+            else:
+                await _guarded_view_io(
+                    self._persist_view(
+                        session_id, strategy, handed_sources=None if turn is None else turn.count
+                    )
                 )
-            )
         return changed
 
     def _view_key(self, session_id: str, part: ViewPart | ViewMetadata) -> ViewKey:

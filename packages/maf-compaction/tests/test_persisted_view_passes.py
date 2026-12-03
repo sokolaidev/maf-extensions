@@ -2305,3 +2305,41 @@ async def test_a_host_that_rebuilds_its_history_resumes_the_stored_passs_view_cu
     else:
         assert _modes(caplog) == ["persisted view restored"], _modes(caplog)
     assert sent == expected
+
+
+@pytest.mark.parametrize("covers_run", [False, True])
+async def test_a_stored_history_pass_does_not_cut_at_a_count_the_turn_no_longer_maps(
+    covers_run: bool,
+) -> None:
+    """A turn whose carried view was dropped writes no more cut views, after the run either.
+
+    Its handed count no longer names the handed sources, so the stored-history pass leaves
+    the stored view as its last write left it when it would cut. Covering the whole stored
+    list needs no count, and writes as before.
+    """
+    transcript = _transcript(14, 10, 6)
+    store = InMemoryViewStore()
+    registry = _registry(
+        _budget(transcript, 0.6), [], view_store=store, stored_view_covers_run=covers_run
+    )
+    session = AgentSession(session_id="unmapped")
+    in_run = copy.deepcopy(transcript)
+    await _run_pass(registry, session, in_run)
+    cast(_Composed, registry._cache["unmapped"].strategy).forget_carried_view()
+    pair = _call_pair("calls_run1", "{}", "af-call-1", size=20_000)
+    await _run_pass(registry, session, [*in_run, *pair])
+    assert registry._handed["unmapped"].mapped is False
+    written = store._parts[ViewKey("unmapped", "agent", ViewPart.CURRENT)].etag
+    session.state["in_memory"] = {
+        "messages": [
+            *copy.deepcopy(transcript),
+            *copy.deepcopy(pair),
+            Message("assistant", ["Done."], message_id="answer1"),
+        ]
+    }
+
+    provider = SessionCompactionProvider(registry, tokenizer=TOKENIZER, before=False)
+    await provider.after_run(agent=None, session=session, context=None, state={})
+
+    unchanged = store._parts[ViewKey("unmapped", "agent", ViewPart.CURRENT)].etag == written
+    assert unchanged is not covers_run
