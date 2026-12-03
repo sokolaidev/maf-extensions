@@ -235,8 +235,6 @@ class SavedLayoutOutcome(StrEnum):
     RETURNED = "its layout was returned for saving"
     MOVED = "the decisions moved past its storing pass, so no layout was returned"
     UNREPRESENTABLE = "its layout cannot be represented"
-    NO_KEY = "no saved-view key to save its layout under"
-    NO_OWNER = "no live session to save its layout in"
 
 
 class ViewWriteSkip(StrEnum):
