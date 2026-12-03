@@ -11,7 +11,7 @@ from typing import Any
 
 import maf_compaction
 
-VIEW_MODES = ("default", "carried", "saved", "persisted")
+VIEW_MODES = ("default", "carried", "persisted")
 
 
 class ResourceToolSet(StrEnum):

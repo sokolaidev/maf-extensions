@@ -308,15 +308,11 @@ async def test_releasing_a_session_logs_the_view_it_carried(
     registry.release(session.session_id)
     registry.release(session.session_id)
 
-    assert _released(debug) == (
-        [_with(ViewReleaseReason.SESSION_RELEASED, SavedLayoutOutcome.NO_KEY)] if held else []
-    )
+    assert _released(debug) == ([ViewReleaseReason.SESSION_RELEASED.value] if held else [])
 
 
 @pytest.mark.parametrize("held", [True, False])
-async def test_a_turn_end_without_a_saved_view_key_logs_the_release(
-    debug: pytest.LogCaptureFixture, held: bool
-) -> None:
+async def test_a_turn_end_logs_the_release(debug: pytest.LogCaptureFixture, held: bool) -> None:
     registry = _registry_for()
     session = AgentSession()
     strategy = await _registry_pass(registry, session)
@@ -326,56 +322,7 @@ async def test_a_turn_end_without_a_saved_view_key_logs_the_release(
 
     registry.release_carried_view(session.session_id)
 
-    assert _released(debug) == (
-        [_with(ViewReleaseReason.TURN_ENDED, SavedLayoutOutcome.NO_KEY)] if held else []
-    )
-
-
-@pytest.mark.parametrize("saved", [True, False])
-async def test_a_turn_end_with_a_saved_view_key_logs_whether_the_layout_was_saved(
-    debug: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, saved: bool
-) -> None:
-    key = "turn_view"
-    registry = _registry_for(saved_view_key=key)
-    session = AgentSession()
-    await _registry_pass(registry, session)
-    if not saved:
-        monkeypatch.setattr("maf_compaction._composed.save_view", lambda *_: None)
-
-    registry.release_carried_view(session.session_id)
-    registry.release_carried_view(session.session_id)
-
-    assert (key in session.state) is saved
-    ended = ViewReleaseReason.TURN_ENDED
-    expected = (
-        [
-            _PREFIX + _with(ended, SavedLayoutOutcome.RETURNED) + ".",
-            "Compaction saved the released view's layout.",
-        ]
-        if saved
-        else [
-            _PREFIX + _with(ended, SavedLayoutOutcome.UNREPRESENTABLE) + ".",
-            "Compaction cleared the saved layout: none was returned.",
-        ]
-    )
-    assert _messages(debug) == expected
-
-
-async def test_releasing_a_session_with_a_saved_view_key_keeps_the_hosts_reason(
-    debug: pytest.LogCaptureFixture,
-) -> None:
-    key = "turn_view"
-    registry = _registry_for(saved_view_key=key)
-    session = AgentSession()
-    await _registry_pass(registry, session)
-
-    registry.release(session.session_id)
-
-    assert key in session.state
-    assert _messages(debug) == [
-        _PREFIX + _with(ViewReleaseReason.SESSION_RELEASED, SavedLayoutOutcome.RETURNED) + ".",
-        "Compaction saved the released view's layout.",
-    ]
+    assert _released(debug) == ([ViewReleaseReason.TURN_ENDED.value] if held else [])
 
 
 @pytest.mark.parametrize("held", [True, False])

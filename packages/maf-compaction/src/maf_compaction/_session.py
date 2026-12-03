@@ -15,7 +15,6 @@ from enum import StrEnum
 from functools import partial
 from typing import Any, Final, cast
 from uuid import uuid4
-from weakref import WeakValueDictionary
 
 from agent_framework import (
     AgentContext,
@@ -40,7 +39,6 @@ from ._composed import (
     VIEW_INPUT_DECISIONS,
     VIEW_INPUT_EARLIER,
     VIEW_INPUT_SETTINGS,
-    SavedLayoutOutcome,
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     ViewReleaseReason,
     ViewWriteSkip,
@@ -160,8 +158,7 @@ class SessionCompactionRegistry:
     A composed strategy keeps the list its last per-call pass left, so the next call need not
     put every decision back. That list holds a conversation's messages, so only the
     ``max_carried_views`` most recently used sessions keep one; zero keeps none.
-    Set ``saved_view_key`` to a separate session-state key to persist a layout at turn end.
-    Set ``view_store`` to persist the view after every per-call pass instead, and after a
+    Set ``view_store`` to persist the view after every per-call pass, and after a
     stored-history pass that leaves other decisions than it is bound to (#3067), in an
     earlier-turns part and a current-turn part, and to resume a session from it when this
     process holds no carried view of it (#2995). ``view_agent`` keys this registry's views
@@ -180,7 +177,6 @@ class SessionCompactionRegistry:
         state_key: str = "maf_compaction",
         max_cached_sessions: int = 128,
         max_carried_views: int = DEFAULT_MAX_CARRIED_VIEWS,
-        saved_view_key: str | None = None,
         view_store: CompactedViewStore | None = None,
         view_agent: str = DEFAULT_VIEW_AGENT,
         stored_view_covers_run: bool = True,
@@ -191,13 +187,10 @@ class SessionCompactionRegistry:
             raise ValueError("max_carried_views must be non-negative.")
         if not state_key:
             raise ValueError("state_key must not be empty.")
-        if saved_view_key is not None and (not saved_view_key or saved_view_key == state_key):
-            raise ValueError("saved_view_key must be nonempty and differ from state_key.")
         self.build = build
         self.state_key = state_key
         self.max_cached_sessions = max_cached_sessions
         self.max_carried_views = max_carried_views
-        self.saved_view_key = saved_view_key
         self.view_store = view_store
         self.view_agent = view_agent
         self.stored_view_covers_run = stored_view_covers_run
@@ -208,7 +201,6 @@ class SessionCompactionRegistry:
         self._handed: dict[str, _TurnSources] = {}
         # Per session, the running turn's view-store outcomes, logged once when it ends (#3094).
         self._view_turns: dict[str, _ViewTurn] = {}
-        self._owners: WeakValueDictionary[str, AgentSession] = WeakValueDictionary()
         self._cache: OrderedDict[str, CompactionStack] = OrderedDict()
         self._active: dict[str, _Binding] = {}
         self._current: ContextVar[_Binding | None] = ContextVar("compaction_session", default=None)
@@ -238,8 +230,6 @@ class SessionCompactionRegistry:
         # A removed snapshot is a reset, even when this session is still cached.
         if stack is None or data is None:
             stack = self.build()
-        if data is None and self.saved_view_key is not None:
-            session.state.pop(self.saved_view_key, None)
         if entry := self._merge_work.get(session.session_id):
             owner, work = entry
             if owner is not session:
@@ -268,8 +258,6 @@ class SessionCompactionRegistry:
                 binding.stack = None
                 del self._active[session.session_id]
             self._cache[session.session_id] = stack
-            if self.saved_view_key is not None:
-                self._owners[session.session_id] = session
             while len(self._cache) > self.max_cached_sessions:
                 evicted, evicted_stack = self._cache.popitem(last=False)
                 if (
@@ -280,7 +268,6 @@ class SessionCompactionRegistry:
                     and evicted_stack.strategy.carries_view
                 ):
                     log_view_release(ViewReleaseReason.EVICTED, session_id=evicted)
-                self._owners.pop(evicted, None)
                 self._views.pop(evicted, None)
                 self._view_turns.pop(evicted, None)
                 # Not the turn's handed count: a turn can go on after its stack is evicted, and
@@ -312,7 +299,6 @@ class SessionCompactionRegistry:
             raise RuntimeError("Cannot release a session during an active compaction phase.")
         self._release_carried_view(session_id, reason=ViewReleaseReason.SESSION_RELEASED)
         self._cache.pop(session_id, None)
-        self._owners.pop(session_id, None)
         self._views.pop(session_id, None)
         self._handed.pop(session_id, None)
         self._view_turns.pop(session_id, None)
@@ -325,7 +311,7 @@ class SessionCompactionRegistry:
             entry[1].cancel()
 
     def release_carried_view(self, session_id: str) -> None:
-        """Release a turn's kept list, saving its layout when a saved_view_key is configured.
+        """Release a turn's kept list.
 
         The turn's count of handed messages goes too: the next pass starts a turn of its own,
         and the turn's view-store outcomes are logged once at INFO (#3094).
@@ -341,28 +327,10 @@ class SessionCompactionRegistry:
             stack.strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
         ):
             return
-        owner = self._owners.get(session_id)
-        if self.saved_view_key is not None and owner is not None and stack.strategy.carries_view:
-            saved = stack.strategy.take_saved_view(reason=reason)
-            if saved is not None:
-                owner.state[self.saved_view_key] = saved
-                _carryover_logger.debug("Compaction saved the released view's layout.")
-            else:
-                owner.state.pop(self.saved_view_key, None)
-                _carryover_logger.debug("Compaction cleared the saved layout: none was returned.")
-        else:
-            stack.strategy.forget_carried_view(
-                reason=reason,
-                outcome=SavedLayoutOutcome.NO_KEY
-                if self.saved_view_key is None
-                else SavedLayoutOutcome.NO_OWNER,
-            )
+        stack.strategy.forget_carried_view(reason=reason)
 
     async def _end_turn(self, session_id: str) -> None:
-        if self.saved_view_key is None:
-            self.release_carried_view(session_id)
-        else:
-            await off_loop(self.release_carried_view, session_id)
+        self.release_carried_view(session_id)
 
     async def _compact_stored(self, messages: list[Message]) -> bool:
         """Compact stored history; a stored view its decisions left behind is written again.
@@ -666,11 +634,9 @@ class SessionCompactionRegistry:
         """Remove a session's stored view, so its next pass starts from the stored history.
 
         Other registries observe the shared invalidation record before reusing a view.
-        ``reason`` is a :class:`ViewInvalidationReason` value. Pass the session itself after
-        release or eviction to remove its layout under ``saved_view_key`` from session state.
-        Each part is deleted at the version stored now, read afresh. Raises RuntimeError during
-        the session's active phase, as :meth:`release` does, and ViewWriteConflict if a part
-        keeps changing while it is deleted.
+        ``reason`` is a :class:`ViewInvalidationReason` value. Each part is deleted at the version
+        stored now, read afresh. Raises RuntimeError during the session's active phase, as
+        :meth:`release` does, and ViewWriteConflict if a part keeps changing while it is deleted.
         """
         event = ViewInvalidationReason(reason)
         session_id = session if isinstance(session, str) else session.session_id
@@ -681,10 +647,6 @@ class SessionCompactionRegistry:
             stack.strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
         ):
             stack.strategy.rebuild_view(event.value)
-        if self.saved_view_key is not None:
-            for owner in (self._owners.get(session_id), session):
-                if isinstance(owner, AgentSession):
-                    owner.state.pop(self.saved_view_key, None)
         self._views.pop(session_id, None)
         self._handed.pop(session_id, None)
         store = self.view_store
@@ -739,8 +701,6 @@ class SessionCompactionProvider(CompactionProvider):
     ) -> None:
         if registry.state_key in (source_id, history_source_id):
             raise ValueError("The registry state_key must differ from provider source IDs.")
-        if registry.saved_view_key in (source_id, history_source_id):
-            raise ValueError("The registry saved_view_key must differ from provider source IDs.")
         self.registry = registry
         super().__init__(
             before_strategy=self._compact if before else None,
@@ -1080,9 +1040,6 @@ class SessionToolResultRecallMiddleware(ChatMiddleware):
                         stack.strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
                     ):
                         strategy = stack.strategy
-                        key = self.registry.saved_view_key
-                        if key is not None and (saved := session.state.pop(key, None)) is not None:
-                            strategy.restore_saved_view(saved)
                         await _guarded_view_io(
                             self.registry._load_view(session.session_id, strategy)  # pyright: ignore[reportPrivateUsage]
                         )

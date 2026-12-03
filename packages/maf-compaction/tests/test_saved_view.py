@@ -25,7 +25,7 @@ from test_user_summary_replay import history as user_history
 
 from maf_compaction import (
     CompactionBudgetExceeded,
-    SessionCompactionProvider,
+    InMemoryViewStore,
     SessionToolResultRecallMiddleware,
     make_session_record_merge_middleware,
 )
@@ -798,45 +798,28 @@ async def test_direct_restoration_keeps_the_ids_full_replay_assigns(tail_size: i
     assert outputs[1] == outputs[0]
 
 
-@pytest.mark.parametrize("ending", ["provider", "host-release", "merge-middleware"])
-async def test_session_writes_one_separate_cache_at_turn_end(ending: str) -> None:
+async def test_a_session_resumes_on_another_replica_from_the_persisted_view() -> None:
     transcript = _transcript(14, 10, 6)
     transcript.append(Message("assistant", ["I have the results."], message_id="results"))
     budget = _budget(transcript, 0.6)
-    key = "turn_view"
+    store = InMemoryViewStore()
     session = AgentSession()
-    registry = _registry(budget, [], saved_view_key=key)
-    providers: list[Any] = [InMemoryHistoryProvider()]
-    middleware: list[Any] = [SessionToolResultRecallMiddleware(registry, compact_before=True)]
-    if ending == "provider":
-        providers.append(
-            SessionCompactionProvider(registry, tokenizer=TOKENIZER, before=False, after=False)
-        )
-    if ending == "merge-middleware":
-        middleware.insert(0, make_session_record_merge_middleware(registry))
+    registry = _registry(budget, [], view_store=store)
     agent = Agent(
         client=_Layered(),
-        context_providers=providers,
-        middleware=middleware,
+        context_providers=[InMemoryHistoryProvider()],
+        middleware=[SessionToolResultRecallMiddleware(registry, compact_before=True)],
     )
     await agent.run(transcript, session=session)
-    if ending == "host-release":
-        assert key not in session.state
-        registry.release(session.session_id)
-    saved = session.state[key]
-    assert saved["version"] == 6
-    assert "layout" not in json.dumps(session.state[registry.state_key])
     registry.release(session.session_id)
-    assert session.state[key] is saved
+    assert "layout" not in json.dumps(session.state[registry.state_key])
 
     envelope = json.dumps(session.to_dict())
     sent = []
     for warm in (True, False):
         loaded = AgentSession.from_dict(json.loads(envelope))
-        if not warm:
-            del loaded.state[key]
         built: list[_Composed] = []
-        fresh = _registry(budget, built, saved_view_key=key)
+        fresh = _registry(budget, built, view_store=store if warm else InMemoryViewStore())
         client = _Layered()
         replica = Agent(
             client=client,
@@ -845,16 +828,20 @@ async def test_session_writes_one_separate_cache_at_turn_end(ending: str) -> Non
         )
         await replica.run(Message("user", ["Continue."], message_id="another"), session=loaded)
         assert built[0].calls_resumed == int(warm)
-        assert key not in loaded.state
         sent.append(client.sent)
     assert sent[0] == sent[1]
+
+
+def test_the_registry_no_longer_takes_a_saved_view_key() -> None:
+    with pytest.raises(TypeError, match="saved_view_key"):
+        _registry(6000, [], saved_view_key="turn_view")
 
 
 @pytest.mark.parametrize("save_fails", [False, True])
 async def test_record_merge_run_keeps_ownership_until_turn_cleanup_finishes(
     monkeypatch: pytest.MonkeyPatch, save_fails: bool
 ) -> None:
-    registry = _registry(6000, [], saved_view_key="turn_view")
+    registry = _registry(6000, [])
     session = AgentSession()
     agent = Agent(
         client=_Layered(),

@@ -91,7 +91,7 @@ def test_record_controls_reach_cli_strategy_and_saved_identity(share, seconds):
         "record_merge_split_depth": 0,
         "rewrite_gain_fraction": 0.0,
         "background_record_merges": False,
-        "view_mode": "saved",
+        "view_mode": "carried",
         "record_merge_max_records": None,
         "record_request_input_tokens": None,
         "record_merge_diagnostics": True,
