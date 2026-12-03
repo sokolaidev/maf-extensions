@@ -217,7 +217,14 @@ _ALREADY_EXISTS = "already exists"
 _UNAVAILABLE = "backend unavailable"
 #: How `sbx` 0.45.1 reports an image that cannot start its shell, one without `/bin/bash`.
 _NO_STARTUP = "kit startup exited with code 127"
-_LOGIN_HINTS = ("sbx login", "not logged in", "log in", "unauthorized", "unauthenticated")
+_LOGIN_HINTS = (
+    "sbx login",
+    "not logged in",
+    "not signed in to docker",
+    "log in",
+    "unauthorized",
+    "unauthenticated",
+)
 _STDERR_TAIL = 2000
 
 #: Combined stdout and stderr one ``sbx`` command may return, a guest command's included.
@@ -257,8 +264,9 @@ class _Result:
 
 
 def _failure(what: str, result: _Result) -> SbxError:
-    detail = result.stderr_text.strip()[-_STDERR_TAIL:] or f"exit {result.returncode}"
-    lowered = detail.lower()
+    stderr = result.stderr_text.strip()
+    detail = stderr[-_STDERR_TAIL:] or f"exit {result.returncode}"
+    lowered = stderr.lower()
     if _UNAVAILABLE in lowered:
         return SbxDaemonFault(
             f"{what}: sandboxd reports its backend unavailable ({detail}). Existing sandboxes "
@@ -874,10 +882,11 @@ class SbxSandboxBackend:
 
     async def check_host(self) -> None:
         """Refuse unless the host-wide settings this backend's isolation rests on hold."""
-        forwarding, servers = await asyncio.gather(
-            self._sbx("settings", "get", "ssh.agentForwardingEnabled"),
-            self._sbx("mcp", "ls", "--json"),
-        )
+        # The MCP listing reports a lapsed login before settings can start the daemon.
+        servers = await self._sbx("mcp", "ls", "--json")
+        if servers.returncode != 0:
+            raise _failure("sbx mcp ls", servers)
+        forwarding = await self._sbx("settings", "get", "ssh.agentForwardingEnabled")
         if forwarding.returncode != 0:
             raise _failure("sbx settings get ssh.agentForwardingEnabled", forwarding)
         if forwarding.stdout.decode(errors="replace").strip().lower() != "false":
@@ -886,8 +895,6 @@ class SbxSandboxBackend:
                 "agent. Run `sbx settings set ssh.agentForwardingEnabled false`, then "
                 "`sbx daemon restart`."
             )
-        if servers.returncode != 0:
-            raise _failure("sbx mcp ls", servers)
         registered = _listed_rows(servers.stdout, "servers")
         if registered is None:
             raise SbxError(
