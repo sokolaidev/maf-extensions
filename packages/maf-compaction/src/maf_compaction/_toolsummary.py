@@ -132,10 +132,12 @@ __all__ = [
     "DEFAULT_RECORD_MAX_TOKENS",
     "DEFAULT_RECORD_TARGET_TOKENS",
     "DEFAULT_TRIGGER_FRACTION",
+    "MAX_REJECTED_RECORD_STREAK",
     "PRESERVE_REASON_UNCOVERED",
     "PRESERVE_REASON_UNRECORDED",
     "RECALL_TOOL_NAME",
     "RECORD_MARKER",
+    "ForcedRecordRejected",
     "RecallGate",
     "ToolResultAnchoredSummarizationCompactionStrategy",
     "ToolResultRecallMiddleware",
@@ -164,6 +166,9 @@ _RECALL_INSTRUCTION: Final[str] = (
 #: ``pin_disabled_reason`` of a session asking by prompt because the host chose
 #: ``preserve_prompt_cache``, not because a pin failed.
 PIN_REASON_PROMPT_CACHE: Final[str] = "prompt_cache"
+#: Consecutive forced calls a host's check may reject before recall stops for the session.
+#: Below it, each rejection asks for the record again on the next call.
+MAX_REJECTED_RECORD_STREAK: Final[int] = 3
 #: Reasons that stop pinning but keep prompt-based recall running.
 _PROMPTED_REASONS: Final[frozenset[str]] = frozenset({"unsupported", PIN_REASON_PROMPT_CACHE})
 
@@ -264,6 +269,11 @@ _GENERAL_TARGET_FEEDBACK = (
 _TRUNCATED_RECORD_HINT = "The previous recall reached the response limit. Write a shorter record"
 _OVERSIZED_RECORD_HINT = (
     "The previous recall would exceed the next request's input budget. Write a shorter record"
+)
+#: Fixed on purpose: a host's rejection reason is logged, never shown to the model.
+_REJECTED_RECORD_HINT = (
+    "The previous recall was unusable and was not saved. Write the record again, complete "
+    "and without filler or padding."
 )
 _SHORTER_RECORD_FEEDBACK = re.compile(
     rf"(?:{re.escape(_TRUNCATED_RECORD_HINT)}|{re.escape(_OVERSIZED_RECORD_HINT)})"
@@ -3151,6 +3161,28 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         )
 
 
+class ForcedRecordRejected(Exception):
+    """A host found a forced record call unusable and wants the record asked for again.
+
+    Raise it from the ``forced_call_check`` given to :class:`ToolResultRecallMiddleware`, or
+    from anything else that runs inside that middleware's ``call_next`` while a forced call
+    is consumed. The middleware discards the call, sends the request again unforced, and
+    asks for the record again on the next call, with recording left on. After
+    :data:`MAX_REJECTED_RECORD_STREAK` consecutive rejections recall stops for the session.
+
+    Args:
+        reason: Why the call was rejected. Logged at WARNING for the operator and never sent
+            to the model, so it should name the rule the call broke and its measure, for
+            example ``"whitespace run of 16519 characters"``, and not quote the call's
+            arguments, the model's text or user input, which the log would then carry.
+    """
+
+    def __init__(self, reason: str) -> None:
+        """Store the reason."""
+        super().__init__(reason)
+        self.reason = reason
+
+
 class _RecallRefused(Exception):
     """A provider refusal cannot authorize a compaction record."""
 
@@ -3184,11 +3216,17 @@ def _has_refusal(contents: Sequence[Content]) -> bool:
 async def _buffer_recall_stream(
     source: ResponseStream[ChatResponseUpdate, ChatResponse[Any]],
     observe: Callable[[ChatResponse[Any]], bool],
+    check: Callable[[ChatResponseUpdate], None] | None = None,
 ) -> tuple[ResponseStream[ChatResponseUpdate, ChatResponse[Any]], ChatResponse[Any]]:
-    """Keep forced updates private until the response and its finalizer succeed."""
+    """Keep forced updates private until the response and its finalizer succeed.
+
+    ``check`` sees each update of the source once, as it arrives; the replay is not checked.
+    """
     buffered: list[ChatResponseUpdate] = []
     try:
         async for update in source:
+            if check is not None:
+                check(update)
             buffered.append(update)
         response = await source.get_final_response()
     finally:
@@ -3261,7 +3299,7 @@ def _restore_feedback(feedback: object) -> str:
     if not isinstance(feedback, str):
         return ""
     if not feedback.startswith(_TARGET_FEEDBACK_PREFIX):
-        if feedback == _GENERAL_TARGET_FEEDBACK or (
+        if feedback in (_GENERAL_TARGET_FEEDBACK, _REJECTED_RECORD_HINT) or (
             len(feedback) <= 4_096 and _SHORTER_RECORD_FEEDBACK.fullmatch(feedback)
         ):
             return feedback
@@ -3411,6 +3449,15 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             flag protects. :attr:`reforced_calls` counts the calls it pinned.
             Passing the strategy's bound ``take_reforce`` method also wires its composed wait
             to :meth:`record_due`, sharing the configured cadence without consuming requests.
+        forced_call_check: Called with each update of a forced call's response, once, while
+            this middleware consumes it and before the record is accepted: every update of
+            a streamed response as it arrives, and the updates of a non-streaming response.
+            Never called on a call this middleware did not force, and never on the stream
+            it hands back. Raise :class:`ForcedRecordRejected` to discard the call and have
+            the record asked for again; any other exception is a failed forced call, which
+            stops recall. A host's own chat middleware runs outside this one, so a check
+            placed there sees a record only after it was accepted, and its exception fails
+            the run. ``None`` checks nothing.
     """
 
     def __init__(
@@ -3431,6 +3478,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         supports_tool_choice: bool = True,
         preserve_prompt_cache: bool = False,
         pending_record_share: float | None = DEFAULT_PENDING_RECORD_SHARE,
+        forced_call_check: Callable[[ChatResponseUpdate], None] | None = None,
     ) -> None:
         """Validate and store the configuration.
 
@@ -3466,6 +3514,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         self.supports_tool_choice = supports_tool_choice
         self.preserve_prompt_cache = preserve_prompt_cache
         self.pending_record_share = pending_record_share
+        self.forced_call_check = forced_call_check
         #: The record strategy's protected head, in groups: the over-budget relief credits no
         #: group there. Set by the strategy's ``bind_recall``, or from the strategy a call
         #: carries; 0 credits every position.
@@ -3499,6 +3548,8 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         self._pin_disabled_reason: str | None = None
         self._ignored_forced_calls = 0
         self._failed_forced_calls = 0
+        self._rejected_forced_calls = 0
+        self._rejected_streak = 0
         self._session_id: str | None = None
         if isinstance(reforce, MethodType) and isinstance(
             reforce.__self__, ToolResultAnchoredSummarizationCompactionStrategy
@@ -3515,6 +3566,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             "pin_disabled": self._pin_disabled,
             "ignored_streak": self._ignored_streak,
             "value_free_streak": self._value_free_streak,
+            "rejected_streak": self._rejected_streak,
             "value_records": sorted(self._value_records),
             "pin_disabled_reason": self._pin_disabled_reason,
             "feedback": self._feedback,
@@ -3529,6 +3581,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         self._pin_disabled = data.get("pin_disabled", False)
         self._ignored_streak = data.get("ignored_streak", 0)
         self._value_free_streak = data.get("value_free_streak", 0)
+        self._rejected_streak = data.get("rejected_streak", 0)
         self._value_records = set(data.get("value_records", []))
         self._pin_disabled_reason = data.get("pin_disabled_reason")
         self._feedback = _restore_feedback(data.get("feedback", ""))
@@ -3632,7 +3685,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
 
     @property
     def pin_disabled_reason(self) -> str | None:
-        """Why pinning stopped: unsupported, prompt_cache, ignored, failed, or value_free.
+        """Why pinning stopped: unsupported, prompt_cache, ignored, failed, value_free, rejected.
 
         ``None`` while the session still pins. ``unsupported`` and ``prompt_cache`` leave
         prompt-based recall running; the others stop recall.
@@ -3662,6 +3715,16 @@ class ToolResultRecallMiddleware(ChatMiddleware):
     def failed_forced_calls(self) -> int:
         """Failed recall attempts that triggered an ordinary retry, excluding rejected pins."""
         return self._failed_forced_calls
+
+    @property
+    def rejected_forced_calls(self) -> int:
+        """Forced calls discarded because :class:`ForcedRecordRejected` was raised."""
+        return self._rejected_forced_calls
+
+    @property
+    def rejected_record_streak(self) -> int:
+        """Consecutive rejected forced calls; a record that passes every check resets it."""
+        return self._rejected_streak
 
     def _disable_pin(
         self,
@@ -3811,6 +3874,9 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         An ask whose pass leaves the prompt over the sending budget is not sent: the call goes
         out once, with the original options.
         Truncation leaves a shorter recall request pending; other failures stop recall immediately.
+        A forced call rejected with :class:`ForcedRecordRejected` is discarded the same way and
+        asked for again on the next call, until :data:`MAX_REJECTED_RECORD_STREAK` in a row
+        stop recall.
         Forced streams are buffered so failed updates cannot escape into that retry.
         Cancellation propagates and leaves the pending ask available for a later request.
         """
@@ -3957,13 +4023,15 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             except _RecallTruncated:
                 check_record_budget([])
                 raise
-            if request_budget is None or outgoing is None:
-                return normalized
-            results: list[Content] = []
-            for message in response.messages:
-                for content in message.contents:
-                    if content.type != "function_call" or content.name != RECALL_TOOL_NAME:
-                        continue
+            calls = [
+                content
+                for message in response.messages
+                for content in message.contents
+                if content.type == "function_call" and content.name == RECALL_TOOL_NAME
+            ]
+            if calls and request_budget is not None and outgoing is not None:
+                results: list[Content] = []
+                for content in calls:
                     if not content.call_id:
                         raise ValueError("Forced recall requires a call id.")
                     arguments = content.arguments
@@ -3975,8 +4043,12 @@ class ToolResultRecallMiddleware(ChatMiddleware):
                             call_id=content.call_id, result=make_recall_tool()(values)
                         )
                     )
-            if results:
                 check_record_budget([*response.messages, Message("tool", results)])
+            if calls:
+                # Only a record that passed every check ends a run of rejections: an ignored
+                # call or a record the budget turned away is none, and resetting on either
+                # would let it alternate with rejections unbounded.
+                self._rejected_streak = 0
             return normalized
 
         def restore_request() -> None:
@@ -4005,8 +4077,13 @@ class ToolResultRecallMiddleware(ChatMiddleware):
                 await call_next()
                 if forced_this_call:
                     if isinstance(context.result, ResponseStream):
-                        context.result, _ = await _buffer_recall_stream(context.result, observe)
+                        context.result, _ = await _buffer_recall_stream(
+                            context.result, observe, self.forced_call_check
+                        )
                     elif isinstance(context.result, ChatResponse):
+                        if self.forced_call_check is not None:
+                            for update in context.result.to_updates():
+                                self.forced_call_check(update)
                         observe(context.result)
             finally:
                 if prompt is not None:
@@ -4087,6 +4164,30 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             )
             if self.disarm is not None:
                 self.disarm()
+            restore_request()
+            await call_next()
+        except ForcedRecordRejected as exc:
+            if not forced_this_call:
+                raise
+            self._rejected_forced_calls += 1
+            self._rejected_streak += 1
+            self._ignored_streak = 0
+            if self._rejected_streak >= MAX_REJECTED_RECORD_STREAK:
+                self._disable_pin("rejected", error=exc)
+            else:
+                logger.warning(
+                    "Forced record rejected for session %s (%d in a row): %s",
+                    self._session_id,
+                    self._rejected_streak,
+                    exc.reason,
+                )
+                truncated_this_call = True
+                self._force_next = True
+                self._reforce_next = reforced_this_call
+                self._awaiting_record = False
+                self._feedback = _REJECTED_RECORD_HINT
+                if self.disarm is not None:
+                    self.disarm()
             restore_request()
             await call_next()
         except (_RecallRefused, _RecallPromptFull) as exc:
