@@ -23,11 +23,11 @@ A scheduled drift failure starts that work; it does not justify widening on its 
 
 ## MAF 1.26 adoption
 
-[Issue #2641](https://github.com/sokolaidev/maf-extensions/issues/2641) adopts Core `>=1.26.0,<1.27` in all twelve direct consumers, with OpenAI 1.18.2, Foundry 1.16.2, Mistral 1.0.0b261112 and Ollama 1.0.0b261112. The [76-PR assessment](sandbox/research/maf-1.26-assessment.md) retains the complete release-note and additional-tag inventory. Python remains `>=3.12,<3.15`, MCP remains 2.2.0, and only those five third-party distribution versions change in the lock.
+[Issue #2641](https://github.com/sokolaidev/maf-extensions/issues/2641) adopts Core `>=1.26.0,<1.27` in all twelve direct consumers, with OpenAI 1.18.2, Foundry 1.16.2, Mistral 1.0.0b261112 and Ollama 1.0.0b261112. The [76-PR assessment](sandbox/research/maf-1.26-assessment.md) retains the complete release-note and additional-tag inventory. Python remains `>=3.12,<3.15`, MCP remains 2.2.0, and only Core and OpenAI change versions in the lock relative to main.
 
 Compaction attributes derived request summaries and recall prompts as context, keeping them out of new-input history. `CompactionMiddlewareProvider` installs recall and request observers after per-service-call history loading. A rejected recall reuses that loaded request and only the accepted response is persisted. Hosts must migrate agent-level recall middleware to this provider; see the [wiring examples](../packages/maf-compaction/README.md). The finalized snapshot and security validation remain enabled. Context attribution is not a trust label, and no automatic message labeler is installed.
 
-At main `b04514386`, the 1.25 release PRs remain unmerged: sandbox 0.55 and compaction 0.16 are still the prepared minor lines. The nineteen sandbox dependents already declare `>=0.55.0,<0.56`, and Cachebench already declares compaction `>=0.16.0,<0.17`. Keep those ranges while these are the prepared versions; recalculate both ends if a prerequisite release lands before adoption merges. Publish sandbox/compaction first, backend and kind dependents next, Bicep/Docker before MCP, and compaction before Cachebench. Samples floors move separately after all prerequisites publish. Generated versions, changelogs and manifests are untouched.
+The rebased adoption prepares sandbox 0.56 and compaction 0.27. Sandbox 0.55.2 and compaction 0.26.0 require MAF 1.25. All nineteen sandbox dependents therefore declare `maf-sandbox>=0.56.0,<0.57`, and Cachebench declares `maf-compaction>=0.27.0,<0.28`. Publish sandbox before its dependents, Bicep 0.29 and Docker 0.32 before MCP, and compaction before Cachebench. Move sample floors after their dependencies publish.
 
 ### Local qualification on 2026-11-21
 
