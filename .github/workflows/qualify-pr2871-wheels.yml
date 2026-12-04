@@ -18,14 +18,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 7905e7881b4bfcb42bfa4dbc434ead85ba14c56d
+          ref: bb84f58b60e8eed28a954ec9cde12c1c44c81759
           persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - name: Build and install the branch wheels with the prepared core overrides
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "7905e7881b4bfcb42bfa4dbc434ead85ba14c56d"
+          test "$(git rev-parse HEAD)" = "bb84f58b60e8eed28a954ec9cde12c1c44c81759"
           uv python install "$PYTHON_LINE"
           uv lock --check
           uv build --all-packages --wheel --python "$PYTHON_LINE"
@@ -75,6 +75,7 @@ jobs:
             "$GITHUB_WORKSPACE/tests/test_maf_126_security.py" \
             "$GITHUB_WORKSPACE/packages/maf-compaction/tests/test_middleware_provider.py" \
             "$GITHUB_WORKSPACE/packages/maf-compaction/tests/test_view_stores.py" \
+            "$GITHUB_WORKSPACE/packages/maf-compaction/tests/test_session.py" \
             "$GITHUB_WORKSPACE/packages/maf-compaction/tests/test_record_roles.py" \
             "$GITHUB_WORKSPACE/packages/maf-compaction/tests/test_background_record_merges.py" \
             "$GITHUB_WORKSPACE/packages/maf-cachebench/tests/test_record_controls.py" \
