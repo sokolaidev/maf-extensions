@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.26.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.25.0...maf-compaction-v0.26.0) (2026-12-04)
+
+
+### Features
+
+* **compaction:** let a host reject a forced record call and have it asked for again ([#3161](https://github.com/sokolaidev/maf-extensions/issues/3161)) ([73cc539](https://github.com/sokolaidev/maf-extensions/commit/73cc5396ce084545318670d4720c61a2af887e3c))
+
+
+### Fixes
+
+* **compaction:** restore the persisted view when a host hands back a result the superseded-resource stage shortened ([#3164](https://github.com/sokolaidev/maf-extensions/issues/3164)) ([8d24b96](https://github.com/sokolaidev/maf-extensions/commit/8d24b961471d03880645730e0fc0fbc97c8aba78))
+
 ## [0.25.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.24.0...maf-compaction-v0.25.0) (2026-12-03)
 
 
