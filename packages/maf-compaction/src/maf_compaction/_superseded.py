@@ -47,7 +47,10 @@ from typing import Any, Final, cast
 from agent_framework import Content, FileAccessProvider, Message
 from agent_framework._compaction import EXCLUDED_KEY
 
-from ._carryover import _drop_token_count  # pyright: ignore[reportPrivateUsage]
+from ._carryover import (
+    SUPERSEDED_RESULTS_KEY,
+    _drop_token_count,  # pyright: ignore[reportPrivateUsage]
+)
 from ._occurrences import function_result_candidates
 from ._offload import off_loop
 from ._preserve import _marked as _host_preserved  # pyright: ignore[reportPrivateUsage]
@@ -230,10 +233,6 @@ class _Owner:
 
 
 _STAND_IN_PREFIX, _STAND_IN_SUFFIX = SUPERSEDED_RESULT_TEMPLATE.split("{call_id}")
-#: On a tool message: the call ids whose results this strategy replaced with a stand-in.
-#: Message-level, as the package's other markers are, so it travels with saved and persisted
-#: views and is never part of what a provider is sent.
-SUPERSEDED_RESULTS_KEY: Final[str] = "maf_compaction_superseded_results"
 
 
 def _is_stand_in(message: Message, result: Content, text: str) -> bool:

@@ -27,6 +27,7 @@ from test_superseded import (
 )
 
 from maf_compaction import (
+    SUPERSEDED_RESULTS_KEY,
     CompactionStack,
     InMemoryViewStore,
     RecallGate,
@@ -368,3 +369,109 @@ async def test_a_host_edit_beside_an_edited_stand_in_still_leaves_no_view_to_per
     assert strategy.pass_continued_view
     assert _result_of(handed, "r2").result != _LARGE
     assert _parts(strategy) is ViewWriteSkip.UNREPRESENTABLE
+
+
+def _stored_edited(messages: list[Message], *, marked: bool) -> list[Message]:
+    """The list a pass edited, as a host that stores it hands it back: read from its storage."""
+    stored = [Message.from_dict(message.to_dict()) for message in messages]
+    if not marked:
+        for message in stored:
+            message.additional_properties.pop(SUPERSEDED_RESULTS_KEY, None)
+    return stored
+
+
+def _next_user(turn: int) -> Message:
+    return Message("user", [f"Next {turn}."], message_id=f"u{turn}")
+
+
+@pytest.mark.parametrize("marked", [True, False])
+async def test_another_process_restores_the_view_on_the_history_a_stage_edit_left(
+    caplog: pytest.LogCaptureFixture, marked: bool
+) -> None:
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="edited")
+    history = _file_conversation()
+    await _pass(_stage_registry(store), session, history)
+    assert _stale(history, "r1", by="w1")
+    assert SUPERSEDED_RESULTS_KEY in history[3].additional_properties
+
+    for turn in (1, 2):
+        history = [*_stored_edited(history, marked=marked), _next_user(turn)]
+        rebuilt = AgentSession(session_id="rebuilt")
+        rebuilt.state.update(copy.deepcopy(session.state))
+        expected = await _pass(_stage_registry(None), rebuilt, copy.deepcopy(history))
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger=_LOGGER):
+            sent = await _pass(_stage_registry(store), session, history)
+
+        assert _modes(caplog) == ["persisted view restored"], turn
+        assert sent == expected
+        assert _stale(history, "r1", by="w1")
+
+
+@pytest.mark.parametrize("marked_first", [True, False])
+async def test_a_mark_the_host_drops_or_hands_back_later_is_no_host_change(
+    caplog: pytest.LogCaptureFixture, marked_first: bool
+) -> None:
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="mark")
+    history = _file_conversation()
+    await _pass(_stage_registry(store), session, history)
+    marks = history[3].additional_properties[SUPERSEDED_RESULTS_KEY]
+
+    for turn, marked in enumerate((marked_first, not marked_first, marked_first), start=1):
+        history = [*_stored_edited(history, marked=marked), _next_user(turn)]
+        if marked:
+            history[3].additional_properties[SUPERSEDED_RESULTS_KEY] = list(marks)
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger=_LOGGER):
+            await _pass(_stage_registry(store), session, history)
+        assert _modes(caplog) == ["persisted view restored"], turn
+
+
+async def test_another_process_restores_the_view_after_a_later_turn_shortened_an_earlier_one(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="later")
+    history = [*_file_conversation()[:4], Message("assistant", ["Read."], message_id="a0")]
+    await _pass(_stage_registry(store), session, history)
+    history = [*_stored_edited(history, marked=True), _next_user(1), *_write("w1"), *_read("r2")]
+    await _pass(_stage_registry(store), session, history)
+    assert _stale(history, "r1", by="w1")
+
+    history = [*_stored_edited(history, marked=True), _next_user(2)]
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _pass(_stage_registry(store), session, history)
+    assert _modes(caplog) == ["persisted view restored"]
+
+
+async def test_a_host_edit_of_a_shortened_result_still_declines_the_view(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="host-edit")
+    history = _file_conversation()
+    await _pass(_stage_registry(store), session, history)
+    history = [*_stored_edited(history, marked=True), _next_user(1)]
+    _retext(_result_of(history, "r1"), "Rewritten by the host.")
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _pass(_stage_registry(store), session, history)
+    assert _modes(caplog) == ["full (persisted view declined)"]
+
+
+async def test_a_state_decline_names_the_handed_properties_and_no_value(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="state")
+    history = _file_conversation()
+    await _pass(_stage_registry(store), session, history)
+    history = [*_stored_edited(history, marked=True), _next_user(1)]
+    history[3].additional_properties["host_note"] = "private text"
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _pass(_stage_registry(store), session, history)
+    (line,) = [r.getMessage() for r in caplog.records if "saved view declined" in r.getMessage()]
+    assert "host state is not one the layout accepts" in line
+    assert line.endswith(f"properties=host_note,{SUPERSEDED_RESULTS_KEY}"), line
+    assert "private text" not in line

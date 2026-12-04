@@ -28,14 +28,18 @@ from agent_framework._compaction import (
 
 from ._artifacts import USER_SUMMARY_MARKER
 from ._carryover import Handed
-from ._saved_view import _flags, _state  # pyright: ignore[reportPrivateUsage]
+from ._saved_view import (
+    SOURCE_FIELDS,
+    _flags,  # pyright: ignore[reportPrivateUsage]
+    _state,  # pyright: ignore[reportPrivateUsage]
+    source_forms,
+)
 from ._view_digest import canonical_json, json_digest
 
 #: Format of a serialized :class:`PersistedViewPart`; a part of another version is not read.
 VIEW_PART_VERSION: Final[int] = 2
 _USER_ROLE: Final[str] = "user"
 #: A layout source: digest, accepted states, accepted flags, accepted link digests, message id.
-_SOURCE_FIELDS: Final[int] = 5
 
 
 class ViewPart(StrEnum):
@@ -153,8 +157,9 @@ class InMemoryViewStore:
 def _parse_layout(layout: str) -> tuple[list[list[Any]], list[dict[str, Any]], int] | None:
     """A layout's sources, order and required count, or None for anything malformed.
 
-    Each source is ``[digest, accepted states, accepted flags, accepted link digests, id]``; each
-    order entry is an ``insert`` mapping or a ``source`` index inside the sources.
+    Each source is ``[digest, accepted states, accepted flags, accepted link digests, id]``, then
+    the digest a package edit left it with where one did; each order entry is an ``insert``
+    mapping or a ``source`` index inside the sources.
     """
     try:
         data = json.loads(layout)
@@ -184,8 +189,8 @@ def _checked_layout(data: Any) -> tuple[list[list[Any]], list[dict[str, Any]], i
             return None
         fields = cast(list[Any], source)
         if not (
-            len(fields) == _SOURCE_FIELDS
-            and isinstance(fields[0], str)
+            len(fields) in (SOURCE_FIELDS, SOURCE_FIELDS + 1)
+            and all(isinstance(field, str) for field in source_forms(fields))
             and all(isinstance(field, list) for field in fields[1:4])
             and (fields[4] is None or isinstance(fields[4], str))
         ):
@@ -286,8 +291,9 @@ class PersistedViewPart:
             return MisfitReason.RANGE
         covered = messages[self.start : self.end]
         handed = Handed.take(covered)
-        for offset, (digest, accepted, flags, known_links, _) in enumerate(sources):
-            if handed.form(offset) != digest:
+        for offset, source in enumerate(sources):
+            _, accepted, flags, known_links, _ = source[:SOURCE_FIELDS]
+            if handed.form(offset) not in source_forms(source):
                 return MisfitReason.DIGEST
             properties = covered[offset].additional_properties
             if (

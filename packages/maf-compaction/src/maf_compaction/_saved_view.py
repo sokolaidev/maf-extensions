@@ -8,7 +8,7 @@ import logging
 from collections import Counter, defaultdict, deque
 from copy import copy
 from enum import StrEnum
-from typing import Any, cast
+from typing import Any, Final, cast
 
 from agent_framework import Message
 from agent_framework._compaction import (
@@ -24,6 +24,7 @@ from agent_framework._compaction import (
 from ._anchored import EXCLUDE_REASON, _is_marker  # pyright: ignore[reportPrivateUsage]
 from ._artifacts import ECHO_EXCLUDE_REASON, is_compaction_echo
 from ._carryover import (
+    SUPERSEDED_RESULTS_KEY,
     CarriedView,
     Handed,
     Resumed,
@@ -81,6 +82,9 @@ def _layout_digest(decisions: dict[str, Any], layout: str) -> str:
 def _state(state: tuple[Any, ...]) -> str:
     role, author, durable_id, properties = state
     props = dict(properties)
+    # The stage that shortens a superseded result marks its message after the pass was handed
+    # it, and a host that stores the list hands the mark back, or drops it.
+    props.pop(SUPERSEDED_RESULTS_KEY, None)
     # A fresh pass derives its own holds. Host holds and exclusions remain part of identity.
     if props.get(PRESERVE_REASON_KEY) in _OWN_HOLDS:
         props.pop(PRESERVED_KEY, None)
@@ -89,6 +93,11 @@ def _state(state: tuple[Any, ...]) -> str:
         for key in _EXCLUSIONS:
             props.pop(key, None)
     return json_digest([role, author, durable_id, props])
+
+
+def _property_names(state: tuple[Any, ...]) -> str:
+    """The names of the properties a handed message's state holds, never their values."""
+    return "properties=" + ",".join(sorted(key for key, _ in state[3]))
 
 
 def _overlay(message: Message) -> dict[str, Any]:
@@ -191,16 +200,19 @@ def _layout_data(carried: CarriedView) -> dict[str, Any] | None:
             # A host that rebuilds its transcript hands a source back without the links a pass
             # wrote on it, and the overlay puts them back.
             known_links.extend([_unlinked(value) for value in known_links])
-            sources.append(
-                [
-                    # As the host was handed it: a host strategy may rewrite it on a later turn.
-                    carried.forms[i],
-                    sorted({_state(s) for s in accepted}),
-                    sorted(flags, key=canonical_json),
-                    sorted({json_digest(value) for value in known_links}),
-                    member.message_id if member is not None else carried.source_ids[i],
-                ]
-            )
+            source = [
+                # As the host was handed it: a host strategy may rewrite it on a later turn.
+                carried.forms[i],
+                sorted({_state(s) for s in accepted}),
+                sorted(flags, key=canonical_json),
+                sorted({json_digest(value) for value in known_links}),
+                member.message_id if member is not None else carried.source_ids[i],
+            ]
+            staged = carried.staged.get(i)
+            if staged is not None and staged != carried.forms[i]:
+                # As a package edit left it: a host that stores the edited list hands it so.
+                source.append(staged)
+            sources.append(source)
         previous = -1
         for message in carried.view:
             position = positions.get(id(message))
@@ -220,6 +232,10 @@ def _layout_data(carried: CarriedView) -> dict[str, Any] | None:
 
 
 logger = logging.getLogger(__name__)
+
+#: A layout's source: ``[digest, accepted states, accepted flags, accepted link digests, id]``,
+#: then the digest a package edit left it with, where one did.
+SOURCE_FIELDS: Final[int] = 5
 
 
 class DeclineReason(StrEnum):
@@ -306,6 +322,11 @@ def resume_saved_view(
     return resumed
 
 
+def source_forms(source: list[Any]) -> list[str]:
+    """The digests a source may be handed with: as recorded, or as a package edit left it."""
+    return [source[0], *source[SOURCE_FIELDS:]]
+
+
 def _flags(properties: dict[str, Any]) -> tuple[bool, str | None]:
     return properties.get(EXCLUDED_KEY, False), properties.get(EXCLUDE_REASON_KEY)
 
@@ -361,8 +382,8 @@ def _match(
         if digest is None:
             _declined(current, DeclineReason.UNREADABLE, at=index, message=message)
             return None
-        if position < len(sources) and digest == sources[position][0]:
-            _, accepted, flags, known_links, source_id = sources[position]
+        if position < len(sources) and digest in source_forms(sources[position]):
+            _, accepted, flags, known_links, source_id = sources[position][:SOURCE_FIELDS]
             props = message.additional_properties
             reason = (
                 DeclineReason.STATE
@@ -383,6 +404,7 @@ def _match(
                     position=position,
                     message=message,
                     layout_id=source_id,
+                    detail=_property_names(current.states[index]),
                 )
                 return None
             if (message.message_id or source_id) and numbered[index].message_id != source_id:
