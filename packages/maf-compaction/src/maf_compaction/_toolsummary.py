@@ -3849,6 +3849,9 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             for content in message.contents
         ):
             self._ignored_streak = 0
+            # Only an accepted record ends a run of rejections: an ignored call is none, and
+            # resetting on it would let rejections and ignored calls alternate unbounded.
+            self._rejected_streak = 0
         else:
             self._ignored_forced_calls += 1
             self._ignored_streak += 1
@@ -4134,8 +4137,6 @@ class ToolResultRecallMiddleware(ChatMiddleware):
                     await attempt_with_fallback()
             else:
                 await attempt_with_fallback()
-            if forced_this_call:
-                self._rejected_streak = 0
         except (MiddlewareFailure, MiddlewareTermination):
             if forced_this_call:
                 self._requeue_forced(reforced=reforced_this_call)

@@ -193,6 +193,32 @@ async def test_consecutive_rejections_stop_recall_at_the_limit(stream, caplog):
 
 
 @pytest.mark.parametrize("stream", [False, True])
+async def test_rejections_between_ignored_records_still_stop_recall(stream):
+    """An ignored forced call is no accepted record, so it does not end a run of rejections."""
+    middleware, gate = recall(forced_call_check=reject_padding)
+    options = {"tools": [make_recall_tool(gate)]}
+
+    async def run(forced_contents: list[Any]) -> None:
+        context = ChatContext(None, [Message("user", ["question"])], options, stream=stream)
+
+        async def send():
+            forced = (context.options or {}).get("tool_choice") == REQUIRED
+            contents = forced_contents if forced else ["ordinary answer"]
+            respond(context, ChatResponse(messages=Message("assistant", contents)), stream)
+
+        middleware._force_next = True
+        await middleware.process(context, send)
+        await final(context)
+
+    for attempt in range(1, MAX_REJECTED_RECORD_STREAK + 1):
+        await run([record_call(PADDED)])
+        if attempt < MAX_REJECTED_RECORD_STREAK:
+            await run(["no record this time"])
+    assert middleware.ignored_forced_calls == MAX_REJECTED_RECORD_STREAK - 1
+    assert middleware.recall_disabled and middleware.pin_disabled_reason == "rejected"
+
+
+@pytest.mark.parametrize("stream", [False, True])
 async def test_an_accepted_forced_call_is_checked_once_per_fragment(stream):
     seen: list[ChatResponseUpdate] = []
     middleware, gate = recall(forced_call_check=seen.append)
