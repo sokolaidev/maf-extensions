@@ -444,17 +444,28 @@ class TestHostChecks:
                 b"authenticated to Docker: no default account profile set: secret not found no "
                 b"valid user session found, please sign in to Docker to proceed\n  try: sbx login\n"
             ),
+            pytest.param(
+                b"error: not signed in to Docker\n" + b"\tpolicykit.go:247\n" * 150,
+                id="login-error-before-stack-trace",
+            ),
         ],
     )
-    def test_a_lapsed_login_names_sbx_login(self, backend, sbx, stderr):
+    def test_a_lapsed_login_names_sbx_login(self, backend, stderr):
+        calls = []
+
         async def lapsed(
             *args: str, timeout: float | None = None, output_limit: int = _OUTPUT_LIMIT
         ) -> _Result:
-            return _Result(1, b"", stderr)
+            calls.append(args)
+            if args == ("mcp", "ls", "--json"):
+                return _Result(1, b"", stderr)
+            assert args == ("settings", "get", "ssh.agentForwardingEnabled")
+            return _Result(1, b"", b"sandboxd failed to start")
 
         backend._sbx = lapsed  # type: ignore[method-assign]
         with pytest.raises(SbxLoginRequired, match="Run `sbx login`"):
-            asyncio.run(backend.check_host())
+            asyncio.run(backend.acquire(KEY, _spec()))
+        assert calls == [("mcp", "ls", "--json")]
 
 
 class TestAcquire:

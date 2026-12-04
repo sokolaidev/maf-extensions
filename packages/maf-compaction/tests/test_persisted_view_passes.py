@@ -648,21 +648,6 @@ async def test_a_pass_whose_pre_pass_read_failed_does_not_write_over_a_view_publ
     assert any("versions were not observed" in r.getMessage() for r in caplog.records)
 
 
-async def test_invalidating_a_released_session_clears_its_saved_layout() -> None:
-    transcript = _transcript(14, 10, 6)
-    registry = _registry(
-        _budget(transcript, 0.6), [], view_store=InMemoryViewStore(), saved_view_key="saved"
-    )
-    session = AgentSession(session_id="released")
-    await _pass(registry, session, _Rebuilding(transcript).hand())
-    registry.release("released")
-    assert "saved" in session.state  # release keeps the saved layout with the session
-
-    await registry.invalidate_view(session)
-
-    assert "saved" not in session.state
-
-
 async def test_invalidation_deletes_the_versions_stored_now_not_those_a_pass_observed() -> None:
     transcript = _transcript(14, 10, 6)
     budget = _budget(transcript, 0.6)

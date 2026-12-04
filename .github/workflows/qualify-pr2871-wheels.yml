@@ -18,14 +18,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 3c46d05ff593fb5dcddee18d6397e12da55f24e9
+          ref: 7905e7881b4bfcb42bfa4dbc434ead85ba14c56d
           persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - name: Build and install the branch wheels with the prepared core overrides
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "3c46d05ff593fb5dcddee18d6397e12da55f24e9"
+          test "$(git rev-parse HEAD)" = "7905e7881b4bfcb42bfa4dbc434ead85ba14c56d"
           uv python install "$PYTHON_LINE"
           uv lock --check
           uv build --all-packages --wheel --python "$PYTHON_LINE"
@@ -53,6 +53,7 @@ jobs:
           from importlib.metadata import distribution, version
           from pathlib import Path
           assert ".".join(map(str, sys.version_info[:2])) == os.environ["PYTHON_LINE"]
+          assert tuple(map(int, version("opentelemetry-api").split(".")[:2])) < (1, 46)
           for path in sorted(Path("packages").glob("*/pyproject.toml")):
               project = tomllib.loads(path.read_text())["project"]
               d = distribution(project["name"])
@@ -74,6 +75,7 @@ jobs:
             "$GITHUB_WORKSPACE/tests/test_maf_126_security.py" \
             "$GITHUB_WORKSPACE/packages/maf-compaction/tests/test_middleware_provider.py" \
             "$GITHUB_WORKSPACE/packages/maf-compaction/tests/test_view_stores.py" \
+            "$GITHUB_WORKSPACE/packages/maf-compaction/tests/test_record_roles.py" \
             "$GITHUB_WORKSPACE/packages/maf-compaction/tests/test_background_record_merges.py" \
             "$GITHUB_WORKSPACE/packages/maf-cachebench/tests/test_record_controls.py" \
             "$GITHUB_WORKSPACE/packages/maf-cachebench/tests/test_compaction_features.py"

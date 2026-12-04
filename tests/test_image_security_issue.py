@@ -58,6 +58,35 @@ def test_release_resolution_does_not_close_unresolved_remediation():
     assert updated["state"] == "open"
     assert issues.lanes(updated)["platform"]["active"]
     assert not issues.lanes(updated)["release"]["active"]
+    assert "Please close this issue" not in updated["body"]
+
+
+@pytest.mark.parametrize("evidence", ["Evidence", "Evidence " * 8000], ids=["full", "compact"])
+def test_last_remediation_reporter_requests_closure_until_action_returns(evidence):
+    issue = observe(None, {"finding:CVE-python"}, lane="chrome")
+    issue["body"] += "\n\nMaintainer note"
+    issue = observe(issue, set(), lane="release", active=False, content="Replacement verified")
+    assert "Please close this issue" not in issue["body"]
+
+    idle = observe(issue, set(), lane="chrome", active=False, content=evidence)
+    assert idle["state"] == "open"
+    assert idle["body"].index("Please close this issue") < idle["body"].index(
+        issues.marker("antivirus")
+    )
+    assert idle["body"].count("Please close this issue") == 1
+    assert "Maintainer note" in idle["body"]
+    assert len(idle["body"]) <= 60_000
+    assert observe(idle, set(), lane="chrome", active=False, content=evidence) == idle
+
+    for next_lane in ("chrome", "scan", "release"):
+        active = observe(idle, {"finding:CVE-new"}, lane=next_lane)
+        assert "Please close this issue" not in active["body"]
+        assert "Maintainer note" in active["body"]
+        assert active["state"] == "open"
+
+    closed = observe(idle, set(), lane="release", active=False, content="Replacement verified")
+    assert closed["state"] == "closed"
+    assert "Please close this issue" not in closed["body"]
 
 
 def test_release_only_issue_stays_closed_after_verified_recovery():

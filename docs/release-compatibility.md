@@ -29,7 +29,7 @@ Compaction attributes derived request summaries and recall prompts as context, k
 
 A background record survey can resume its persisted view when the next turn starts with the same messages in the same order. The harness to-do provider inserts its current list before each new user message. When that moves the list within the saved prefix, compaction rebuilds the view from the history supplied for this turn.
 
-The rebased adoption prepares sandbox 0.56 and compaction 0.25. Sandbox 0.55.1 and compaction 0.24.0 require MAF 1.25. All nineteen sandbox dependents therefore declare `maf-sandbox>=0.56.0,<0.57`, and Cachebench declares `maf-compaction>=0.25.0,<0.26`. Publish sandbox before its dependents, Bicep 0.29 and Docker 0.32 before MCP, and compaction before Cachebench. Move sample floors after their dependencies publish.
+The rebased adoption prepares sandbox 0.56 and compaction 0.27. Sandbox 0.55.2 and compaction 0.26.0 require MAF 1.25. All nineteen sandbox dependents therefore declare `maf-sandbox>=0.56.0,<0.57`, and Cachebench declares `maf-compaction>=0.27.0,<0.28`. Publish sandbox before its dependents, Bicep 0.29 and Docker 0.32 before MCP, and compaction before Cachebench. Move sample floors after their dependencies publish.
 
 ### Local qualification on 2026-11-21
 
@@ -42,6 +42,8 @@ All 22 wheels and source distributions build and pass metadata checks; 236 shipp
 A bounded live call to the public Microsoft Learn MCP endpoint discovers three tools, returns a documentation-search result and completes client-context cleanup. No model routes were configured, so live model streaming, recall, save/restore and cancellation remain unqualified. Native/backend, hosted Linux and exact-final-head CI evidence remain separate requirements. No release, publication, production store migration or deployment qualification was performed.
 
 ## MAF 1.25 adoption
+
+MAF 1.25.0 passes its instrumentation version as the second positional argument to OpenTelemetry’s `get_logger`. OpenTelemetry API 1.46 makes that argument keyword-only. Wheels that depend directly on this framework line declare `opentelemetry-api<1.46`, including those that can install beside an older published sandbox or compaction core. The sandbox OpenTelemetry observer also passes its version positionally. Revisit the ceiling when both logger calls work with the newer API. [OpenTelemetry 1.46 release notes](https://github.com/open-telemetry/opentelemetry-python/releases/tag/v1.46.0)
 
 The MAF 1.25 implementation in [#2643](https://github.com/sokolaidev/maf-extensions/pull/2643) admits Core `>=1.25.0,<1.26` in all twelve direct consumers. The broader [#2641](https://github.com/sokolaidev/maf-extensions/issues/2641) remains open for later adoption; the [1.26 assessment](https://github.com/sokolaidev/maf-extensions/blob/7eca8ede051e6a5e276318d7384938ac039267b8/docs/sandbox/research/maf-1.24-assessment.md#maf-126-assessment-and-expanded-adoption-plan) is retained separately from this implementation. The lock and provider floors select OpenAI 1.18.1, Foundry 1.16.1, Mistral 1.0.0b261106 and Ollama 1.0.0b261106. Only those five third-party distribution versions change. Python remains `>=3.12,<3.15` and MCP remains exactly 2.2.0. The [PR-by-PR assessment](sandbox/research/maf-1.24-assessment.md#maf-125-assessment-and-adoption-plan) covers all 77 release-note PR references, the complete 118-commit tag comparison and the additional release-preparation changes.
 

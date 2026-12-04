@@ -26,6 +26,8 @@ That puts five executables on the path. Note the **underscores** — `pyproject.
 | `cachebench_recall` | what each strategy destroys, on one planted conversation |
 | `cachebench_summary` | cost and correctness together on one conversation, with a recommendation |
 
+The historical `cachebench_merge_loss` and `cachebench_role_preservation` commands replay their original synthetic fixtures. For new strategy-level measurements and the frozen Decision-1.1 protocol, see [record-role qualification](research/record-role-qualification.md).
+
 Everything below covers the first two. The advisor, recall and summary commands accept only strategies that need neither a summarizer nor live-agent recall middleware; their `--help` lists those choices. Use `cachebench_live` for the full strategy set. Replay excludes the three strategies requiring live record or user-summary middleware. Its `summarization` and `token_budget_summarize` strategies require `--summarizer-provider` and cannot run under `--dry-run`, which makes no provider calls. The advisor resolves prices before measurement, including catalogue lookup for the resolved OpenRouter model.
 
 ## Credentials and provider selection
@@ -221,7 +223,7 @@ The composed row reads `--trigger-fraction`, `--fallback-fraction`, `--coverage-
 | `--rewrite-gain-fraction` | 0.1 | Minimum fraction of source-record tokens a harder rewrite must remove, in addition to the size and value checks. Zero permits any smaller answer. |
 | `--background-record-merges` | off | Prepare record merges during tools with session-owned middleware. Completed answers are revalidated on the next foreground pass; unfinished work never delays that pass. |
 | `--pending-record-share` | `0.1` | Minimum share of the sending budget that releasable tool groups must occupy to ask for a record above budget. Use `none` to disable the exception. Schema 28 records the setting in the cell identity. |
-| `--view-mode` | `default` | On the composed row, compare session middleware carrying a view between calls (`carried`), saving it in session state at turn end (`saved`), or writing it to an in-memory store after each eligible pass (`persisted`). Background merges can be enabled independently. |
+| `--view-mode` | `default` | On the composed row, compare session middleware carrying a view between calls (`carried`) or writing it to an in-memory store after each eligible pass (`persisted`). Records from runs of the removed `saved` mode still load in reports, but that mode can no longer run. Background merges can be enabled independently. |
 | `--log-compaction` | off | Write the package's INFO diagnostics to stderr. The per-call middleware reports the actual pass mode and merge-event counts. Each background worker also reports its counts when it finishes. |
 | `--record-merge-max-records`, `--record-request-input-tokens` | unset | Bound the number of source records and the input tokens in one composed merge or rewrite. The summarizer's configured maximum input still applies. |
 | `--record-merge-diagnostics` | off | Record sending budget, chain target, record token share, exclusions, batch admission and answer outcomes with bounded count-only evidence. |

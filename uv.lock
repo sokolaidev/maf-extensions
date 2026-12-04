@@ -1615,12 +1615,13 @@ wheels = [
 
 [[package]]
 name = "maf-cachebench"
-version = "0.11.0"
+version = "0.12.1"
 source = { editable = "packages/maf-cachebench" }
 dependencies = [
     { name = "agent-framework-core" },
     { name = "httpx" },
     { name = "maf-compaction" },
+    { name = "opentelemetry-api" },
 ]
 
 [package.optional-dependencies]
@@ -1659,16 +1660,18 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.27,<1" },
     { name = "maf-compaction", editable = "packages/maf-compaction" },
     { name = "ollama", marker = "extra == 'ollama'", specifier = ">=0.5.3,<0.6" },
+    { name = "opentelemetry-api", specifier = "<1.46" },
     { name = "tiktoken", marker = "extra == 'tiktoken'", specifier = ">=0.8,<1" },
 ]
 provides-extras = ["openai", "foundry", "mistral", "ollama", "tiktoken"]
 
 [[package]]
 name = "maf-compaction"
-version = "0.24.0"
+version = "0.26.0"
 source = { editable = "packages/maf-compaction" }
 dependencies = [
     { name = "agent-framework-core" },
+    { name = "opentelemetry-api" },
 ]
 
 [package.optional-dependencies]
@@ -1682,6 +1685,7 @@ requires-dist = [
     { name = "agent-framework-core", specifier = ">=1.26.0,<1.27" },
     { name = "aiohttp", marker = "extra == 'azure-blob'", specifier = ">=3.9,<4" },
     { name = "azure-storage-blob", marker = "extra == 'azure-blob'", specifier = ">=12.24,<13" },
+    { name = "opentelemetry-api", specifier = "<1.46" },
 ]
 provides-extras = ["azure-blob"]
 
@@ -1826,14 +1830,18 @@ dev = [
 
 [[package]]
 name = "maf-sandbox"
-version = "0.55.1"
+version = "0.55.2"
 source = { editable = "packages/maf-sandbox" }
 dependencies = [
     { name = "agent-framework-core" },
+    { name = "opentelemetry-api" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "agent-framework-core", specifier = ">=1.26.0,<1.27" }]
+requires-dist = [
+    { name = "agent-framework-core", specifier = ">=1.26.0,<1.27" },
+    { name = "opentelemetry-api", specifier = "<1.46" },
+]
 
 [[package]]
 name = "maf-sandbox-acas"
@@ -1861,12 +1869,14 @@ source = { editable = "packages/maf-sandbox-antivirus" }
 dependencies = [
     { name = "agent-framework-core" },
     { name = "maf-sandbox" },
+    { name = "opentelemetry-api" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "agent-framework-core", specifier = ">=1.26.0,<1.27" },
     { name = "maf-sandbox", editable = "packages/maf-sandbox" },
+    { name = "opentelemetry-api", specifier = "<1.46" },
 ]
 
 [[package]]
@@ -1876,12 +1886,14 @@ source = { editable = "packages/maf-sandbox-azure-pricing" }
 dependencies = [
     { name = "agent-framework-core" },
     { name = "maf-sandbox" },
+    { name = "opentelemetry-api" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "agent-framework-core", specifier = ">=1.26.0,<1.27" },
     { name = "maf-sandbox", editable = "packages/maf-sandbox" },
+    { name = "opentelemetry-api", specifier = "<1.46" },
 ]
 
 [[package]]
@@ -1891,12 +1903,14 @@ source = { editable = "packages/maf-sandbox-bicep" }
 dependencies = [
     { name = "agent-framework-core" },
     { name = "maf-sandbox" },
+    { name = "opentelemetry-api" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "agent-framework-core", specifier = ">=1.26.0,<1.27" },
     { name = "maf-sandbox", editable = "packages/maf-sandbox" },
+    { name = "opentelemetry-api", specifier = "<1.46" },
 ]
 
 [[package]]
@@ -1917,12 +1931,14 @@ source = { editable = "packages/maf-sandbox-codeact" }
 dependencies = [
     { name = "agent-framework-core" },
     { name = "maf-sandbox" },
+    { name = "opentelemetry-api" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "agent-framework-core", specifier = ">=1.26.0,<1.27" },
     { name = "maf-sandbox", editable = "packages/maf-sandbox" },
+    { name = "opentelemetry-api", specifier = "<1.46" },
 ]
 
 [[package]]
@@ -1953,7 +1969,7 @@ requires-dist = [{ name = "maf-sandbox", editable = "packages/maf-sandbox" }]
 
 [[package]]
 name = "maf-sandbox-docker-sbx"
-version = "0.10.0"
+version = "0.10.1"
 source = { editable = "packages/maf-sandbox-docker-sbx" }
 dependencies = [
     { name = "maf-sandbox" },
@@ -1969,12 +1985,14 @@ source = { editable = "packages/maf-sandbox-document" }
 dependencies = [
     { name = "agent-framework-core" },
     { name = "maf-sandbox" },
+    { name = "opentelemetry-api" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "agent-framework-core", specifier = ">=1.26.0,<1.27" },
     { name = "maf-sandbox", editable = "packages/maf-sandbox" },
+    { name = "opentelemetry-api", specifier = "<1.46" },
 ]
 
 [[package]]
@@ -1984,12 +2002,14 @@ source = { editable = "packages/maf-sandbox-drawio" }
 dependencies = [
     { name = "agent-framework-core" },
     { name = "maf-sandbox" },
+    { name = "opentelemetry-api" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "agent-framework-core", specifier = ">=1.26.0,<1.27" },
     { name = "maf-sandbox", editable = "packages/maf-sandbox" },
+    { name = "opentelemetry-api", specifier = "<1.46" },
 ]
 
 [[package]]
@@ -2023,6 +2043,7 @@ dependencies = [
     { name = "maf-sandbox-bicep" },
     { name = "maf-sandbox-docker" },
     { name = "mcp" },
+    { name = "opentelemetry-api" },
     { name = "pydantic" },
     { name = "starlette" },
     { name = "uvicorn" },
@@ -2037,6 +2058,7 @@ requires-dist = [
     { name = "maf-sandbox-bicep", editable = "packages/maf-sandbox-bicep" },
     { name = "maf-sandbox-docker", editable = "packages/maf-sandbox-docker" },
     { name = "mcp", specifier = "==2.2.0" },
+    { name = "opentelemetry-api", specifier = "<1.46" },
     { name = "pydantic", specifier = ">=2.11,<3" },
     { name = "starlette", specifier = "==1.7.0" },
     { name = "uvicorn", specifier = "==0.54.0" },
@@ -2065,7 +2087,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "maf-sandbox", editable = "packages/maf-sandbox" },
-    { name = "opentelemetry-api", specifier = ">=1.38,<2" },
+    { name = "opentelemetry-api", specifier = ">=1.38,<1.46" },
 ]
 
 [[package]]
@@ -2075,12 +2097,14 @@ source = { editable = "packages/maf-sandbox-shell" }
 dependencies = [
     { name = "agent-framework-core" },
     { name = "maf-sandbox" },
+    { name = "opentelemetry-api" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "agent-framework-core", specifier = ">=1.26.0,<1.27" },
     { name = "maf-sandbox", editable = "packages/maf-sandbox" },
+    { name = "opentelemetry-api", specifier = "<1.46" },
 ]
 
 [[package]]
@@ -2090,12 +2114,14 @@ source = { editable = "packages/maf-sandbox-terraform" }
 dependencies = [
     { name = "agent-framework-core" },
     { name = "maf-sandbox" },
+    { name = "opentelemetry-api" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "agent-framework-core", specifier = ">=1.26.0,<1.27" },
     { name = "maf-sandbox", editable = "packages/maf-sandbox" },
+    { name = "opentelemetry-api", specifier = "<1.46" },
 ]
 
 [[package]]

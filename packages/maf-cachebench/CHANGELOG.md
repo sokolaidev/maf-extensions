@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.12.1](https://github.com/sokolaidev/maf-extensions/compare/maf-cachebench-v0.12.0...maf-cachebench-v0.12.1) (2026-12-04)
+
+
+### Fixes
+
+* require maf-compaction 0.26.0 in the dependents, and admit the 0.26 line ([#3166](https://github.com/sokolaidev/maf-extensions/issues/3166)) ([e333e70](https://github.com/sokolaidev/maf-extensions/commit/e333e702cb3a728cf45518014665d6e50a8f9d9e))
+
+## [0.12.0](https://github.com/sokolaidev/maf-extensions/compare/maf-cachebench-v0.11.0...maf-cachebench-v0.12.0) (2026-12-03)
+
+
+### ⚠ BREAKING CHANGES
+
+* **compaction:** remove saved_view_key; the persisted view replaces it ([#3144](https://github.com/sokolaidev/maf-extensions/issues/3144))
+
+### Features
+
+* **compaction:** remove saved_view_key; the persisted view replaces it ([#3144](https://github.com/sokolaidev/maf-extensions/issues/3144)) ([5fc289a](https://github.com/sokolaidev/maf-extensions/commit/5fc289ad5d82f045eb7ba89912ca2b5823dc163e))
+
+
+### Fixes
+
+* require maf-compaction 0.25.0 in the dependents, and admit the 0.25 line ([#3156](https://github.com/sokolaidev/maf-extensions/issues/3156)) ([bfe8063](https://github.com/sokolaidev/maf-extensions/commit/bfe80630fbbcd1a7932a7638a0f471fc3224139e))
+
 ## [0.11.0](https://github.com/sokolaidev/maf-extensions/compare/maf-cachebench-v0.10.0...maf-cachebench-v0.11.0) (2026-12-03)
 
 

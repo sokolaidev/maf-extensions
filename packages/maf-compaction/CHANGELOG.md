@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.26.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.25.0...maf-compaction-v0.26.0) (2026-12-04)
+
+
+### Features
+
+* **compaction:** let a host reject a forced record call and have it asked for again ([#3161](https://github.com/sokolaidev/maf-extensions/issues/3161)) ([73cc539](https://github.com/sokolaidev/maf-extensions/commit/73cc5396ce084545318670d4720c61a2af887e3c))
+
+
+### Fixes
+
+* **compaction:** restore the persisted view when a host hands back a result the superseded-resource stage shortened ([#3164](https://github.com/sokolaidev/maf-extensions/issues/3164)) ([8d24b96](https://github.com/sokolaidev/maf-extensions/commit/8d24b961471d03880645730e0fc0fbc97c8aba78))
+
+## [0.25.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.24.0...maf-compaction-v0.25.0) (2026-12-03)
+
+
+### ⚠ BREAKING CHANGES
+
+* **compaction:** remove saved_view_key; the persisted view replaces it ([#3144](https://github.com/sokolaidev/maf-extensions/issues/3144))
+
+### Features
+
+* **compaction:** remove saved_view_key; the persisted view replaces it ([#3144](https://github.com/sokolaidev/maf-extensions/issues/3144)) ([5fc289a](https://github.com/sokolaidev/maf-extensions/commit/5fc289ad5d82f045eb7ba89912ca2b5823dc163e))
+
+
+### Fixes
+
+* **compaction:** keep the persisted view after the superseded-resource stage shortens a message ([#3152](https://github.com/sokolaidev/maf-extensions/issues/3152)) ([dde81d9](https://github.com/sokolaidev/maf-extensions/commit/dde81d9fb8d1f21893cc614c2b0955ea8e090208))
+
 ## [0.24.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.23.1...maf-compaction-v0.24.0) (2026-12-03)
 
 

@@ -838,7 +838,7 @@ def test_scan_worker_artifacts_require_complete_qualification(
         assert report["replacementRequests"] == []
     if kind in {"apk-rebuild", "hyperlight"}:
         monkeypatch.setattr(remediation, "ROOT", checkout)
-        monkeypatch.setattr(remediation, "current", lambda *_: None)
+        monkeypatch.setattr(remediation, "current", lambda *_, **__: None)
         monkeypatch.setattr(remediation, "competing_pulls", lambda *_: [])
         monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "outputs"))
         args = ["--work", str(work), "--results", str(results)]
@@ -1031,7 +1031,10 @@ def test_partial_rebuild_requires_a_fixed_published_finding(checkout, tmp_path, 
         assert request["residual"] == {"High": 0, "Critical": 1}
 
 
-def test_replacement_pr_retries_one_added_request_and_skips_reserved_version(monkeypatch, tmp_path):
+@pytest.mark.parametrize("advanced", [False, True])
+def test_replacement_pr_retries_one_added_request_and_skips_reserved_version(
+    monkeypatch, tmp_path, advanced
+):
     class Client(FakeGitHub):
         def request(self, endpoint, **kwargs):
             raw = super().request(endpoint, **kwargs)
@@ -1068,15 +1071,33 @@ def test_replacement_pr_retries_one_added_request_and_skips_reserved_version(mon
         lambda _: SimpleNamespace(head=lambda: SimpleNamespace(catalogue=catalogue)),
     )
 
-    def fresh(client, receipt, *, unreserved):
+    head = "b" * 40 if advanced else SOURCE
+    client.commits[head] = client.commits[SOURCE]
+    monkeypatch.setattr(
+        remediation, "replacement_changes", lambda *_: ({"shell"}, {"docs/example.md"})
+    )
+    receipt = {
+        "source": SOURCE,
+        "images": acquisition.catalogue_images(catalogue, ["antivirus", "shell"]),
+    }
+
+    def fresh(client, scoped, *, unreserved, check_new_source):
         assert unreserved == "antivirus/0.1.10"
+        assert scoped["source"] == SOURCE
+        assert set(scoped["images"]) == {"antivirus"}
+        assert scoped["monitorSelection"] == "catalogue"
+        if head != SOURCE:
+            check_new_source(head)
+        return head
 
     monkeypatch.setattr(remediation, "current", fresh)
     for status in ("created", "unchanged"):
-        result = remediation.publish_replacement(request, {"source": SOURCE}, BOT, URL)
+        result = remediation.publish_replacement(request, receipt, BOT, URL)
         assert result["status"] == status
     assert len(client.pulls) == 1
     assert "12 High and 0 Critical" in client.pulls[0]["body"]
+    assert f"Rebuilt `{SOURCE}`" in client.pulls[0]["body"]
+    assert publication.marker(client.pulls[0]["body"])["current"]["base"] == head
     assert URL in client.pulls[0]["body"]
     assert client.pulls[0]["head"]["ref"] == "bot/replacement-image/antivirus/0.1.8"
     assert client.head is not None
@@ -1086,10 +1107,210 @@ def test_replacement_pr_retries_one_added_request_and_skips_reserved_version(mon
     merged = tmp_path / entry["path"]
     merged.parent.mkdir(parents=True)
     merged.write_bytes(client.blobs[entry["sha"]])
-    assert remediation.publish_replacement(request, {"source": SOURCE}, BOT, URL) == {
+    assert remediation.publish_replacement(request, receipt, BOT, URL) == {
         "status": "already-requested",
         "version": "0.1.10",
     }
+
+
+@pytest.fixture
+def replacement_checkout(tmp_path):
+    origin, worker = tmp_path / "origin", tmp_path / "worker"
+    bundle = tmp_path / "origin.bundle"
+    subprocess.run(["git", "init", "-q", str(origin)], check=True)
+    shutil.copyfile(ROOT / "uv.lock", origin / "uv.lock")
+    metadata = Path("packages/maf-sandbox-docker-sbx/pyproject.toml")
+    (origin / metadata).parent.mkdir(parents=True)
+    shutil.copyfile(ROOT / metadata, origin / metadata)
+
+    def commit(*names):
+        for name in names:
+            path = origin / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("changed")
+        subprocess.run(["git", "add", "."], cwd=origin, check=True)
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "change",
+            ],
+            cwd=origin,
+            check=True,
+        )
+        remediation.git(origin, "bundle", "create", str(bundle), "HEAD")
+        return remediation.git(origin, "rev-parse", "HEAD").strip()
+
+    source = commit("README.md")
+    subprocess.run(["git", "init", "-q", str(worker)], check=True)
+    remediation.git(worker, "remote", "add", "origin", str(bundle))
+    remediation.git(worker, "fetch", "origin", source)
+    remediation.git(worker, "checkout", "--detach", source)
+    return worker, source, commit
+
+
+def test_replacement_compares_profile_inputs_across_unrelated_merges(replacement_checkout):
+    worker, source, commit = replacement_checkout
+    head = commit(
+        "packages/maf-compaction/tests/test_example.py",
+        "packages/maf-sandbox-docker-sbx/src/backend.py",
+    )
+    profiles, _ = remediation.replacement_changes(worker, source, head)
+    assert profiles == {"bicep-docker-sbx"}
+    request_path = "images/release-requests/bicep/0.2.10.json"
+    head = commit("images/bicep-sandbox/source.Dockerfile", request_path)
+    profiles, paths = remediation.replacement_changes(worker, source, head)
+    assert profiles == set(planner.BICEP_ROUTES)
+    assert request_path in paths
+    head = commit(".github/workflows/platform-image-remediation.yml")
+    assert remediation.replacement_changes(worker, source, head)[0] == set(remediation.PROFILES)
+    assert remediation.git(worker, "rev-parse", "HEAD").strip() == source
+
+
+@pytest.mark.parametrize(
+    "changed_path",
+    [None, "images/bicep-sandbox/source.Dockerfile", "images/release-requests/bicep/0.2.9.json"],
+    ids=["new-release", "compiler-input", "destination-request"],
+)
+def test_delivery_retries_only_the_stale_profile(
+    replacement_checkout, monkeypatch, tmp_path, changed_path
+):
+    root, source, commit = replacement_checkout
+    head = source
+    work, results = tmp_path / "work", tmp_path / "results"
+    profiles = ["bicep", "graphviz"]
+    catalogue = {
+        "current": {p: f"{p}/0.2.9" for p in profiles},
+        "releases": {f"{p}/0.2.9": {"registryDigest": IMAGE} for p in profiles},
+    }
+    receipt = {
+        "source": source,
+        "images": acquisition.catalogue_images(catalogue, profiles),
+        "acquiredAt": AT,
+        "oldestAssessment": AT,
+        "monitor": {"id": 123},
+    }
+    write(work / "receipt.json", receipt)
+    if changed_path is None:
+        catalogue["current"]["bicep"] = "bicep/0.2.10"
+        catalogue["releases"]["bicep/0.2.10"] = {"registryDigest": "sha256:" + "f" * 64}
+        with pytest.raises(acquisition.EvidenceChanging, match="first assessment"):
+            acquisition.committed_monitor(acquisition.GitHub(), catalogue, ["bicep"])
+    report = {
+        "status": "release-needed",
+        "files": {},
+        "replacementRequests": [
+            {
+                "profile": p,
+                "publishedVersion": "0.2.9",
+                "publishedDigest": IMAGE,
+                "bicepRoute": "source" if p == "bicep" else "upstream",
+                "imageId": IMAGE,
+                "residual": {"High": 0, "Critical": 0},
+                "fixes": [{"id": "CVE-apk", "component": "glibc", "severity": "High"}],
+            }
+            for p in profiles
+        ],
+    }
+    monkeypatch.setattr(acquisition, "now", lambda: AT)
+    monkeypatch.setattr(
+        acquisition,
+        "History",
+        lambda _: SimpleNamespace(head=lambda: SimpleNamespace(catalogue=catalogue)),
+    )
+    monkeypatch.setattr(acquisition, "committed_monitor", lambda *_: receipt["monitor"])
+    monkeypatch.setattr(acquisition, "main_head", lambda _: head)
+    monkeypatch.setattr(remediation, "History", acquisition.History)
+    monkeypatch.setattr(remediation, "ROOT", root)
+    monkeypatch.setattr(remediation, "qualify", lambda *_: report)
+    clients = {p: FakeGitHub() for p in profiles}
+    monkeypatch.setattr(
+        remediation, "PlatformGitHub", lambda paths: clients[Path(next(iter(paths))).parent.name]
+    )
+    monkeypatch.setattr(remediation, "competing_pulls", lambda *_: [])
+    monkeypatch.setenv("GITHUB_RUN_ID", "123")
+    output = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    for phase in ("qualify", "publish"):
+        if phase == "publish":
+            if changed_path is not None:
+                head = commit(changed_path)
+            for client in clients.values():
+                client.commits[head] = client.commits[SOURCE]
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "platform-remediation",
+                phase,
+                "--work",
+                str(work),
+                "--results",
+                str(results),
+                "--bot",
+                BOT,
+                "--artifact-id",
+                "1",
+            ],
+        )
+        remediation.main()
+    assert clients["bicep"].writes == []
+    assert clients["bicep"].head is None
+    assert clients["bicep"].pulls == []
+    (pull,) = clients["graphviz"].pulls
+    assert pull["head"]["ref"] == "bot/replacement-image/graphviz/0.2.9"
+    assert clients["graphviz"].head is not None
+    assert "ready=true" in output.read_text().splitlines()
+    assert set(read(work / "publish-refresh.json")) == {"bicep"}
+    assert output.read_text().splitlines()[-1] == 'refresh=["bicep"]'
+    deliveries = read(work / "publication.json")["replacementRequests"]
+    assert deliveries["bicep"]["status"] == "deferred"
+    assert deliveries["graphviz"]["status"] == "created"
+
+
+def test_targeted_retry_reacquires_only_its_profile_and_never_delivers_source_edits(
+    qualified, monkeypatch
+):
+    root, work, results = qualified
+    expected = read(work / "plan.json")
+    assert set(expected["affectedProfiles"]) == set(planner.BICEP_ROUTES)
+    monkeypatch.setenv("PLATFORM_REFRESH_PROFILE", "bicep")
+    monkeypatch.setattr(remediation, "ROOT", root)
+    monkeypatch.setattr(remediation, "acquire_plan", lambda *_: expected)
+
+    def acquire(client, root, work, **options):
+        assert options["selected_profiles"] == ["bicep"]
+        assert options["use_catalogue_monitor"] is True
+        scoped = options["planner"](root, [])
+        assert scoped["affectedProfiles"] == ["bicep"]
+        write(work / "plan.json", scoped)
+        return scoped
+
+    monkeypatch.setattr(remediation, "acquire", acquire)
+    monkeypatch.setattr(sys, "argv", ["platform-remediation", "acquire", "--work", str(work)])
+    remediation.main()
+    # The unedited compiler still needs this source update. A one-profile retry cannot deliver it.
+    for variant in ("baseline", "candidate"):
+        scope = results / f"{variant}-bicep/qualification.json"
+        write(scope, read(scope) | {"plan": remediation.digest(work / "plan.json")})
+    output = work / "outputs"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["platform-remediation", "qualify", "--work", str(work), "--results", str(results)],
+    )
+    remediation.main()
+    assert read(work / "qualified.json")["status"] == "ready"
+    assert output.read_text().splitlines() == ["ready=false"]
+    monkeypatch.delenv("PLATFORM_REFRESH_PROFILE")
+    with pytest.raises(ValueError, match="differs from retained"):
+        remediation.validate(root, work)
 
 
 def test_vendor_probe_uses_signed_install_and_exact_pinned_base(checkout, tmp_path, monkeypatch):
@@ -1293,6 +1514,11 @@ def test_workflow_requires_qualification_before_token_and_retains_retry_evidence
     assert "github.run_attempt" in retain["name"] and "overwrite" not in retain
     assert "PLATFORM_IMAGE_REMEDIATION_ENABLED" in steps[order["app"]]["if"]
     assert jobs["scan"]["strategy"]["matrix"]["variant"] == ["baseline", "candidate"]
+    refresh = jobs["refresh"]
+    assert refresh["needs"] == "publish"
+    assert "!inputs.refresh_profile" in refresh["if"]
+    assert "PLATFORM_IMAGE_REMEDIATION_ENABLED" in refresh["if"]
+    assert "needs.publish.outputs.refresh" in refresh["strategy"]["matrix"]["profile"]
 
 
 def test_platform_scanners_use_authenticated_release_assets():

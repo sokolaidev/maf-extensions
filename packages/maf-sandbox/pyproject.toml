@@ -1,6 +1,6 @@
 [project]
 name = "maf-sandbox"
-version = "0.55.1"
+version = "0.55.2"
 description = "One seam between an application and any sandbox provider, for Microsoft Agent Framework: backend protocol, selection against a minimum-isolation floor, and a match against the capabilities a workload declares it needs."
 readme = "README.md"
 requires-python = ">=3.12,<3.15"
@@ -41,6 +41,7 @@ dependencies = [
     # The floor matches the locked core the framework-contract alarms run against.
     # Only the measured minor is admitted.
     "agent-framework-core>=1.26.0,<1.27",
+    "opentelemetry-api<1.46",
 ]
 
 [project.urls]

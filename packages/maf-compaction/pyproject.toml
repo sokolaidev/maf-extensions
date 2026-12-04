@@ -1,6 +1,6 @@
 [project]
 name = "maf-compaction"
-version = "0.24.0"
+version = "0.26.0"
 description = "Prompt-cache-aware compaction strategies for Microsoft Agent Framework: anchored trimming, tool-result records and user-turn summaries that keep the cached prefix intact."
 readme = "README.md"
 requires-python = ">=3.12,<3.15"
@@ -31,6 +31,7 @@ dependencies = [
     # private module changing shape must be a resolution failure, not a silent change of
     # behaviour.
     "agent-framework-core>=1.26.0,<1.27",
+    "opentelemetry-api<1.46",
 ]
 
 [project.optional-dependencies]

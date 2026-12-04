@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Collection, Iterable, Sequence
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from agent_framework import Content, Message
@@ -58,6 +58,10 @@ logger = logging.getLogger(__name__)
 _PER_CALL_PROPERTIES: Final[frozenset[str]] = frozenset(
     {GROUP_ANNOTATION_KEY, _ATTRIBUTION_KEY, MESSAGE_COUNTED}
 )
+#: On a tool message: the call ids whose results the superseded-resource stage replaced with a
+#: stand-in. Message-level, as the package's other markers are, and never part of what a provider
+#: is sent.
+SUPERSEDED_RESULTS_KEY: Final[str] = "maf_compaction_superseded_results"
 _PER_CALL_ANNOTATIONS: Final[frozenset[str]] = frozenset(
     {
         GROUP_ID_KEY,
@@ -190,6 +194,16 @@ class Handed:
     #: Persisted views must account for every covered source, including the unmodified tail.
     require_all_sources: bool = False
     rebuild_reason: str | None = None
+    #: By position, the digest the package's own in-place edit left a message with after it was
+    #: handed. ``digests`` follows such an edit while ``forms`` keeps the message as handed, so
+    #: the edit reads as a host rewrite noted before handing does, and no other edit does.
+    staged: dict[int, str] = field(default_factory=dict[int, str])
+    #: By position, the digest a source was handed with, where a package edit reached only the
+    #: stand-in, which then shares neither its source's contents nor the items edited;
+    #: ``digests`` then follows the stand-in.
+    _apart: dict[int, str] = field(default_factory=dict[int, str], repr=False)
+    _editing: dict[int, str | None] = field(default_factory=dict[int, str | None], repr=False)
+    _by_contents: dict[int, int] | None = field(default=None, repr=False)
 
     @classmethod
     def take(cls, messages: list[Message]) -> Handed:
@@ -214,12 +228,73 @@ class Handed:
         """The digest a persisted view records and matches for the message at ``index``."""
         return self.digests[index] if self.forms is None else self.forms[index]
 
+    def items(self, index: int) -> tuple[Content, ...]:
+        """The items a kept view holds for the message at ``index``, which ``digests`` reads."""
+        if index in self._apart:
+            return tuple(self.stood[index].contents)
+        return self.contents[index]
+
+    def editing(self, message: Message) -> None:
+        """Note ``message`` as it stands, before the package edits one of its items in place."""
+        if self._by_contents is None:
+            # Built once the list is resumed, from what it then holds: a pass's copies share the
+            # contents list of the message they stand for, and a source set aside is not edited.
+            self._by_contents = {
+                id(member.contents): index for index, member in enumerate(self.stood)
+            }
+        index = self._by_contents.get(id(message.contents))
+        if index is not None and index not in self._editing:
+            self._editing[index] = content_digest(message.contents)
+
+    def edited(self) -> None:
+        """Take the edits made since :meth:`editing` as the package's own.
+
+        Only for a message that stood as it was handed until the edit, so a change by anyone
+        else, before or after, still shows in :meth:`sources_still_match`. The source tells
+        whether the edit reached it: it does through a contents list or items the stand-in
+        shares, and otherwise the stand-in is edited alone and the source stays as handed.
+        """
+        editing, self._editing = self._editing, {}
+        for index, before in editing.items():
+            if before is None or before != self.digests[index]:
+                continue
+            if self.forms is None:
+                self.forms = list(self.digests)
+            after = content_digest(self.stood[index].contents)
+            # A source left in neither form was changed by someone else, and stays unaccounted.
+            if (
+                index not in self._apart
+                and after != before
+                and content_digest(self.messages[index].contents) == before
+            ):
+                self._apart[index] = before
+            self.digests[index] = after
+            if after is None:
+                self.staged.pop(index, None)
+            else:
+                self.staged[index] = after
+
+    def adopt(self, forms: dict[int, str | None]) -> None:
+        """Read each message at these positions in the form given, left there by a package edit."""
+        for index, form in forms.items():
+            digest = self.digests[index]
+            if digest is None:
+                continue
+            if self.forms is None:
+                self.forms = list(self.digests)
+            self.forms[index] = form
+            self.staged[index] = digest
+
     def sources_still_match(self) -> bool:
         """Check the sources and their stand-ins before the completed pass releases either."""
-        for source, used, expected in zip(self.messages, self.stood, self.digests, strict=True):
+        for index, (source, used, expected) in enumerate(
+            zip(self.messages, self.stood, self.digests, strict=True)
+        ):
             if _is_transient(source):
                 continue
-            if expected is None or content_digest(source.contents) != expected:
+            if expected is None:
+                return False
+            if content_digest(source.contents) != self._apart.get(index, expected):
                 return False
             if used.contents is not source.contents and content_digest(used.contents) != expected:
                 return False
@@ -274,6 +349,9 @@ class CarriedView:
         # A handed message the pass replaced is not in the view, so nothing shows what a host
         # does to it afterwards. The state the pass left it in is kept to tell the two apart.
         self.replaced: dict[int, tuple[Any, ...]] = {}
+        # By position, the digest a package edit left a source with (:attr:`Handed.staged`): a
+        # later call handing it so hands the source this view recorded in ``forms``.
+        self.staged: dict[int, str] = {}
         start = 0
         if continuing is not None:
             self.contents.extend(continuing.contents)
@@ -286,13 +364,27 @@ class CarriedView:
                 self.standing.append(self._member(standing, by_contents))
                 self.source_ids.append(standing.message_id if standing is not None else mid)
             start = len(continuing.view)
+            self.staged.update(continuing.staged)
+            if handed.staged:
+                # The handed list began with the kept one, so its messages are that view's.
+                positions = {
+                    id(member): position
+                    for position, member in enumerate(continuing.standing)
+                    if member is not None
+                }
+                for index, digest in handed.staged.items():
+                    position = positions.get(id(handed.messages[index])) if index < start else None
+                    if position is not None:
+                        self.digests[position] = self.staged[position] = digest
         for index in range(start, len(handed.messages)):
             message = handed.messages[index]
             if _is_transient(message):
                 continue
             if id(message) not in self._members:
                 self.replaced[len(self.contents)] = _host_state(message)
-            self.contents.append(handed.contents[index])
+            if index in handed.staged:
+                self.staged[len(self.contents)] = handed.staged[index]
+            self.contents.append(handed.items(index))
             self.digests.append(handed.digests[index])
             self.forms.append(handed.form(index))
             self.states.append(handed.states[index])
@@ -361,16 +453,18 @@ class CarriedView:
             return self._departed("the kept view changed after compaction")
         if begins:
             # As this call was handed them: a host rewrite inside the call is no edit between calls.
-            digests = {
-                id(message): current.form(index)
-                for index, message in enumerate(self.view[: len(current.messages)])
-            }
-            if any(
-                member is not None and digests[id(member)] != form
-                for member, form in zip(self.standing, self.forms, strict=True)
-            ):
-                current.portable = False
-                return self._departed("a source in the kept list was edited between calls")
+            handed_at = {id(message): index for index, message in enumerate(self.view)}
+            adopted: dict[int, str | None] = {}
+            for position, (member, form) in enumerate(zip(self.standing, self.forms, strict=True)):
+                if member is None:
+                    continue
+                index = handed_at[id(member)]
+                if self._left_staged(position, current.digests[index]):
+                    adopted[index] = form
+                elif current.form(index) != form:
+                    current.portable = False
+                    return self._departed("a source in the kept list was edited between calls")
+            current.adopt(adopted)
             return Resumed(restored=False, changed=False)
         members = self._members
         stored = len(self.contents)
@@ -378,6 +472,7 @@ class CarriedView:
         tail_start = len(messages)
         paired: list[tuple[Message, Message, int]] = []
         refresh: set[int] = set()
+        adopted: dict[int, str | None] = {}
         portable = self.portable
         for index, message in enumerate(messages):
             if position == stored:
@@ -400,7 +495,9 @@ class CarriedView:
                     f"stored message {position} of {stored} changed between calls"
                 )
             standing = self.standing[position]
-            if self.forms[position] != current.form(index):
+            if self._left_staged(position, current.digests[index]):
+                adopted[index] = self.forms[position]
+            elif self.forms[position] != current.form(index):
                 if current.require_all_sources:
                     return self._departed(f"stored source {position} changed between calls")
                 if current.forms is not None and any(
@@ -429,7 +526,12 @@ class CarriedView:
         resumed = apply_view(self.view, messages, current, paired, tail_start, refresh=refresh)
         if resumed is not None:
             current.portable = portable
+            current.adopt(adopted)
         return resumed
+
+    def _left_staged(self, position: int, digest: str | None) -> bool:
+        """Whether a source is handed as the package's own edit left it, so in a form known."""
+        return digest is not None and self.staged.get(position) == digest
 
     @staticmethod
     def _departed(reason: str) -> None:

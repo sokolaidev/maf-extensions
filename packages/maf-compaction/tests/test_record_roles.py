@@ -70,6 +70,7 @@ async def test_real_merge_records_measured_verdict_alongside_the_actual_edit(
         decision,
     )
     assert report.requests == (route == "judge")
+    assert row.candidate_id == (0 if route == "judge" else None)
     assert any(candidate in (m.text or "") for m in history)
 
 
@@ -96,6 +97,7 @@ async def test_local_only_pass_never_calls_the_decision_transport(candidate, rou
     [row] = report.observations
     assert len(model.merges) == 1 and report.requests == 0
     assert (row.route, row.decision) == (route, decision)
+    assert row.candidate_id is None
 
 
 async def test_native_questions_keep_record_text_in_the_named_evidence():
@@ -200,6 +202,7 @@ async def test_no_candidates_and_preexisting_guard_never_call_the_judge():
     strategy, messages, _ = _pair("All gone.")
     report = await strategy.measure_record_roles(messages, task=_TASK, judge=judge)
     assert report.requests == 0
+    assert all(row.candidate_id is None for row in report.observations)
     assert any(
         row.strategy_outcome == "lossy" and row.route == "guard" for row in report.observations
     )
@@ -269,7 +272,23 @@ async def test_identical_questions_share_a_verdict_only_within_this_pass():
     report = await measurement.finish(True, judge)
     assert report.batch_sizes == (2,)
     assert [r.decision for r in report.observations] == ["accept", "accept", "refuse", "undecided"]
+    assert [r.candidate_id for r in report.observations] == [0, 0, 2, None]
     assert report.observations[-1].reason == "request_budget"
+
+
+async def test_host_can_label_withheld_duplicates_in_a_batch_with_a_malformed_reply():
+    measurement = RecordRolePass(_TASK, None, 1, 2, 1000)
+    for source in ("private record", "public record", "private record"):
+        measurement.observe("merge", "accepted", [source], "same replacement")
+
+    async def judge(batch):
+        assert tuple(batch.candidates) == (0, 1)
+        return RecordRoleResponse({1: RecordRoleVerdict("faithful", float("nan"))})
+
+    report = await measurement.finish(True, judge)
+    assert report.request_details[0].candidate_ids == (0, 1)
+    assert [row.reason for row in report.observations] == ["malformed"] * 3
+    assert [row.candidate_id for row in report.observations] == [0, 1, 0]
 
 
 async def test_incomplete_malformed_and_low_confidence_results_stay_undecided():
