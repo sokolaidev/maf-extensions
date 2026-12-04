@@ -18,14 +18,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: bb84f58b60e8eed28a954ec9cde12c1c44c81759
+          ref: 1f02bdb9033ee21bff0c75e7e126c517301e1e04
           persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - name: Build and install the branch wheels with the prepared core overrides
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "bb84f58b60e8eed28a954ec9cde12c1c44c81759"
+          test "$(git rev-parse HEAD)" = "1f02bdb9033ee21bff0c75e7e126c517301e1e04"
           uv python install "$PYTHON_LINE"
           uv lock --check
           uv build --all-packages --wheel --python "$PYTHON_LINE"
