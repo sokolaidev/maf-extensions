@@ -9,6 +9,11 @@ import re
 from typing import Any
 
 STATE = re.compile(r"<!-- image-security-issue-state\n(.*?)\n-->", re.DOTALL)
+CLOSE_REQUEST = (
+    "<!-- image-issue-close-request -->\n"
+    "> **Please close this issue once you have verified the recovery evidence below.** "
+    "All reporters show no pending action.\n\n"
+)
 
 
 def marker(profile: str) -> str:
@@ -208,7 +213,7 @@ def update(
     start, end = f"<!-- image-issue-section:{lane} -->", f"<!-- /image-issue-section:{lane} -->"
     section = f"{start}\n{content}\n{end}"
     pattern = re.compile(re.escape(start) + r".*?" + re.escape(end), re.DOTALL)
-    body = STATE.sub("", old_body).strip()
+    body = STATE.sub("", old_body).replace(CLOSE_REQUEST, "").strip()
     if "<!-- image-release-state\n" in body and "<!-- image-issue-section:release -->" not in body:
         if lanes(issue):
             raise ValueError("Shared image issue has no release section boundary")
@@ -231,13 +236,14 @@ def update(
             body += f"\n\n{reference}"
     encoded = json.dumps(saved, sort_keys=True).replace("<", "\\u003c").replace(">", "\\u003e")
     state_block = f"\n\n<!-- image-security-issue-state\n{encoded}\n-->"
-    body = fit_body(body, saved, 60_000 - len(state_block)) + state_block
+    pending = any(value["active"] for value in saved.values())
+    header = CLOSE_REQUEST if not pending and lane != "release" else ""
+    body = header + fit_body(body, saved, 60_000 - len(header) - len(state_block)) + state_block
     if len(body) > 60_000:
         raise ValueError("Image issue exceeds the issue size limit")
     payload = {"title": f"Image security needs attention: {profile}", "body": body}
     if issue is not None:
-        pending = any(value["active"] for value in saved.values())
-        if not pending and lane == "release" and issue.get("state") != "closed":
+        if not pending and lane == "release":
             payload.update(state="closed", state_reason="completed")
         if all(issue.get(key) == value for key, value in payload.items()):
             return None
