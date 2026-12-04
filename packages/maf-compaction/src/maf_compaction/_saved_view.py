@@ -322,7 +322,7 @@ def resume_saved_view(
     return resumed
 
 
-def source_forms(source: list[Any]) -> list[str]:
+def source_forms(source: list[Any]) -> list[Any]:
     """The digests a source may be handed with: as recorded, or as a package edit left it."""
     return [source[0], *source[SOURCE_FIELDS:]]
 
