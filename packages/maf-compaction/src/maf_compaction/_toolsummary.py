@@ -388,6 +388,7 @@ DEFAULT_FALLBACK_FRACTION: Final[float] = 0.9
 #:
 #: Tool-returned findings matter alongside identifiers and other exact values.
 RECALL_DESCRIPTION: Final[str] = (
+    "Call this tool only when compaction asks for a record. Keep your own notes in working memory. "
     "Record what must survive from earlier tool results, so it remains available after those "
     "results are removed from the conversation to save space. This is an internal compaction "
     "record, not a reply shown to the user. Use only tool-returned information, not earlier "
@@ -1824,7 +1825,10 @@ def make_recall_tool(
 
     def tool(values: str) -> str:
         if gate is not None and not gate.take():
-            return "Not required right now: nothing was recorded, and no results have been removed."
+            return (
+                "Compaction has not asked for a record, so nothing was recorded and no results "
+                "have been removed. Keep your own notes in working memory."
+            )
         if not values.strip():
             return "No values supplied: nothing was recorded, and no results have been removed."
         return f"{RECORD_MARKER} {RECORD_PREAMBLE}\n{values}"

@@ -2187,6 +2187,9 @@ def test_the_recall_tool_records_only_while_armed() -> None:
     reused = tool("AA-2")
 
     assert RECORD_MARKER not in uninvited
+    assert "Compaction has not asked for a record" in uninvited
+    assert "nothing was recorded and no results have been removed" in uninvited
+    assert "Keep your own notes in working memory" in uninvited
     assert RECORD_MARKER in armed
     assert RECORD_MARKER not in reused, "one arming cannot licence a second record"
     # The scorer must agree, or an uninvited call would look like a record and the strategy
@@ -2220,7 +2223,9 @@ def test_the_tool_says_what_the_call_is_for_before_it_says_what_to_pass() -> Non
     """The description has to stand on its own: a model reading the schema sees it first."""
     doc = make_recall_tool().__doc__ or ""
 
-    assert doc.startswith("Record what must survive from earlier tool results")
+    assert doc.startswith("Call this tool only when compaction asks for a record")
+    assert "Keep your own notes in working memory" in doc
+    assert "Record what must survive from earlier tool results" in doc
     assert "after those results are removed from the conversation to save space" in doc
 
 
