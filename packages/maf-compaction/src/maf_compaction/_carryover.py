@@ -58,6 +58,10 @@ logger = logging.getLogger(__name__)
 _PER_CALL_PROPERTIES: Final[frozenset[str]] = frozenset(
     {GROUP_ANNOTATION_KEY, _ATTRIBUTION_KEY, MESSAGE_COUNTED}
 )
+#: On a tool message: the call ids whose results the superseded-resource stage replaced with a
+#: stand-in. Message-level, as the package's other markers are, and never part of what a provider
+#: is sent.
+SUPERSEDED_RESULTS_KEY: Final[str] = "maf_compaction_superseded_results"
 _PER_CALL_ANNOTATIONS: Final[frozenset[str]] = frozenset(
     {
         GROUP_ID_KEY,

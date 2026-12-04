@@ -140,6 +140,8 @@ async def test_a_stale_writer_is_refused_and_parts_are_kept_apart() -> None:
         '{"sources": [[]], "order": [], "required": 0}',
         '{"sources": [["d", [], [], [], null]], "order": [{"source": 3}], "required": 0}',
         '{"sources": [["d", [], [], [], {}]], "order": [], "required": 0}',
+        '{"sources": [["d", [], [], [], null, 7]], "order": [], "required": 0}',
+        '{"sources": [["d", [], [], [], null, "e", "f"]], "order": [], "required": 0}',
         '{"sources": [], "order": [7], "required": 0}',
         '{"sources": [["d", [], [], [], null]], "order": [{"insert": {}, "source": "bad"}], "required": 0}',
         '{"sources": [], "order": [{}], "required": 0}',
