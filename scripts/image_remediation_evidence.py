@@ -119,6 +119,8 @@ def committed_monitor(
         if image is None:
             raise ValueError("A supported current image release is missing")
         attempt = image["record"].get("latestAttempt", {})
+        if attempt == {}:
+            raise EvidenceChanging("Waiting for the first assessment of the published image")
         if attempt.get("outcome") == "running":
             raise EvidenceChanging("Current image monitoring is still running")
         if attempt.get("outcome") not in {"clean", "vulnerable"}:
@@ -228,7 +230,13 @@ def restore_monitor(
         raise ValueError("Monitor archives did not deliver every current image")
 
 
-def current(client: GitHub, receipt: dict[str, Any], *, unreserved: str | None = None) -> None:
+def current(
+    client: GitHub,
+    receipt: dict[str, Any],
+    *,
+    unreserved: str | None = None,
+    check_new_source: Callable[[str], None] | None = None,
+) -> str:
     """Refuse stale base, catalogue or monitor attempts before a proposal can be published."""
     if "rehearsalFixture" in receipt:
         raise ValueError("Historical findings are not a current-evidence receipt")
@@ -244,8 +252,11 @@ def current(client: GitHub, receipt: dict[str, Any], *, unreserved: str | None =
         < timedelta(hours=48)
     ):
         raise ValueError("Retained monitoring assessment expired")
-    if main_head(client) != receipt["source"]:
-        raise EvidenceChanging("Main changed during remediation")
+    head = main_head(client)
+    if head != receipt["source"]:
+        if check_new_source is None:
+            raise EvidenceChanging("Main changed during remediation")
+        check_new_source(head)
     snapshot = History(client).head()
     if snapshot is None:
         raise ValueError("No completed image release catalogue")
@@ -267,6 +278,7 @@ def current(client: GitHub, receipt: dict[str, Any], *, unreserved: str | None =
         monitor = latest_monitor(client)
     if monitor != receipt["monitor"]:
         raise EvidenceChanging("Monitoring changed during remediation")
+    return head
 
 
 def acquire(

@@ -453,7 +453,7 @@ def publish(
     bot: str,
     evidence_url: str,
     *,
-    freshness: Callable[[GitHub, dict[str, Any]], None] | None = None,
+    freshness: Callable[[GitHub, dict[str, Any]], str | None] | None = None,
 ) -> dict[str, Any]:
     """Reconcile uncertain writes on retry; never force a ref or reopen a human-closed PR."""
     if not re.fullmatch(r"[a-z0-9-]+\[bot\]", bot):
@@ -521,7 +521,7 @@ def publish(
             raise ValueError(
                 "Chrome delivery requires its isolated branch, recipe and freshness check"
             )
-    check_current(client, receipt)
+    checked_base = check_current(client, receipt)
     pull = latest_pull(client)
     ownership_pull = pull
     ownership_state = None
@@ -561,7 +561,11 @@ def publish(
             pull = None
     elif head is not None:
         previous = orphan(client, head, bot)
-    base = receipt["source"]
+    base = (
+        checked_base
+        if report.get("kind") == "replacement-release" and checked_base
+        else receipt["source"]
+    )
     base_commit = request(client, f"git/commits/{base}")
     entries = []
     for name, raw in sorted(files.items()):
