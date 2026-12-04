@@ -1113,7 +1113,8 @@ def test_replacement_pr_retries_one_added_request_and_skips_reserved_version(
     }
 
 
-def test_replacement_compares_profile_inputs_across_unrelated_merges(tmp_path):
+@pytest.fixture
+def replacement_checkout(tmp_path):
     origin, worker = tmp_path / "origin", tmp_path / "worker"
     bundle = tmp_path / "origin.bundle"
     subprocess.run(["git", "init", "-q", str(origin)], check=True)
@@ -1150,6 +1151,11 @@ def test_replacement_compares_profile_inputs_across_unrelated_merges(tmp_path):
     remediation.git(worker, "remote", "add", "origin", str(bundle))
     remediation.git(worker, "fetch", "origin", source)
     remediation.git(worker, "checkout", "--detach", source)
+    return worker, source, commit
+
+
+def test_replacement_compares_profile_inputs_across_unrelated_merges(replacement_checkout):
+    worker, source, commit = replacement_checkout
     head = commit(
         "packages/maf-compaction/tests/test_example.py",
         "packages/maf-sandbox-docker-sbx/src/backend.py",
@@ -1166,29 +1172,49 @@ def test_replacement_compares_profile_inputs_across_unrelated_merges(tmp_path):
     assert remediation.git(worker, "rev-parse", "HEAD").strip() == source
 
 
-def test_new_release_retries_only_the_stale_profile(qualified, monkeypatch, tmp_path):
-    root, work, results = qualified
+@pytest.mark.parametrize(
+    "changed_path",
+    [None, "images/bicep-sandbox/source.Dockerfile", "images/release-requests/bicep/0.2.9.json"],
+    ids=["new-release", "compiler-input", "destination-request"],
+)
+def test_delivery_retries_only_the_stale_profile(
+    replacement_checkout, monkeypatch, tmp_path, changed_path
+):
+    root, source, commit = replacement_checkout
+    head = source
+    work, results = tmp_path / "work", tmp_path / "results"
     profiles = ["bicep", "graphviz"]
     catalogue = {
         "current": {p: f"{p}/0.2.9" for p in profiles},
         "releases": {f"{p}/0.2.9": {"registryDigest": IMAGE} for p in profiles},
     }
-    receipt = read(work / "receipt.json") | {
+    receipt = {
+        "source": source,
         "images": acquisition.catalogue_images(catalogue, profiles),
         "acquiredAt": AT,
         "oldestAssessment": AT,
         "monitor": {"id": 123},
     }
     write(work / "receipt.json", receipt)
-    catalogue["current"]["bicep"] = "bicep/0.2.10"
-    catalogue["releases"]["bicep/0.2.10"] = {"registryDigest": "sha256:" + "f" * 64}
-    with pytest.raises(acquisition.EvidenceChanging, match="first assessment"):
-        acquisition.committed_monitor(acquisition.GitHub(), catalogue, ["bicep"])
+    if changed_path is None:
+        catalogue["current"]["bicep"] = "bicep/0.2.10"
+        catalogue["releases"]["bicep/0.2.10"] = {"registryDigest": "sha256:" + "f" * 64}
+        with pytest.raises(acquisition.EvidenceChanging, match="first assessment"):
+            acquisition.committed_monitor(acquisition.GitHub(), catalogue, ["bicep"])
     report = {
         "status": "release-needed",
         "files": {},
         "replacementRequests": [
-            {"profile": p, "publishedVersion": "0.2.9", "publishedDigest": IMAGE} for p in profiles
+            {
+                "profile": p,
+                "publishedVersion": "0.2.9",
+                "publishedDigest": IMAGE,
+                "bicepRoute": "source" if p == "bicep" else "upstream",
+                "imageId": IMAGE,
+                "residual": {"High": 0, "Critical": 0},
+                "fixes": [{"id": "CVE-apk", "component": "glibc", "severity": "High"}],
+            }
+            for p in profiles
         ],
     }
     monkeypatch.setattr(acquisition, "now", lambda: AT)
@@ -1198,19 +1224,24 @@ def test_new_release_retries_only_the_stale_profile(qualified, monkeypatch, tmp_
         lambda _: SimpleNamespace(head=lambda: SimpleNamespace(catalogue=catalogue)),
     )
     monkeypatch.setattr(acquisition, "committed_monitor", lambda *_: receipt["monitor"])
-    monkeypatch.setattr(acquisition, "main_head", lambda _: SOURCE)
+    monkeypatch.setattr(acquisition, "main_head", lambda _: head)
+    monkeypatch.setattr(remediation, "History", acquisition.History)
+    monkeypatch.setattr(remediation, "ROOT", root)
     monkeypatch.setattr(remediation, "qualify", lambda *_: report)
-    delivered = []
-
-    def deliver(request, *_):
-        delivered.append(request["profile"])
-        return {"status": "created", "url": URL}
-
-    monkeypatch.setattr(remediation, "publish_replacement", deliver)
+    clients = {p: FakeGitHub() for p in profiles}
+    monkeypatch.setattr(
+        remediation, "PlatformGitHub", lambda paths: clients[Path(next(iter(paths))).parent.name]
+    )
+    monkeypatch.setattr(remediation, "competing_pulls", lambda *_: [])
     monkeypatch.setenv("GITHUB_RUN_ID", "123")
     output = tmp_path / "output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     for phase in ("qualify", "publish"):
+        if phase == "publish":
+            if changed_path is not None:
+                head = commit(changed_path)
+            for client in clients.values():
+                client.commits[head] = client.commits[SOURCE]
         monkeypatch.setattr(
             sys,
             "argv",
@@ -1228,10 +1259,18 @@ def test_new_release_retries_only_the_stale_profile(qualified, monkeypatch, tmp_
             ],
         )
         remediation.main()
-    assert delivered == ["graphviz"]
+    assert clients["bicep"].writes == []
+    assert clients["bicep"].head is None
+    assert clients["bicep"].pulls == []
+    (pull,) = clients["graphviz"].pulls
+    assert pull["head"]["ref"] == "bot/replacement-image/graphviz/0.2.9"
+    assert clients["graphviz"].head is not None
     assert "ready=true" in output.read_text().splitlines()
-    assert 'refresh=["bicep"]' in output.read_text().splitlines()
-    assert read(work / "publication.json")["replacementRequests"]["bicep"]["status"] == "deferred"
+    assert set(read(work / "publish-refresh.json")) == {"bicep"}
+    assert output.read_text().splitlines()[-1] == 'refresh=["bicep"]'
+    deliveries = read(work / "publication.json")["replacementRequests"]
+    assert deliveries["bicep"]["status"] == "deferred"
+    assert deliveries["graphviz"]["status"] == "created"
 
 
 def test_targeted_retry_reacquires_only_its_profile_and_never_delivers_source_edits(
