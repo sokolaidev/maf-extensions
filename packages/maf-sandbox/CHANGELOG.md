@@ -2,6 +2,13 @@
 
 All notable changes to `maf-sandbox` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this project has not yet reached a stable API, so every release before `1.0.0` may include breaking changes.
 
+## [0.55.2](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-v0.55.1...maf-sandbox-v0.55.2) (2026-12-04)
+
+
+### Fixes
+
+* keep MAF 1.25 logging compatible on fresh installs ([#3174](https://github.com/sokolaidev/maf-extensions/issues/3174)) ([88fa052](https://github.com/sokolaidev/maf-extensions/commit/88fa0528b30a169bb03a6c12db295e0309112f3e))
+
 ## [0.55.1](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-v0.55.0...maf-sandbox-v0.55.1) (2026-11-21)
 
 
