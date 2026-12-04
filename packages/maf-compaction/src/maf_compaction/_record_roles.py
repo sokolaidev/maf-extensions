@@ -62,7 +62,10 @@ type _Decision = Literal["accept", "refuse", "undecided"]
 
 @dataclass(frozen=True)
 class RecordRoleObservation:
-    """A candidate's actual strategy outcome and the independently measured role decision."""
+    """A candidate's actual strategy outcome and the independently measured role decision.
+
+    For candidates passed to the judge, ``candidate_id`` is the index of their first observation.
+    """
 
     operation: RecordReduction
     strategy_outcome: str
@@ -70,6 +73,7 @@ class RecordRoleObservation:
     decision: _Decision
     reason: str
     probability: float | None = None
+    candidate_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -262,5 +266,6 @@ class RecordRolePass:
                         decision=decision,
                         reason=status,
                         probability=probability,
+                        candidate_id=key,
                     )
         return RecordRoleReport(changed, tuple(self.rows), tuple(requests))
