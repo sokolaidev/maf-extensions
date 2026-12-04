@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 from collections import Counter
 from collections.abc import Callable
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Any
 
@@ -21,9 +21,15 @@ from bicep_source import verify_inventory as verify_bicep_inventory
 from check_container_release_image import check
 from container_release import REPOSITORY, ROOT, read, scan_result, write
 from container_release_history import GitHub, History, HistoryAdvanced, positive_id
+from image_dependency_selection import affected_dependencies
 from image_release_needed import git
 from image_remediation import acquisition_summary, outputs, remaining, verify_engine
-from image_remediation_evidence import EvidenceChanging, current, deferred, require_image_scope
+from image_remediation_evidence import (
+    EvidenceChanging,
+    current,
+    deferred,
+    require_image_scope,
+)
 from image_remediation_evidence import acquire_with_retry as acquire
 from image_remediation_pr import BotGitHub, publish
 from image_scan_policy import BICEP_ROUTES, evidence_route, scan_route
@@ -41,7 +47,7 @@ from plan_platform_remediation import (
     version,
 )
 from prepare_container_release import assess
-from select_image_security import PROFILES
+from select_image_security import PROFILES, SELECTION_TOOLING, changed_profiles, metadata_only
 
 ACTIONABLE = {"update", "source-pin-sufficient", "rebuild-required"}
 
@@ -60,7 +66,7 @@ class PlatformGitHub(BotGitHub):
         if kwargs.get("method", "GET") != "GET" and (endpoint == "graphql" or "/pulls" in endpoint):
             conflicts = competing_pulls(self, self.paths)
             if conflicts:
-                raise ValueError(f"Competing source PR appeared before delivery: {conflicts}")
+                raise EvidenceChanging(f"Competing source PR appeared before delivery: {conflicts}")
         return super().request(endpoint, **kwargs)
 
 
@@ -78,6 +84,20 @@ def competing_pulls(client: GitHub, paths: set[str]) -> list[int]:
         if paths & {item["filename"] for item in files}:
             conflicts.append(number)
     return sorted(conflicts)
+
+
+def refresh_plan(result: dict[str, Any], profile: str) -> dict[str, Any]:
+    """A targeted retry can qualify a replacement only for its own published image."""
+    if not profile:
+        return result
+    if profile not in RUNTIME_RECIPES or {item["profile"] for item in result["evidence"]} != {
+        profile
+    }:
+        raise ValueError("Replacement refresh requires evidence for exactly its published image")
+    return result | {
+        "refreshProfile": profile,
+        "affectedProfiles": [profile] if profile in result["affectedProfiles"] else [],
+    }
 
 
 def validate(root: Path, work: Path) -> tuple[dict[str, Any], dict[str, bytes]]:
@@ -98,7 +118,8 @@ def validate(root: Path, work: Path) -> tuple[dict[str, Any], dict[str, bytes]]:
         if "bundledEvidence" in expected
         else None
     )
-    if plan(root, directories, vendor=vendor, owner=owner) != expected:
+    computed = plan(root, directories, vendor=vendor, owner=owner)
+    if refresh_plan(computed, os.environ.get("PLATFORM_REFRESH_PROFILE", "")) != expected:
         raise ValueError("Platform plan differs from retained monitoring and source")
     return expected, proposal(root, expected)
 
@@ -581,6 +602,98 @@ def qualify(
     }
 
 
+@cache
+def replacement_changes(root: Path, source: str, head: str) -> tuple[set[str], set[str]]:
+    """Compare immutable trees without switching the qualification checkout."""
+    git(root, "fetch", "--no-tags", "--depth=1", "origin", head)
+    paths = set(
+        git(root, "diff", "--name-only", "--no-renames", "-z", source, head, "--").split("\0")
+    )
+    paths.discard("")
+    affected: set[str] = set()
+    dependencies: set[str] = set()
+    try:
+        ignored = metadata_only(root, source, head, sorted(paths))
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        subprocess.CalledProcessError,
+    ):
+        return set(PROFILES), paths
+    for path in paths - ignored:
+        if path.startswith("images/release-requests/"):
+            continue
+        if path.startswith(".github/actions/setup-sbx/"):
+            affected.add("bicep-docker-sbx")
+            continue
+        parts = path.split("/")
+        if len(parts) >= 3 and parts[0] == "packages" and parts[2] in {"src", "pyproject.toml"}:
+            dependencies.add("/".join([*parts[:2], "pyproject.toml"]))
+            if parts[2] == "pyproject.toml":
+                continue
+        if (
+            path
+            in {
+                ".github/workflows/platform-image-remediation.yml",
+                ".github/workflows/container-image-monitor.yml",
+                ".github/workflows/container-image-release.yml",
+            }
+            or path.startswith(".github/actions/setup-classic-docker/")
+            or path in SELECTION_TOOLING
+            and path.startswith("scripts/")
+        ):
+            affected.update(PROFILES)
+        else:
+            affected.update(changed_profiles(root, source, head, path))
+    if dependencies:
+        try:
+            affected.update(affected_dependencies(root, source, head, dependencies, PROFILES))
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            subprocess.CalledProcessError,
+        ):
+            return set(PROFILES), paths
+    return affected, paths
+
+
+def replacement_base(
+    client: GitHub,
+    receipt: dict[str, Any],
+    request: dict[str, Any],
+    *,
+    unreserved: str | None = None,
+) -> str:
+    """Admit the tested commit on current main only while this image's evidence still holds."""
+    source = receipt["source"]
+    if "images" not in receipt:
+        current(client, receipt, unreserved=unreserved)
+        return source
+    profile = request["profile"]
+    image = receipt["images"][profile]
+    if (
+        not image
+        or image["release"] != f"{profile}/{request['publishedVersion']}"
+        or image["record"]["registryDigest"] != request["publishedDigest"]
+    ):
+        raise ValueError("Replacement request differs from the assessed release")
+
+    def check_new_source(head: str) -> None:
+        affected, paths = replacement_changes(ROOT, source, head)
+        _, path = replacement.destination(profile, request["publishedVersion"])
+        if profile in affected or path in paths:
+            raise EvidenceChanging(f"{profile} replacement inputs changed on main")
+
+    scoped = receipt | {"images": {profile: image}, "monitorSelection": "catalogue"}
+    return current(client, scoped, unreserved=unreserved, check_new_source=check_new_source)
+
+
 def publish_replacement(
     request: dict[str, Any], receipt: dict[str, Any], bot: str, evidence_url: str
 ) -> dict[str, Any]:
@@ -604,6 +717,7 @@ def publish_replacement(
     intent = replacement.proposal(request, snapshot.catalogue)
     request_path = ROOT / path
     if request_path.is_file() and read(request_path) == intent:
+        replacement_base(client, receipt, request, unreserved=f"{profile}/{intent['version']}")
         return {"status": "already-requested", "version": intent["version"]}
     client.title = (
         f"build: replace {profile} {request['publishedVersion']} to remediate image findings"
@@ -625,7 +739,9 @@ def publish_replacement(
         files,
         bot,
         evidence_url,
-        freshness=partial(current, unreserved=f"{profile}/{intent['version']}"),
+        freshness=partial(
+            replacement_base, request=request, unreserved=f"{profile}/{intent['version']}"
+        ),
     )
 
 
@@ -647,14 +763,20 @@ def main() -> None:
         except ValueError:
             parser.error("publish requires a positive GITHUB_RUN_ID from GitHub Actions")
     work = args.work.resolve()
+    refresh = os.environ.get("PLATFORM_REFRESH_PROFILE", "")
+    if refresh and refresh not in RUNTIME_RECIPES:
+        parser.error("unknown replacement refresh profile")
     if args.command == "acquire":
         result = acquire(
             GitHub(),
             ROOT,
             work,
-            selected_profiles=RUNTIME_RECIPES,
-            planner=acquire_plan,
+            selected_profiles=[refresh] if refresh else RUNTIME_RECIPES,
+            planner=(lambda root, paths: refresh_plan(acquire_plan(root, paths), refresh))
+            if refresh
+            else acquire_plan,
             require_all_profiles=False,
+            use_catalogue_monitor=bool(refresh),
         )
         if result is None:
             acquisition_summary(work, None)
@@ -662,7 +784,7 @@ def main() -> None:
             return
         paths = {item["path"] for item in result["updates"]}
         paths.update(item["lock"] for item in result["updates"] if "lock" in item)
-        conflicts = competing_pulls(GitHub(), paths)
+        conflicts = [] if refresh else competing_pulls(GitHub(), paths)
         write(work / "competing-pulls.json", conflicts)
         summary = os.environ.get("GITHUB_STEP_SUMMARY")
         if summary:
@@ -692,23 +814,42 @@ def main() -> None:
         if args.results is None:
             parser.error("qualification requires results")
         report = qualify(ROOT, work, args.results)
+        receipt = read(work / "receipt.json")
+        requests = report["replacementRequests"]
+        source_ready = report["status"] == "ready" and not refresh
         if args.command == "qualify":
             write(work / "qualification.json", report)
+        elif report != read(work / "qualified.json"):
+            raise ValueError("Platform qualification changed before publication")
+        client = GitHub()
+        retries: dict[str, str] = {}
+        eligible = []
+        for request in requests:
+            profile = request["profile"]
+            try:
+                replacement_base(client, receipt, request)
+            except (EvidenceChanging, HistoryAdvanced) as error:
+                retries[profile] = str(error)
+            else:
+                eligible.append(request)
+        source_deferral = None
         try:
-            current(GitHub(), read(work / "receipt.json"))
+            if source_ready or not requests and not refresh:
+                current(client, receipt)
+            if source_ready and (conflicts := competing_pulls(client, set(report["files"]))):
+                raise EvidenceChanging(f"Existing source PRs own the proposed inputs: {conflicts}")
         except (EvidenceChanging, HistoryAdvanced) as error:
-            result = deferred(work, error, args.command)
-            if args.command == "qualify":
-                write(work / "qualified.json", report | result)
+            source_ready = False
+            source_deferral = deferred(work, error, args.command)
+        if args.command == "qualify":
+            if not (source_ready or eligible) and (source_deferral or retries):
+                decision = source_deferral or {"status": "deferred", "replacementRefresh": retries}
+                write(work / "qualified.json", report | decision)
                 outputs({"ready": "false", "status": "deferred"})
             else:
-                write(work / "publication.json", result)
-            return
-        conflicts = competing_pulls(GitHub(), set(report["files"]))
-        if conflicts:
-            raise ValueError(f"Existing source PRs own the proposed inputs: {conflicts}")
-        if args.command == "qualify":
-            write(work / "qualified.json", report)
+                write(work / "qualified.json", report)
+                ready = source_ready or bool(eligible)
+                outputs({"ready": "true" if ready else "false"})
             summary = os.environ.get("GITHUB_STEP_SUMMARY")
             if summary:
                 with Path(summary).open("a", encoding="utf-8") as stream:
@@ -716,21 +857,16 @@ def main() -> None:
                     stream.write(
                         "Unrelated findings remain in the retained assessments; image publication remains maintainer-controlled.\n"
                     )
-            ready = report["status"] == "ready" or bool(report["replacementRequests"])
-            outputs({"ready": "true" if ready else "false"})
         else:
             if args.bot is None or args.artifact_id is None:
                 parser.error("publish requires bot and artifact-id")
-            if report != read(work / "qualified.json"):
-                raise ValueError("Platform qualification changed before publication")
             evidence_url = (
                 f"https://github.com/{REPOSITORY}/actions/runs/{run_id}/artifacts/"
                 f"{positive_id(args.artifact_id)}"
             )
-            receipt = read(work / "receipt.json")
-            result = {"status": report["status"]}
-            try:
-                if report["status"] == "ready":
+            result = source_deferral or {"status": report["status"]}
+            if source_ready:
+                try:
                     result = publish(
                         PlatformGitHub(set(report["files"])),
                         receipt,
@@ -739,22 +875,31 @@ def main() -> None:
                         args.bot,
                         evidence_url,
                     )
-                if report["replacementRequests"]:
-                    deliveries = {}
-                    result["replacementRequests"] = deliveries
-                    for request in report["replacementRequests"]:
-                        deliveries[request["profile"]] = publish_replacement(
+                except (EvidenceChanging, HistoryAdvanced) as error:
+                    result = deferred(work, error, "publish")
+            if requests:
+                deliveries = {}
+                result["replacementRequests"] = deliveries
+                for request in eligible:
+                    profile = request["profile"]
+                    try:
+                        deliveries[profile] = publish_replacement(
                             request, receipt, args.bot, evidence_url
                         )
-                        write(work / "publication.json", result)
-            except (EvidenceChanging, HistoryAdvanced) as error:
-                deferral = deferred(work, error, "publish")
-                if not result.get("url") and not result.get("replacementRequests"):
-                    result = deferral
-                else:
-                    result["deferral"] = deferral
+                    except (EvidenceChanging, HistoryAdvanced) as error:
+                        retries[profile] = str(error)
+                    write(work / "publication.json", result)
+                for profile, reason in retries.items():
+                    deliveries[profile] = {"status": "deferred", "reason": reason}
             write(work / "publication.json", result)
             print(json.dumps(result))
+        if retries:
+            write(work / f"{args.command}-refresh.json", retries)
+            for profile, reason in retries.items():
+                print(f"Replacement refresh required for {profile}: {reason}")
+            outputs({"refresh": json.dumps(sorted(retries))})
+        elif args.command == "publish" and (work / "qualify-refresh.json").exists():
+            outputs({"refresh": "[]"})
 
 
 if __name__ == "__main__":

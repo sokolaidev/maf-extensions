@@ -7,6 +7,10 @@ on:
         description: Triggering monitor to await before evidence acquisition (empty for manual runs)
         type: string
         default: ""
+      refresh_profile:
+        description: Reassess a single replacement request on current main
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -46,6 +50,7 @@ jobs:
       - name: Acquire exact-image evidence and defer competing source PRs
         id: acquire
         env:
+          PLATFORM_REFRESH_PROFILE: ${{ inputs.refresh_profile }}
           GH_TOKEN: ${{ github.token }}
         run: uv run --locked python scripts/platform_remediation.py acquire --work "$RUNNER_TEMP/remediation"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -91,6 +96,7 @@ jobs:
         run: python3 scripts/install_container_scanners.py --directory "$RUNNER_TEMP/scan-tools"
       - name: Verify vendor availability, ordinary builds and exact-image scans
         env:
+          PLATFORM_REFRESH_PROFILE: ${{ inputs.refresh_profile }}
           PROFILE: ${{ matrix.profile }}
           VARIANT: ${{ matrix.variant }}
         run: uv run --locked python scripts/platform_remediation.py scan --work "$RUNNER_TEMP/remediation" --profile "$PROFILE" --variant "$VARIANT" --results "$RUNNER_TEMP/results/$VARIANT-$PROFILE"
@@ -122,6 +128,8 @@ jobs:
           name: platform-remediation-plan
           path: ${{ runner.temp }}/remediation
       - name: Validate and apply bounded package updates
+        env:
+          PLATFORM_REFRESH_PROFILE: ${{ inputs.refresh_profile }}
         run: uv run --locked python scripts/platform_remediation.py apply --work "$RUNNER_TEMP/remediation"
       - name: Run the source gate
         run: uv run --locked poe gate
@@ -139,6 +147,8 @@ jobs:
       needs.checks.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      refresh: ${{ steps.deliver.outputs.refresh || steps.qualify.outputs.refresh }}
     permissions:
       contents: read
       actions: read
@@ -166,6 +176,7 @@ jobs:
       - name: Revalidate every result and current evidence
         id: qualify
         env:
+          PLATFORM_REFRESH_PROFILE: ${{ inputs.refresh_profile }}
           GH_TOKEN: ${{ github.token }}
         run: uv run --locked python scripts/platform_remediation.py qualify --work "$RUNNER_TEMP/remediation" --results "$RUNNER_TEMP/results"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -193,6 +204,7 @@ jobs:
         id: deliver
         if: steps.app.outcome == 'success' && steps.app.outputs.token != ''
         env:
+          PLATFORM_REFRESH_PROFILE: ${{ inputs.refresh_profile }}
           GH_TOKEN: ${{ github.token }}
           IMAGE_REMEDIATION_TOKEN: ${{ steps.app.outputs.token }}
           IMAGE_REMEDIATION_APP_PRIVATE_KEY: ${{ secrets.IMAGE_REMEDIATION_APP_PRIVATE_KEY }}
@@ -207,8 +219,29 @@ jobs:
           path: |
             ${{ runner.temp }}/remediation/publication.json
             ${{ runner.temp }}/remediation/deferral.json
+            ${{ runner.temp }}/remediation/publish-refresh.json
           if-no-files-found: warn
           retention-days: 30
+
+  refresh:
+    needs: publish
+    if: >-
+      needs.publish.outputs.refresh != '' && needs.publish.outputs.refresh != '[]' && !inputs.refresh_profile &&
+      vars.PLATFORM_IMAGE_REMEDIATION_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: ${{ fromJSON(needs.publish.outputs.refresh) }}
+    steps:
+      - name: Reacquire the current release and rebuild the affected image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROFILE: ${{ matrix.profile }}
+        run: gh workflow run platform-image-remediation.yml --repo "$GITHUB_REPOSITORY" --ref main --field "refresh_profile=$PROFILE"
 
   report-attention:
     name: Report findings requiring maintainer action
