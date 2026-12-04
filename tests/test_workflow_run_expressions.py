@@ -17,10 +17,10 @@ WORKFLOWS = Path(__file__).resolve().parent.parent / ".github" / "workflows"
 RUN_KEY = re.compile(r"^[ \t]*(?:- )?run:[ \t]*\S", re.MULTILINE)
 
 
-def _run_blocks(path: Path) -> list[tuple[str, str]]:
+def _run_steps(path: Path) -> list[tuple[str, dict[str, object]]]:
     workflow = yaml.safe_load(path.read_text("utf-8")) or {}
     return [
-        (f"{path.name}: {job_name}: {step.get('name', f'step {index}')}", str(step["run"]))
+        (f"{path.name}: {job_name}: {step.get('name', f'step {index}')}", step)
         for job_name, job in (workflow.get("jobs") or {}).items()
         for index, step in enumerate(job.get("steps") or [])
         if "run" in step
@@ -36,12 +36,17 @@ def test_the_scan_reaches_every_run_key_in_the_files():
     paths = _workflows()
     assert paths
     for path in paths:
-        assert len(_run_blocks(path)) == len(RUN_KEY.findall(path.read_text("utf-8"))), path.name
+        # PyYAML reuses the step mapping wherever a workflow references its anchor.
+        definitions = {id(step) for _, step in _run_steps(path)}
+        assert len(definitions) == len(RUN_KEY.findall(path.read_text("utf-8"))), path.name
 
 
 def test_no_run_block_expands_an_expression():
     offending = [
-        where for path in _workflows() for where, block in _run_blocks(path) if "${{" in block
+        where
+        for path in _workflows()
+        for where, step in _run_steps(path)
+        if "${{" in str(step["run"])
     ]
     assert not offending, (
         "these steps expand an expression inside `run:`; pass the value through the step's "
