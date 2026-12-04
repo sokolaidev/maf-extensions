@@ -62,18 +62,18 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-  scan:
+  baseline:
     needs: acquire
     if: needs.acquire.outputs.profiles != '[]'
-    runs-on: ${{ matrix.profile == 'bicep-docker-sbx' && 'ubuntu-24.04' || 'ubuntu-latest-m' }}
+    runs-on: &scan-runner ${{ matrix.profile == 'bicep-docker-sbx' && 'ubuntu-24.04' || 'ubuntu-latest-m' }}
     timeout-minutes: 300
     strategy:
       fail-fast: false
       max-parallel: 4
       matrix:
-        variant: [baseline, candidate]
+        variant: [baseline]
         profile: ${{ fromJSON(needs.acquire.outputs.profiles) }}
-    steps:
+    steps: &scan-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.acquire.outputs.source }}
@@ -83,6 +83,12 @@ jobs:
         with:
           name: platform-remediation-plan
           path: ${{ runner.temp }}/remediation
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: matrix.variant == 'candidate'
+        with: &baseline-artifacts
+          pattern: platform-remediation-baseline-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/results
       - name: Prepare Docker Sandboxes consumer host
         if: matrix.profile == 'bicep-docker-sbx'
         uses: ./.github/actions/setup-sbx
@@ -99,18 +105,31 @@ jobs:
           PLATFORM_REFRESH_PROFILE: ${{ inputs.refresh_profile }}
           PROFILE: ${{ matrix.profile }}
           VARIANT: ${{ matrix.variant }}
-        run: uv run --locked python scripts/platform_remediation.py scan --work "$RUNNER_TEMP/remediation" --profile "$PROFILE" --variant "$VARIANT" --results "$RUNNER_TEMP/results/$VARIANT-$PROFILE"
+        run: uv run --locked python scripts/platform_remediation.py scan --work "$RUNNER_TEMP/remediation" --profile "$PROFILE" --variant "$VARIANT" --results "$RUNNER_TEMP/upload/$VARIANT-$PROFILE" --baselines "$RUNNER_TEMP/results"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: platform-remediation-${{ matrix.variant }}-${{ matrix.profile }}
-          path: ${{ runner.temp }}/results/
+          path: ${{ runner.temp }}/upload/
           overwrite: true
           if-no-files-found: warn
           retention-days: 30
 
+  scan:
+    needs: [acquire, baseline]
+    if: needs.acquire.outputs.profiles != '[]'
+    runs-on: *scan-runner
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        variant: [candidate]
+        profile: ${{ fromJSON(needs.acquire.outputs.profiles) }}
+    steps: *scan-steps
+
   checks:
-    needs: acquire
+    needs: [acquire, baseline]
     if: needs.acquire.outputs.profiles != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -127,10 +146,12 @@ jobs:
         with:
           name: platform-remediation-plan
           path: ${{ runner.temp }}/remediation
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: *baseline-artifacts
       - name: Validate and apply bounded package updates
         env:
           PLATFORM_REFRESH_PROFILE: ${{ inputs.refresh_profile }}
-        run: uv run --locked python scripts/platform_remediation.py apply --work "$RUNNER_TEMP/remediation"
+        run: uv run --locked python scripts/platform_remediation.py apply --work "$RUNNER_TEMP/remediation" --baselines "$RUNNER_TEMP/results"
       - name: Run the source gate
         run: uv run --locked poe gate
       - name: Check Markdown and trackers
@@ -271,9 +292,9 @@ jobs:
         run: python3 scripts/report_remediation_attention.py --kind platform
 
   report-failure:
-    needs: [acquire, scan, checks, publish, refresh]
+    needs: [acquire, baseline, scan, checks, publish, refresh]
     if: >-
-      always() && (needs.acquire.result == 'failure' || needs.scan.result == 'failure' ||
+      always() && (needs.acquire.result == 'failure' || needs.baseline.result == 'failure' || needs.scan.result == 'failure' ||
       needs.checks.result == 'failure' || needs.publish.result == 'failure' || needs.refresh.result == 'failure')
     runs-on: ubuntu-latest
     timeout-minutes: 5
