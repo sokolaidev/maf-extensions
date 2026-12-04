@@ -28,6 +28,7 @@ dependencies = [
     # The strategies under measurement, and the private `_compaction` helpers both packages
     # read; the same minor as maf-compaction pins, for the same reason.
     "agent-framework-core>=1.25.0,<1.26",
+    "opentelemetry-api<1.46",
     # The compaction release qualified against the same framework minor.
     "maf-compaction>=0.26.0,<0.27",
     # Model prices are fetched from OpenRouter for the advisor's cost table.
