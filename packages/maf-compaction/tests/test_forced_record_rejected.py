@@ -1,6 +1,7 @@
 """A host's check on a forced record call, and the rejection the middleware recovers from."""
 
 import json
+from copy import deepcopy
 from typing import Any
 
 import pytest
@@ -13,6 +14,7 @@ from agent_framework import (
     Message,
     ResponseStream,
 )
+from agent_framework._compaction import included_token_count
 from agent_framework._sessions import _defer_run_persistence
 
 from maf_compaction import (
@@ -22,8 +24,14 @@ from maf_compaction import (
     ToolResultRecallMiddleware,
     make_recall_tool,
 )
+from maf_compaction._media import annotate_token_counts
 from maf_compaction._request import RECALL_PROMPT_KEY
-from maf_compaction._toolsummary import _REJECTED_RECORD_HINT, RECALL_TOOL_NAME, RECORD_MARKER
+from maf_compaction._toolsummary import (
+    _OVERSIZED_RECORD_HINT,
+    _REJECTED_RECORD_HINT,
+    RECALL_TOOL_NAME,
+    RECORD_MARKER,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -215,6 +223,40 @@ async def test_rejections_between_ignored_records_still_stop_recall(stream):
         if attempt < MAX_REJECTED_RECORD_STREAK:
             await run(["no record this time"])
     assert middleware.ignored_forced_calls == MAX_REJECTED_RECORD_STREAK - 1
+    assert middleware.recall_disabled and middleware.pin_disabled_reason == "rejected"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_rejections_between_oversized_records_still_stop_recall(stream):
+    """A record the budget turns away is no accepted record either."""
+    middleware, gate = recall(forced_call_check=reject_padding)
+    options = {"tools": [make_recall_tool(gate)]}
+    history = [Message("user", ["material " * 40])]
+    annotate_token_counts(history, tokenizer=CharacterEstimatorTokenizer())
+    budget = included_token_count(history) + 20
+    oversized = {"values": "SKU-123 " * 100}
+
+    async def run(forced_call: Content) -> None:
+        context = ChatContext(None, [Message("user", ["question"])], options, stream=stream)
+
+        async def send():
+            await context.kwargs["compaction_strategy"](deepcopy(history))
+            forced = (context.options or {}).get("tool_choice") == REQUIRED
+            contents = [forced_call] if forced else ["ordinary answer"]
+            respond(context, ChatResponse(messages=Message("assistant", contents)), stream)
+
+        middleware._force_next = True
+        await middleware.process(context, send, request_budget=lambda: budget)
+        assert (await final(context))[0].text == "ordinary answer"
+
+    for attempt in range(1, MAX_REJECTED_RECORD_STREAK + 1):
+        await run(record_call(PADDED))
+        assert middleware.rejected_record_streak == attempt
+        if attempt < MAX_REJECTED_RECORD_STREAK:
+            await run(record_call(oversized))
+            assert middleware.session_state()["feedback"].startswith(_OVERSIZED_RECORD_HINT)
+            assert middleware.rejected_record_streak == attempt
+    assert middleware.rejected_forced_calls == MAX_REJECTED_RECORD_STREAK
     assert middleware.recall_disabled and middleware.pin_disabled_reason == "rejected"
 
 

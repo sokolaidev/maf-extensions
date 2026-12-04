@@ -3171,7 +3171,10 @@ class ForcedRecordRejected(Exception):
     :data:`MAX_REJECTED_RECORD_STREAK` consecutive rejections recall stops for the session.
 
     Args:
-        reason: Why the call was rejected. Logged for the operator; never sent to the model.
+        reason: Why the call was rejected. Logged at WARNING for the operator and never sent
+            to the model, so it should name the rule the call broke and its measure, for
+            example ``"whitespace run of 16519 characters"``, and not quote the call's
+            arguments, the model's text or user input, which the log would then carry.
     """
 
     def __init__(self, reason: str) -> None:
@@ -3720,7 +3723,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
 
     @property
     def rejected_record_streak(self) -> int:
-        """Consecutive rejected forced calls; a forced call that is accepted resets it."""
+        """Consecutive rejected forced calls; a record that passes every check resets it."""
         return self._rejected_streak
 
     def _disable_pin(
@@ -3849,9 +3852,6 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             for content in message.contents
         ):
             self._ignored_streak = 0
-            # Only an accepted record ends a run of rejections: an ignored call is none, and
-            # resetting on it would let rejections and ignored calls alternate unbounded.
-            self._rejected_streak = 0
         else:
             self._ignored_forced_calls += 1
             self._ignored_streak += 1
@@ -4023,13 +4023,15 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             except _RecallTruncated:
                 check_record_budget([])
                 raise
-            if request_budget is None or outgoing is None:
-                return normalized
-            results: list[Content] = []
-            for message in response.messages:
-                for content in message.contents:
-                    if content.type != "function_call" or content.name != RECALL_TOOL_NAME:
-                        continue
+            calls = [
+                content
+                for message in response.messages
+                for content in message.contents
+                if content.type == "function_call" and content.name == RECALL_TOOL_NAME
+            ]
+            if calls and request_budget is not None and outgoing is not None:
+                results: list[Content] = []
+                for content in calls:
                     if not content.call_id:
                         raise ValueError("Forced recall requires a call id.")
                     arguments = content.arguments
@@ -4041,8 +4043,12 @@ class ToolResultRecallMiddleware(ChatMiddleware):
                             call_id=content.call_id, result=make_recall_tool()(values)
                         )
                     )
-            if results:
                 check_record_budget([*response.messages, Message("tool", results)])
+            if calls:
+                # Only a record that passed every check ends a run of rejections: an ignored
+                # call or a record the budget turned away is none, and resetting on either
+                # would let it alternate with rejections unbounded.
+                self._rejected_streak = 0
             return normalized
 
         def restore_request() -> None:
