@@ -271,8 +271,10 @@ jobs:
         run: python3 scripts/report_remediation_attention.py --kind platform
 
   report-failure:
-    needs: [acquire, scan, checks, publish]
-    if: always() && (needs.acquire.result == 'failure' || needs.scan.result == 'failure' || needs.checks.result == 'failure' || needs.publish.result == 'failure')
+    needs: [acquire, scan, checks, publish, refresh]
+    if: >-
+      always() && (needs.acquire.result == 'failure' || needs.scan.result == 'failure' ||
+      needs.checks.result == 'failure' || needs.publish.result == 'failure' || needs.refresh.result == 'failure')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
