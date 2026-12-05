@@ -37,6 +37,23 @@ def test_compact_json_can_split_between_values_without_splitting_an_identifier()
     assert record_parts(["X" * 800], TOKENIZER.count_tokens, 80) == []
 
 
+@pytest.mark.parametrize(
+    ("expected", "other_fits"),
+    [
+        (["1. AA BB CC DD", "1. EE FF"], []),
+        (["1. AA BB", "1. CC DD EE FF"], ["1. AA BB CC"]),
+    ],
+)
+def test_nonmonotonic_partitions_can_reconsider_an_earlier_cut(expected, other_fits):
+    fitting = set(expected + other_fits)
+
+    def count(text):
+        return 5 if text in fitting else 25
+
+    assert record_parts(["AA BB CC DD EE FF"], count, 10, search_all=True) == expected
+    assert record_parts(["GG HH"], count, 10, search_all=True) == []
+
+
 def history(count, value_count=72):
     messages = _history(0)
     last = messages.pop()
@@ -225,7 +242,7 @@ async def test_rate_limit_retains_the_prefix_across_empty_retry_windows(monkeypa
 
 
 @pytest.mark.parametrize("retained", ["ordered", "swapped", "protected"])
-async def test_flagless_multipart_replay_requires_eligible_siblings_in_order(retained):
+async def test_flagless_multipart_replay_requires_eligible_siblings_in_order(retained, monkeypatch):
     strategy = strategy_for(CappedModel())
     messages = history(1)
     assert await strategy._rewrite_records(messages, _ChainStart.take(messages))
@@ -241,10 +258,20 @@ async def test_flagless_multipart_replay_requires_eligible_siblings_in_order(ret
 
     restored = strategy_for(CappedModel())
     restored.restore_session_state(json.loads(json.dumps(strategy.session_state())))
+    position_checks = []
+    check_positions = restored._record_replacement_positions
+
+    def positions(view, plans):
+        matches = check_positions(view, plans)
+        position_checks.append(matches)
+        return matches
+
+    monkeypatch.setattr(restored, "_record_replacement_positions", positions)
     before = deepcopy([m.to_dict() for m in messages])
     if retained == "ordered":
         assert restored._replay_record_edits(messages)
         assert _sent(messages) == expected
+        assert position_checks and all(position_checks)
         assert [
             i for i, m in enumerate(messages) if LINEAGE_KEY in m.additional_properties
         ] == outputs
@@ -252,6 +279,8 @@ async def test_flagless_multipart_replay_requires_eligible_siblings_in_order(ret
     else:
         assert not restored._replay_record_edits(messages)
         assert [m.to_dict() for m in messages] == before
+        if retained == "swapped":
+            assert False in position_checks
 
 
 async def test_twelve_thousand_tokens_merge_under_an_eight_thousand_token_output_cap():
