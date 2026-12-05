@@ -104,7 +104,9 @@ async def test_records_over_the_output_cap_merge_within_the_request_input_limit(
     messages = _history(2)
     pair = len(_numbered_records([_body(0), _body(1)])) // 4
     for cap, merged in ((pair // 2, False), (pair // 2, True)):
-        summarizer = _Summarizer()
+        summarizer = _Summarizer(
+            merge=lambda body: " ".join(_VALUE.findall(body)) or "Lookup succeeded."
+        )
         strategy = _strategy(summarizer, budget=100_000, share=0.001, cap=cap)
         if merged:
             strategy.record_request_input_tokens = 4 * pair
