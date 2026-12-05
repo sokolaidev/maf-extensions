@@ -317,7 +317,7 @@ class TranscriptPreset:
 #: The file-editing conversation's preset, built by ``_file_edits`` rather than by
 #: :func:`build_transcript`: its tool calls are the framework's file tools, not one lookup.
 FILE_EDITS_PRESET: Final[str] = "files"
-_FILE_EDITS_TURNS: Final[int] = 20
+_FILE_EDITS_TURNS: Final[int] = 22
 
 TRANSCRIPT_PRESETS: Final[dict[str, TranscriptPreset]] = {
     "small": TranscriptPreset("small", turns=6, tool_result_tokens=250),

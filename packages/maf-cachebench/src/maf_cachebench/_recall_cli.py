@@ -45,6 +45,8 @@ class FileProbe:
     results_shortened: int
     arguments_shortened: int
     chars_reclaimed: int
+    read_hook_results: int = 0
+    change_hook_results: int = 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -164,6 +166,8 @@ async def _probe_files(
             messages_left=len(projected),
             messages_total=len(history),
             results_shortened=_count(strategy, "resource_results_shortened"),
+            read_hook_results=_count(strategy, "resource_read_hook_results_shortened"),
+            change_hook_results=_count(strategy, "resource_change_hook_results_shortened"),
             arguments_shortened=_count(strategy, "resource_arguments_shortened"),
             chars_reclaimed=_count(strategy, "resource_chars_reclaimed"),
         )
@@ -173,7 +177,7 @@ def _render_files(rows: list[tuple[str, int, FileProbe]], *, show_answers: bool)
     """Render the file-scenario results."""
     header = (
         f"{'strategy':<28}{'msgs_left':>11}{'current':>9}{'stale':>7}{'missing':>9}"
-        f"{'results':>9}{'args':>6}{'chars':>9}"
+        f"{'results':>9}{'readhook':>10}{'changehook':>12}{'args':>6}{'chars':>9}"
     )
     lines = ["", header, "-" * len(header)]
     for strategy, _repeat, probe in rows:
@@ -186,6 +190,7 @@ def _render_files(rows: list[tuple[str, int, FileProbe]], *, show_answers: bool)
             f"{strategy:<28}{left:>11}"
             f"{score.count(FileVerdict.CURRENT):>9}{score.count(FileVerdict.STALE):>7}"
             f"{score.count(FileVerdict.MISSING):>9}{probe.results_shortened:>9}"
+            f"{probe.read_hook_results:>10}{probe.change_hook_results:>12}"
             f"{probe.arguments_shortened:>6}{probe.chars_reclaimed:>9}"
         )
     lines += [
@@ -193,6 +198,7 @@ def _render_files(rows: list[tuple[str, int, FileProbe]], *, show_answers: bool)
         "current = files answered with the value they hold now",
         "stale   = files answered with an earlier value, or the body of the write that failed",
         "missing = files answered with no value of theirs at all",
+        "readhook/changehook = new result edits using reported reads/changes, respectively",
         "results/args/chars = tool results and call arguments the superseded-resource stage",
         "          replaced, and the characters that removed",
     ]

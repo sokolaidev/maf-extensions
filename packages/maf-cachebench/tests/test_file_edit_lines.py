@@ -19,7 +19,7 @@ def test_lines_are_split_as_the_provider_splits_them(content: str) -> None:
 
 def test_a_read_to_the_end_includes_the_final_empty_line() -> None:
     workspace = FileWorkspace()
-    write, _read, read_lines, _replace_text, _replace_lines = workspace.tools()
+    write, _read, read_lines, *_ = workspace.tools()
     write("a.txt", "one\ntwo\n", True)
     assert read_lines("a.txt", 1) == "1\tone\n2\ttwo\n3\t"
     assert read_lines("a.txt", 1, 3) == "1\tone\n2\ttwo\n3\t"
@@ -27,7 +27,7 @@ def test_a_read_to_the_end_includes_the_final_empty_line() -> None:
 
 def test_the_final_empty_line_can_be_edited_as_the_provider_allows() -> None:
     workspace = FileWorkspace()
-    write, read, _read_lines, _replace_text, replace_lines = workspace.tools()
+    write, read, _read_lines, _replace_text, replace_lines, *_ = workspace.tools()
     write("a.txt", "a\n", True)
     edited = replace_lines("a.txt", [{"line_number": 2, "new_line": "b\n"}])
     assert edited == "Replaced 1 line(s) in 'a.txt'."

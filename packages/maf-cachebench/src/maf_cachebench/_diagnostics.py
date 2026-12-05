@@ -54,6 +54,8 @@ COUNTER_LABELS = {
     "chain_targets_missed": "CHAINSHORT",
     "chain_decisions_kept": "CHAINKEPT",
     "chain_timeouts": "CHAINTIMEOUT",
+    "resource_read_hook_results_shortened": "READHOOK",
+    "resource_change_hook_results_shortened": "CHANGEHOOK",
     "resource_results_shortened": "RESSHORT",
     "resource_arguments_shortened": "ARGSHORT",
     "resource_chars_reclaimed": "RESCHARS",
