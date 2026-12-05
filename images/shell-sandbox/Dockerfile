@@ -4,7 +4,7 @@ RUN --mount=type=bind,from=python-packages,target=/python-packages \
     && apk add --no-cache /python-packages/x86_64/python-3.13-3.13.18_git20261030-r0.apk /python-packages/x86_64/python-3.13-base-3.13.18_git20261030-r0.apk \
     && rm /etc/apk/keys/maf-python.rsa.pub \
     && python3 -c "import sys, ssl; assert sys.version_info[:3] == (3, 13, 18); assert ssl.HAS_PSK"
-RUN apk upgrade --no-cache && apk add --no-cache \
+RUN apk upgrade --no-cache && apk add --no-cache 'openssl-4.0-libssl>=4.0.4-r0' 'openssl-4.0-libcrypto>=4.0.4-r0' \
     python-3.13 ca-certificates-bundle icu libssl3 libcrypto3 libstdc++ \
     && mkdir -p /usr/local/bin \
     && ln -s /usr/bin/python3 /usr/local/bin/python3

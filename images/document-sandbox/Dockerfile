@@ -7,7 +7,7 @@ RUN --mount=type=bind,from=python-packages,target=/python-packages \
 
 COPY requirements.txt /opt/maf-document/requirements.txt
 RUN apk upgrade --no-cache \
-    && apk add --no-cache python-3.13 libstdc++ \
+    && apk add --no-cache 'openssl-4.0-libssl>=4.0.4-r0' 'openssl-4.0-libcrypto>=4.0.4-r0' python-3.13 libstdc++ \
     && apk add --no-cache --virtual .install py3.13-pip \
     && python3 -m pip install --no-cache-dir --only-binary=:all: --require-hashes \
        --target /usr/lib/python3.13/site-packages -r /opt/maf-document/requirements.txt \
