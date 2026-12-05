@@ -6245,7 +6245,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
 
         def partition() -> tuple[list[str], str | None]:
             bodies = list(dict.fromkeys(record_bodies(messages, groups)))
-            transcripts = record_parts(bodies, self.tokenizer.count_tokens, limit)
+            transcripts = record_parts(
+                bodies,
+                self.tokenizer.count_tokens,
+                limit,
+                search_all=self.run_past_limit_factor is None,
+            )
             if len(transcripts) < 2 or not request.resumable:
                 return transcripts, None
             settings = self.configuration_fingerprint()
