@@ -77,7 +77,7 @@ from ._background_records import (
 from ._carryover import CarriedView, Handed, Resumed
 from ._carryover import logger as _carryover_logger
 from ._handed_form import handed_form
-from ._media import annotate_token_counts, structural_counter
+from ._media import MediaTokenEstimator, annotate_token_counts, structural_counter
 from ._merge_coverage import LossyMerge, MergeCoverage
 from ._offload import off_loop, steps_locked
 from ._persisted_view import (
@@ -6272,13 +6272,21 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
 
         if self.run_past_limit_factor is not None:
             return record_parts(bodies, count, limit)
+        # Media costs do not affect the plain text used to choose partition boundaries.
+        text_tokenizer = self.tokenizer
+        while (
+            isinstance(text_tokenizer, MediaTokenEstimator)
+            and getattr(text_tokenizer.count_tokens, "__func__", None)
+            is MediaTokenEstimator.count_tokens
+        ):
+            text_tokenizer = text_tokenizer.tokenizer
         cached = self._partition_tokenizer
-        if cached is None or cached[0] is not self.tokenizer:
+        if cached is None or cached[0] is not text_tokenizer:
             try:
-                signature = json_digest(_hook_fingerprint(self.tokenizer.count_tokens))
+                signature = json_digest(_hook_fingerprint(text_tokenizer.count_tokens))
             except (AttributeError, TypeError, ValueError, RecursionError):
                 signature = uuid4().hex
-            self._partition_tokenizer = (self.tokenizer, signature)
+            self._partition_tokenizer = (text_tokenizer, signature)
         else:
             signature = cached[1]
         key = json_digest([bodies, limit, signature])
