@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.26.1](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.26.0...maf-compaction-v0.26.1) (2026-12-05)
+
+
+### Fixes
+
+* **compaction:** direct models to working memory for their own notes ([#3169](https://github.com/sokolaidev/maf-extensions/issues/3169)) ([7186dea](https://github.com/sokolaidev/maf-extensions/commit/7186dea243356b3f80d97780c5b87be3bba44653))
+* **compaction:** identify the judge candidate shared by duplicate record-role observations ([#3171](https://github.com/sokolaidev/maf-extensions/issues/3171)) ([478dcd9](https://github.com/sokolaidev/maf-extensions/commit/478dcd91f354e969de25c386a798d8e3d01cdc02))
+* **compaction:** join shed notes in the order their groups stand in the list ([#3192](https://github.com/sokolaidev/maf-extensions/issues/3192)) ([a13fbd1](https://github.com/sokolaidev/maf-extensions/commit/a13fbd17d80f97b30ee51918b559a7c9ccfa7933))
+* keep MAF 1.25 logging compatible on fresh installs ([#3174](https://github.com/sokolaidev/maf-extensions/issues/3174)) ([88fa052](https://github.com/sokolaidev/maf-extensions/commit/88fa0528b30a169bb03a6c12db295e0309112f3e))
+
 ## [0.26.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.25.0...maf-compaction-v0.26.0) (2026-12-04)
 
 
