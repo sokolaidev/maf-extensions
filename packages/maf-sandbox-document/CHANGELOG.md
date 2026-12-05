@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.1](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-document-v0.6.0...maf-sandbox-document-v0.6.1) (2026-12-05)
+
+
+### Fixes
+
+* keep MAF 1.25 logging compatible on fresh installs ([#3174](https://github.com/sokolaidev/maf-extensions/issues/3174)) ([88fa052](https://github.com/sokolaidev/maf-extensions/commit/88fa0528b30a169bb03a6c12db295e0309112f3e))
+
 ## [0.6.0](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-document-v0.5.0...maf-sandbox-document-v0.6.0) (2026-11-21)
 
 
