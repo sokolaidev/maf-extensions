@@ -31,6 +31,7 @@ from container_release import (  # noqa: E402
     complete,
     digest,
     empty_catalogue,
+    profiles,
     read,
     reserve,
     scan_result,
@@ -1430,6 +1431,12 @@ def test_empty_pages_export_has_no_security_success_claim(tmp_path):
 class HistoryStub:
     def head(self):
         return None
+
+
+def test_release_dispatch_lists_profiles_alphabetically():
+    release = yaml.safe_load((ROOT / ".github/workflows/container-image-release.yml").read_text())
+    options = release[True]["workflow_dispatch"]["inputs"]["profile"]["options"]
+    assert options == sorted(profiles())
 
 
 def test_workflow_writer_locks_and_privilege_separation():
