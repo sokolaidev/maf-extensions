@@ -361,9 +361,7 @@ class SessionCompactionRegistry:
         if carried:
             turn = None if self.stored_view_covers_run else self._handed.get(session_id)
             if turn is not None and not turn.mapped:
-                # The count no longer names the handed sources (:meth:`_note_handed`), so the
-                # cut cannot be made: the turn's earlier write stays, as after a per-call pass.
-                self.note_view_skip(session_id, ViewWriteSkip.TURN_UNMAPPED)
+                await _guarded_view_io(self._skip_unmapped_view(session_id, turn, strategy))
             else:
                 await _guarded_view_io(
                     self._persist_view(
@@ -480,34 +478,15 @@ class SessionCompactionRegistry:
         # Offered, so bound to the decisions this process holds.
         state.bound = await off_loop(strategy.view_decisions_digest)
 
-    def _note_handed(
+    async def _persist_handed_view(
         self,
         session_id: str,
         strategy: ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
         handed: list[Message],
-        *,
-        continued: bool,
-    ) -> int | None:
-        """How many sources the running turn was handed, set by its first pass.
-
-        The first pass's sources are all messages the host handed it; a later pass's sources go
-        on with the messages the run itself produced. ``handed`` is the list this pass was
-        handed, counted when the pass kept no view to count from.
-
-        ``continued`` is whether this pass began from the view an earlier pass carried
-        (:attr:`~._composed.ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy.pass_continued_view`):
-        one that declined it rebuilt, as one that had none did.
-
-        None when this pass must not write: without a view store, where nothing is kept for a
-        host whose turns may never end here, and for the rest of a turn whose carried view was
-        lost or declined after a pass had carried one (an eviction, the carried-view cap, a write
-        conflict, a list that no longer fits it).
-        The pass after that rebuilds from the run's list, where the messages the earlier pass
-        inserted are sources too, so the count no longer names the handed ones; the turn's
-        earlier write stays the stored view.
-        """
+    ) -> None:
+        """Write only the sources handed to the turn, counted on its first pass."""
         if self.view_store is None:
-            return None
+            return
         outcomes = self._view_turns.get(session_id)
         if outcomes is not None and strategy.pass_decided:
             # A pass that chose what to start from fixes how the turn began, offered or not: one
@@ -524,10 +503,45 @@ class SessionCompactionRegistry:
             counted = strategy.carried_source_count
             count = counted if counted is not None else sum(not _is_transient(m) for m in handed)
             turn = self._handed[session_id] = _TurnSources(count)
-        elif turn.carried and not continued:
+        elif turn.carried and not strategy.pass_continued_view:
+            # After a rebuild, even an earlier pass's inserts can count as sources.
             turn.mapped = False
         turn.carried = strategy.carries_view
-        return turn.count if turn.mapped else None
+        if not turn.mapped:
+            await self._skip_unmapped_view(session_id, turn, strategy)
+            return
+        if strategy.pass_resumed_saved_view and (state := self._views.get(session_id)) is not None:
+            turn.current_etag = state.etags[ViewPart.CURRENT]
+        await self._persist_view(session_id, strategy, handed_sources=turn.count)
+
+    async def _skip_unmapped_view(
+        self,
+        session_id: str,
+        turn: _TurnSources,
+        strategy: ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
+    ) -> None:
+        """Keep the last mapped view until the turn moves the decisions it is bound to."""
+        self.note_view_skip(session_id, ViewWriteSkip.TURN_UNMAPPED)
+        etag = turn.current_etag
+        state = self._views.get(session_id)
+        if etag is None or self.view_store is None or state is None:
+            return
+        if state.etags[ViewPart.CURRENT] == etag and state.bound == await off_loop(
+            strategy.view_decisions_digest
+        ):
+            return
+        # A concurrent writer can reuse the earlier part and publish a new current part.
+        try:
+            await self.view_store.delete(self._view_key(session_id, ViewPart.CURRENT), etag=etag)
+        except ViewWriteConflict:
+            self._view_turn(session_id).conflicts += 1
+            state.bound = None
+            logger.info("Compaction persisted view retained: another writer's is newer.")
+        else:
+            if state.etags[ViewPart.CURRENT] == etag:
+                state.etags[ViewPart.CURRENT] = None
+            logger.info("Compaction persisted view removed: the unmapped turn moved its decisions.")
+        turn.current_etag = None
 
     async def _persist_view(
         self,
@@ -606,6 +620,8 @@ class SessionCompactionRegistry:
                 state.earlier_digest = earlier_digest
                 state.earlier_sources = earlier_sources
         state.bound = bound
+        if (turn := self._handed.get(session_id)) is not None and turn.mapped:
+            turn.current_etag = state.etags[ViewPart.CURRENT]
         self._view_turn(session_id).written += 1
         if marker := state.pending_invalidation:
             # Keep the generation visible to warm readers that missed the host event.
@@ -960,6 +976,8 @@ class _TurnSources:
     carried: bool = False
     #: False once a pass rebuilt after the turn's carried view was lost or declined.
     mapped: bool = True
+    #: Current part restored or written while mapped. A later store read cannot replace it.
+    current_etag: str | None = None
 
 
 @dataclass
@@ -1049,22 +1067,11 @@ class SessionToolResultRecallMiddleware(ChatMiddleware):
                                 messages, options=context.options or {}
                             )
                         finally:
-                            handed_sources = self.registry._note_handed(  # pyright: ignore[reportPrivateUsage]
-                                session.session_id,
-                                strategy,
-                                handed,
-                                continued=strategy.pass_continued_view,
+                            await _guarded_view_io(
+                                self.registry._persist_handed_view(  # pyright: ignore[reportPrivateUsage]
+                                    session.session_id, strategy, handed
+                                )
                             )
-                            if handed_sources is not None:
-                                await _guarded_view_io(
-                                    self.registry._persist_view(  # pyright: ignore[reportPrivateUsage]
-                                        session.session_id, strategy, handed_sources=handed_sources
-                                    )
-                                )
-                            elif self.registry.view_store is not None:
-                                self.registry.note_view_skip(
-                                    session.session_id, ViewWriteSkip.TURN_UNMAPPED
-                                )
                     return await stack.strategy(messages)
 
             context.kwargs = {**context.kwargs, "compaction_strategy": compact}
