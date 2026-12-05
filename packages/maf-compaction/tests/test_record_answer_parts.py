@@ -286,6 +286,38 @@ async def test_restored_multipart_refusal_retries_when_the_output_pair_fits(chan
     assert record_bodies(messages, consolidatable_record_groups(messages)) == parts
 
 
+@pytest.mark.parametrize("restore", [False, True])
+async def test_exhaustive_search_retries_a_greedy_multipart_refusal(restore):
+    fitting = ["1. AA BB CC DD", "1. EE FF"]
+
+    class Tokenizer:
+        def count_tokens(self, text):
+            if text.startswith("1. "):
+                return 5 if text in fitting else 500
+            return TOKENIZER.count_tokens(text)
+
+    model = _Summarizer()
+
+    def fresh():
+        strategy = strategy_for(model)
+        strategy.tokenizer = Tokenizer()
+        return strategy
+
+    strategy = fresh()
+    messages = _history(0)
+    messages[-1:-1] = _record_pair(0, body="AA BB CC DD EE FF")
+    start = _ChainStart.take(messages)
+    assert not await strategy._rewrite_records(messages, start)
+    assert strategy.session_state()["refused_rewrites"] and not model.requests
+    if restore:
+        state = json.loads(json.dumps(strategy.session_state()))
+        strategy = fresh()
+        strategy.restore_session_state(state)
+    strategy.run_past_limit_factor = None
+    await strategy._rewrite_records(messages, start)
+    assert [body for _, body in model.requests] == fitting
+
+
 async def test_duplicate_sources_share_one_answer_and_both_replay():
     body = " ".join(f"ITEM-{index:04}-inventory" for index in range(400))
     model = _Summarizer(merge=lambda transcript: " ".join(dict.fromkeys(VALUE.findall(transcript))))
