@@ -6292,7 +6292,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         return fits_left
 
     def _partition_records(
-        self, bodies: list[str], limit: int, operation: RecordReduction
+        self, bodies: list[str], limit: int, operation: RecordReduction, *, search_capacity: int
     ) -> list[str]:
         def count(text: str) -> int:
             self._check_chain_deadline()
@@ -6326,11 +6326,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         finally:
             if search.links:
                 # A completed plan can be needed again if a later request hits its deadline.
-                capacity = self._summary_parallelism()
                 with self._merge_event_lock:
                     searches.pop(key, None)
                     searches[key] = search
-                    while len(searches) > capacity:
+                    while len(searches) > search_capacity:
                         del searches[next(iter(searches))]
 
     async def _ask_records(
@@ -6346,9 +6345,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if limit is None:
             return await self._ask(prompt=prompt, transcript=transcript, operation=operation)
 
+        # Reading the shared limiter can advance its cooldown on the event loop.
+        search_capacity = self._summary_parallelism() if self.run_past_limit_factor is None else 1
+
         def partition() -> tuple[list[str], str | None]:
             bodies = list(dict.fromkeys(record_bodies(messages, groups)))
-            transcripts = self._partition_records(bodies, limit, operation)
+            transcripts = self._partition_records(
+                bodies, limit, operation, search_capacity=search_capacity
+            )
             if len(transcripts) < 2 or not request.resumable:
                 return transcripts, None
             settings = self.configuration_fingerprint()
