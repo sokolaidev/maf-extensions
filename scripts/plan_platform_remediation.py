@@ -327,3 +327,46 @@ def proposal(root: Path, expected: dict[str, Any]) -> dict[str, bytes]:
 def file_hashes(files: dict[str, bytes]) -> dict[str, str]:
     """Bind qualification and bot ownership to the exact proposed bytes."""
     return {name: hashlib.sha256(raw).hexdigest() for name, raw in files.items()}
+
+
+def apk_floor(raw: bytes, base: str, name: str, target: str) -> bytes | None:
+    """Constrain the package at the upgrade in its unique vendor runtime stage."""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9+_.-]*", name) or not APK_VERSION.fullmatch(target):
+        raise ValueError("Invalid APK floor")
+    stages = re.split(rb"(?m)(?=^FROM )", raw)
+    candidates = [
+        i
+        for i, stage in enumerate(stages)
+        if stage.splitlines() and stage.splitlines()[0].split()[:2] == [b"FROM", base.encode()]
+    ]
+    if len(candidates) != 1:
+        return None
+    index = candidates[0]
+    stage = stages[index]
+    upgrades = list(re.finditer(rb"(?m)^RUN apk upgrade --no-cache(?=\s|$)", stage))
+    if len(upgrades) != 1:
+        return None
+    offset = upgrades[0].end()
+    add = re.match(rb"(?:[ \t]|\\\r?\n)*&&[ \t]+apk add --no-cache(?=\s|$)", stage[offset:])
+    insertion = offset + (add.end() if add else 0)
+    package = re.escape(name.encode())
+    constraints = list(re.finditer(rb"(?<![\w.+/-])" + package + rb"(?=[<>=~])", stage))
+    floor = f"'{name}>={target}'".encode()
+    if constraints:
+        if len(constraints) != 1:
+            return None
+        args = re.match(rb"(?:\\\r?\n|[^\r\n&|;#\\])*", stage[insertion:])
+        if not add or not args:
+            return None
+        old = re.search(rb"(?<!\S)'" + package + rb">=([0-9.]+-r[0-9]+)'(?=\s|$)", args[0])
+        if not old or not APK_VERSION.fullmatch(old[1].decode()):
+            return None
+        previous = version(old[1].decode(), "apk")
+        requested = version(target, "apk")
+        if previous[:2] != requested[:2] or previous >= requested:
+            return None
+        stages[index] = stage[: insertion + old.start()] + floor + stage[insertion + old.end() :]
+    else:
+        command = b" " if add else b" && apk add --no-cache "
+        stages[index] = stage[:insertion] + command + floor + stage[insertion:]
+    return b"".join(stages)

@@ -36,14 +36,17 @@ from image_scan_policy import BICEP_ROUTES, evidence_route, scan_route
 from image_security_evidence import PROVIDER_MANIFESTS, record, verify_inventory, verify_providers
 from plan_go_remediation import CONTEXT, RECIPE, digest, locations
 from plan_platform_remediation import (
+    APK_VERSION,
     BICEP,
     RUNTIME_RECIPES,
     acquire_plan,
+    apk_floor,
     apk_inventory,
     file_hashes,
     inputs,
     plan,
     proposal,
+    runtime_base,
     version,
 )
 from prepare_container_release import assess
@@ -100,7 +103,9 @@ def refresh_plan(result: dict[str, Any], profile: str) -> dict[str, Any]:
     }
 
 
-def validate(root: Path, work: Path) -> tuple[dict[str, Any], dict[str, bytes]]:
+def validate(
+    root: Path, work: Path, *, baselines: Path | None = None
+) -> tuple[dict[str, Any], dict[str, bytes]]:
     """Recompute every edit from retained evidence before consuming a proposal."""
     receipt = read(work / "receipt.json")
     if "rehearsalFixture" in receipt:
@@ -121,7 +126,114 @@ def validate(root: Path, work: Path) -> tuple[dict[str, Any], dict[str, bytes]]:
     computed = plan(root, directories, vendor=vendor, owner=owner)
     if refresh_plan(computed, os.environ.get("PLATFORM_REFRESH_PROFILE", "")) != expected:
         raise ValueError("Platform plan differs from retained monitoring and source")
-    return expected, proposal(root, expected)
+    files = proposal(root, expected)
+    if baselines is not None and not expected.get("refreshProfile"):
+        qualify_apk_floors(root, work, baselines, expected, files)
+    return expected, files
+
+
+def read_scan(
+    directory: Path,
+    source: str,
+    plan_hash: str,
+    profile: str,
+    variant: str,
+    inputs_hashes: dict[str, str],
+) -> tuple[str, dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Bind the runtime inventory and assessment to the planned build."""
+    identity = read(directory / "qualification.json")
+    if identity != {
+        "schemaVersion": 1,
+        "source": source,
+        "profile": profile,
+        "variant": variant,
+        "route": scan_route(profile, "policy"),
+        "plan": plan_hash,
+        "inputs": inputs_hashes,
+    }:
+        raise ValueError("Platform result identifies another source, route or proposal")
+    built = read(directory / "build.json")
+    image = built["local_image_id"]
+    if built["source_commit"] != source or built["profile"] != profile:
+        raise ValueError("Platform build identity differs")
+    sbom, report, assessment = (
+        read(directory / name) for name in ("sbom.syft.json", "grype.json", "assessment.json")
+    )
+    verify_inventory(sbom, image)
+    if scan_result(report, image, assessment["assessedAt"], sbom=sbom) != assessment:
+        raise ValueError("Platform assessment differs from its scan bytes")
+    return image, sbom, report, assessment
+
+
+def qualify_apk_floors(
+    root: Path, work: Path, baselines: Path, expected: dict[str, Any], files: dict[str, bytes]
+) -> None:
+    """Derive candidate edits from persistent findings in the ordinary runtime build."""
+
+    @cache
+    def baseline(profile: str) -> tuple[set[str], dict[tuple[str, str], list[dict[str, Any]]]]:
+        directory = baselines / f"baseline-{profile}"
+        _, sbom, report, _ = read_scan(
+            directory,
+            read(work / "receipt.json")["source"],
+            digest(work / "plan.json"),
+            profile,
+            "baseline",
+            expected["inputs"],
+        )
+        base = runtime_base(root, profile)
+        vendor = "wolfi" if base and base.startswith("cgr.dev/") else "alpine"
+        artifacts = {
+            a["id"]: a
+            for a in sbom["artifacts"]
+            if a["type"] == "apk"
+            and apk_inventory(a)
+            and vendor_fix_evidence.matches_apk_purl(a, vendor)
+        }
+        result: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for match in [*report["matches"], *report.get("ignoredMatches", [])]:
+            component = match["artifact"]
+            actual = artifacts.get(component["id"])
+            if (
+                actual
+                and all(
+                    actual.get(k) == component.get(k) for k in ("name", "version", "type", "purl")
+                )
+                and apk_inventory(component)
+            ):
+                result.setdefault((match["vulnerability"]["id"], actual["name"]), []).append(actual)
+        return {a["name"] for a in artifacts.values()}, result
+
+    floors: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for row in expected["findings"]:
+        if row["status"] != "rebuild-required":
+            continue
+        profile, name = row["profile"], row["component"]
+        path = RUNTIME_RECIPES[profile]
+        owners = {p for p, recipe in RUNTIME_RECIPES.items() if recipe == path}
+        if owners != set(row["profiles"]) or not owners <= set(expected["affectedProfiles"]):
+            continue
+        target = version(row["target"], "apk")
+        for item in baseline(profile)[1].get((row["id"], name), []):
+            if not APK_VERSION.fullmatch(item["version"]) or (
+                row.get("vendorFix")
+                and vendor_fix_evidence.source_package(item) != row["vendorFix"]["sourcePackage"]
+            ):
+                continue
+            current_version = version(item["version"], "apk")
+            if current_version[:2] == target[:2] and current_version < target:
+                floors.setdefault((path, name), []).append(row)
+                break
+    for (path, name), rows in sorted(floors.items()):
+        highest = max(rows, key=lambda row: version(row["target"], "apk"))
+        if not all(name in baseline(owner)[0] for owner in highest["profiles"]):
+            continue
+        raw = files[path] if path in files else (root / path).read_bytes()
+        edited = apk_floor(raw, highest["base"], name, highest["target"])
+        if edited is not None:
+            files[path] = edited
+            for row in rows:
+                row.update(status="update", path=path, apkFloor=highest["target"])
 
 
 def apply(root: Path, files: dict[str, bytes]) -> None:
@@ -206,6 +318,7 @@ def scan(
     output: Path,
     *,
     validator: Callable[[Path, Path], tuple[dict[str, Any], dict[str, bytes]]] = validate,
+    baselines: Path | None = None,
 ) -> None:
     """Build ordinary recipes and retain runtime, vendor and exact-image scan evidence."""
     expected, files = validator(root, work)
@@ -226,6 +339,8 @@ def scan(
                 },
             )
             raise
+        if baselines is not None and not expected.get("refreshProfile"):
+            qualify_apk_floors(root, work, baselines, expected, files)
         apply(root, files)
     route = scan_route(profile, "policy")
     environment = {key: value for key, value in os.environ.items() if key != "MAF_PROVIDER_BUILDS"}
@@ -435,10 +550,12 @@ def qualify(
     work: Path,
     results: Path,
     *,
-    validator: Callable[[Path, Path], tuple[dict[str, Any], dict[str, bytes]]] = validate,
+    validator: Callable[[Path, Path], tuple[dict[str, Any], dict[str, bytes]]] | None = None,
 ) -> dict[str, Any]:
     """Require complete baseline/candidate evidence for every inherited affected profile."""
-    expected, files = validator(root, work)
+    expected, files = (
+        validator(root, work) if validator else validate(root, work, baselines=results)
+    )
     receipt = read(work / "receipt.json")
     baseline_hashes = expected["inputs"]
     candidate_hashes = baseline_hashes | file_hashes(files)
@@ -450,22 +567,15 @@ def qualify(
     for variant in ("baseline", "candidate"):
         for profile in expected["affectedProfiles"]:
             directory = results / f"{variant}-{profile}"
-            identity = read(directory / "qualification.json")
             route = scan_route(profile, "policy")
-            if identity != {
-                "schemaVersion": 1,
-                "source": receipt["source"],
-                "profile": profile,
-                "variant": variant,
-                "route": route,
-                "plan": digest(work / "plan.json"),
-                "inputs": baseline_hashes if variant == "baseline" else candidate_hashes,
-            }:
-                raise ValueError("Platform result identifies another source, route or proposal")
-            built = read(directory / "build.json")
-            image = built["local_image_id"]
-            if built["source_commit"] != receipt["source"] or built["profile"] != profile:
-                raise ValueError("Platform build identity differs")
+            image, sbom, report, assessment = read_scan(
+                directory,
+                receipt["source"],
+                digest(work / "plan.json"),
+                profile,
+                variant,
+                baseline_hashes if variant == "baseline" else candidate_hashes,
+            )
             runtime = read(directory / "runtime.json")
             cleanup = (
                 "sandboxesRemaining" if profile == "bicep-docker-sbx" else "containersRemaining"
@@ -488,13 +598,6 @@ def qualify(
                     != digest(directory / "hyperlight-build-inputs.json").removeprefix("sha256:")
                 ):
                     raise ValueError("Hyperlight packaging evidence differs from its build inputs")
-            sbom, report, assessment = (
-                read(directory / name)
-                for name in ("sbom.syft.json", "grype.json", "assessment.json")
-            )
-            verify_inventory(sbom, image)
-            if scan_result(report, image, assessment["assessedAt"], sbom=sbom) != assessment:
-                raise ValueError("Platform assessment differs from its scan bytes")
             if profile in BICEP_ROUTES:
                 if evidence_route(profile, image, runtime, sbom) != route:
                     raise ValueError("Bicep evidence qualifies another compiler route")
@@ -599,6 +702,11 @@ def qualify(
         "scans": scans,
         "unresolved": unresolved,
         "replacementRequests": requests,
+        "apkFloors": [
+            {key: row[key] for key in ("profile", "id", "component", "path", "apkFloor")}
+            for row in expected["findings"]
+            if "apkFloor" in row
+        ],
     }
 
 
@@ -751,6 +859,7 @@ def main() -> None:
     parser.add_argument("command", choices=("acquire", "apply", "scan", "qualify", "publish"))
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--results", type=Path)
+    parser.add_argument("--baselines", type=Path)
     parser.add_argument("--profile", choices=PROFILES)
     parser.add_argument("--variant", choices=("baseline", "candidate"))
     parser.add_argument("--bot")
@@ -805,11 +914,18 @@ def main() -> None:
             }
         )
     elif args.command == "apply":
-        apply(ROOT, validate(ROOT, work)[1])
+        apply(ROOT, validate(ROOT, work, baselines=args.baselines)[1])
     elif args.command == "scan":
         if args.profile is None or args.variant is None or args.results is None:
             parser.error("scan requires profile, variant and results")
-        scan(ROOT, work, args.profile, args.variant, args.results)
+        scan(
+            ROOT,
+            work,
+            args.profile,
+            args.variant,
+            args.results,
+            baselines=args.baselines,
+        )
     else:
         if args.results is None:
             parser.error("qualification requires results")
@@ -871,7 +987,7 @@ def main() -> None:
                         PlatformGitHub(set(report["files"])),
                         receipt,
                         report,
-                        validate(ROOT, work)[1],
+                        validate(ROOT, work, baselines=args.results)[1],
                         args.bot,
                         evidence_url,
                     )

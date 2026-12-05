@@ -348,7 +348,9 @@ def pending(values: dict, kind: str) -> list[dict]:
     delivered = publication.get("status") in {"created", "updated", "unchanged"} and bool(
         publication.get("url")
     )
-    qualified = values.get("qualified.json", {}).get("status", "not-qualified")
+    qualification = values.get("qualified.json", {})
+    qualified = qualification.get("status", "not-qualified")
+    floors = {(f["profile"], f["id"], f["component"]) for f in qualification.get("apkFloors", [])}
     rows = []
     for finding in values.get("plan.json", {}).get("findings", []):
         fix = finding.get("fix", {})
@@ -360,6 +362,8 @@ def pending(values: dict, kind: str) -> list[dict]:
             }
         decisions = finding.get("decisions", [{"status": finding.get("status", "unknown")}])
         statuses = {d["status"] for d in decisions} or {"unknown"}
+        if (finding["profile"], finding["id"], finding.get("component")) in floors:
+            statuses = {"update"}
         if delivered and qualified == "ready":
             statuses.discard("update")
         if not statuses:

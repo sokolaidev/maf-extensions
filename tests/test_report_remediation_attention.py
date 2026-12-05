@@ -41,6 +41,16 @@ def source_run(**extra):
     }
 
 
+def test_delivered_apk_floor_covers_only_its_qualified_finding():
+    rows = [finding("rebuild-required", name) for name in ("libssl", "libcrypto")]
+    values = {
+        "plan.json": {"findings": rows},
+        "qualified.json": {"status": "ready", "apkFloors": [rows[0]]},
+        "publication.json": {"status": "created", "url": "https://example.org/pull/1"},
+    }
+    assert [row["component"] for row in report.pending(values, "platform")] == ["libcrypto"]
+
+
 def archive(**entries):
     stream = io.BytesIO()
     with zipfile.ZipFile(stream, "w") as output:
