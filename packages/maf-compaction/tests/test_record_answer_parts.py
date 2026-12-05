@@ -1,0 +1,197 @@
+"""Oversized merges and rewrites produce independently budgeted records in one edit."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from copy import deepcopy
+
+import pytest
+from agent_framework import ChatResponse, Message
+from test_record_budget import TOKENIZER, _history, _record_pair, _sent, _strategy, _Summarizer
+
+from maf_compaction._composed import _ChainStart, _transcript
+from maf_compaction._record_parts import record_parts
+from maf_compaction._record_replay import LINEAGE_KEY
+from maf_compaction._summary_input import fits_summary_input
+from maf_compaction._toolsummary import consolidatable_record_groups, record_bodies
+
+pytestmark = pytest.mark.anyio
+
+CAP = 300
+VALUE = re.compile(r"ITEM-\d{4}-inventory")
+
+
+def test_compact_json_can_split_between_values_without_splitting_an_identifier():
+    values = [f"ITEM-{index:04}-inventory" for index in range(72)]
+    source = json.dumps(values, separators=(",", ":"))
+    parts = record_parts([source], TOKENIZER.count_tokens, 80)
+    assert len(parts) > 1
+    assert [value for part in parts for value in VALUE.findall(part)] == values
+    assert "".join(part.removeprefix("1. ") for part in parts) == source
+    assert all(TOKENIZER.count_tokens(part) <= 80 for part in parts)
+    assert record_parts(["X" * 800], TOKENIZER.count_tokens, 80) == []
+
+
+def history(count, value_count=72):
+    messages = _history(0)
+    last = messages.pop()
+    values = [f"verified ITEM-{index:04}-inventory" for index in range(value_count)]
+    for index in range(count):
+        messages.extend(
+            _record_pair(
+                index,
+                body=" ".join(
+                    values[index * value_count // count : (index + 1) * value_count // count]
+                ),
+            )
+        )
+    return [*messages, last]
+
+
+class CappedModel(_Summarizer):
+    def __init__(self, *, second="stop"):
+        super().__init__()
+        self.second = second
+        self.finishes = []
+
+    async def get_response(self, messages, **kwargs):
+        cap = kwargs["options"]["max_tokens"]
+        prompt, body = (m.text for m in messages)
+        self.requests.append((prompt, body))
+        finish = self.second if len(self.requests) == 2 else "stop"
+        if finish == "cancel":
+            raise asyncio.CancelledError
+        if finish == "error":
+            raise ValueError("provider unavailable")
+        values = VALUE.findall(body)
+        if finish == "lossy":
+            values = values[:1]
+            finish = "stop"
+        text = " ".join(values)
+        if TOKENIZER.count_tokens(text) > cap:
+            text = text[: cap * 4]
+            finish = "length"
+        if finish == "length":
+            text += " ITEM-"
+        self.finishes.append(finish)
+        return ChatResponse(messages=[Message("assistant", [text])], finish_reason=finish)
+
+
+def strategy_for(model):
+    strategy = _strategy(model, budget=100_000, share=0.001, cap=CAP)
+    strategy.record_request_input_tokens = 850
+    strategy.harder_attempts = 1
+    return strategy
+
+
+async def test_twelve_thousand_tokens_merge_under_an_eight_thousand_token_output_cap():
+    model = CappedModel()
+    strategy = _strategy(model, budget=100_000, share=0.001, cap=8_192)
+    strategy.record_request_input_tokens = 12_288
+    messages = history(2, value_count=1_660)
+    original = _transcript(messages, consolidatable_record_groups(messages))
+    values = VALUE.findall(original)
+    assert 11_000 < TOKENIZER.count_tokens(original) < strategy.record_request_input_tokens
+    assert TOKENIZER.count_tokens(" ".join(values)) > 8_192
+
+    assert await strategy._merge_records(messages)
+
+    parts = record_bodies(messages, consolidatable_record_groups(messages))
+    assert model.finishes == ["stop", "stop"] and len(parts) == 2
+    assert [value for part in parts for value in VALUE.findall(part)] == values
+    assert all(TOKENIZER.count_tokens(part) < 8_192 for part in parts)
+
+
+@pytest.mark.parametrize("count", [1, 3], ids=["rewrite", "merge"])
+@pytest.mark.parametrize("finish", ["stop", "length"])
+async def test_parts_have_separate_caps_and_replay_together(count, finish):
+    model = CappedModel(second=finish)
+    strategy = strategy_for(model)
+    messages = history(count)
+    original = deepcopy(messages)
+    expected = [f"ITEM-{index:04}-inventory" for index in range(72)]
+    assert TOKENIZER.count_tokens(" ".join(expected)) > CAP
+
+    if count == 1:
+        assert await strategy._rewrite_records(messages, _ChainStart.take(messages))
+    else:
+        assert await strategy._merge_records(messages)
+
+    parts = record_bodies(messages, consolidatable_record_groups(messages))
+    assert len(parts) == len(model.requests) >= 2
+    assert model.finishes == ["stop", finish, *(["stop"] * (len(parts) - 2))]
+    assert [value for part in parts for value in VALUE.findall(part)] == expected
+    assert [value for _, body in model.requests for value in VALUE.findall(body)] == expected
+    assert all(not part.endswith("ITEM-") for part in parts)
+    assert all(
+        fits_summary_input(
+            strategy.merge_prompt,
+            f"1. {part}\n2. Another record.",
+            tokenizer=TOKENIZER,
+            limit=strategy.record_request_input_tokens,
+        )
+        for part in parts
+    )
+    outputs = [m for m in messages if LINEAGE_KEY in m.additional_properties]
+    assert len({m.message_id for m in outputs}) == len(parts)
+    state = json.loads(json.dumps(strategy.session_state()))
+    (edit,) = state["record_edits"]
+    assert edit["count"] == count and edit["text"] == parts
+    restored = strategy_for(CappedModel())
+    restored.restore_session_state(state)
+    assert restored._replay_record_edits(original)
+    assert _sent(original) == _sent(messages)
+    assert [m.message_id for m in original if LINEAGE_KEY in m.additional_properties] == [
+        m.message_id for m in outputs
+    ]
+
+
+@pytest.mark.parametrize("failure", ["error", "cancel", "lossy"])
+async def test_a_failed_or_refused_second_part_leaves_the_original_record(failure):
+    model = CappedModel(second=failure)
+    strategy = strategy_for(model)
+    messages = history(1)
+    original = _sent(messages)
+    rewrite = strategy._rewrite_records(messages, _ChainStart.take(messages))
+    if failure == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await rewrite
+    else:
+        assert not await rewrite
+    assert len(model.requests) >= 2
+    assert _sent(messages) == original
+    state = strategy.session_state()
+    assert not state["kept_records"] and not state["record_edits"]
+    assert bool(state["refused_rewrites"]) == (failure == "lossy")
+    if failure == "lossy":
+        restored = strategy_for(CappedModel())
+        restored.restore_session_state(json.loads(json.dumps(state)))
+        assert not await restored._rewrite_records(messages, _ChainStart.take(messages))
+        messages[2].message_id = "independent-source"
+        assert await restored._rewrite_records(messages, _ChainStart.take(messages))
+
+
+async def test_one_output_merges_with_a_later_record_and_both_edits_replay():
+    model = CappedModel()
+    strategy = strategy_for(model)
+    messages = history(1)
+    original = deepcopy(messages)
+    assert await strategy._rewrite_records(messages, _ChainStart.take(messages))
+    for view in (messages, original):
+        view[-1:-1] = _record_pair(1, body="ITEM-0072-inventory " + "more detail " * 16)
+    groups = consolidatable_record_groups(messages)[-2:]
+    before = len(model.requests)
+    merged, stop = await strategy._merge_batch(
+        messages, groups, transcript=_transcript(messages, groups)
+    )
+    assert merged and stop is None and len(model.requests) == before + 1
+    expected = [f"ITEM-{index:04}-inventory" for index in range(73)]
+    parts = record_bodies(messages, consolidatable_record_groups(messages))
+    assert [value for part in parts for value in VALUE.findall(part)] == expected
+
+    restored = strategy_for(CappedModel())
+    restored.restore_session_state(json.loads(json.dumps(strategy.session_state())))
+    assert restored._replay_record_edits(original)
+    assert _sent(original) == _sent(messages)
