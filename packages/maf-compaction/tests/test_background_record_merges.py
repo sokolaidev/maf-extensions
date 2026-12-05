@@ -100,6 +100,27 @@ async def test_background_does_not_mutate_live_history_or_decisions():
     await work.close()
 
 
+async def test_background_keeps_a_multipart_answer_as_one_foreground_edit():
+    model = _Summarizer()
+    strategy, work, messages = await prepared(model)
+    strategy.user_turns.summary_options = {"max_tokens": 500}
+    strategy.record_request_input_tokens = 1_200
+    before = _sent(messages)
+    try:
+        await work.start(tool_reply())
+        await running(work)
+        assert len(model.merges) == 2
+        assert len(work._ready) == 1
+        assert _sent(messages) == before
+        assert await work.apply_ready(messages)
+        (edit,) = strategy.session_state()["record_edits"]
+        assert edit["count"] == 4 and len(edit["text"]) == 2
+        assert _sent_values(messages) == {v for i in range(4) for v in _values(i)}
+        assert len(model.merges) == 2
+    finally:
+        await work.close()
+
+
 @pytest.mark.parametrize("change_gap", [False, True])
 async def test_long_intervening_history_becomes_one_gap_and_does_not_hold_the_answer(change_gap):
     """An answer is applied by its records (#3001): history between them is not merged, so a

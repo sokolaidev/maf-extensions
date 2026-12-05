@@ -97,6 +97,7 @@ from ._record_replay import (
     LINEAGE_KEY,
     RECORD_ANCHOR_EXCLUDE_REASON,
     MessageKeyCache,
+    RecordText,
     source_lineage,
 )
 from ._request import RECALL_PROMPT_KEY, request_tools
@@ -321,10 +322,10 @@ _MIN_DISTINCTIVE_LENGTH: Final[int] = 4
 #: ``-`` and ``_`` in identifiers, ``.`` in versions and hostnames, ``/`` and ``\`` in paths and
 #: URLs, and ``:`` in clock times and timestamps. ``=`` is absent for a different reason and is
 #: handled separately in :func:`_tokens`.
-_SEPARATORS: Final[str] = ",;|\"'`()[]{}<>"
+RECORD_VALUE_SEPARATORS: Final[str] = ",;|\"'`()[]{}<>"
 
-#: :data:`_SEPARATORS` as a translation table, built once rather than per call.
-_SEPARATOR_TABLE: Final[dict[int, str]] = str.maketrans(dict.fromkeys(_SEPARATORS, " "))
+#: :data:`RECORD_VALUE_SEPARATORS` as a translation table, built once rather than per call.
+_SEPARATOR_TABLE: Final[dict[int, str]] = str.maketrans(dict.fromkeys(RECORD_VALUE_SEPARATORS, " "))
 
 #: Record length stated in the tool's own description, which is the only channel that makes
 #: the model aim for a size.
@@ -733,8 +734,8 @@ def _table_rows(text: str) -> dict[int, tuple[str, str]]:
 def _tokens(text: str, *, fold_case: bool = True) -> list[str]:
     """Split ``text`` into the words a record and a tool result can be compared through.
 
-    **The rule.** Break on whitespace and on :data:`_SEPARATORS`; strip punctuation from both
-    ends of each piece; keep only what follows the last remaining ``=``; lowercase it unless
+    Split on whitespace and :data:`RECORD_VALUE_SEPARATORS`, stripping punctuation from both
+    ends of each piece. Keep only what follows the last remaining ``=`` and lowercase it unless
     ``fold_case`` is off. Values are compared with their case, since a case-sensitive identifier
     quoted in another case is a different value; tool names are compared without it. Order is
     preserved and duplicates are kept, because the tool-name test counts mentions rather than
@@ -1411,6 +1412,20 @@ def build_record_message(text: str) -> Message:
         is set.
     """
     return _record_message(text)
+
+
+def merged_record_messages(text: RecordText, lineage: str | None) -> list[Message]:
+    """Build the ordered outputs of one edit with a distinct source link for each part."""
+    parts = [text] if isinstance(text, str) else text
+    records: list[Message] = []
+    for index, part in enumerate(parts, 1):
+        record = build_record_message(part)
+        if lineage is not None:
+            record.additional_properties[LINEAGE_KEY] = (
+                lineage if len(parts) == 1 else f"{lineage}.{index}"
+            )
+        records.append(identify_record(record))
+    return records
 
 
 def _exclude_record(messages: list[Message], group: dict[str, Any]) -> None:
@@ -2518,13 +2533,13 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         self,
         messages: list[Message],
         groups: list[dict[str, Any]],
-        text: str,
+        text: RecordText,
         *,
         replay: bool = False,
         keys: MessageKeyCache | None = None,
         lineage: str | None = None,
     ) -> None:
-        """Put one record carrying ``text`` in place of the records ``groups`` span.
+        """Replace the records ``groups`` span with one or more ordered records.
 
         The composed row's seam for merging records and for rewriting one shorter; this
         strategy never calls it itself. The replaced records are released from their
@@ -2548,7 +2563,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             messages: The conversation, mutated in place. Already grouped.
             groups: The records being replaced, from :func:`consolidatable_record_groups`, oldest
                 first.
-            text: The replacement's own text, without marker or preamble.
+            text: One record body or the ordered bodies of a multipart answer.
 
         Keyword Args:
             replay: Restore a persisted decision on its exact sources; see
@@ -2614,18 +2629,18 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         tools = sorted(
             {name for covered in covered_tools(messages, groups, active) for name in covered}
         )
+        replacements = merged_record_messages(text, lineage)
+        if not replacements:
+            raise ValueError("A record edit requires at least one replacement.")
+        if tools:
+            for replacement in replacements:
+                replacement.additional_properties[RECORD_TOOLS_KEY] = list(tools)
         for group in groups:
             _exclude_record(messages, group)
         insertion_index = int(groups[-1]["end_index"]) + 1
-        replacement = build_record_message(text)
-        if lineage is not None:
-            replacement.additional_properties[LINEAGE_KEY] = lineage
-        identify_record(replacement)
-        if tools:
-            replacement.additional_properties[RECORD_TOOLS_KEY] = tools
-        messages.insert(insertion_index, replacement)
+        messages[insertion_index:insertion_index] = replacements
         if replaces_value_anchor:
-            self._value_target_anchor = _record_identity(replacement, {})
+            self._value_target_anchor = _record_identity(replacements[-1], {})
         annotate_message_groups(messages, from_index=insertion_index)
         annotate_token_counts(
             messages,
@@ -2636,7 +2651,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         records = _preserve_records(messages)
         self._records_in_conversation = max(self._records_in_conversation, records)
         if self._reforce is not None:
-            self._reforce.records = max(self._reforce.records - (len(groups) - 1), 0)
+            self._reforce.records = max(self._reforce.records - len(groups) + len(replacements), 0)
 
     def reshape_records(
         self, messages: list[Message], groups: list[dict[str, Any]], *, replay: bool = False

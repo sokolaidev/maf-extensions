@@ -3,20 +3,21 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass
+from copy import copy
+from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
 from fractions import Fraction
 from math import ceil
 from typing import Any
 
-from ._record_replay import source_key_lineage
+from ._record_replay import RecordText, source_key_lineage
 
 
 @dataclass(frozen=True)
 class LossyMerge:
     sources: str
     count: int
-    text: str
+    text: RecordText
     total: int
     kept: int
     #: The reasoning-prefix guard the batch was judged eligible under; None for an answer
@@ -118,7 +119,14 @@ class MergeCoverage:
                 continue
             if (
                 isinstance(entry["sources"], str)
-                and isinstance(entry["text"], str)
+                and (
+                    isinstance(answer.text, str)
+                    or (
+                        isinstance(entry["text"], list)
+                        and len(answer.text) >= 2
+                        and all(isinstance(part, str) and part for part in entry["text"])
+                    )
+                )
                 and type(answer.count) is int
                 and answer.count >= 2
                 and type(answer.total) is int
@@ -126,7 +134,7 @@ class MergeCoverage:
                 and 0 <= answer.kept <= answer.total
                 and (answer.guarded is None or type(answer.guarded) is bool)
             ):
-                self.remember(answer)
+                self.remember(replace(answer, text=copy(answer.text)))
 
 
 def _batch_of(answer: LossyMerge) -> tuple[str, int]:
