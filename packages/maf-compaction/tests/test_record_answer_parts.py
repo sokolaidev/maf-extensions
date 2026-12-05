@@ -11,7 +11,7 @@ import pytest
 from agent_framework import ChatResponse, Message
 from test_record_budget import TOKENIZER, _history, _record_pair, _sent, _strategy, _Summarizer
 
-from maf_compaction._composed import _ChainStart, _RecordAnswer, _transcript
+from maf_compaction._composed import _ChainStart, _ChainTimeSpent, _RecordAnswer, _transcript
 from maf_compaction._record_parts import numbered_records, record_parts
 from maf_compaction._record_replay import LINEAGE_KEY
 from maf_compaction._summary_input import fits_summary_input, summary_input_tokens
@@ -125,6 +125,67 @@ async def test_multipart_answer_must_fit_a_two_record_merge_request(short_by):
     else:
         assert outcome == "accepted"
         assert record_bodies(messages, consolidatable_record_groups(messages)) == parts
+
+
+async def test_duplicate_sources_share_one_answer_and_both_replay():
+    body = " ".join(f"ITEM-{index:04}-inventory" for index in range(400))
+    model = _Summarizer(merge=lambda transcript: " ".join(dict.fromkeys(VALUE.findall(transcript))))
+    strategy = _strategy(model, budget=100_000, share=0.001, cap=3_000)
+    strategy.record_request_input_tokens = 6_000
+    messages = _history(0)
+    messages[-1:-1] = [*_record_pair(0, body=body), *_record_pair(1, body=body)]
+    original = deepcopy(messages)
+    assert 1_900 < TOKENIZER.count_tokens(body) < 2_400
+
+    assert await strategy._merge_records(messages)
+    assert model.merges == [numbered_records([body])]
+    assert record_bodies(messages, consolidatable_record_groups(messages)) == [body]
+    (edit,) = strategy.session_state()["record_edits"]
+    assert edit["count"] == 2
+    assert strategy._replay_record_edits(original)
+    assert _sent(original) == _sent(messages)
+
+
+@pytest.mark.parametrize("operation", ["merge", "rewrite"])
+@pytest.mark.parametrize("change", ["none", "source", "options"])
+async def test_deadline_resumes_only_matching_multipart_work(monkeypatch, operation, change):
+    model = CappedModel()
+    strategy = strategy_for(model)
+    messages = history(1 if operation == "rewrite" else 3)
+    original = _sent(messages)
+
+    async def reduce_records(active):
+        if operation == "rewrite":
+            return await active._rewrite_records(messages, _ChainStart.take(messages))
+        return await active._merge_records(messages)
+
+    def deadline():
+        if model.requests:
+            raise _ChainTimeSpent
+
+    monkeypatch.setattr(strategy, "_check_chain_deadline", deadline)
+    with pytest.raises(_ChainTimeSpent):
+        await reduce_records(strategy)
+    assert len(model.requests) == 1
+    assert _sent(messages) == original
+    state = json.loads(json.dumps(strategy.session_state()))
+    assert not state["record_edits"] and state["partial_answers"][operation]
+
+    restored = strategy_for(model)
+    restored.restore_session_state(state)
+    if change == "source":
+        messages[2].message_id = "independent-source"
+    elif change == "options":
+        restored.user_turns.summary_options["temperature"] = 0.1
+    assert await reduce_records(restored)
+    bodies = [body for _, body in model.requests]
+    assert bodies.count(bodies[0]) == (1 if change == "none" else 2)
+    if change == "none":
+        assert not restored.session_state()["partial_answers"]
+    parts = record_bodies(messages, consolidatable_record_groups(messages))
+    assert [value for part in parts for value in VALUE.findall(part)] == [
+        f"ITEM-{index:04}-inventory" for index in range(72)
+    ]
 
 
 async def test_twelve_thousand_tokens_merge_under_an_eight_thousand_token_output_cap():
