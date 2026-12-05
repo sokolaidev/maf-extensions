@@ -6019,7 +6019,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             outcome, reason = "incomplete", "output limit"
         elif len(parts) > 1 and not await off_loop(self._parts_fit_requests, parts):
             outcome = "incomplete" if answer.incomplete else "rejected"
-            reason = "record over request limit"
+            reason = "record pair over request limit"
         elif saved <= 0:
             outcome, reason = "rejected", "no smaller"
         elif kept < required:
@@ -6221,12 +6221,22 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
 
     def _parts_fit_requests(self, parts: list[str]) -> bool:
         limit = self._record_request_limit()
-        return all(
-            fits_summary_input(
-                self.merge_prompt, _numbered_records([part]), tokenizer=self.tokenizer, limit=limit
+
+        def fits(bodies: list[str]) -> bool:
+            return fits_summary_input(
+                self.merge_prompt, _numbered_records(bodies), tokenizer=self.tokenizer, limit=limit
             )
-            for part in parts
-        )
+
+        if not all(fits([part]) for part in parts):
+            return False
+        # The next sweep can start a pair on either side of an interior output.
+        fits_left = False
+        for index in range(len(parts) - 1):
+            fits_right = fits(parts[index : index + 2])
+            if not (fits_left or fits_right):
+                return False
+            fits_left = fits_right
+        return fits_left
 
     async def _ask_records(
         self,
