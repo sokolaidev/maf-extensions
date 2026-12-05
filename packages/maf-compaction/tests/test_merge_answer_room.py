@@ -1,4 +1,4 @@
-"""A record merge whose required values cannot fit the answer budget is not asked."""
+"""Record merges check single-answer value budgets and divide oversized batches."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 from agent_framework import CharacterEstimatorTokenizer, Message
-from test_record_budget import _DETAIL, _record_pair, _sent_text, _strategy, _Summarizer
+from test_record_budget import _record_pair, _sent_text, _strategy, _Summarizer
 from test_record_merge_limits import _batch_size
 
 from maf_compaction import SummaryRequestLimiter
@@ -27,8 +27,6 @@ _REQUEST_TOKENS = 10_000
 #: An answer budget of 200 tokens: a pair's 16 required values, 163 tokens as one text, fit;
 #: four records' 32, at 327, do not.
 _CAP_FOR_PAIRS = 250
-#: An answer budget of 120 tokens, below even a pair's 163.
-_CAP_BELOW_A_PAIR = 150
 _PARALLEL = 3
 #: A token rate no request here comes near, so the limiter allows ``_PARALLEL`` at once.
 _LIMITER_TOKENS = 10_000_000
@@ -54,13 +52,19 @@ def _all_values(records: int) -> set[str]:
     return {value for index in range(records) for value in _values(index)}
 
 
-def _history(records: int) -> list[Message]:
+def _history(records: int, *, detailed: bool = True) -> list[Message]:
     messages = [
         Message(role="system", contents=["You are an assistant."], message_id="sys"),
         Message(role="user", contents=["Look everything up."], message_id="task"),
     ]
     for index in range(records):
-        messages += _record_pair(index, body=" ".join(_values(index)) + ". " + _DETAIL)
+        body = " ".join(
+            f"{value}. The lookup succeeded and its findings are listed above."
+            if detailed
+            else value
+            for value in _values(index)
+        )
+        messages += _record_pair(index, body=body)
     messages.append(Message(role="user", contents=["Now compare them."], message_id="last"))
     return messages
 
@@ -90,19 +94,21 @@ def _capped(
 
 
 @pytest.mark.parametrize("share", [0.001, None])
-async def test_a_batch_whose_required_values_cannot_fit_is_split_before_it_is_asked(
+async def test_a_batch_whose_values_need_several_answers_is_kept_as_one_edit(
     share: float | None,
 ) -> None:
-    """Four records fit one request, but the 32 values a merge must keep cost 327 tokens against
-    an answer budget of 200: the batch is not asked, and its halves, at 163 each, are."""
+    """The parts have separate output allowances and share the original batch's coverage test."""
     model = _Summarizer(merge=_quote_values)
     strategy = _capped(model, cap=_CAP_FOR_PAIRS, share=share)
     messages = _history(4)
 
     assert await strategy._merge_batches(messages, None, share)
 
-    assert [_batch_size(body) for body in model.merges] == [2, 2]
-    assert (strategy.record_merges_skipped, strategy.record_merges_rejected) == (1, 0)
+    assert len(model.merges) > 1
+    assert all(strategy.tokenizer.count_tokens(body) * 9 <= 200 * 10 for body in model.merges)
+    (edit,) = strategy.session_state()["record_edits"]
+    assert edit["count"] == 4 and len(edit["text"]) == len(model.merges)
+    assert (strategy.record_merges_skipped, strategy.record_merges_rejected) == (0, 0)
     assert _sent_values(messages) == _all_values(4)
 
 
@@ -127,15 +133,16 @@ async def test_a_pair_without_answer_room_is_skipped_and_counted_until_coverage_
     """A pair cannot be split, so it is only skipped; the test is made again on every attempt,
     and a lower coverage share admits it."""
     model = _Summarizer(merge=_quote_values)
-    strategy = _capped(model, cap=_CAP_BELOW_A_PAIR)
-    messages = _history(2)
+    strategy = _capped(model, cap=245)
+    strategy.tool_results.coverage_share = 1.0
+    messages = _history(2, detailed=False)
 
     with caplog.at_level(logging.INFO, logger=composed_module.logger.name):
         assert not await strategy._merge_batches(messages, None, 0.001)
 
     assert model.requests == []
     assert (strategy.record_merges_skipped, strategy.record_merges_rejected) == (1, 0)
-    assert "values_total=20 required=16 required_tokens=163 answer_tokens=120" in caplog.text
+    assert "values_total=20 required=20" in caplog.text
     assert _sent_values(messages) == _all_values(2)
 
     strategy.tool_results.coverage_share = 0.5
@@ -145,8 +152,7 @@ async def test_a_pair_without_answer_room_is_skipped_and_counted_until_coverage_
 
 
 async def test_parallel_batches_without_answer_room_are_split_rather_than_asked() -> None:
-    """Two batches of three, 245 required tokens each, would be asked side by side; each is
-    split instead and only its fitting pair is asked."""
+    """Each parallel batch of three keeps all its parts as one replacement."""
     model = _Summarizer(merge=_quote_values)
     strategy = _capped(model, cap=_CAP_FOR_PAIRS)
     strategy.record_merge_max_records = 3
@@ -158,7 +164,9 @@ async def test_parallel_batches_without_answer_room_are_split_rather_than_asked(
 
     assert await strategy._merge_batches(messages, None, 0.001)
 
-    assert sorted(_batch_size(body) for body in model.merges) == [2, 2]
+    edits = strategy.session_state()["record_edits"]
+    assert [edit["count"] for edit in edits] == [3, 3]
+    assert all(isinstance(edit["text"], list) and len(edit["text"]) > 1 for edit in edits)
     assert strategy.record_merges_rejected == 0
     assert _sent_values(messages) == _all_values(6)
 
@@ -168,7 +176,7 @@ async def test_values_are_priced_as_one_text_so_a_pair_that_fits_is_asked() -> N
     budget of 200; written as one text they cost 167 and fit, so the pair is asked."""
     model = _Summarizer(merge=_quote_values)
     strategy = _capped(model, cap=_CAP_FOR_PAIRS, tokenizer=_PerTextTokenizer())
-    messages = _history(2)
+    messages = _history(2, detailed=False)
 
     assert await strategy._merge_batches(messages, None, 0.001)
 
@@ -182,7 +190,7 @@ async def test_parallel_batches_are_checked_for_answer_room_once(
 ) -> None:
     """The parallel path's check before asking is the one the batch's merge goes by."""
     model = _Summarizer(merge=_quote_values)
-    strategy = _capped(model, cap=_CAP_FOR_PAIRS)
+    strategy = _capped(model, cap=1_000)
     strategy.record_merge_max_records = 3
     strategy.user_turns.summary_limiter = SummaryRequestLimiter(
         _LIMITER_TOKENS, max_parallel_summary_requests=_PARALLEL

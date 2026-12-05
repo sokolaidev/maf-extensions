@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from ._usersummary import UserTurnAnchoredSummarizationCompactionStrategy
 
 LINEAGE_KEY: Final[str] = "maf_compaction_record_lineage"
+RecordText = str | list[str]
 
 
 @dataclass
@@ -38,7 +39,7 @@ class RecordEdit:
 
     sources: str
     count: int
-    text: str | None
+    text: RecordText | None
     summaries: list[str]
     shed_ids: list[str]
     shed_groups: list[str]
@@ -85,7 +86,7 @@ def edits_from_state(entries: Collection[dict[str, Any]]) -> list[RecordEdit]:
             RecordEdit(
                 entry["sources"],
                 entry["count"],
-                entry["text"],
+                copy(entry["text"]),
                 list(entry["summaries"]),
                 sorted(shed_ids),
                 sorted(shed_groups),
