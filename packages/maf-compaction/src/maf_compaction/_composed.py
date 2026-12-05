@@ -102,11 +102,14 @@ from ._record_diagnostics import (
     record_merge_observer,
     tracked_merge_values,
 )
+from ._record_parts import numbered_records as _numbered_records
+from ._record_parts import record_parts
 from ._record_replay import (
     LINEAGE_KEY,
     MessageKeyCache,
     RecordEdit,
     RecordReplayIndex,
+    RecordText,
     ReplayUndo,
     ReplayView,
     edit_state,
@@ -166,7 +169,7 @@ from ._toolsummary import (
     consolidatable_record_groups,
     covered_tools,
     find_record_index,
-    identify_record,
+    merged_record_messages,
     record_anchor_position,
     record_bodies,
     reshape_payloads,
@@ -493,11 +496,23 @@ def _before_cut(text: str) -> str:
 
 
 @dataclass(frozen=True)
+class _RecordRequest:
+    key: tuple[str, int, str]
+    part_limit: int | None
+
+
+@dataclass(frozen=True)
 class _RecordAnswer:
     """Record text and the provider's output-limit verdict."""
 
-    text: str
+    text: RecordText
     incomplete: bool = False
+
+    def usable_text(self) -> RecordText:
+        # Multipart answers have already discarded the cut word of each unfinished part.
+        if self.incomplete and isinstance(self.text, str):
+            return _before_cut(self.text)
+        return self.text
 
 
 @dataclass
@@ -1361,6 +1376,11 @@ def _record_answer_tokens(max_tokens: int) -> int:
     return int(max_tokens * RECORD_ANSWER_BUDGET_SHARE)
 
 
+def _record_part_limit(max_tokens: int) -> int:
+    """Source tokens whose expected 90% answer fits the target output budget."""
+    return _record_answer_tokens(max_tokens) * 10 // 9
+
+
 def record_answer_budget(max_tokens: int) -> str:
     """Return the sentence that tells the summarizer how long its record may be.
 
@@ -1450,10 +1470,6 @@ def _same_tool_segment_ends(tools: list[frozenset[str]]) -> list[int]:
             ends[index] = end
         start = end
     return ends
-
-
-def _numbered_records(bodies: list[str]) -> str:
-    return "\n".join(f"{number}. {body}" for number, body in enumerate(bodies, start=1))
 
 
 def _record_values(bodies: list[str]) -> set[str]:
@@ -1726,8 +1742,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             before records of different tools are merged together. Default on.
         record_request_input_tokens: The tokens one record merge or rewrite request may hold,
             in place of ``summary_options["max_tokens"]``, which otherwise bounds both the
-            answer and the request. Set it for a summarizer whose merges compress, for example
-            twice the output cap. Never more than ``max_summary_input_tokens``.
+            answer and the request. A batch that is estimated to need more than one answer
+            gets a separate request per part. Never more than ``max_summary_input_tokens``.
         record_merge_max_records: Most records one merge or rewrite request may hold, at least two.
             ``None``, the default, bounds a batch by its request tokens alone. A batch of many
             small records fits the request limit yet holds more values than one answer keeps,
@@ -1962,7 +1978,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # to, whatever that list's size: the records a merge or rewrite replaced, by their
         # transcript and source count, with their replacement text; and the ids of the messages
         # its fallback shed. See ``_keep_decisions``. The user half keeps its fold decisions.
-        self._kept_records: dict[tuple[str, int | None], str] = {}
+        self._kept_records: dict[tuple[str, int | None], RecordText] = {}
         # Content caches can be reused only where current reasoning guards permit edits.
         self._reshaped: set[str] = set()
         # Merge events sent since the last summary line, by name and reason code.
@@ -2245,7 +2261,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 self._records_merged += 1
                 changed = True
             elif outcome in {"rejected", "lossy", "incomplete"}:
-                key = item.transcript, item.count, _digest(item.prompt)
+                request = await off_loop(
+                    self._record_request, messages, batch, item.transcript, _digest(item.prompt)
+                )
+                key = request.key
                 self._record_merges_rejected += 1
                 self._refused_merges.add(key)
                 if outcome in {"lossy", "incomplete"}:
@@ -2480,7 +2499,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             "user_turns": self.user_turns.session_state(),
             "merge_coverage": self._merge_coverage.snapshot(),
             "kept_records": [
-                {"transcript": transcript, "source_count": count, "text": text}
+                {"transcript": transcript, "source_count": count, "text": copy(text)}
                 for (transcript, count), text in self._kept_records.items()
             ],
             "reshaped_records": sorted(self._reshaped),
@@ -2550,7 +2569,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             }
         else:
             self._kept_records = {
-                (entry["transcript"], entry["source_count"]): entry["text"]
+                (entry["transcript"], entry["source_count"]): copy(entry["text"])
                 for entry in kept_records
             }
         self._reshaped = set(data.get("reshaped_records", []))
@@ -3952,7 +3971,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self,
         messages: list[Message],
         groups: list[dict[str, Any]],
-        text: str | None,
+        text: RecordText | None,
         *,
         keys: MessageKeyCache | None = None,
     ) -> RecordEdit | None:
@@ -4155,12 +4174,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         or (later.members and not fingerprints.intersection(later.members))
                     ):
                         continue
-                    replacement = build_record_message(later.text)
-                    identity = (LINEAGE_KEY, later.sources.split(":")[1])
-                    replacement.additional_properties[LINEAGE_KEY] = identity[1]
-                    identify_record(replacement)
-                    affected.add(identity)
-                    fingerprints.add(ReplayView([replacement]).message_key(0))
+                    for replacement in merged_record_messages(
+                        later.text, later.sources.split(":")[1]
+                    ):
+                        affected.add((LINEAGE_KEY, replacement.additional_properties[LINEAGE_KEY]))
+                        fingerprints.add(ReplayView([replacement]).message_key(0))
                 required_outputs.update(
                     identity
                     for message, _ in view.deferred
@@ -4312,10 +4330,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if not held:
             return RecordReplayIndex(held, set(), {}, {}, -1)
         known = {
-            (LINEAGE_KEY, edit.sources.split(":")[1])
-            for edit in self._record_order
-            if edit.text is not None and edit.sources.startswith("v2:")
-        } | {
             (STANDS_IN_KEY, _call_identity(message, position))
             for message in messages
             for position, content in enumerate(message.contents)
@@ -4328,12 +4342,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         )
         for index, edit in enumerate(self._record_order):
             if edit.text is not None and edit.sources.startswith("v2:"):
-                replacement = build_record_message(edit.text)
-                replacement.additional_properties[LINEAGE_KEY] = edit.sources.split(":")[1]
-                identify_record(replacement)
-                identity = replacement_identity(replacement)
-                assert identity is not None
-                merges[identity] = (index, replacement)
+                for replacement in merged_record_messages(edit.text, edit.sources.split(":")[1]):
+                    identity = (LINEAGE_KEY, replacement.additional_properties[LINEAGE_KEY])
+                    known.add(identity)
+                    merges[identity] = (index, replacement)
         return RecordReplayIndex(held, known, None, merges, last_reshape)
 
     def _index_reshape_replacements(self, base: ReplayView) -> dict[tuple[str, str], Message]:
@@ -4403,10 +4415,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     ) -> list[tuple[dict[str, Any], Message]]:
         if edit.text is None:
             return reshape_replacements(view.messages, groups)
-        replacement = build_record_message(edit.text)
-        replacement.additional_properties[LINEAGE_KEY] = edit.sources.split(":")[1]
-        identify_record(replacement)
-        return [(groups[-1], replacement)]
+        return [
+            (groups[-1], record)
+            for record in merged_record_messages(edit.text, edit.sources.split(":")[1])
+        ]
 
     @staticmethod
     def _record_replacement_positions(
@@ -4415,6 +4427,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if not view.record_replacements:
             return True
         following = {id(message): after for message, after in view.deferred}
+        # Sibling outputs share an insertion point and must also agree in relative order.
+        if len(plans) > 1:
+            order = {replacement_identity(record): index for index, (_, record) in enumerate(plans)}
+            held = [
+                order[identity]
+                for message, _ in view.deferred
+                if id(message) in view.record_replacements
+                and (identity := replacement_identity(message)) in order
+            ]
+            if held != sorted(held):
+                return False
         for group, replacement in plans:
             for message, after in view.deferred:
                 if id(message) not in view.record_replacements or (
@@ -5214,15 +5237,23 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     return changed, failed
             return changed, None
         # A batch not asked here reaches ``_merge_batch`` without an answer, to be split there.
-        overflows = [
-            await off_loop(self._merge_answer_overflow, body, len(groups))
+        requests = [
+            await off_loop(self._record_request, messages, groups, body, _digest(prompt))
             for groups, body, _ in batches
         ]
-        tasks = [
-            asyncio.create_task(self._ask(prompt=prompt, transcript=body))
-            if (body, len(groups), _digest(prompt)) not in self._refused_merges and overflow is None
+        overflows = [
+            await off_loop(self._merge_answer_overflow, body, len(groups))
+            if request.part_limit is None
             else None
-            for (groups, body, _), overflow in zip(batches, overflows, strict=True)
+            for (groups, body, _), request in zip(batches, requests, strict=True)
+        ]
+        tasks = [
+            asyncio.create_task(self._ask_records(messages, groups, prompt, body, "merge", request))
+            if request.key not in self._refused_merges and overflow is None
+            else None
+            for (groups, body, _), overflow, request in zip(
+                batches, overflows, requests, strict=True
+            )
         ]
         active = [task for task in tasks if task is not None]
         changed = False
@@ -5230,8 +5261,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         rate_limited = False
         try:
             await asyncio.gather(*active, return_exceptions=True)
-            for (original, body, depth), expected, task, overflow in zip(
-                batches, sources, tasks, overflows, strict=True
+            for (original, body, depth), expected, task, overflow, request in zip(
+                batches, sources, tasks, overflows, requests, strict=True
             ):
                 answer = None
                 if task is not None:
@@ -5265,6 +5296,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         answer=answer,
                         room_checked=True,
                         overflow=overflow,
+                        request=request,
                     )
                 except _ChainTimeSpent as error:
                     stopped = error
@@ -5292,6 +5324,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         answer: _RecordAnswer | None = None,
         room_checked: bool = False,
         overflow: _AnswerOverflow | None = None,
+        request: _RecordRequest | None = None,
     ) -> tuple[bool, _MergeStop | None]:
         """Merge a batch or its smaller halves; return progress and any reason to stop asking.
 
@@ -5307,15 +5340,23 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             # Background answers need durable sources to be applied by the foreground.
             self._merge_event("batch_skipped", reason="sources_not_durable")
             return False, None
-        key = transcript, len(groups), _digest(self.merge_prompt)
+        if request is None:
+            request = await off_loop(
+                self._record_request, messages, groups, transcript, _digest(self.merge_prompt)
+            )
+        key = request.key
         checked, overflow = overflow, None
         if key in self._refused_merges:
             self._merge_event("batch_skipped", reason="previous_refusal")
             self._record_merges_skipped += 1
-        elif answer is None and (
-            overflow := checked
-            if room_checked
-            else await off_loop(self._merge_answer_overflow, transcript, len(groups))
+        elif (
+            answer is None
+            and request.part_limit is None
+            and (
+                overflow := checked
+                if room_checked
+                else await off_loop(self._merge_answer_overflow, transcript, len(groups))
+            )
         ):
             self._merge_event("batch_skipped", reason=_SKIP_NO_ANSWER_ROOM)
             self._record_merges_skipped += 1
@@ -5334,6 +5375,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 transcript=transcript,
                 answer=answer,
                 remember_lossy=True,
+                request=request,
             )
             if outcome == "failed" or outcome == "rate_limited":
                 return False, outcome
@@ -5583,6 +5625,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     coverage.current,
                     self.record_merge_split_depth,
                     self._record_request_limit(),
+                    self._record_output_cap(),
                 ]
             )
         )
@@ -5781,7 +5824,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if not groups:
                 continue
             transcript = await off_loop(_numbered_records, bodies)
-            key = (transcript, len(groups), policy)
+            request = await off_loop(self._record_request, messages, groups, transcript, policy)
+            key = request.key
             if self._refused_rewrites.get(key, 0) >= attempt or not await off_loop(
                 self._rewrite_target_fits, bodies, attempt, prompt
             ):
@@ -5795,6 +5839,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 transcript=transcript,
                 min_gain_fraction=self.rewrite_gain_fraction,
                 operation="rewrite",
+                request=request,
             )
             if outcome == "accepted":
                 changed = True
@@ -5848,8 +5893,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         merge_phase: RecordMergePhase | None = None,
         prepared_sources: str | None = None,
         operation: RecordReduction = "merge",
+        request: _RecordRequest | None = None,
     ) -> _Consolidation:
-        """Ask for one record in place of ``groups``, and put it there if it is smaller and whole.
+        """Replace ``groups`` once every answer part is available and the batch passes its checks.
 
         A replacement must be non-empty -- a
         summarizer that answers with nothing is a failure -- fewer tokens than the records it
@@ -5894,7 +5940,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         )
         if answer is None:
             try:
-                answer = await self._ask(prompt=prompt, transcript=transcript, operation=operation)
+                if request is None:
+                    request = await off_loop(
+                        self._record_request, messages, groups, transcript, _digest(prompt)
+                    )
+                answer = await self._ask_records(
+                    messages, groups, prompt, transcript, operation, request
+                )
             except SummaryRateLimited:
                 return "rate_limited"
         if answer is None:
@@ -5915,21 +5967,29 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if merge:
                 self._merge_event("answer_discarded", phase=merge_phase, reason="external_hold")
             return "skipped"
-        text = _before_cut(answer.text) if answer.incomplete else answer.text
+        record_text = answer.usable_text()
+        parts = [record_text] if isinstance(record_text, str) else record_text
+        text = "\n".join(parts)
         bodies, total, kept, required, replaced_tokens, saved = await off_loop(
-            self._assess_answer, messages, groups, text
+            self._assess_answer, messages, groups, parts
         )
         outcome: _Consolidation = "accepted"
         reason = ""
         acceptable = (
-            bool(text)
+            bool(parts)
+            and all(parts)
             and saved > 0
             and kept >= required
             and _meets_gain_floor(saved, replaced_tokens, min_gain_fraction)
         )
-        if answer.incomplete and not acceptable:
+        if not parts:
+            outcome, reason = "incomplete", "source exceeds part budget"
+        elif answer.incomplete and not acceptable:
             # Refused for any reason, a cut-off answer is split like one that kept too little.
             outcome, reason = "incomplete", "output limit"
+        elif len(parts) > 1 and not await off_loop(self._parts_fit_requests, parts):
+            outcome = "incomplete" if answer.incomplete else "rejected"
+            reason = "record over request limit"
         elif saved <= 0:
             outcome, reason = "rejected", "no smaller"
         elif kept < required:
@@ -5952,7 +6012,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     LossyMerge(
                         cache_sources,
                         len(groups),
-                        text,
+                        record_text,
                         total,
                         kept,
                         guarded=_reasoning_prefix_guard_on(),
@@ -5997,7 +6057,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 kept,
                 required,
             )
-        edit = await off_loop(self._accept_record, messages, groups, text, transcript)
+        edit = await off_loop(self._accept_record, messages, groups, record_text, transcript)
         if merge and record_merge_observer.get() is not None:
             tracked = set(tracked_merge_values.get())
             kept_tracked = 0
@@ -6009,12 +6069,22 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 kept_tracked = len(tracked.intersection(_record_tokens(text, fold_case=False)))
             if prepared_sources is None and edit is not None:
                 prepared_sources = edit.sources
-            replacement = messages[int(groups[-1]["end_index"]) + 1]
+            insertion = int(groups[-1]["end_index"]) + 1
+            # A single output identity may certify only the tracked values in that record.
+            replacement = next(
+                (
+                    record_merge_identity(messages[insertion + index]) or ""
+                    for index, part in enumerate(parts)
+                    if len(parts) == 1
+                    or (tracked and tracked.issubset(_record_tokens(part, fold_case=False)))
+                ),
+                "",
+            )
             self._merge_event(
                 "answer_accepted",
                 phase=merge_phase,
                 records=len(groups),
-                replacement=record_merge_identity(replacement) or "",
+                replacement=replacement,
                 batch=_digest(f"{prepared_sources}:{answer.text}") if prepared_sources else "",
                 values=total,
                 kept_values=kept,
@@ -6026,7 +6096,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         return "accepted"
 
     def _assess_answer(
-        self, messages: list[Message], groups: list[dict[str, Any]], text: str
+        self, messages: list[Message], groups: list[dict[str, Any]], parts: list[str]
     ) -> tuple[list[str], int, int, int, int, int]:
         """Measure a record answer against the records it would replace, off the loop.
 
@@ -6034,8 +6104,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         sources count, and how many the answer saves.
         """
         bodies = record_bodies(messages, groups)
-        total, kept, required = self._value_coverage(bodies, text)
-        candidate = [build_record_message(text)]
+        total, kept, required = self._value_coverage(bodies, "\n".join(parts))
+        candidate = [build_record_message(part) for part in parts]
         replaced = [build_record_message(body) for body in bodies]
         annotate_token_counts(candidate, tokenizer=self.tokenizer, force_retokenize=True)
         annotate_token_counts(replaced, tokenizer=self.tokenizer, force_retokenize=True)
@@ -6050,7 +6120,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         )
 
     def _accept_record(
-        self, messages: list[Message], groups: Any, text: str, transcript: str
+        self, messages: list[Message], groups: Any, text: RecordText, transcript: str
     ) -> Any:
         """Put an accepted record in place of the records it merges, off the loop.
 
@@ -6058,12 +6128,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """
         if self._background_records is not None:
             # Only the foreground journals an edit against the authoritative history.
-            replacement = build_record_message(text)
-            replacement.additional_properties[LINEAGE_KEY] = source_lineage(messages, groups)
-            identify_record(replacement)
+            replacements = merged_record_messages(text, source_lineage(messages, groups))
             for group in groups:
                 set_excluded(messages[int(group["end_index"])], excluded=True)
-            messages.insert(int(groups[-1]["end_index"]) + 1, replacement)
+            insertion = int(groups[-1]["end_index"]) + 1
+            messages[insertion:insertion] = replacements
             self._annotate_messages(messages)
             return None
         edit = self._record_edit(messages, groups, text)
@@ -6103,8 +6172,81 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._merge_coverage.required(len(values)),
         )
 
+    def _record_request(
+        self, messages: list[Message], groups: list[dict[str, Any]], transcript: str, policy: str
+    ) -> _RecordRequest:
+        cap = self._record_output_cap()
+        part_limit = None
+        if cap is not None and self.tokenizer.count_tokens(transcript) > _record_part_limit(cap):
+            part_limit = _record_part_limit(cap)
+            # A different cap divides the same sources into different questions.
+            records = self._background_records
+            if records is not None and messages is records.messages:
+                identity = _record_identities(records, messages, groups)
+                lineages = identity[0] if identity is not None else ()
+            else:
+                lineages = tuple(source_lineage(messages, [group]) for group in groups)
+            policy = _digest(json.dumps(["parts", cap, policy, lineages]))
+        return _RecordRequest((transcript, len(groups), policy), part_limit)
+
+    def _parts_fit_requests(self, parts: list[str]) -> bool:
+        limit = self._record_request_limit()
+        return all(
+            fits_summary_input(
+                self.merge_prompt, _numbered_records([part]), tokenizer=self.tokenizer, limit=limit
+            )
+            for part in parts
+        )
+
+    async def _ask_records(
+        self,
+        messages: list[Message],
+        groups: list[dict[str, Any]],
+        prompt: str,
+        transcript: str,
+        operation: RecordReduction,
+        request: _RecordRequest,
+    ) -> _RecordAnswer | None:
+        limit = request.part_limit
+        if limit is None:
+            return await self._ask(prompt=prompt, transcript=transcript, operation=operation)
+
+        def partition() -> list[str]:
+            return record_parts(
+                record_bodies(messages, groups),
+                self.tokenizer.count_tokens,
+                limit,
+            )
+
+        transcripts = await off_loop(partition)
+        if not transcripts:
+            return _RecordAnswer([])
+        parts: list[str] = []
+        incomplete = False
+        for part in transcripts:
+            answer = await self._ask(
+                prompt=prompt,
+                transcript=part,
+                operation=operation,
+                input_limit=self._record_request_limit(),
+            )
+            if answer is None:
+                return None
+            if len(transcripts) == 1:
+                return answer
+            usable = answer.usable_text()
+            assert isinstance(usable, str)
+            parts.append(usable)
+            incomplete |= answer.incomplete
+        return _RecordAnswer(parts, incomplete)
+
     async def _ask(
-        self, *, prompt: str, transcript: str, operation: RecordReduction = "merge"
+        self,
+        *,
+        prompt: str,
+        transcript: str,
+        operation: RecordReduction = "merge",
+        input_limit: int | None = None,
     ) -> _RecordAnswer | None:
         """Return the summarizer's answer to one merge or rewrite request.
 
@@ -6119,6 +6261,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         Keyword Args:
             prompt: The system prompt.
             transcript: The numbered records.
+            input_limit: The input ceiling for a partition of the source records.
 
         Returns:
             The text, or None when the summarizer raised or said nothing.
@@ -6126,7 +6269,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         request_tokens = await off_loop(
             summary_input_tokens, prompt, transcript, tokenizer=self.tokenizer
         )
-        if request_tokens > self.user_turns.max_summary_input_tokens:
+        if request_tokens > (input_limit or self.user_turns.max_summary_input_tokens):
             logger.warning("Skipping record consolidation: summary input exceeds its token limit.")
             self._record_summary_failures += 1
             return None
