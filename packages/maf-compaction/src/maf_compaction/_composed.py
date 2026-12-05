@@ -47,6 +47,7 @@ from math import ceil, isfinite
 from time import monotonic
 from types import CodeType, ModuleType
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from uuid import uuid4
 from weakref import ReferenceType, ref
 
 from agent_framework import Message
@@ -102,7 +103,7 @@ from ._record_diagnostics import (
     record_merge_observer,
     tracked_merge_values,
 )
-from ._record_parts import numbered_records, record_parts
+from ._record_parts import PartitionPaused, PartitionSearch, numbered_records, record_parts
 from ._record_replay import (
     LINEAGE_KEY,
     MessageKeyCache,
@@ -556,6 +557,7 @@ def _view_decisions(state: dict[str, Any]) -> dict[str, Any]:
         "batch_resume",
         "pending_merges",
         "partial_answers",
+        "partition_searches",
         "refused_merges",
         "split_merges",
     )
@@ -2011,6 +2013,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._record_input_fits: dict[tuple[str, str, int], bool] = {}
         self._batch_resume: tuple[str, int, int, str, int] | None = None
         self._pending_merges: list[_PendingMerge] = []
+        self._partition_searches: dict[RecordReduction, dict[str, PartitionSearch]] = {
+            "merge": {},
+            "rewrite": {},
+        }
+        self._partition_tokenizer: tuple[TokenizerProtocol, str] | None = None
         self._partial_answers: dict[RecordReduction, dict[str, tuple[tuple[str, ...], bool]]] = {
             "merge": {},
             "rewrite": {},
@@ -2082,6 +2089,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # worker threads side by side (_offload).
         worker._merge_event_lock = threading.Lock()
         worker._partial_answers = {"merge": self._partial_answers["merge"].copy(), "rewrite": {}}
+        worker._partition_searches = {
+            "merge": self._partition_searches["merge"].copy(),
+            "rewrite": {},
+        }
         worker.tool_results = _worker_copy(self.tool_results)
         worker.tool_results.fallback = _worker_copy(self.tool_results.fallback)
         worker.user_turns = _worker_copy(self.user_turns)
@@ -2177,6 +2188,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     self._completed_merge_sweep_guarded = _reasoning_prefix_guard_on()
         except _RunFinished:
             # Closing admission is expected. Prepared answers still belong to the foreground.
+            return
+        except PartitionPaused:
             return
         except _ChainTimeSpent:
             # Ready answers remain available to the next foreground pass.
@@ -2295,6 +2308,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._batch_resume = worker._batch_resume
         self._pending_merges = list(worker._pending_merges)
         self._partial_answers["merge"] = worker._partial_answers["merge"].copy()
+        self._partition_searches["merge"] = worker._partition_searches["merge"].copy()
+        if worker.tokenizer is self.tokenizer and worker._partition_tokenizer is not None:
+            self._partition_tokenizer = worker._partition_tokenizer
 
     @property
     def strategies(self) -> tuple[_Phase, ...]:
@@ -2536,6 +2552,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 [pending.count, pending.records, pending.depth, pending.prompt, pending.limit]
                 for pending in self._pending_merges
             ],
+            "partition_searches": {
+                operation: [
+                    [key, search.start, search.candidate, [list(link) for link in search.links]]
+                    for key, search in entries.items()
+                ]
+                for operation, entries in self._partition_searches.items()
+                if entries
+            },
             "partial_answers": {
                 operation: [[key, list(parts), cut] for key, (parts, cut) in entries.items()]
                 for operation, entries in self._partial_answers.items()
@@ -2618,6 +2642,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         resume = data.get("batch_resume")
         self._batch_resume = cast(tuple[str, int, int, str, int], tuple(resume)) if resume else None
         self._pending_merges = [_PendingMerge(*entry) for entry in data.get("pending_merges", [])]
+        for operation in self._partition_searches:
+            self._partition_searches[operation] = {
+                key: PartitionSearch(start, candidate, [(a, b) for a, b in links])
+                for key, start, candidate, links in data.get("partition_searches", {}).get(
+                    operation, []
+                )
+            }
         for operation in self._partial_answers:
             self._partial_answers[operation] = {
                 key: (tuple(parts), cut)
@@ -3881,6 +3912,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 self._check_chain_deadline()
                 if self._short_of_target(messages, start):
                     changed = await self._rewrite_records(messages, start) or changed
+            except PartitionPaused:
+                changed = kept != (len(self._kept_records), self._user_summaries_merged) or changed
             except _ChainTimeSpent:
                 self._merge_event("deadline")
                 self._chain_timeouts += 1
@@ -5277,7 +5310,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         ]
         active = [task for task in tasks if task is not None]
         changed = False
-        stopped: _ChainTimeSpent | None = None
+        stopped: _ChainTimeSpent | PartitionPaused | None = None
         rate_limited = False
         try:
             await asyncio.gather(*active, return_exceptions=True)
@@ -5291,7 +5324,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     except SummaryRateLimited:
                         rate_limited = True
                         continue
-                    except _ChainTimeSpent as error:
+                    except (_ChainTimeSpent, PartitionPaused) as error:
                         stopped = error
                         continue
                     if answer is None:
@@ -5318,7 +5351,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         overflow=overflow,
                         request=request,
                     )
-                except _ChainTimeSpent as error:
+                except (_ChainTimeSpent, PartitionPaused) as error:
                     stopped = error
                     continue
                 changed = merged or changed
@@ -6230,6 +6263,40 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             fits_left = fits_right
         return fits_left
 
+    def _partition_records(
+        self, bodies: list[str], limit: int, operation: RecordReduction
+    ) -> list[str]:
+        def count(text: str) -> int:
+            self._check_chain_deadline()
+            return self.tokenizer.count_tokens(text)
+
+        if self.run_past_limit_factor is not None:
+            return record_parts(bodies, count, limit)
+        cached = self._partition_tokenizer
+        if cached is None or cached[0] is not self.tokenizer:
+            try:
+                signature = json_digest(_hook_fingerprint(self.tokenizer.count_tokens))
+            except (AttributeError, TypeError, ValueError, RecursionError):
+                signature = uuid4().hex
+            self._partition_tokenizer = (self.tokenizer, signature)
+        else:
+            signature = cached[1]
+        key = json_digest([bodies, limit, signature])
+        searches = self._partition_searches[operation]
+        prior = searches.get(key)
+        search = replace(prior, links=prior.links.copy()) if prior else PartitionSearch()
+        try:
+            return record_parts(bodies, count, limit, search=search, probes=_MAX_BATCH_PROBES)
+        finally:
+            if search.links:
+                # A completed plan can be needed again if a later request hits its deadline.
+                capacity = self._summary_parallelism()
+                with self._merge_event_lock:
+                    searches.pop(key, None)
+                    searches[key] = search
+                    while len(searches) > capacity:
+                        del searches[next(iter(searches))]
+
     async def _ask_records(
         self,
         messages: list[Message],
@@ -6245,12 +6312,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
 
         def partition() -> tuple[list[str], str | None]:
             bodies = list(dict.fromkeys(record_bodies(messages, groups)))
-            transcripts = record_parts(
-                bodies,
-                self.tokenizer.count_tokens,
-                limit,
-                search_all=self.run_past_limit_factor is None,
-            )
+            transcripts = self._partition_records(bodies, limit, operation)
             if len(transcripts) < 2 or not request.resumable:
                 return transcripts, None
             settings = self.configuration_fingerprint()
