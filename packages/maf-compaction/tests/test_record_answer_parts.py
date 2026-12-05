@@ -11,10 +11,10 @@ import pytest
 from agent_framework import ChatResponse, Message
 from test_record_budget import TOKENIZER, _history, _record_pair, _sent, _strategy, _Summarizer
 
-from maf_compaction._composed import _ChainStart, _transcript
-from maf_compaction._record_parts import record_parts
+from maf_compaction._composed import _ChainStart, _RecordAnswer, _transcript
+from maf_compaction._record_parts import numbered_records, record_parts
 from maf_compaction._record_replay import LINEAGE_KEY
-from maf_compaction._summary_input import fits_summary_input
+from maf_compaction._summary_input import fits_summary_input, summary_input_tokens
 from maf_compaction._toolsummary import consolidatable_record_groups, record_bodies
 
 pytestmark = pytest.mark.anyio
@@ -84,6 +84,47 @@ def strategy_for(model):
     strategy.record_request_input_tokens = 850
     strategy.harder_attempts = 1
     return strategy
+
+
+@pytest.mark.parametrize("short_by", [1, 0])
+async def test_multipart_answer_must_fit_a_two_record_merge_request(short_by):
+    strategy = strategy_for(CappedModel())
+    messages = history(1)
+    original = _sent(messages)
+    groups = consolidatable_record_groups(messages)
+    transcript = _transcript(messages, groups)
+    values = VALUE.findall(transcript)
+    parts = [" ".join(values[:-1]), values[-1]]
+    pair_tokens = summary_input_tokens(
+        strategy.merge_prompt, numbered_records(parts), tokenizer=TOKENIZER
+    )
+    strategy.record_request_input_tokens = pair_tokens - short_by
+    assert all(
+        fits_summary_input(
+            strategy.merge_prompt,
+            numbered_records([part]),
+            tokenizer=TOKENIZER,
+            limit=strategy.record_request_input_tokens,
+        )
+        for part in parts
+    )
+
+    outcome = await strategy._consolidate(
+        messages,
+        groups,
+        prompt=strategy.rewrite_prompt(1),
+        transcript=transcript,
+        answer=_RecordAnswer(parts),
+        operation="rewrite",
+    )
+
+    if short_by:
+        assert outcome == "rejected"
+        assert _sent(messages) == original
+        assert not strategy.session_state()["record_edits"]
+    else:
+        assert outcome == "accepted"
+        assert record_bodies(messages, consolidatable_record_groups(messages)) == parts
 
 
 async def test_twelve_thousand_tokens_merge_under_an_eight_thousand_token_output_cap():
