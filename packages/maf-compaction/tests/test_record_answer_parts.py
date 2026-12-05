@@ -14,7 +14,12 @@ from test_record_budget import TOKENIZER, _history, _record_pair, _sent, _strate
 
 from maf_compaction._composed import _ChainStart, _ChainTimeSpent, _RecordAnswer, _transcript
 from maf_compaction._preserve import set_preserved
-from maf_compaction._record_parts import numbered_records, record_parts
+from maf_compaction._record_parts import (
+    PartitionPaused,
+    PartitionSearch,
+    numbered_records,
+    record_parts,
+)
 from maf_compaction._record_replay import LINEAGE_KEY
 from maf_compaction._summary_input import fits_summary_input, summary_input_tokens
 from maf_compaction._summary_limiter import SummaryRateLimited
@@ -50,8 +55,70 @@ def test_nonmonotonic_partitions_can_reconsider_an_earlier_cut(expected, other_f
     def count(text):
         return 5 if text in fitting else 25
 
-    assert record_parts(["AA BB CC DD EE FF"], count, 10, search_all=True) == expected
-    assert record_parts(["GG HH"], count, 10, search_all=True) == []
+    assert record_parts(["AA BB CC DD EE FF"], count, 10, search=PartitionSearch()) == expected
+    assert record_parts(["GG HH"], count, 10, search=PartitionSearch()) == []
+
+
+def test_large_indivisible_value_yields_after_a_bounded_number_of_probes():
+    search = PartitionSearch()
+    calls = 0
+
+    def count(text):
+        nonlocal calls
+        calls += 1
+        return len(text) // 4
+
+    bodies = ["AA " * 2000 + "X" * 5000 + " BB" * 2000]
+    with pytest.raises(PartitionPaused):
+        record_parts(bodies, count, 1000, search=search, probes=128)
+    assert 128 <= calls < 256
+    previous = (search.start, search.candidate)
+    calls = 0
+    with pytest.raises(PartitionPaused):
+        record_parts(bodies, count, 1000, search=search, probes=128)
+    assert calls == 128
+    assert (search.start, search.candidate) != previous
+
+
+def test_partition_search_resumes_after_snapshot_and_checks_the_chain_deadline(monkeypatch):
+    from maf_compaction import _composed
+
+    class Tokenizer:
+        def count_tokens(self, text):
+            return 5 if text in {"1. AA BB CC DD", "1. EE FF"} else 25
+
+    def fresh():
+        strategy = strategy_for(CappedModel())
+        strategy.run_past_limit_factor = None
+        strategy.tokenizer = Tokenizer()
+        return strategy
+
+    monkeypatch.setattr(_composed, "_MAX_BATCH_PROBES", 1)
+    bodies = ["AA BB CC DD EE FF"]
+    strategy = fresh()
+    progress = set()
+    for _ in range(24):
+        try:
+            parts = strategy._partition_records(bodies, 10, "rewrite")
+        except PartitionPaused:
+            state = json.loads(json.dumps(strategy.session_state()))
+            assert not state["refused_rewrites"] and not state["record_edits"]
+            cursor = json.dumps(state["partition_searches"]["rewrite"])
+            assert cursor not in progress
+            progress.add(cursor)
+            strategy = fresh()
+            strategy.restore_session_state(state)
+            deadline = strategy._chain_deadline.set(0)
+            try:
+                with pytest.raises(_ChainTimeSpent):
+                    strategy._partition_records(bodies, 10, "rewrite")
+            finally:
+                strategy._chain_deadline.reset(deadline)
+        else:
+            assert progress and parts == ["1. AA BB CC DD", "1. EE FF"]
+            break
+    else:
+        pytest.fail("the bounded search did not resume")
 
 
 def history(count, value_count=72):
