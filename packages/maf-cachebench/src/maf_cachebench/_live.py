@@ -874,6 +874,8 @@ class LiveOutcome:
     summarizer_usage: tuple[SummarizerUsage, ...] = ()
     error: str | None = None
     replies: tuple[str, ...] = field(default_factory=tuple[str, ...])
+    resource_read_hook_results_shortened: int = 0
+    resource_change_hook_results_shortened: int = 0
 
     @property
     def cache_reported(self) -> bool:
@@ -1085,6 +1087,8 @@ def _strategy_notes(strategy: Any) -> tuple[str, ...]:
         ("chain_targets_reached", "CHAINTARGET"),
         ("chain_targets_missed", "CHAINSHORT"),
         ("chain_decisions_kept", "CHAINKEPT"),
+        ("resource_read_hook_results_shortened", "READHOOK"),
+        ("resource_change_hook_results_shortened", "CHANGEHOOK"),
         ("resource_results_shortened", "RESSHORT"),
         ("resource_arguments_shortened", "ARGSHORT"),
         ("resource_chars_reclaimed", "RESCHARS"),
@@ -2356,6 +2360,12 @@ async def run_live(
         record_rewrites_skipped=_count(strategy, "record_rewrites_skipped"),
         last_resort_fallbacks=_count(strategy, "last_resort_fallbacks"),
         user_passes_waited=_count(strategy, "user_passes_waited"),
+        resource_read_hook_results_shortened=_count(
+            strategy, "resource_read_hook_results_shortened"
+        ),
+        resource_change_hook_results_shortened=_count(
+            strategy, "resource_change_hook_results_shortened"
+        ),
         resource_results_shortened=_count(strategy, "resource_results_shortened"),
         resource_arguments_shortened=_count(strategy, "resource_arguments_shortened"),
         resource_chars_reclaimed=_count(strategy, "resource_chars_reclaimed"),

@@ -9,7 +9,16 @@ from functools import partial, update_wrapper
 from typing import Any
 
 import pytest
-from agent_framework import CharacterEstimatorTokenizer, ChatResponse, Content, Message
+from agent_framework import (
+    AgentSession,
+    CharacterEstimatorTokenizer,
+    ChatResponse,
+    Content,
+    FileAccessProvider,
+    InMemoryAgentFileStore,
+    Message,
+    SessionContext,
+)
 from agent_framework._compaction import (
     EXCLUDED_KEY,
     GROUP_ANNOTATION_KEY,
@@ -31,6 +40,7 @@ from maf_compaction import (
     ToolResultAnchoredSummarizationCompactionStrategy,
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     UserTurnAnchoredSummarizationCompactionStrategy,
+    maf_file_access_resources_read,
     maf_file_access_succeeded,
     set_preserved,
 )
@@ -387,6 +397,188 @@ def test_specs_are_validated() -> None:
         ResourceTool("odd", reads=("f",), content_args=("c",))
     with pytest.raises(ValueError, match="unique"):
         SupersededResourceCompactionStrategy([ResourceTool("a", reads=("f",))] * 2)
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "entries", "expected"),
+    [
+        ("file_access_grep", {"directory": "src"}, [{"file_name": "src/a"}] * 2, ("src/a",)),
+        ("file_access_ls", {"directory": "src/"}, [{"name": "a", "type": "file"}], ("src/a",)),
+        ("file_access_ls", {}, [{"name": "a", "type": "file"}], ("a",)),
+        (
+            "file_access_ls",
+            {},
+            [{"name": "a", "type": "file"}, {"name": "b", "type": "directory"}],
+            None,
+        ),
+        ("file_access_grep", {}, [{"file_name": "a"}, {"snippet": "unknown"}], None),
+        ("file_access_ls", {}, [], ()),
+        ("other", {}, [{"file_name": "a"}], None),
+    ],
+)
+def test_provider_results_require_complete_file_coverage(
+    tool: str, arguments: Any, entries: Any, expected: Any
+) -> None:
+    assert maf_file_access_resources_read(tool, arguments, json.dumps(entries)) == expected
+    assert maf_file_access_resources_read(tool, arguments, "Could not read the store.") is None
+
+
+def _batch_changed(tool: str, arguments: Any, text: str) -> set[str] | None:
+    return (
+        {path for path, status in json.loads(text).items() if status == "updated"}
+        if tool == "batch"
+        else None
+    )
+
+
+async def test_preset_tracks_files_reported_by_the_framework_provider() -> None:
+    store = InMemoryAgentFileStore()
+    name = "src/" + "sample" * 20 + ".txt"
+    await store.write(name, BODY)
+    provider = FileAccessProvider(store)
+    context = SessionContext(input_messages=[])
+    await provider.before_run(agent=None, session=AgentSession(), context=context, state={})
+    tools = {tool.name: tool for tool in context.tools}
+    messages = []
+    for tool, args in [
+        ("file_access_ls", {"directory": "src"}),
+        ("file_access_grep", {"directory": "src", "regex_pattern": "value"}),
+    ]:
+        result = await tools[tool].invoke(arguments=args)
+        messages.extend(
+            [
+                _call(tool, tool, args),
+                Message(
+                    role="tool",
+                    contents=[Content.from_function_result(call_id=tool, result=result)],
+                    message_id=tool,
+                ),
+            ]
+        )
+    messages.extend(_replace("edit", name))
+    strategy = _strategy(resources_read=maf_file_access_resources_read)
+    assert strategy.apply(messages)
+    assert all(_stale(messages, tool, by="edit") for tool in ("file_access_ls", "file_access_grep"))
+
+
+def test_read_and_change_hooks_can_each_report_an_empty_set() -> None:
+    strategy = SupersededResourceCompactionStrategy(
+        (),
+        resources_read=lambda tool, args, text: {"a"} if tool == "search" else set(),
+        resources_changed=lambda tool, args, text: {"a"} if tool == "batch" else set(),
+    )
+    messages = [*_exchange("r", "search", {}, BODY), *_exchange("w", "batch", {}, BODY)]
+    assert strategy.apply(messages) and _stale(messages, "r", by="w")
+    assert _result_of(messages, "w").result == BODY
+
+
+def test_search_survives_until_every_match_changes_and_replays_against_its_source() -> None:
+    text = json.dumps([{"file_name": name, "snippet": BODY} for name in ("a.txt", "b.txt")])
+    messages = [
+        *_exchange("s", "file_access_grep", {"regex_pattern": "value"}, text),
+        *_exchange("c", "batch", {}, '{"a.txt":"updated","b.txt":"identical"}'),
+    ]
+    strategy = _strategy(
+        resources_read=maf_file_access_resources_read, resources_changed=_batch_changed
+    )
+    assert not strategy.apply(messages)
+    messages += _replace("b", "b.txt")
+    originals = deepcopy(messages)
+    assert strategy.apply(messages) and _stale(messages, "s", by="b")
+    assert (
+        strategy.resource_read_hook_results_shortened,
+        strategy.resource_change_hook_results_shortened,
+    ) == (1, 1)
+    assert not strategy.apply(messages)
+    restored = _strategy(
+        resources_read=maf_file_access_resources_read, resources_changed=_batch_changed
+    )
+    restored.restore_session_state(strategy.session_state())
+    altered = [
+        *_exchange("s", "file_access_grep", {"regex_pattern": "value"}, text + " "),
+        *originals[2:4],
+    ]
+    assert not restored.apply(altered)
+    replay = originals[:2]
+    assert restored.apply(replay) and _stale(replay, "s", by="b")
+    assert (
+        restored.resource_read_hook_results_shortened,
+        restored.resource_change_hook_results_shortened,
+    ) == (0, 0)
+
+
+def test_a_reported_read_is_a_slice_even_for_a_whole_read_spec() -> None:
+    strategy = _strategy(
+        resources_read=lambda tool, args, text: ["a.txt"] if tool == READ else None
+    )
+    messages = [*_write("w"), *_read("r"), *_replace("c")]
+    assert strategy.apply(messages)
+    assert _stale(messages, "r", by="c")
+    assert _arguments_of(messages, "w")["content"] == BODY
+    assert not strategy.apply(messages)
+
+
+@pytest.mark.parametrize("whole", [False, True])
+def test_reported_changes_use_the_spec_and_bypass_the_call_verdict(whole: bool) -> None:
+    def succeeded(tool: str, args: Any, text: str) -> bool:
+        assert tool != "batch"
+        return maf_file_access_succeeded(tool, args, text)
+
+    strategy = SupersededResourceCompactionStrategy(
+        (*MAF_FILE_ACCESS_TOOLS, ResourceTool("batch", changes=("paths",), whole=whole)),
+        succeeded=succeeded,
+        resources_changed=_batch_changed,
+    )
+    messages = [
+        *_write("w"),
+        *_slice("a"),
+        *_slice("b", "b.txt"),
+        *_exchange(
+            "c", "batch", {"paths": ["a.txt", "b.txt"]}, '{"a.txt":"updated","b.txt":"skipped"}'
+        ),
+    ]
+    assert strategy.apply(messages)
+    assert _stale(messages, "a", by="c") and not _stale(messages, "b", by="c")
+    assert (_arguments_of(messages, "w")["content"] != BODY) == whole
+
+
+@pytest.mark.parametrize(
+    "invalid", ["text", b"bytes", {"a.txt": 1}, [1, "a.txt"], 42, None, ValueError()]
+)
+def test_invalid_result_hooks_fall_back_to_the_spec(invalid: Any) -> None:
+    def hook(tool: str, args: Any, text: str) -> Any:
+        if isinstance(invalid, Exception):
+            raise invalid
+        return invalid
+
+    messages = [*_read("r"), *_write("w")]
+    strategy = _strategy(resources_read=hook, resources_changed=hook)
+    assert strategy.apply(messages) and _stale(messages, "r", by="w")
+    assert not strategy.resource_read_hook_results_shortened
+    assert not strategy.resource_change_hook_results_shortened
+
+
+def test_an_empty_change_report_overrides_even_a_successful_declared_write() -> None:
+    def changed(tool: str, args: Any, text: str) -> tuple[()] | None:
+        assert "content" not in args
+        return () if tool == WRITE else None
+
+    messages = [*_slice("r"), *_write("w")]
+    assert not _strategy(resources_changed=changed).apply(messages)
+
+
+@pytest.mark.parametrize("setting", ["resources_read", "resources_changed"])
+def test_result_hooks_enable_the_stage_and_bind_its_configuration(setting: str) -> None:
+    def build(path: str) -> Any:
+        return lambda tool, args, text: [path]
+
+    def fingerprint(hook: Any) -> str | None:
+        return _composed(**{setting: hook}).configuration_fingerprint()
+
+    first = fingerprint(build("a"))
+    assert first is not None and first == fingerprint(build("a"))
+    assert first != fingerprint(build("b")) and first != _composed().configuration_fingerprint()
+    assert fingerprint(_ClassHoldingAClient()) is None
 
 
 @pytest.mark.parametrize(
