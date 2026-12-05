@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from bisect import bisect_left
 from collections.abc import Callable
+from dataclasses import dataclass, field
 
 from ._toolsummary import RECORD_VALUE_SEPARATORS
 
@@ -16,12 +17,62 @@ def numbered_records(bodies: list[str]) -> str:
     return "\n".join(f"{number}. {body}" for number, body in enumerate(bodies, 1))
 
 
+class PartitionPaused(Exception):
+    """The exhaustive partition search has used its probes for this pass."""
+
+
+@dataclass
+class PartitionSearch:
+    """Cursor and links from fitting word boundaries to an already reachable suffix."""
+
+    start: int = 0
+    candidate: int = 0
+    links: list[tuple[int, int]] = field(default_factory=list[tuple[int, int]])
+
+    def finish(
+        self,
+        length: int,
+        render: Callable[[int, int], str],
+        fits: Callable[[str], bool],
+        probes: int,
+    ) -> list[str]:
+        if not self.links:
+            self.links.append((length, 0))
+            self.start = length - 1
+        while self.start >= 0:
+            while self.candidate < len(self.links):
+                if probes == 0:
+                    raise PartitionPaused
+                probes -= 1
+                end = self.links[self.candidate][0]
+                if fits(render(self.start, end)):
+                    self.links.append((self.start, self.candidate))
+                    break
+                self.candidate += 1
+            self.start -= 1
+            self.candidate = 0
+        if self.links[-1][0] != 0:
+            return []
+        parts: list[str] = []
+        link = len(self.links) - 1
+        while link:
+            start, link = self.links[link]
+            parts.append(render(start, self.links[link][0]))
+        return parts
+
+
 def record_parts(
-    bodies: list[str], count: Callable[[str], int], limit: int, *, search_all: bool = False
+    bodies: list[str],
+    count: Callable[[str], int],
+    limit: int,
+    *,
+    search: PartitionSearch | None = None,
+    probes: int = 128,
 ) -> list[str]:
     """Pack consecutive record text, cutting only at whitespace or a value separator.
 
-    With ``search_all``, retry failed cuts across all boundaries for nonmonotonic tokenizers.
+    With a search cursor, retry failed cuts across all boundaries in bounded passes.
+    A paused cursor resumes at the next unmeasured candidate.
     """
     if limit <= 0:
         return []
@@ -42,7 +93,7 @@ def record_parts(
 
     parts: list[str] = []
     start = 0
-    while start < len(words):
+    while start < len(words) and not (search and search.links):
         remaining = render(start, len(words))
         size = count(remaining)
         if size <= limit:
@@ -72,19 +123,6 @@ def record_parts(
             break
         parts.append(part)
         start = end
-    if not search_all:
+    if search is None:
         return []
-
-    # A fitting cut can lead to a dead end. Each stored boundary reaches the end of the source.
-    following = {len(words): len(words)}
-    for start in reversed(range(len(words))):
-        next_cut = next((end for end in following if count(render(start, end)) <= limit), None)
-        if next_cut is not None:
-            following[start] = next_cut
-    parts = []
-    start = 0
-    while start < len(words) and start in following:
-        end = following[start]
-        parts.append(render(start, end))
-        start = end
-    return parts
+    return search.finish(len(words), render, lambda text: count(text) <= limit, probes)
