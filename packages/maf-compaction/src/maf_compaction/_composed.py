@@ -498,6 +498,7 @@ def _before_cut(text: str) -> str:
 class _RecordRequest:
     key: tuple[str, int, str]
     part_limit: int | None
+    resumable: bool = False
 
 
 @dataclass(frozen=True)
@@ -554,6 +555,7 @@ def _view_decisions(state: dict[str, Any]) -> dict[str, Any]:
         "record_input_fits",
         "batch_resume",
         "pending_merges",
+        "partial_answers",
         "refused_merges",
         "split_merges",
     )
@@ -2009,6 +2011,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._record_input_fits: dict[tuple[str, str, int], bool] = {}
         self._batch_resume: tuple[str, int, int, str, int] | None = None
         self._pending_merges: list[_PendingMerge] = []
+        self._partial_answers: dict[RecordReduction, dict[str, tuple[tuple[str, ...], bool]]] = {
+            "merge": {},
+            "rewrite": {},
+        }
         self._refused_rewrites: dict[tuple[str, int, str], int] = {}
         self._background_records: BackgroundRecords | None = None
         self._background: _RecordMergeWork | None = None
@@ -2075,6 +2081,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # Every container it can write is its own, so its steps and the foreground's run on
         # worker threads side by side (_offload).
         worker._merge_event_lock = threading.Lock()
+        worker._partial_answers = {"merge": self._partial_answers["merge"].copy(), "rewrite": {}}
         worker.tool_results = _worker_copy(self.tool_results)
         worker.tool_results.fallback = _worker_copy(self.tool_results.fallback)
         worker.user_turns = _worker_copy(self.user_turns)
@@ -2287,6 +2294,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._record_input_fits.update(worker._record_input_fits)
         self._batch_resume = worker._batch_resume
         self._pending_merges = list(worker._pending_merges)
+        self._partial_answers["merge"] = worker._partial_answers["merge"].copy()
 
     @property
     def strategies(self) -> tuple[_Phase, ...]:
@@ -2528,6 +2536,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 [pending.count, pending.records, pending.depth, pending.prompt, pending.limit]
                 for pending in self._pending_merges
             ],
+            "partial_answers": {
+                operation: [[key, list(parts), cut] for key, (parts, cut) in entries.items()]
+                for operation, entries in self._partial_answers.items()
+                if entries
+            },
             "shed_ids": sorted(self._shed_ids),
             "shed_groups": sorted(self._shed_groups),
             "refused_merges": [
@@ -2605,6 +2618,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         resume = data.get("batch_resume")
         self._batch_resume = cast(tuple[str, int, int, str, int], tuple(resume)) if resume else None
         self._pending_merges = [_PendingMerge(*entry) for entry in data.get("pending_merges", [])]
+        for operation in self._partial_answers:
+            self._partial_answers[operation] = {
+                key: (tuple(parts), cut)
+                for key, parts, cut in data.get("partial_answers", {}).get(operation, [])
+            }
         self._shed_ids = {value for value in data["shed_ids"] if durable_message_id(value)}
         self._shed_groups = set(data.get("shed_groups", []))
         # A refusal without its source count and prompt cannot suppress another request.
@@ -6179,6 +6197,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     ) -> _RecordRequest:
         cap = self._record_output_cap()
         part_limit = None
+        resumable = False
         if cap is not None and self.tokenizer.count_tokens(transcript) > _record_part_limit(cap):
             part_limit = _record_part_limit(cap)
             # A different cap divides the same sources into different questions.
@@ -6188,8 +6207,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 lineages = identity[0] if identity is not None else ()
             else:
                 lineages = tuple(source_lineage(messages, [group]) for group in groups)
+            resumable = bool(lineages) and all(lineages)
             policy = _digest(json.dumps(["parts", cap, policy, lineages]))
-        return _RecordRequest((transcript, len(groups), policy), part_limit)
+        return _RecordRequest((transcript, len(groups), policy), part_limit, resumable)
 
     def _parts_fit_requests(self, parts: list[str]) -> bool:
         limit = self._record_request_limit()
@@ -6223,33 +6243,47 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if limit is None:
             return await self._ask(prompt=prompt, transcript=transcript, operation=operation)
 
-        def partition() -> list[str]:
-            return record_parts(
-                record_bodies(messages, groups),
-                self.tokenizer.count_tokens,
-                limit,
-            )
+        def partition() -> tuple[list[str], str | None]:
+            bodies = list(dict.fromkeys(record_bodies(messages, groups)))
+            transcripts = record_parts(bodies, self.tokenizer.count_tokens, limit)
+            if len(transcripts) < 2 or not request.resumable:
+                return transcripts, None
+            settings = self.configuration_fingerprint()
+            key = json_digest([request.key, prompt, settings, transcripts]) if settings else None
+            return transcripts, key
 
-        transcripts = await off_loop(partition)
+        transcripts, key = await off_loop(partition)
         if not transcripts:
             return _RecordAnswer([])
-        parts: list[str] = []
-        incomplete = False
-        for part in transcripts:
-            answer = await self._ask(
+        input_limit = self._record_request_limit()
+        if len(transcripts) == 1:
+            return await self._ask(
                 prompt=prompt,
-                transcript=part,
+                transcript=transcripts[0],
                 operation=operation,
-                input_limit=self._record_request_limit(),
+                input_limit=input_limit,
             )
-            if answer is None:
-                return None
-            if len(transcripts) == 1:
-                return answer
-            usable = answer.usable_text()
-            assert isinstance(usable, str)
-            parts.append(usable)
-            incomplete |= answer.incomplete
+        pending = self._partial_answers[operation]
+        prefix, incomplete = pending.pop(key, ((), False)) if key is not None else ((), False)
+        parts = list(prefix)
+        try:
+            for part in transcripts[len(parts) :]:
+                answer = await self._ask(
+                    prompt=prompt, transcript=part, operation=operation, input_limit=input_limit
+                )
+                if answer is None:
+                    return None
+                usable = answer.usable_text()
+                assert isinstance(usable, str)
+                parts.append(usable)
+                incomplete |= answer.incomplete
+        except _ChainTimeSpent:
+            if key is not None and parts:
+                # A pass may pause one batch per concurrent request.
+                pending[key] = (tuple(parts), incomplete)
+                while len(pending) > self._summary_parallelism():
+                    del pending[next(iter(pending))]
+            raise
         return _RecordAnswer(parts, incomplete)
 
     async def _ask(
