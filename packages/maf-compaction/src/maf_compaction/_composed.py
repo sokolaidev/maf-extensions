@@ -6305,7 +6305,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 assert isinstance(usable, str)
                 parts.append(usable)
                 incomplete |= answer.incomplete
-        except _ChainTimeSpent:
+        except (_ChainTimeSpent, SummaryRateLimited):
             if key is not None and parts:
                 # A pass may pause one batch per concurrent request.
                 pending[key] = (tuple(parts), incomplete)

@@ -9,12 +9,15 @@ from copy import deepcopy
 
 import pytest
 from agent_framework import ChatResponse, Message
+from agent_framework._compaction import EXCLUDED_KEY
 from test_record_budget import TOKENIZER, _history, _record_pair, _sent, _strategy, _Summarizer
 
 from maf_compaction._composed import _ChainStart, _ChainTimeSpent, _RecordAnswer, _transcript
+from maf_compaction._preserve import set_preserved
 from maf_compaction._record_parts import numbered_records, record_parts
 from maf_compaction._record_replay import LINEAGE_KEY
 from maf_compaction._summary_input import fits_summary_input, summary_input_tokens
+from maf_compaction._summary_limiter import SummaryRateLimited
 from maf_compaction._toolsummary import consolidatable_record_groups, record_bodies
 
 pytestmark = pytest.mark.anyio
@@ -186,6 +189,69 @@ async def test_deadline_resumes_only_matching_multipart_work(monkeypatch, operat
     assert [value for part in parts for value in VALUE.findall(part)] == [
         f"ITEM-{index:04}-inventory" for index in range(72)
     ]
+
+
+async def test_rate_limit_retains_the_prefix_across_empty_retry_windows(monkeypatch):
+    model = CappedModel()
+    get_response = model.get_response
+    allowance = 1
+
+    async def limited(*args, **kwargs):
+        nonlocal allowance
+        if not allowance:
+            raise SummaryRateLimited
+        allowance -= 1
+        return await get_response(*args, **kwargs)
+
+    monkeypatch.setattr(model, "get_response", limited)
+    strategy = strategy_for(model)
+    strategy.chain_seconds = None
+    messages = history(1)
+    original = _sent(messages)
+    start = _ChainStart.take(messages)
+    for window in (1, 0):
+        allowance = window
+        assert not await strategy._rewrite_records(messages, start)
+        assert _sent(messages) == original
+        assert len(model.requests) == 1
+        state = json.loads(json.dumps(strategy.session_state()))
+        assert not state["record_edits"] and state["partial_answers"]["rewrite"]
+        strategy.restore_session_state(state)
+
+    allowance = 10
+    assert await strategy._rewrite_records(messages, start)
+    assert len(model.requests) == len(set(model.requests)) > 1
+    assert not strategy.session_state()["partial_answers"]
+
+
+@pytest.mark.parametrize("retained", ["ordered", "swapped", "protected"])
+async def test_flagless_multipart_replay_requires_eligible_siblings_in_order(retained):
+    strategy = strategy_for(CappedModel())
+    messages = history(1)
+    assert await strategy._rewrite_records(messages, _ChainStart.take(messages))
+    expected = _sent(messages)
+    outputs = [i for i, m in enumerate(messages) if LINEAGE_KEY in m.additional_properties]
+    first, second = outputs[:2]
+    for message in messages:
+        message.additional_properties.pop(EXCLUDED_KEY, None)
+    if retained == "swapped":
+        messages[first], messages[second] = messages[second], messages[first]
+    elif retained == "protected":
+        set_preserved(messages[second], preserved=True, reason="host")
+
+    restored = strategy_for(CappedModel())
+    restored.restore_session_state(json.loads(json.dumps(strategy.session_state())))
+    before = deepcopy([m.to_dict() for m in messages])
+    if retained == "ordered":
+        assert restored._replay_record_edits(messages)
+        assert _sent(messages) == expected
+        assert [
+            i for i, m in enumerate(messages) if LINEAGE_KEY in m.additional_properties
+        ] == outputs
+        assert not restored._replay_record_edits(messages)
+    else:
+        assert not restored._replay_record_edits(messages)
+        assert [m.to_dict() for m in messages] == before
 
 
 async def test_twelve_thousand_tokens_merge_under_an_eight_thousand_token_output_cap():
