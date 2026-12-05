@@ -102,8 +102,7 @@ from ._record_diagnostics import (
     record_merge_observer,
     tracked_merge_values,
 )
-from ._record_parts import numbered_records as _numbered_records
-from ._record_parts import record_parts
+from ._record_parts import numbered_records, record_parts
 from ._record_replay import (
     LINEAGE_KEY,
     MessageKeyCache,
@@ -1435,6 +1434,9 @@ def _responses(messages: list[Message]) -> int:
         and not _is_marker(message)
         and not _is_written_record(message)
     )
+
+
+_numbered_records = numbered_records
 
 
 def _transcript(
