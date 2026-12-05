@@ -23,7 +23,7 @@ from maf_compaction._record_parts import (
 )
 from maf_compaction._record_replay import LINEAGE_KEY
 from maf_compaction._summary_input import fits_summary_input, summary_input_tokens
-from maf_compaction._summary_limiter import SummaryRateLimited
+from maf_compaction._summary_limiter import SummaryRateLimited, SummaryRequestLimiter
 from maf_compaction._toolsummary import consolidatable_record_groups, record_bodies
 
 pytestmark = pytest.mark.anyio
@@ -105,7 +105,7 @@ def test_partition_search_resumes_after_snapshot_and_checks_the_chain_deadline(
     progress = set()
     for _ in range(24):
         try:
-            parts = strategy._partition_records(bodies, 10, "rewrite")
+            parts = strategy._partition_records(bodies, 10, "rewrite", search_capacity=1)
         except PartitionPaused:
             state = json.loads(json.dumps(strategy.session_state()))
             assert not state["refused_rewrites"] and not state["record_edits"]
@@ -117,7 +117,7 @@ def test_partition_search_resumes_after_snapshot_and_checks_the_chain_deadline(
             deadline = strategy._chain_deadline.set(0)
             try:
                 with pytest.raises(_ChainTimeSpent):
-                    strategy._partition_records(bodies, 10, "rewrite")
+                    strategy._partition_records(bodies, 10, "rewrite", search_capacity=1)
             finally:
                 strategy._chain_deadline.reset(deadline)
         else:
@@ -177,6 +177,35 @@ def strategy_for(model):
     strategy.record_request_input_tokens = 850
     strategy.harder_attempts = 1
     return strategy
+
+
+async def test_partition_search_capacity_uses_the_limiter_on_its_event_loop(monkeypatch):
+    strategy = strategy_for(CappedModel())
+    strategy.run_past_limit_factor = None
+    limiter = SummaryRequestLimiter(10_000_000, max_parallel_summary_requests=2)
+    strategy.user_turns.summary_limiter = limiter
+    loop = asyncio.get_running_loop()
+    configure = limiter.configure_request
+
+    def configure_on_loop(input_limit, options):
+        assert asyncio.get_running_loop() is loop
+        return configure(input_limit, options)
+
+    monkeypatch.setattr(limiter, "configure_request", configure_on_loop)
+    searches = strategy._partition_searches["rewrite"]
+    keys = []
+    for letter in "abc":
+        messages = _history(0)
+        messages[-1:-1] = _record_pair(0, body=letter * 8000)
+        groups = consolidatable_record_groups(messages)
+        transcript = _transcript(messages, groups)
+        request = strategy._record_request(messages, groups, transcript, "rewrite")
+        answer = await strategy._ask_records(
+            messages, groups, "rewrite", transcript, "rewrite", request
+        )
+        assert answer == _RecordAnswer([])
+        keys.append(next(reversed(searches)))
+    assert list(searches) == keys[-2:]
 
 
 @pytest.mark.parametrize("short_by", [1, 0])
