@@ -13,6 +13,7 @@ from agent_framework._compaction import EXCLUDED_KEY
 from test_record_budget import TOKENIZER, _history, _record_pair, _sent, _strategy, _Summarizer
 
 from maf_compaction._composed import _ChainStart, _ChainTimeSpent, _RecordAnswer, _transcript
+from maf_compaction._media import MediaTokenEstimator
 from maf_compaction._preserve import set_preserved
 from maf_compaction._record_parts import (
     PartitionPaused,
@@ -80,7 +81,10 @@ def test_large_indivisible_value_yields_after_a_bounded_number_of_probes():
     assert (search.start, search.candidate) != previous
 
 
-def test_partition_search_resumes_after_snapshot_and_checks_the_chain_deadline(monkeypatch):
+@pytest.mark.parametrize("media_layers", [0, 1, 2], ids=["plain", "media", "nested-media"])
+def test_partition_search_resumes_after_snapshot_and_checks_the_chain_deadline(
+    monkeypatch, media_layers
+):
     from maf_compaction import _composed
 
     class Tokenizer:
@@ -91,6 +95,8 @@ def test_partition_search_resumes_after_snapshot_and_checks_the_chain_deadline(m
         strategy = strategy_for(CappedModel())
         strategy.run_past_limit_factor = None
         strategy.tokenizer = Tokenizer()
+        for _ in range(media_layers):
+            strategy.tokenizer = MediaTokenEstimator(strategy.tokenizer)
         return strategy
 
     monkeypatch.setattr(_composed, "_MAX_BATCH_PROBES", 1)
