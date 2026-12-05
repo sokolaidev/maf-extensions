@@ -156,8 +156,10 @@ def _in_list_order(notes: list[Message], at: dict[str, int]) -> list[dict[str, A
         links = note.additional_properties[GROUP_ANNOTATION_KEY]
         parts = note_parts(note)
         recorded = [group for part in parts for group in part[SUMMARY_OF_GROUP_IDS_KEY]]
-        # Parts that no longer name the note's groups say nothing about where they stand.
-        for unit in parts if recorded == list(links[SUMMARY_OF_GROUP_IDS_KEY]) else [links]:
+        # Parts that no longer name the note's groups say nothing about where they stand. The
+        # parts keep the order the notes were joined in, which an earlier join here reordered.
+        whole = sorted(recorded) == sorted(links[SUMMARY_OF_GROUP_IDS_KEY])
+        for unit in parts if whole else [links]:
             sources: list[str] = unit[SUMMARY_OF_MESSAGE_IDS_KEY]
             position = at.get(sources[0], position) if sources else position
             units.append((position, len(units), unit))
