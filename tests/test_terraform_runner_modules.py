@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -208,6 +209,97 @@ def _versions(*versions: str) -> list[dict]:
         }
         for version in versions
     ]
+
+
+@pytest.fixture
+def run_init(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(runner, "INSTALL", tmp_path)
+    monkeypatch.setattr(runner, "BIN", tmp_path)
+    (tmp_path / "project").mkdir()
+
+    def run(engine, packages, stderr, *, code=1, remaining=runner.OUTPUT_LIMIT):
+        (tmp_path / ("terraform" if engine == "terraform" else "tofu")).write_bytes(b"fixture")
+        metadata = {
+            "engine": engine,
+            "profile": "prepared",
+            "version": "1.0.0",
+            "binary_sha256": hashlib.sha256(b"fixture").hexdigest(),
+        }
+        (tmp_path / "engine.json").write_text(json.dumps(metadata))
+        (tmp_path / "dependencies.json").write_text(json.dumps({"registry_modules": packages}))
+
+        def execute_phase(self, command, cwd):
+            if command[1] == "version":
+                return {"exit_code": 0, "stdout": '{"terraform_version":"1.0.0"}', "stderr": ""}
+            if command[1] == "init":
+                self.remaining = remaining
+                return {"exit_code": code, "stdout": "", "stderr": stderr}
+            return {"exit_code": 0, "stdout": "", "stderr": ""}
+
+        monkeypatch.setattr(runner.Supervisor, "execute_phase", execute_phase)
+        result = runner.execute(engine, ".", 10)
+        assert result["error"] is None, result
+        assert result["phases"]["init"]["exit_code"] == code
+        return result["phases"]["init"]["stderr"]
+
+    return run
+
+
+@pytest.mark.parametrize("engine", ["terraform", "opentofu"])
+def test_failed_init_reports_only_the_registry_calls_the_image_cannot_serve(engine, run_init):
+    host = runner.REGISTRY_HOSTS[engine]
+    foreign = "registry.terraform.io" if engine == "opentofu" else "example.com"
+    packages = _versions("0.6.0", "0.7.1")
+    for package in packages:
+        package["source"] = f"{host}/Azure/shared/azure"
+    calls = {
+        "recorded": {"source": "Azure/shared/azure", "version": "0.6.0"},
+        "pin": {"source": f"{host}/azure/shared/azure", "version": "0.6.4"},
+        "foreign": {"source": f"{foreign}/Azure/other/azure"},
+        "child": {"source": "./child"},
+    }
+    Path("project/main.tf.json").write_text(json.dumps({"module": calls}))
+    Path("project/child").mkdir()
+    Path("project/child/main.tf").write_text('module "absent" { source = "Azure/absent/azure" }')
+    stderr = f"host {foreign} does not\nprovide a modules service"
+    expected = [stderr]
+    if engine == "opentofu":
+        expected.append(
+            "For a baked OpenTofu module, remove the registry.terraform.io/ prefix "
+            "from the module source.\n"
+        )
+    expected.extend(
+        [
+            f'module "child.absent": {host}/Azure/absent/azure is not baked in this image.',
+            (
+                f'module "pin": no baked version of {host}/azure/shared/azure was selected '
+                'for "0.6.4". Baked versions: 0.6.0, 0.7.1.'
+            ),
+        ]
+    )
+    assert run_init(engine, packages, stderr) == "\n".join(expected)
+
+
+@pytest.mark.parametrize(
+    "code,remaining,show_hint", [(1, 200, True), (1, 8, False), (0, 200, False)]
+)
+def test_empty_catalogue_appends_whole_hints_only_after_failed_init(
+    run_init, code, remaining, show_hint
+):
+    Path("project/main.tf").write_text('module "missing" { source = "Azure/absent/azure" }')
+    stderr = "engine diagnostic"
+    actual = run_init("terraform", [], stderr, code=code, remaining=remaining)
+    hint = (
+        '\nmodule "missing": registry.terraform.io/Azure/absent/azure is not baked in this image.'
+    )
+    assert actual == stderr + (hint if show_hint else "")
+
+
+def test_empty_catalogue_preserves_init_diagnostic_for_an_unreadable_local_source(run_init):
+    calls = {"bad": {"source": "./invalid\x00path"}}
+    Path("project/main.tf.json").write_text(json.dumps({"module": calls}))
+    assert run_init("terraform", [], "invalid source") == "invalid source"
 
 
 @pytest.mark.parametrize(
