@@ -5,7 +5,7 @@ RUN --mount=type=bind,from=python-packages,target=/python-packages \
     && rm /etc/apk/keys/maf-python.rsa.pub \
     && python3 -c "import sys, ssl; assert sys.version_info[:3] == (3, 13, 18); assert ssl.HAS_PSK"
 RUN apk upgrade --no-cache && apk add --no-cache \
-    python-3.13 ca-certificates-bundle icu libssl3 libcrypto3 gmp numactl libstdc++ util-linux ncurses \
+    python-3.13 ca-certificates-bundle icu libssl3 libcrypto3 libstdc++ \
     && mkdir -p /usr/local/bin \
     && ln -s /usr/bin/python3 /usr/local/bin/python3
 COPY image.json install.py /recipe/
@@ -44,7 +44,8 @@ RUN python3 /recipe/patch_shellcheck.py \
     && ghc -XHaskell98 -O1 -threaded -rtsopts -isrc -o /usr/local/bin/maf-shell-audit /recipe/ShellAudit.hs
 
 FROM runtime AS assembled
-RUN python3 /recipe/install.py dash /tmp \
+RUN apk add --no-cache gmp numactl util-linux ncurses \
+    && python3 /recipe/install.py dash /tmp \
     && python3 /recipe/install.py psscriptanalyzer /opt/maf-shell/modules/PSScriptAnalyzer/1.25.0
 COPY --from=compiler /usr/local/bin/maf-shell-audit /usr/local/bin/maf-shell-audit
 COPY --from=compiler /usr/share/maf-shell/shellcheck-source.tar.gz /usr/share/maf-shell/
