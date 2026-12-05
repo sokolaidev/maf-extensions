@@ -249,6 +249,43 @@ async def test_multipart_answer_must_fit_a_two_record_merge_request(short_by):
         assert record_bodies(messages, consolidatable_record_groups(messages)) == parts
 
 
+@pytest.mark.parametrize("change", ["request_limit", "merge_prompt"])
+async def test_restored_multipart_refusal_retries_when_the_output_pair_fits(change):
+    messages = history(1, value_count=68)
+    sample = deepcopy(messages)
+    assert await strategy_for(CappedModel())._rewrite_records(sample, _ChainStart.take(sample))
+    parts = record_bodies(sample, consolidatable_record_groups(sample))
+    assert len(parts) == 2
+    merge_prompt = "Merge these records. " * 150
+    pair_tokens = summary_input_tokens(merge_prompt, numbered_records(parts), tokenizer=TOKENIZER)
+
+    def fresh(model):
+        strategy = strategy_for(model)
+        strategy.merge_prompt = merge_prompt
+        strategy.record_request_input_tokens = pair_tokens - 1
+        return strategy
+
+    model = CappedModel()
+    strategy = fresh(model)
+    start = _ChainStart.take(messages)
+    assert not await strategy._rewrite_records(messages, start)
+    assert len(model.requests) == 2
+    state = json.loads(json.dumps(strategy.session_state()))
+    assert state["refused_rewrites"]
+
+    model = CappedModel()
+    restored = fresh(model)
+    restored.restore_session_state(state)
+    assert not await restored._rewrite_records(messages, start)
+    assert not model.requests
+    if change == "request_limit":
+        restored.record_request_input_tokens = pair_tokens
+    else:
+        restored.merge_prompt = "Merge these records."
+    assert await restored._rewrite_records(messages, start)
+    assert record_bodies(messages, consolidatable_record_groups(messages)) == parts
+
+
 async def test_duplicate_sources_share_one_answer_and_both_replay():
     body = " ".join(f"ITEM-{index:04}-inventory" for index in range(400))
     model = _Summarizer(merge=lambda transcript: " ".join(dict.fromkeys(VALUE.findall(transcript))))

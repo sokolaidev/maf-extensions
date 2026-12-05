@@ -5885,9 +5885,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
           this pass, so the record it would revisit is one the chain already had its chance at,
           and the record simply stands at its size until it changes.
 
-        A record refused at attempt ``harder_attempts`` is therefore incompressible until it
-        or the prompt sequence changes; a merge folding new material in, or a kept rewrite,
-        gives it a new transcript and every attempt back.
+        A new transcript or rewrite prompt sequence permits every attempt again. Multipart
+        refusals also depend on the merge prompt and effective record request limit.
         """
         changed = False
         prompts = [self.rewrite_prompt(attempt) for attempt in range(1, self.harder_attempts + 1)]
@@ -6261,7 +6260,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         resumable = False
         if cap is not None and self.tokenizer.count_tokens(transcript) > _record_part_limit(cap):
             part_limit = _record_part_limit(cap)
-            # A different cap divides the same sources into different questions.
             records = self._background_records
             if records is not None and messages is records.messages:
                 identity = _record_identities(records, messages, groups)
@@ -6269,7 +6267,19 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             else:
                 lineages = tuple(source_lineage(messages, [group]) for group in groups)
             resumable = bool(lineages) and all(lineages)
-            policy = _digest(json.dumps(["parts", cap, policy, lineages]))
+            # Multipart outputs must fit a later request under the merge prompt.
+            policy = _digest(
+                json.dumps(
+                    [
+                        "parts",
+                        cap,
+                        policy,
+                        lineages,
+                        self._record_request_limit(),
+                        self.merge_prompt,
+                    ]
+                )
+            )
         return _RecordRequest((transcript, len(groups), policy), part_limit, resumable)
 
     def _parts_fit_requests(self, parts: list[str]) -> bool:
