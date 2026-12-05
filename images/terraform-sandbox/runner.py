@@ -499,14 +499,19 @@ def module_records(
                 clean = posixpath.normpath(source)
                 source = clean if clean.startswith("../") else "./" + clean
                 child = posixpath.normpath(posixpath.join(recorded, source))
-                resolved = (root / child).resolve()
-                if (
-                    len(records) < MAX_RECORDS
-                    and resolved.is_dir()
-                    and resolved.is_relative_to(project)
-                ):
-                    records.append({"Key": key, "Source": source, "Dir": child})
-                    visit(resolved, child, key, depth + 1)
+                try:
+                    resolved = (root / child).resolve()
+                    if (
+                        len(records) < MAX_RECORDS
+                        and resolved.is_dir()
+                        and resolved.is_relative_to(project)
+                    ):
+                        records.append({"Key": key, "Source": source, "Dir": child})
+                        visit(resolved, child, key, depth + 1)
+                except (OSError, ValueError):
+                    # Only the empty-catalogue scan is diagnostic-only.
+                    if packages:
+                        raise
                 continue
             match = _REGISTRY_SOURCE.fullmatch(source)
             if match is None or (match.group(1) or host).lower() != host:
@@ -738,7 +743,7 @@ def execute(
                         root, project.resolve(strict=True), packages, engine, hints=hints
                     )
                 except (OSError, ValueError):
-                    # Preserve the engine's diagnostic if a local module cannot be inspected.
+                    # Preserve the engine's diagnostic if the root cannot be inspected.
                     pass
             for hint in hints:
                 if len(hint) + 1 > supervisor.remaining:

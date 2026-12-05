@@ -296,10 +296,26 @@ def test_empty_catalogue_appends_whole_hints_only_after_failed_init(
     assert actual == stderr + (hint if show_hint else "")
 
 
-def test_empty_catalogue_preserves_init_diagnostic_for_an_unreadable_local_source(run_init):
-    calls = {"bad": {"source": "./invalid\x00path"}}
+@pytest.mark.parametrize("source", ["./invalid\x00path", "./unreadable"])
+def test_empty_catalogue_keeps_sibling_hints_after_an_unreadable_local_source(
+    run_init, monkeypatch, source
+):
+    unreadable = Path("project/unreadable").resolve()
+    unreadable.mkdir()
+    iterdir = Path.iterdir
+
+    def list_directory(path):
+        if path == unreadable:
+            raise PermissionError(path)
+        return iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", list_directory)
+    calls = {"bad": {"source": source}, "missing": {"source": "Azure/absent/azure"}}
     Path("project/main.tf.json").write_text(json.dumps({"module": calls}))
-    assert run_init("terraform", [], "invalid source") == "invalid source"
+    assert run_init("terraform", [], "invalid source") == (
+        'invalid source\nmodule "missing": registry.terraform.io/Azure/absent/azure '
+        "is not baked in this image."
+    )
 
 
 @pytest.mark.parametrize(
