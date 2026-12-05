@@ -16,10 +16,12 @@ def numbered_records(bodies: list[str]) -> str:
     return "\n".join(f"{number}. {body}" for number, body in enumerate(bodies, 1))
 
 
-def record_parts(bodies: list[str], count: Callable[[str], int], limit: int) -> list[str]:
+def record_parts(
+    bodies: list[str], count: Callable[[str], int], limit: int, *, search_all: bool = False
+) -> list[str]:
     """Pack consecutive record text, cutting only at whitespace or a value separator.
 
-    An indivisible value over the allowance leaves the batch unasked.
+    With ``search_all``, retry failed cuts across all boundaries for nonmonotonic tokenizers.
     """
     if limit <= 0:
         return []
@@ -45,7 +47,7 @@ def record_parts(bodies: list[str], count: Callable[[str], int], limit: int) -> 
         size = count(remaining)
         if size <= limit:
             parts.append(remaining)
-            break
+            return parts
         answers = (size + limit - 1) // limit
         target = (size + answers - 1) // answers
         low, high = start + 1, len(words)
@@ -57,7 +59,7 @@ def record_parts(bodies: list[str], count: Callable[[str], int], limit: int) -> 
                 high = middle
         end = low if count(render(start, low)) <= limit else low - 1
         if end == start:
-            return []
+            break
         boundary = bisect_left(record_ends, end)
         nearby = record_ends[max(0, boundary - 1) : boundary + 1]
         for whole in sorted(nearby, key=lambda index: abs(index - end)):
@@ -67,7 +69,22 @@ def record_parts(bodies: list[str], count: Callable[[str], int], limit: int) -> 
                     break
         part = render(start, end)
         if count(part) > limit:
-            return []
+            break
         parts.append(part)
+        start = end
+    if not search_all:
+        return []
+
+    # A fitting cut can lead to a dead end. Each stored boundary reaches the end of the source.
+    following = {len(words): len(words)}
+    for start in reversed(range(len(words))):
+        next_cut = next((end for end in following if count(render(start, end)) <= limit), None)
+        if next_cut is not None:
+            following[start] = next_cut
+    parts = []
+    start = 0
+    while start < len(words) and start in following:
+        end = following[start]
+        parts.append(render(start, end))
         start = end
     return parts
