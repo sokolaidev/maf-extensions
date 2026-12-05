@@ -142,6 +142,30 @@ def note_parts(note: Message) -> list[dict[str, Any]]:
     ]
 
 
+def _in_list_order(notes: list[Message], at: dict[str, int]) -> list[dict[str, Any]]:
+    """The notes' source links, each note's or each recorded part's, as their sources stand.
+
+    A note can be added inside the span a combined note stands for: narration shed without a
+    note gets one once a later message follows it. Joined in note order, its group would come
+    after groups that stand later in the list, and a view holding that note fits no history.
+    Links whose sources this list does not hold keep their place after the links before them.
+    """
+    units: list[tuple[int, int, dict[str, Any]]] = []
+    position = -1
+    for note in notes:
+        links = note.additional_properties[GROUP_ANNOTATION_KEY]
+        parts = note_parts(note)
+        recorded = [group for part in parts for group in part[SUMMARY_OF_GROUP_IDS_KEY]]
+        # Parts that no longer name the note's groups say nothing about where they stand. The
+        # parts keep the order the notes were joined in, which an earlier join here reordered.
+        whole = sorted(recorded) == sorted(links[SUMMARY_OF_GROUP_IDS_KEY])
+        for unit in parts if whole else [links]:
+            sources: list[str] = unit[SUMMARY_OF_MESSAGE_IDS_KEY]
+            position = at.get(sources[0], position) if sources else position
+            units.append((position, len(units), unit))
+    return [unit for _, _, unit in sorted(units, key=lambda item: item[:2])]
+
+
 def coalesce_shed_notes(messages: list[Message]) -> bool:
     """Replace adjacent notes in the included prompt, retaining excluded sources in history."""
     included = (i for i, m in enumerate(messages) if not m.additional_properties.get(EXCLUDED_KEY))
@@ -157,6 +181,7 @@ def coalesce_shed_notes(messages: list[Message]) -> bool:
 
     replacements: dict[int, Message] = {}
     removed: set[int] = set()
+    at: dict[str, int] | None = None
     for markers, indices in groupby(included, key=mergeable):
         if not markers:
             continue
@@ -164,14 +189,11 @@ def coalesce_shed_notes(messages: list[Message]) -> bool:
         if len(run) < 2:
             continue
         notes = [messages[i] for i in run]
+        if at is None:
+            at = {m.message_id: i for i, m in enumerate(messages) if m.message_id}
+        ordered = _in_list_order(notes, at)
         links = {
-            key: list(
-                dict.fromkeys(
-                    source
-                    for note in notes
-                    for source in note.additional_properties[GROUP_ANNOTATION_KEY][key]
-                )
-            )
+            key: list(dict.fromkeys(source for unit in ordered for source in unit[key]))
             for key in (SUMMARY_OF_GROUP_IDS_KEY, SUMMARY_OF_MESSAGE_IDS_KEY)
         }
         text = shed_note_text([note.text for note in notes], len(links[SUMMARY_OF_GROUP_IDS_KEY]))
