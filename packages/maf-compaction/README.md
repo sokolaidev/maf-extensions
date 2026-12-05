@@ -608,6 +608,7 @@ from maf_compaction import (
     MAF_FILE_ACCESS_TOOLS,
     ResourceTool,
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
+    maf_file_access_resources_read,
     maf_file_access_succeeded,
 )
 
@@ -619,10 +620,13 @@ composed = ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy(
     user_turns=user_turns,
     resource_tools=(*MAF_FILE_ACCESS_TOOLS, copy_tool),
     resource_succeeded=maf_file_access_succeeded,
+    resources_read=maf_file_access_resources_read,
 )
 ```
 
-In the composition it runs only once the prompt crosses the record trigger, before the record request, and then stays on for the conversation (the latch is kept in `session_state()`). Without a `resource_succeeded` hook nothing supersedes anything, reads included. A host whose own copy tool reports success differently passes a hook that checks both. The stage edits a message after the pass was handed it, and a persisted view still records that message as handed: the pass writes its view, a later call of the turn handed the edited message continues it, and a later turn handed the stored message restores it and puts the edit back. The view also records the form the edit left the message in, so a host that stores the edited list has its view restored too, whether its storage keeps the `maf_compaction_superseded_results` mark the stage leaves on the message or drops it; an earlier release reads a part that records such a form as malformed and rebuilds. Any other change to a handed message during a pass still leaves that pass without a view to write. The rules and their limits are in the strategies documentation of the maf-extensions repository.
+`resources_read(tool, arguments, result_text)` returns every resource whose content the result carries. A grep result stays until a later change covers each matched file. The result always counts as a slice. `resources_changed` has the same signature and returns only the resources the call actually changed, so a batch can report writes alongside skips. Return an empty collection for a known empty outcome or `None` to use the argument spec. The hooks accept the same arguments on the standalone strategy and the composition.
+
+In the composition it runs only once the prompt crosses the record trigger, before the record request, and then stays on for the conversation (the latch is kept in `session_state()`). Argument-based reads and changes require a `resource_succeeded` verdict. A host whose own copy tool reports success differently passes a hook that checks both. The stage edits a message after the pass was handed it, and a persisted view still records that message as handed: the pass writes its view, a later call of the turn handed the edited message continues it, and a later turn handed the stored message restores it and puts the edit back. The view also records the form the edit left the message in, so a host that stores the edited list has its view restored too, whether its storage keeps the `maf_compaction_superseded_results` mark the stage leaves on the message or drops it; an earlier release reads a part that records such a form as malformed and rebuilds. Any other change to a handed message during a pass still leaves that pass without a view to write. The rules and their limits are in the strategies documentation of the maf-extensions repository.
 
 ## Shortening labelled tool results
 

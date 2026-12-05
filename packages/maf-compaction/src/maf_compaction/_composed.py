@@ -139,6 +139,7 @@ from ._summary_input import (
 from ._summary_limiter import SummaryRateLimited
 from ._superseded import (
     ResourceKey,
+    ResourceResultKeys,
     ResourceSucceeded,
     ResourceTool,
     SupersededResourceCompactionStrategy,
@@ -1753,7 +1754,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             message; no message is changed. Default None: every mark holds.
         resource_tools: Tool specs for a
             :class:`~._superseded.SupersededResourceCompactionStrategy` stage. Empty, the
-            default, switches it off. On, it runs once the prompt is over the record trigger, as
+            default, switches it off unless a result hook is supplied. When enabled it runs as
             the first stage before the record request, and the prompt is measured again before
             the record phase decides. Once it has fired it stays on for the conversation, kept in
             :meth:`decision_state`, so a later summary that brings the prompt back under the
@@ -1763,7 +1764,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             begins over its sending budget under ``overflow_policy="shed"``, which is
             about to edit that prefix anyway.
         resource_key: That stage's ``resource_key`` hook.
-        resource_succeeded: That stage's ``succeeded`` hook; without it nothing supersedes.
+        resource_succeeded: That stage's ``succeeded`` hook for argument-based specs.
+        resources_read: That stage's result hook for the resource slices a result carries.
+        resources_changed: That stage's result hook for the resources a call actually changed.
 
     Raises:
         ValueError: If the two phases measure against different ceilings or with different
@@ -1811,6 +1814,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         resource_tools: Sequence[ResourceTool] = (),
         resource_key: ResourceKey | None = None,
         resource_succeeded: ResourceSucceeded | None = None,
+        resources_read: ResourceResultKeys | None = None,
+        resources_changed: ResourceResultKeys | None = None,
     ) -> None:
         """Validate the pair and store it."""
         if tool_results.max_input_tokens != user_turns.max_input_tokens:
@@ -2022,9 +2027,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # Private, so the configuration fingerprint reads it only through its own settings.
         self._superseded = (
             SupersededResourceCompactionStrategy(
-                resource_tools, resource_key=resource_key, succeeded=resource_succeeded
+                resource_tools,
+                resource_key=resource_key,
+                succeeded=resource_succeeded,
+                resources_read=resources_read,
+                resources_changed=resources_changed,
             )
-            if resource_tools
+            if resource_tools or resources_read is not None or resources_changed is not None
             else None
         )
         self._resources_latched = False
@@ -2405,6 +2414,22 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     def resource_results_shortened(self) -> int:
         """Results the superseded-resource stage replaced with a stand-in."""
         return 0 if self._superseded is None else self._superseded.resource_results_shortened
+
+    @property
+    def resource_read_hook_results_shortened(self) -> int:
+        """New result edits whose read identities came from the result hook."""
+        return (
+            0 if self._superseded is None else self._superseded.resource_read_hook_results_shortened
+        )
+
+    @property
+    def resource_change_hook_results_shortened(self) -> int:
+        """New result edits for which the change hook retired a resource."""
+        return (
+            0
+            if self._superseded is None
+            else self._superseded.resource_change_hook_results_shortened
+        )
 
     @property
     def resource_arguments_shortened(self) -> int:
@@ -3096,7 +3121,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                             for name, hook in (
                                 ("resource_key", superseded.resource_key),
                                 ("succeeded", superseded.succeeded),
+                                ("resources_read", superseded.resources_read),
+                                ("resources_changed", superseded.resources_changed),
                             )
+                            if hook is not None or name in ("resource_key", "succeeded")
                         },
                     }
                 }

@@ -70,6 +70,8 @@ pytestmark = pytest.mark.anyio
 
 TOKENIZER = CharacterEstimatorTokenizer()
 FILE_TOOLS = {
+    FileAccessProvider.GREP_TOOL_NAME,
+    "file_ensure_suffixes",
     FileAccessProvider.READ_TOOL_NAME,
     FileAccessProvider.READ_LINES_TOOL_NAME,
     FileAccessProvider.WRITE_TOOL_NAME,
@@ -118,7 +120,11 @@ def test_the_files_preset_is_deterministic_and_uses_the_file_tools() -> None:
     assert [m.to_dict() for m in _history("other")] != [m.to_dict() for m in first]
     calls = _calls(first)
     assert {name for name, _ in calls} == FILE_TOOLS
-    assert all("file_name" in arguments for _, arguments in calls)
+    assert all(
+        "file_name" in args
+        for name, args in calls
+        if name not in (FileAccessProvider.GREP_TOOL_NAME, "file_ensure_suffixes")
+    )
     assert transcript.turns[-1].reply == ()
 
 
@@ -229,6 +235,8 @@ async def test_the_standalone_row_shortens_the_preset_and_keeps_every_current_co
     assert await strategy(history)  # type: ignore[misc]
     counts = counters(strategy, None)
     assert counts["resource_results_shortened"] > 0
+    assert counts["resource_read_hook_results_shortened"] == 1
+    assert counts["resource_change_hook_results_shortened"] == 3
     assert counts["resource_arguments_shortened"] > 0
     assert counts["resource_chars_reclaimed"] > 0
     rendered = "\n".join(serialize_message(message) for message in history)
@@ -285,14 +293,13 @@ async def test_the_counts_reach_the_flags_the_record_and_the_legend() -> None:
     notes = _strategy_notes(strategy)
     results = strategy.resource_results_shortened  # type: ignore[union-attr]
     assert f"RESSHORT:{results}" in notes
+    assert "READHOOK:1" in notes and "CHANGEHOOK:3" in notes
     assert any(note.startswith("ARGSHORT:") for note in notes)
     assert any(note.startswith("RESCHARS:") for note in notes)
-    assert {"RESSHORT", "ARGSHORT", "RESCHARS"} <= set(COUNTER_LABELS.values())
-    assert all(
-        any(f"{label}:<n>" in line for line in _LEGEND)
-        for label in ("RESSHORT", "ARGSHORT", "RESCHARS")
-    )
-    assert SCHEMA_VERSION == 29
+    labels = {"RESSHORT", "ARGSHORT", "RESCHARS", "READHOOK", "CHANGEHOOK"}
+    assert labels <= set(COUNTER_LABELS.values())
+    assert all(any(f"{label}:<n>" in line for line in _LEGEND) for label in labels)
+    assert SCHEMA_VERSION == 30
 
 
 async def test_seed_records_carry_the_counts_and_older_ones_read_zero() -> None:
@@ -303,6 +310,8 @@ async def test_seed_records_carry_the_counts_and_older_ones_read_zero() -> None:
         replace(
             outcome,
             resource_results_shortened=4,
+            resource_read_hook_results_shortened=1,
+            resource_change_hook_results_shortened=3,
             resource_arguments_shortened=2,
             resource_chars_reclaimed=900,
         ),
@@ -310,6 +319,8 @@ async def test_seed_records_carry_the_counts_and_older_ones_read_zero() -> None:
         strategy="superseded_resource",
     )
     restored = SeedRecord.from_dict(record.to_dict())
+    assert restored.resource_read_hook_results_shortened == 1
+    assert restored.resource_change_hook_results_shortened == 3
     assert (
         restored.resource_results_shortened,
         restored.resource_arguments_shortened,
@@ -319,11 +330,18 @@ async def test_seed_records_carry_the_counts_and_older_ones_read_zero() -> None:
     older["schema"] = 27
     for name in (
         "resource_results_shortened",
+        "resource_read_hook_results_shortened",
+        "resource_change_hook_results_shortened",
         "resource_arguments_shortened",
         "resource_chars_reclaimed",
     ):
         del older[name]
-    assert SeedRecord.from_dict(older).resource_results_shortened == 0
+    old = SeedRecord.from_dict(older)
+    assert (
+        old.resource_results_shortened,
+        old.resource_read_hook_results_shortened,
+        old.resource_change_hook_results_shortened,
+    ) == (0, 0, 0)
 
 
 async def test_run_live_reads_the_counts_off_the_strategy(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -442,6 +460,8 @@ async def test_a_live_files_cell_edits_the_workspace_and_scores_each_file() -> N
     assert not model.arguments, "every scripted file call was made"
     assert outcome.file_facts == scenario.file_facts, "the workspace ended as the script planned"
     assert outcome.tool_calls_made == len(_PLAN)
+    assert outcome.resource_read_hook_results_shortened > 0
+    assert outcome.resource_change_hook_results_shortened > 0
     assert outcome.resource_results_shortened > 0
     assert "RESSHORT" in " ".join(outcome.strategy_notes)
     # The failed write left the third file's earlier value in place.
@@ -456,7 +476,7 @@ async def test_a_live_files_cell_edits_the_workspace_and_scores_each_file() -> N
 
 async def test_the_workspace_tools_answer_as_the_provider_does() -> None:
     workspace = FileWorkspace()
-    write, read, read_lines, replace_text, replace_lines = workspace.tools()
+    write, read, read_lines, replace_text, replace_lines, *_ = workspace.tools()
     written = write("a.txt", "current_value=A\nrest\n", True)
     assert written == "File 'a.txt' written."
     assert maf_file_access_succeeded(
@@ -501,12 +521,14 @@ def test_the_live_cli_selects_the_files_scenario_and_dry_runs_it(
     )
     printed = capsys.readouterr().out
     assert code == 0
-    assert "turns: 20  facts: 3" in printed
-    assert "scenario: files, 3 files edited in 19 file tool calls" in printed
+    assert "turns: 22  facts: 3" in printed
+    assert "scenario: files, 3 files edited in 21 file tool calls" in printed
     assert "model calls: >=" in printed
     workload = _workload_settings(_live_parser().parse_args(["x", "--scenario", "files"]))
     assert workload.scenario == Scenario.FILES
     assert workload.to_dict()["scenario"] == Scenario.FILES
+    assert workload.file_tool_calls == len(_PLAN)
+    assert workload != replace(workload, file_tool_calls=None)
     assert "scenario" not in _workload_settings(_live_parser().parse_args(["x"])).to_dict()
 
 
@@ -605,7 +627,7 @@ def test_record_merge_qualification_refuses_the_files_scenario_before_any_call(
 
 async def test_the_workspace_refuses_duplicate_and_empty_line_edits_as_the_provider_does() -> None:
     workspace = FileWorkspace()
-    write, read, _read_lines, _replace_text, replace_lines = workspace.tools()
+    write, read, _read_lines, _replace_text, replace_lines, *_ = workspace.tools()
     original = "current_value=A\nrest\n"
     write("a.txt", original, True)
     first = {"line_number": 1, "new_line": "current_value=B\n"}
