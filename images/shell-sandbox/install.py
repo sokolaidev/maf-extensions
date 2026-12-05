@@ -39,7 +39,7 @@ def install(component: str, destination: Path) -> None:
     if hashlib.sha256(archive.read_bytes()).hexdigest() != spec["sha256"]:
         raise ValueError("component digest mismatch")
     destination.mkdir(parents=True, exist_ok=True)
-    if component in {"bash", "dash"}:
+    if component in {"bash", "dash", "jq"}:
         install_apk(component, spec["version"], spec["sha256"])
     elif component == "psscriptanalyzer":
         with zipfile.ZipFile(archive) as source:

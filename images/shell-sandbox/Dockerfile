@@ -5,16 +5,32 @@ RUN --mount=type=bind,from=python-packages,target=/python-packages \
     && rm /etc/apk/keys/maf-python.rsa.pub \
     && python3 -c "import sys, ssl; assert sys.version_info[:3] == (3, 13, 18); assert ssl.HAS_PSK"
 RUN apk upgrade --no-cache && apk add --no-cache \
-    python-3.13 ca-certificates-bundle icu libssl3 libcrypto3 gmp numactl libstdc++ util-linux ncurses \
-    && mkdir -p /opt/maf-shell/modules /usr/local/bin \
+    python-3.13 ca-certificates-bundle icu libssl3 libcrypto3 libstdc++ \
+    && mkdir -p /usr/local/bin \
     && ln -s /usr/bin/python3 /usr/local/bin/python3
 COPY image.json install.py /recipe/
 RUN python3 /recipe/install.py bash /tmp \
-    && python3 /recipe/install.py dash /tmp \
     && python3 /recipe/install.py powershell /opt/powershell \
     && chmod +x /opt/powershell/pwsh \
-    && ln -s /opt/powershell/pwsh /usr/local/bin/pwsh \
-    && python3 /recipe/install.py psscriptanalyzer /opt/maf-shell/modules/PSScriptAnalyzer/1.25.0
+    && ln -s /opt/powershell/pwsh /usr/local/bin/pwsh
+
+FROM runtime AS codeact-runtime
+COPY codeact-tools.json /recipe/image.json
+RUN python3 /recipe/install.py jq /tmp
+
+FROM codeact-runtime AS codeact-rootfs
+# ACAS supplies /dev at runtime. Exclude device nodes from the imported layers.
+RUN --mount=type=bind,from=codeact-runtime,target=/source \
+    set -o pipefail && mkdir /rootfs \
+    && tar -C /source --exclude='./dev/*' --exclude='./recipe' -cf - . | tar -C /rootfs -xf -
+
+FROM scratch AS codeact-tools
+COPY --from=codeact-rootfs /rootfs/ /
+ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/sbin:/bin \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    POWERSHELL_TELEMETRY_OPTOUT=1 DOTNET_CLI_TELEMETRY_OPTOUT=1
+USER 0
+CMD ["sleep", "infinity"]
 
 FROM python:3.13-slim-trixie@sha256:d98cc29d3266e535dd9da1099688d9cb3ca4753813571e071763d17725460962 AS compiler
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -28,6 +44,9 @@ RUN python3 /recipe/patch_shellcheck.py \
     && ghc -XHaskell98 -O1 -threaded -rtsopts -isrc -o /usr/local/bin/maf-shell-audit /recipe/ShellAudit.hs
 
 FROM runtime AS assembled
+RUN apk add --no-cache gmp numactl util-linux ncurses \
+    && python3 /recipe/install.py dash /tmp \
+    && python3 /recipe/install.py psscriptanalyzer /opt/maf-shell/modules/PSScriptAnalyzer/1.25.0
 COPY --from=compiler /usr/local/bin/maf-shell-audit /usr/local/bin/maf-shell-audit
 COPY --from=compiler /usr/share/maf-shell/shellcheck-source.tar.gz /usr/share/maf-shell/
 COPY --from=compiler /build/shellcheck-0.11.0/LICENSE /usr/share/licenses/shellcheck/LICENSE

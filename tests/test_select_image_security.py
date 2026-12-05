@@ -248,7 +248,10 @@ def test_release_with_image_change_selects_that_image(repository):
         ("images/hyperlight-sandbox/Dockerfile", ["hyperlight-aks-probe"]),
         ("samples/experimental/hyperlight-aks/probe.py", ["hyperlight-aks-probe"]),
         ("packages/maf-sandbox/src/maf_sandbox/router.py", ["hyperlight-aks-probe"]),
-        ("packages/maf-sandbox-codeact/src/maf_sandbox_codeact/tool.py", ["hyperlight-aks-probe"]),
+        (
+            "packages/maf-sandbox-codeact/src/maf_sandbox_codeact/tool.py",
+            ["codeact-tools", "hyperlight-aks-probe"],
+        ),
         (
             "packages/maf-sandbox-hyperlight/src/maf_sandbox_hyperlight/worker.py",
             ["hyperlight-aks-probe"],
@@ -530,7 +533,7 @@ def test_mxc_evidence_changes_do_not_select_image_builds(repository, event):
 @pytest.mark.parametrize(
     "path,expected",
     [
-        ("images/shell-sandbox/Dockerfile", ["shell"]),
+        ("images/shell-sandbox/Dockerfile", ["codeact-tools", "shell"]),
         ("scripts/experiments/mxc_session_patch/driver.py", list(PROFILES)),
         ("scripts/experiments/mxc_session_patch/new-results.json", list(PROFILES)),
         ("scripts/experiments/mxc_session_patch/notes.md", list(PROFILES)),
@@ -578,7 +581,7 @@ def test_selection_tooling_changes_do_not_select_image_builds(repository, event,
 @pytest.mark.parametrize(
     "path,expected",
     [
-        ("images/shell-sandbox/Dockerfile", ["shell"]),
+        ("images/shell-sandbox/Dockerfile", ["codeact-tools", "shell"]),
         ("scripts/check_shell_image.py", ["shell"]),
         ("scripts/new_builder.py", list(PROFILES)),
         ("scripts/image_security_evidence.py", list(PROFILES)),

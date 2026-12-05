@@ -14,6 +14,7 @@ ROOTS = {
     "antivirus": ("maf-sandbox-antivirus", "maf-sandbox-docker"),
     "bicep": (),
     "bicep-avm": (),
+    "codeact-tools": ("maf-sandbox-codeact", "maf-sandbox-docker"),
     "graphviz": (),
     "terraform-random": (),
     "terraform-avm": (),

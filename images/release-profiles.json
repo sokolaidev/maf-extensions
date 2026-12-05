@@ -7,6 +7,7 @@
     "bicep",
     "bicep-avm",
     "bicep-docker-sbx",
+    "codeact-tools",
     "graphviz",
     "document",
     "document-export",

@@ -17,6 +17,7 @@ from uuid import uuid4
 ROOT = Path(__file__).resolve().parents[1]
 PLATFORM = "linux/amd64"
 PYTHON_PROFILES = (
+    "codeact-tools",
     "document",
     "drawio",
     "drawio-export",

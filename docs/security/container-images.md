@@ -68,6 +68,7 @@ The [antivirus 0.1.8 release](https://github.com/sokolaidev/maf-extensions/relea
 | `bicep` | Base Bicep sandbox |
 | `bicep-avm` | [Bicep with selected virtual-network and storage-account AVM modules](../../images/bicep-sandbox/AVM.md) |
 | `bicep-docker-sbx` | [Bicep and workspace utilities for Docker Sandboxes](../../images/bicep-docker-sbx/README.md) |
+| `codeact-tools` | [CodeAct with Bash, jq and PowerShell](../sandbox/kinds/codeact.md#codeact-tools-image) |
 | `graphviz` | Graphviz DOT rendering sandbox |
 | `drawio` | [Editable Draw.io authoring with Python and Graphviz](../../images/drawio-sandbox/README.md) |
 | `antivirus` | [Offline ClamAV upload scanning with host-supplied updates](../../images/antivirus-sandbox/README.md) |

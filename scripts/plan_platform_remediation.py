@@ -30,6 +30,7 @@ RUNTIME_RECIPES = {
     "document-export": "images/document-export/Dockerfile",
     "drawio": "images/drawio-sandbox/Dockerfile",
     "drawio-export": "images/drawio-export/Dockerfile",
+    "codeact-tools": "images/shell-sandbox/Dockerfile",
     "shell": "images/shell-sandbox/Dockerfile",
     "antivirus": "images/antivirus-sandbox/Dockerfile",
     **dict.fromkeys(

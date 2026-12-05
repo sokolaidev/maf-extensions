@@ -77,6 +77,20 @@ def check(
             "containersRemaining": result["containersRemaining"],
             "liveDeploymentVerified": False,
         }
+    if profile == "codeact-tools":
+        import codeact_tools_qualification
+
+        result = asyncio.run(codeact_tools_qualification.check_docker(image_id))
+        return {
+            "imageId": image_id,
+            "profile": profile,
+            "checkedAt": now(),
+            "kind": "offline-sdk-consumer",
+            "passed": True,
+            "codeactTools": result,
+            "containersRemaining": result["containersRemaining"],
+            "liveDeploymentVerified": False,
+        }
     if profile == "document-export":
         import document_export_qualification
 
