@@ -3,7 +3,7 @@ COPY image.json install.py /recipe/
 RUN python3 /recipe/install.py
 
 FROM cgr.dev/chainguard/wolfi-base:latest@sha256:94fa13e26d449f7d78dbcd02d12ea37a0da80d24fcc3e1f17b95d515dec607a7 AS runtime
-RUN apk upgrade --no-cache && apk add --no-cache ca-certificates-bundle icu libssl3 libcrypto3 libstdc++ zlib
+RUN apk upgrade --no-cache && apk add --no-cache 'openssl-4.0-libssl>=4.0.4-r0' 'openssl-4.0-libcrypto>=4.0.4-r0' ca-certificates-bundle icu libssl3 libcrypto3 libstdc++ zlib
 COPY --from=download /out/azmcp /usr/local/bin/azmcp
 COPY --from=download /out/LICENSE /usr/share/licenses/azure-mcp/LICENSE
 COPY image.json /usr/share/azure-pricing/image.json

@@ -9,7 +9,7 @@ LABEL org.opencontainers.image.title="Hyperlight AKS probe" \
       org.opencontainers.image.documentation="https://github.com/sokolaidev/maf-extensions/blob/main/images/hyperlight-sandbox/README.md"
 
 RUN apk upgrade --no-cache \
-    && apk add --no-cache python-3.13 py3.13-pip libstdc++ openssl \
+    && apk add --no-cache 'openssl-4.0-libssl>=4.0.4-r0' 'openssl-4.0-libcrypto>=4.0.4-r0' python-3.13 py3.13-pip libstdc++ openssl \
        'libbrotlicommon1>=1.2.0-r7' 'libbrotlidec1>=1.2.0-r7' 'libbrotlienc1>=1.2.0-r7' \
     && python3.13 -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"

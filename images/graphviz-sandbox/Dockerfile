@@ -1,7 +1,7 @@
 FROM cgr.dev/chainguard/wolfi-base:latest@sha256:94fa13e26d449f7d78dbcd02d12ea37a0da80d24fcc3e1f17b95d515dec607a7 AS assembled
 
 RUN apk upgrade --no-cache \
-    && apk add --no-cache graphviz ttf-dejavu bash coreutils util-linux-misc mount \
+    && apk add --no-cache 'openssl-4.0-libssl>=4.0.4-r0' 'openssl-4.0-libcrypto>=4.0.4-r0' graphviz ttf-dejavu bash coreutils util-linux-misc mount \
        'libbrotlicommon1>=1.2.0-r7' 'libbrotlidec1>=1.2.0-r7' 'libbrotlienc1>=1.2.0-r7' \
     && dot -c \
     && for tool in sh bash base64 setsid mount unshare mkdir cat rm sleep; do \
