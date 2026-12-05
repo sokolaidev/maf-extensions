@@ -5858,7 +5858,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
           and the record simply stands at its size until it changes.
 
         A new transcript or rewrite prompt sequence permits every attempt again. Multipart
-        refusals also depend on the merge prompt and effective record request limit.
+        refusals also depend on the partition search mode, merge prompt and effective request limit.
         """
         changed = False
         prompts = [self.rewrite_prompt(attempt) for attempt in range(1, self.harder_attempts + 1)]
@@ -6239,7 +6239,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             else:
                 lineages = tuple(source_lineage(messages, [group]) for group in groups)
             resumable = bool(lineages) and all(lineages)
-            # Multipart outputs must fit a later request under the merge prompt.
+            # A greedy refusal can still have an exhaustive partition.
             policy = _digest(
                 json.dumps(
                     [
@@ -6247,6 +6247,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         cap,
                         policy,
                         lineages,
+                        self.run_past_limit_factor is None,
                         self._record_request_limit(),
                         self.merge_prompt,
                     ]
