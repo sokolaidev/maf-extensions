@@ -23,12 +23,12 @@ on:
           - bicep
           - bicep-avm
           - bicep-docker-sbx
+          - codeact-tools
           - document
           - document-export
           - drawio
           - drawio-export
           - egress-proxy
-          - codeact-tools
           - graphviz
           - hyperlight-aks-probe
           - opentofu-avm
