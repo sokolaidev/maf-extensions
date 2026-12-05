@@ -33,6 +33,14 @@ Output collection uses literal paths and never requires `FILES_LIST`. The exec h
 
 The spec declares no OS family. The selected channel verifies the portable profile before execution; the host still supplies an image with the channel's launcher utilities. Selection and initial availability fallback follow [program-channel admission](../program-channels.md). Explicit `CodeactRuntime` remains host-selected and does not participate in that fallback.
 
+## CodeAct tools image
+
+Hosts that run self-contained Bash, jq or PowerShell harnesses can select the Linux/amd64 `codeact-tools` profile. Pass `ghcr.io/sokolaidev/maf-extensions/codeact-tools@sha256:<digest>` as the `image` argument to `make_codeact_tools`, using the registry digest from a completed [image release](../../security/container-image-releases.md). CodeAct also accepts any host-supplied image that meets the selected channel's Python and launcher requirements.
+
+The profile shares the shell image's verified Bash and PowerShell archives, adds a checksum-pinned jq executable, and provides `python3`, `sh` and `nohup`. It runs as UID 0 so it can write declared outputs into the root-owned directories ACAS creates. The harness works over staged files with the kind's default closed egress. The image omits Azure CLI.
+
+Docker release qualification calls `execute_code` with a staged JSON fixture, runs all three tools through Python subprocesses, and checks the declared output's bytes and container cleanup. For ACAS, [import](../../../packages/maf-sandbox-acas/scripts/import_disk_image.py) the same registry digest into the sandbox group and dispatch [CodeAct tools ACAS qualification](../../../.github/workflows/codeact-tools-acas.yml) on `main` with that full image reference. It runs the same tool call and checks that the service reports the acquired sandbox gone.
+
 ## Files and artifacts
 
 Files come from the caller's listing and are read through the session. Names and transfer limits are checked before guest execution. Each call uses its own directory, except for the explicit flat-storage runtime mode below.

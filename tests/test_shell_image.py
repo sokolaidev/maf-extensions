@@ -31,16 +31,17 @@ def test_shell_sources_select_only_the_shell_image():
     assert affected("images/shell-sandbox/README.md") == ()
 
 
-@pytest.mark.parametrize("component", ["bash", "dash"])
+@pytest.mark.parametrize("component", ["bash", "dash", "jq"])
 @pytest.mark.parametrize("valid_digest", [True, False])
-def test_interpreter_install_requires_pinned_bytes_before_offline_installation(
+def test_component_install_requires_pinned_bytes_before_offline_installation(
     monkeypatch, tmp_path, component, valid_digest
 ):
     installer = runpy.run_path(str(CONTEXT / "install.py"))
-    payload = b"pinned interpreter archive"
+    version = "1.0-r0"
+    payload = b"pinned component archive"
     recipe = {
         component: {
-            "version": IDENTITY[component],
+            "version": version,
             "url": f"https://example.invalid/{component}.apk",
             "sha256": hashlib.sha256(payload if valid_digest else b"other").hexdigest(),
         }
@@ -64,7 +65,7 @@ def test_interpreter_install_requires_pinned_bytes_before_offline_installation(
     def execute(command, *, check):
         assert check is True
         cache = Path(command[2])
-        cached = cache / f"{component}-{IDENTITY[component]}.01234567.apk"
+        cached = cache / f"{component}-{version}.01234567.apk"
         if "download" in command:
             cached.write_bytes(payload)
         if "add" in command:
@@ -77,22 +78,23 @@ def test_interpreter_install_requires_pinned_bytes_before_offline_installation(
     if valid_digest:
         installer["install"](component, tmp_path / "destination")
         assert len(commands) == 3
-        assert commands[-1][-3:] == ["--no-network", "add", f"{component}={IDENTITY[component]}"]
+        assert commands[-1][-3:] == ["--no-network", "add", f"{component}={version}"]
     else:
         with pytest.raises(ValueError, match="component digest mismatch"):
             installer["install"](component, tmp_path / "destination")
         assert commands == []
 
 
-@pytest.mark.parametrize("component", ["bash", "dash"])
+@pytest.mark.parametrize("component", ["bash", "dash", "jq"])
 @pytest.mark.parametrize("cached", [b"pinned archive", b"substituted archive", None])
 def test_apk_install_refuses_unverified_cached_bytes(monkeypatch, component, cached):
     installer = runpy.run_path(str(CONTEXT / "install.py"))
+    version = "1.0-r0"
     installed = []
 
     def apk(command, *, check):
         cache = Path(command[2])
-        archive = cache / f"{component}-{IDENTITY[component]}.01234567.apk"
+        archive = cache / f"{component}-{version}.01234567.apk"
         if "download" in command and cached is not None:
             archive.write_bytes(cached)
         if "add" in command:
@@ -102,11 +104,11 @@ def test_apk_install_refuses_unverified_cached_bytes(monkeypatch, component, cac
     monkeypatch.setattr(installer["subprocess"], "run", apk)
     digest = hashlib.sha256(b"pinned archive").hexdigest()
     if cached == b"pinned archive":
-        installer["install_apk"](component, IDENTITY[component], digest)
+        installer["install_apk"](component, version, digest)
         assert installed == [b"pinned archive"]
     else:
         with pytest.raises(ValueError, match="cached component digest mismatch"):
-            installer["install_apk"](component, IDENTITY[component], digest)
+            installer["install_apk"](component, version, digest)
         assert installed == []
 
 

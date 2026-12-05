@@ -25,6 +25,9 @@ case "$1" in
     docker build --platform linux/amd64 --build-arg BASE=maf-image-scan:base -t maf-image-scan:sbx-base images/sbx-template
     docker build --platform linux/amd64 --build-context suite=. --build-arg BASE=maf-image-scan:sbx-base -t maf-image-scan:target images/bicep-docker-sbx
     ;;
+  codeact-tools)
+    uv run --locked python scripts/build_wolfi_python.py --pull --platform linux/amd64 --target codeact-tools -t maf-image-scan:target images/shell-sandbox
+    ;;
   graphviz)
     docker build --pull --platform linux/amd64 -t maf-image-scan:target images/graphviz-sandbox
     docker run --rm --network none maf-image-scan:target sh -ec 'printf "digraph { a -> b }" | dot -Tpng -o /tmp/render.png; test -s /tmp/render.png'

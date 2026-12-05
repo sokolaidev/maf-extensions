@@ -45,6 +45,10 @@ PROFILE_GUIDES = {
         "Offline Markdown to PDF with Mermaid, passive SVG assets and embedded fonts.",
         "images/document-export/README.md",
     ),
+    "codeact-tools": (
+        "Run self-contained Bash, jq and PowerShell harnesses through CodeAct.",
+        "docs/sandbox/kinds/codeact.md#codeact-tools-image",
+    ),
     "shell": (
         "Offline Bash, sh, dash and PowerShell parsing, linting and suppression auditing.",
         "images/shell-sandbox/README.md",

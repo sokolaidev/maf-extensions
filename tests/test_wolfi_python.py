@@ -23,7 +23,8 @@ def test_shared_python_inputs_are_retained_and_select_every_consumer(name):
     path = "images/wolfi-python/" + name
     assert ROOT / path in build_inputs(ROOT)
     assert set(affected(path)) == set(PYTHON_PROFILES)
-    assert len(PYTHON_PROFILES) == 9
+    assert len(PYTHON_PROFILES) == 10
+    assert "codeact-tools" in affected(path)
     assert "document-export" not in affected(path)
     assert "bicep-docker-sbx" not in affected(path)
     assert "graphviz" not in affected(path)
