@@ -73,6 +73,7 @@
   ],
   "registry_modules": [],
   "catalog": {
+    "terraform_catalog": "dependencies.terraform-avm.json",
     "namespace": "Azure",
     "prefixes": [
       "avm-res-",
@@ -101,44 +102,44 @@
         "reason": "the azapi-replicator family is outside this profile's supported catalog"
       },
       {
-        "source": "registry.opentofu.org/azure/avm-res-avs-privatecloud/azurerm",
-        "version": "0.13.0",
-        "reason": "OpenTofu 1.13.1 cannot initialize this release, which requires >= 1.15.0"
-      },
-      {
         "source": "registry.opentofu.org/azure/avm-res-compute-virtualmachine/azurerm",
         "version": "0.22.1",
-        "reason": "OpenTofu 1.13.1 cannot initialize this release, which requires >= 1.16, < 2.0"
+        "reason": "the upstream module declares a Terraform version requirement outside the OpenTofu 1.13 profile: >= 1.16, < 2.0"
       },
       {
         "source": "registry.opentofu.org/azure/avm-res-compute-virtualmachine/azurerm",
         "version": "0.22.0",
-        "reason": "OpenTofu 1.13.1 cannot initialize this release, which requires >= 1.16, < 2.0"
+        "reason": "the upstream module declares a Terraform version requirement outside the OpenTofu 1.13 profile: >= 1.16, < 2.0"
+      },
+      {
+        "source": "registry.opentofu.org/azure/avm-res-network-loadbalancer/azurerm",
+        "version": "0.6.1",
+        "reason": "the upstream module declares a Terraform version requirement outside the OpenTofu 1.13 profile: >= 1.16, < 2.0"
       },
       {
         "source": "registry.opentofu.org/azure/avm-res-network-loadbalancer/azurerm",
         "version": "0.6.0",
-        "reason": "OpenTofu 1.13.1 cannot initialize this release, which requires >= 1.16, < 2.0"
+        "reason": "the upstream module declares a Terraform version requirement outside the OpenTofu 1.13 profile: >= 1.16, < 2.0"
       },
       {
         "source": "registry.opentofu.org/azure/avm-res-network-privateendpoint/azurerm",
         "version": "0.3.1",
-        "reason": "OpenTofu 1.13.1 cannot initialize this release, which requires >= 1.16, < 2.0"
+        "reason": "the upstream module declares a Terraform version requirement outside the OpenTofu 1.13 profile: >= 1.16, < 2.0"
       },
       {
         "source": "registry.opentofu.org/azure/avm-res-network-privateendpoint/azurerm",
         "version": "0.3.0",
-        "reason": "OpenTofu 1.13.1 cannot initialize this release, which requires >= 1.16, < 2.0"
+        "reason": "the upstream module declares a Terraform version requirement outside the OpenTofu 1.13 profile: >= 1.16, < 2.0"
       },
       {
         "source": "registry.opentofu.org/azure/avm-res-operationalinsights-workspace/azurerm",
         "version": "0.7.0",
-        "reason": "OpenTofu 1.13.1 cannot initialize this release, which requires >= 1.16, < 2.0"
+        "reason": "the upstream module declares a Terraform version requirement outside the OpenTofu 1.13 profile: >= 1.16, < 2.0"
       },
       {
         "source": "registry.opentofu.org/azure/avm-res-operationalinsights-workspace/azurerm",
         "version": "0.6.0",
-        "reason": "OpenTofu 1.13.1 cannot initialize this release, which requires >= 1.16, < 2.0"
+        "reason": "the upstream module declares a Terraform version requirement outside the OpenTofu 1.13 profile: >= 1.16, < 2.0"
       }
     ]
   }

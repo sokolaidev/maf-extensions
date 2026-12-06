@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.27.1](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.27.0...maf-compaction-v0.27.1) (2026-12-06)
+
+
+### Documentation
+
+* **compaction:** guide readers from trimming a tool result to restoring a session ([#3209](https://github.com/sokolaidev/maf-extensions/issues/3209)) ([43503e6](https://github.com/sokolaidev/maf-extensions/commit/43503e6a10a4197cdc667b92ada731b514959690))
+
+## [0.27.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.26.1...maf-compaction-v0.27.0) (2026-12-06)
+
+
+### Features
+
+* **compaction:** split oversized record merges and rewrites across answers ([#3189](https://github.com/sokolaidev/maf-extensions/issues/3189)) ([8fd944d](https://github.com/sokolaidev/maf-extensions/commit/8fd944dc2073de0f0f730d8db0e3695a577d0d07))
+* shorten stale tool results using the resources a search or batch edit reports ([#3202](https://github.com/sokolaidev/maf-extensions/issues/3202)) ([f02ae2c](https://github.com/sokolaidev/maf-extensions/commit/f02ae2c27646aba86011072b1d9c83e0efb82da8))
+
+
+### Fixes
+
+* **compaction:** discard stale stored views after a mid-turn rebuild ([#3203](https://github.com/sokolaidev/maf-extensions/issues/3203)) ([3c8c081](https://github.com/sokolaidev/maf-extensions/commit/3c8c081bc11bb78c5e3fdf5bf100f02cbdaa15cd))
+
 ## [0.26.1](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.26.0...maf-compaction-v0.26.1) (2026-12-05)
 
 

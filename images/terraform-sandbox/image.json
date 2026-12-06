@@ -24,13 +24,13 @@
     },
     "opentofu": {
       "image": "maf-opentofu",
-      "version": "1.13.1",
+      "version": "1.13.11",
       "executable": "tofu",
-      "url": "https://github.com/opentofu/opentofu/releases/download/v1.13.1/tofu_1.13.1_linux_amd64.zip",
-      "sha256": "8ccbc6f8ee21d2827715f3c6e08a9b3e0209b1e62057c05067ef117e047c1a80",
+      "url": "https://github.com/opentofu/opentofu/releases/download/v1.13.11/tofu_1.13.1_linux_amd64.zip",
+      "sha256": "3bbd03884e96daa05e11c94ae3d785ba4506d945993c636868eb9b847e3298ba",
       "source_build": {
         "repository": "https://github.com/opentofu/opentofu.git",
-        "revision": "233700b795b6d2372f1c56ed57a4abaec9d36475",
+        "revision": "6658f545663281227105d6de888dacedc2010bd2",
         "modules": {
           "github.com/go-jose/go-jose/v4": "v4.1.6",
           "google.golang.org/grpc": "v1.83.2",

@@ -18,6 +18,7 @@ from typing import Any
 
 OUTPUT_LIMIT = 128 * 1024
 INSTALL = Path("/opt/maf-terraform")
+BIN = Path("/usr/local/bin")
 REGISTRY_HOSTS = {"terraform": "registry.terraform.io", "opentofu": "registry.opentofu.org"}
 MAX_RECORDS = 1024
 _LABEL = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
@@ -456,22 +457,40 @@ def _newest_admitted(
     )
 
 
-def module_records(
-    root: Path, project: Path, packages: list[dict[str, Any]], engine: str = "terraform"
-) -> list[dict[str, str]]:
-    """Record baked registry packages for the authored calls whose source they match.
+def _unbaked_hint(
+    key: str, address: str, candidates: list[dict[str, Any]], constraint: str | None
+) -> str:
+    if not candidates:
+        hint = f'module "{key}": {address} is not baked in this image.'
+        return hint + (f" Requested version: {json.dumps(constraint)}." if constraint else "")
+    if not constraint:
+        return ""
+    versions = ", ".join(item["version"] for item in candidates)
+    return (
+        f'module "{key}": no baked version of {address} was selected for {json.dumps(constraint)}. '
+        f"Baked versions: {versions}."
+    )
 
-    Terraform still compares each record's source and version with the configuration and
-    falls back to the disabled registry on any mismatch, so a missed call stays incomplete.
-    """
+
+def module_records(
+    root: Path,
+    project: Path,
+    packages: list[dict[str, Any]],
+    engine: str = "terraform",
+    *,
+    hints: list[str] | None = None,
+) -> list[dict[str, str]]:
+    """Record baked packages and optionally collect diagnostics for offline registry misses."""
     host = REGISTRY_HOSTS[engine]
     catalog: dict[str, list[dict[str, Any]]] = {}
     for package in packages:
         catalog.setdefault(package["source"].casefold(), []).append(package)
     names = {package["name"] for package in packages}
     records = [{"Key": "", "Source": "", "Dir": "."}]
+    hint_budget = OUTPUT_LIMIT
 
     def visit(directory: Path, recorded: str, prefix: str, depth: int) -> None:
+        nonlocal hint_budget
         for label, arguments in sorted(directory_module_calls(directory, engine).items()):
             source = arguments.get("source")
             if source is None or not _LABEL.fullmatch(label) or depth > 32:
@@ -481,14 +500,19 @@ def module_records(
                 clean = posixpath.normpath(source)
                 source = clean if clean.startswith("../") else "./" + clean
                 child = posixpath.normpath(posixpath.join(recorded, source))
-                resolved = (root / child).resolve()
-                if (
-                    len(records) < MAX_RECORDS
-                    and resolved.is_dir()
-                    and resolved.is_relative_to(project)
-                ):
-                    records.append({"Key": key, "Source": source, "Dir": child})
-                    visit(resolved, child, key, depth + 1)
+                try:
+                    resolved = (root / child).resolve()
+                    if (
+                        len(records) < MAX_RECORDS
+                        and resolved.is_dir()
+                        and resolved.is_relative_to(project)
+                    ):
+                        records.append({"Key": key, "Source": source, "Dir": child})
+                        visit(resolved, child, key, depth + 1)
+                except (OSError, ValueError):
+                    # Only the empty-catalogue scan is diagnostic-only.
+                    if packages:
+                        raise
                 continue
             match = _REGISTRY_SOURCE.fullmatch(source)
             if match is None or (match.group(1) or host).lower() != host:
@@ -497,9 +521,17 @@ def module_records(
             if subdir is not None and any(part in (".", "..") for part in subdir.split("/")):
                 continue
             address = f"{host}/{match.group(2)}"
-            package = _newest_admitted(catalog.get(address.casefold(), []), arguments)
-            inventory = None if package is None else package["inventories"].get(subdir or ".")
-            if package is None or inventory is None or len(records) + len(inventory) >= MAX_RECORDS:
+            candidates = catalog.get(address.casefold(), [])
+            package = _newest_admitted(candidates, arguments)
+            if package is None:
+                if hints is not None and hint_budget:
+                    hint = _unbaked_hint(key, address, candidates, arguments.get("version"))
+                    if hint and len(hint) + 1 <= hint_budget:
+                        hints.append(hint)
+                        hint_budget -= len(hint) + 1
+                continue
+            inventory = package["inventories"].get(subdir or ".")
+            if inventory is None or len(records) + len(inventory) >= MAX_RECORDS:
                 continue
             base = INSTALL.as_posix() + "/registry"
             records.append(
@@ -646,7 +678,7 @@ def execute(
         if metadata["engine"] != engine:
             raise ValueError("wrong image engine")
         result["version"] = metadata["version"]
-        binary = Path("/usr/local/bin") / ("terraform" if engine == "terraform" else "tofu")
+        binary = BIN / ("terraform" if engine == "terraform" else "tofu")
         with binary.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != metadata["binary_sha256"]:
                 raise ValueError("engine digest mismatch")
@@ -676,10 +708,13 @@ def execute(
         receipt = INSTALL / "dependencies.json"
         dependencies = json.loads(receipt.read_text()) if receipt.is_file() else {}
         packages = dependencies.get("registry_modules", [])
+        hints: list[str] = []
         if packages:
             modules = private / "data" / "modules"
             modules.mkdir()
-            records = module_records(root, project.resolve(strict=True), packages, engine)
+            records = module_records(
+                root, project.resolve(strict=True), packages, engine, hints=hints
+            )
             (modules / "modules.json").write_text(json.dumps({"Modules": records}))
         lock = root / ".terraform.lock.hcl"
         original_lock = lock.read_bytes() if lock.is_file() else None
@@ -688,18 +723,34 @@ def execute(
             init.append("-lockfile=readonly")
         phases = result["phases"]
         begin_phase("init")
-        phases["init"] = supervisor.execute_phase(init, root)
-        if (
-            engine == "opentofu"
-            and packages
-            and phases["init"]["exit_code"] != 0
-            and "registry.terraform.io does not provide a modules service"
-            in " ".join(phases["init"]["stderr"].split())
-        ):
-            phases["init"]["stderr"] += (
-                "\nFor a baked OpenTofu module, remove the registry.terraform.io/ prefix "
-                "from the module source.\n"
-            )
+        init_result = supervisor.execute_phase(init, root)
+        phases["init"] = init_result
+        if init_result["exit_code"] != 0:
+            if (
+                engine == "opentofu"
+                and packages
+                and "registry.terraform.io does not provide a modules service"
+                in " ".join(init_result["stderr"].split())
+            ):
+                prefix_hint = (
+                    "\nFor a baked OpenTofu module, remove the registry.terraform.io/ prefix "
+                    "from the module source.\n"
+                )
+                init_result["stderr"] += prefix_hint
+                supervisor.remaining -= len(prefix_hint)
+            if not packages:
+                try:
+                    module_records(
+                        root, project.resolve(strict=True), packages, engine, hints=hints
+                    )
+                except (OSError, ValueError):
+                    # Preserve the engine's diagnostic if the root cannot be inspected.
+                    pass
+            for hint in hints:
+                if len(hint) + 1 > supervisor.remaining:
+                    break
+                init_result["stderr"] += "\n" + hint
+                supervisor.remaining -= len(hint) + 1
         begin_phase("providers")
         if original_lock is not None and lock.read_bytes() != original_lock:
             raise ValueError("supplied lock changed")

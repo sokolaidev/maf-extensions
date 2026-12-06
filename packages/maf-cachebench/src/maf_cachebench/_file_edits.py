@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from fnmatch import fnmatchcase
 from typing import Any, Final, NotRequired, TypedDict, cast
 
 from agent_framework import (
@@ -35,6 +36,7 @@ __all__ = [
     "FILES_SCOPE",
     "FILE_EDITS_PRESET",
     "FILE_FACT_KIND",
+    "FILE_TOOL_CALLS",
     "FileEditScenario",
     "FileEditScore",
     "FileFact",
@@ -46,6 +48,7 @@ __all__ = [
     "build_live_file_scenario",
     "file_question",
     "score_file_answer",
+    "file_resources_changed",
 ]
 
 
@@ -72,6 +75,21 @@ _NOT_EDITED: Final[str] = (
     "Could not edit file '{name}': a line number or expected line did not match."
 )
 _FILES: Final[tuple[str, ...]] = ("service/config.yaml", "notes/plan.md", "src/limits.py")
+_BATCH_TOOL: Final[str] = "file_ensure_suffixes"
+
+
+def file_resources_changed(
+    tool: str, arguments: Mapping[str, Any], result_text: str
+) -> tuple[str, ...] | None:
+    """Return only the files updated by the benchmark's batch tool."""
+    if tool != _BATCH_TOOL:
+        return None
+    outcomes = json.loads(result_text)
+    if not isinstance(outcomes, dict):
+        return None
+    return tuple(
+        name for name, status in cast(dict[str, Any], outcomes).items() if status == "updated"
+    )
 
 
 class _Argument(StrEnum):
@@ -202,6 +220,8 @@ class _Op(StrEnum):
     SLICE = "slice"
     REPLACE = "replace"
     REPLACE_LINE = "replace_line"
+    SEARCH = "search"
+    BATCH = "batch"
 
 
 #: The script: (operation, file index, version). An edit's version is the one it writes, from
@@ -212,6 +232,8 @@ _PLAN: Final[tuple[tuple[_Op, int, int], ...]] = (
     (_Op.WRITE, 2, 0),
     (_Op.READ, 0, 0),
     (_Op.READ, 1, 0),
+    (_Op.SEARCH, 0, 0),
+    (_Op.BATCH, 0, 0),
     (_Op.REPLACE, 0, 1),
     (_Op.READ, 2, 0),
     (_Op.SLICE, 0, 1),
@@ -227,8 +249,11 @@ _PLAN: Final[tuple[tuple[_Op, int, int], ...]] = (
     (_Op.SLICE, 2, 1),
     (_Op.READ, 0, 2),
 )
+FILE_TOOL_CALLS: Final[int] = len(_PLAN)
 _VERSIONS: Final[int] = 3
 _FUNCTIONS: Final[dict[_Op, str]] = {
+    _Op.SEARCH: FileAccessProvider.GREP_TOOL_NAME,
+    _Op.BATCH: _BATCH_TOOL,
     _Op.WRITE: FileAccessProvider.WRITE_TOOL_NAME,
     _Op.FAILED_WRITE: FileAccessProvider.WRITE_TOOL_NAME,
     _Op.READ: FileAccessProvider.READ_TOOL_NAME,
@@ -289,6 +314,10 @@ def _system(salt: str, system_tokens: int) -> Message:
 def _arguments(planted: _Planted, op: _Op, index: int, version: int) -> dict[str, Any]:
     file_name = _FILES[index]
     values = planted.values[index]
+    if op is _Op.SEARCH:
+        return {"regex_pattern": _VALUE_KEY}
+    if op is _Op.BATCH:
+        return {"suffixes": {_FILES[0]: "# reviewed\n", _FILES[1]: "# reviewed\n", _FILES[2]: "\n"}}
     if op in (_Op.WRITE, _Op.FAILED_WRITE):
         return {
             FileAccessArgument.FILE_NAME.value: file_name,
@@ -321,6 +350,8 @@ def _arguments(planted: _Planted, op: _Op, index: int, version: int) -> dict[str
 #: What the prerecorded preset's user turns ask, naming the file and nothing it holds, so
 #: every planted value lives in tool data and its survival measures what compaction kept.
 _OPERATIONS: Final[dict[_Op, str]] = {
+    _Op.SEARCH: "Search the workspace for current_value.",
+    _Op.BATCH: "Ensure the requested file endings across the workspace.",
     _Op.WRITE: "Write the new version of `{name}`, overwriting it.",
     _Op.FAILED_WRITE: "Write the new version of `{name}` without overwriting it.",
     _Op.READ: "Read `{name}`.",
@@ -340,6 +371,9 @@ def _instruction(planted: _Planted, op: _Op, index: int, version: int) -> str:
     file_name = _FILES[index]
     tool = _FUNCTIONS[op]
     values = planted.values[index]
+    if op in (_Op.SEARCH, _Op.BATCH):
+        arguments = _arguments(planted, op, index, version)
+        return f"Call {tool} with these arguments: {json.dumps(arguments)}."
     if op in (_Op.WRITE, _Op.FAILED_WRITE):
         overwrite = "true" if op is _Op.WRITE else "false"
         return (
@@ -439,7 +473,7 @@ def build_file_edit_scenario(
 ) -> FileEditScenario:
     """Build the scripted file-editing conversation for one cell.
 
-    Three files, three versions each, in twenty model calls, the last of them the question.
+    Three files, three versions each, in twenty-two model calls, the last of them the question.
     The first file is written, read, edited, sliced, read again and overwritten; the second is
     edited by line number after its read; the third's last write is refused because it does not
     overwrite, so the body that call sent is a stale value as much as its earlier versions are.
@@ -575,7 +609,7 @@ class FileWorkspace:
         return tuple(found)
 
     def tools(self) -> list[Callable[..., str]]:
-        """Return the five file tools the script calls, bound to this store."""
+        """Return the file tools the script calls, bound to this store."""
 
         def file_access_write(file_name: str, content: str, overwrite: bool = False) -> str:
             """Write a file, replacing it only when overwrite is true."""
@@ -631,12 +665,55 @@ class FileWorkspace:
             self.files[file_name] = "".join(lines)
             return _LINES_REPLACED.format(count=len(edits), name=file_name)
 
+        def file_access_grep(
+            regex_pattern: str, glob_pattern: str | None = None, directory: str | None = None
+        ) -> str:
+            """Search for a literal identifier and return the matching lines in provider format."""
+            if not regex_pattern.isidentifier():
+                return "Could not search files: the benchmark supports literal identifiers."
+            entries: list[dict[str, Any]] = []
+            prefix = directory.strip("/") + "/" if directory else ""
+            for name, body in self.files.items():
+                if not name.startswith(prefix) or not fnmatchcase(
+                    name[len(prefix) :], glob_pattern or "*"
+                ):
+                    continue
+                matches = [
+                    {"line_number": number, "line": line}
+                    for number, line in enumerate(_split_lines(body), 1)
+                    if regex_pattern.casefold() in line.casefold()
+                ]
+                if matches:
+                    entries.append(
+                        {
+                            "file_name": name,
+                            "snippet": matches[0]["line"],
+                            "matching_lines": matches,
+                        }
+                    )
+            return json.dumps(entries)
+
+        def file_ensure_suffixes(suffixes: dict[str, str]) -> str:
+            """Append each file's requested suffix if missing and report the outcome per file."""
+            outcomes: dict[str, str] = {}
+            for name, suffix in suffixes.items():
+                if name not in self.files:
+                    outcomes[name] = "skipped"
+                elif self.files[name].endswith(suffix):
+                    outcomes[name] = "identical"
+                else:
+                    self.files[name] += suffix
+                    outcomes[name] = "updated"
+            return json.dumps(outcomes)
+
         tools: list[Callable[..., str]] = [
             file_access_write,
             file_access_read,
             file_access_read_lines,
             file_access_replace,
             file_access_replace_lines,
+            file_access_grep,
+            file_ensure_suffixes,
         ]
         return tools
 

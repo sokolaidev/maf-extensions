@@ -2083,17 +2083,17 @@ The assessment identified four fixture/configuration differences:
 | Attempt | Observed outcome |
 |---|---|
 | [Main baseline](https://github.com/sokolaidev/maf-extensions/actions/runs/45913393206), `4b5c2efc9c5c6eea3ae6594bfc6d21269378d20f` | OpenClaw 2026.9.7 passed the existing deterministic invalid/valid Docker sample and independent cleanup collector. |
-| [Version-only candidate](https://github.com/sokolaidev/maf-extensions/actions/runs/45919645274), `4ab5007bc883e74b0953b6947e437adcf28bfb65` | Startup failed; no tool result. A subsequent bounded diagnostic run identified the rejected heartbeat key. Cleanup stopped the owned processes and independently found zero owned containers. |
-| [Fresh-state config correction](https://github.com/sokolaidev/maf-extensions/actions/runs/45920375668), `7b8b0141e9b63d725d2a6694e8298d85b5cecf12` | Gateway started, but the first turn failed. Subsequent bounded provider diagnostics identified seven missing-turn errors and zero calls/results; message-shape inspection identified the extra user-role context. Cleanup remained confirmed. |
+| [Version-only candidate](#retired-temporary-workflow-evidence-2026-12-06), `4ab5007bc883e74b0953b6947e437adcf28bfb65` | Startup failed; no tool result. A subsequent bounded diagnostic run identified the rejected heartbeat key. Cleanup stopped the owned processes and independently found zero owned containers. |
+| [Fresh-state config correction](#retired-temporary-workflow-evidence-2026-12-06), `7b8b0141e9b63d725d2a6694e8298d85b5cecf12` | Gateway started, but the first turn failed. Subsequent bounded provider diagnostics identified seven missing-turn errors and zero calls/results; message-shape inspection identified the extra user-role context. Cleanup remained confirmed. |
 
-[Dispatcher diagnostic run 45922929686](https://github.com/sokolaidev/maf-extensions/actions/runs/45922929686) observed the offered `dispatch_action`, `tool_describe` and `tool_search` names and a returned `dispatch_action` call. [Run 45923298765](https://github.com/sokolaidev/maf-extensions/actions/runs/45923298765) then recorded a Bicep result but refused it with `KeyError`; [bounded projection inspection](https://github.com/sokolaidev/maf-extensions/actions/runs/45923599421) confirmed a `{tool, result: {content}}` envelope without `details`. These failed candidates are not counted as acceptance.
+[Dispatcher diagnostic run 45922929686](#retired-temporary-workflow-evidence-2026-12-06) observed the offered `dispatch_action`, `tool_describe` and `tool_search` names and a returned `dispatch_action` call. [Run 45923298765](#retired-temporary-workflow-evidence-2026-12-06) then recorded a Bicep result but refused it with `KeyError`; [bounded projection inspection](#retired-temporary-workflow-evidence-2026-12-06) confirmed a `{tool, result: {content}}` envelope without `details`. These failed candidates are not counted as acceptance.
 
 The diagnostic reports expose fixed error categories, message roles and marker presence, not prompts, responses, tokens or private logs. Initial proof-job setup failures (missing PyYAML, an unbounded Ruff install and formatting) are not candidate acceptance runs. The final proof uses the repository's Ruff range and the required test dependencies. A shallow-checkout error also prevented the first comparison/gate jobs from restoring the baseline; the corrected jobs fetch that commit explicitly.
 
 
 ### Hosted identities and retained observations
 
-The [2026.9.7 comparison job](https://github.com/sokolaidev/maf-extensions/actions/runs/45923801974/job/140260401977) and [2026.11.10 candidate job](https://github.com/sokolaidev/maf-extensions/actions/runs/45923801974/job/140260401608) both passed `published-smoke-v1` at proof source `25e662917a7ea2d4f34fe7bb54527a343c00042a`. Each produced an invalid result then a valid result, one call per turn, expected source/config/image identities and confirmed per-call cleanup. Both stopped the owned processes, released the owner lock and independently observed zero owned containers, with zero cleanup errors. The provider was deterministic; no external model was used. Each focused run passed 86 tests with two Windows-only skips, lint and formatting.
+The [2026.9.7 comparison job](#retired-temporary-workflow-evidence-2026-12-06) and [2026.11.10 candidate job](#retired-temporary-workflow-evidence-2026-12-06) both passed `published-smoke-v1` at proof source `25e662917a7ea2d4f34fe7bb54527a343c00042a`. Each produced an invalid result then a valid result, one call per turn, expected source/config/image identities and confirmed per-call cleanup. Both stopped the owned processes, released the owner lock and independently observed zero owned containers, with zero cleanup errors. The provider was deterministic; no external model was used. Each focused run passed 86 tests with two Windows-only skips, lint and formatting.
 
 The comparison restores the unchanged 2026.9.7 harness before execution. Both jobs use the same final provider, evidence checker and tests. The 2026.11.10 candidate alone changes the Gateway version and removes the retired heartbeat setting. Only the shared compatibility changes and this record enter the delivery branch.
 
@@ -2164,7 +2164,7 @@ At this assessment's completion, [follow-up #3009](https://github.com/sokolaidev
 
 ### Fresh baseline and real-model execution
 
-[Run 46016688274](https://github.com/sokolaidev/maf-extensions/actions/runs/46016688274), attempt 1, passed both the numbered deterministic sample and the real-model profile at source `0865a6e4c2b557056ef9f72a59db96ab2d1022db`. Each produced the expected invalid then valid Bicep result, one call per turn, matching source/configuration/compiler identities, confirmed per-call cleanup, stopped service processes, a released owner lock and independently observed zero owned containers.
+[Run 46016688274](#retired-temporary-workflow-evidence-2026-12-06), attempt 1, passed both the numbered deterministic sample and the real-model profile at source `0865a6e4c2b557056ef9f72a59db96ab2d1022db`. Each produced the expected invalid then valid Bicep result, one call per turn, matching source/configuration/compiler identities, confirmed per-call cleanup, stopped service processes, a released owner lock and independently observed zero owned containers.
 
 The model profile used the existing live-verify Azure OpenAI configuration with reasoning disabled. It forwarded all six requests, observed two Bicep results through canonical identifiers, recorded two `dispatch_action` calls and two `tool_describe` calls, and reported no provider errors. Endpoint and model identities are hashed; credentials, prompts and responses are not published.
 
@@ -2191,7 +2191,7 @@ Proof setup attempts 46017169529 and 46017360910 did not execute a recovery camp
 
 ### Accepted recovery campaign and promotion
 
-[Run 46017844621](https://github.com/sokolaidev/maf-extensions/actions/runs/46017844621), attempt 1, passed a fresh installed baseline and all fifteen Linux v5 cases at source `95bd9fb24f9fa24bb7d9c33d0379c1645c5fd7dc`. Independent collection returned `qualified: true` for campaign `de5f1433d834493197fca4a98c75a518`. Every case confirmed cleanup without emergency removal, preserved the unrelated-owner sentinel until its explicit teardown, and passed the unchanged fault-specific evaluator. Case execution total was 452.686 seconds, excluding setup and collection.
+[Run 46017844621](#retired-temporary-workflow-evidence-2026-12-06), attempt 1, passed a fresh installed baseline and all fifteen Linux v5 cases at source `95bd9fb24f9fa24bb7d9c33d0379c1645c5fd7dc`. Independent collection returned `qualified: true` for campaign `de5f1433d834493197fca4a98c75a518`. Every case confirmed cleanup without emergency removal, preserved the unrelated-owner sentinel until its explicit teardown, and passed the unchanged fault-specific evaluator. Case execution total was 452.686 seconds, excluding setup and collection.
 
 The recovery candidate matches the model run's complete Python distribution inventory, installed worker module hashes, published wheel, Gateway version and compiler/configuration identities. Its fresh runtime inventory contains 45908 files and remained unchanged through the campaign. The qualification-source difference from the model run is confined to recovery fixtures and their version assertion; the shared model harness and provider bytes are unchanged.
 
@@ -2312,3 +2312,80 @@ The complete installed distribution inventory was:
 The opt-in harness is delivered as a repeatable qualification attempt with strict success predicates. [#3024](https://github.com/sokolaidev/maf-extensions/issues/3024) remains open because successful retry/repair qualification is unmet. A worker restart alone is insufficient evidence of model recovery. The next proposed experiment is an explicit operator resume in the same Gateway session after the observed failure and confirmed restart, with its extra user turn recorded as part of the profile. That would test supervised recovery rather than silently changing this same-turn criterion. No such resume was executed here.
 
 Only bounded Markdown evidence is retained publicly. Raw model messages, source-bearing private records, runtime JSON, credentials and Gateway state remain outside the checkout. The earlier no-fault real-model and deterministic fifteen-case recovery qualifications are unchanged.
+
+## Retired temporary workflow evidence (2026-12-06)
+
+The seven temporary workflows below are retired after their evidence was transcribed into this research record. Their source files were already absent from `main` and their temporary branches had been removed. The run IDs identify historical executions; their logs and artifacts are intentionally deleted, so they are not durable evidence links. This is a condensed record of inspected run metadata, job steps and logs, not a byte-for-byte log archive. The qualification sections above retain the accepted environments, package inventories, report hashes, measured outcomes and failed acceptance boundaries.
+
+The maintained `docker-live.yml` and `openclaw-mxc.yml` workflows, generic MXC workflows, and runs outside this inventory are not retired by this cleanup. In particular, restart-model runs `46082045619` and `46082734330` remain outside the deletion scope. Deleting the temporary runs does not turn the negative same-turn retry result into an acceptance or close #3024.
+
+### Workflow inventory
+
+| Workflow | ID | Former filename under `.github/workflows/` | Runs |
+| --- | --- | --- | --- |
+| OpenClaw 3005 candidate proof | 432223003 | `temporary-openclaw-3005.yml` | 19 |
+| OpenClaw 3009 complete gate | 432858508 | `openclaw-3009-final.yml` | 1 |
+| OpenClaw 3009 documentation | 432855205 | `openclaw-3009-docs.yml` | 1 |
+| OpenClaw 3009 gate | 432837869 | `openclaw-3009-gate.yml` | 1 |
+| OpenClaw 3009 qualification | 432832400 | `openclaw-3009-proof.yml` | 4 |
+| OpenClaw restart complete gate | 433243857 | `openclaw-restart-gate.yml` | 2 |
+| OpenClaw review cleanup regression | 433297576 | `openclaw-review-proof.yml` | 2 |
+
+### Run inventory
+
+All 30 runs completed on attempt 1. Dates are UTC. The workflow head SHA identifies the proof orchestration commit; it is not necessarily the candidate checked out by a job. Explicit candidate exceptions and validation limits are recorded below. A successful diagnostic or administrative run is not a successful live qualification.
+
+| Run ID | Workflow ID | Created (UTC) | Workflow head SHA | Overall result | Evidence and limits |
+| --- | --- | --- | --- | --- | --- |
+| 45919645274 | 432223003 | 2026-11-27T00:56:09Z | `4ab5007bc883e74b0953b6947e437adcf28bfb65` | failure | Version-only candidate rejected the retired heartbeat configuration key. |
+| 45919937162 | 432223003 | 2026-11-27T00:59:24Z | `8fe594f1ed25e908db31857888eaf55f8247b654` | success | Diagnostic inspection only; no live acceptance. |
+| 45920133557 | 432223003 | 2026-11-27T01:01:20Z | `b1bb2e13c93154c83c738068cff947b21e91447d` | failure | Candidate sample, collector and diagnostic classification failed. |
+| 45920190637 | 432223003 | 2026-11-27T01:01:55Z | `3af52a9cee4b0cb3b21cd074dcbdb5709b943fc4` | failure | Candidate sample and collector failed. |
+| 45920375668 | 432223003 | 2026-11-27T01:03:48Z | `7b8b0141e9b63d725d2a6694e8298d85b5cecf12` | failure | Configuration accepted; first turn failed with missing turn context. |
+| 45920732930 | 432223003 | 2026-11-27T01:07:23Z | `e1ddd393314a0ab8e641b7adfd09767a40cf2d5d` | failure | Candidate sample and collector failed. |
+| 45921061076 | 432223003 | 2026-11-27T01:10:43Z | `c723b6f7944d921abc1e870ede98836f99d29172` | failure | Candidate sample and collector failed. |
+| 45921399465 | 432223003 | 2026-11-27T01:14:15Z | `6bc75c905fedca7ad589066180bb2609fe140949` | failure | Candidate sample and collector failed. |
+| 45921953280 | 432223003 | 2026-11-27T01:19:57Z | `2c46451c22d6a19806a333fa284f8680d684e91e` | failure | Provider regression checks failed before live execution. |
+| 45922149646 | 432223003 | 2026-11-27T01:21:55Z | `9e1711f40fbfe63d0b9f2fd4ac39d67411d89f77` | failure | Provider regression checks failed before live execution. |
+| 45922489073 | 432223003 | 2026-11-27T01:25:26Z | `d5dfb717cc805ab143c794c032641544b59f19c2` | failure | Provider regression checks failed before live execution. |
+| 45922672546 | 432223003 | 2026-11-27T01:27:24Z | `6c4257fb574b4797ec6d12aa49e1c5543cf32b4a` | failure | Baseline/gate source restoration failed; candidate sample and collector also failed. |
+| 45922770666 | 432223003 | 2026-11-27T01:28:31Z | `5f5b1397550801a583540d73b583f47ffa0910b6` | success | Old 2026.9.7 baseline and repository gate passed; no new-candidate acceptance. |
+| 45922929686 | 432223003 | 2026-11-27T01:30:18Z | `9bfb10cee816e6a1b00d6df2d4b38af5ad56b98b` | failure | Candidate failed; diagnostic identified dispatch_action. |
+| 45923298765 | 432223003 | 2026-11-27T01:34:09Z | `893485341e2be2b8ed2aea37813d81da7d49bd94` | failure | Old baseline and gate passed; candidate projection lacked details (KeyError). |
+| 45923599421 | 432223003 | 2026-11-27T01:37:17Z | `619a5d9e834fbc204819181ea4b00c6407d92de0` | failure | Candidate failed; bounded diagnostic confirmed content-only tool-result projection. |
+| 45923801974 | 432223003 | 2026-11-27T01:39:27Z | `25e662917a7ea2d4f34fe7bb54527a343c00042a` | success | Both deterministic Gateway versions and repository gate passed; accepted comparison. |
+| 45924205654 | 432223003 | 2026-11-27T01:43:33Z | `0cedcb31d31a15e99b89b25f362bf759752d181c` | success | Delivery checks: 86 passed, 2 skipped; lint, type, trackers and sample floors passed. |
+| 45924584721 | 432223003 | 2026-11-27T01:47:32Z | `6ecae64bb62f451d9ed1f9ee56c1a86e8b768ddd` | success | Documentation tracker check: 458 checked. |
+| 46016688274 | 432832400 | 2026-11-27T14:31:24Z | `0865a6e4c2b557056ef9f72a59db96ab2d1022db` | failure | Deterministic baseline and real model passed; owner-loss recovery failed. Overall failure. |
+| 46017169529 | 432832400 | 2026-11-27T14:34:37Z | `b3f0a36612b3a52c2b30dae4fc0163c6244f2925` | failure | Checks failed on missing openclaw_sources import; native recovery skipped. |
+| 46017360910 | 432832400 | 2026-11-27T14:35:53Z | `156b4cd174bedcf1f03bad957e4aecc1870c6789` | failure | 1,379 tests passed, 2 skipped; type resolution failed with job-wide PYTHONPATH; native recovery skipped. |
+| 46017523075 | 432837869 | 2026-11-27T14:36:59Z | `1ae5ff8495c39819b4b82ba0a1af4b5db782ffae` | failure | Gate failed: interim-response fixture; 31,290 passed, 777 skipped, one failed. |
+| 46017844621 | 432832400 | 2026-11-27T14:39:11Z | `95bd9fb24f9fa24bb7d9c33d0379c1645c5fd7dc` | success | Checks passed; accepted 15-case Linux actor-loss recovery campaign. |
+| 46020114283 | 432855205 | 2026-11-27T14:54:29Z | `23eba743e59d026c1c6e752539310c1cdc52c758` | success | Documentation, sample floors and tracker checks passed (458 trackers). |
+| 46020576389 | 432858508 | 2026-11-27T14:57:40Z | `20666e6dacc248d39fab6565998cd09d655695c2` | success | Complete gate passed with interim-response fixture correction; unchanged baseline reproduced its failure. |
+| 46082218257 | 433243857 | 2026-11-27T23:23:21Z | `4260e67365b365433f04120f24a8f74a80f51f87` | failure | Package tests and sample floors passed; static/repository checks failed on a documentation anchor. |
+| 46083101467 | 433243857 | 2026-11-27T23:32:53Z | `69a5d137c9e88dd11ff28c5d1f18e9dd2c3c032f` | success | Corrected static and repository checks passed; checked candidate 1719f8a2e324fb912e158e644734c272325215ea. |
+| 46090650359 | 433297576 | 2026-11-28T00:57:41Z | `8b35d79c7dabb7fcfa2f110fdf42a5d8e3b5899b` | success | Cleanup-race regression passed; checked candidate 2097792900b66c31283c7564b83e0b61b3e86c81. |
+| 47294997251 | 433297576 | 2026-12-04T08:08:49Z | `5ad8c712bb26d503e8c6b610cf8b74e669e79de0` | success | Administrative cleanup only: 17 temporary remote branches deleted; 11 unrelated branches preserved. |
+
+### Qualification and validation retained
+
+Run `45923801974` accepted the deterministic OpenClaw 2026.9.7 / 2026.11.10 comparison described in “Newer Gateway Docker assessment (2026-11-27)” above. It used the real Gateway and Docker worker, with a deterministic provider rather than an external model. Earlier candidate failures remain failures; the old-version-only success in run `45922770666` did not qualify the new version.
+
+Run `46016688274` passed the deterministic baseline and the real-model job, with six forwarded model requests, two Bicep calls, two dispatches and two descriptions, and no provider errors. Its owner-loss job failed with missing recovery evidence and unconfirmed independent cleanup, so the overall run was not accepted. Run `46017844621` subsequently accepted the 15-case Linux actor-loss campaign; its focused checks recorded 1,379 passed and 2 skipped. The model receipt, complete dependency inventory, campaign identity, per-case timings and digests remain in “Newer Gateway model and recovery qualification (2026-11-27)” above.
+
+The first broad gate, run `46017523075`, recorded 31,290 passed, 777 skipped, 30 subtests passed and one failure: `test_response_head_refused_before_accumulation[interim]` raised `http.client.HTTPException: got more than 100 interim responses`. Run `46020576389` recorded 31,290 passed, 777 skipped and 30 subtests passed after the fixture correction, with lint, formatting and both type-check passes succeeding. Its separate unchanged-baseline job reproduced that one failure as an expected negative control; the green control job did not mean the baseline test passed. The root type check reported zero errors and 749 warnings. Run `46020114283` passed documentation checks, applicable sample-floor checks and all 458 tracker references.
+
+For the restart harness, run `46082218257` passed the package partition (15,314 passed, 604 skipped) and sample floors, but its repository partition had one documentation-anchor failure alongside 16,037 passed, 173 skipped and 30 subtests passed. The later run `46083101467` checked candidate `1719f8a2e324fb912e158e644734c272325215ea`: static checks passed and the repository partition recorded 16,053 passed, 173 skipped and 30 subtests passed. These are two executions with different candidate states, not one fully green original run.
+
+### Cleanup-race regression
+
+Run `46090650359`, job `140810509859`, checked candidate `2097792900b66c31283c7564b83e0b61b3e86c81` under workflow head `8b35d79c7dabb7fcfa2f110fdf42a5d8e3b5899b`. Focused validation recorded 149 passed and 2 skipped; lint and formatting passed, and the root type check reported zero errors and 749 warnings. The regression `test_timeout_drains_restart_before_process_teardown` exercised a real HTTP callback thread and child process, paused restart, forced a Gateway timeout, and checked that provider draining and replacement completed before process teardown, with no surviving children and the owner released. Running the new regression against the prior implementation produced the expected single failure because teardown preceded the replacement.
+
+The resulting harness drains provider callbacks before closing its managed processes and captures evidence after that drain. This prevents a late callback from starting a replacement after teardown. It is local process-lifecycle regression evidence executed on a hosted Linux runner, not a new external-model qualification. The failed same-turn model retry recorded above remains the limit.
+
+### Temporary branch cleanup
+
+Run `47294997251`, job `144912252783`, reused the cleanup-regression workflow identity for an administrative operation. It deleted 17 explicitly inventoried temporary remote branches atomically with exact-SHA leases, including its own temporary branch, and verified the other 11 branches were unchanged. It supplied no additional OpenClaw qualification. The workflow/run retirement is a separate operation: deleting branches alone left the Actions entries visible.
+
+Retirement was verified on 2026-12-06: all seven workflow IDs and all 30 run IDs returned GitHub API `404 Not Found`; Docker live and OpenClaw MXC qualification remained active. The deletion job removed every inventoried run, then failed its post-delete assertion because it expected empty run lists rather than removed workflow records. Independent reads of all 37 IDs confirmed deletion. The research record was committed before the deletion began.

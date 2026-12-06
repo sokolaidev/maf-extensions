@@ -75,6 +75,33 @@ def _configured(
     )
 
 
+async def test_multipart_lossy_answer_restores_with_its_source_lineage():
+    def configured(model):
+        strategy = _configured(model, merge_coverage_floor=0.75, record_merge_split_depth=0)
+        strategy.user_turns.summary_options = {"max_tokens": 500}
+        strategy.record_request_input_tokens = 1_500
+        return strategy
+
+    model = _Summarizer(merge=_lossy)
+    strategy = configured(model)
+    messages = _records(2)
+    assert not await strategy._merge_batches(messages, None, strategy.record_budget_share)
+    snapshot = json.loads(json.dumps(strategy.session_state()))
+    (answer,) = snapshot["merge_coverage"]["answers"]
+    assert answer["kept"] == 6 and len(answer["text"]) == 2
+    for edited in (True, False):
+        fresh_model = _Summarizer()
+        restored = configured(fresh_model)
+        restored.restore_session_state(snapshot)
+        current = copy.deepcopy(messages)
+        if edited:
+            current[1].message_id = "another-record"
+        assert await restored._relax_merge_coverage(current) is not edited
+        assert fresh_model.requests == []
+        if not edited:
+            assert record_bodies(current, consolidatable_record_groups(current)) == answer["text"]
+
+
 @pytest.mark.parametrize(("step", "accepted_bar"), [(0.05, 0.75), (0.03, 0.74), (0.11, 0.7)])
 async def test_splits_precede_relaxation_and_cached_parent_costs_no_request(
     caplog: pytest.LogCaptureFixture, step: float, accepted_bar: float
