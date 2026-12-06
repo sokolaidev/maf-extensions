@@ -2387,3 +2387,5 @@ The resulting harness drains provider callbacks before closing its managed proce
 ### Temporary branch cleanup
 
 Run `47294997251`, job `144912252783`, reused the cleanup-regression workflow identity for an administrative operation. It deleted 17 explicitly inventoried temporary remote branches atomically with exact-SHA leases, including its own temporary branch, and verified the other 11 branches were unchanged. It supplied no additional OpenClaw qualification. The workflow/run retirement is a separate operation: deleting branches alone left the Actions entries visible.
+
+Retirement was verified on 2026-12-06: all seven workflow IDs and all 30 run IDs returned GitHub API `404 Not Found`; Docker live and OpenClaw MXC qualification remained active. The deletion job removed every inventoried run, then failed its post-delete assertion because it expected empty run lists rather than removed workflow records. Independent reads of all 37 IDs confirmed deletion. The research record was committed before the deletion began.
