@@ -329,7 +329,7 @@ jobs:
     needs: [acquire, baseline, scan, checks, qualify, publish]
     if: >-
       always() && (needs.acquire.result == 'failure' || needs.baseline.result == 'failure' || needs.scan.result == 'failure' ||
-      needs.checks.result == 'failure' || needs.publish.result == 'failure' || needs.qualify.result == 'failure')
+      needs.checks.result == 'failure' || needs.qualify.result == 'failure' || needs.publish.result == 'failure')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
