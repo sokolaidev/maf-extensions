@@ -65,7 +65,7 @@ def test_cli_hands_the_acquired_plan_through_workers_and_assembly(
     else:
         monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
     monkeypatch.setattr(remediation, "ROOT", checkout)
-    monkeypatch.setattr(remediation, "acquire", lambda *_: plan)
+    monkeypatch.setattr(remediation, "acquire", lambda *_, failed_release_run: plan)
     monkeypatch.setattr(remediation, "current", lambda *_: None)
     monkeypatch.setattr(preparation, "rebuild", lambda item, path, tooling: built(item, path))
 
@@ -582,6 +582,89 @@ def test_latest_state_is_rechecked(current_state, monkeypatch, change):
             acquisition.current(acquisition.GitHub(), receipt)
 
 
+@pytest.mark.parametrize(
+    ("run_change", "artifact_change", "error"),
+    [
+        ({}, {}, None),
+        ({"id": 457, "run_number": 11}, {}, "superseded"),
+        ({"run_attempt": 3}, {}, "superseded"),
+        ({"head_sha": "f" * 40}, {}, "superseded"),
+        ({"status": "in_progress", "conclusion": None}, {}, "superseded"),
+        ({"conclusion": "success"}, {}, "superseded"),
+        ({}, None, "evidence changed"),
+        ({}, {"id": 790}, "evidence changed"),
+        ({}, {"digest": "sha256:" + "f" * 64}, "evidence changed"),
+    ],
+    ids=[
+        "unchanged",
+        "new-dispatch",
+        "rerun",
+        "source",
+        "in-progress",
+        "success",
+        "missing-artifact",
+        "artifact-id",
+        "artifact-digest",
+    ],
+)
+def test_current_rechecks_failed_candidate_before_delivery(
+    current_state, monkeypatch, run_change, artifact_change, error
+):
+    profile, revision = "opentofu-avm", "a" * 40
+    run = {
+        "id": 456,
+        "run_number": 10,
+        "run_attempt": 2,
+        "status": "completed",
+        "conclusion": "failure",
+        "head_sha": revision,
+        "event": "workflow_dispatch",
+        "head_branch": "main",
+        "head_repository": {"full_name": REPOSITORY},
+        "path": ".github/workflows/container-image-release.yml",
+        "display_title": f"Publish {profile}:0.4.2 to public GHCR",
+    }
+    candidate = {
+        "profile": profile,
+        "run": 456,
+        "attempt": 2,
+        "source": revision,
+        "artifact": 789,
+        "digest": IMAGE,
+        "assessedAt": AT,
+    }
+    receipt = current_state | {"failedCandidates": [candidate]}
+    runs = [run | run_change]
+    if "id" in run_change:
+        runs.append(run)
+    artifact = {
+        "name": "failed-preparation-456-2",
+        "id": 789,
+        "digest": IMAGE,
+        "expired": False,
+        "workflow_run": {"id": 456},
+    }
+    artifacts = [] if artifact_change is None else [artifact | artifact_change]
+    endpoint = f"repos/{REPOSITORY}/actions"
+    responses = {
+        f"{endpoint}/workflows/container-image-release.yml/runs?per_page=100&page=1": {
+            "total_count": len(runs),
+            "workflow_runs": runs,
+        },
+        f"{endpoint}/runs/456/artifacts?per_page=100": {
+            "total_count": len(artifacts),
+            "artifacts": artifacts,
+        },
+    }
+    client = acquisition.GitHub()
+    monkeypatch.setattr(client, "request", lambda path: encode(responses[path]))
+    if error is None:
+        assert acquisition.current(client, receipt) == SOURCE
+    else:
+        with pytest.raises(acquisition.EvidenceChanging, match=error):
+            acquisition.current(client, receipt)
+
+
 def test_replacement_freshness_defers_new_version_reservation(current_state, monkeypatch):
     snapshot = SimpleNamespace(reference=current_state["catalogue"], catalogue={"releases": {}})
     monkeypatch.setattr(acquisition, "History", lambda _: SimpleNamespace(head=lambda: snapshot))
@@ -731,7 +814,7 @@ def test_acquisition_does_not_retry_invalid_or_unavailable_evidence(tmp_path, mo
 @pytest.mark.parametrize("actions", [False, True])
 def test_deferred_cli_emits_no_build_or_source_outputs(tmp_path, monkeypatch, capsys, actions):
     work, output, summary = (tmp_path / name for name in ("work", "output", "summary"))
-    monkeypatch.setattr(remediation, "acquire", lambda *_: None)
+    monkeypatch.setattr(remediation, "acquire", lambda *_, failed_release_run: None)
     if actions:
         monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     else:
@@ -2047,10 +2130,15 @@ def test_workflows_retain_evidence_on_failed_or_deferred_admission(workflow_name
 
     workflow = yaml.safe_load((ROOT / ".github/workflows" / workflow_name).read_text())
     steps = workflow["jobs"]["publish"]["steps"]
-    retain = next(step for step in steps if step.get("id") == "retain")
+    platform = workflow_name == "platform-image-remediation.yml"
+    qualification = workflow["jobs"]["qualify"]["steps"] if platform else steps
+    retain = next(step for step in qualification if step.get("id") == "retain")
     app = next(step for step in steps if step.get("id") == "app")
     assert retain["if"] == "always()"
-    assert "steps.qualify.outputs.ready == 'true'" in app["if"]
+    if platform:
+        assert "needs.qualify.result == 'success'" in workflow["jobs"]["publish"]["if"]
+    else:
+        assert "steps.qualify.outputs.ready == 'true'" in app["if"]
     deliver = next(step for step in steps if step.get("id") == "deliver")
     assert (
         deliver["env"]["IMAGE_REMEDIATION_APP_PRIVATE_KEY"]
@@ -2060,11 +2148,18 @@ def test_workflows_retain_evidence_on_failed_or_deferred_admission(workflow_name
         for step in job.get("steps", []):
             if "secrets.IMAGE_REMEDIATION_APP_PRIVATE_KEY" in json.dumps(step):
                 assert step in (app, deliver)
-    delivery = steps[-1]
+    delivery = next(
+        step
+        for step in steps
+        if step.get("uses", "").startswith("actions/upload-artifact") and step != retain
+    )
     assert delivery["if"] == "always() && steps.deliver.outcome != 'skipped'"
-    assert "github.run_attempt" in delivery["with"]["name"]
-    assert "deferral.json" in delivery["with"]["path"]
-    if workflow_name == "image-remediation.yml":
+    if platform:
+        assert "needs.qualify.outputs.evidence" in delivery["with"]["name"]
+        assert "publication.json" in delivery["with"]["path"]
+    else:
+        assert "github.run_attempt" in delivery["with"]["name"]
+        assert "deferral.json" in delivery["with"]["path"]
         prepare = workflow["jobs"]["prepare"]
         assert prepare["outputs"]["updates"] == "${{ steps.prepare.outputs.updates }}"
         assert any(step.get("id") == "prepare" for step in prepare["steps"])

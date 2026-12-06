@@ -790,12 +790,40 @@ def test_history_api_reads_all_pages_and_pins_repository_and_host(monkeypatch):
 
         seen.append((command, kwargs))
         body = [{"id": i} for i in range(100)] if command[4].endswith("&page=1") else [{"id": 100}]
-        return CompletedProcess(command, 0, stdout=json.dumps(body).encode())
+        return CompletedProcess(
+            command, 0, stdout=b"HTTP/2.0 200 OK\r\n\r\n" + json.dumps(body).encode()
+        )
 
     monkeypatch.setattr("container_release_history.subprocess.run", run)
     assert len(GitHub().releases()) == 101
     assert all(command[:4] == ["gh", "api", "--hostname", "github.com"] for command, _ in seen)
     assert all("repos/sokolaidev/maf-extensions/releases?" in command[4] for command, _ in seen)
+
+
+def test_paginated_get_retries_only_the_failed_page(monkeypatch):
+    pages = []
+    delays = []
+
+    def run(command, **_kwargs):
+        page = int(command[4].split("page=")[-1])
+        pages.append(page)
+        if page == 3 and pages.count(3) <= 2:
+            raise subprocess.CalledProcessError(
+                1,
+                command,
+                output=b"HTTP/2.0 502 Bad Gateway\r\nRetry-After: 6\r\n\r\n",
+                stderr=b"gh: Server Error (HTTP 502)",
+            )
+        batch = [{"id": (page - 1) * 100 + i} for i in range(100 if page < 3 else 1)]
+        return subprocess.CompletedProcess(
+            command, 0, stdout=b"HTTP/2.0 200 OK\n\n" + json.dumps(batch).encode()
+        )
+
+    monkeypatch.setattr("container_release_history.subprocess.run", run)
+    monkeypatch.setattr("container_release_history.time.sleep", delays.append)
+    assert [row["id"] for row in GitHub().releases()] == list(range(201))
+    assert pages == [1, 2, 3, 3, 3]
+    assert delays == [6, 6]
 
 
 @pytest.mark.parametrize("draft", [False, True])
@@ -1126,6 +1154,27 @@ def test_release_upload_sends_exact_body_with_content_length(
             worker.join(timeout=5)
     assert result == b"{}"
     assert received == [(body, "application/octet-stream")]
+
+
+@pytest.mark.parametrize(
+    ("method", "status", "attempts"), [("GET", 502, 4), ("GET", 404, 1), ("POST", 502, 1)]
+)
+def test_temporary_reads_are_bounded_and_writes_are_reconciled(
+    monkeypatch, method, status, attempts
+):
+    calls = []
+
+    def fail(command, **_kwargs):
+        calls.append(command)
+        raise subprocess.CalledProcessError(
+            1, command, stderr=f"gh: request failed (HTTP {status})".encode()
+        )
+
+    monkeypatch.setattr("container_release_history.subprocess.run", fail)
+    monkeypatch.setattr("container_release_history.time.sleep", lambda _: None)
+    with pytest.raises(subprocess.CalledProcessError):
+        GitHub().request("repos/test/repo", method=method)
+    assert len(calls) == attempts
 
 
 def test_failed_github_request_retains_cli_diagnostic_without_retry(monkeypatch):

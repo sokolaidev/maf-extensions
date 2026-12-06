@@ -1649,22 +1649,87 @@ def test_workflow_requires_qualification_before_token_and_retains_retry_evidence
         (ROOT / ".github/workflows/platform-image-remediation.yml").read_text()
     )
     jobs = workflow["jobs"]
-    assert jobs["publish"]["needs"] == ["acquire", "scan", "checks"]
-    steps = jobs["publish"]["steps"]
+    qualify = jobs["qualify"]
+    assert qualify["needs"] == ["acquire", "scan", "checks"]
+    steps = qualify["steps"]
     order = {step["id"]: i for i, step in enumerate(steps) if "id" in step}
-    assert order["qualify"] < order["retain"] < order["app"]
+    assert order["qualify"] < order["retain"] < order["handoff"]
     retain = steps[order["retain"]]["with"]
     assert "github.run_attempt" in retain["name"] and "overwrite" not in retain
-    assert "PLATFORM_IMAGE_REMEDIATION_ENABLED" in steps[order["app"]]["if"]
+    publish = jobs["publish"]
+    assert publish["needs"] == ["acquire", "qualify"]
+    assert "PLATFORM_IMAGE_REMEDIATION_ENABLED" in publish["if"]
+    assert publish["timeout-minutes"] == qualify["timeout-minutes"] == 60
+    strategy = publish["strategy"]
+    assert not strategy["fail-fast"] and strategy["max-parallel"] == 3
+    assert "fromJSON(needs.qualify.outputs.targets)" in strategy["matrix"]["target"]
+    assert all("permission-contents" not in step.get("with", {}) for step in steps)
+    restore = [
+        step["with"]["artifact-ids"]
+        for step in publish["steps"]
+        if "artifact-ids" in step.get("with", {})
+    ]
+    assert restore == [
+        "${{ needs.qualify.outputs.evidence }}",
+        "${{ needs.qualify.outputs.handoff }}",
+    ]
     assert jobs["baseline"]["strategy"]["matrix"]["variant"] == ["baseline"]
     assert jobs["scan"]["strategy"]["matrix"]["variant"] == ["candidate"]
     assert all("baseline" in jobs[job]["needs"] for job in ("scan", "checks"))
     assert jobs["baseline"]["steps"] == jobs["scan"]["steps"]
-    refresh = jobs["refresh"]
-    assert refresh["needs"] == "publish"
-    assert "!inputs.refresh_profile" in refresh["if"]
-    assert "PLATFORM_IMAGE_REMEDIATION_ENABLED" in refresh["if"]
-    assert "needs.publish.outputs.refresh" in refresh["strategy"]["matrix"]["profile"]
+    refresh = publish["steps"][-1]
+    assert (
+        "steps.deliver.outputs.refresh" in refresh["if"]
+        and "!inputs.refresh_profile" in refresh["if"]
+    )
+    assert refresh["env"]["PROFILE"] == "${{ matrix.target }}"
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_image_delivery_reads_one_qualified_request_and_defers_only_that_profile(
+    tmp_path, monkeypatch, stale
+):
+    profile = "bicep"
+    request = {"profile": profile}
+    receipt = {"source": SOURCE}
+    write(tmp_path / "receipt.json", receipt)
+    write(tmp_path / "qualified.json", {"replacementRequests": [request, {"profile": "shell"}]})
+    monkeypatch.setenv("GITHUB_RUN_ID", "123")
+    output = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "platform-remediation",
+            "publish",
+            "--target",
+            profile,
+            "--artifact-id",
+            "41",
+            "--work",
+            str(tmp_path),
+            "--bot",
+            BOT,
+        ],
+    )
+
+    def revalidate(client, snapshot, selected):
+        assert snapshot == receipt and selected == request
+        if stale:
+            raise acquisition.EvidenceChanging("new digest")
+
+    def deliver(selected, snapshot, bot, evidence):
+        assert selected == request and snapshot == receipt and bot == BOT
+        assert evidence.endswith("/runs/123/artifacts/41")
+        return {"status": "created"}
+
+    monkeypatch.setattr(remediation, "replacement_base", revalidate)
+    monkeypatch.setattr(remediation, "publish_replacement", deliver)
+    remediation.main()
+    expected = {"status": "deferred", "reason": "new digest"} if stale else {"status": "created"}
+    assert read(tmp_path / "publication.json") == {"replacementRequests": {profile: expected}}
+    assert output.read_text().strip() == f"refresh={str(stale).lower()}"
 
 
 def test_platform_scanners_use_authenticated_release_assets():

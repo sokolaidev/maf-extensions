@@ -7,12 +7,14 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import time
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
@@ -107,22 +109,43 @@ class GitHub:
                 raise ValueError("Release metadata writes require the container release App token")
             if release_token:
                 environment["GH_TOKEN"] = release_token
-        try:
-            result = subprocess.run(
-                command,
-                input=payload if isinstance(payload, bytes) else None,
-                capture_output=True,
-                check=True,
-                timeout=600,
-                env=environment,
-            )
-        except subprocess.CalledProcessError as error:
-            if error.stderr:
-                error.add_note(error.stderr.decode("utf-8", errors="replace")[:4096])
-            raise
-        if len(result.stdout) > MAX_BYTES:
+        if method == "GET":
+            command.append("--include")
+        attempt = 0
+        while True:
+            try:
+                result = subprocess.run(
+                    command,
+                    input=payload if isinstance(payload, bytes) else None,
+                    capture_output=True,
+                    check=True,
+                    timeout=600,
+                    env=environment,
+                )
+                break
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                if error.stderr:
+                    error.add_note(error.stderr.decode("utf-8", errors="replace")[:4096])
+                if method != "GET" or attempt == 3 or not retryable_download(error):
+                    raise
+                headers = re.split(rb"\r?\n\r?\n", error.stdout or b"", maxsplit=1)[0]
+                wait = retry_delay(headers, attempt)
+                if wait > 60:
+                    raise
+                print(
+                    f"Retrying GET {endpoint} in {wait:.1f}s (attempt {attempt + 2}/4)", flush=True
+                )
+                time.sleep(wait)
+                attempt += 1
+        body = result.stdout
+        if method == "GET":
+            parts = re.split(rb"\r?\n\r?\n", body, maxsplit=1)
+            if len(parts) != 2 or not parts[0].startswith(b"HTTP/"):
+                raise ValueError("Missing GitHub response headers")
+            body = parts[1]
+        if len(body) > MAX_BYTES:
             raise ValueError("GitHub response exceeds the history size limit")
-        return result.stdout
+        return body
 
     def pages(self, endpoint: str) -> list[dict[str, Any]]:
         """Read every API page; incomplete pagination cannot establish the latest record."""
@@ -278,6 +301,21 @@ class Snapshot:
     def lineage(self) -> list[dict[str, Any]]:
         """Bind every committed predecessor without downloading historical scan records."""
         return [*self.document["ancestors"], self.reference]
+
+
+def retry_delay(headers: bytes, attempt: int) -> float:
+    """Honor the server's retry time and stagger concurrent clients."""
+    delay = 2**attempt + secrets.randbelow(1000) / 1000
+    header = re.search(rb"(?im)^retry-after:[ \t]*([^\r\n]+)", headers)
+    if header:
+        value = header[1].decode("ascii", errors="replace").strip()
+        if value.isdecimal():
+            return max(delay, float(value))
+        try:
+            return max(delay, parsedate_to_datetime(value).timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError):
+            pass
+    return delay
 
 
 def retryable_download(error: subprocess.CalledProcessError | subprocess.TimeoutExpired) -> bool:

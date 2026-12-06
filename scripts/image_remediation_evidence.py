@@ -18,6 +18,7 @@ from container_release import REPOSITORY, digest, now, read, require_digest, tim
 from container_release_assets import Evidence
 from container_release_history import GitHub, History, HistoryAdvanced, decode, positive_id
 from container_release_status import MONITOR, latest_monitor, state_delivery
+from failed_release_remediation import candidate_artifact, release_runs, restore_candidate
 from image_release_needed import git, release_evidence
 from image_security_evidence import PROVIDER_MANIFESTS
 from plan_go_remediation import evidence, plan
@@ -278,6 +279,34 @@ def current(
         monitor = latest_monitor(client)
     if monitor != receipt["monitor"]:
         raise EvidenceChanging("Monitoring changed during remediation")
+    candidates = receipt.get("failedCandidates", [])
+    releases = (
+        release_runs(client, *(str(positive_id(c["run"])) for c in candidates))
+        if candidates
+        else {}
+    )
+    for candidate in candidates:
+        run = releases.get(candidate["profile"])
+        if not run or (
+            run["id"],
+            run["run_attempt"],
+            run["head_sha"],
+            run["status"],
+            run["conclusion"],
+        ) != (
+            candidate["run"],
+            candidate["attempt"],
+            candidate["source"],
+            "completed",
+            "failure",
+        ):
+            raise EvidenceChanging("Failed release preparation was superseded")
+        artifact = candidate_artifact(client, run)
+        if artifact is None or (artifact["id"], artifact["digest"]) != (
+            candidate["artifact"],
+            candidate["digest"],
+        ):
+            raise EvidenceChanging("Failed release preparation evidence changed")
     return head
 
 
@@ -290,6 +319,7 @@ def acquire(
     planner: Callable[[Path, list[Path]], dict[str, Any]] | None = None,
     require_all_profiles: bool = True,
     use_catalogue_monitor: bool = False,
+    failed_release_run: str | None = None,
 ) -> dict[str, Any]:
     """Authenticate current released images and fresh monitoring before planning source edits."""
     selected = set(PROVIDER_MANIFESTS if selected_profiles is None else selected_profiles)
@@ -371,6 +401,20 @@ def acquire(
         receipt["unpublishedProfiles"] = unpublished
     if use_catalogue_monitor:
         receipt["monitorSelection"] = "catalogue"
+    if failed_release_run is not None:
+        candidates = []
+        for profile, run in release_runs(client, failed_release_run).items():
+            restored_candidate = restore_candidate(client, root, source, restored, profile, run)
+            if restored_candidate:
+                path, identity = restored_candidate
+                paths.append(path)
+                candidates.append(identity)
+        if candidates:
+            receipt["failedCandidates"] = candidates
+            receipt["directories"] = [p.name for p in paths]
+            receipt["oldestAssessment"] = min(
+                [receipt["oldestAssessment"], *(c["assessedAt"] for c in candidates)], key=timestamp
+            )
     result = (plan if planner is None else planner)(root, paths)
     receipt["images"] = catalogue_images(snapshot.catalogue, result["affectedProfiles"] or selected)
     current(client, receipt)
@@ -388,6 +432,7 @@ def acquire_with_retry(
     planner: Callable[[Path, list[Path]], dict[str, Any]] | None = None,
     require_all_profiles: bool = True,
     use_catalogue_monitor: bool = False,
+    failed_release_run: str | None = None,
 ) -> dict[str, Any] | None:
     """Retry changing snapshots in isolated directories; defer to the next trigger if still busy."""
     selected = None if selected_profiles is None else tuple(selected_profiles)
@@ -405,6 +450,7 @@ def acquire_with_retry(
                 planner=planner,
                 require_all_profiles=require_all_profiles,
                 use_catalogue_monitor=use_catalogue_monitor,
+                failed_release_run=failed_release_run,
             )
         except (EvidenceChanging, HistoryAdvanced) as error:
             write(staging / "deferred.json", {"attempt": attempt, "reason": str(error)})

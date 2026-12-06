@@ -7,6 +7,10 @@ on:
         description: Triggering monitor to await before evidence acquisition (empty for manual runs)
         type: string
         default: ""
+      failed_release_run_id:
+        description: Failed image release to include alongside recent candidate evidence
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -48,6 +52,7 @@ jobs:
         id: acquire
         env:
           GH_TOKEN: ${{ github.token }}
+          FAILED_RELEASE_RUN_ID: ${{ inputs.failed_release_run_id }}
         run: uv run --locked python scripts/image_remediation.py acquire --work "$RUNNER_TEMP/remediation"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

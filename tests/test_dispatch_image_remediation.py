@@ -57,6 +57,18 @@ class RemediationDispatchTests(unittest.TestCase):
                 self.assertTrue(run.call_args.kwargs["check"])
                 self.assertEqual(run.call_args.kwargs["timeout"], 60)
 
+    def test_only_go_receives_the_failed_release_run(self):
+        for workflow in dispatch.WORKFLOWS:
+            with (
+                patch.dict(os.environ, ENV | {"FAILED_RELEASE_RUN_ID": "321"}, clear=True),
+                patch.object(dispatch.subprocess, "run") as run,
+            ):
+                dispatch.dispatch(workflow)
+            self.assertEqual(
+                "failed_release_run_id=321" in run.call_args.args[0],
+                workflow == "image-remediation.yml",
+            )
+
     def test_chrome_requests_security_delivery_without_a_package_justification(self):
         with (
             patch.dict(os.environ, ENV, clear=True),

@@ -254,6 +254,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           WORKFLOW: ${{ matrix.workflow }}
           MONITOR_EVIDENCE_ATTEMPT: ${{ needs.finish.outputs.evidence_attempt }}
+          FAILED_RELEASE_RUN_ID: ${{ github.event.workflow_run.path == '.github/workflows/container-image-release.yml' && github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.id || '' }}
           IMAGE_REMEDIATION_ENABLED: ${{ vars.IMAGE_REMEDIATION_ENABLED }}
           PLATFORM_IMAGE_REMEDIATION_ENABLED: ${{ vars.PLATFORM_IMAGE_REMEDIATION_ENABLED }}
         run: python3 scripts/dispatch_image_remediation.py dispatch "$WORKFLOW"

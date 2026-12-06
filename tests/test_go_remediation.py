@@ -5,10 +5,12 @@ from __future__ import annotations
 import copy
 import hashlib
 import importlib.machinery
+import io
 import json
 import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -17,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "images/terraform-sandbox"))
 import build_providers as builder  # noqa: E402
+import failed_release_remediation as failed  # noqa: E402
 import go_remediation_worker as worker  # noqa: E402
 import plan_go_remediation as planner  # noqa: E402
 import prepare_go_remediation as preparation  # noqa: E402
@@ -124,6 +127,148 @@ def retained(tmp_path, matches=None, profile="terraform-random", name="evidence"
     write(directory / "sbom.syft.json", sbom)
     write(directory / "observation.json", {"candidate": candidate, "assessment": assessment})
     return directory
+
+
+@pytest.mark.parametrize("mismatch", [None, "sourceCommit", "manifest", "archive", "stale"])
+def test_failed_preparation_authenticates_the_candidate_before_planning(
+    checkout, tmp_path, monkeypatch, mismatch
+):
+    match = finding()
+    match["vulnerability"]["severity"] = "Critical"
+    original = retained(tmp_path, [match])
+    observation = read(original / "observation.json")
+    candidate, assessment = observation["candidate"], observation["assessment"]
+    manifest = json.dumps({"config": {"digest": IMAGE}}).encode()
+    candidate["assessedManifestDigest"] = candidate["registryDigest"] = (
+        "sha256:" + hashlib.sha256(manifest).hexdigest()
+    )
+    run = {
+        "id": 123,
+        "run_attempt": 2,
+        "status": "completed",
+        "conclusion": "failure",
+        "head_sha": candidate["sourceCommit"],
+        "updated_at": "2026-11-09T12:00:00Z" if mismatch == "stale" else AT,
+        "display_title": "Publish terraform-random:0.2.3 to public GHCR",
+    }
+    if mismatch == "sourceCommit":
+        candidate["sourceCommit"] = "e" * 40
+    with io.BytesIO() as raw:
+        with zipfile.ZipFile(raw, "w") as archive:
+            for name in ("sbom.syft.json", "grype.json"):
+                archive.write(original / name, name)
+            archive.writestr(
+                "assessment.json",
+                json.dumps({k: v for k, v in assessment.items() if k != "digest"}),
+            )
+            archive.writestr("candidate.json", json.dumps(candidate))
+            archive.writestr("manifest.json", manifest + (b" " if mismatch == "manifest" else b""))
+        data = raw.getvalue()
+    artifact = {
+        "name": "failed-preparation-123-2",
+        "id": 7,
+        "workflow_run": {"id": 123},
+        "expired": False,
+        "size_in_bytes": len(data),
+        "digest": DIGEST if mismatch == "archive" else "sha256:" + hashlib.sha256(data).hexdigest(),
+    }
+    monkeypatch.setattr(failed, "run_artifacts", lambda *_: [artifact])
+    monkeypatch.setattr(failed, "changed_inputs", lambda *_: [])
+    monkeypatch.setattr(
+        failed, "now", lambda: "2026-11-09T12:00:00Z" if mismatch == "stale" else AT
+    )
+
+    class Client:
+        def request(self, endpoint):
+            assert endpoint.endswith("/artifacts/7/zip")
+            return data
+
+    def restore():
+        return failed.restore_candidate(
+            Client(), checkout, "d" * 40, tmp_path, "terraform-random", run
+        )
+
+    if mismatch == "stale":
+        assert restore() is None
+    elif mismatch:
+        with pytest.raises(ValueError, match="archive digest mismatch|differs from"):
+            restore()
+    else:
+        restored = restore()
+        assert restored is not None
+        directory, identity = restored
+        assert identity["attempt"] == 2 and identity["digest"] == artifact["digest"]
+        assert planner.plan(checkout, [directory])["updates"][0]["after"] == "v0.62.0"
+
+
+def test_failed_release_selection_ignores_forks_and_superseded_failures(monkeypatch):
+    row = {
+        "id": 123,
+        "run_number": 10,
+        "run_attempt": 1,
+        "conclusion": "failure",
+        "event": "workflow_dispatch",
+        "head_branch": "main",
+        "path": f".github/workflows/{failed.WORKFLOW}",
+        "head_repository": {"full_name": failed.REPOSITORY},
+        "display_title": "Publish opentofu-avm:0.4.2 to public GHCR",
+    }
+    newer = row | {"id": 124, "run_number": 11, "conclusion": "success"}
+    fork = row | {"id": 125, "run_number": 12, "head_repository": {"full_name": "other/repo"}}
+    monkeypatch.setattr(failed, "action_listing", lambda *_: [fork, newer, row])
+    assert failed.release_runs(failed.GitHub()) == {"opentofu-avm": newer}
+
+
+def test_a_recent_rerun_cannot_supersede_a_later_dispatch_outside_the_lookback(monkeypatch):
+    profile = "opentofu-avm"
+    rerun = {
+        "id": 123,
+        "run_number": 10,
+        "run_attempt": 2,
+        "conclusion": "failure",
+        "event": "workflow_dispatch",
+        "head_branch": "main",
+        "path": f".github/workflows/{failed.WORKFLOW}",
+        "head_repository": {"full_name": failed.REPOSITORY},
+        "display_title": f"Publish {profile}:0.4.2 to public GHCR",
+        "created_at": "2026-11-01T00:00:00Z",
+        "updated_at": AT,
+    }
+    newer = rerun | {
+        "id": 124,
+        "run_number": 11,
+        "run_attempt": 1,
+        "conclusion": "success",
+        "created_at": "2026-11-02T00:00:00Z",
+        "updated_at": "2026-11-02T00:05:00Z",
+    }
+    client = failed.GitHub()
+
+    def request(endpoint):
+        if endpoint.endswith("/runs/123"):
+            return json.dumps(rerun).encode()
+        cutoff = endpoint.partition("created=%3E%3D")[2].partition("&")[0]
+        runs = [run for run in (newer, rerun) if run["created_at"] >= cutoff]
+        return json.dumps({"total_count": len(runs), "workflow_runs": runs}).encode()
+
+    monkeypatch.setattr(failed, "now", lambda: AT)
+    monkeypatch.setattr(client, "request", request)
+    assert failed.release_runs(client, "123")[profile] == newer
+
+
+def test_missing_trigger_is_rejected_before_selecting_a_release(monkeypatch):
+    monkeypatch.setattr(failed, "action_listing", lambda *_: [])
+    with pytest.raises(ValueError, match="missing from release workflow history"):
+        failed.release_runs(failed.GitHub(), "123")
+
+
+def test_old_failed_release_does_not_restore_expired_artifacts(tmp_path, monkeypatch):
+    run = {"status": "completed", "conclusion": "failure", "updated_at": "2026-11-01T12:00:00Z"}
+    monkeypatch.setattr(failed, "now", lambda: AT)
+    assert (
+        failed.restore_candidate(failed.GitHub(), tmp_path, "d" * 40, tmp_path, "opentofu-avm", run)
+        is None
+    )
 
 
 def provider_path(provider):
