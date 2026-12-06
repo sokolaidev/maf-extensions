@@ -6,6 +6,7 @@ import io
 import json
 import sys
 import zipfile
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,22 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import report_remediation_attention as report  # noqa: E402
+
+
+def test_partial_platform_rerun_recovers_siblings_from_the_same_qualification():
+    old, new = "2026-12-01T10:00:00Z", "2026-12-01T11:00:00Z"
+    artifacts = {
+        "platform-remediation-qualification-123-1": {"id": 41, "created_at": old},
+        "platform-remediation-qualification-123-2": {"id": 42, "created_at": old},
+        "platform-remediation-delivery-41-source": {"created_at": old},
+        "platform-remediation-delivery-42-source": {"created_at": old},
+        "platform-remediation-delivery-42-bicep": {"created_at": new},
+    }
+    names, shards = report.platform_artifacts("123", "3", datetime.fromisoformat(new), artifacts)
+    assert set(shards.values()) == {"source", "bicep"}
+    assert set(names) == {"platform-remediation-qualification-123-2", *shards}
+    reporter_only = datetime.fromisoformat("2026-12-01T12:00:00Z")
+    assert report.platform_artifacts("123", "4", reporter_only, artifacts) == (names, shards)
 
 
 def finding(status="unsupported-component", component="python", **extra):

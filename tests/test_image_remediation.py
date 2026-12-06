@@ -65,7 +65,7 @@ def test_cli_hands_the_acquired_plan_through_workers_and_assembly(
     else:
         monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
     monkeypatch.setattr(remediation, "ROOT", checkout)
-    monkeypatch.setattr(remediation, "acquire", lambda *_: plan)
+    monkeypatch.setattr(remediation, "acquire", lambda *_, failed_release_run: plan)
     monkeypatch.setattr(remediation, "current", lambda *_: None)
     monkeypatch.setattr(preparation, "rebuild", lambda item, path, tooling: built(item, path))
 
@@ -731,7 +731,7 @@ def test_acquisition_does_not_retry_invalid_or_unavailable_evidence(tmp_path, mo
 @pytest.mark.parametrize("actions", [False, True])
 def test_deferred_cli_emits_no_build_or_source_outputs(tmp_path, monkeypatch, capsys, actions):
     work, output, summary = (tmp_path / name for name in ("work", "output", "summary"))
-    monkeypatch.setattr(remediation, "acquire", lambda *_: None)
+    monkeypatch.setattr(remediation, "acquire", lambda *_, failed_release_run: None)
     if actions:
         monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     else:
@@ -2047,10 +2047,15 @@ def test_workflows_retain_evidence_on_failed_or_deferred_admission(workflow_name
 
     workflow = yaml.safe_load((ROOT / ".github/workflows" / workflow_name).read_text())
     steps = workflow["jobs"]["publish"]["steps"]
-    retain = next(step for step in steps if step.get("id") == "retain")
+    platform = workflow_name == "platform-image-remediation.yml"
+    qualification = workflow["jobs"]["qualify"]["steps"] if platform else steps
+    retain = next(step for step in qualification if step.get("id") == "retain")
     app = next(step for step in steps if step.get("id") == "app")
     assert retain["if"] == "always()"
-    assert "steps.qualify.outputs.ready == 'true'" in app["if"]
+    if platform:
+        assert "needs.qualify.result == 'success'" in workflow["jobs"]["publish"]["if"]
+    else:
+        assert "steps.qualify.outputs.ready == 'true'" in app["if"]
     deliver = next(step for step in steps if step.get("id") == "deliver")
     assert (
         deliver["env"]["IMAGE_REMEDIATION_APP_PRIVATE_KEY"]
@@ -2060,11 +2065,18 @@ def test_workflows_retain_evidence_on_failed_or_deferred_admission(workflow_name
         for step in job.get("steps", []):
             if "secrets.IMAGE_REMEDIATION_APP_PRIVATE_KEY" in json.dumps(step):
                 assert step in (app, deliver)
-    delivery = steps[-1]
+    delivery = next(
+        step
+        for step in steps
+        if step.get("uses", "").startswith("actions/upload-artifact") and step != retain
+    )
     assert delivery["if"] == "always() && steps.deliver.outcome != 'skipped'"
-    assert "github.run_attempt" in delivery["with"]["name"]
-    assert "deferral.json" in delivery["with"]["path"]
-    if workflow_name == "image-remediation.yml":
+    if platform:
+        assert "needs.qualify.outputs.evidence" in delivery["with"]["name"]
+        assert "publication.json" in delivery["with"]["path"]
+    else:
+        assert "github.run_attempt" in delivery["with"]["name"]
+        assert "deferral.json" in delivery["with"]["path"]
         prepare = workflow["jobs"]["prepare"]
         assert prepare["outputs"]["updates"] == "${{ steps.prepare.outputs.updates }}"
         assert any(step.get("id") == "prepare" for step in prepare["steps"])

@@ -146,13 +146,22 @@ def collect(kind: str, repo: str, run_id: str, attempt: str) -> tuple[dict, dict
                 job_end = datetime.fromisoformat(job["completed_at"])
                 if not job_start <= created <= job_end:
                     continue
-            elif created < started:
+            elif created < started and not (
+                kind == "platform"
+                and name.startswith(
+                    ("platform-remediation-qualification-", "platform-remediation-delivery-")
+                )
+            ):
                 continue
             if name in available:
                 raise ValueError("Ambiguous artifact for this attempt")
             available[name] = item
+    names = artifact_names(kind, run_id, attempt, available)
+    shards: dict[str, str] = {}
+    if kind == "platform":
+        names, shards = platform_artifacts(run_id, attempt, started, available)
     result: dict[str, Any] = {}
-    for name in artifact_names(kind, run_id, attempt, available):
+    for name in names:
         if name not in available:
             continue
         artifact = available[name]
@@ -178,6 +187,17 @@ def collect(kind: str, repo: str, run_id: str, attempt: str) -> tuple[dict, dict
             profile = name.removeprefix("image-security-")
             values["source_attempt"] = jobs[profile][1]
             result[profile] = values
+        elif profile := shards.get(name):
+            delivery = values["publication.json"]
+            if profile == "source":
+                result.setdefault("publication.json", {}).update(delivery)
+            else:
+                requests = delivery["replacementRequests"]
+                if set(requests) != {profile}:
+                    raise ValueError("Delivery artifact identifies another image")
+                result.setdefault("publication.json", {}).setdefault(
+                    "replacementRequests", {}
+                ).update(requests)
         else:
             result.update(values)
     for profile, (job, _) in jobs.items():
@@ -192,6 +212,36 @@ def collect(kind: str, repo: str, run_id: str, attempt: str) -> tuple[dict, dict
             if result[profile].get("build.json", {}).get("profile") != profile:
                 raise ValueError("Retained findings belong to another profile")
     return run, result
+
+
+def platform_artifacts(
+    run_id: str, attempt: str, started: datetime, available: dict
+) -> tuple[list[str], dict[str, str]]:
+    """Include carried-over siblings only when a delivery uses their exact qualification."""
+    current = {
+        name
+        for name, item in available.items()
+        if datetime.fromisoformat(item["created_at"]) >= started
+    }
+    names = [
+        name for name in artifact_names("platform", run_id, attempt, current) if name in current
+    ]
+    for number in range(int(attempt), 0, -1):
+        qualification = f"platform-remediation-qualification-{run_id}-{number}"
+        if qualification not in available:
+            continue
+        prefix = f"platform-remediation-delivery-{available[qualification]['id']}-"
+        shards = {
+            name: name.removeprefix(prefix)
+            for name in available
+            if name.startswith(prefix)
+            and re.fullmatch(r"[a-z][a-z0-9-]*", name.removeprefix(prefix))
+        }
+        if qualification in current or current.intersection(shards) or (shards and not current):
+            if qualification not in names:
+                names.append(qualification)
+            return [*names, *sorted(shards)], shards
+    return names, {}
 
 
 def scan_rows(values: dict, run_id: str, attempt: str) -> list[dict]:
