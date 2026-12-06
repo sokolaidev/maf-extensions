@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.0](https://github.com/sokolaidev/maf-extensions/compare/maf-cachebench-v0.12.2...maf-cachebench-v0.13.0) (2026-12-06)
+
+
+### Features
+
+* shorten stale tool results using the resources a search or batch edit reports ([#3202](https://github.com/sokolaidev/maf-extensions/issues/3202)) ([f02ae2c](https://github.com/sokolaidev/maf-extensions/commit/f02ae2c27646aba86011072b1d9c83e0efb82da8))
+
 ## [0.12.2](https://github.com/sokolaidev/maf-extensions/compare/maf-cachebench-v0.12.1...maf-cachebench-v0.12.2) (2026-12-05)
 
 
