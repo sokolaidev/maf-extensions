@@ -300,12 +300,15 @@ def checked_exclusions(excluded: Any, engine: str = "terraform") -> None:
     host = REGISTRY_HOSTS[engine]
     require(isinstance(excluded, list) and len(excluded) <= 1024, "registry-excluded")
     for item in excluded:
-        exact_keys(item, {"source", "version", "reason"})
+        exact_keys(item, {"source", "reason"}, {"version"})
         require(
             isinstance(item["source"], str)
             and re.fullmatch(re.escape(host) + r"(?:/[0-9A-Za-z_-]{1,128}){3}", item["source"])
-            and isinstance(item["version"], str)
-            and re.fullmatch(_RELEASE, item["version"])
+            and (
+                "version" not in item
+                or isinstance(item["version"], str)
+                and re.fullmatch(_RELEASE, item["version"])
+            )
             and isinstance(item["reason"], str)
             and re.fullmatch(r"[\x20-\x7e]{1,300}", item["reason"]),
             "registry-excluded",

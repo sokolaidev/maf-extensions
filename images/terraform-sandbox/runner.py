@@ -461,7 +461,8 @@ def _unbaked_hint(
     key: str, address: str, candidates: list[dict[str, Any]], constraint: str | None
 ) -> str:
     if not candidates:
-        return f'module "{key}": {address} is not baked in this image.'
+        hint = f'module "{key}": {address} is not baked in this image.'
+        return hint + (f" Requested version: {json.dumps(constraint)}." if constraint else "")
     if not constraint:
         return ""
     versions = ", ".join(item["version"] for item in candidates)

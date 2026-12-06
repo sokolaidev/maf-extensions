@@ -10,6 +10,7 @@ import sys
 import zipfile
 from email.message import Message
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPHandler, HTTPSHandler, OpenerDirector
 from urllib.response import addinfourl
@@ -823,11 +824,101 @@ def test_generator_reads_opentofu_overrides_before_resolving_dependencies():
     assert calls == {"x": {"source": "Azure/network/azurerm", "version": "2.0.0"}}
 
 
+def test_opentofu_catalog_unions_verified_pins_and_resolves_its_own_graph(monkeypatch):
+    table = routes()
+    url = f"https://codeload.github.com/Azure/terraform-azurerm-avm-res-network-virtualnetwork/zip/{NETWORK_REVISION}"
+    with zipfile.ZipFile(io.BytesIO(table[url])) as archive:
+        files = {name: archive.read(name).decode() for name in archive.namelist()}
+    prefix = f"terraform-azurerm-avm-res-network-virtualnetwork-{NETWORK_REVISION}/"
+    files[prefix + "main.tofu"] = (
+        'module "utility" {\n source = "Azure/avm-utl-interfaces/azure"\n version = "0.6.0"\n}'
+    )
+    table[url] = archive_bytes(files)
+    terraform = generated(monkeypatch, table)
+    host = generator.REGISTRY_HOSTS["opentofu"]
+    policy = json.loads(json.dumps(CATALOG_POLICY).replace("registry.terraform.io", host))
+    policy["engine"] = "opentofu"
+    policy["catalog"]["terraform_catalog"] = "dependencies.terraform-avm.json"
+    network, utility = terraform["registry_modules"]
+    source = host + "/" + network["source"].partition("/")[2].lower()
+    missing = f"{host}/azure/avm-ptn-skipped/azure"
+    monkeypatch.setattr(generator, "catalog_sources", lambda *args: [source])
+
+    native_versions = ["0.22.3"]
+
+    def versions(address, host):
+        if address == source:
+            return native_versions
+        raise HTTPError(address, 404, "Not Found", Message(), None)
+
+    monkeypatch.setattr(generator, "module_versions", versions)
+    native_location = f"git::https://github.com/Azure/terraform-azurerm-avm-res-network-virtualnetwork?ref={NETWORK_REVISION}"
+    monkeypatch.setattr(generator, "terraform_get", lambda url: native_location)
+    baseline = json.loads(json.dumps(terraform).replace("registry.terraform.io", host))
+    baseline.update(engine="opentofu", registry_modules=[])
+    result = generator.generate(policy, terraform_catalog=terraform, extend_catalog=baseline)
+    modules = {item["name"]: item for item in result["registry_modules"]}
+    assert set(modules) == {NETWORK_NAME, NETWORK_NAME.replace("0.22.2", "0.22.3"), INTERFACES_NAME}
+    borrowed = modules[NETWORK_NAME]
+    assert borrowed["source"] == source
+    assert borrowed["artifact"]["sha256"] == network["artifact"]["sha256"]
+    assert "version not listed" in borrowed["artifact"]["provenance"]
+    assert borrowed["graph"] == {".": {"utility": {"registry": INTERFACES_NAME}}}
+    assert modules[INTERFACES_NAME]["revision"] == utility["revision"]
+    assert "HTTP 404" in modules[INTERFACES_NAME]["artifact"]["provenance"]
+    assert result["excluded"] == [
+        {"source": missing, "reason": "HTTP Error 404: Not Found: reviewed out"}
+    ]
+    assert generator.generate(policy, terraform_catalog=terraform, extend_catalog=result) == result
+    native_versions.append("0.22.2")
+    resolution = generator.Resolution(policy, terraform)
+    resolution.available(source)
+    key = source, "0.22.2"
+    assert (
+        resolution.archive(key)["provenance"] == "Registry 0.22.2 download resolves to this commit"
+    )
+    monkeypatch.setattr(
+        generator, "terraform_get", lambda url: native_location.replace(NETWORK_REVISION, "e" * 40)
+    )
+    changed = generator.Resolution(policy, terraform)
+    changed.available(source)
+    assert changed.archive(key)["revision"] == NETWORK_REVISION
+    assert "OpenTofu download differs" in changed.archive(key)["provenance"]
+
+    monkeypatch.setattr(generator, "terraform_get", lambda url: native_location)
+    table[url] += b"modified"
+    with pytest.raises(RuntimeError, match="archive digest mismatch"):
+        generator.generate(policy, terraform_catalog=terraform, extend_catalog=baseline)
+
+
+def test_committed_opentofu_catalog_accounts_for_every_terraform_pin():
+    directory = Path(__file__).resolve().parents[1] / "images/terraform-sandbox"
+    terraform, opentofu = (
+        prep.load_manifest((directory / f"dependencies.{engine}-avm.json").read_bytes())
+        for engine in ("terraform", "opentofu")
+    )
+    policy = json.loads((directory / "dependencies.opentofu-avm.policy.json").read_text())
+    excluded = {
+        (item["source"], item["version"], item["reason"])
+        for item in policy["catalog"]["exclude"]
+        if "version" in item
+    }
+    recorded = {
+        (item["source"], item.get("version"), item["reason"]) for item in opentofu["excluded"]
+    }
+    modules = {(item["source"], item["version"]): item for item in opentofu["registry_modules"]}
+    for pin in terraform["registry_modules"]:
+        source = "registry.opentofu.org/" + pin["source"].partition("/")[2].lower()
+        key = source, pin["version"]
+        if key in modules:
+            assert modules[key]["revision"] == pin["revision"]
+            assert modules[key]["artifact"]["sha256"] == pin["artifact"]["sha256"]
+        else:
+            assert any(row[:2] == key for row in excluded & recorded), key
+
+
 @pytest.mark.parametrize("required", [False, True])
 def test_unavailable_catalog_archive_is_excluded_but_explicit_module_fails(monkeypatch, required):
-    from email.message import Message
-    from urllib.error import HTTPError
-
     table, gets = catalog_routes()
     install(monkeypatch, table, gets)
     original = generator.download_module

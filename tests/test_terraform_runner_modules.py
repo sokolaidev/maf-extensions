@@ -261,7 +261,9 @@ def test_failed_init_reports_only_the_registry_calls_the_image_cannot_serve(engi
     }
     Path("project/main.tf.json").write_text(json.dumps({"module": calls}))
     Path("project/child").mkdir()
-    Path("project/child/main.tf").write_text('module "absent" { source = "Azure/absent/azure" }')
+    Path("project/child/main.tf").write_text(
+        'module "absent" {\n source = "Azure/absent/azure"\n version = "1.2.3"\n}'
+    )
     stderr = f"host {foreign} does not\nprovide a modules service"
     expected = [stderr]
     if engine == "opentofu":
@@ -271,7 +273,7 @@ def test_failed_init_reports_only_the_registry_calls_the_image_cannot_serve(engi
         )
     expected.extend(
         [
-            f'module "child.absent": {host}/Azure/absent/azure is not baked in this image.',
+            f'module "child.absent": {host}/Azure/absent/azure is not baked in this image. Requested version: "1.2.3".',
             (
                 f'module "pin": no baked version of {host}/azure/shared/azure was selected '
                 'for "0.6.4". Baked versions: 0.6.0, 0.7.1.'
