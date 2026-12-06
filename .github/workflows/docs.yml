@@ -3,7 +3,7 @@ name: Docs
 # This required check must report on every PR; workflow-level path filters leave it pending.
 on:
   push:
-    branches: [main]
+    branches: [main, "chore/openclaw-workflow-evidence"]
   pull_request:
   workflow_dispatch:
 
@@ -60,3 +60,103 @@ jobs:
             README.md 'packages/*/README.md' 'samples/**/*.md' RELEASING.md \
             'docs/*.md' 'docs/security/*.md' 'docs/sandbox/*.md' 'docs/sandbox/backends/*.md' 'docs/sandbox/kinds/*.md' \
             'docs/compaction/*.md' 'docs/compaction/research/*.md'
+
+  retire-openclaw-proof:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/chore/openclaw-workflow-evidence'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Retire explicitly inventoried proof runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import urllib.request
+          
+          repo = "sokolaidev/maf-extensions"
+          workflows = {"432223003":".github/workflows/temporary-openclaw-3005.yml","432832400":".github/workflows/openclaw-3009-proof.yml","432837869":".github/workflows/openclaw-3009-gate.yml","432855205":".github/workflows/openclaw-3009-docs.yml","432858508":".github/workflows/openclaw-3009-final.yml","433243857":".github/workflows/openclaw-restart-gate.yml","433297576":".github/workflows/openclaw-review-proof.yml"}
+          expected = {"45924584721":[432223003,"6ecae64bb62f451d9ed1f9ee56c1a86e8b768ddd"],"45924205654":[432223003,"0cedcb31d31a15e99b89b25f362bf759752d181c"],"45923801974":[432223003,"25e662917a7ea2d4f34fe7bb54527a343c00042a"],"45923599421":[432223003,"619a5d9e834fbc204819181ea4b00c6407d92de0"],"45923298765":[432223003,"893485341e2be2b8ed2aea37813d81da7d49bd94"],"45922929686":[432223003,"9bfb10cee816e6a1b00d6df2d4b38af5ad56b98b"],"45922770666":[432223003,"5f5b1397550801a583540d73b583f47ffa0910b6"],"45922672546":[432223003,"6c4257fb574b4797ec6d12aa49e1c5543cf32b4a"],"45922489073":[432223003,"d5dfb717cc805ab143c794c032641544b59f19c2"],"45922149646":[432223003,"9e1711f40fbfe63d0b9f2fd4ac39d67411d89f77"],"45921953280":[432223003,"2c46451c22d6a19806a333fa284f8680d684e91e"],"45921399465":[432223003,"6bc75c905fedca7ad589066180bb2609fe140949"],"45921061076":[432223003,"c723b6f7944d921abc1e870ede98836f99d29172"],"45920732930":[432223003,"e1ddd393314a0ab8e641b7adfd09767a40cf2d5d"],"45920375668":[432223003,"7b8b0141e9b63d725d2a6694e8298d85b5cecf12"],"45920190637":[432223003,"3af52a9cee4b0cb3b21cd074dcbdb5709b943fc4"],"45920133557":[432223003,"b1bb2e13c93154c83c738068cff947b21e91447d"],"45919937162":[432223003,"8fe594f1ed25e908db31857888eaf55f8247b654"],"45919645274":[432223003,"4ab5007bc883e74b0953b6947e437adcf28bfb65"],"46020576389":[432858508,"20666e6dacc248d39fab6565998cd09d655695c2"],"46020114283":[432855205,"23eba743e59d026c1c6e752539310c1cdc52c758"],"46017523075":[432837869,"1ae5ff8495c39819b4b82ba0a1af4b5db782ffae"],"46017844621":[432832400,"95bd9fb24f9fa24bb7d9c33d0379c1645c5fd7dc"],"46017360910":[432832400,"156b4cd174bedcf1f03bad957e4aecc1870c6789"],"46017169529":[432832400,"b3f0a36612b3a52c2b30dae4fc0163c6244f2925"],"46016688274":[432832400,"0865a6e4c2b557056ef9f72a59db96ab2d1022db"],"46083101467":[433243857,"69a5d137c9e88dd11ff28c5d1f18e9dd2c3c032f"],"46082218257":[433243857,"4260e67365b365433f04120f24a8f74a80f51f87"],"47294997251":[433297576,"5ad8c712bb26d503e8c6b610cf8b74e669e79de0"],"46090650359":[433297576,"8b35d79c7dabb7fcfa2f110fdf42a5d8e3b5899b"]}
+          expected = {int(k): (int(v[0]), v[1]) for k, v in expected.items()}
+          workflows = {int(k): v for k, v in workflows.items()}
+          note = Path("docs/sandbox/research/openclaw-gateway-qualification.md")
+          assert subprocess.check_output(["git", "hash-object", str(note)], text=True).strip() == "09507687676c9e6e3b7a64c47e9283442df87925"
+          content = note.read_text()
+          assert len(expected) == 30 and len(workflows) == 7
+          for run_id, (_, sha) in expected.items():
+              assert str(run_id) in content and sha in content
+          for path in workflows.values():
+              assert not Path(path).exists(), path
+          def api(path, method="GET"):
+              request = urllib.request.Request(
+                  "https://api.github.com/repos/" + repo + path,
+                  headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                           "Accept": "application/vnd.github+json",
+                           "X-GitHub-Api-Version": "2022-11-28"},
+                  method=method,
+              )
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  payload = response.read()
+                  return json.loads(payload) if payload else None
+          def all_runs(workflow_id):
+              runs = []
+              page = 1
+              while True:
+                  batch = api(f"/actions/workflows/{workflow_id}/runs?per_page=100&page={page}")["workflow_runs"]
+                  runs.extend(batch)
+                  if len(batch) < 100:
+                      return runs
+                  page += 1
+          kept = {name: api("/actions/workflows/" + name) for name in ("docker-live.yml", "openclaw-mxc.yml", "docs.yml")}
+          observed = {}
+          for workflow_id, path in workflows.items():
+              metadata = api(f"/actions/workflows/{workflow_id}")
+              assert metadata["path"] == path
+              for run in all_runs(workflow_id):
+                  assert run["status"] == "completed"
+                  observed[run["id"]] = (run["workflow_id"], run["head_sha"])
+          assert observed == expected, "Run inventory changed; no deletion performed"
+          for workflow_id in workflows:
+              api(f"/actions/workflows/{workflow_id}/disable", "PUT")
+          for run_id in sorted(expected):
+              api(f"/actions/runs/{run_id}", "DELETE")
+              print(f"Deleted inventoried run {run_id}", flush=True)
+          for workflow_id in workflows:
+              assert not all_runs(workflow_id), workflow_id
+              assert api(f"/actions/workflows/{workflow_id}")["state"] == "disabled_manually"
+          for name, before in kept.items():
+              after = api("/actions/workflows/" + name)
+              assert (after["id"], after["path"], after["state"]) == (before["id"], before["path"], before["state"])
+          print("Verified: 30 runs deleted; 7 retired workflows disabled and empty; maintained workflows unchanged.")
+  archive-gate:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/chore/openclaw-workflow-evidence'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: Validate the final documentation-only tree
+        run: |
+          git show HEAD^:.github/workflows/docs.yml > .github/workflows/docs.yml
+          uv sync --locked
+          uv run poe gate
+      - name: Check documentation trackers
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: uv run python scripts/check_doc_trackers.py
