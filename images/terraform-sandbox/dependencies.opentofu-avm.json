@@ -703,13 +703,14 @@
         },
         "go_version": "go1.27.2",
         "modules": {
-          "golang.org/x/net": "v0.62.0"
+          "golang.org/x/net": "v0.62.0",
+          "google.golang.org/grpc": "v1.83.2"
         },
         "module_files": {
-          "go.mod": "0255b5ea812ab17f34500e16f422a45afb6d8bb4447b8447abcfa22e7b1fa8ba",
-          "go.sum": "875048cf1fdc9eeb42b562b17250ef1d70e8c84ce3b355e31a6c1be1be9205bb"
+          "go.mod": "ca9d7fb8d3b32dd82d344a44ad4721ec7e9d3f9e9449ea4c69ed5e61d2d383b3",
+          "go.sum": "e9d4dd76c8d2be467813ee1d8c9003ffe8641365743297c31a389b68fd036d8b"
         },
-        "sha256": "699afdaba16b620f4bba1f04a302f3e32dc27a537ff47af1b32350f7adeffa29"
+        "sha256": "35cffdb075f709d46889fe5dd4ede672be3d269ef5215dfe1654b6bebccf71a2"
       }
     },
     {
