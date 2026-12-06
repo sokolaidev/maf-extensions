@@ -1,0 +1,99 @@
+{
+  "bicepRoute": "upstream",
+  "fixes": [
+    {
+      "component": "openssl-4.0-libcrypto",
+      "id": "CVE-2026-107493",
+      "severity": "High"
+    },
+    {
+      "component": "openssl-4.0-libssl",
+      "id": "CVE-2026-107493",
+      "severity": "High"
+    },
+    {
+      "component": "openssl-4.0-libcrypto",
+      "id": "CVE-2026-107494",
+      "severity": "High"
+    },
+    {
+      "component": "openssl-4.0-libssl",
+      "id": "CVE-2026-107494",
+      "severity": "High"
+    },
+    {
+      "component": "openssl-4.0-libcrypto",
+      "id": "CVE-2026-107496",
+      "severity": "High"
+    },
+    {
+      "component": "openssl-4.0-libssl",
+      "id": "CVE-2026-107496",
+      "severity": "High"
+    },
+    {
+      "component": "openssl-4.0-libcrypto",
+      "id": "CVE-2026-121482",
+      "severity": "High"
+    },
+    {
+      "component": "openssl-4.0-libssl",
+      "id": "CVE-2026-121482",
+      "severity": "High"
+    },
+    {
+      "component": "openssl-4.0-libcrypto",
+      "id": "CVE-2026-124709",
+      "severity": "High"
+    },
+    {
+      "component": "openssl-4.0-libssl",
+      "id": "CVE-2026-124709",
+      "severity": "High"
+    },
+    {
+      "component": "openssl-4.0-libcrypto",
+      "id": "CVE-2026-84786",
+      "severity": "High"
+    },
+    {
+      "component": "openssl-4.0-libssl",
+      "id": "CVE-2026-84786",
+      "severity": "High"
+    },
+    {
+      "component": "openssl-4.0-libcrypto",
+      "id": "CVE-2026-88823",
+      "severity": "High"
+    },
+    {
+      "component": "openssl-4.0-libssl",
+      "id": "CVE-2026-88823",
+      "severity": "High"
+    },
+    {
+      "component": "openssl-4.0-libcrypto",
+      "id": "CVE-2026-95691",
+      "severity": "High"
+    },
+    {
+      "component": "openssl-4.0-libssl",
+      "id": "CVE-2026-95691",
+      "severity": "High"
+    },
+    {
+      "component": "openssl-4.0-libcrypto",
+      "id": "CVE-2026-95692",
+      "severity": "High"
+    },
+    {
+      "component": "openssl-4.0-libssl",
+      "id": "CVE-2026-95692",
+      "severity": "High"
+    }
+  ],
+  "profile": "document",
+  "publishedDigest": "sha256:b5e18645ca3d3e3c4f2a4631403c908c52051752bc8c6079f5fc1e953d7de887",
+  "publishedVersion": "0.3.8",
+  "version": "0.3.9"
+}
