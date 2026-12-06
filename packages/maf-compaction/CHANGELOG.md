@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.27.1](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.27.0...maf-compaction-v0.27.1) (2026-12-06)
+
+
+### Documentation
+
+* **compaction:** guide readers from trimming a tool result to restoring a session ([#3209](https://github.com/sokolaidev/maf-extensions/issues/3209)) ([43503e6](https://github.com/sokolaidev/maf-extensions/commit/43503e6a10a4197cdc667b92ada731b514959690))
+
 ## [0.27.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.26.1...maf-compaction-v0.27.0) (2026-12-06)
 
 
