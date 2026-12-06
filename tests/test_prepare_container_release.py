@@ -203,6 +203,7 @@ def test_release_build_budget_includes_python_compilation(monkeypatch, tmp_path,
     monkeypatch.setattr(preparation, "require_source", lambda *args: None)
     monkeypatch.setattr(preparation, "preflight", lambda *args: None)
     python_profiles = {
+        "codeact-tools",
         "document",
         "drawio",
         "drawio-export",

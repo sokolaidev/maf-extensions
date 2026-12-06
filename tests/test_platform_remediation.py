@@ -236,6 +236,86 @@ def test_parent_apk_pin_observed_in_child_still_qualifies_all_inherited_profiles
     assert all(remediation.vendor_requests(expected, profile) for profile in planner.BICEP_ROUTES)
 
 
+def test_terraform_openssl_floors_require_shared_baseline_inventory(
+    checkout, tmp_path, monkeypatch
+):
+    profile = "terraform-random"
+    recipe = planner.RUNTIME_RECIPES[profile]
+    base = planner.runtime_base(checkout, profile)
+    builder = "FROM scratch AS provider-build\nRUN apk upgrade --no-cache\n"
+    (checkout / recipe).write_text(
+        f"{builder}FROM {base} AS runtime\nRUN apk upgrade --no-cache && apk add --no-cache python-3.13\n"
+    )
+    names = ["openssl-4.0-libcrypto", "openssl-4.0-libssl"]
+    matches = [apk(name, "4.0.3-r8", "4.0.4-r0") for name in names]
+    for match in matches:
+        match["artifact"]["id"] = match["artifact"]["name"]
+    work = tmp_path / "work"
+    directory = retained(work / "evidence", matches, profile=profile)
+    expected = planner.plan(checkout, [directory])
+    write(work / "plan.json", expected)
+    write(work / "receipt.json", {"source": SOURCE, "directories": [directory.name]})
+    monkeypatch.setattr(remediation, "git", lambda *_: SOURCE)
+    baselines = tmp_path / "results"
+    profiles = {"terraform-random", "terraform-avm", "opentofu-random", "opentofu-avm"}
+    assert set(expected["affectedProfiles"]) == profiles
+    for owner in profiles:
+        baseline = retained(baselines, matches, profile=owner, name=f"baseline-{owner}")
+        report, sbom = read(baseline / "grype.json"), read(baseline / "sbom.syft.json")
+        write(baseline / "assessment.json", scan_result(report, IMAGE, AT, sbom=sbom))
+        write(
+            baseline / "build.json",
+            {"source_commit": SOURCE, "profile": owner, "local_image_id": IMAGE},
+        )
+        write(
+            baseline / "qualification.json",
+            {
+                "schemaVersion": 1,
+                "source": SOURCE,
+                "profile": owner,
+                "variant": "baseline",
+                "route": "upstream",
+                "plan": planner.digest(work / "plan.json"),
+                "inputs": expected["inputs"],
+            },
+        )
+    refined, files = remediation.validate(checkout, work, baselines=baselines)
+    assert {row["status"] for row in refined["findings"]} == {"update"}
+    assert set(files) == {recipe}
+    assert files[recipe].decode().split(f"FROM {base}")[0].splitlines() == builder.splitlines()
+    for name in names:
+        assert files[recipe].count(f"'{name}>=4.0.4-r0'".encode()) == 1
+        raised = planner.apk_floor(files[recipe], refined["findings"][0]["base"], name, "4.0.5-r0")
+        assert raised == files[recipe].replace(f"{name}>=4.0.4".encode(), f"{name}>=4.0.5".encode())
+    sibling = baselines / "baseline-opentofu-avm"
+    sbom = read(sibling / "sbom.syft.json")
+    sbom["artifacts"] = sbom["artifacts"][:1]
+    report = read(sibling / "grype.json")
+    report["matches"] = report["matches"][:1]
+    write(sibling / "sbom.syft.json", sbom)
+    write(sibling / "grype.json", report)
+    write(sibling / "assessment.json", scan_result(report, IMAGE, AT, sbom=sbom))
+    _, files = remediation.validate(checkout, work, baselines=baselines)
+    assert b"'openssl-4.0-libssl>=4.0.4-r0'" not in files[recipe]
+    identity = read(sibling / "qualification.json")
+    write(sibling / "qualification.json", identity | {"profile": profile})
+    with pytest.raises(ValueError, match="another source, route or proposal"):
+        remediation.validate(checkout, work, baselines=baselines)
+
+
+@pytest.mark.parametrize(
+    "recipe",
+    [
+        "FROM base AS seed\nFROM seed AS runtime\nRUN apk upgrade --no-cache\n",
+        "FROM base\nRUN apk upgrade --no-cache\nFROM base\nRUN apk upgrade --no-cache\n",
+        "FROM base\nRUN apk upgrade --no-cache && apk add --no-cache 'libssl>=4.0.5-r0'\n",
+        "FROM base\nRUN apk upgrade --no-cache\n# 'libssl>=4.0.3-r0'\n",
+    ],
+)
+def test_apk_floor_skips_ambiguous_stages_and_existing_constraints(recipe):
+    assert planner.apk_floor(recipe.encode(), "base", "libssl", "4.0.4-r0") is None
+
+
 def test_apk_pin_updates_every_build_consumed_occurrence(checkout, tmp_path):
     match = apk("clamav-scanner", "1.4.6-r0", "1.4.6-r1", "alpine")
     plan = planner.plan(checkout, [retained(tmp_path, [match], profile="antivirus")])
@@ -572,6 +652,8 @@ def test_publish_requires_an_actions_run_before_qualification(
         ("hyperlight", "inputs"),
         ("hyperlight", "scope"),
         ("apk-rebuild", "verified"),
+        ("apk-floor", "verified"),
+        ("apk-floor", "stale-candidate"),
         ("apk-vendor", "verified"),
         ("apk-vendor", "nullable-fix"),
         ("apk-vendor", "vendor-origin"),
@@ -592,6 +674,7 @@ def test_scan_worker_artifacts_require_complete_qualification(
         "hyperlight": ("hyperlight-aks-probe", apk()),
         "apk-pin": ("antivirus", apk("clamav-scanner", "1.4.6-r0", "1.4.6-r1", "alpine")),
         "apk-rebuild": ("graphviz", apk()),
+        "apk-floor": ("graphviz", apk()),
         "apk-vendor": ("graphviz", apk()),
     }[kind]
     work = tmp_path / "work"
@@ -710,8 +793,13 @@ def test_scan_worker_artifacts_require_complete_qualification(
                         )
                         assert pin is not None
                         installed = pin[1]
+                    elif kind == "apk-floor":
+                        recipe = (worker / planner.RUNTIME_RECIPES[profile]).read_text()
+                        has_floor = "'glibc>=2.43-r2'" in recipe
+                        assert has_floor == (variant == "candidate")
+                        installed = "2.43-r2" if has_floor and cleanup == "verified" else "2.43-r0"
                     else:
-                        installed = "2.43-r2" if variant == "candidate" else "2.43-r0"
+                        installed = "2.43-r2"
                     packages = [
                         apk(
                             match["artifact"]["name"],
@@ -731,7 +819,11 @@ def test_scan_worker_artifacts_require_complete_qualification(
                 report = read(evidence / "grype.json")
                 report["source"]["target"]["imageID"] = image_id
                 report["matches"] = (
-                    [] if variant == "candidate" and kind != "apk-vendor" else [match]
+                    [match]
+                    if kind == "apk-vendor"
+                    or (kind == "apk-floor" and packages[0]["version"] == "2.43-r0")
+                    or (variant == "baseline" and kind in {"bicep", "apk-pin"})
+                    else []
                 )
                 if report["matches"]:
                     report["matches"][0]["artifact"] = next(
@@ -750,7 +842,14 @@ def test_scan_worker_artifacts_require_complete_qualification(
             monkeypatch.setattr(runtime, "_smoke_output", smoke_output)
             monkeypatch.setattr(remediation, "assess", assess)
             directory = results / f"{variant}-{profile}"
-            remediation.scan(worker, work, profile, variant, directory)
+            remediation.scan(
+                worker,
+                work,
+                profile,
+                variant,
+                directory,
+                baselines=results if variant == "candidate" else None,
+            )
             if profile == "graphviz":
                 create, start, remove, remaining = calls[-4:]
                 assert create[:2] == ["docker", "create"]
@@ -805,6 +904,10 @@ def test_scan_worker_artifacts_require_complete_qualification(
         with pytest.raises(ValueError, match="vendor advisory identity"):
             remediation.qualify(checkout, work, results)
         return
+    if cleanup == "stale-candidate":
+        report = remediation.qualify(checkout, work, results)
+        assert report["status"] == "unresolved" and not report["replacementRequests"]
+        return
     if cleanup not in {"verified", "nullable-fix"}:
         path = results / "candidate-graphviz/runtime.json"
         receipt = read(path)
@@ -836,6 +939,46 @@ def test_scan_worker_artifacts_require_complete_qualification(
         ]
     else:
         assert report["replacementRequests"] == []
+    if kind == "apk-floor":
+
+        def publish(_client, _receipt, qualified, files, _bot, _url):
+            assert planner.file_hashes(files) == qualified["files"]
+            assert b"'glibc>=2.43-r2'" in files[planner.RUNTIME_RECIPES[profile]]
+            return {"status": "created", "url": URL}
+
+        assert report["apkFloors"] == [
+            {
+                "profile": profile,
+                "id": "CVE-apk",
+                "component": "glibc",
+                "path": planner.RUNTIME_RECIPES[profile],
+                "apkFloor": "2.43-r2",
+            }
+        ]
+        write(work / "qualified.json", report)
+        monkeypatch.setattr(remediation, "ROOT", checkout)
+        monkeypatch.setattr(remediation, "publish", publish)
+        monkeypatch.setattr(remediation, "current", lambda *_: None)
+        monkeypatch.setattr(remediation, "competing_pulls", lambda *_: [])
+        monkeypatch.setenv("GITHUB_RUN_ID", "123")
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "platform-remediation",
+                "publish",
+                "--work",
+                str(work),
+                "--results",
+                str(results),
+                "--bot",
+                BOT,
+                "--artifact-id",
+                "9",
+            ],
+        )
+        remediation.main()
+        assert read(work / "publication.json") == {"status": "created", "url": URL}
     if kind in {"apk-rebuild", "hyperlight"}:
         monkeypatch.setattr(remediation, "ROOT", checkout)
         monkeypatch.setattr(remediation, "current", lambda *_, **__: None)
@@ -1513,7 +1656,10 @@ def test_workflow_requires_qualification_before_token_and_retains_retry_evidence
     retain = steps[order["retain"]]["with"]
     assert "github.run_attempt" in retain["name"] and "overwrite" not in retain
     assert "PLATFORM_IMAGE_REMEDIATION_ENABLED" in steps[order["app"]]["if"]
-    assert jobs["scan"]["strategy"]["matrix"]["variant"] == ["baseline", "candidate"]
+    assert jobs["baseline"]["strategy"]["matrix"]["variant"] == ["baseline"]
+    assert jobs["scan"]["strategy"]["matrix"]["variant"] == ["candidate"]
+    assert all("baseline" in jobs[job]["needs"] for job in ("scan", "checks"))
+    assert jobs["baseline"]["steps"] == jobs["scan"]["steps"]
     refresh = jobs["refresh"]
     assert refresh["needs"] == "publish"
     assert "!inputs.refresh_profile" in refresh["if"]

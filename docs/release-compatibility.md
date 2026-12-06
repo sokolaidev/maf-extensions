@@ -29,7 +29,7 @@ Compaction attributes derived request summaries and recall prompts as context, k
 
 A background record survey can resume its persisted view when the next turn starts with the same messages in the same order. The harness to-do provider inserts its current list before each new user message. When that moves the list within the saved prefix, compaction rebuilds the view from the history supplied for this turn.
 
-The rebased adoption prepares sandbox 0.56 and compaction 0.27. Sandbox 0.55.2 and compaction 0.26.0 require MAF 1.25. All nineteen sandbox dependents therefore declare `maf-sandbox>=0.56.0,<0.57`, and Cachebench declares `maf-compaction>=0.27.0,<0.28`. Publish sandbox before its dependents, Bicep 0.29 and Docker 0.32 before MCP, and compaction before Cachebench. Move sample floors after their dependencies publish.
+The rebased adoption prepares sandbox 0.56 and compaction 0.28. Sandbox 0.55.2 and compaction 0.27.0 require MAF 1.25. All nineteen sandbox dependents therefore declare `maf-sandbox>=0.56.0,<0.57`, and Cachebench declares `maf-compaction>=0.28.0,<0.29`. Publish sandbox before its dependents, Bicep 0.29 and Docker 0.32 before MCP, and compaction before Cachebench. Move sample floors after their dependencies publish.
 
 ### Local qualification on 2026-11-21
 

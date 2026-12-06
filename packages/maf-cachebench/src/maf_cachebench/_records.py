@@ -269,7 +269,8 @@ __all__ = [
 # Schema 29 adds the superseded-resource counts and ``resource_tools``; older records read
 # zero, since no row before it could shorten a superseded result or argument. It also adds
 # the file-editing scenario and its current/stale/missing counts, zero on older records.
-SCHEMA_VERSION: Final[int] = 29
+# Schema 30 extends the files workload and counts result edits attributed to each hook.
+SCHEMA_VERSION: Final[int] = 30
 
 #: Versions this reader accepts, which is not only the current one.
 #:
@@ -554,10 +555,13 @@ class WorkloadSettings:
     schema 29, which could run nothing else, keys exactly as it did.
     """
 
+    file_tool_calls: int | None = None
+    """Scripted file exchanges, distinguishing the longer workload from archived files runs."""
+
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable mapping of these flags."""
         result = asdict(self)
-        for optional in ("agent_reasoning_effort", "scenario_seed"):
+        for optional in ("agent_reasoning_effort", "scenario_seed", "file_tool_calls"):
             if result[optional] is None:
                 del result[optional]
         if result["scenario"] == Scenario.RECALL:
@@ -588,6 +592,7 @@ def _workload_from_dict(data: Mapping[str, Any]) -> WorkloadSettings:
         agent_reasoning_effort=data.get("agent_reasoning_effort"),
         scenario_seed=data.get("scenario_seed"),
         scenario=str(data.get("scenario", Scenario.RECALL.value)),
+        file_tool_calls=data.get("file_tool_calls"),
     )
 
 
@@ -1036,6 +1041,11 @@ class CellParams:
             f"history {'server' if flags.server_history else 'client'}"
             + (f" reasoning {flags.agent_reasoning_effort}" if flags.agent_reasoning_effort else "")
             + (f" scenario seed {flags.scenario_seed}" if flags.scenario_seed is not None else "")
+            + (
+                f" file tool calls {flags.file_tool_calls}"
+                if flags.file_tool_calls is not None
+                else ""
+            )
         )
 
     @property
@@ -1452,6 +1462,8 @@ class SeedRecord:
     error: str | None = None
     compaction_diagnostics: dict[str, Any] | None = None
     schema: int = SCHEMA_VERSION
+    resource_read_hook_results_shortened: int = 0
+    resource_change_hook_results_shortened: int = 0
 
     @property
     def correctness(self) -> float:

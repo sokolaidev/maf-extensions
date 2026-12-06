@@ -49,7 +49,13 @@ from ._configuration import (
     compaction_options,
     validate_session_support,
 )
-from ._file_edits import FILES_SCOPE, FileVerdict, build_live_file_scenario, score_file_answer
+from ._file_edits import (
+    FILE_TOOL_CALLS,
+    FILES_SCOPE,
+    FileVerdict,
+    build_live_file_scenario,
+    score_file_answer,
+)
 from ._fill import ASSUMED_REPLY_TOKENS, MAX_FILL_FRACTION, FillPlan, plan_fill
 from ._live import (
     AGENT_KINDS,
@@ -1218,6 +1224,8 @@ def _seed_record(
         record_rewrites_skipped=outcome.record_rewrites_skipped,
         last_resort_fallbacks=outcome.last_resort_fallbacks,
         user_passes_waited=outcome.user_passes_waited,
+        resource_read_hook_results_shortened=outcome.resource_read_hook_results_shortened,
+        resource_change_hook_results_shortened=outcome.resource_change_hook_results_shortened,
         resource_results_shortened=outcome.resource_results_shortened,
         resource_arguments_shortened=outcome.resource_arguments_shortened,
         resource_chars_reclaimed=outcome.resource_chars_reclaimed,
@@ -2656,7 +2664,9 @@ _LEGEND: Final[tuple[str, ...]] = (
     "            RESSHORT:<n> tool results the superseded-resource stage replaced because a",
     "            later successful change made them stale, ARGSHORT:<n> call arguments it",
     "            replaced (a write's body a later read or change superseded), and",
-    "            RESCHARS:<n> characters those replacements removed, from schema 29. On",
+    "            RESCHARS:<n> characters those replacements removed, from schema 29.",
+    "            READHOOK:<n> new result edits with hook-reported reads and CHANGEHOOK:<n>",
+    "            with hook-reported changes, from schema 30. A result can count in both. On",
     "            superseded_resource it runs on every pass; on tool_and_user_summary_anchored",
     "            only with --resource-tools, once the prompt crossed the trigger, and then",
     "            on every later pass of the conversation.",
@@ -3267,6 +3277,7 @@ def _workload_settings(args: argparse.Namespace) -> WorkloadSettings:
         agent_reasoning_effort=args.agent_reasoning_effort,
         scenario_seed=args.scenario_seed,
         scenario=args.scenario,
+        file_tool_calls=FILE_TOOL_CALLS if args.scenario == Scenario.FILES else None,
     )
 
 

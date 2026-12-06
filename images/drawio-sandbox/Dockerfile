@@ -6,7 +6,7 @@ RUN --mount=type=bind,from=python-packages,target=/python-packages \
     && python3 -c "import sys, ssl; assert sys.version_info[:3] == (3, 13, 18); assert ssl.HAS_PSK"
 
 RUN apk upgrade --no-cache \
-    && apk add --no-cache python-3.13 graphviz ttf-dejavu \
+    && apk add --no-cache 'openssl-4.0-libssl>=4.0.4-r0' 'openssl-4.0-libcrypto>=4.0.4-r0' python-3.13 graphviz ttf-dejavu \
        'libbrotlicommon1>=1.2.0-r7' 'libbrotlidec1>=1.2.0-r7' 'libbrotlienc1>=1.2.0-r7' \
     && dot -c
 

@@ -78,17 +78,17 @@ from maf_compaction import (
     AnchoredCompactionStrategy,
     MediaTokenEstimator,
     MinimumGainAnchoredCompactionStrategy,
-    ResourceSucceeded,
-    ResourceTool,
     SupersededResourceCompactionStrategy,
     SupersedeKey,
     ToolResultAnchoredSummarizationCompactionStrategy,
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     UserTurnAnchoredSummarizationCompactionStrategy,
+    maf_file_access_resources_read,
     maf_file_access_succeeded,
 )
 
 from ._configuration import CompactionOptions, ResourceToolSet
+from ._file_edits import file_resources_changed
 from ._host_hooks import FixtureMediaEstimate, invalid_rewrite, media_kwargs, rewrite_fixture
 from ._merge_workload import MergeQualificationStrategy
 
@@ -451,19 +451,16 @@ def _build_user_summary_anchored(
     )
 
 
-#: The tool specs and success hook each ``--resource-tools`` choice stands for.
-RESOURCE_TOOL_PRESETS: Final[
-    dict[str, tuple[tuple[ResourceTool, ...], ResourceSucceeded | None]]
-] = {
-    ResourceToolSet.NONE: ((), None),
-    ResourceToolSet.MAF_FILE_ACCESS: (MAF_FILE_ACCESS_TOOLS, maf_file_access_succeeded),
-}
-
-
 def _resource_kwargs(options: StrategyOptions) -> dict[str, Any]:
     """The composed row's superseded-stage arguments, or none at all when it is off."""
-    tools, succeeded = RESOURCE_TOOL_PRESETS[options.compaction.resource_tools]
-    return {"resource_tools": tools, "resource_succeeded": succeeded} if tools else {}
+    if options.compaction.resource_tools == ResourceToolSet.NONE:
+        return {}
+    return {
+        "resource_tools": MAF_FILE_ACCESS_TOOLS,
+        "resource_succeeded": maf_file_access_succeeded,
+        "resources_read": maf_file_access_resources_read,
+        "resources_changed": file_resources_changed,
+    }
 
 
 def _build_superseded_resource(options: StrategyOptions) -> CompactionStrategy:
@@ -474,7 +471,10 @@ def _build_superseded_resource(options: StrategyOptions) -> CompactionStrategy:
     the preset under test.
     """
     return SupersededResourceCompactionStrategy(
-        MAF_FILE_ACCESS_TOOLS, succeeded=maf_file_access_succeeded
+        MAF_FILE_ACCESS_TOOLS,
+        succeeded=maf_file_access_succeeded,
+        resources_read=maf_file_access_resources_read,
+        resources_changed=file_resources_changed,
     )
 
 

@@ -1,6 +1,6 @@
 # The initial supported guest platform is Linux amd64. Build each engine separately.
 ARG ENGINE=terraform
-FROM golang:1.27.3-alpine@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18 AS opentofu-build
+FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS opentofu-build
 ENV CGO_ENABLED=0 GOTOOLCHAIN=local
 RUN apk add --no-cache git python3
 COPY Dockerfile image.json install.py build_opentofu.py build_go.py /recipe/
@@ -18,7 +18,7 @@ RUN --mount=type=bind,from=python-packages,target=/python-packages \
     && apk add --no-cache /python-packages/x86_64/python-3.13-3.13.18_git20261030-r0.apk /python-packages/x86_64/python-3.13-base-3.13.18_git20261030-r0.apk \
     && rm /etc/apk/keys/maf-python.rsa.pub \
     && python3 -c "import sys, ssl; assert sys.version_info[:3] == (3, 13, 18); assert ssl.HAS_PSK"
-RUN apk upgrade --no-cache && apk add --no-cache python-3.13 ca-certificates-bundle \
+RUN apk upgrade --no-cache && apk add --no-cache 'openssl-4.0-libssl>=4.0.4-r0' 'openssl-4.0-libcrypto>=4.0.4-r0' python-3.13 ca-certificates-bundle \
        'libbrotlicommon1>=1.2.0-r7' 'libbrotlidec1>=1.2.0-r7' 'libbrotlienc1>=1.2.0-r7' \
     && mkdir -p /usr/local/bin \
     && ln -s /usr/bin/python3 /usr/local/bin/python3

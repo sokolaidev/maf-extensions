@@ -23,6 +23,7 @@ on:
           - bicep
           - bicep-avm
           - bicep-docker-sbx
+          - codeact-tools
           - document
           - document-export
           - drawio

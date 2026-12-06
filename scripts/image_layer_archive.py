@@ -12,6 +12,7 @@ ACAS_PROFILES = frozenset(
         "azure-pricing",
         "bicep",
         "bicep-avm",
+        "codeact-tools",
         "document",
         "document-export",
         "drawio",

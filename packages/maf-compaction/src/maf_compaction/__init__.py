@@ -122,9 +122,11 @@ from ._superseded import (
     SUPERSEDED_RESULTS_KEY,
     FileAccessArgument,
     ResourceKey,
+    ResourceResultKeys,
     ResourceSucceeded,
     ResourceTool,
     SupersededResourceCompactionStrategy,
+    maf_file_access_resources_read,
     maf_file_access_succeeded,
 )
 from ._tool_result import ResultTextRewriter
@@ -240,6 +242,7 @@ __all__ = [
     "RecordRoleResponse",
     "RecordRoleVerdict",
     "ResourceKey",
+    "ResourceResultKeys",
     "ResourceSucceeded",
     "ResourceTool",
     "ResultTextRewriter",
@@ -271,6 +274,7 @@ __all__ = [
     "make_decision_role_judge",
     "make_recall_tool",
     "make_session_recall_tool",
+    "maf_file_access_resources_read",
     "maf_file_access_succeeded",
     "make_session_record_merge_middleware",
     "observe_record_merges",

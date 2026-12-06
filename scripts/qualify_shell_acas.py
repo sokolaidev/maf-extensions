@@ -26,8 +26,8 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from acas_qualification import require_absent
 from azure.containerapps.sandbox.aio import SandboxGroupClient
-from azure.core.exceptions import ResourceNotFoundError
 from azure.identity.aio import AzureCliCredential
 from maf_sandbox import CallerContext, Egress, SandboxKey, SandboxRouter, SandboxSpec
 from maf_sandbox.maf import COMPLETED_TEXT
@@ -53,21 +53,6 @@ def image_reference(value: str) -> str:
     if not re.fullmatch(r"ghcr\.io/sokolaidev/maf-extensions/shell@sha256:[0-9a-f]{64}", value):
         raise ValueError("MAF_SHELL_ACAS_IMAGE must name the published shell registry digest")
     return value
-
-
-async def require_absent(client: Any, identities: list[str]) -> None:
-    """Only a service 404 establishes deletion; authorization and transport errors fail."""
-    if not identities:
-        raise ValueError("No acquired sandbox was observed")
-    for identity in identities:
-        for attempt in range(12):
-            try:
-                await client.get_sandbox_client(identity).get()
-            except ResourceNotFoundError:
-                break
-            if attempt == 11:
-                raise ValueError("An acquired shell sandbox remains after disposal")
-            await asyncio.sleep(5)
 
 
 class ObservedBackend(AcasSandboxBackend):

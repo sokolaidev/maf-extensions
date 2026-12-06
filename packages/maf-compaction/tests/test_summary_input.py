@@ -841,7 +841,7 @@ async def test_consolidation_shares_summary_options_and_retirement(operation, fa
 
     client = OptionsClient()
     strategy = composed(client, harder_attempts=1)
-    strategy.user_turns.summary_options = {"max_tokens": 64, "reasoning_effort": "low"}
+    strategy.user_turns.summary_options = {"max_tokens": 1_000, "reasoning_effort": "low"}
     strategy.user_turns.retry_without_summary_options = retry
     messages = records()
     original = visible(messages)

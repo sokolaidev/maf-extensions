@@ -2,7 +2,7 @@
 
 The policy names what a human decides: the engine, approved providers with version bounds,
 registry modules with constraints, and optionally a catalog of modules chosen by namespace and
-name prefix. This script resolves the rest against that engine's registry. Nested calls bake at
+name prefix. An OpenTofu catalog can also include the verified Terraform catalog pins. Nested calls bake at
 the newest release their constraint admits, and each root gets the provider versions the engine
 would select for it. A catalog root that cannot be baked is left out and recorded with its
 reason. Nothing is written before a dry run of the real preparer has proven every pin.
@@ -161,7 +161,9 @@ def catalog_sources(namespace: str, prefixes: list[str], host: str) -> list[str]
             if address["namespace"].casefold() == namespace.casefold() and address[
                 "name"
             ].startswith(tuple(prefixes)):
-                found.add(f"{host}/{address['namespace']}/{address['name']}/{address['target']}")
+                found.add(
+                    f"{host}/{address['namespace']}/{address['name']}/{address['target']}".lower()
+                )
         return sorted(found)
     offset = 0
     while True:
@@ -242,12 +244,17 @@ def terraform_get(url: str) -> str:
         return json.loads(data)["location"]
 
 
-def download_module(source: str, version: str, host: str) -> dict[str, Any]:
-    """Resolve one registry module release to its commit archive."""
+def module_location(source: str, version: str, host: str) -> str:
+    """Read the selected registry's download location for an exact release."""
     namespace, name, system = source.split("/")[-3:]
-    location = terraform_get(
+    return terraform_get(
         f"https://{host}/v1/modules/{namespace}/{name}/{system}/{version}/download"
     )
+
+
+def download_module(source: str, version: str, host: str) -> dict[str, Any]:
+    """Resolve one registry module release to its commit archive."""
+    location = module_location(source, version, host)
     match = GIT_REF.fullmatch(location)
     if match is None:
         raise ValueError(
@@ -291,7 +298,9 @@ def read_directory(
 class Resolution:
     """Resolve one policy against the registry, caching every lookup for the run."""
 
-    def __init__(self, policy: dict[str, Any]) -> None:
+    def __init__(
+        self, policy: dict[str, Any], terraform_catalog: dict[str, Any] | None = None
+    ) -> None:
         exact_keys(
             policy,
             {"schema", "engine", "providers", "registry_modules"},
@@ -324,7 +333,12 @@ class Resolution:
         self.skipped: dict[str, str] = {}
         self.excluded_versions: dict[Key, str] = {}
         if self.catalog is not None:
-            exact_keys(self.catalog, {"namespace", "prefixes"}, "catalog", frozenset({"exclude"}))
+            exact_keys(
+                self.catalog,
+                {"namespace", "prefixes"},
+                "catalog",
+                frozenset({"exclude", "terraform_catalog"}),
+            )
             if (
                 not isinstance(self.catalog["namespace"], str)
                 or not re.fullmatch(prep._REGISTRY_PART, self.catalog["namespace"])
@@ -347,6 +361,20 @@ class Resolution:
                     self.excluded_versions[address.casefold(), item["version"]] = item["reason"]
                 else:
                     self.skipped[address.casefold()] = item["reason"]
+        self.terraform_modules: dict[str, dict[str, Any]] = {}
+        if self.catalog and "terraform_catalog" in self.catalog:
+            if (
+                self.engine != "opentofu"
+                or self.catalog["terraform_catalog"] != "dependencies.terraform-avm.json"
+                or terraform_catalog is None
+                or prep.checked_manifest(terraform_catalog)["engine"] != "terraform"
+            ):
+                raise ValueError("OpenTofu AVM needs the prepared Terraform AVM catalogue")
+            for module in terraform_catalog["registry_modules"]:
+                source = self.host + "/" + module["source"].partition("/")[2].lower()
+                if self.listed(source):
+                    self.terraform_modules.setdefault(source, {})[module["version"]] = module
+        self.missing_sources: dict[str, str] = {}
         self.versions: dict[str, list[str]] = {}
         self.addresses: dict[str, str] = {}
         self.releases: dict[str, list[str]] = {}
@@ -373,20 +401,122 @@ class Resolution:
 
     def available(self, source: str) -> list[str]:
         if source not in self.versions:
-            self.versions[source] = module_versions(source, self.host)
+            try:
+                self.versions[source] = module_versions(source, self.host)
+            except HTTPError as error:
+                if error.code != 404 or self.catalog is None:
+                    raise
+                self.missing_sources[source] = str(error)
+                self.versions[source] = []
         return [
             version
-            for version in self.versions[source]
+            for version in sorted(
+                set(self.versions[source]).union(self.terraform_modules.get(source, {}))
+            )
             if (source.casefold(), version) not in self.excluded_versions
         ]
+
+    def catalog_roots(
+        self, retained: dict[str, dict[str, Any]], excluded: list[dict[str, str]]
+    ) -> dict[Key, set[str]]:
+        """Select native roots and the entry directories needed for additional exact pins."""
+        optional: dict[Key, set[str]] = {}
+        if self.catalog is None:
+            return optional
+        sources = set(
+            catalog_sources(self.catalog["namespace"], self.catalog["prefixes"], self.host)
+        )
+        sources.update(self.terraform_modules)
+        sources.update(retained)
+        if "terraform_catalog" in self.catalog:
+            sources.update(self.skipped)
+        for source in sorted(sources):
+            if source.casefold() in self.explicit and source not in self.terraform_modules:
+                continue
+            available = self.available(source)
+            if not available:
+                if not self.versions[source]:
+                    message = self.missing_sources.get(source, "Registry lists no stable releases")
+                    if source.casefold() in self.skipped:
+                        message += ": " + self.skipped[source.casefold()]
+                    excluded.append({"source": source, "reason": message})
+                continue
+            version = newest_release(available, ANY_RELEASE, source)
+            if not re.fullmatch(re.escape(self.host) + "/" + prep._REGISTRY_PACKAGE, source):
+                excluded.append(
+                    {
+                        "source": source,
+                        "version": version,
+                        "reason": "Terraform refuses this registry address",
+                    }
+                )
+            elif source.casefold() in self.skipped:
+                excluded.append(
+                    {
+                        "source": source,
+                        "version": version,
+                        "reason": self.skipped[source.casefold()],
+                    }
+                )
+            else:
+                native = [v for v in self.versions[source] if v in available]
+                for pins in (retained, self.terraform_modules):
+                    for v, pin in pins.get(source, {}).items():
+                        if v in available:
+                            entries = ["."] if "." in pin["graph"] else pin["graph"]
+                            optional.setdefault((source, v), set()).update(entries)
+                if native:
+                    newest = newest_release(native, ANY_RELEASE, source)
+                    optional.setdefault((source, newest), set()).add(".")
+        return optional
 
     def release(self, source: str, constraint: str) -> str:
         return newest_release(self.available(source), constraint, source)
 
     def archive(self, key: Key) -> dict[str, Any]:
         if key not in self.archives:
-            self.archives[key] = download_module(*key, self.host)
+            source, version = key
+            pin = self.terraform_modules.get(source, {}).get(version)
+            if pin is None:
+                self.archives[key] = download_module(*key, self.host)
+            else:
+                self.archives[key] = self.catalog_archive(source, version, pin)
         return self.archives[key]
+
+    def catalog_archive(self, source: str, version: str, pin: dict[str, Any]) -> dict[str, Any]:
+        """Verify the shared bytes and identify which registry selected the commit."""
+        artifact = pin["artifact"]
+        owner, repo = artifact["url"].split("/")[3:5]
+        revision = pin["revision"]
+        provenance = "OpenTofu version not listed. Verified Terraform catalogue commit archive"
+        if source in self.missing_sources:
+            provenance = (
+                "OpenTofu address returned HTTP 404. Verified Terraform catalogue commit archive"
+            )
+        elif version in self.versions[source]:
+            try:
+                location = module_location(source, version, self.host)
+            except HTTPError as error:
+                if error.code != 404:
+                    raise
+                provenance = "OpenTofu download returned HTTP 404. Verified Terraform catalogue commit archive"
+            else:
+                expected = f"git::https://github.com/{owner}/{repo}?ref={revision}"
+                provenance = (
+                    f"Registry {version} download resolves to this commit"
+                    if location.casefold() == expected.casefold()
+                    else "OpenTofu download differs. Verified Terraform catalogue commit archive"
+                )
+        data = http_bytes(artifact["url"])
+        if hashlib.sha256(data).hexdigest() != artifact["sha256"]:
+            raise RuntimeError(f"{source} {version}: Terraform catalogue archive digest mismatch")
+        return {
+            "owner": owner,
+            "repo": repo,
+            "revision": revision,
+            "data": data,
+            "provenance": provenance,
+        }
 
     def directory(self, key: Key, directory: str) -> Any:
         if (key, directory) not in self.directories:
@@ -417,6 +547,10 @@ class Resolution:
             if match is None or (match.group(1) or self.host).lower() != self.host:
                 raise ValueError(f"{context} calls an unsupported source {source!r}")
             requested = f"{self.host}/{match.group(2)}"
+            if requested.casefold() in self.skipped:
+                raise ValueError(
+                    f"{context} calls excluded {requested}: {self.skipped[requested.casefold()]}"
+                )
             if not self.listed(requested):
                 raise ValueError(f"{context} calls {requested}, which the policy does not list")
             subdir = match.group(3)
@@ -461,10 +595,13 @@ class Resolution:
             self.releases[address] = provider_versions(address, self.host)
         return self.releases[address]
 
-    def root(self, key: Key) -> tuple[dict[Key, set[str]], dict[str, str]]:
+    def root(
+        self, key: Key, entries: tuple[str, ...] = (".",)
+    ) -> tuple[dict[Key, set[str]], dict[str, str]]:
         """Load one root and pick, per provider, the newest release every requirement admits."""
         loaded: dict[Key, set[str]] = {}
-        self.tree(key, ".", loaded)
+        for entry in entries:
+            self.tree(key, entry, loaded)
         needs: dict[str, list[str]] = {}
         for package, directories in loaded.items():
             for directory in directories:
@@ -548,7 +685,9 @@ class Resolution:
                             f"/zip/{archive['revision']}"
                         ),
                         "sha256": hashlib.sha256(archive["data"]).hexdigest(),
-                        "provenance": f"Registry {package[1]} download resolves to this commit",
+                        "provenance": archive.get(
+                            "provenance", f"Registry {package[1]} download resolves to this commit"
+                        ),
                     },
                 }
             )
@@ -565,8 +704,13 @@ class Resolution:
             "registry_modules": modules,
         }
         if excluded:
+            for item in excluded:
+                if (missing := self.missing_sources.get(item["source"])) and missing not in item[
+                    "reason"
+                ]:
+                    item["reason"] = f"{missing}. {item['reason']}"[:300]
             document["excluded"] = sorted(
-                excluded, key=lambda item: (item["source"], item["version"])
+                excluded, key=lambda item: (item["source"], item.get("version", ""))
             )
         return document
 
@@ -605,46 +749,42 @@ def reason(error: Exception) -> str:
     return re.sub(r"[^\x20-\x7e]", "?", str(error))[:300] or "unknown"
 
 
-def generate(policy: dict[str, Any]) -> dict[str, Any]:
+def generate(
+    policy: dict[str, Any],
+    *,
+    terraform_catalog: dict[str, Any] | None = None,
+    extend_catalog: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Resolve the policy into the manifest document the preparer consumes."""
-    resolution = Resolution(policy)
+    resolution = Resolution(policy, terraform_catalog)
+    retained: dict[str, dict[str, Any]] = {}
+    if extend_catalog is not None:
+        if (
+            not resolution.catalog
+            or prep.checked_manifest(extend_catalog)["engine"] != resolution.engine
+        ):
+            raise ValueError("Catalogue extension needs an existing catalogue for this engine")
+        for module in extend_catalog["registry_modules"]:
+            source = (
+                module["source"].lower() if resolution.engine == "opentofu" else module["source"]
+            )
+            if resolution.listed(source):
+                retained.setdefault(source, {})[module["version"]] = module
+        for provider in extend_catalog["providers"]:
+            address, version = provider["source"], provider["version"]
+            resolution.releases.setdefault(address, []).append(version)
+            resolution.pins[address, version] = provider
+        if resolution.bounds.keys() - resolution.releases.keys():
+            raise ValueError("Provider policy requires a new source-build lock")
     required: list[Key] = []
     for entry in resolution.explicit.values():
         source = resolution.address(entry["source"])
         required.append((source, resolution.release(source, entry["constraint"])))
-    optional: list[Key] = []
     excluded = [
         {"source": source, "version": version, "reason": message}
         for (source, version), message in resolution.excluded_versions.items()
     ]
-    if resolution.catalog is not None:
-        for source in catalog_sources(
-            resolution.catalog["namespace"], resolution.catalog["prefixes"], resolution.host
-        ):
-            if source.casefold() in resolution.explicit:
-                continue
-            available = resolution.available(source)
-            if not available:
-                continue
-            version = newest_release(available, ANY_RELEASE, source)
-            if not re.fullmatch(re.escape(resolution.host) + "/" + prep._REGISTRY_PACKAGE, source):
-                excluded.append(
-                    {
-                        "source": source,
-                        "version": version,
-                        "reason": "Terraform refuses this registry address",
-                    }
-                )
-            elif source.casefold() in resolution.skipped:
-                excluded.append(
-                    {
-                        "source": source,
-                        "version": version,
-                        "reason": resolution.skipped[source.casefold()],
-                    }
-                )
-            else:
-                optional.append((source, version))
+    optional = resolution.catalog_roots(retained, excluded)
 
     def fetch_archive(key: Key) -> tuple[Key, str | None]:
         try:
@@ -657,7 +797,7 @@ def generate(policy: dict[str, Any]) -> dict[str, Any]:
 
     unavailable: set[Key] = set()
     with ThreadPoolExecutor(8) as pool:
-        for key, error in pool.map(fetch_archive, sorted(set(required + optional))):
+        for key, error in pool.map(fetch_archive, sorted(set(required).union(optional))):
             if error is not None:
                 unavailable.add(key)
                 excluded.append({"source": key[0], "version": key[1], "reason": error})
@@ -666,7 +806,7 @@ def generate(policy: dict[str, Any]) -> dict[str, Any]:
         kept[key] = resolution.root(key)
     for key in sorted(set(optional) - set(required) - unavailable):
         try:
-            kept[key] = resolution.root(key)
+            kept[key] = resolution.root(key, tuple(sorted(optional[key])))
         except (ValueError, HTTPError) as error:
             excluded.append({"source": key[0], "version": key[1], "reason": reason(error)})
     while True:
@@ -758,11 +898,12 @@ def pin_changes(previous: dict[str, Any] | None, document: dict[str, Any]) -> li
         lines += [
             f"{label} {source} {version}: removed" for source, version in sorted(before - after)
         ]
-    before = {(item["source"], item["version"]) for item in previous.get("excluded", [])}
-    after = {(item["source"], item["version"]) for item in document.get("excluded", [])}
-    lines += [f"excluded {source} {version}" for source, version in sorted(after - before)]
+    before = {(item["source"], item.get("version", "")) for item in previous.get("excluded", [])}
+    after = {(item["source"], item.get("version", "")) for item in document.get("excluded", [])}
+    lines += [f"excluded {source} {version}".rstrip() for source, version in sorted(after - before)]
     lines += [
-        f"no longer excluded {source} {version}" for source, version in sorted(before - after)
+        f"no longer excluded {source} {version}".rstrip()
+        for source, version in sorted(before - after)
     ]
     return lines or ["no pins changed"]
 
@@ -794,13 +935,30 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--provider-builds", type=Path)
     parser.add_argument(
+        "--extend-catalog",
+        action="store_true",
+        help="retain available module versions and resolve against the existing output's provider pins",
+    )
+    parser.add_argument(
         "--check", action="store_true", help="fail instead of writing when the manifest differs"
     )
     args = parser.parse_args()
     previous = (
         json.loads(args.output.read_text(encoding="utf-8")) if args.output.is_file() else None
     )
-    document = generate(json.loads(args.policy.read_text(encoding="utf-8")))
+    policy = json.loads(args.policy.read_text(encoding="utf-8"))
+    terraform_catalog = None
+    if "terraform_catalog" in policy.get("catalog", {}):
+        terraform_catalog = prep.load_manifest(
+            args.policy.with_name("dependencies.terraform-avm.json").read_bytes()
+        )
+    if args.extend_catalog and previous is None:
+        parser.error("--extend-catalog needs an existing output manifest")
+    document = generate(
+        policy,
+        terraform_catalog=terraform_catalog,
+        extend_catalog=previous if args.extend_catalog else None,
+    )
     retain_source_builds(document, previous)
     dry_run(document, **({"provider_builds": args.provider_builds} if args.provider_builds else {}))
     text = render(document) + "\n"

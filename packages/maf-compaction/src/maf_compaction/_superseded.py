@@ -6,8 +6,8 @@ tools read or change which resource, so it declares them as :class:`ResourceTool
 :class:`SupersededResourceCompactionStrategy` applies these rules over the included messages
 in order (#3031):
 
-- only a call the ``succeeded`` hook accepts counts, reads included: a failed read is no
-  copy, supersedes nothing and is never shortened;
+- a call counts for the resources its result hook reports, or by its argument spec when the
+  host confirms it succeeded;
 - a successful change to a resource supersedes every earlier result that read it, whole or
   slice;
 - a successful whole read or a successful whole change supersedes an earlier call's
@@ -39,7 +39,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from typing import Any, Final, cast
@@ -68,9 +68,11 @@ __all__ = [
     "SUPERSEDED_RESULT_TEMPLATE",
     "FileAccessArgument",
     "ResourceKey",
+    "ResourceResultKeys",
     "ResourceSucceeded",
     "ResourceTool",
     "SupersededResourceCompactionStrategy",
+    "maf_file_access_resources_read",
     "maf_file_access_succeeded",
 ]
 
@@ -86,6 +88,7 @@ SUPERSEDED_ARGUMENT_TEMPLATE: Final[str] = "[Superseded by call {call_id}.]"
 type ResourceKey = Callable[[str, str, Any], str | None]
 #: ``succeeded(tool, arguments, result_text)``: whether a change call took effect.
 type ResourceSucceeded = Callable[[str, Mapping[str, Any], str], bool]
+type ResourceResultKeys = Callable[[str, Mapping[str, Any], str], Collection[str] | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +179,63 @@ _FILE_NOT_FOUND: Final[str] = "File '{name}' not found."
 _FRAMEWORK_ERROR_PREFIX: Final[str] = "Error: "
 
 
+def maf_file_access_resources_read(
+    tool: str, arguments: Mapping[str, Any], result_text: str
+) -> tuple[str, ...] | None:
+    """Return all file identities in a provider grep or listing, or None for incomplete coverage."""
+    if tool not in (FileAccessProvider.GREP_TOOL_NAME, FileAccessProvider.LS_TOOL_NAME):
+        return None
+    try:
+        entries = json.loads(result_text)
+    except ValueError:
+        return None
+    if not isinstance(entries, list):
+        return None
+    directory = arguments.get("directory")
+    if directory is not None and not isinstance(directory, str):
+        return None
+    prefix = "/".join(filter(None, (directory or "").strip().replace("\\", "/").split("/")))
+    names: dict[str, None] = {}
+    for entry in cast(list[Any], entries):
+        if not isinstance(entry, dict):
+            return None
+        fields = cast(dict[str, Any], entry)
+        name = fields.get("file_name")
+        if tool == FileAccessProvider.LS_TOOL_NAME and fields.get("type", "file") != "file":
+            return None
+        if tool == FileAccessProvider.LS_TOOL_NAME and name is None:
+            if fields.get("type") != "file":
+                return None
+            name = fields.get("name")
+            if not isinstance(name, str) or not name:
+                return None
+            name = f"{prefix}/{name}" if prefix else name
+        if not isinstance(name, str) or not name:
+            return None
+        names[name] = None
+    return tuple(names)
+
+
+def _reported_keys(
+    hook: ResourceResultKeys | None, tool: str, arguments: Mapping[str, Any], text: str
+) -> tuple[str, ...] | None:
+    if hook is None:
+        return None
+    try:
+        keys = hook(tool, arguments, text)
+        if not isinstance(keys, Collection) or isinstance(keys, (str, bytes, bytearray, Mapping)):
+            return None
+        valid: set[str] = set()
+        for key in cast(Collection[object], keys):
+            if not isinstance(key, str):
+                return None
+            valid.add(key)
+        return tuple(sorted(valid))
+    except Exception:
+        # A host parser can decline a result by raising as well as by returning None.
+        return None
+
+
 def maf_file_access_succeeded(tool: str, arguments: Mapping[str, Any], result_text: str) -> bool:
     """Return whether a ``FileAccessProvider`` call reported success.
 
@@ -203,6 +263,17 @@ def maf_file_access_succeeded(tool: str, arguments: Mapping[str, Any], result_te
     return text == template.format(name=name)
 
 
+@dataclass(frozen=True, slots=True)
+class _Access:
+    """One side of a call's resource access and whether its entire payload is accounted for."""
+
+    keys: tuple[str, ...]
+    whole: bool
+    succeeded: bool
+    complete: bool
+    reported: bool
+
+
 @dataclass(slots=True)
 class _Copy:
     """A result that read a resource, or a call's content arguments for one.
@@ -217,6 +288,7 @@ class _Copy:
     whole: bool
     current: bool
     superseded_by: str | None = None
+    changed_by_hook: bool = False
 
 
 @dataclass(slots=True)
@@ -230,6 +302,7 @@ class _Owner:
     copies: list[_Copy] = field(default_factory=lambda: [])
     #: The call this piece belongs to: a result's call, or the call holding the arguments.
     call: Content | None = None
+    read_by_hook: bool = False
 
 
 _STAND_IN_PREFIX, _STAND_IN_SUFFIX = SUPERSEDED_RESULT_TEMPLATE.split("{call_id}")
@@ -366,8 +439,8 @@ class SupersededResourceCompactionStrategy:
     """Replace tool results and content arguments a later call made out of date.
 
     Args:
-        tools: How each tracked tool reads or changes resources. Calls to any other tool, and
-            their results, are never touched.
+        tools: Argument-based resource specs. A result hook can also identify resources for
+            a tool without a spec. Such changes count as partial.
 
     Keyword Args:
         resource_key: ``resource_key(tool, argument, value)`` normalises an argument value into
@@ -376,8 +449,11 @@ class SupersededResourceCompactionStrategy:
         succeeded: ``succeeded(tool, arguments, result_text)`` says whether a call took
             effect: a change that changed its resource, or a read that returned its content.
             ``arguments`` are the call's arguments without its ``content_args``, so the answer
-            cannot move once those are replaced. Without it nothing supersedes anything, so a
-            failed or declined call cannot hide the last good copy.
+            cannot move once those are replaced.
+        resources_read: Identities carried by a result, always as slices.
+        resources_changed: Identities actually changed, overriding the per-call verdict.
+            Both result hooks receive the same arguments as ``succeeded``. An empty collection
+            is authoritative. None, an invalid collection or an exception uses the spec.
 
     Results of calls that change a resource are never replaced, since the success hook reads
     them on every pass, and only a read's own stand-in counts as its success. A result holding
@@ -392,6 +468,8 @@ class SupersededResourceCompactionStrategy:
         *,
         resource_key: ResourceKey | None = None,
         succeeded: ResourceSucceeded | None = None,
+        resources_read: ResourceResultKeys | None = None,
+        resources_changed: ResourceResultKeys | None = None,
     ) -> None:
         """Index the specs by tool name.
 
@@ -404,6 +482,10 @@ class SupersededResourceCompactionStrategy:
             raise ValueError("ResourceTool names must be unique.")
         self.resource_key = resource_key
         self.succeeded = succeeded
+        self.resources_read = resources_read
+        self.resources_changed = resources_changed
+        self._read_hook_results = 0
+        self._change_hook_results = 0
         self._results_shortened = 0
         self._arguments_shortened = 0
         self._chars_reclaimed = 0
@@ -414,6 +496,16 @@ class SupersededResourceCompactionStrategy:
     def resource_results_shortened(self) -> int:
         """Tool results this strategy replaced with a stand-in, over every pass."""
         return self._results_shortened
+
+    @property
+    def resource_read_hook_results_shortened(self) -> int:
+        """New result edits whose read identities came from the host's result hook."""
+        return self._read_hook_results
+
+    @property
+    def resource_change_hook_results_shortened(self) -> int:
+        """New result edits with at least one resource retired by the change hook."""
+        return self._change_hook_results
 
     @property
     def resource_arguments_shortened(self) -> int:
@@ -493,6 +585,9 @@ class SupersededResourceCompactionStrategy:
             if not self._replace(owner, superseded_by, before_edit):
                 continue
             changed = True
+            if owner.is_result:
+                self._read_hook_results += owner.read_by_hook
+                self._change_hook_results += any(copy.changed_by_hook for copy in owner.copies)
             if key is not None and counts[key] == 1:
                 self._accepted[key] = superseded_by
         return changed
@@ -519,8 +614,9 @@ class SupersededResourceCompactionStrategy:
             for content in message.contents:
                 if content.type == "function_result":
                     call = calls_of.get(id(content))
-                    # A tool without a spec is never rewritten, so its result is not hashed.
-                    if call is None or (call.name or "") not in self._by_name:
+                    if call is None or (
+                        self.resources_read is None and (call.name or "") not in self._by_name
+                    ):
                         continue
                     owner = _Owner(message, content, is_result=True, call=call)
                 elif content.type == "function_call" and (
@@ -555,24 +651,62 @@ class SupersededResourceCompactionStrategy:
             return self.resource_key(tool, argument, value)
         return value if isinstance(value, str) and value else None
 
-    def _keys(self, tool: str, arguments: Mapping[str, Any], names: tuple[str, ...]) -> list[str]:
-        keys: list[str] = []
+    def _argument_keys(
+        self, tool: str, arguments: Mapping[str, Any], names: tuple[str, ...]
+    ) -> tuple[tuple[str, ...], bool]:
+        keys: dict[str, None] = {}
+        complete = True
         for name in names:
             if name in arguments and (key := self._key(tool, name, arguments[name])) is not None:
-                if key not in keys:
-                    keys.append(key)
-        return keys
+                keys[key] = None
+            else:
+                # An omitted argument may still name a resource by default.
+                complete = False
+        return tuple(keys), complete
 
-    def _untracked(self, tool: str, arguments: Mapping[str, Any], names: tuple[str, ...]) -> bool:
-        """Whether a resource argument names nothing tracked, or is left to the tool's default.
-
-        A left-out argument may still name a resource the tool resolves by default, which the
-        payload then carries untracked.
-        """
-        return any(
-            name not in arguments or self._key(tool, name, arguments[name]) is None
-            for name in names
+    def _access(
+        self,
+        name: str,
+        spec: ResourceTool | None,
+        arguments: Mapping[str, Any],
+        text: str,
+        stand_in: bool,
+    ) -> tuple[_Access, _Access]:
+        """Resolve reads and changes independently, retaining full coverage for payload edits."""
+        reads = spec.reads if spec else ()
+        changes = spec.changes if spec else ()
+        whole = spec is not None and spec.whole
+        hook_args = {k: v for k, v in arguments.items() if not spec or k not in spec.content_args}
+        reported_read = (
+            None if stand_in else _reported_keys(self.resources_read, name, hook_args, text)
         )
+        reported_change = (
+            None if stand_in else _reported_keys(self.resources_changed, name, hook_args, text)
+        )
+        needs_verdict = (reported_read is None and reads) or (reported_change is None and changes)
+        succeeded = bool(
+            needs_verdict
+            and self.succeeded is not None
+            and ((stand_in and not changes) or self.succeeded(name, hook_args, text))
+        )
+
+        if reported_read is None:
+            keys, complete = self._argument_keys(name, arguments, reads)
+            read = _Access(keys if succeeded else (), whole, succeeded, complete, reported=False)
+        else:
+            read = _Access(reported_read, False, True, True, reported=True)
+
+        if reported_change is None:
+            keys, complete = self._argument_keys(name, arguments, changes)
+            change = _Access(keys, whole, succeeded, complete, reported=False)
+        else:
+            # Even a successful batch may have carried write content for a skipped resource.
+            complete = True
+            if spec and spec.content_args:
+                keys, complete = self._argument_keys(name, arguments, changes)
+                complete = complete and set(keys).issubset(reported_change)
+            change = _Access(reported_change, whole, True, complete, reported=True)
+        return read, change
 
     def _plan(self, messages: list[Message]) -> list[tuple[_Owner, str]]:
         """Return each piece to replace with the call that superseded it, in message order."""
@@ -597,51 +731,50 @@ class SupersededResourceCompactionStrategy:
             issued, answered = (call_index, call_slot), (result_index, result_slot)
             call = included[call_index].contents[call_slot]
             result = included[result_index].contents[result_slot]
-            spec = self._by_name.get(call.name or "")
-            if spec is None or call.hosted or call.informational_only or not call.call_id:
+            name = call.name or ""
+            spec = self._by_name.get(name)
+            if call.hosted or call.informational_only or not call.call_id:
+                continue
+            if spec is None and self.resources_read is None and self.resources_changed is None:
                 continue
             parsed = _arguments(call)
             if parsed is None:
                 continue
             arguments = parsed[0]
-            read_keys = self._keys(spec.name, arguments, spec.reads)
-            change_keys = self._keys(spec.name, arguments, spec.changes)
             text = _result_text(result)
-            # Only a read's result is ever replaced, so only a read may stand on its stand-in;
-            # a changing call always has to pass the hook.
-            succeeded = self.succeeded is not None and (
-                (not spec.changes and _is_stand_in(included[result_index], result, text))
-                or self.succeeded(
-                    spec.name,
-                    {k: v for k, v in arguments.items() if k not in spec.content_args},
-                    text,
-                )
-            )
-            if not succeeded:
-                read_keys = []
-            if succeeded:
-                for key in change_keys:
-                    self._retire(pending_results, key, call.call_id, issued)
-                    # A partial change leaves an earlier edit's content current.
-                    if spec.whole:
+            stand_in = _is_stand_in(included[result_index], result, text)
+            if stand_in and self.resources_read is not None:
+                # A stand-in for a reported slice cannot establish a whole read.
+                continue
+            read, change = self._access(name, spec, arguments, text, stand_in)
+            if change.succeeded:
+                for key in change.keys:
+                    self._retire(
+                        pending_results, key, call.call_id, issued, changed_by_hook=change.reported
+                    )
+                    if change.whole:
                         self._retire(pending_arguments, key, call.call_id, issued)
                         whole_changes[key] = max(whole_changes.get(key, issued), issued)
-            if spec.whole and read_keys:
-                for key in read_keys:
+            if read.whole:
+                for key in read.keys:
                     self._retire(pending_arguments, key, call.call_id, issued)
-            # A payload that also holds an untracked resource may be its only current copy.
-            untracked = self._untracked(spec.name, arguments, (*spec.reads, *spec.changes))
-            if read_keys and not change_keys and not untracked:
-                owner = _Owner(included[result_index], result, is_result=True, call=call)
+            if read.keys and read.complete and not (spec and spec.changes) and not change.keys:
+                owner = _Owner(
+                    included[result_index],
+                    result,
+                    is_result=True,
+                    call=call,
+                    read_by_hook=read.reported,
+                )
                 owners.append(owner)
-                for key in read_keys:
-                    copy = _Copy(len(owners) - 1, issued, answered, spec.whole, current=True)
+                for key in read.keys:
+                    copy = _Copy(len(owners) - 1, issued, answered, read.whole, current=True)
                     owner.copies.append(copy)
                     pending_results.setdefault(key, []).append(copy)
                     if copy.whole:
                         newest_whole[key] = copy
                         whole_copies.setdefault(key, []).append(copy)
-            if spec.content_args and change_keys and not untracked:
+            if spec and spec.content_args and change.keys and change.complete and read.complete:
                 owner = _Owner(
                     included[call_index],
                     call,
@@ -650,8 +783,14 @@ class SupersededResourceCompactionStrategy:
                     call=call,
                 )
                 owners.append(owner)
-                for key in change_keys:
-                    copy = _Copy(len(owners) - 1, issued, answered, spec.whole, current=succeeded)
+                for key in change.keys:
+                    copy = _Copy(
+                        len(owners) - 1,
+                        issued,
+                        answered,
+                        change.whole,
+                        current=change.succeeded,
+                    )
                     owner.copies.append(copy)
                     pending_arguments.setdefault(key, []).append(copy)
                     if copy.whole and copy.current:
@@ -675,7 +814,13 @@ class SupersededResourceCompactionStrategy:
         return planned
 
     def _retire(
-        self, pending: dict[str, list[_Copy]], key: str, call_id: str, issued: tuple[int, int]
+        self,
+        pending: dict[str, list[_Copy]],
+        key: str,
+        call_id: str,
+        issued: tuple[int, int],
+        *,
+        changed_by_hook: bool = False,
     ) -> None:
         """Supersede the pending copies of ``key`` that had answered before ``call_id`` was issued.
 
@@ -690,6 +835,7 @@ class SupersededResourceCompactionStrategy:
         for copy in waiting:
             if copy.result < issued:
                 copy.superseded_by = call_id
+                copy.changed_by_hook = changed_by_hook
         if kept:
             pending[key] = kept
         else:

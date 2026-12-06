@@ -9,7 +9,7 @@ ARG DRAWIO_VERSION=32.6.1
 ARG DRAWIO_SHA256=515a975fbdb982e0d736b6f99248dbbb856a8b07bb72d6d3648a54b850fa33db
 COPY requirements.txt /opt/maf-drawio/requirements.txt
 RUN apk upgrade --no-cache \
-    && apk add --no-cache ca-certificates-bundle python-3.13 \
+    && apk add --no-cache 'openssl-4.0-libssl>=4.0.4-r0' 'openssl-4.0-libcrypto>=4.0.4-r0' ca-certificates-bundle python-3.13 \
        'libbrotlicommon1>=1.2.0-r7' 'libbrotlidec1>=1.2.0-r7' 'libbrotlienc1>=1.2.0-r7' \
        graphviz xvfb-run xauth xkbcomp xkeyboard-config font-misc ttf-dejavu \
        mesa-gbm alsa-lib gtk-3 libnss cups-libs libudev \

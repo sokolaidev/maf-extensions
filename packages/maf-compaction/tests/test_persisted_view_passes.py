@@ -756,15 +756,7 @@ async def _run_pass(registry: Any, session: AgentSession, messages: list[Message
             except CompactionBudgetExceeded:
                 return True
             finally:
-                handed_sources = registry._note_handed(
-                    session.session_id, strategy, handed, continued=strategy.pass_continued_view
-                )
-                if handed_sources is not None:
-                    await registry._persist_view(
-                        session.session_id, strategy, handed_sources=handed_sources
-                    )
-                elif registry.view_store is not None:
-                    registry.note_view_skip(session.session_id, ViewWriteSkip.TURN_UNMAPPED)
+                await registry._persist_handed_view(session.session_id, strategy, handed)
 
     await apply_compaction(messages, strategy=compact)
 
@@ -1178,11 +1170,8 @@ async def test_a_turn_whose_stack_was_evicted_keeps_its_handed_count() -> None:
     in_run = copy.deepcopy(transcript)
     await _run_pass(registry, session, in_run)
     handed = registry._handed["evicted"].count
-    after_first = await store.read(ViewKey("evicted", "agent", ViewPart.CURRENT))
-
-    def stored_now(before: Any) -> bool:
-        current = store._parts.get(ViewKey("evicted", "agent", ViewPart.CURRENT))
-        return current is not None and current.etag == before.etag
+    key = ViewKey("evicted", "agent", ViewPart.CURRENT)
+    assert await store.read(key) is not None
 
     await _run_pass(registry, other, _Rebuilding(transcript).hand())  # evicts the turn's stack
     await _run_pass(
@@ -1190,10 +1179,8 @@ async def test_a_turn_whose_stack_was_evicted_keeps_its_handed_count() -> None:
     )
 
     assert registry._handed["evicted"].count == handed
-    rebuilt = cast(_Composed, registry._cache["evicted"].strategy)
-    assert registry._note_handed("evicted", rebuilt, in_run, continued=False) is None
-    # The rebuilt stack wrote nothing: the turn's first write stays the stored view.
-    assert after_first is not None and stored_now(after_first)
+    assert not registry._handed["evicted"].mapped
+    assert await store.read(key) is None
 
 
 async def test_without_a_view_store_no_handed_count_is_kept() -> None:
@@ -1206,37 +1193,60 @@ async def test_without_a_view_store_no_handed_count_is_kept() -> None:
     assert registry._handed == {}
 
 
-async def test_a_turn_whose_carried_view_was_dropped_writes_no_more_views() -> None:
+async def test_a_failed_delete_retries_the_turns_version_on_its_next_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     transcript = _transcript(14, 10, 6)
     store = InMemoryViewStore()
     registry = _registry(_budget(transcript, 0.6), [], view_store=store)
     session = AgentSession(session_id="dropped")
     in_run = copy.deepcopy(transcript)
     await _run_pass(registry, session, in_run)
-    strategy = cast(_Composed, registry._cache["dropped"].strategy)
-    assert strategy.carries_view
-    written = store._parts[ViewKey("dropped", "agent", ViewPart.CURRENT)].etag
+    key = ViewKey("dropped", "agent", ViewPart.CURRENT)
+    stored = await store.read(key)
+    assert stored is not None
 
-    strategy.forget_carried_view()  # the carried-view cap, or a write conflict, mid-turn
-    await _run_pass(
-        registry, session, [*in_run, *_call_pair("calls_run1", "{}", "af-call-1", size=20_000)]
-    )
+    attempted: list[tuple[ViewKey, str]] = []
 
-    assert registry._handed["dropped"].mapped is False
-    assert store._parts[ViewKey("dropped", "agent", ViewPart.CURRENT)].etag == written
+    async def unavailable(key: ViewKey, *, etag: str) -> None:
+        attempted.append((key, etag))
+        raise OSError("store unavailable")
+
+    cast(_Composed, registry._cache["dropped"].strategy).forget_carried_view()
+    session.state["maf_compaction"]["strategy"]["shed_ids"].append("another-shed-id")
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "delete", unavailable)
+        await _guarded_run_pass(registry, session, copy.deepcopy(transcript))
+    assert attempted == [(key, stored.etag)]
+    assert not registry._handed["dropped"].mapped
+    assert await store.read(key) == stored
+    await _guarded_run_pass(registry, session, copy.deepcopy(transcript))
+    assert await store.read(key) is None
 
 
-async def test_a_turn_whose_carried_view_was_declined_writes_no_more_views(
-    caplog: pytest.LogCaptureFixture,
+async def test_a_turn_retires_a_restored_view_even_if_its_first_write_was_skipped(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
     store = InMemoryViewStore()
-    registry = _registry(_budget(transcript, 0.6), [], view_store=store)
     session = AgentSession(session_id="declined")
-    in_run = copy.deepcopy(transcript)
-    await _run_pass(registry, session, in_run)
-    assert cast(_Composed, registry._cache["declined"].strategy).carries_view
-    written = store._parts[ViewKey("declined", "agent", ViewPart.CURRENT)].etag
+    await _run_pass(_registry(budget, [], view_store=store), session, copy.deepcopy(transcript))
+    key = ViewKey("declined", "agent", ViewPart.CURRENT)
+    stored = await store.read(key)
+    assert stored is not None
+
+    registry = _registry(budget, [], view_store=store, stored_view_covers_run=False)
+    with monkeypatch.context() as patch, caplog.at_level(logging.INFO, logger=_LOGGER):
+        patch.setattr(
+            _Composed,
+            "persisted_view_parts_or_skip",
+            lambda *args, **kwargs: ViewWriteSkip.DECISIONS_MOVED,
+        )
+        await _run_pass(registry, session, copy.deepcopy(transcript))
+    assert _modes(caplog) == ["persisted view restored"]
+    assert await store.read(key) == stored
+    caplog.clear()
 
     # A list that no longer fits the carried view: an earlier message reads differently.
     changed = copy.deepcopy(transcript)
@@ -1246,7 +1256,37 @@ async def test_a_turn_whose_carried_view_was_declined_writes_no_more_views(
 
     assert _modes(caplog) == ["full (carried view declined)"], _modes(caplog)
     assert registry._handed["declined"].mapped is False
-    assert store._parts[ViewKey("declined", "agent", ViewPart.CURRENT)].etag == written
+    assert await store.read(key) == stored
+    await _run_pass(
+        registry, session, [*changed, *_call_pair("calls_run1", "{}", None, size=20_000)]
+    )
+    assert await store.read(key) is None
+
+
+async def test_an_unmapped_turn_leaves_another_writers_view_restorable(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = InMemoryViewStore()
+    registry = _registry(budget, [], view_store=store)
+    session = AgentSession(session_id="concurrent")
+    await _run_pass(registry, session, copy.deepcopy(transcript))
+
+    peer = copy.deepcopy(session)
+    await _run_pass(_registry(budget, [], view_store=store), peer, copy.deepcopy(transcript))
+    current = ViewKey(session.session_id, "agent", ViewPart.CURRENT)
+    published = await store.read(current)
+    assert published is not None
+    cast(_Composed, registry._cache[session.session_id].strategy).forget_carried_view()
+    for _ in range(2):
+        await _run_pass(registry, session, copy.deepcopy(transcript))
+
+    assert await store.read(current) == published
+    assert registry._view_turns[session.session_id].conflicts == 1
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _run_pass(_registry(budget, [], view_store=store), peer, copy.deepcopy(transcript))
+    assert _modes(caplog) == ["persisted view restored"]
 
 
 async def test_a_declined_stored_view_logs_where_and_why_it_stopped_matching(
@@ -1392,13 +1432,7 @@ async def _host_run_pass(
                 except CompactionBudgetExceeded:
                     return True
                 finally:
-                    handed_sources = registry._note_handed(
-                        session.session_id, strategy, handed, continued=strategy.pass_continued_view
-                    )
-                    if handed_sources is not None:
-                        await registry._persist_view(
-                            session.session_id, strategy, handed_sources=handed_sources
-                        )
+                    await registry._persist_handed_view(session.session_id, strategy, handed)
 
     await apply_compaction(messages, strategy=host)
 
@@ -1755,9 +1789,8 @@ async def test_each_turn_logs_one_info_line_of_how_it_began_and_what_it_wrote(
 ) -> None:
     """#3094: the turn line is the trend to follow.
 
-    A turn that lost its carried view mid-turn rebuilds, moving its decisions, and writes no
-    more; the next turn refuses the stored view and names the moved entries, then writes a view
-    of its own that the turn after it restores.
+    After a turn loses its carried view, the next turn starts without an offer and writes
+    a view the following turn restores.
     """
     transcript = _transcript(14, 10, 6)
     store = InMemoryViewStore()
@@ -1791,13 +1824,8 @@ async def test_each_turn_logs_one_info_line_of_how_it_began_and_what_it_wrote(
             "skipped=0, conflicts=0, unobserved=0."
         ),
     ], turns
-    refused = [line for line in lines if "bound to other" in line]
-    assert refused == [
-        (
-            "Compaction persisted view not offered: it is bound to other decisions or settings "
-            "(decisions: kept_records, record_edits, shed_ids)."
-        )
-    ], refused
+    assert not any("bound to other" in line for line in lines)
+    assert "Compaction persisted view not offered: a part is missing." in lines
     assert "trend" not in registry._view_turns
 
 
@@ -1964,10 +1992,13 @@ async def test_a_warm_registry_rebuilds_when_it_cannot_read_the_invalidation_rec
     before = await store.read(ViewKey(session.session_id, "agent", ViewPart.CURRENT))
     assert before is not None
     store.failing = True
+    session.state["maf_compaction"]["strategy"]["shed_ids"].append("another-shed-id")
     with caplog.at_level(logging.INFO, logger=_LOGGER):
         await _guarded_run_pass(owner, session, copy.deepcopy(raw))
     assert _outcome(caplog) == "rebuild reason=unreadable"
     assert await store.read(ViewKey(session.session_id, "agent", ViewPart.CURRENT)) == before
+    await _guarded_run_pass(owner, session, copy.deepcopy(raw))
+    assert await store.read(ViewKey(session.session_id, "agent", ViewPart.CURRENT)) is None
 
 
 async def test_a_cold_reader_rejects_both_old_parts_after_interrupted_invalidation(
@@ -2006,15 +2037,9 @@ async def _guarded_run_pass(registry: Any, session: AgentSession, messages: list
             try:
                 return await strategy.compact_before(messages, options={})
             finally:
-                handed_sources = registry._note_handed(
-                    session.session_id, strategy, handed, continued=strategy.pass_continued_view
+                await _guarded_view_io(
+                    registry._persist_handed_view(session.session_id, strategy, handed)
                 )
-                if handed_sources is not None:
-                    await _guarded_view_io(
-                        registry._persist_view(
-                            session.session_id, strategy, handed_sources=handed_sources
-                        )
-                    )
 
     await apply_compaction(messages, strategy=compact)
 
@@ -2295,18 +2320,16 @@ async def test_a_host_that_rebuilds_its_history_resumes_the_stored_passs_view_cu
 @pytest.mark.parametrize("covers_run", [False, True])
 async def test_a_stored_history_pass_does_not_cut_at_a_count_the_turn_no_longer_maps(
     covers_run: bool,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A turn whose carried view was dropped writes no more cut views, after the run either.
 
-    Its handed count no longer names the handed sources, so the stored-history pass leaves
-    the stored view as its last write left it when it would cut. Covering the whole stored
-    list needs no count, and writes as before.
+    Only a host that covers the whole stored list can publish a replacement after the run.
     """
     transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
     store = InMemoryViewStore()
-    registry = _registry(
-        _budget(transcript, 0.6), [], view_store=store, stored_view_covers_run=covers_run
-    )
+    registry = _registry(budget, [], view_store=store, stored_view_covers_run=covers_run)
     session = AgentSession(session_id="unmapped")
     in_run = copy.deepcopy(transcript)
     await _run_pass(registry, session, in_run)
@@ -2314,17 +2337,25 @@ async def test_a_stored_history_pass_does_not_cut_at_a_count_the_turn_no_longer_
     pair = _call_pair("calls_run1", "{}", "af-call-1", size=20_000)
     await _run_pass(registry, session, [*in_run, *pair])
     assert registry._handed["unmapped"].mapped is False
-    written = store._parts[ViewKey("unmapped", "agent", ViewPart.CURRENT)].etag
-    session.state["in_memory"] = {
-        "messages": [
-            *copy.deepcopy(transcript),
-            *copy.deepcopy(pair),
-            Message("assistant", ["Done."], message_id="answer1"),
-        ]
-    }
+    key = ViewKey("unmapped", "agent", ViewPart.CURRENT)
+    assert await store.read(key) is None
+    stored = [
+        *copy.deepcopy(transcript),
+        *copy.deepcopy(pair),
+        Message("assistant", ["Done."], message_id="answer1"),
+    ]
+    session.state["in_memory"] = {"messages": stored}
 
     provider = SessionCompactionProvider(registry, tokenizer=TOKENIZER, before=False)
     await provider.after_run(agent=None, session=session, context=None, state={})
 
-    unchanged = store._parts[ViewKey("unmapped", "agent", ViewPart.CURRENT)].etag == written
-    assert unchanged is not covers_run
+    assert (await store.read(key) is not None) is covers_run
+
+    next_turn = [*copy.deepcopy(stored), Message("user", ["Next."], message_id="question-next")]
+    expected = await _pass(_registry(budget, []), copy.deepcopy(session), copy.deepcopy(next_turn))
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        sent = await _pass(_registry(budget, [], view_store=store), session, next_turn)
+    assert sent == expected
+    assert _modes(caplog) == [
+        "persisted view restored" if covers_run else "full (nothing carried or saved)"
+    ]
