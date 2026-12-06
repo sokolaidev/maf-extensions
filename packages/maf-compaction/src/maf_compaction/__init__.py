@@ -71,6 +71,7 @@ from ._composed import (
 from ._decision_roles import make_decision_role_judge
 from ._handed_form import handed_form
 from ._media import MediaTokenEstimator
+from ._middleware_provider import CompactionMiddlewareProvider
 from ._nested import find_nested_strategy
 from ._persisted_view import (
     CompactedViewStore,
@@ -171,6 +172,7 @@ from ._usersummary import (
 from ._view_stores import VIEW_PREFIX, BlobViewStore, FileViewStore, view_name
 
 __all__ = [
+    "CompactionMiddlewareProvider",
     "DEFAULT_BAND_SHARE",
     "DEFAULT_CHAIN_GAIN_FRACTION",
     "DEFAULT_CHAIN_SECONDS",
