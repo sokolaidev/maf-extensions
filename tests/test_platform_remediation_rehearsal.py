@@ -701,6 +701,7 @@ def test_acquisition_reuses_authenticated_platform_scope(context, tmp_path, monk
                 "planner": rehearsal.acquire_plan,
                 "require_all_profiles": False,
                 "use_catalogue_monitor": False,
+                "failed_release_run": None,
             },
         )
         for attempt in range(1, attempts + 1)

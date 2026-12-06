@@ -53,6 +53,10 @@ def dispatch(workflow: str) -> None:
     ]
     if workflow == "chrome-image-update.yml":
         command += ["--field", "deliver=true", "--field", "reason=security"]
+    if workflow == "image-remediation.yml" and (release := os.environ.get("FAILED_RELEASE_RUN_ID")):
+        if not re.fullmatch(r"[1-9][0-9]*", release):
+            raise ValueError("Invalid failed release run ID")
+        command += ["--field", f"failed_release_run_id={release}"]
     subprocess.run(command, check=True, timeout=60)
     print(f"Dispatched {workflow} on main.")
 

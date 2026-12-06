@@ -43,7 +43,8 @@ def test_app_token_is_scoped_to_fixed_repository_release_metadata(
 
     def run(command, **kwargs):
         seen.append((command, kwargs))
-        return subprocess.CompletedProcess(command, 0, stdout=b"{}")
+        response = b"HTTP/2.0 200 OK\r\n\r\n{}" if "--include" in command else b"{}"
+        return subprocess.CompletedProcess(command, 0, stdout=response)
 
     monkeypatch.setattr("container_release_history.subprocess.run", run)
     GitHub().request(endpoint, method=method)

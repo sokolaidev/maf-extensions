@@ -401,7 +401,9 @@ def main() -> None:
     args = parser.parse_args()
     work = args.work.resolve()
     if args.command == "acquire":
-        result = acquire(GitHub(), ROOT, work)
+        result = acquire(
+            GitHub(), ROOT, work, failed_release_run=os.environ.get("FAILED_RELEASE_RUN_ID", "")
+        )
         status = acquisition_summary(work, result)
         if result is None:
             outputs({"status": status, "updates": "false", "providers": "[]"})

@@ -864,6 +864,8 @@ def main() -> None:
     parser.add_argument("--variant", choices=("baseline", "candidate"))
     parser.add_argument("--bot")
     parser.add_argument("--artifact-id", type=int)
+    parser.add_argument("--split-delivery", action="store_true")
+    parser.add_argument("--target", choices=("source", *PROFILES))
     args = parser.parse_args()
     run_id = None
     if args.command == "publish":
@@ -926,13 +928,38 @@ def main() -> None:
             args.results,
             baselines=args.baselines,
         )
+    elif args.command == "publish" and args.target not in (None, "source"):
+        if not args.bot or not args.artifact_id:
+            parser.error("replacement delivery requires bot and qualification artifact")
+        report = read(work / "qualified.json")
+        requests = [r for r in report["replacementRequests"] if r["profile"] == args.target]
+        if len(requests) != 1:
+            raise ValueError("Expected one qualified replacement for the selected profile")
+        url = f"https://github.com/{REPOSITORY}/actions/runs/{run_id}/artifacts/{positive_id(args.artifact_id)}"
+        receipt = read(work / "receipt.json")
+        retry = False
+        try:
+            replacement_base(GitHub(), receipt, requests[0])
+            delivery = publish_replacement(requests[0], receipt, args.bot, url)
+        except (EvidenceChanging, HistoryAdvanced) as error:
+            delivery = {"status": "deferred", "reason": str(error)}
+            retry = True
+        write(work / "publication.json", {"replacementRequests": {args.target: delivery}})
+        outputs({"refresh": "true" if retry else "false"})
     else:
         if args.results is None:
             parser.error("qualification requires results")
         report = qualify(ROOT, work, args.results)
         receipt = read(work / "receipt.json")
-        requests = report["replacementRequests"]
+        requests = [] if args.target == "source" else report["replacementRequests"]
         source_ready = report["status"] == "ready" and not refresh
+        if args.command == "qualify" and args.split_delivery:
+            targets = (["source"] if source_ready else []) + [r["profile"] for r in requests]
+            if len(set(targets)) != len(targets) or not set(targets) <= {"source", *PROFILES}:
+                raise ValueError("Invalid qualified delivery targets")
+            write(work / "qualified.json", report)
+            outputs({"targets": json.dumps(targets)})
+            return
         if args.command == "qualify":
             write(work / "qualification.json", report)
         elif report != read(work / "qualified.json"):
