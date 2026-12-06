@@ -582,6 +582,89 @@ def test_latest_state_is_rechecked(current_state, monkeypatch, change):
             acquisition.current(acquisition.GitHub(), receipt)
 
 
+@pytest.mark.parametrize(
+    ("run_change", "artifact_change", "error"),
+    [
+        ({}, {}, None),
+        ({"id": 457, "run_number": 11}, {}, "superseded"),
+        ({"run_attempt": 3}, {}, "superseded"),
+        ({"head_sha": "f" * 40}, {}, "superseded"),
+        ({"status": "in_progress", "conclusion": None}, {}, "superseded"),
+        ({"conclusion": "success"}, {}, "superseded"),
+        ({}, None, "evidence changed"),
+        ({}, {"id": 790}, "evidence changed"),
+        ({}, {"digest": "sha256:" + "f" * 64}, "evidence changed"),
+    ],
+    ids=[
+        "unchanged",
+        "new-dispatch",
+        "rerun",
+        "source",
+        "in-progress",
+        "success",
+        "missing-artifact",
+        "artifact-id",
+        "artifact-digest",
+    ],
+)
+def test_current_rechecks_failed_candidate_before_delivery(
+    current_state, monkeypatch, run_change, artifact_change, error
+):
+    profile, revision = "opentofu-avm", "a" * 40
+    run = {
+        "id": 456,
+        "run_number": 10,
+        "run_attempt": 2,
+        "status": "completed",
+        "conclusion": "failure",
+        "head_sha": revision,
+        "event": "workflow_dispatch",
+        "head_branch": "main",
+        "head_repository": {"full_name": REPOSITORY},
+        "path": ".github/workflows/container-image-release.yml",
+        "display_title": f"Publish {profile}:0.4.2 to public GHCR",
+    }
+    candidate = {
+        "profile": profile,
+        "run": 456,
+        "attempt": 2,
+        "source": revision,
+        "artifact": 789,
+        "digest": IMAGE,
+        "assessedAt": AT,
+    }
+    receipt = current_state | {"failedCandidates": [candidate]}
+    runs = [run | run_change]
+    if "id" in run_change:
+        runs.append(run)
+    artifact = {
+        "name": "failed-preparation-456-2",
+        "id": 789,
+        "digest": IMAGE,
+        "expired": False,
+        "workflow_run": {"id": 456},
+    }
+    artifacts = [] if artifact_change is None else [artifact | artifact_change]
+    endpoint = f"repos/{REPOSITORY}/actions"
+    responses = {
+        f"{endpoint}/workflows/container-image-release.yml/runs?per_page=100&page=1": {
+            "total_count": len(runs),
+            "workflow_runs": runs,
+        },
+        f"{endpoint}/runs/456/artifacts?per_page=100": {
+            "total_count": len(artifacts),
+            "artifacts": artifacts,
+        },
+    }
+    client = acquisition.GitHub()
+    monkeypatch.setattr(client, "request", lambda path: encode(responses[path]))
+    if error is None:
+        assert acquisition.current(client, receipt) == SOURCE
+    else:
+        with pytest.raises(acquisition.EvidenceChanging, match=error):
+            acquisition.current(client, receipt)
+
+
 def test_replacement_freshness_defers_new_version_reservation(current_state, monkeypatch):
     snapshot = SimpleNamespace(reference=current_state["catalogue"], catalogue={"releases": {}})
     monkeypatch.setattr(acquisition, "History", lambda _: SimpleNamespace(head=lambda: snapshot))
