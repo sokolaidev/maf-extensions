@@ -148,6 +148,7 @@ def test_failed_preparation_authenticates_the_candidate_before_planning(
         "status": "completed",
         "conclusion": "failure",
         "head_sha": candidate["sourceCommit"],
+        "updated_at": "2026-11-09T12:00:00Z" if mismatch == "stale" else AT,
         "display_title": "Publish terraform-random:0.2.3 to public GHCR",
     }
     if mismatch == "sourceCommit":
@@ -216,6 +217,58 @@ def test_failed_release_selection_ignores_forks_and_superseded_failures(monkeypa
     fork = row | {"id": 125, "run_number": 12, "head_repository": {"full_name": "other/repo"}}
     monkeypatch.setattr(failed, "action_listing", lambda *_: [fork, newer, row])
     assert failed.release_runs(failed.GitHub()) == {"opentofu-avm": newer}
+
+
+def test_a_recent_rerun_cannot_supersede_a_later_dispatch_outside_the_lookback(monkeypatch):
+    profile = "opentofu-avm"
+    rerun = {
+        "id": 123,
+        "run_number": 10,
+        "run_attempt": 2,
+        "conclusion": "failure",
+        "event": "workflow_dispatch",
+        "head_branch": "main",
+        "path": f".github/workflows/{failed.WORKFLOW}",
+        "head_repository": {"full_name": failed.REPOSITORY},
+        "display_title": f"Publish {profile}:0.4.2 to public GHCR",
+        "created_at": "2026-11-01T00:00:00Z",
+        "updated_at": AT,
+    }
+    newer = rerun | {
+        "id": 124,
+        "run_number": 11,
+        "run_attempt": 1,
+        "conclusion": "success",
+        "created_at": "2026-11-02T00:00:00Z",
+        "updated_at": "2026-11-02T00:05:00Z",
+    }
+    client = failed.GitHub()
+
+    def request(endpoint):
+        if endpoint.endswith("/runs/123"):
+            return json.dumps(rerun).encode()
+        cutoff = endpoint.partition("created=%3E%3D")[2].partition("&")[0]
+        runs = [run for run in (newer, rerun) if run["created_at"] >= cutoff]
+        return json.dumps({"total_count": len(runs), "workflow_runs": runs}).encode()
+
+    monkeypatch.setattr(failed, "now", lambda: AT)
+    monkeypatch.setattr(client, "request", request)
+    assert failed.release_runs(client, "123")[profile] == newer
+
+
+def test_missing_trigger_is_rejected_before_selecting_a_release(monkeypatch):
+    monkeypatch.setattr(failed, "action_listing", lambda *_: [])
+    with pytest.raises(ValueError, match="missing from release workflow history"):
+        failed.release_runs(failed.GitHub(), "123")
+
+
+def test_old_failed_release_does_not_restore_expired_artifacts(tmp_path, monkeypatch):
+    run = {"status": "completed", "conclusion": "failure", "updated_at": "2026-11-01T12:00:00Z"}
+    monkeypatch.setattr(failed, "now", lambda: AT)
+    assert (
+        failed.restore_candidate(failed.GitHub(), tmp_path, "d" * 40, tmp_path, "opentofu-avm", run)
+        is None
+    )
 
 
 def provider_path(provider):

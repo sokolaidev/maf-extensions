@@ -237,7 +237,7 @@ def platform_artifacts(
             if name.startswith(prefix)
             and re.fullmatch(r"[a-z][a-z0-9-]*", name.removeprefix(prefix))
         }
-        if qualification in current or current.intersection(shards) or (shards and not current):
+        if qualification in current or current.intersection(shards) or not current:
             if qualification not in names:
                 names.append(qualification)
             return [*names, *sorted(shards)], shards

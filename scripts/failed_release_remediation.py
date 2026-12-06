@@ -22,17 +22,14 @@ MEMBERS = {"manifest.json", "candidate.json", "assessment.json", "sbom.syft.json
 
 def release_runs(client: GitHub, *triggers: str) -> dict[str, dict[str, Any]]:
     """Keep the newest dispatch for each profile, including a newly retried older run."""
-    since = (timestamp(now()) - timedelta(hours=48)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    requested = set(filter(None, triggers))
+    if any(not re.fullmatch(r"[1-9][0-9]*", trigger) for trigger in requested):
+        raise ValueError("Invalid candidate release run")
     endpoint = f"repos/{REPOSITORY}/actions/workflows/{WORKFLOW}/runs"
-    runs = action_listing(
-        client,
-        f"{endpoint}?branch=main&event=workflow_dispatch&created=%3E%3D{since}",
-        "workflow_runs",
-    )
-    for trigger in filter(None, triggers):
-        if not re.fullmatch(r"[1-9][0-9]*", trigger):
-            raise ValueError("Invalid candidate release run")
-        runs.append(decode(client.request(f"repos/{REPOSITORY}/actions/runs/{trigger}")))
+    # Creation-time filters miss old reruns and cap GitHub searches at 1,000 runs.
+    runs = action_listing(client, endpoint, "workflow_runs")
+    if not requested.issubset(str(run["id"]) for run in runs):
+        raise ValueError("Requested run is missing from release workflow history")
     latest: dict[str, dict[str, Any]] = {}
     for run in sorted(runs, key=lambda row: (row["run_number"], row["run_attempt"])):
         if (
@@ -65,6 +62,8 @@ def restore_candidate(
 ) -> tuple[Path, dict[str, Any]] | None:
     """Admit only a completed vulnerability assessment for an unchanged image recipe."""
     if run["status"] != "completed" or run["conclusion"] != "failure":
+        return None
+    if timestamp(run["updated_at"]) < timestamp(now()) - timedelta(hours=48):
         return None
     revision = run["head_sha"]
     if any(

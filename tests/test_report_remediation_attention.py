@@ -33,6 +33,18 @@ def test_partial_platform_rerun_recovers_siblings_from_the_same_qualification():
     assert report.platform_artifacts("123", "4", reporter_only, artifacts) == (names, shards)
 
 
+def test_reporter_only_rerun_uses_the_newest_qualification_without_deliveries():
+    old = "2026-12-01T10:00:00Z"
+    newest = "platform-remediation-qualification-123-2"
+    artifacts = {
+        "platform-remediation-qualification-123-1": {"id": 41, "created_at": old},
+        "platform-remediation-delivery-41-source": {"created_at": old},
+        newest: {"id": 42, "created_at": "2026-12-01T11:00:00Z"},
+    }
+    started = datetime.fromisoformat("2026-12-01T12:00:00Z")
+    assert report.platform_artifacts("123", "3", started, artifacts) == ([newest], {})
+
+
 def finding(status="unsupported-component", component="python", **extra):
     return {
         "profile": "antivirus",
