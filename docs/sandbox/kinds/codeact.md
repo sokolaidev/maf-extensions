@@ -39,7 +39,9 @@ Hosts that run self-contained Bash, jq or PowerShell harnesses can select the Li
 
 The profile shares the shell image's verified Bash and PowerShell archives, adds a checksum-pinned jq executable, and provides `python3`, `sh` and `nohup`. It runs as UID 0 so it can write declared outputs into the root-owned directories ACAS creates. The harness works over staged files with the kind's default closed egress. The image omits Azure CLI.
 
-Docker release qualification calls `execute_code` with a staged JSON fixture, runs all three tools through Python subprocesses, and checks the declared output's bytes and container cleanup. For ACAS, [import](../../../packages/maf-sandbox-acas/scripts/import_disk_image.py) the same registry digest into the sandbox group and dispatch [CodeAct tools ACAS qualification](../../../.github/workflows/codeact-tools-acas.yml) on `main` with that full image reference. It runs the same tool call and checks that the service reports the acquired sandbox gone.
+Docker release qualification calls `execute_code` with a staged JSON fixture, runs all three tools through Python subprocesses, and checks the declared output's bytes and container cleanup.
+
+For ACAS, dispatch [CodeAct tools ACAS qualification](../../../.github/workflows/codeact-tools-acas.yml) on `main` with the full released image reference. Select `import_image=true` to [import the digest](../../../packages/maf-sandbox-acas/scripts/import_disk_image.py) into the configured sandbox group on first use. Once the import succeeds, leave `import_image` off for subsequent runs, including retries after a harness failure. The harness resolves the imported digest, runs the same tool call and checks that the service reports the acquired sandbox gone.
 
 ## Files and artifacts
 
