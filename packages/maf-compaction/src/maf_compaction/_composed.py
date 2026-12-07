@@ -3038,8 +3038,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         host handed the run, which it has stored. A message the run produced reaches the next
         turn as the host stored it, which can differ from what the pass saw (another message
         id, an argument written differently), and would make the whole view misfit; left out,
-        it is simply new history after the view. None when an inserted message stands for
-        sources on both sides of that cut.
+        it is simply new history after the view. When an inserted message would stand for
+        sources on both sides of that cut, the view is cut at the turn's user message instead;
+        None when that cut cannot be made either.
         """
         parts = self.persisted_view_parts_or_skip(
             unchanged_earlier=unchanged_earlier, handed_sources=handed_sources
@@ -3072,8 +3073,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             # the part left out while the kept part shows the handed one excluded: kept without
             # it, the view would lose those facts. A record stands for records on its own side
             # of the turn boundary only, so that can happen only when the host handed part of
-            # the current turn (#3115), or no turn has started and every record is on one side;
-            # then the turn's earlier write stays the stored view.
+            # the current turn (#3115), or no turn has started and every record is on one side.
             turn_start = source_turn_start(carried.states, carried.contents, carried.links)
             if handed is None or (
                 (turn_start is None or handed_sources > turn_start + 1)
@@ -3082,7 +3082,19 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     for entry in handed[1]["order"]
                 )
             ):
-                return ViewWriteSkip.PRODUCED_ACROSS_CUT
+                # Cut at the turn's user message instead, which no record crosses, so the next
+                # turn redoes the current turn rather than the whole history (#3241). A stored
+                # user summary after that message would put the turn's start in the earlier
+                # part; then, as with no turn, the turn's earlier write stays the stored view.
+                handed = (
+                    split_layout_data(data, turn_start + 1)
+                    if turn_start is not None
+                    and turn_start + 1 < handed_sources
+                    and source_turn_boundary(carried.states) == turn_start
+                    else None
+                )
+                if handed is None:
+                    return ViewWriteSkip.PRODUCED_ACROSS_CUT
             data = handed[0]
         boundary = min(source_turn_boundary(carried.states), len(data["sources"]))
         parts = split_layout_data(data, boundary)
