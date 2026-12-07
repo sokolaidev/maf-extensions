@@ -132,7 +132,7 @@ def test_older_record_controls_remain_absent_on_roundtrip():
     assert "view_mode" in restored.unrecorded_compaction_fields
     assert "pending_record_share" in restored.unrecorded_compaction_fields
     assert "resource_tools" in restored.unrecorded_compaction_fields
-    assert SCHEMA_VERSION == 30
+    assert SCHEMA_VERSION == 31
 
 
 def test_a_record_of_the_retired_saved_view_mode_still_loads_but_cannot_run():
