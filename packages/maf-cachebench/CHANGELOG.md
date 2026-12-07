@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.1](https://github.com/sokolaidev/maf-extensions/compare/maf-cachebench-v0.13.0...maf-cachebench-v0.13.1) (2026-12-07)
+
+
+### Fixes
+
+* prevent superseded write placeholders and report corrupted files ([#3245](https://github.com/sokolaidev/maf-extensions/issues/3245)) ([a021408](https://github.com/sokolaidev/maf-extensions/commit/a021408b0d4ffa7eea4816d5b5899210711fcf6c))
+
 ## [0.13.0](https://github.com/sokolaidev/maf-extensions/compare/maf-cachebench-v0.12.2...maf-cachebench-v0.13.0) (2026-12-06)
 
 

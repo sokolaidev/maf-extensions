@@ -279,7 +279,7 @@ class RecallScenario:
     file tool by its own name.
     """
     file_facts: tuple[FileFact, ...] = ()
-    """The file-editing scenario's planted values, scored current, stale or missing."""
+    """The file-editing scenario's planted values."""
 
 
 def render_codes(codes: tuple[str, ...]) -> str:

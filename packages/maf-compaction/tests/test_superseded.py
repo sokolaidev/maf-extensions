@@ -40,6 +40,7 @@ from maf_compaction import (
     ToolResultAnchoredSummarizationCompactionStrategy,
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     UserTurnAnchoredSummarizationCompactionStrategy,
+    is_superseded_stand_in,
     maf_file_access_resources_read,
     maf_file_access_succeeded,
     set_preserved,
@@ -55,6 +56,7 @@ REPLACE = "file_access_replace"
 REPLACE_LINES = "file_access_replace_lines"
 DELETE = "file_access_delete"
 BODY = "value=" + "v" * 400
+OMIT_TOOLS = tuple(replace(tool, omit_content_args=True) for tool in MAF_FILE_ACCESS_TOOLS)
 
 
 def _call(call_id: str, name: str, arguments: Any) -> Message:
@@ -99,7 +101,7 @@ def _replace(call_id: str, file_name: str = "a.txt") -> list[Message]:
 
 def _strategy(**kwargs: Any) -> SupersededResourceCompactionStrategy:
     kwargs.setdefault("succeeded", maf_file_access_succeeded)
-    return SupersededResourceCompactionStrategy(MAF_FILE_ACCESS_TOOLS, **kwargs)
+    return SupersededResourceCompactionStrategy(OMIT_TOOLS, **kwargs)
 
 
 def _result_of(messages: list[Message], call_id: str) -> Content:
@@ -132,9 +134,7 @@ async def test_read_write_read_keeps_only_the_newest_copy() -> None:
     strategy = _strategy()
     assert await strategy(messages)
     assert _stale(messages, "r1", by="w1")
-    assert _arguments_of(messages, "w1")["content"] == SUPERSEDED_ARGUMENT_TEMPLATE.format(
-        call_id="r2"
-    )
+    assert "content" not in _arguments_of(messages, "w1")
     assert _arguments_of(messages, "w1")["file_name"] == "a.txt"
     assert _result_of(messages, "r2").result == BODY
     assert strategy.resource_results_shortened == 1
@@ -157,19 +157,57 @@ async def test_a_later_whole_read_retires_a_stale_whole_read_and_the_edit_argume
     assert await _strategy()(messages)
     assert _stale(messages, "r1", by="e1")
     arguments = _arguments_of(messages, "e1")
-    stand_in = SUPERSEDED_ARGUMENT_TEMPLATE.format(call_id="r2")
-    assert arguments["old_string"] == stand_in and arguments["new_string"] == stand_in
+    assert arguments == {"file_name": "a.txt"}
     assert _result_of(messages, "r2").result == BODY
 
 
 async def test_write_content_is_superseded_by_a_later_write() -> None:
     messages = [*_write("w1"), *_write("w2")]
     assert await _strategy()(messages)
-    assert _arguments_of(messages, "w1")["content"] == SUPERSEDED_ARGUMENT_TEMPLATE.format(
-        call_id="w2"
-    )
+    assert "content" not in _arguments_of(messages, "w1")
     # The newest whole copy is the second write's body.
     assert _arguments_of(messages, "w2")["content"] == BODY
+
+
+@pytest.mark.parametrize("as_string", [False, True])
+async def test_file_preset_preserves_required_arguments_verbatim(as_string: bool) -> None:
+    history = [*_read("r0"), *_write("w1"), *_replace("e1"), *_read("r2")]
+    calls = [c for m in history for c in m.contents if c.type == "function_call"]
+    if as_string:
+        for call in calls:
+            call.arguments = json.dumps(call.arguments, indent=2)
+    original = deepcopy([c.arguments for c in calls])
+    strategy = SupersededResourceCompactionStrategy(
+        MAF_FILE_ACCESS_TOOLS, succeeded=maf_file_access_succeeded
+    )
+    assert await strategy(history)
+    assert _stale(history, "r0", by="w1")
+    assert [c.arguments for c in calls] == original
+    assert strategy.resource_arguments_shortened == 0
+
+
+def test_legacy_argument_edits_replay_the_exact_signed_prefix() -> None:
+    original = [*_write("w1"), *_read("r2")]
+    digest = "3e406fc61972309d35912198a5d7b9605421ad7db148de59156d4c91b5aee1b8"
+    key = json.dumps(["arguments", "call-w1", 0, "w1", digest])
+    restored = SupersededResourceCompactionStrategy(
+        MAF_FILE_ACCESS_TOOLS, succeeded=maf_file_access_succeeded
+    )
+    restored.restore_session_state({"accepted_edits": [[key, "r2"]]})
+    original.append(_reasoning("signed"))
+    assert restored.apply(original)
+    assert _arguments_of(original, "w1")["content"] == SUPERSEDED_ARGUMENT_TEMPLATE.format(
+        call_id="r2"
+    )
+
+
+@pytest.mark.parametrize("template", [SUPERSEDED_ARGUMENT_TEMPLATE, SUPERSEDED_RESULT_TEMPLATE])
+def test_host_guard_matches_only_an_entire_notice(template: str) -> None:
+    marker = template.format(call_id="call-12_3")
+    assert is_superseded_stand_in(marker)
+    for ordinary in [None, 42, [marker], "", f"literal {marker}", marker + "\n", marker + marker]:
+        assert not is_superseded_stand_in(ordinary)
+    assert not is_superseded_stand_in(template.format(call_id=""))
 
 
 async def test_the_newest_whole_copy_is_never_shortened() -> None:
@@ -197,9 +235,7 @@ async def test_a_failed_write_supersedes_nothing() -> None:
 async def test_a_failed_write_body_still_goes_once_a_whole_read_follows() -> None:
     messages = [*_write("w1", ok=False), *_read("r1")]
     assert await _strategy()(messages)
-    assert _arguments_of(messages, "w1")["content"] == SUPERSEDED_ARGUMENT_TEMPLATE.format(
-        call_id="r1"
-    )
+    assert "content" not in _arguments_of(messages, "w1")
 
 
 async def test_disjoint_partial_edits_keep_both_arguments() -> None:
@@ -294,9 +330,8 @@ def _minified_write(call_id: str, content: str, extra: str = "") -> list[Message
 
 
 async def test_a_string_argument_is_replaced_only_when_the_whole_string_shrinks() -> None:
-    stand_in = SUPERSEDED_ARGUMENT_TEMPLATE.format(call_id="w2")
-    # One character longer than the stand-in, beside a number that re-serializes longer.
-    messages = [*_minified_write("w1", "c" * (len(stand_in) + 1), ',"n":1E5'), *_write("w2")]
+    # Expanding the other numbers costs more bytes than dropping the content field saves.
+    messages = [*_minified_write("w1", "c", ',"n":[1E5,1E5,1E5,1E5]'), *_write("w2")]
     original = messages[0].contents[0].arguments
     strategy = _strategy()
     assert not await strategy(messages)
@@ -306,8 +341,7 @@ async def test_a_string_argument_is_replaced_only_when_the_whole_string_shrinks(
 
 
 async def test_a_string_argument_reports_what_its_string_lost() -> None:
-    stand_in = SUPERSEDED_ARGUMENT_TEMPLATE.format(call_id="w2")
-    messages = [*_minified_write("w1", "c" * (len(stand_in) + 1)), *_write("w2")]
+    messages = [*_minified_write("w1", BODY), *_write("w2")]
     original = str(messages[0].contents[0].arguments)
     strategy = _strategy()
     assert await strategy(messages)
@@ -315,7 +349,7 @@ async def test_a_string_argument_reports_what_its_string_lost() -> None:
     assert len(rewritten) < len(original)
     assert strategy.resource_chars_reclaimed == len(original) - len(rewritten)
     assert strategy.resource_arguments_shortened == 1
-    assert json.loads(rewritten)["content"] == stand_in
+    assert "content" not in json.loads(rewritten)
 
 
 async def test_many_writes_to_one_resource_retire_each_copy_once() -> None:
@@ -324,8 +358,7 @@ async def test_many_writes_to_one_resource_retire_each_copy_once() -> None:
     strategy = _strategy()
     assert await strategy(messages)
     for index in range(writes - 1):
-        expected = SUPERSEDED_ARGUMENT_TEMPLATE.format(call_id=f"w{index + 1}")
-        assert _arguments_of(messages, f"w{index}")["content"] == expected
+        assert "content" not in _arguments_of(messages, f"w{index}")
     assert _arguments_of(messages, f"w{writes - 1}")["content"] == BODY
     # Each earlier write is superseded once, by the next, and never visited again.
     assert strategy._copies_visited == writes - 1  # pyright: ignore[reportPrivateUsage]
@@ -397,6 +430,8 @@ def test_specs_are_validated() -> None:
         ResourceTool("odd", reads=("f",), content_args=("c",))
     with pytest.raises(ValueError, match="unique"):
         SupersededResourceCompactionStrategy([ResourceTool("a", reads=("f",))] * 2)
+    with pytest.raises(ValueError, match="resource identity"):
+        ResourceTool("write", changes=("path",), content_args=("path",), omit_content_args=True)
 
 
 @pytest.mark.parametrize(
@@ -525,7 +560,7 @@ def test_reported_changes_use_the_spec_and_bypass_the_call_verdict(whole: bool) 
         return maf_file_access_succeeded(tool, args, text)
 
     strategy = SupersededResourceCompactionStrategy(
-        (*MAF_FILE_ACCESS_TOOLS, ResourceTool("batch", changes=("paths",), whole=whole)),
+        (*OMIT_TOOLS, ResourceTool("batch", changes=("paths",), whole=whole)),
         succeeded=succeeded,
         resources_changed=_batch_changed,
     )
@@ -539,7 +574,7 @@ def test_reported_changes_use_the_spec_and_bypass_the_call_verdict(whole: bool) 
     ]
     assert strategy.apply(messages)
     assert _stale(messages, "a", by="c") and not _stale(messages, "b", by="c")
-    assert (_arguments_of(messages, "w")["content"] != BODY) == whole
+    assert ("content" not in _arguments_of(messages, "w")) == whole
 
 
 @pytest.mark.parametrize(
@@ -633,9 +668,11 @@ def _composed(**kwargs: Any) -> ToolResultAndUserTurnAnchoredSummarizationCompac
     )
 
 
-def _on(**kwargs: Any) -> ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
+def _on(
+    *, tools: tuple[ResourceTool, ...] = OMIT_TOOLS, **kwargs: Any
+) -> ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     return _composed(
-        resource_tools=MAF_FILE_ACCESS_TOOLS,
+        resource_tools=tools,
         resource_succeeded=maf_file_access_succeeded,
         **kwargs,
     )
@@ -679,10 +716,11 @@ async def test_below_the_trigger_the_stage_does_nothing() -> None:
     assert strategy.resource_results_shortened == 0
 
 
-async def test_over_the_trigger_it_runs_first_and_the_record_phase_sees_the_shorter_prompt() -> (
-    None
-):
-    strategy = _on()
+@pytest.mark.parametrize("tools,omits", [(MAF_FILE_ACCESS_TOOLS, False), (OMIT_TOOLS, True)])
+async def test_over_the_trigger_it_runs_first_and_the_record_phase_sees_the_shorter_prompt(
+    tools: tuple[ResourceTool, ...], omits: bool
+) -> None:
+    strategy = _on(tools=tools)
     messages = _file_conversation()
     seen: list[int] = []
     original = strategy.tool_results.compact_against
@@ -700,7 +738,11 @@ async def test_over_the_trigger_it_runs_first_and_the_record_phase_sees_the_shor
     assert seen and seen[0] < entry
     assert seen[0] == _size(deepcopy(messages))
     assert strategy.resource_results_shortened == 1
-    assert strategy.resource_arguments_shortened == 1
+    assert strategy.resource_arguments_shortened == int(omits)
+    if omits:
+        assert "content" not in _arguments_of(messages, "w1")
+    else:
+        assert _arguments_of(messages, "w1")["content"] == BODY
 
 
 async def test_the_latch_holds_under_the_trigger_and_survives_a_restore() -> None:
@@ -1101,9 +1143,8 @@ async def test_two_parallel_writes_of_one_file_both_keep_their_content() -> None
     # A read issued once both had answered still supersedes both.
     messages += _read("r2")
     assert await _strategy()(messages)
-    stand_in = SUPERSEDED_ARGUMENT_TEMPLATE.format(call_id="r2")
-    assert _arguments_of(messages, "w1")["content"] == stand_in
-    assert _arguments_of(messages, "w2")["content"] == stand_in
+    assert "content" not in _arguments_of(messages, "w1")
+    assert "content" not in _arguments_of(messages, "w2")
 
 
 def _plain_key(tool: str, argument: str, value: Any) -> str | None:
@@ -1147,7 +1188,9 @@ _PAIR_WRITE = "write_pair"
 _PAIR_TOOLS = (
     *MAF_FILE_ACCESS_TOOLS,
     ResourceTool(_PAIR_READ, reads=("first", "second")),
-    ResourceTool(_PAIR_WRITE, changes=("first", "second"), content_args=("content",)),
+    ResourceTool(
+        _PAIR_WRITE, changes=("first", "second"), content_args=("content",), omit_content_args=True
+    ),
 )
 
 
@@ -1459,7 +1502,7 @@ def _reasoned_stack(
             client=_Summarizer(),
             max_summary_input_tokens=100_000,
         ),
-        resource_tools=MAF_FILE_ACCESS_TOOLS,
+        resource_tools=OMIT_TOOLS,
         resource_succeeded=maf_file_access_succeeded,
         overflow_policy=policy,  # type: ignore[arg-type]
     )
@@ -1496,6 +1539,8 @@ async def test_an_edit_made_across_reasoning_is_put_back_once_under_budget_again
     await roomy(stored)
     assert _stale(stored, "r0", by="w0")
     assert _result_of(stored, "r0").result == _result_of(sent, "r0").result
+    assert "content" not in _arguments_of(stored, "w0")
+    assert _arguments_of(stored, "w0") == _arguments_of(sent, "w0")
 
 
 def _closure_key(aliases: dict[str, str]) -> Any:
