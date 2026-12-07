@@ -172,7 +172,7 @@ def update(
     active: bool = True,
     related: list[dict] | None = None,
     observation: tuple[str, int, int] | None = None,
-    image_digests: list[str] | None = None,
+    images: list[dict] | None = None,
 ) -> dict[str, str] | None:
     """Refresh an open tracker without mutating closed reports or creating empty ones."""
     if issue is not None and issue.get("state") == "closed":
@@ -210,8 +210,8 @@ def update(
     remember(saved, lane, signals, active)
     if observation is not None:
         saved[lane]["observation"] = observation
-    if image_digests:
-        saved[lane]["imageDigests"] = image_digests
+    if images:
+        saved[lane]["images"] = images
     start, end = f"<!-- image-issue-section:{lane} -->", f"<!-- /image-issue-section:{lane} -->"
     section = f"{start}\n{content}\n{end}"
     pattern = re.compile(re.escape(start) + r".*?" + re.escape(end), re.DOTALL)

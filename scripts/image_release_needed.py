@@ -768,7 +768,6 @@ def reconcile(
 def recover_remediation(issue: dict, record: dict, state: dict, superseded: list[dict]) -> dict:
     """Retire findings on replaced images while preserving unrelated reporter decisions."""
     profile = record["profile"]
-    old_digests = {r["registryDigest"] for r in superseded}
     old_findings = {
         f["id"]
         for r in superseded
@@ -781,10 +780,19 @@ def recover_remediation(issue: dict, record: dict, state: dict, superseded: list
         if lane not in {"platform", "go"} or not saved["active"]:
             continue
         signals = set(saved["signals"])
-        subjects = set(saved.get("imageDigests", []))
-        if subjects and subjects <= old_digests:
-            eligible = {s.removeprefix("finding:") for s in signals if s.startswith("finding:")}
-        elif not subjects and lane == "platform":
+        images = saved.get("images", [])
+        if images:
+            replaced, retained = set(), set()
+            for image in images:
+                if (
+                    version(image["version"]) <= version(record["version"])
+                    and image["registryDigest"] != record["registryDigest"]
+                ):
+                    replaced.update(image["findings"])
+                else:
+                    retained.update(image["findings"])
+            eligible = replaced - retained
+        elif lane == "platform":
             # Older platform reports recorded explicit publication requests without digest metadata.
             eligible = old_findings & {
                 s.removeprefix("publish:") for s in signals if s.startswith("publish:")
@@ -823,7 +831,11 @@ def recover_remediation(issue: dict, record: dict, state: dict, superseded: list
             details,
             pending,
             active=bool(pending),
-            image_digests=sorted(subjects),
+            images=[
+                image | {"findings": sorted(ids)}
+                for image in images
+                if (ids := set(image["findings"]) - cleared)
+            ],
         )
         if updated:
             issue = issue | updated

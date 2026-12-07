@@ -868,7 +868,7 @@ def test_pr_scans_and_tracker_cannot_publish():
     }
     assert job["permissions"] == {"contents": "read", "actions": "read", "issues": "write"}
     assert "head_repository.full_name == github.repository" in job["if"]
-    assert job["steps"][0]["with"]["ref"] == "${{ github.sha }}"
+    assert job["steps"][0]["with"]["ref"] == "main"
 
 
 def test_manual_scan_selects_one_profile(monkeypatch, tmp_path):
@@ -906,6 +906,7 @@ def test_publication_reconciles_after_delivery_or_verified_delivery_replay():
     assert "workflow_call" in called.get("on", called.get(True))
     assert called["permissions"] == job["permissions"]
     reconcile = called["jobs"]["reconcile"]
+    assert reconcile["steps"][0]["with"]["ref"] == "main"
     assert reconcile["concurrency"] == job["concurrency"] | {
         "group": "container-security-catalogue"
     }
@@ -929,7 +930,7 @@ def test_publication_updates_one_issue_and_replays(
             "platform",
             "Retained platform findings",
             signals,
-            image_digests=None if legacy else [RECORD["registryDigest"]],
+            images=None if legacy else [RECORD | {"findings": sorted(ids)}],
         )
     )
     new = replacement()
@@ -977,13 +978,81 @@ def test_publication_preserves_new_candidate_and_other_reporters():
             lane,
             "pending",
             {"finding:CVE-1", "publish:CVE-1"},
-            image_digests=["newer-candidate"] if lane == "go" else None,
+            images=[
+                {"version": "0.1.2", "registryDigest": "newer-candidate", "findings": ["CVE-1"]}
+            ]
+            if lane == "go"
+            else None,
         )
         assert updated is not None
         issue.update(updated)
     state = {"reasons": {}, "releaseEvidence": "release"}
     old = RECORD | {"supersededAt": replacement()["completedAt"]}
     assert tracker.recover_remediation(issue, replacement(), state, [old]) == issue
+
+
+@pytest.mark.parametrize("with_newer", [False, True])
+def test_clean_publication_overtakes_failed_preparation_at_same_version(with_newer):
+    delivered = replacement()
+    images = [
+        {
+            "version": RECORD["version"],
+            "registryDigest": RECORD["registryDigest"],
+            "findings": ["old"],
+        },
+        {
+            "version": delivered["version"],
+            "registryDigest": "failed",
+            "findings": ["retry", "shared"],
+        },
+    ]
+    if with_newer:
+        images.append(
+            {"version": "0.1.2", "registryDigest": "future", "findings": ["shared", "new"]}
+        )
+    signals = {f"finding:{i}" for image in images for i in image["findings"]}
+    payload = tracker.image_issue.update(
+        None, "graphviz", "go", "retained plan", signals, images=images
+    )
+    assert payload is not None
+    recovered = tracker.recover_remediation(
+        {"number": 7, "state": "open"} | payload,
+        delivered,
+        {"reasons": {}, "releaseEvidence": "release"},
+        [RECORD | {"supersededAt": delivered["completedAt"]}],
+    )
+    saved = tracker.image_issue.lanes(recovered)["go"]
+    assert saved["active"] is with_newer
+    assert saved["signals"] == (["finding:new", "finding:shared"] if with_newer else [])
+
+
+def test_delivery_replay_preserves_current_main_package_minimum(reporter, monkeypatch, tmp_path):
+    client, current = reporter
+    tracker.main()
+    name = "graphviz/0.1.1"
+    catalogue = {"current": {"graphviz": name}, "releases": {name: replacement()}}
+    history = tracker.History(client)
+    monkeypatch.setattr(history, "head", lambda: SimpleNamespace(catalogue=catalogue))
+    minimum = {
+        "package": "maf-sandbox-graphviz",
+        "minimumVersion": "0.2.0",
+        "reason": "new requirement",
+    }
+    monkeypatch.setattr(tracker, "package_requirements", lambda _: {"graphviz": [minimum]})
+    current["released"] = RELEASED | {
+        "assessment": {
+            "outcome": "clean",
+            "findings": [],
+            "assessedAt": replacement()["completedAt"],
+        }
+    }
+    tracker.published_release(client, history, name, tmp_path)
+    tracker.published_release(client, history, name, tmp_path)
+    assert client.items[0]["state"] == "open"
+    assert (
+        "requirement:maf-sandbox-graphviz:0.2.0"
+        in tracker.image_issue.lanes(client.items[0])["release"]["signals"]
+    )
 
 
 @pytest.mark.parametrize("failure", ["signature", "superseded"])

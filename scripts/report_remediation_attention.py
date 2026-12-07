@@ -537,7 +537,7 @@ def retire_linked(endpoint: str, tracker: dict, profile: str, issues: list[dict]
 
 def published_plan(
     values: dict, kind: str, profile: str, latest: dict | None, findings: list[dict]
-) -> tuple[list[dict] | None, list[str]]:
+) -> tuple[list[dict] | None, list[dict]]:
     """Keep delayed plans from reporting a superseded digest, including after closure."""
     plan = values.get("plan.json", {})
     records = [r for r in plan.get("evidence", []) if r["profile"] == profile]
@@ -554,14 +554,23 @@ def published_plan(
         ]
         if not current:
             return None, []
-        if len(current) != len(records):
-            ids = {r["imageId"] for r in current}
-            selected = [
-                f for f in plan["findings"] if f["profile"] == profile and f["imageId"] in ids
-            ]
-            findings = pending(values | {"plan.json": plan | {"findings": selected}}, kind)
         records = current
-    return findings, sorted({r["registryDigest"] for r in records})
+    selected, images = [], []
+    for r in records:
+        source = [
+            f for f in plan["findings"] if f["profile"] == profile and f["imageId"] == r["imageId"]
+        ]
+        rows = pending(values | {"plan.json": plan | {"findings": source}}, kind)
+        if rows:
+            selected.extend(rows)
+            images.append(
+                {
+                    "registryDigest": r["registryDigest"],
+                    "version": r["version"],
+                    "findings": sorted({row["id"] for row in rows}),
+                }
+            )
+    return selected, images
 
 
 def notify(
@@ -648,9 +657,9 @@ def notify(
         issues = [issue for page in pages for issue in page]
         tracker = image_issue.select(issues, profile)
         related = image_issue.matches(issues, profile)
-        digests = []
+        images = []
         if kind in {"platform", "go"}:
-            selected, digests = published_plan(
+            selected, images = published_plan(
                 values, kind, profile, published.get(profile), findings
             )
             if selected is None:
@@ -732,7 +741,7 @@ def notify(
             active=bool(findings),
             related=related,
             observation=observation,
-            image_digests=digests,
+            images=images,
         )
         message = image_issue.notice(tracker, signals, lane=kind)
         if message and tracker is not None:

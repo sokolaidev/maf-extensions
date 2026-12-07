@@ -389,10 +389,10 @@ def test_delayed_plan_skips_superseded_images_and_keeps_new_candidate_findings(d
     plan = {"evidence": [old], "findings": rows}
     assert report.published_plan({"plan.json": plan}, "go", "antivirus", current, []) == (None, [])
     plan["evidence"].append(new)
-    pending, digests = report.published_plan({"plan.json": plan}, "go", "antivirus", current, [])
+    pending, images = report.published_plan({"plan.json": plan}, "go", "antivirus", current, [])
     assert pending is not None
     assert [row["id"] for row in pending] == ["new-id"]
-    assert digests == ["candidate"]
+    assert images == [{"version": "0.3.10", "registryDigest": "candidate", "findings": ["new-id"]}]
 
 
 @pytest.mark.parametrize("kind", ["go", "platform"])
