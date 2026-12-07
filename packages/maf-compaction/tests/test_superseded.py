@@ -668,9 +668,11 @@ def _composed(**kwargs: Any) -> ToolResultAndUserTurnAnchoredSummarizationCompac
     )
 
 
-def _on(**kwargs: Any) -> ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
+def _on(
+    *, tools: tuple[ResourceTool, ...] = OMIT_TOOLS, **kwargs: Any
+) -> ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     return _composed(
-        resource_tools=MAF_FILE_ACCESS_TOOLS,
+        resource_tools=tools,
         resource_succeeded=maf_file_access_succeeded,
         **kwargs,
     )
@@ -714,10 +716,11 @@ async def test_below_the_trigger_the_stage_does_nothing() -> None:
     assert strategy.resource_results_shortened == 0
 
 
-async def test_over_the_trigger_it_runs_first_and_the_record_phase_sees_the_shorter_prompt() -> (
-    None
-):
-    strategy = _on()
+@pytest.mark.parametrize("tools,omits", [(MAF_FILE_ACCESS_TOOLS, False), (OMIT_TOOLS, True)])
+async def test_over_the_trigger_it_runs_first_and_the_record_phase_sees_the_shorter_prompt(
+    tools: tuple[ResourceTool, ...], omits: bool
+) -> None:
+    strategy = _on(tools=tools)
     messages = _file_conversation()
     seen: list[int] = []
     original = strategy.tool_results.compact_against
@@ -735,8 +738,11 @@ async def test_over_the_trigger_it_runs_first_and_the_record_phase_sees_the_shor
     assert seen and seen[0] < entry
     assert seen[0] == _size(deepcopy(messages))
     assert strategy.resource_results_shortened == 1
-    assert strategy.resource_arguments_shortened == 0
-    assert _arguments_of(messages, "w1")["content"] == BODY
+    assert strategy.resource_arguments_shortened == int(omits)
+    if omits:
+        assert "content" not in _arguments_of(messages, "w1")
+    else:
+        assert _arguments_of(messages, "w1")["content"] == BODY
 
 
 async def test_the_latch_holds_under_the_trigger_and_survives_a_restore() -> None:
