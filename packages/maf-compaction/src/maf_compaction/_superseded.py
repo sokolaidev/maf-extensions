@@ -21,9 +21,8 @@ in order (#3031):
 - the newest whole copy of a resource is never shortened, unless a successful whole change
   (a write or a delete) came after it.
 
-A superseded result is replaced with a short stand-in naming the superseding call; a
-superseded argument is replaced in place, so every call keeps its id, its name, its resource
-arguments and a JSON object of arguments. Nothing is excluded and no message is removed.
+A superseded result is replaced with a short stand-in naming the superseding call. Call
+arguments stay intact unless the host permits omitting superseded content fields on replay.
 Nothing at or before the last retained reasoning block is edited anew, since a signed
 reasoning block is bound to the prefix it was produced on; a replacement accepted before that
 reasoning existed is put back there from the strategy's accepted edits, whatever the current
@@ -72,6 +71,7 @@ __all__ = [
     "ResourceSucceeded",
     "ResourceTool",
     "SupersededResourceCompactionStrategy",
+    "is_superseded_stand_in",
     "maf_file_access_resources_read",
     "maf_file_access_succeeded",
 ]
@@ -81,8 +81,25 @@ __all__ = [
 SUPERSEDED_RESULT_TEMPLATE: Final[str] = (
     "[Out of date: superseded by call {call_id}. Read the resource again for its content.]"
 )
-#: What a superseded content argument reads as.
+#: The placeholder in argument edits recorded by older versions.
 SUPERSEDED_ARGUMENT_TEMPLATE: Final[str] = "[Superseded by call {call_id}.]"
+
+_STAND_IN_PATTERNS = tuple(
+    re.compile(re.escape(template).replace(re.escape("{call_id}"), r"[^\s\[\]]+"))
+    for template in (SUPERSEDED_ARGUMENT_TEMPLATE, SUPERSEDED_RESULT_TEMPLATE)
+)
+
+
+def is_superseded_stand_in(value: object) -> bool:
+    """Match an entire compaction notice with a single unbracketed call-id token.
+
+    Hosts can reject this value before executing a write. Text alone cannot establish
+    whether the strategy edited a message.
+    """
+    return isinstance(value, str) and any(
+        pattern.fullmatch(value) for pattern in _STAND_IN_PATTERNS
+    )
+
 
 #: ``resource_key(tool, argument, value)``: the resource identity a value names, or None.
 type ResourceKey = Callable[[str, str, Any], str | None]
@@ -99,8 +116,10 @@ class ResourceTool:
         name: The tool's function name as it appears on its calls.
         reads: Arguments naming a resource whose content the call's result carries.
         changes: Arguments naming a resource the call changes.
-        content_args: Arguments carrying the content written, replaced once superseded.
+        content_args: Arguments carrying the content written, excluded from result hooks.
         whole: Whether the call reads or writes the whole resource or a slice of it.
+        omit_content_args: Allow replay without these fields once their content is superseded.
+            Enable only if the provider accepts the remaining historical arguments.
     """
 
     name: str
@@ -108,6 +127,7 @@ class ResourceTool:
     changes: tuple[str, ...] = ()
     content_args: tuple[str, ...] = ()
     whole: bool = True
+    omit_content_args: bool = False
 
     def __post_init__(self) -> None:
         """Normalise sequences to tuples and refuse a spec that could never act."""
@@ -120,6 +140,10 @@ class ResourceTool:
             raise ValueError(f"ResourceTool {self.name!r} must read or change a resource.")
         if self.content_args and not self.changes:
             raise ValueError(f"ResourceTool {self.name!r} has content_args but changes nothing.")
+        if self.omit_content_args and set(self.content_args).intersection(
+            (*self.reads, *self.changes)
+        ):
+            raise ValueError("A resource identity cannot be omitted from replay.")
 
 
 class FileAccessArgument(StrEnum):
@@ -333,7 +357,7 @@ def _marked_occurrence(message: Message, result: Content) -> str | None:
     return None if slot is None else f"{slot}:{result.call_id}"
 
 
-def _edit_key(owner: _Owner) -> str | None:
+def _edit_key(owner: _Owner, accepted: Mapping[str, str] | None = None) -> str | None:
     """What binds a replacement to one occurrence and its source.
 
     The owning message's durable id and the content's position in it name the occurrence,
@@ -363,18 +387,27 @@ def _edit_key(owner: _Owner) -> str | None:
         digest = json_digest(source)
     except (TypeError, ValueError):
         return None
-    half = _EditHalf.RESULT if owner.is_result else _EditHalf.ARGUMENTS
-    return json.dumps([half.value, message_id, slot, owner.content.call_id, digest])
+    source_fields = [message_id, slot, owner.content.call_id, digest]
+    if not owner.is_result and accepted:
+        legacy = json.dumps([_EditHalf.ARGUMENTS, *source_fields])
+        if legacy in accepted:
+            return legacy
+    half = _EditHalf.RESULT if owner.is_result else _EditHalf.OMITTED_ARGUMENTS
+    return json.dumps([half, *source_fields])
 
 
 def _occurrence_of(key: str) -> str:
     """An edit key without its source digest: the one occurrence it names."""
-    return json.dumps(json.loads(key)[:-1])
+    occurrence = json.loads(key)[:-1]
+    if occurrence and occurrence[0] == _EditHalf.OMITTED_ARGUMENTS:
+        occurrence[0] = _EditHalf.ARGUMENTS
+    return json.dumps(occurrence)
 
 
 class _EditHalf(StrEnum):
     RESULT = "result"
     ARGUMENTS = "arguments"
+    OMITTED_ARGUMENTS = "omitted_arguments"
 
 
 def _overlap(first: _Copy, second: _Copy) -> bool:
@@ -509,7 +542,7 @@ class SupersededResourceCompactionStrategy:
 
     @property
     def resource_arguments_shortened(self) -> int:
-        """Call arguments this strategy replaced with a stand-in, over every pass."""
+        """Content fields shortened across all passes, including replayed edits."""
         return self._arguments_shortened
 
     @property
@@ -568,7 +601,10 @@ class SupersededResourceCompactionStrategy:
         for owner, key in occurrences:
             recorded = self._accepted.get(key)
             if recorded is not None and counts[key] == 1 and not _host_preserved(owner.message):
-                changed = self._replace(owner, recorded, before_edit) or changed
+                legacy = not owner.is_result and json.loads(key)[0] == _EditHalf.ARGUMENTS
+                changed = (
+                    self._replace(owner, recorded, before_edit, legacy_arguments=legacy) or changed
+                )
         # An accepted edit is final: editing its stand-in again would record a second step that
         # replay over the originals, blocked by later reasoning, could not take.
         edited = {_occurrence_of(key) for key in self._accepted}
@@ -593,11 +629,19 @@ class SupersededResourceCompactionStrategy:
         return changed
 
     def _replace(
-        self, owner: _Owner, superseded_by: str, before_edit: Callable[[Message], None] | None
+        self,
+        owner: _Owner,
+        superseded_by: str,
+        before_edit: Callable[[Message], None] | None,
+        *,
+        legacy_arguments: bool = False,
     ) -> bool:
         if owner.is_result:
             return self._replace_result(owner, superseded_by, before_edit)
-        return self._replace_arguments(owner, superseded_by, before_edit)
+        legacy_text = (
+            SUPERSEDED_ARGUMENT_TEMPLATE.format(call_id=superseded_by) if legacy_arguments else None
+        )
+        return self._replace_arguments(owner, legacy_text, before_edit)
 
     def _occurrences(self, messages: list[Message]) -> list[tuple[_Owner, str]]:
         """Every included result and tracked call's content arguments, with its edit key."""
@@ -633,7 +677,7 @@ class SupersededResourceCompactionStrategy:
                     )
                 else:
                     continue
-                if (key := _edit_key(owner)) is not None:
+                if (key := _edit_key(owner, self._accepted)) is not None:
                     found.append((owner, key))
         return found
 
@@ -809,7 +853,9 @@ class SupersededResourceCompactionStrategy:
         for owner in owners:
             ids = [copy.superseded_by for copy in owner.copies]
             # The host's mark, not a pass's release of it: an edit here is final and replayed.
-            if ids and all(ids) and not _host_preserved(owner.message):
+            if not ids or not all(ids) or _host_preserved(owner.message):
+                continue
+            if owner.is_result or self._by_name[owner.content.name or ""].omit_content_args:
                 planned.append((owner, cast(str, ids[-1])))
         return planned
 
@@ -873,24 +919,27 @@ class SupersededResourceCompactionStrategy:
         return True
 
     def _replace_arguments(
-        self, owner: _Owner, superseded_by: str, before_edit: Callable[[Message], None] | None
+        self, owner: _Owner, legacy_text: str | None, before_edit: Callable[[Message], None] | None
     ) -> bool:
         parsed = _arguments(owner.content)
         if parsed is None:
             return False
         arguments, as_string = parsed
-        text = SUPERSEDED_ARGUMENT_TEMPLATE.format(call_id=superseded_by)
         replaced = 0
         reclaimed = 0
         for name in owner.content_args:
             if name not in arguments:
                 continue
             current = _value_text(arguments[name])
-            if arguments[name] == text or len(text) >= len(current):
-                continue
-            arguments[name] = text
+            if legacy_text is None:
+                del arguments[name]
+                reclaimed += len(current)
+            else:
+                if len(legacy_text) >= len(current):
+                    continue
+                arguments[name] = legacy_text
+                reclaimed += len(current) - len(legacy_text)
             replaced += 1
-            reclaimed += len(current) - len(text)
         if not replaced:
             return False
         candidate: Any = arguments

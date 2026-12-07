@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import json
 import logging
 import threading
 from collections import Counter
@@ -1012,16 +1013,18 @@ async def test_the_turns_handed_count_goes_with_a_released_view_and_an_invalidat
 @pytest.mark.parametrize(
     ("resumed", "user_messages"), [(True, True), (False, True), (False, False)]
 )
-async def test_a_cut_that_would_leave_out_a_record_of_handed_sources_is_not_written(
+async def test_a_cut_that_would_leave_out_a_record_of_handed_sources_moves_to_the_turns_start(
     monkeypatch: pytest.MonkeyPatch, resumed: bool, user_messages: bool
 ) -> None:
     """A record left out of the cut can stand for a handed source only in a resumed turn.
 
     A record stands for records on its own side of the turn boundary. When the host handed
     part of the current turn, as a run resumed after an approval is, a record after the run's
-    messages may stand for one of those handed sources, and the view is not written. When the
-    handed list ends at the turn's user message it cannot, and the view is written (#3115).
-    With no user message no turn has started, every record is on one side, and it is not written.
+    messages may stand for one of those handed sources, and the view is cut at the turn's user
+    message instead (#3241). When the handed list ends at that message the record cannot, and
+    the view is written there as it is (#3115). Either way the current part holds the user
+    message alone. With no user message no turn has started, every record is on one side, and
+    it is not written.
     """
     from maf_compaction import _composed, _saved_view
 
@@ -1049,9 +1052,14 @@ async def test_a_cut_that_would_leave_out_a_record_of_handed_sources_is_not_writ
 
     monkeypatch.setattr(_composed, "_layout_data", with_merge_after_the_run)
 
-    skipped = resumed or not user_messages
-    assert (strategy.persisted_view_parts(handed_sources=handed) is None) is skipped
-    if not user_messages:
+    parts = strategy.persisted_view_parts(handed_sources=handed)
+    if user_messages:
+        assert parts is not None
+        assert [source[4] for source in json.loads(parts[2])["sources"]] == [
+            transcript[-1].message_id
+        ]
+    else:
+        assert parts is None
         # One handed source and no user message: source 0 is no turn's start.
         assert strategy.persisted_view_parts(handed_sources=1) is None
     assert strategy.persisted_view_parts() is not None
@@ -1064,7 +1072,8 @@ async def test_a_stored_user_summary_ending_the_handed_list_is_no_turn_start(
 
     Merge batching passes a user summary over when it looks for the turn's start, so the
     handed record before it is the current turn's and a record after the run's messages may
-    stand for it: the write is skipped, as for any resumed turn.
+    stand for it. The cut cannot move to the turn's user message either, since the summary
+    after it would put the turn's start in the earlier part: the write is skipped.
     """
     from agent_framework._compaction import (
         GROUP_ANNOTATION_KEY,
@@ -2133,41 +2142,41 @@ async def test_a_turn_restored_after_a_pass_stopped_before_matching_reads_as_res
     )
 
 
+@pytest.mark.parametrize("resumed", [False, True])
 async def test_a_turn_that_rewrites_the_runs_own_records_leaves_a_view_the_next_turn_restores(
-    caplog: pytest.LogCaptureFixture,
+    caplog: pytest.LogCaptureFixture, resumed: bool
 ) -> None:
     """#3115: a written record in the run's part stands for the run's records alone.
 
     The host handed nothing of the current turn but its user message, and a record never stands
     for records across the turn boundary, so each pass writes the handed part with the decisions
-    it left. The next turn restores it and sends what a full rebuild from the same decisions
-    sends.
+    it left. Resumed after an approval, the host also handed the turn's call and its result, a
+    record in the run's part may stand for one of them, and each pass writes the view cut at the
+    turn's user message (#3241). Either way the next turn restores it and sends what a full
+    rebuild from the same decisions sends.
     """
     from test_record_budget import _record_pair
 
     transcript = _transcript(14, 10, 6)
+    resumed_pair = _call_pair("calls_run0", "{}", "af-call-0", call_id="run0") if resumed else []
     budget = _budget(transcript, 0.6)
     store = InMemoryViewStore()
     session = AgentSession(session_id="reshaped")
     first = _registry(budget, [], view_store=store)
-    in_run = copy.deepcopy(transcript)
+    in_run = [*copy.deepcopy(transcript), *copy.deepcopy(resumed_pair)]
     with caplog.at_level(logging.INFO, logger=_LOGGER):
         await _run_pass(first, session, in_run)
         for index in range(4):
             in_run = [*in_run, *_record_pair(100 + index)]
             await _run_pass(first, session, in_run)
         first.release_carried_view("reshaped")
-    assert _turn_lines(caplog) == [
-        (
-            "Compaction persisted view turn: start=not offered, written=5, skipped=0, "
-            "conflicts=0, unobserved=0."
-        )
-    ], _turn_lines(caplog)
+    turn_lines = _turn_lines(caplog)
 
     def next_turn() -> list[Message]:
         """The stored history as a host hands it: no message a pass inserted, then the user."""
         return [
             *copy.deepcopy(transcript),
+            *copy.deepcopy(resumed_pair),
             *(message for index in range(4) for message in _record_pair(100 + index)),
             Message(role="user", contents=["And then?"], message_id="turn-next"),
         ]
@@ -2190,6 +2199,75 @@ async def test_a_turn_that_rewrites_the_runs_own_records_leaves_a_view_the_next_
 
     assert _modes(caplog) == ["persisted view restored"], _modes(caplog)
     assert restored == expected
+    assert turn_lines == [
+        (
+            "Compaction persisted view turn: start=not offered, written=5, skipped=0, "
+            "conflicts=0, unobserved=0."
+        )
+    ], turn_lines
+
+
+async def test_a_resumed_turns_stored_history_pass_leaves_a_view_the_next_turn_restores(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """#3241: a run resumed after an approval writes a record after its last call.
+
+    The host rebuilds its history, so the stored-history pass cuts its view at what the host
+    handed the turn: the turn's call and its result too. No per-call pass saw the last record,
+    so that pass decides on it, its decisions move, and the record it writes in the run's part
+    may stand for a handed source. It writes the view cut at the turn's user message, bound to
+    the decisions it left, and the next turn restores that view and sends what a full rebuild
+    from the same decisions sends.
+    """
+    from test_record_budget import _record_pair
+
+    transcript = _transcript(14, 10, 6)
+    resumed_pair = _call_pair("calls_run0", "{}", "af-call-0", call_id="run0")
+    budget = _budget(transcript, 0.6)
+    store = _CountingStore()
+    session = AgentSession(session_id="resumed-stored")
+    first = _registry(budget, [], view_store=store, stored_view_covers_run=False)
+    in_run = [*copy.deepcopy(transcript), *copy.deepcopy(resumed_pair)]
+    await _run_pass(first, session, in_run)
+    for index in range(3):
+        in_run = [*in_run, *_record_pair(100 + index)]
+        await _run_pass(first, session, in_run)
+
+    def history() -> list[Message]:
+        """The turn as the host stores it, and rebuilds it for the next turn."""
+        return [
+            *copy.deepcopy(transcript),
+            *copy.deepcopy(resumed_pair),
+            *(message for index in range(4) for message in _record_pair(100 + index)),
+            Message("assistant", ["Done."], message_id="answer1"),
+        ]
+
+    session.state["in_memory"] = {"messages": history()}
+    written = sum(store.writes.values())
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        provider = SessionCompactionProvider(first, tokenizer=TOKENIZER, before=False)
+        await provider.after_run(agent=None, session=session, context=None, state={})
+    stored_pass_wrote = sum(store.writes.values()) > written
+    turn_lines = _turn_lines(caplog)
+
+    def next_turn() -> list[Message]:
+        return [*history(), Message("user", ["Next."], message_id="question-next")]
+
+    rebuilding = AgentSession(session_id="resumed-stored")
+    rebuilding.state.update(copy.deepcopy(session.state))
+    expected = await _pass(_registry(budget, []), rebuilding, next_turn())
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        sent = await _pass(
+            _registry(budget, [], view_store=store, stored_view_covers_run=False),
+            session,
+            next_turn(),
+        )
+
+    assert _modes(caplog) == ["persisted view restored"], _modes(caplog)
+    assert sent == expected
+    assert stored_pass_wrote
+    assert [" skipped=0," in line for line in turn_lines] == [True], turn_lines
 
 
 async def test_recall_between_incremental_passes_never_rebuilds_the_view(

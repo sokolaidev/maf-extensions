@@ -270,7 +270,8 @@ __all__ = [
 # zero, since no row before it could shorten a superseded result or argument. It also adds
 # the file-editing scenario and its current/stale/missing counts, zero on older records.
 # Schema 30 extends the files workload and counts result edits attributed to each hook.
-SCHEMA_VERSION: Final[int] = 30
+# Schema 31 distinguishes a stored argument placeholder from stale or missing recall.
+SCHEMA_VERSION: Final[int] = 31
 
 #: Versions this reader accepts, which is not only the current one.
 #:
@@ -1452,7 +1453,7 @@ class SeedRecord:
     files_current: int = 0
     """File-scenario answers, over every probe repeat, that gave a file its current value.
 
-    With the two below, one verdict per file per answer: ``FILES:<current>/<stale>/<missing>``
+    One verdict per file per answer: ``FILES:<current>/<stale>/<missing>/<corrupted>``
     in the flags column. Zero outside ``--scenario files`` and on a record before schema 29.
     """
     files_stale: int = 0
@@ -1464,6 +1465,8 @@ class SeedRecord:
     schema: int = SCHEMA_VERSION
     resource_read_hook_results_shortened: int = 0
     resource_change_hook_results_shortened: int = 0
+    files_corrupted: int | None = None
+    """Files holding a compaction notice, per probe. Unknown before schema 31."""
 
     @property
     def correctness(self) -> float:
