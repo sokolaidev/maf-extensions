@@ -38,7 +38,7 @@ from select_image_security import (
 from verify_container_release import verify_identity
 
 MARKER = "<!-- image-release-needed:"
-STATE = re.compile(r"<!-- image-release-state\n(.*?)\n-->", re.DOTALL)
+STATE = image_issue.RELEASE_STATE
 WORKFLOWS = {
     ".github/workflows/image-security.yml",
     ".github/workflows/container-image-monitor.yml",
@@ -708,6 +708,8 @@ def reconcile(
     state: dict[str, Any] | None,
     issue: dict[str, Any] | None,
     related: list[dict] | None = None,
+    *,
+    recovered_issue: dict | None = None,
 ) -> None:
     """Use one issue mutation per change so retries do not duplicate notifications."""
     if issue is not None and issue.get("state") == "closed":
@@ -728,7 +730,7 @@ def reconcile(
                 raise ValueError("Release request has no recoverable state")
     signals = image_issue.release_signals(state)
     payload = image_issue.update(
-        issue,
+        recovered_issue or issue,
         profile,
         "release",
         body(profile, state),
@@ -736,6 +738,8 @@ def reconcile(
         active=not state["resolved"],
         related=related,
     )
+    if payload is None and recovered_issue is not None and issue != recovered_issue:
+        payload = {"title": recovered_issue["title"], "body": recovered_issue["body"]}
     if (
         payload
         and payload.get("state") == "closed"
@@ -761,10 +765,131 @@ def reconcile(
         client.request(endpoint, method="POST", payload=encode(payload))
 
 
+def recover_remediation(issue: dict, record: dict, state: dict, superseded: list[dict]) -> dict:
+    """Retire findings on replaced images while preserving unrelated reporter decisions."""
+    profile = record["profile"]
+    old_digests = {r["registryDigest"] for r in superseded}
+    old_findings = {
+        f["id"]
+        for r in superseded
+        if r["supersededAt"] == record["completedAt"]
+        for key in ("latestAttempt", "lastKnownVulnerable")
+        for f in r.get(key, {}).get("findings", [])
+    }
+    remaining = {f["id"] for f in state["reasons"].get("vulnerabilities", {}).get("findings", [])}
+    for lane, saved in image_issue.lanes(issue).items():
+        if lane not in {"platform", "go"} or not saved["active"]:
+            continue
+        signals = set(saved["signals"])
+        subjects = set(saved.get("imageDigests", []))
+        if subjects and subjects <= old_digests:
+            eligible = {s.removeprefix("finding:") for s in signals if s.startswith("finding:")}
+        elif not subjects and lane == "platform":
+            # Older platform reports recorded explicit publication requests without digest metadata.
+            eligible = old_findings & {
+                s.removeprefix("publish:") for s in signals if s.startswith("publish:")
+            }
+        else:
+            continue
+        cleared = eligible - remaining
+        if not cleared:
+            continue
+        pending = set(signals)
+        for signal in signals:
+            category, _, detail = signal.partition(":")
+            if (
+                category in {"finding", "publish", "critical", "fix"}
+                and detail.partition(":")[0] in cleared
+            ):
+                pending.remove(signal)
+        details = f"Verified [published {profile} {record['version']}]({state['releaseEvidence']}) at `{record['registryDigest']}`. "
+        details += "Cleared " + ", ".join(as_code(i) for i in sorted(cleared)) + "."
+        if pending:
+            details += "\n\nPending: " + ", ".join(as_code(i) for i in sorted(pending)) + "."
+            section = (
+                issue["body"]
+                .partition(f"<!-- image-issue-section:{lane} -->")[2]
+                .partition(f"<!-- /image-issue-section:{lane} -->")[0]
+            )
+            if link := re.search(
+                r"https://github\.com/sokolaidev/maf-extensions/actions/runs/\d+/attempts/\d+",
+                section,
+            ):
+                details += f" [Remediation evidence]({link[0]})."
+        updated = image_issue.update(
+            issue,
+            profile,
+            lane,
+            details,
+            pending,
+            active=bool(pending),
+            image_digests=sorted(subjects),
+        )
+        if updated:
+            issue = issue | updated
+    return issue
+
+
+def published_release(client: GitHub, history: History, name: str, root: Path) -> None:
+    """Reconcile one delivered immutable release against the current profile pointer."""
+    profile, number = name.split("/")
+    if profile not in PROFILES:
+        raise ValueError("Unknown published profile")
+    version(number)
+    snapshot = history.head()
+    if not snapshot or name not in snapshot.catalogue["releases"]:
+        raise ValueError("Published release is missing from the catalogue")
+    catalogue = snapshot.catalogue
+    record = catalogue["releases"][name]
+    if catalogue["current"].get(profile) != name:
+        if record.get("supersededAt"):
+            return
+        raise ValueError("Publication does not identify a current completed release")
+    released = baseline(client, record, root / profile)
+    related = image_issue.matches(
+        client.pages(f"repos/{REPOSITORY}/issues?state=all&sort=created&direction=asc"), profile
+    )
+    issue = image_issue.select(related, profile)
+    match = STATE.search(issue["body"]) if issue else None
+    previous = decode(match[1]) if match else None
+    if issue is not None and previous is None:
+        previous = {"baseline": record["registryDigest"], "reasons": {}}
+    state = desired(
+        record,
+        released,
+        [],
+        record["sourceCommit"],
+        None,
+        previous,
+        package_requirements(ROOT).get(profile),
+    )
+    if state is None:
+        return
+    if state["resolved"]:
+        state.pop("resolution", None)
+        state = resolved_state(state)
+    latest = history.head()
+    if (
+        not latest
+        or latest.catalogue["current"].get(profile) != name
+        or latest.catalogue["releases"][name] != record
+    ):
+        raise ValueError("Published image evidence changed during issue reconciliation")
+    superseded = [
+        r
+        for r in catalogue["releases"].values()
+        if r["profile"] == profile and r.get("supersededAt")
+    ]
+    recovered = recover_remediation(issue, record, state, superseded) if issue else None
+    reconcile(client, profile, state, issue, related, recovered_issue=recovered)
+
+
 def main() -> None:
     """Only the trusted main workflow may write release-needed issues."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dry-run", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--published", metavar="PROFILE/VERSION")
     args = parser.parse_args()
     if not args.dry_run and (
         os.environ.get("GITHUB_REPOSITORY") != REPOSITORY
@@ -772,9 +897,13 @@ def main() -> None:
         or os.environ.get("GITHUB_EVENT_NAME") not in {"workflow_run", "workflow_dispatch"}
     ):
         raise ValueError("Issue reconciliation requires the trusted main workflow")
-    requirements = package_requirements(ROOT)
     client = GitHub()
     history = History(client)
+    if args.published:
+        with tempfile.TemporaryDirectory(prefix="maf-published-issue-") as directory:
+            published_release(client, history, args.published, Path(directory))
+        return
+    requirements = package_requirements(ROOT)
     snapshot = history.head()
     if snapshot is None:
         print("No completed image releases; no replacement requests to reconcile.")

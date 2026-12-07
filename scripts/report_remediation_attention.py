@@ -18,6 +18,7 @@ from typing import IO, Any
 
 import image_security_issue as image_issue
 from chrome_repository import MAX_PACKAGE
+from container_release import version
 from report_workflow_failure import gh, notification_marker
 
 WORKFLOWS = {
@@ -533,6 +534,43 @@ def retire_linked(endpoint: str, tracker: dict, profile: str, issues: list[dict]
             gh(f"{endpoint}/{previous['number']}", "--method", "PATCH", body=retired)
 
 
+def published_plan(
+    values: dict, kind: str, profile: str, issues: list[dict], findings: list[dict]
+) -> tuple[list[dict] | None, list[str]]:
+    """Keep delayed plans from reporting a superseded digest, including after closure."""
+    plan = values.get("plan.json", {})
+    records = [r for r in plan.get("evidence", []) if r["profile"] == profile]
+    if not records or not all("registryDigest" in r and "version" in r for r in records):
+        return findings, []
+    published = [
+        json.loads(match[1])
+        for issue in issues
+        if (match := image_issue.RELEASE_STATE.search(issue.get("body") or ""))
+    ]
+    latest = max(
+        (s for s in published if s.get("currentVersion") and s.get("currentDigest")),
+        key=lambda s: version(s["currentVersion"]),
+        default=None,
+    )
+    if latest:
+        current = [
+            r
+            for r in records
+            if version(r["version"]) > version(latest["currentVersion"])
+            or r["registryDigest"] == latest["currentDigest"]
+        ]
+        if not current:
+            return None, []
+        if len(current) != len(records):
+            ids = {r["imageId"] for r in current}
+            selected = [
+                f for f in plan["findings"] if f["profile"] == profile and f["imageId"] in ids
+            ]
+            findings = pending(values | {"plan.json": plan | {"findings": selected}}, kind)
+        records = current
+    return findings, sorted({r["registryDigest"] for r in records})
+
+
 def notify(
     kind: str,
     run: dict,
@@ -607,6 +645,13 @@ def notify(
         )
         issues = [issue for page in pages for issue in page]
         tracker = image_issue.select(issues, profile)
+        related = image_issue.matches(issues, profile)
+        digests = []
+        if kind in {"platform", "go"}:
+            selected, digests = published_plan(values, kind, profile, related, findings)
+            if selected is None:
+                continue
+            findings = selected
         observation = None
         if kind == "scan":
             observation = scan_observation(values[profile], run_id, attempt)
@@ -681,8 +726,9 @@ def notify(
             message,
             signals,
             active=bool(findings),
-            related=image_issue.matches(issues, profile),
+            related=related,
             observation=observation,
+            image_digests=digests,
         )
         message = image_issue.notice(tracker, signals, lane=kind)
         if message and tracker is not None:

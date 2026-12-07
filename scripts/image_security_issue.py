@@ -9,6 +9,7 @@ import re
 from typing import Any
 
 STATE = re.compile(r"<!-- image-security-issue-state\n(.*?)\n-->", re.DOTALL)
+RELEASE_STATE = re.compile(r"<!-- image-release-state\n(.*?)\n-->", re.DOTALL)
 CLOSE_REQUEST = (
     "<!-- image-issue-close-request -->\n"
     "> **Please close this issue once you have verified the recovery evidence below.** "
@@ -171,6 +172,7 @@ def update(
     active: bool = True,
     related: list[dict] | None = None,
     observation: tuple[str, int, int] | None = None,
+    image_digests: list[str] | None = None,
 ) -> dict[str, str] | None:
     """Refresh an open tracker without mutating closed reports or creating empty ones."""
     if issue is not None and issue.get("state") == "closed":
@@ -189,9 +191,7 @@ def update(
             if candidate.get("state") == "closed":
                 continue
             legacy_body = candidate.get("body") or ""
-            legacy_release = re.search(
-                r"<!-- image-release-state\n(.*?)\n-->", legacy_body, re.DOTALL
-            )
+            legacy_release = RELEASE_STATE.search(legacy_body)
             if legacy_release and not lanes(candidate):
                 state = json.loads(legacy_release[1])
                 if isinstance(state, dict) and "reasons" in state:
@@ -210,6 +210,8 @@ def update(
     remember(saved, lane, signals, active)
     if observation is not None:
         saved[lane]["observation"] = observation
+    if image_digests:
+        saved[lane]["imageDigests"] = image_digests
     start, end = f"<!-- image-issue-section:{lane} -->", f"<!-- /image-issue-section:{lane} -->"
     section = f"{start}\n{content}\n{end}"
     pattern = re.compile(re.escape(start) + r".*?" + re.escape(end), re.DOTALL)

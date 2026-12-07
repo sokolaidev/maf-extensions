@@ -379,6 +379,24 @@ def test_partial_scan_rerun_reports_each_producing_attempt(monkeypatch, tmp_path
         report.retain_scan_order("example/repo", values, "123", attempt, tmp_path / "order.json")
 
 
+def test_delayed_plan_skips_superseded_images_and_keeps_new_candidate_findings():
+    current = {"currentVersion": "0.3.9", "currentDigest": "published"}
+    closed = {
+        "state": "closed",
+        "body": "<!-- image-release-state\n" + json.dumps(current) + "\n-->",
+    }
+    old = {"profile": "antivirus", "version": "0.3.8", "registryDigest": "old", "imageId": "old-id"}
+    new = old | {"version": "0.3.10", "registryDigest": "candidate", "imageId": "new-id"}
+    rows = [finding() | {"imageId": i, "id": i} for i in ("old-id", "new-id")]
+    plan = {"evidence": [old], "findings": rows}
+    assert report.published_plan({"plan.json": plan}, "go", "antivirus", [closed], []) == (None, [])
+    plan["evidence"].append(new)
+    pending, digests = report.published_plan({"plan.json": plan}, "go", "antivirus", [closed], [])
+    assert pending is not None
+    assert [row["id"] for row in pending] == ["new-id"]
+    assert digests == ["candidate"]
+
+
 def test_archive_reader_ignores_nested_evidence_and_traversal():
     raw = archive(
         **{
