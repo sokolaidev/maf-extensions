@@ -237,7 +237,7 @@ async def test_the_standalone_row_shortens_the_preset_and_keeps_every_current_co
     assert counts["resource_results_shortened"] > 0
     assert counts["resource_read_hook_results_shortened"] == 1
     assert counts["resource_change_hook_results_shortened"] == 3
-    assert counts["resource_arguments_shortened"] > 0
+    assert counts["resource_arguments_shortened"] == 0
     assert counts["resource_chars_reclaimed"] > 0
     rendered = "\n".join(serialize_message(message) for message in history)
     for fact in build_file_edit_scenario(salt="cell").facts:
@@ -294,12 +294,12 @@ async def test_the_counts_reach_the_flags_the_record_and_the_legend() -> None:
     results = strategy.resource_results_shortened  # type: ignore[union-attr]
     assert f"RESSHORT:{results}" in notes
     assert "READHOOK:1" in notes and "CHANGEHOOK:3" in notes
-    assert any(note.startswith("ARGSHORT:") for note in notes)
+    assert not any(note.startswith("ARGSHORT:") for note in notes)
     assert any(note.startswith("RESCHARS:") for note in notes)
     labels = {"RESSHORT", "ARGSHORT", "RESCHARS", "READHOOK", "CHANGEHOOK"}
     assert labels <= set(COUNTER_LABELS.values())
     assert all(any(f"{label}:<n>" in line for line in _LEGEND) for label in labels)
-    assert SCHEMA_VERSION == 30
+    assert SCHEMA_VERSION == 31
 
 
 async def test_seed_records_carry_the_counts_and_older_ones_read_zero() -> None:
@@ -470,8 +470,36 @@ async def test_a_live_files_cell_edits_the_workspace_and_scores_each_file() -> N
     assert (record.files_current, record.files_stale, record.files_missing) == (2, 2, 2)
     restored = SeedRecord.from_dict(record.to_dict())
     assert (restored.files_current, restored.files_stale, restored.files_missing) == (2, 2, 2)
-    assert "FILES:2/2/2" in _flags(_aggregate("superseded_resource", [record]), None)
-    assert any("FILES:<c>/<s>/<m>" in line for line in _LEGEND)
+    assert "FILES:2/2/2/0" in _flags(_aggregate("superseded_resource", [record]), None)
+    assert any("FILES:<c>/<s>/<m>/<x>" in line for line in _LEGEND)
+
+
+async def test_a_placeholder_written_to_the_store_scores_corrupted_on_each_probe() -> None:
+    scenario = build_live_file_scenario(salt="copy", body_tokens=200)
+    planted = _Planted.plant("copy", 200)
+    arguments = [_arguments(planted, op, index, version) for op, index, version in _PLAN]
+    overwrite = next(args for args in reversed(arguments) if args.get("overwrite") is True)
+    overwrite["content"] = "[Superseded by call call_abc.]"
+    answer = "\n".join(f"{fact.file_name}: {fact.current}" for fact in scenario.file_facts)
+    outcome = await run_live(
+        ProviderRuntime(client=_FileModel(arguments, answer), model="stub"),
+        strategy_name="superseded_resource",
+        options=_options(),
+        scenario=scenario,
+        probe_repeats=2,
+    )
+    assert outcome.error is None
+    record = _record(outcome, scenario, strategy="superseded_resource")
+    assert record.correctness_samples == pytest.approx((2 / 3, 2 / 3))
+    restored = SeedRecord.from_dict(record.to_dict())
+    assert restored.files_corrupted == 2
+    assert "FILES:4/0/0/2" in _flags(_aggregate("superseded_resource", [restored]), None)
+    old = record.to_dict()
+    old["schema"] = 30
+    del old["files_corrupted"]
+    earlier = SeedRecord.from_dict(old)
+    assert earlier.files_corrupted is None
+    assert "FILES:4/0/0/?" in _flags(_aggregate("superseded_resource", [earlier]), None)
 
 
 async def test_the_workspace_tools_answer_as_the_provider_does() -> None:

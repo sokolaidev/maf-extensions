@@ -37,7 +37,7 @@ _DEFAULT_STRATEGIES = "none,truncation,context_window,context_window_aggressive"
 
 @dataclass(frozen=True, slots=True)
 class FileProbe:
-    """One file-scenario probe: the three-way score and what the strategy shortened."""
+    """One file-scenario probe: its score and what the strategy shortened."""
 
     score: FileEditScore
     messages_left: int
@@ -176,7 +176,7 @@ async def _probe_files(
 def _render_files(rows: list[tuple[str, int, FileProbe]], *, show_answers: bool) -> str:
     """Render the file-scenario results."""
     header = (
-        f"{'strategy':<28}{'msgs_left':>11}{'current':>9}{'stale':>7}{'missing':>9}"
+        f"{'strategy':<28}{'msgs_left':>11}{'current':>9}{'stale':>7}{'missing':>9}{'corrupted':>11}"
         f"{'results':>9}{'readhook':>10}{'changehook':>12}{'args':>6}{'chars':>9}"
     )
     lines = ["", header, "-" * len(header)]
@@ -189,7 +189,8 @@ def _render_files(rows: list[tuple[str, int, FileProbe]], *, show_answers: bool)
         lines.append(
             f"{strategy:<28}{left:>11}"
             f"{score.count(FileVerdict.CURRENT):>9}{score.count(FileVerdict.STALE):>7}"
-            f"{score.count(FileVerdict.MISSING):>9}{probe.results_shortened:>9}"
+            f"{score.count(FileVerdict.MISSING):>9}{score.count(FileVerdict.CORRUPTED):>11}"
+            f"{probe.results_shortened:>9}"
             f"{probe.read_hook_results:>10}{probe.change_hook_results:>12}"
             f"{probe.arguments_shortened:>6}{probe.chars_reclaimed:>9}"
         )
@@ -198,6 +199,7 @@ def _render_files(rows: list[tuple[str, int, FileProbe]], *, show_answers: bool)
         "current = files answered with the value they hold now",
         "stale   = files answered with an earlier value, or the body of the write that failed",
         "missing = files answered with no value of theirs at all",
+        "corrupted = files holding a compaction notice",
         "readhook/changehook = new result edits using reported reads/changes, respectively",
         "results/args/chars = tool results and call arguments the superseded-resource stage",
         "          replaced, and the characters that removed",

@@ -3,10 +3,8 @@
 The agent writes, reads and edits a few files with the framework's ``FileAccessProvider`` tools
 (#3031): whole reads, ``read_lines`` slices, whole writes, partial replaces and a failed write,
 so every copy of a file goes stale at a known point. Each file's first line carries a value
-marker, and every version has its own, so an answer can be scored three ways per file: the
-current value, a stale one (an earlier version, or the body of the write that failed), or none.
-A strategy that keeps a stale read in context invites the stale answer; one that drops the
-current copy produces the missing one. The two are different failures and are counted apart.
+marker, and every version has its own. Each answer scores current, stale or missing for each
+file. A file containing a compaction placeholder scores corrupted regardless of the answer.
 """
 
 from __future__ import annotations
@@ -26,7 +24,7 @@ from agent_framework import (
     Message,
     TokenizerProtocol,
 )
-from maf_compaction import FileAccessArgument
+from maf_compaction import FileAccessArgument, is_superseded_stand_in
 
 from ._recall import PlantedFact, RecallScenario
 from ._transcripts import DEFAULT_SYSTEM_TOKENS, FILE_EDITS_PRESET, sized_text
@@ -110,6 +108,7 @@ class FileVerdict(StrEnum):
     CURRENT = "current"
     STALE = "stale"
     MISSING = "missing"
+    CORRUPTED = "corrupted"
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +122,7 @@ class FileFact:
     file_name: str
     current: str | None
     stale: tuple[str, ...]
+    corrupted: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,7 +137,7 @@ class FileOutcome:
 
 @dataclass(frozen=True, slots=True)
 class FileEditScore:
-    """The three-way score of one answer over every file."""
+    """The score of one answer over every file."""
 
     outcomes: tuple[FileOutcome, ...]
     answer: str
@@ -604,7 +604,12 @@ class FileWorkspace:
             first = text.splitlines()[0] if text else ""
             held = next((value for value in values if first == f"{_VALUE_KEY}={value}"), None)
             found.append(
-                FileFact(fact.file_name, held, tuple(value for value in values if value != held))
+                FileFact(
+                    fact.file_name,
+                    held,
+                    tuple(value for value in values if value != held),
+                    corrupted=is_superseded_stand_in(text),
+                )
             )
         return tuple(found)
 
@@ -743,7 +748,7 @@ def _answer_parts(answer: str, file_names: Sequence[str]) -> list[str]:
 def score_file_answer(
     answer: str, facts: Sequence[FileFact], final_prompt: str, *, error: str | None = None
 ) -> FileEditScore:
-    """Score each file: its current value, a stale value, or neither.
+    """Score each file's answer, or report a copied placeholder in the file itself.
 
     Each file is scored on its own part of the answer: from each mention of its name (its path,
     or its base name when the path is never written) to the next mention of another file, the
@@ -767,7 +772,9 @@ def score_file_answer(
     outcomes: list[FileOutcome] = []
     for fact, part in zip(facts, parts, strict=True):
         current = None if fact.current is None else fact.current.casefold()
-        if current is not None and current in part:
+        if fact.corrupted:
+            verdict = FileVerdict.CORRUPTED
+        elif current is not None and current in part:
             verdict = FileVerdict.CURRENT
         elif any(value.casefold() in part for value in fact.stale):
             verdict = FileVerdict.STALE
