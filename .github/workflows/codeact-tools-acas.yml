@@ -21,7 +21,10 @@ jobs:
     runs-on: ubuntu-latest
     environment: live-verify
     timeout-minutes: ${{ inputs.import_image && 55 || 25 }}
-    concurrency: codeact-tools-acas-${{ inputs.image }}
+    concurrency:
+      group: codeact-tools-acas-${{ inputs.image }}
+      queue: max
+      cancel-in-progress: false
     permissions:
       contents: read
       id-token: write

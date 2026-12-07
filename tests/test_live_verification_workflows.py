@@ -175,6 +175,17 @@ def test_codeact_acas_import_is_opt_in_and_validates_the_digest_before_import():
     assert '--image "$IMAGE"' in command and '--image "$IMAGE"' in harness["run"]
 
 
+def test_codeact_acas_queues_qualifications_for_the_same_image():
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/codeact-tools-acas.yml").read_text("utf-8")
+    )
+    assert workflow["jobs"]["qualify"]["concurrency"] == {
+        "group": "codeact-tools-acas-${{ inputs.image }}",
+        "queue": "max",
+        "cancel-in-progress": False,
+    }
+
+
 def test_shell_setup_is_isolated_from_shared_and_daily_prerequisites():
     workflow = yaml.safe_load((ROOT / ".github/workflows/verify-live.yml").read_text("utf-8"))
     shared = workflow["jobs"]["acas-images"]
