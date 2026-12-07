@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.27.2](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.27.1...maf-compaction-v0.27.2) (2026-12-07)
+
+
+### Fixes
+
+* **compaction:** cut a resumed turn's persisted view at the turn's user message ([#3243](https://github.com/sokolaidev/maf-extensions/issues/3243)) ([2bbbaa0](https://github.com/sokolaidev/maf-extensions/commit/2bbbaa08125d5788ea2ec655c7882f77318969e7))
+* prevent superseded write placeholders and report corrupted files ([#3245](https://github.com/sokolaidev/maf-extensions/issues/3245)) ([a021408](https://github.com/sokolaidev/maf-extensions/commit/a021408b0d4ffa7eea4816d5b5899210711fcf6c))
+
 ## [0.27.1](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.27.0...maf-compaction-v0.27.1) (2026-12-06)
 
 
