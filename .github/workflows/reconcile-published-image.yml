@@ -1,0 +1,35 @@
+name: Reconcile published image
+
+on:
+  workflow_call:
+    inputs:
+      published:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  attestations: read
+  issues: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: container-security-catalogue
+      queue: max
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: Reconcile the published image's security issue
+        env:
+          PUBLISHED: ${{ inputs.published }}
+        run: uv run --locked python scripts/image_release_needed.py --published "$PUBLISHED"

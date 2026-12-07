@@ -896,8 +896,20 @@ def test_publication_reconciles_after_delivery_or_verified_delivery_replay():
     assert "needs.deliver.result == 'success'" in job["if"]
     assert "needs.reserve.outputs.delivered == 'true'" in job["if"]
     assert job["permissions"] == {"contents": "read", "issues": "write", "attestations": "read"}
-    assert job["concurrency"]["group"] == "image-remediation-attention"
-    assert '--published "$PROFILE/$VERSION"' in job["steps"][-1]["run"]
+    assert job["concurrency"] == {
+        "group": "image-remediation-attention",
+        "queue": "max",
+        "cancel-in-progress": False,
+    }
+    assert job["with"]["published"] == "${{ format('{0}/{1}', inputs.profile, inputs.version) }}"
+    called = yaml.safe_load((ROOT / job["uses"]).read_text())
+    assert "workflow_call" in called.get("on", called.get(True))
+    assert called["permissions"] == job["permissions"]
+    reconcile = called["jobs"]["reconcile"]
+    assert reconcile["concurrency"] == job["concurrency"] | {
+        "group": "container-security-catalogue"
+    }
+    assert '--published "$PUBLISHED"' in reconcile["steps"][-1]["run"]
 
 
 @pytest.mark.parametrize("legacy", [False, True])

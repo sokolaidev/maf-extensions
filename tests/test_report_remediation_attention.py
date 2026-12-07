@@ -8,6 +8,7 @@ import sys
 import zipfile
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -379,22 +380,47 @@ def test_partial_scan_rerun_reports_each_producing_attempt(monkeypatch, tmp_path
         report.retain_scan_order("example/repo", values, "123", attempt, tmp_path / "order.json")
 
 
-def test_delayed_plan_skips_superseded_images_and_keeps_new_candidate_findings():
-    current = {"currentVersion": "0.3.9", "currentDigest": "published"}
-    closed = {
-        "state": "closed",
-        "body": "<!-- image-release-state\n" + json.dumps(current) + "\n-->",
-    }
+@pytest.mark.parametrize("delivery", ["pending", "complete"])
+def test_delayed_plan_skips_superseded_images_and_keeps_new_candidate_findings(delivery):
+    current = {"version": "0.3.9", "registryDigest": "published", "delivery": delivery}
     old = {"profile": "antivirus", "version": "0.3.8", "registryDigest": "old", "imageId": "old-id"}
     new = old | {"version": "0.3.10", "registryDigest": "candidate", "imageId": "new-id"}
     rows = [finding() | {"imageId": i, "id": i} for i in ("old-id", "new-id")]
     plan = {"evidence": [old], "findings": rows}
-    assert report.published_plan({"plan.json": plan}, "go", "antivirus", [closed], []) == (None, [])
+    assert report.published_plan({"plan.json": plan}, "go", "antivirus", current, []) == (None, [])
     plan["evidence"].append(new)
-    pending, digests = report.published_plan({"plan.json": plan}, "go", "antivirus", [closed], [])
+    pending, digests = report.published_plan({"plan.json": plan}, "go", "antivirus", current, [])
     assert pending is not None
     assert [row["id"] for row in pending] == ["new-id"]
     assert digests == ["candidate"]
+
+
+@pytest.mark.parametrize("kind", ["go", "platform"])
+@pytest.mark.parametrize("closed", [True, False])
+def test_catalogue_suppresses_predecessor_without_an_updated_issue(monkeypatch, kind, closed):
+    profile = "antivirus"
+    old = {"profile": profile, "version": "0.3.8", "registryDigest": "old"}
+    current = old | {"version": "0.3.9", "registryDigest": "published", "delivery": "complete"}
+    catalogue = {"current": {profile: "antivirus/0.3.9"}, "releases": {"antivirus/0.3.9": current}}
+    monkeypatch.setattr(report.History, "head", lambda _: SimpleNamespace(catalogue=catalogue))
+    previous = {"currentVersion": old["version"], "currentDigest": old["registryDigest"]}
+    historical = {
+        "number": 7,
+        "state": "closed",
+        "user": {"login": "github-actions[bot]"},
+        "body": report.image_issue.marker(profile)
+        + "\n<!-- image-release-state\n"
+        + json.dumps(previous)
+        + "\n-->",
+    }
+
+    def gh(endpoint, *args, **kwargs):
+        assert "?state=all" in endpoint and not kwargs, "a superseded plan wrote to GitHub"
+        return json.dumps([[historical] if closed else []])
+
+    monkeypatch.setattr(report, "gh", gh)
+    values = {"plan.json": {"schemaVersion": 1, "evidence": [old], "findings": [finding()]}}
+    report.notify(kind, source_run(), values, "example/repo", "123", "1")
 
 
 def test_archive_reader_ignores_nested_evidence_and_traversal():

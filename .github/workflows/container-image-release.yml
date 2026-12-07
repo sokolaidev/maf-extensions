@@ -555,8 +555,6 @@ jobs:
     if: >-
       !cancelled() && needs.reserve.result == 'success' &&
       (needs.deliver.result == 'success' || needs.reserve.outputs.delivered == 'true')
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
     concurrency:
       group: image-remediation-attention
       queue: max
@@ -565,18 +563,9 @@ jobs:
       contents: read
       attestations: read
       issues: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-      - name: Reconcile the published image's security issue
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PROFILE: ${{ inputs.profile }}
-          VERSION: ${{ inputs.version }}
-        run: uv run --locked python scripts/image_release_needed.py --published "$PROFILE/$VERSION"
+    uses: ./.github/workflows/reconcile-published-image.yml
+    with:
+      published: ${{ format('{0}/{1}', inputs.profile, inputs.version) }}
 
   abandon:
     name: Permanently abandon ${{ inputs.profile }}:${{ inputs.version }} in public GHCR release history
