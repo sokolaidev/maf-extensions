@@ -4,9 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       image:
-        description: Imported codeact-tools image (full GHCR reference with sha256 digest)
+        description: Released codeact-tools image (full GHCR reference with sha256 digest)
         required: true
         type: string
+      import_image:
+        description: Import this digest into the sandbox group before its first qualification
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,7 +20,11 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: live-verify
-    timeout-minutes: 25
+    timeout-minutes: ${{ inputs.import_image && 55 || 25 }}
+    concurrency:
+      group: codeact-tools-acas-${{ inputs.image }}
+      queue: max
+      cancel-in-progress: false
     permissions:
       contents: read
       id-token: write
@@ -30,13 +38,26 @@ jobs:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-      - name: Run the staged harness on the imported digest
-        env:
+      - name: Import the CodeAct digest into the sandbox group
+        if: inputs.import_image
+        timeout-minutes: 30
+        working-directory: scripts
+        env: &acas-env
           IMAGE: ${{ inputs.image }}
           ACAS_SANDBOX_ENDPOINT: ${{ vars.ACAS_SANDBOX_ENDPOINT }}
           ACAS_SANDBOX_SUBSCRIPTION_ID: ${{ secrets.ACAS_SANDBOX_SUBSCRIPTION_ID }}
           ACAS_SANDBOX_RESOURCE_GROUP: ${{ secrets.ACAS_SANDBOX_RESOURCE_GROUP }}
           ACAS_SANDBOX_GROUP: ${{ secrets.ACAS_SANDBOX_GROUP }}
+        run: |
+          set -euo pipefail
+          uv run --locked python -c \
+            'import sys; from codeact_tools_qualification import require_codeact_digest; require_codeact_digest(sys.argv[1])' "$IMAGE"
+          uv run --locked python ../packages/maf-sandbox-acas/scripts/import_disk_image.py \
+            --endpoint "$ACAS_SANDBOX_ENDPOINT" --subscription "$ACAS_SANDBOX_SUBSCRIPTION_ID" \
+            --resource-group "$ACAS_SANDBOX_RESOURCE_GROUP" --group "$ACAS_SANDBOX_GROUP" \
+            --image "$IMAGE"
+      - name: Run the staged harness on the imported digest
+        env: *acas-env
         run: |
           uv run --locked python scripts/codeact_tools_qualification.py --backend acas \
             --image "$IMAGE" --output "$RUNNER_TEMP/codeact-tools-acas.json"
