@@ -125,6 +125,14 @@ async def check_docker(image_id: str) -> dict[str, Any]:
     return {"instance": instances[0], **result, "containersRemaining": remaining}
 
 
+def require_codeact_digest(reference: str) -> None:
+    """Require the full CodeAct registry digest for ACAS import and qualification."""
+    if not re.fullmatch(
+        r"ghcr\.io/sokolaidev/maf-extensions/codeact-tools@sha256:[0-9a-f]{64}", reference
+    ):
+        raise ValueError("Expected a codeact-tools registry digest")
+
+
 async def check_acas(reference: str) -> dict[str, Any]:
     """Qualify the exact registry digest mapped to a disk image in the configured group."""
     from acas_qualification import require_absent
@@ -132,10 +140,7 @@ async def check_acas(reference: str) -> dict[str, Any]:
     from azure.identity.aio import AzureCliCredential
     from maf_sandbox_acas import AcasSandboxBackend, AcasSandboxConfig, resolve_disk_image_id
 
-    if not re.fullmatch(
-        r"ghcr\.io/sokolaidev/maf-extensions/codeact-tools@sha256:[0-9a-f]{64}", reference
-    ):
-        raise ValueError("Expected a codeact-tools registry digest")
+    require_codeact_digest(reference)
     config = AcasSandboxConfig(
         endpoint=os.environ["ACAS_SANDBOX_ENDPOINT"],
         subscription_id=os.environ["ACAS_SANDBOX_SUBSCRIPTION_ID"],
