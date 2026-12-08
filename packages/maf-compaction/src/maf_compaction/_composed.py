@@ -64,6 +64,7 @@ from ._anchored import (
     DEFAULT_MIN_GAIN_FRACTION,
     EXCLUDE_REASON,
     AnchoredCompactionStrategy,
+    ShedLayout,
     _is_marker,  # pyright: ignore[reportPrivateUsage]
 )
 from ._artifacts import coalesce_shed_notes, normalize_compaction_artifacts
@@ -4046,8 +4047,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         *,
         edit: RecordEdit | None = None,
         group_lookup: dict[str, set[str]] | None = None,
+        view: ReplayView | None = None,
     ) -> bool:
-        """Replay prior removals before their contents can trigger new compaction work."""
+        """Replay prior removals before their contents can trigger new compaction work.
+
+        ``view`` is the replay view holding ``messages``: what one edit's removals read off the
+        list serves the next edit's, until the view is invalidated.
+        """
+        shed = None if edit is None else (tuple(edit.shed_ids), tuple(edit.shed_groups))
+        if view is not None and shed in view.shed_noops:
+            return False
         message_ids = set(self._shed_ids if edit is None else edit.shed_ids)
         group_keys = self._shed_groups if edit is None else set(edit.shed_groups)
         if group_keys:
@@ -4058,7 +4067,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         with _release_record_holds(
             [message for message in messages if message.message_id in message_ids]
         ):
-            return self.tool_results.shed_again_after_record(messages, message_ids)
+            if view is None:
+                return self.tool_results.shed_again_after_record(messages, message_ids)
+            if view.shed_layout is None:
+                view.shed_layout = ShedLayout()
+            changed = self.tool_results.shed_again_after_record(
+                messages, message_ids, layout=view.shed_layout
+            )
+        if not changed and shed is not None:
+            view.shed_noops.add(shed)
+        return changed
 
     def _record_edit(
         self,
@@ -4234,6 +4252,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 view.messages,
                 edit=edit,
                 group_lookup=view.shed_lookup() if edit.shed_groups else None,
+                view=view,
             ):
                 view.invalidate()
                 if view is base:
@@ -4348,16 +4367,24 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         groups_for = (
             reshapeable_record_groups if edit.text is None else consolidatable_record_groups
         )
+        reshape = edit.text is None
+        groups = view.record_groups.get(reshape)
+        if groups is None:
+            groups = view.record_groups[reshape] = groups_for(view.messages, replay=True)
         matched = replay_match(
             view.messages,
-            groups_for(view.messages, replay=True),
+            groups,
             {(edit.sources, edit.count)},
             message_keys=view.message_keys,
             key_cache=view.key_cache,
+            windows=view.windows,
+            kind=reshape,
         )
         if matched is not None:
             return view, matched[0]
-        owned = self._owned_record_exclusions(view.messages)
+        if view.owned_exclusions is None:
+            view.owned_exclusions = self._owned_record_exclusions(view.messages)
+        owned = view.owned_exclusions
         if not owned or not edit.members:
             return None
         members = set(edit.members)

@@ -20,7 +20,7 @@ from agent_framework._compaction import (
 )
 
 from ._anchored import EXCLUDE_REASON as SHED_EXCLUDE_REASON
-from ._anchored import split_combined_notes
+from ._anchored import ShedLayout, split_combined_notes
 from ._artifacts import USER_FOLD_EXCLUDE_REASON, USER_SUMMARY_EXCLUDE_REASON, is_marker
 from ._media import TokenCounts, media_identity
 from ._preserve import STANDS_IN_KEY
@@ -314,6 +314,31 @@ def keeps_state_in_dict(kind: type) -> bool:
 
 
 @dataclass
+class ReplayWindows:
+    """What matching an edit reads off one unchanged history, kept between a replay's edits.
+
+    Valid only while the history it was read from stays as it was: its owner replaces it with
+    any change to the list. ``current`` and ``legacy`` give, for a group list (``kind``) and a
+    window width, the start of every window by its source key, so an edit is looked up by its
+    key.
+    """
+
+    current: dict[tuple[object, int], dict[str, list[int]]] = field(
+        default_factory=dict[tuple[object, int], dict[str, list[int]]]
+    )
+    #: By the key a window holding a note had before notes were skipped.
+    legacy: dict[tuple[object, int], dict[str, list[int]]] = field(
+        default_factory=dict[tuple[object, int], dict[str, list[int]]]
+    )
+    window_keys: dict[int, str] = field(default_factory=dict[int, str])
+    included_reasoning: dict[int, str | None] | None = None
+    notes: list[int] | None = None
+    split: tuple[list[Message], dict[int, int]] | None | bool = False
+    split_keys: dict[int, str] = field(default_factory=dict[int, str])
+    split_windows: dict[int, str] = field(default_factory=dict[int, str])
+
+
+@dataclass
 class ReplayView:
     """Cache source and shed identities until this candidate history changes."""
 
@@ -337,6 +362,17 @@ class ReplayView:
     key_cache: MessageKeyCache | None = None
     record_index: RecordReplayIndex | None = None
     available_members: set[str] | None = None
+    #: Read off the history as it stands, and dropped with it by :meth:`invalidate`.
+    windows: ReplayWindows = field(default_factory=ReplayWindows)
+    record_groups: dict[bool, list[dict[str, Any]]] = field(
+        default_factory=dict[bool, list[dict[str, Any]]]
+    )
+    owned_exclusions: set[int] | None = None
+    shed_layout: ShedLayout | None = None
+    #: The shed states (ids, groups) putting back changed nothing for.
+    shed_noops: set[tuple[tuple[str, ...], tuple[str, ...]]] = field(
+        default_factory=set[tuple[tuple[str, ...], tuple[str, ...]]]
+    )
 
     def fork(self) -> ReplayView:
         """Copy mutable history annotations while retaining deferred-message relationships."""
@@ -366,6 +402,11 @@ class ReplayView:
             summary_cache=self.summary_cache.fork(),
             record_index=None,
             available_members=None,
+            windows=ReplayWindows(),
+            record_groups={},
+            owned_exclusions=None,
+            shed_layout=None,
+            shed_noops=set(),
         )
 
     def invalidate(self) -> None:
@@ -376,6 +417,11 @@ class ReplayView:
         self.summary_cache = self.summary_cache.fork()
         self.record_index = None
         self.available_members = None
+        self.windows = ReplayWindows()
+        self.record_groups = {}
+        self.owned_exclusions = None
+        self.shed_layout = None
+        self.shed_noops = set()
 
     def message_key(self, index: int) -> str:
         if index not in self.message_keys:
@@ -809,11 +855,20 @@ def replay_match(
     *,
     message_keys: dict[int, str] | None = None,
     key_cache: MessageKeyCache | None = None,
+    windows: ReplayWindows | None = None,
+    kind: object = None,
 ) -> tuple[list[dict[str, Any]], tuple[str, int]] | None:
-    """Find an unambiguous accepted batch; shared fingerprints require an unchanged history."""
+    """Find an unambiguous accepted batch; shared fingerprints require an unchanged history.
+
+    ``windows`` shares the window fingerprints between calls over one unchanged history, and
+    ``kind`` names the group list among them: every call passing the same ``windows`` and
+    ``kind`` must pass the same ``groups``.
+    """
     matches: dict[tuple[str, int], list[list[dict[str, Any]]]] = {}
     if message_keys is None:
         message_keys = {}
+    if windows is None:
+        windows = ReplayWindows()
     certificates: dict[tuple[str, int], list[tuple[str, set[str]]]] = {}
     for certificate, count in accepted:
         version, _, payload = certificate.partition(":")
@@ -822,12 +877,14 @@ def replay_match(
             certificates.setdefault((key, count), []).append(
                 (certificate, set(excluded.split(",")) if excluded else set())
             )
-    included_reasoning = {
-        index: _reasoning_key(message)
-        for index, message in enumerate(messages)
-        if not message.additional_properties.get(EXCLUDED_KEY, False)
-        and any(content.type == "text_reasoning" for content in message.contents)
-    }
+    if windows.included_reasoning is None:
+        windows.included_reasoning = {
+            index: _reasoning_key(message)
+            for index, message in enumerate(messages)
+            if not message.additional_properties.get(EXCLUDED_KEY, False)
+            and any(content.type == "text_reasoning" for content in message.contents)
+        }
+    included_reasoning = windows.included_reasoning
 
     def consider(found: list[tuple[str, set[str]]], run: list[dict[str, Any]], count: int) -> None:
         for certificate, excluded in found:
@@ -838,13 +895,33 @@ def replay_match(
             ):
                 matches.setdefault((certificate, count), []).append(run)
 
-    window_keys: dict[int, str] = {}
+    def look_up(
+        wanted: dict[tuple[str, int], list[tuple[str, set[str]]]],
+        count: int,
+        table: dict[str, list[int]],
+    ) -> None:
+        """Consider each window of ``count`` groups holding a wanted key, earliest first."""
+        hits = sorted(
+            (start, key) for key, width in wanted if width == count for start in table.get(key, ())
+        )
+        for start, key in hits:
+            consider(wanted[(key, count)], groups[start : start + count], count)
+
     for count in sorted({count for _, count in certificates}, reverse=True):
-        for start in range(len(groups) - count + 1):
-            run = groups[start : start + count]
-            key = _source_key(messages, run, message_keys, key_cache, window_keys)
-            if key is not None:
-                consider(certificates.get((key, count), []), run, count)
+        table = windows.current.get((kind, count))
+        if table is None:
+            table = windows.current[(kind, count)] = {}
+            for start in range(len(groups) - count + 1):
+                key = _source_key(
+                    messages,
+                    groups[start : start + count],
+                    message_keys,
+                    key_cache,
+                    windows.window_keys,
+                )
+                if key is not None:
+                    table.setdefault(key, []).append(start)
+        look_up(certificates, count, table)
     # Only an edit no window matched is looked for again, by the older key a window holding a
     # note had before notes were skipped: a session whose edits all match pays nothing more.
     unmatched = {
@@ -852,41 +929,58 @@ def replay_match(
         for (key, count), found in certificates.items()
         if not any((certificate, count) in matches for certificate, _ in found)
     }
-    if not unmatched:
-        return _unambiguous(matches)
-    notes = _notes_before(messages)
-    split: tuple[list[Message], dict[int, int]] | None | bool = False
-    split_keys: dict[int, str] = {}
-    split_windows: dict[int, str] = {}
     for count in sorted({count for _, count in unmatched}, reverse=True):
-        for start in range(len(groups) - count + 1):
-            run = groups[start : start + count]
-            if notes[run[-1]["end_index"] + 1] == notes[run[0]["start_index"]]:
-                continue
-            if split is False:
-                # Built once, for the first window holding a note.
-                split = split_combined_notes(messages)
-            window = range(run[0]["start_index"], run[-1]["end_index"] + 1)
-            if split and any(index not in split[1] for index in window):
-                view, at = split
-                legacy = _source_key(
-                    view,
-                    [
-                        {**g, "start_index": at[g["start_index"]], "end_index": at[g["end_index"]]}
-                        for g in run
-                    ],
-                    split_keys,
-                    None,
-                    split_windows,
-                    skip_notes=False,
-                )
-            else:
-                legacy = _source_key(
-                    messages, run, message_keys, key_cache, window_keys, skip_notes=False
-                )
-            if legacy is not None:
-                consider(unmatched.get((legacy, count), []), run, count)
+        table = windows.legacy.get((kind, count))
+        if table is None:
+            table = windows.legacy[(kind, count)] = _legacy_windows(
+                messages, groups, count, message_keys, key_cache, windows
+            )
+        look_up(unmatched, count, table)
     return _unambiguous(matches)
+
+
+def _legacy_windows(
+    messages: list[Message],
+    groups: list[dict[str, Any]],
+    count: int,
+    message_keys: dict[int, str],
+    key_cache: MessageKeyCache | None,
+    windows: ReplayWindows,
+) -> dict[str, list[int]]:
+    """Where each window of ``count`` groups holding a note starts, by its key from before."""
+    if windows.notes is None:
+        windows.notes = _notes_before(messages)
+    notes = windows.notes
+    table: dict[str, list[int]] = {}
+    for start in range(len(groups) - count + 1):
+        run = groups[start : start + count]
+        if notes[run[-1]["end_index"] + 1] == notes[run[0]["start_index"]]:
+            continue
+        if windows.split is False:
+            # Built once, for the first window holding a note.
+            windows.split = split_combined_notes(messages)
+        split = windows.split
+        window = range(run[0]["start_index"], run[-1]["end_index"] + 1)
+        if isinstance(split, tuple) and any(index not in split[1] for index in window):
+            view, at = split
+            legacy = _source_key(
+                view,
+                [
+                    {**g, "start_index": at[g["start_index"]], "end_index": at[g["end_index"]]}
+                    for g in run
+                ],
+                windows.split_keys,
+                key_cache,
+                windows.split_windows,
+                skip_notes=False,
+            )
+        else:
+            legacy = _source_key(
+                messages, run, message_keys, key_cache, windows.window_keys, skip_notes=False
+            )
+        if legacy is not None:
+            table.setdefault(legacy, []).append(start)
+    return table
 
 
 def _unambiguous(
