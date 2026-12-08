@@ -1,0 +1,237 @@
+"""A pass says how long each of its stages took, so a slow one is read from the log (#3268)."""
+
+from __future__ import annotations
+
+import copy
+import logging
+import re
+from collections.abc import AsyncGenerator, Callable, Sequence
+from contextlib import asynccontextmanager
+
+import pytest
+from agent_framework import AgentSession, Message, create_harness_agent
+from test_call_carryover import (
+    _HARNESS_CALLS,
+    _budget,
+    _compact,
+    _read,
+    _Rebuilding,
+    _registry,
+    _Scripted,
+    _transcript,
+)
+from test_record_budget import TOKENIZER, _history, _strategy, _Summarizer
+
+from maf_compaction import (
+    CompactionBudgetExceeded,
+    InMemoryViewStore,
+    SessionCompactionProvider,
+    SessionToolResultRecallMiddleware,
+    _composed,
+    _session,
+)
+from maf_compaction._pass_seconds import PassSeconds, PassStage
+
+pytestmark = pytest.mark.anyio
+
+_LOGGER = "maf_compaction"
+_PASS = "Compaction pass: mode="
+_STORED_PASS = "Compaction stored pass: seconds: "
+_TURN = "Compaction persisted view turn:"
+_SECONDS = re.compile(r"total=\d+\.\d( [a-z_]+=\d+\.\d)*")
+_STAGES = [stage.value for stage in PassStage]
+#: What a per-call pass goes through when it starts from the handed list and changes it.
+_FULL_PASS = [stage.value for stage in PassStage if stage is not PassStage.DECISIONS]
+
+
+class _Clock:
+    """A clock a test moves by hand."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _ticking() -> Callable[[], float]:
+    """A clock that moves one second every time it is read, so every stage entered is measured."""
+    read = iter(range(1_000_000))
+    return lambda: float(next(read))
+
+
+def _lines(caplog: pytest.LogCaptureFixture, prefix: str) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith(prefix)]
+
+
+def _timed(line: str) -> dict[str, float]:
+    """The seconds a line ends with, by name and in the order the line gives them."""
+    seconds = line.rpartition("seconds: ")[2]
+    assert _SECONDS.fullmatch(seconds), line
+    return {name: float(value) for name, value in (part.split("=") for part in seconds.split())}
+
+
+def test_stages_are_named_in_pass_order_and_an_inner_one_is_not_counted_twice() -> None:
+    clock = _Clock()
+    seconds = PassSeconds(clock)
+    with seconds.stage(PassStage.CARRY):
+        clock.now = 2.0
+    with seconds.stage(PassStage.CHAIN):
+        clock.now = 3.0
+        with seconds.stage(PassStage.REPLAY):
+            clock.now = 7.0
+        clock.now = 7.5
+    clock.now = 9.0
+
+    assert seconds.summary() == "total=9.0 replay=4.0 chain=1.5 carry=2.0"
+
+
+def test_a_stage_too_short_to_measure_is_left_out() -> None:
+    clock = _Clock()
+    seconds = PassSeconds(clock)
+    with seconds.stage(PassStage.HANDED):
+        clock.now = 0.04
+
+    assert seconds.summary() == "total=0.0"
+
+
+def test_a_stage_that_fails_keeps_its_time() -> None:
+    clock = _Clock()
+    seconds = PassSeconds(clock)
+
+    def fail() -> None:
+        clock.now = 5.0
+        raise RuntimeError
+
+    with pytest.raises(RuntimeError), seconds.stage(PassStage.RECORDS):
+        fail()
+
+    assert seconds.summary() == "total=5.0 records=5.0"
+
+
+async def test_each_pass_line_ends_with_its_seconds_by_stage(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_composed, "PassSeconds", lambda: PassSeconds(_ticking()))
+    transcript = _transcript(14, 10, 6)
+    strategy = _strategy(_Summarizer(), budget=_budget(transcript, 0.6), policy="shed")
+    host = _Rebuilding(transcript)
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        for call in (1, 2):
+            await _compact(strategy, host.hand())
+            host.answered(call)
+
+    first, second = (_timed(line) for line in _lines(caplog, _PASS))
+    assert list(first) == ["total", *_FULL_PASS]
+    assert first["total"] > sum(first[stage] for stage in _FULL_PASS)
+    resumed = [name for name in second if name != "total"]
+    assert resumed == [stage for stage in _STAGES if stage in resumed]
+    assert PassStage.RESUME in resumed
+
+
+async def test_a_pass_that_fails_still_says_how_long_it_took(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    strategy = _strategy(_Summarizer(), budget=100_000)
+
+    def over(options: object) -> int:
+        raise CompactionBudgetExceeded(10, 1)
+
+    monkeypatch.setattr(strategy, "sending_budget", over)
+    with caplog.at_level(logging.INFO, logger=_LOGGER), pytest.raises(CompactionBudgetExceeded):
+        await strategy.compact_before(_history(2), options={})
+
+    (line,) = _lines(caplog, _PASS)
+    assert list(_timed(line)) == ["total"]
+    assert strategy._pass_seconds is None
+
+
+async def test_a_background_worker_keeps_out_of_the_pass_it_runs_beside() -> None:
+    strategy = _strategy(_Summarizer(), budget=100_000)
+    strategy._pass_seconds = PassSeconds()
+
+    worker = strategy._record_worker(100_000, lambda *answer: None, lambda: True)
+
+    assert worker._pass_seconds is None
+
+
+async def test_a_stored_pass_logs_its_stages_on_one_line(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_composed, "PassSeconds", lambda: PassSeconds(_ticking()))
+    transcript = _transcript(14, 10, 6)
+    strategy = _strategy(_Summarizer(), budget=_budget(transcript, 0.6), policy="shed")
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await strategy.compact_stored(copy.deepcopy(transcript))
+
+    (line,) = _lines(caplog, _STORED_PASS)
+    stages = _timed(line)
+    assert {PassStage.HANDED, PassStage.DECISIONS, PassStage.REPLAY} <= set(stages)
+    assert not _lines(caplog, _PASS)
+
+
+async def test_a_stored_pass_counts_noting_the_handed_form_as_handed(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _Clock()
+
+    @asynccontextmanager
+    async def noting(messages: Sequence[Message]) -> AsyncGenerator[None]:
+        clock.now += 2.0
+        yield
+        clock.now += 3.0
+
+    monkeypatch.setattr(_composed, "PassSeconds", lambda: PassSeconds(clock))
+    monkeypatch.setattr(_composed, "handed_form", noting)
+    strategy = _strategy(_Summarizer(), budget=100_000)
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await strategy.compact_stored(_history(2))
+
+    (line,) = _lines(caplog, _STORED_PASS)
+    assert _timed(line) == {"total": 5.0, PassStage.HANDED: 5.0}
+
+
+async def test_a_stored_pass_with_no_stored_view_logs_its_stages_too(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    transcript = _transcript(14, 10, 6)
+    registry = _registry(_budget(transcript, 0.6), [])
+    session = AgentSession(session_id="plain")
+    session.state["in_memory"] = {"messages": copy.deepcopy(transcript)}
+    provider = SessionCompactionProvider(registry, tokenizer=TOKENIZER, before=False)
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await provider.after_run(agent=None, session=session, context=None, state={})
+
+    (line,) = _lines(caplog, _STORED_PASS)
+    assert "total" in _timed(line)
+
+
+async def test_a_turn_line_says_what_the_view_store_cost_its_passes(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_session, "monotonic", _ticking())
+    transcript = _transcript(14, 10, 6)
+    registry = _registry(_budget(transcript, 0.6), [], view_store=InMemoryViewStore())
+    agent = create_harness_agent(
+        client=_Scripted(),
+        name="timed",
+        tools=[_read],
+        disable_compaction=True,
+        disable_web_search=True,
+        disable_file_memory=True,
+        disable_todo=True,
+        disable_mode=True,
+        middleware=[SessionToolResultRecallMiddleware(registry, compact_before=True)],
+    )
+    session = agent.create_session()
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await agent.run(transcript, session=session)
+        registry.release_carried_view(session.session_id)
+
+    (line,) = _lines(caplog, _TURN)
+    assert line.endswith(f". seconds: read={_HARNESS_CALLS}.0 write={_HARNESS_CALLS}.0"), line

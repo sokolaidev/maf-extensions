@@ -108,7 +108,7 @@ def _outcome(caplog: pytest.LogCaptureFixture) -> str:
     (line,) = [
         r.getMessage() for r in caplog.records if r.getMessage().startswith("Compaction pass:")
     ]
-    return line.rsplit(". ", 1)[-1]
+    return line.rsplit(". ", 1)[-1].partition("; seconds:")[0]
 
 
 @pytest.mark.parametrize("event", ["branch", "rollback", "deletion", "relabel"])
@@ -1818,7 +1818,7 @@ async def test_each_turn_logs_one_info_line_of_how_it_began_and_what_it_wrote(
             await registry._end_turn("trend")
 
     lines = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
-    turns = [line for line in lines if line.startswith("Compaction persisted view turn:")]
+    turns = _turn_lines(caplog)
     assert turns == [
         (
             "Compaction persisted view turn: start=not offered, written=1, skipped=1 "
@@ -1890,8 +1890,9 @@ def test_a_refusal_names_each_moved_input_and_caps_the_decision_names() -> None:
 
 
 def _turn_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """Each turn's line up to its seconds, which no two runs share."""
     return [
-        r.getMessage()
+        r.getMessage().partition(" seconds:")[0]
         for r in caplog.records
         if r.levelno == logging.INFO
         and r.getMessage().startswith("Compaction persisted view turn:")

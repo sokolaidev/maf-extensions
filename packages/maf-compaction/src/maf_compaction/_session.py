@@ -13,6 +13,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import partial
+from time import monotonic
 from typing import Any, Final, cast
 from uuid import uuid4
 
@@ -46,6 +47,7 @@ from ._composed import (
     log_view_release,
 )
 from ._offload import off_loop
+from ._pass_seconds import format_seconds
 from ._persisted_view import (
     CompactedViewStore,
     PersistedViewPart,
@@ -351,26 +353,31 @@ class SessionCompactionRegistry:
         session_id = session.session_id
         strategy = stack.strategy
         state = self._views.get(session_id)
-        if (
-            state is None
-            or state.bound is None
-            or not isinstance(
-                strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
-            )
-        ):
+        if not isinstance(strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy):
             return await strategy(messages)
+        if state is None or state.bound is None:
+            with strategy._timed_stored_pass():  # pyright: ignore[reportPrivateUsage]
+                return await strategy(messages)
         changed, carried = await strategy.compact_stored(messages, bound=state.bound)
         if carried:
             turn = None if self.stored_view_covers_run else self._handed.get(session_id)
             if turn is not None and not turn.mapped:
-                await _guarded_view_io(self._skip_unmapped_view(session_id, turn, strategy))
+                write = self._skip_unmapped_view(session_id, turn, strategy)
             else:
-                await _guarded_view_io(
-                    self._persist_view(
-                        session_id, strategy, handed_sources=None if turn is None else turn.count
-                    )
+                write = self._persist_view(
+                    session_id, strategy, handed_sources=None if turn is None else turn.count
                 )
+            await self._timed_view_io(session_id, _ViewIo.WRITE, write)
         return changed
+
+    async def _timed_view_io(self, session_id: str, kind: _ViewIo, io: Awaitable[None]) -> None:
+        """Run a guarded view-store read or write and add its time to the turn's."""
+        started = monotonic()
+        try:
+            await _guarded_view_io(io)
+        finally:
+            if (turn := self._view_turns.get(session_id)) is not None:
+                turn.seconds[kind] += monotonic() - started
 
     def _view_key(self, session_id: str, part: ViewPart | ViewMetadata) -> ViewKey:
         return ViewKey(session_id, self.view_agent, part)
@@ -920,6 +927,15 @@ async def _guarded_view_io(io: Awaitable[None]) -> None:
         logger.warning("Compaction persisted view store failed (%s).", type(error).__name__)
 
 
+class _ViewIo(StrEnum):
+    """The two sides of a pass a turn's view-store seconds are counted on."""
+
+    #: Reading and checking the stored view before a pass.
+    READ = "read"
+    #: Building and writing the view after a pass.
+    WRITE = "write"
+
+
 class _TurnStart(StrEnum):
     """How a turn's first pass found the view (#3094)."""
 
@@ -934,8 +950,9 @@ class _TurnStart(StrEnum):
 class _ViewTurn:
     """One turn's view-store outcomes, logged at INFO once when the turn ends (#3094).
 
-    One line a turn, with counts and fixed phrases only, so a log query can follow how often a
-    conversation's turns resume from the store and why passes leave it unwritten.
+    One line a turn, with counts, fixed phrases and seconds only, so a log query can follow how
+    often a conversation's turns resume from the store, why passes leave it unwritten and what
+    the store cost the turn.
     """
 
     start: _TurnStart | None = None
@@ -945,6 +962,8 @@ class _ViewTurn:
     skipped: Counter[ViewWriteSkip] = field(default_factory=lambda: Counter[ViewWriteSkip]())
     conflicts: int = 0
     unobserved: int = 0
+    #: What the turn's passes spent on each side of the view store.
+    seconds: dict[_ViewIo, float] = field(default_factory=lambda: dict.fromkeys(_ViewIo, 0.0))
 
     def began(self, start: _TurnStart) -> None:
         if self.start is None:
@@ -959,13 +978,15 @@ class _ViewTurn:
         skipped = "; ".join(f"{reason.value}: {count}" for reason, count in self.skipped.items())
         logger.info(
             "Compaction persisted view turn: start=%s, written=%d, skipped=%d%s, "
-            "conflicts=%d, unobserved=%d.",
+            "conflicts=%d, unobserved=%d. seconds: read=%s write=%s",
             self._start().value,
             self.written,
             self.skipped.total(),
             f" ({skipped})" if skipped else "",
             self.conflicts,
             self.unobserved,
+            format_seconds(self.seconds[_ViewIo.READ]),
+            format_seconds(self.seconds[_ViewIo.WRITE]),
         )
 
 
@@ -1060,8 +1081,10 @@ class SessionToolResultRecallMiddleware(ChatMiddleware):
                         stack.strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
                     ):
                         strategy = stack.strategy
-                        await _guarded_view_io(
-                            self.registry._load_view(session.session_id, strategy)  # pyright: ignore[reportPrivateUsage]
+                        await self.registry._timed_view_io(  # pyright: ignore[reportPrivateUsage]
+                            session.session_id,
+                            _ViewIo.READ,
+                            self.registry._load_view(session.session_id, strategy),  # pyright: ignore[reportPrivateUsage]
                         )
                         handed = list(messages)
                         try:
@@ -1069,10 +1092,12 @@ class SessionToolResultRecallMiddleware(ChatMiddleware):
                                 messages, options=context.options or {}
                             )
                         finally:
-                            await _guarded_view_io(
+                            await self.registry._timed_view_io(  # pyright: ignore[reportPrivateUsage]
+                                session.session_id,
+                                _ViewIo.WRITE,
                                 self.registry._persist_handed_view(  # pyright: ignore[reportPrivateUsage]
                                     session.session_id, strategy, handed
-                                )
+                                ),
                             )
                     return await stack.strategy(messages)
 
