@@ -93,12 +93,16 @@ def test_failed_app_write_is_not_retried_with_another_identity(monkeypatch):
         ),
         ("container-image-monitor.yml", {"begin", "finish"}),
         ("container-image-recover.yml", {"write"}),
+        ("reconcile-published-image.yml", set()),
     ],
 )
 def test_only_catalogue_writers_receive_repository_scoped_app_tokens(filename, writers):
     workflow = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())
     assert workflow["env"]["GH_TOKEN"] == "${{ github.token }}"
     for name, job in workflow["jobs"].items():
+        if "uses" in job:
+            assert name not in writers and "secrets" not in job
+            continue
         steps = job["steps"]
         minted = [
             step

@@ -550,6 +550,23 @@ jobs:
         run: |
           printf 'Completed image evidence: https://github.com/sokolaidev/maf-extensions/releases/tag/image-%s-v%s\n' "$PROFILE" "$VERSION" >> "$GITHUB_STEP_SUMMARY"
 
+  reconcile-issue:
+    needs: [reserve, deliver]
+    if: >-
+      !cancelled() && needs.reserve.result == 'success' &&
+      (needs.deliver.result == 'success' || needs.reserve.outputs.delivered == 'true')
+    concurrency:
+      group: image-remediation-attention
+      queue: max
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      attestations: read
+      issues: write
+    uses: ./.github/workflows/reconcile-published-image.yml
+    with:
+      published: ${{ format('{0}/{1}', inputs.profile, inputs.version) }}
+
   abandon:
     name: Permanently abandon ${{ inputs.profile }}:${{ inputs.version }} in public GHCR release history
     needs: policy

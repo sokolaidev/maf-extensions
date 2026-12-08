@@ -125,6 +125,7 @@ from ._superseded import (
     ResourceSucceeded,
     ResourceTool,
     SupersededResourceCompactionStrategy,
+    is_superseded_stand_in,
     maf_file_access_resources_read,
     maf_file_access_succeeded,
 )
@@ -269,6 +270,7 @@ __all__ = [
     "find_record_index",
     "is_compaction_echo",
     "is_preserved",
+    "is_superseded_stand_in",
     "make_decision_role_judge",
     "make_recall_tool",
     "make_session_recall_tool",
