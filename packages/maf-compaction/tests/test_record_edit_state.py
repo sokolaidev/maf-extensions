@@ -10,15 +10,21 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from itertools import pairwise
+from typing import Any
 
 import pytest
 from agent_framework._compaction import annotate_message_groups
 from test_record_budget import _history, _strategy, _Summarizer
 
 from maf_compaction import _composed as composed_module
-from maf_compaction._composed import _numbering_chars, _view_decisions
+from maf_compaction._composed import _Kept, _numbering_chars, _view_decisions
 from maf_compaction._record_parts import numbered_records
-from maf_compaction._record_replay import RecordEdit, edit_state, journal_edit_states
+from maf_compaction._record_replay import (
+    RecordEdit,
+    edit_state,
+    journal_edit_states,
+    journal_texts,
+)
 from maf_compaction._saved_view import _layout_digest
 from maf_compaction._toolsummary import build_record_message
 from maf_compaction._view_digest import json_digest
@@ -210,6 +216,27 @@ async def test_a_run_no_kept_record_has_the_length_of_is_not_read(monkeypatch) -
     assert not strategy._keep_records(shared)
 
     assert rendered == [2]
+
+
+def test_the_texts_of_a_journal_are_checked_once_for_every_kept_record(monkeypatch) -> None:
+    strategy = _strategy(_Summarizer(), budget=100_000)
+    strategy._record_order.extend(
+        RecordEdit(f"v2:sources-{n}", 1, f"text-{n}", [], [], [], [f"member-{n}"]) for n in range(3)
+    )
+    strategy._kept_records = {(f"digest-{n}", 1): _Kept(f"text-{n}", "head", 9) for n in range(3)}
+    state = json.loads(json.dumps(strategy.session_state()))
+    assert all("journal_text" in entry for entry in state["kept_records"])
+    checks: list[int] = []
+
+    def checked(journal: dict[str, Any]) -> list[Any]:
+        checks.append(len(journal["texts"]))
+        return journal_texts(journal)
+
+    monkeypatch.setattr(composed_module, "journal_texts", checked)
+    restored = _strategy(_Summarizer(), budget=100_000)
+    restored.restore_session_state(state)
+    assert restored._kept_records == strategy._kept_records
+    assert checks == [3]
 
 
 def test_a_view_bound_to_whole_edits_is_bound_to_the_same_edits_journaled() -> None:

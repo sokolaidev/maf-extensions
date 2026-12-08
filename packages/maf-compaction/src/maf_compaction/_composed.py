@@ -122,6 +122,7 @@ from ._record_replay import (
     journal_state,
     journal_text,
     journal_text_positions,
+    journal_texts,
     keeps_state_in_dict,
     replacement_identity,
     replay_match,
@@ -2767,6 +2768,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 for transcript, text in cast(dict[str, str], kept_records).items()
             }
         found: dict[tuple[str, int | None], _Kept] = {}
+        texts: list[Any] | None = None
         for entry in kept_records:
             if "transcript" in entry:
                 transcript = entry["transcript"]
@@ -2776,7 +2778,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if _KEPT_JOURNAL_TEXT not in entry:
                 text = copy(entry["text"])
             elif RECORD_JOURNAL in data:
-                text = journal_text(data[RECORD_JOURNAL], entry[_KEPT_JOURNAL_TEXT])
+                if texts is None:
+                    texts = journal_texts(data[RECORD_JOURNAL])
+                text = journal_text(texts, entry[_KEPT_JOURNAL_TEXT])
             else:
                 raise ValueError("Compaction kept record names a text of a journal that is absent.")
             found[(entry[_REFUSAL_DIGEST], entry["source_count"])] = _Kept(
