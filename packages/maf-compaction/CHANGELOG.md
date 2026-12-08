@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.28.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.27.2...maf-compaction-v0.28.0) (2026-12-08)
+
+
+### Features
+
+* **compaction:** log how many seconds each stage of a pass took, and what the view store cost each turn ([#3269](https://github.com/sokolaidev/maf-extensions/issues/3269)) ([4ca7b64](https://github.com/sokolaidev/maf-extensions/commit/4ca7b640db784c4000dd9049a81a35496c3cabed))
+
+
+### Fixes
+
+* **compaction:** read the message list once per record-edit replay state, not once per stored edit ([#3260](https://github.com/sokolaidev/maf-extensions/issues/3260)) ([cd1ee41](https://github.com/sokolaidev/maf-extensions/commit/cd1ee41cc7dd2bb3efb45ec71afe35c17ef2e6b7))
+* **compaction:** store a kept record and a refused rewrite by the digest of its transcript ([#3267](https://github.com/sokolaidev/maf-extensions/issues/3267)) ([aad967c](https://github.com/sokolaidev/maf-extensions/commit/aad967c2795c50f87c08f3f16bebabce480bdd26))
+* **compaction:** store a refused merge by digest and each record-edit text once ([#3261](https://github.com/sokolaidev/maf-extensions/issues/3261)) ([2604aa8](https://github.com/sokolaidev/maf-extensions/commit/2604aa890630daa326040c6e5775280e3889450a))
+
+
+### Performance
+
+* **compaction:** check the texts of a journal once when kept records are restored ([#3271](https://github.com/sokolaidev/maf-extensions/issues/3271)) ([7b82704](https://github.com/sokolaidev/maf-extensions/commit/7b8270453a058b69b81710d9b1950141071c029a))
+
 ## [0.27.2](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.27.1...maf-compaction-v0.27.2) (2026-12-07)
 
 
