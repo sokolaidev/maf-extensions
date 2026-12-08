@@ -107,6 +107,8 @@ from ._record_diagnostics import (
 from ._record_parts import PartitionPaused, PartitionSearch, numbered_records, record_parts
 from ._record_replay import (
     LINEAGE_KEY,
+    RECORD_EDITS,
+    RECORD_JOURNAL,
     MessageKeyCache,
     RecordEdit,
     RecordReplayIndex,
@@ -115,6 +117,8 @@ from ._record_replay import (
     ReplayView,
     edit_state,
     edits_from_state,
+    journal_edit_states,
+    journal_state,
     keeps_state_in_dict,
     replacement_identity,
     replay_match,
@@ -122,6 +126,7 @@ from ._record_replay import (
     source_key_lineage,
     source_lineage,
     source_members,
+    with_whole_edits,
 )
 from ._record_roles import RecordRoleJudge, RecordRolePass, RecordRoleReport
 from ._request import RequestOverhead
@@ -500,6 +505,8 @@ def _before_cut(text: str) -> str:
 @dataclass(frozen=True)
 class _RecordRequest:
     key: tuple[str, int, str]
+    #: ``key`` as a merge refusal is kept (:func:`_refusal_key`), made where the request is.
+    refusal: tuple[str, int, str]
     part_limit: int | None
     resumable: bool = False
 
@@ -552,7 +559,7 @@ def _without(state: dict[str, Any], *keys: str) -> dict[str, Any]:
 def _view_decisions(state: dict[str, Any]) -> dict[str, Any]:
     """Bind applied edits and policy. A later pass can advance a search or wait on its own."""
     kept = _without(
-        state,
+        with_whole_edits(state),
         "searched_records",
         "search_prompt",
         "record_input_fits",
@@ -1499,6 +1506,46 @@ def _digest(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+_REFUSAL_DIGEST: Final[str] = "digest"
+_REFUSAL_COUNT: Final[str] = "count"
+_REFUSAL_POLICY: Final[str] = "policy"
+
+
+def _refusal_key(key: tuple[str, int, str]) -> tuple[str, int, str]:
+    """A merge request's key with its transcript as a digest.
+
+    A refused merge is only ever compared with a later request, never read back, and the
+    transcript is the whole batch: kept whole, each refusal is stored and loaded with every
+    save of the session.
+    """
+    transcript, count, policy = key
+    return _digest(transcript), count, policy
+
+
+def _refusal_states(refusals: set[tuple[str, int, str]]) -> list[dict[str, Any]]:
+    return [
+        {_REFUSAL_DIGEST: digest, _REFUSAL_COUNT: count, _REFUSAL_POLICY: policy}
+        for digest, count, policy in sorted(refusals)
+    ]
+
+
+def _stored_refusals(entries: list[dict[str, Any] | str]) -> set[tuple[str, int, str]]:
+    """The merge refusals in session state, as they are compared (:func:`_refusal_key`).
+
+    An entry written with its transcript is digested here. One without its source count and
+    prompt cannot suppress another request.
+    """
+    found: set[tuple[str, int, str]] = set()
+    for entry in entries:
+        if isinstance(entry, str):
+            continue
+        if _REFUSAL_DIGEST in entry:
+            found.add((entry[_REFUSAL_DIGEST], entry[_REFUSAL_COUNT], entry[_REFUSAL_POLICY]))
+        elif "source_count" in entry and "prompt" in entry:
+            found.add(_refusal_key((entry["transcript"], entry["source_count"], entry["prompt"])))
+    return found
+
+
 #: A Mersenne prime and a fixed base for the polynomial hash a batch sweep combines record
 #: digests with: shared prefix sums give the digest of any run of records in constant time, so
 #: a start checks what it searched against the records standing without hashing them again.
@@ -2010,6 +2057,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._shed_ids: set[str] = set()
         self._shed_groups: set[str] = set()
         # Refusals apply to the same sources and prompt; accepted edits retain their history.
+        # A merge refusal holds its transcript as a digest (_refusal_key).
         self._refused_merges: set[tuple[str, int, str]] = set()
         self._split_merges: set[tuple[str, int, str]] = set()
         # Per start record (body digest, cap): how far the batch search from it got, so a later
@@ -2296,7 +2344,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 request = await off_loop(
                     self._record_request, messages, batch, item.transcript, _digest(item.prompt)
                 )
-                key = request.key
+                key = request.refusal
                 self._record_merges_rejected += 1
                 self._refused_merges.add(key)
                 if outcome in {"lossy", "incomplete"}:
@@ -2521,10 +2569,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._superseded.restore_accepted_edits(dict(decisions.resource_edits))
         self.tool_results.restore_decisions(decisions.records)
 
-    def _record_edit_states(self) -> list[dict[str, Any]]:
+    def _record_journal(self) -> dict[str, Any]:
         """The record edits for session state, each encoded once and copied out, lists too.
 
         A caller may change the state it is handed; the cached encoding must not change with it.
+        Each text and member list is written once (:func:`~._record_replay.journal_state`).
         """
         states = self._edit_states
         edits = self._record_order
@@ -2535,16 +2584,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         for index in range(kept, len(edits)):
             previous = edits[index - 1] if index else None
             states.append((edits[index], edit_state(edits[index], previous)))
-        return [
-            {
-                key: list(cast("list[Any]", value)) if isinstance(value, list) else value
-                for key, value in state.items()
-            }
-            for _, state in states
-        ]
+        return journal_state(state for _, state in states)
 
     def session_state(self) -> dict[str, Any]:
-        """Return JSON-safe behavioral state for session persistence."""
+        """Return JSON-safe behavioral state for session persistence.
+
+        The state carries no version of its own. Its shape changes between releases, and
+        :meth:`restore_session_state` of an earlier release reads a later state without what
+        it does not know: without its record edits, for one. A host that keeps state across
+        releases stores :meth:`CompactionStack.to_dict`, whose version an earlier release
+        refuses.
+        """
         self._sync_merge_coverage()
         return {
             "decisions": self.decision_state().to_dict(),
@@ -2555,7 +2605,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 for (transcript, count), text in self._kept_records.items()
             ],
             "reshaped_records": sorted(self._reshaped),
-            "record_edits": self._record_edit_states(),
+            RECORD_JOURNAL: self._record_journal(),
             "searched_records": [
                 [
                     start,
@@ -2593,14 +2643,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             },
             "shed_ids": sorted(self._shed_ids),
             "shed_groups": sorted(self._shed_groups),
-            "refused_merges": [
-                {"transcript": transcript, "source_count": count, "prompt": prompt}
-                for transcript, count, prompt in sorted(self._refused_merges)
-            ],
-            "split_merges": [
-                {"transcript": transcript, "source_count": count, "prompt": prompt}
-                for transcript, count, prompt in sorted(self._split_merges)
-            ],
+            "refused_merges": _refusal_states(self._refused_merges),
+            "split_merges": _refusal_states(self._split_merges),
             "refused_rewrites": [
                 {
                     "transcript": transcript,
@@ -2618,6 +2662,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         A snapshot other than the one the strategy would write now lets go of the list the last
         per-call pass left: that list belongs to the decisions that made it.
         """
+        # Read before anything is replaced: a journal that names an entry it lacks is refused.
+        journal = (
+            edits_from_state(journal_edit_states(data[RECORD_JOURNAL]))
+            if RECORD_JOURNAL in data
+            else None
+        )
         if self._carried is not None and data != self.session_state():
             self._carried = None
             log_view_release(ViewReleaseReason.STATE_RESTORED)
@@ -2638,8 +2688,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 for entry in kept_records
             }
         self._reshaped = set(data.get("reshaped_records", []))
-        if "record_edits" in data:
-            self._record_order = edits_from_state(data["record_edits"])
+        if journal is not None:
+            self._record_order = journal
+        elif RECORD_EDITS in data:
+            # Written before each text and member list was kept once.
+            self._record_order = edits_from_state(data[RECORD_EDITS])
         else:
             # Written before an edit's shed state was kept as what changed since the one before.
             self._record_order = [
@@ -2682,20 +2735,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             }
         self._shed_ids = {value for value in data["shed_ids"] if durable_message_id(value)}
         self._shed_groups = set(data.get("shed_groups", []))
-        # A refusal without its source count and prompt cannot suppress another request.
-        merges: list[dict[str, Any] | str] = data["refused_merges"]
-        self._refused_merges = {
-            (entry["transcript"], entry["source_count"], entry["prompt"])
-            for entry in merges
-            if not isinstance(entry, str) and "source_count" in entry and "prompt" in entry
-        }
+        self._refused_merges = _stored_refusals(data["refused_merges"])
         self._split_merges = (
-            {
-                (entry["transcript"], entry["source_count"], entry["prompt"])
-                for entry in data.get("split_merges", [])
-                if "source_count" in entry and "prompt" in entry
-            }
-            & self._refused_merges
+            _stored_refusals(data["split_merges"]) & self._refused_merges
             if "split_merges" in data
             else set(self._refused_merges)
         )
@@ -5369,7 +5411,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         ]
         tasks = [
             asyncio.create_task(self._ask_records(messages, groups, prompt, body, "merge", request))
-            if request.key not in self._refused_merges and overflow is None
+            if request.refusal not in self._refused_merges and overflow is None
             else None
             for (groups, body, _), overflow, request in zip(
                 batches, overflows, requests, strict=True
@@ -5464,7 +5506,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             request = await off_loop(
                 self._record_request, messages, groups, transcript, _digest(self.merge_prompt)
             )
-        key = request.key
+        key = request.refusal
         checked, overflow = overflow, None
         if key in self._refused_merges:
             self._merge_event("batch_skipped", reason="previous_refusal")
@@ -6320,7 +6362,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     ]
                 )
             )
-        return _RecordRequest((transcript, len(groups), policy), part_limit, resumable)
+        key = (transcript, len(groups), policy)
+        return _RecordRequest(key, _refusal_key(key), part_limit, resumable)
 
     def _parts_fit_requests(self, parts: list[str]) -> bool:
         limit = self._record_request_limit()

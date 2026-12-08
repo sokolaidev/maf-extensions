@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from copy import copy
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, cast
@@ -94,6 +94,116 @@ def edits_from_state(entries: Collection[dict[str, Any]]) -> list[RecordEdit]:
             )
         )
     return edits
+
+
+#: The record edits in session state, each text and each member list held once. A replacement
+#: is journaled again each time it is put back under other prerequisites, so whole copies grow
+#: as edits times the size of a record.
+RECORD_JOURNAL: Final[str] = "record_journal"
+#: The record edits as session state held them before the journal, one whole entry an edit.
+RECORD_EDITS: Final[str] = "record_edits"
+JOURNAL_TEXTS: Final[str] = "texts"
+JOURNAL_MEMBERS: Final[str] = "members"
+JOURNAL_EDITS: Final[str] = "edits"
+EDIT_TEXT: Final[str] = "text"
+EDIT_MEMBERS: Final[str] = "members"
+
+
+def journal_state(states: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    """Edit states (:func:`edit_state`) with each text and member list once, named by position.
+
+    Every list is the caller's own: nothing it changes reaches ``states``.
+    """
+    texts: dict[str | tuple[str, ...], int] = {}
+    members: dict[tuple[str, ...], int] = {}
+    edits: list[dict[str, Any]] = []
+    for state in states:
+        text = cast("RecordText | None", state[EDIT_TEXT])
+        entry: dict[str, Any] = {
+            # The text and the members go to the tables, which hold lists of their own.
+            key: list(cast("list[Any]", value)) if isinstance(value, list) else value
+            for key, value in state.items()
+            if key not in (EDIT_TEXT, EDIT_MEMBERS)
+        }
+        entry[EDIT_TEXT] = (
+            None
+            if text is None
+            else texts.setdefault(tuple(text) if isinstance(text, list) else text, len(texts))
+        )
+        entry[EDIT_MEMBERS] = members.setdefault(tuple(state[EDIT_MEMBERS]), len(members))
+        edits.append(entry)
+    return {
+        JOURNAL_TEXTS: [list(text) if isinstance(text, tuple) else text for text in texts],
+        JOURNAL_MEMBERS: [list(batch) for batch in members],
+        JOURNAL_EDITS: edits,
+    }
+
+
+def _strings(value: object) -> bool:
+    return isinstance(value, list) and all(
+        isinstance(item, str) for item in cast("list[object]", value)
+    )
+
+
+def _journal_table(journal: dict[str, Any], name: str, *, text: bool) -> list[Any]:
+    """A journal table, refused unless it is a list of texts or of member lists.
+
+    A string indexes as a list does, and would hand one character back as a replacement; a
+    null among the texts would turn the edit that names it into a reshape.
+    """
+    table = journal[name]
+    if not isinstance(table, list) or not all(
+        _strings(entry) or (text and isinstance(entry, str))
+        for entry in cast("list[object]", table)
+    ):
+        raise ValueError(f"Compaction record journal holds {name} that are not {name}.")
+    return cast("list[Any]", table)
+
+
+def _journal_entry(table: list[Any], position: object) -> Any:
+    """What a journal edit names in ``table``; a position the table does not hold is refused.
+
+    A negative number or a boolean would index the list too, and put another edit's text or
+    members on this one.
+    """
+    if type(position) is not int or not 0 <= position < len(table):
+        raise ValueError("Compaction record journal names an entry it does not hold.")
+    return table[position]
+
+
+def journal_edit_states(journal: dict[str, Any]) -> list[dict[str, Any]]:
+    """The edit states :func:`journal_state` was given, each with its text and members again.
+
+    Raises:
+        ValueError: A table holds something other than texts or member lists, or an edit
+            names an entry its table does not hold.
+    """
+    texts = _journal_table(journal, JOURNAL_TEXTS, text=True)
+    members = _journal_table(journal, JOURNAL_MEMBERS, text=False)
+    return [
+        {
+            **entry,
+            EDIT_TEXT: (
+                None if entry[EDIT_TEXT] is None else _journal_entry(texts, entry[EDIT_TEXT])
+            ),
+            EDIT_MEMBERS: _journal_entry(members, entry[EDIT_MEMBERS]),
+        }
+        for entry in journal[JOURNAL_EDITS]
+    ]
+
+
+def with_whole_edits(state: dict[str, Any]) -> dict[str, Any]:
+    """``state`` with its journal as the edits themselves, as a digest of the decisions reads it.
+
+    A view is bound to a digest of the decisions it was made under. Taken over the edits, the
+    digest is the one a view written before the journal carries, and does not depend on how
+    the edits are stored.
+    """
+    if RECORD_JOURNAL not in state:
+        return state
+    whole = {key: value for key, value in state.items() if key != RECORD_JOURNAL}
+    whole[RECORD_EDITS] = journal_edit_states(state[RECORD_JOURNAL])
+    return whole
 
 
 @dataclass

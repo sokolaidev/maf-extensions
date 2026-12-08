@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import hashlib
 import json
 import weakref
 from collections.abc import AsyncIterator
@@ -57,6 +58,7 @@ from maf_compaction import (
     make_session_recall_tool,
 )
 from maf_compaction._preserve import set_preserved
+from maf_compaction._record_replay import RecordEdit, journal_edit_states
 from maf_compaction._toolsummary import (
     PRESERVE_REASON_UNRECORDED,
     RECORD_MARKER,
@@ -245,19 +247,61 @@ def test_unknown_record_identity_schema_is_rejected_before_restore():
     assert stack.to_dict() == before
 
 
+def test_a_version_10_snapshot_keeps_its_whole_edits_and_transcript_refusals():
+    """Version 11 stores the edits as a journal and a merge refusal as a digest (#3259)."""
+    edits = [
+        RecordEdit("v2:sources", 2, "merged", [f"summary-{n}"], [], [], ["member"])
+        for n in range(3)
+    ]
+    transcript = "1. first record\n2. second record"
+    refusal = (hashlib.sha256(transcript.encode()).hexdigest(), 2, "policy")
+    stack = build_stack()
+    strategy = stack.strategy
+    assert isinstance(strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy)
+    strategy._record_order.extend(edits)
+    strategy._refused_merges.add(refusal)
+    strategy._split_merges.add(refusal)
+    snapshot = round_trip(stack.to_dict())
+    older = deepcopy(snapshot) | {"version": 10}
+    stored = older["strategy"]
+    stored["record_edits"] = journal_edit_states(stored.pop("record_journal"))
+    assert [entry["text"] for entry in stored["record_edits"]] == ["merged"] * 3
+    stored["refused_merges"] = stored["split_merges"] = [
+        {"transcript": transcript, "source_count": 2, "prompt": "policy"}
+    ]
+
+    restored = build_stack()
+    restored.restore(older)
+
+    strategy = restored.strategy
+    assert isinstance(strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy)
+    assert strategy._record_order == edits
+    assert strategy._split_merges == strategy._refused_merges == {refusal}
+    assert round_trip(restored.to_dict()) == snapshot
+    assert snapshot["version"] == 11 and snapshot["strategy"]["record_journal"]["texts"] == [
+        "merged"
+    ]
+
+
+def test_a_snapshot_from_a_later_version_is_refused():
+    stack = build_stack()
+    with pytest.raises(ValueError, match="Unsupported compaction state version"):
+        stack.restore(stack.to_dict() | {"version": 12})
+
+
 @pytest.mark.parametrize("composed", [False, True])
-@pytest.mark.parametrize("version", [1, 2, 3, 4, 5, 6, 7, 8, 9])
-def test_stack_writes_v10_snapshots_and_restores_older_versions(composed, version):
+@pytest.mark.parametrize("version", [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+def test_stack_writes_v11_snapshots_and_restores_older_versions(composed, version):
     stack = build_stack(composed=composed)
     stack.gate.arm()
     stack.middleware._force_next = True
     snapshot = round_trip(stack.to_dict())
-    assert snapshot["version"] == 10
+    assert snapshot["version"] == 11
     legacy = snapshot | {"version": version}
     if composed:
         legacy = deepcopy(legacy)
         if version < 8:
-            legacy["strategy"].pop("record_edits")
+            legacy["strategy"].pop("record_journal")
         if version < 7:
             legacy["strategy"].pop("reshaped_records")
             legacy["strategy"].pop("searched_records")
@@ -308,7 +352,7 @@ async def test_stack_restores_fold_keys_and_replays_without_a_request(version):
     ]
     assert not restored_users.refold(stored)
     assert len(summarizer.requests) == 1
-    assert restored.to_dict()["version"] == 10
+    assert restored.to_dict()["version"] == 11
 
 
 def test_cache_is_bounded_and_session_state_wins_on_hits_and_resets():

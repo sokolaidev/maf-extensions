@@ -842,6 +842,41 @@ async def test_missing_split_state_loads_as_no_pending_children() -> None:
     assert strategy._split_merges == set()
 
 
+@pytest.mark.parametrize("whole", [False, True])
+async def test_a_refused_merge_is_stored_by_digest_and_one_stored_whole_still_holds(whole):
+    """A refusal is only compared with a later request, so its transcript is not stored (#3259)."""
+    asked = _Summarizer(merge=lambda body: _VALUE.findall(body)[0])
+    original = _strategy(asked, budget=100_000, share=0.001, cap=None)
+    original.record_merge_split_depth = 0
+    await original._merge_batches(_history(4), None, 0.001)
+    (transcript,) = asked.merges
+    state = json.loads(json.dumps(original.session_state()))
+    (refused,) = state["refused_merges"]
+    assert refused == state["split_merges"][0]
+    assert refused["digest"] == composed_module._digest(transcript)
+    assert _values(0)[0] in transcript
+    assert _values(0)[0] not in json.dumps([state["refused_merges"], state["split_merges"]])
+    stored = [refused]
+    if whole:
+        stored = [
+            {
+                "transcript": transcript,
+                "source_count": refused["count"],
+                "prompt": refused["policy"],
+            }
+        ]
+    model = _Summarizer()
+    restored = _strategy(model, budget=100_000, share=0.001, cap=None)
+    restored.record_merge_split_depth = 0
+    restored.restore_session_state(state | {"refused_merges": stored, "split_merges": stored})
+
+    await restored._merge_batches(_history(4), None, 0.001)
+
+    assert model.merges == []
+    assert restored.session_state()["refused_merges"] == [refused]
+    assert restored.session_state()["split_merges"] == [refused]
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("lossy", [False, True])
 async def test_legacy_refused_batch_retries_halves_but_explicit_empty_state_does_not(legacy, lossy):

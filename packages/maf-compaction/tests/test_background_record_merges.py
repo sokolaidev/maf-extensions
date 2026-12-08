@@ -48,6 +48,7 @@ from maf_compaction import (
 from maf_compaction import _composed as composed_module
 from maf_compaction._composed import _RecordAnswer, _RecordMergeWork, _transcript
 from maf_compaction._preserve import set_preserved
+from maf_compaction._record_replay import journal_edit_states
 from maf_compaction._toolsummary import (
     _distinctive_tokens,
     consolidatable_record_groups,
@@ -113,7 +114,7 @@ async def test_background_keeps_a_multipart_answer_as_one_foreground_edit():
         assert len(work._ready) == 1
         assert _sent(messages) == before
         assert await work.apply_ready(messages)
-        (edit,) = strategy.session_state()["record_edits"]
+        (edit,) = journal_edit_states(strategy.session_state()["record_journal"])
         assert edit["count"] == 4 and len(edit["text"]) == 2
         assert _sent_values(messages) == {v for i in range(4) for v in _values(i)}
         assert len(model.merges) == 2
@@ -195,7 +196,7 @@ async def test_observer_failure_preserves_merge_journal_and_worker_cleanup():
         await work.close()
     assert task.done()
     assert strategy._background is None
-    assert len(strategy.session_state()["record_edits"]) == 1
+    assert len(journal_edit_states(strategy.session_state()["record_journal"])) == 1
     assert len(strategy.session_state()["kept_records"]) == 1
 
 

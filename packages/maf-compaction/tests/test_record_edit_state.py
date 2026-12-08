@@ -8,10 +8,15 @@ and read again with the session.
 from __future__ import annotations
 
 import json
+from itertools import pairwise
 
+import pytest
 from test_record_budget import _strategy, _Summarizer
 
-from maf_compaction._record_replay import RecordEdit
+from maf_compaction._composed import _view_decisions
+from maf_compaction._record_replay import RecordEdit, edit_state, journal_edit_states
+from maf_compaction._saved_view import _layout_digest
+from maf_compaction._view_digest import json_digest
 
 EDITS = 120
 SHED_PER_EDIT = 25
@@ -67,12 +72,109 @@ def test_stored_shed_state_grows_with_the_changes_not_with_edits_times_sheds() -
 
     stored = sum(
         len(entry["shed_ids_added"]) + len(entry["shed_ids_dropped"])
-        for entry in state["record_edits"]
+        for entry in journal_edit_states(state["record_journal"])
     )
     whole = sum(len(edit.shed_ids) for edit in edits)
     # Each edit adds its new sheds and releases one, and takes back the one released before.
     assert stored <= EDITS * (SHED_PER_EDIT + 2)
     assert whole > 50 * stored
+
+
+def _put_back(times: int, text: str) -> list[RecordEdit]:
+    """One replacement journaled again each time it was put back under other prerequisites."""
+    return [
+        RecordEdit(
+            "v2:sources",
+            3,
+            [text, "second part"] if index % 2 else text,
+            [f"summary-{index}"],
+            [f"msg_{index:05d}"],
+            [],
+            ["member-a", "member-b"],
+        )
+        for index in range(times)
+    ]
+
+
+def test_a_text_journaled_many_times_is_stored_once() -> None:
+    text = "a record of what the tools returned. " * 400
+    edits = _put_back(40, text)
+
+    state, restored = _round_trip(edits)
+
+    journal = state["record_journal"]
+    assert journal["texts"] == [text, [text, "second part"]]
+    assert journal["members"] == [["member-a", "member-b"]]
+    assert len(json.dumps(journal)) < 3 * len(text)
+    assert restored == edits
+    assert all(first.members is not second.members for first, second in pairwise(restored))
+
+
+@pytest.mark.parametrize("field", ["text", "members"])
+@pytest.mark.parametrize("position", [-1, 2, True, "0", 0.0])
+def test_a_journal_that_names_an_entry_it_lacks_is_refused_and_changes_nothing(
+    field: str, position: object
+) -> None:
+    strategy = _strategy(_Summarizer(), budget=100_000)
+    strategy._record_order.extend(_put_back(2, "a record"))
+    before = json.loads(json.dumps(strategy.session_state()))
+    state = json.loads(json.dumps(before))
+    assert len(state["record_journal"]["texts"]) == 2
+    state["record_journal"]["members"].append(["another"])
+    state["record_journal"]["edits"][0][field] = position
+    state["shed_ids"] = ["msg_00009"]
+
+    with pytest.raises(ValueError, match="record journal names an entry"):
+        strategy.restore_session_state(state)
+
+    assert strategy.session_state() == before
+
+
+@pytest.mark.parametrize(
+    ("table", "held"),
+    [
+        ("texts", "a record"),
+        ("texts", [None, "a record"]),
+        ("texts", [7, "a record"]),
+        ("texts", [["a part", 7], "a record"]),
+        ("texts", {"0": "a record"}),
+        ("members", "ab"),
+        ("members", ["member-a"]),
+        ("members", [["member-a", None]]),
+        ("members", [None]),
+    ],
+)
+def test_a_journal_whose_tables_hold_something_else_is_refused_and_changes_nothing(
+    table: str, held: object
+) -> None:
+    strategy = _strategy(_Summarizer(), budget=100_000)
+    strategy._record_order.extend(_put_back(2, "a record"))
+    before = json.loads(json.dumps(strategy.session_state()))
+    state = json.loads(json.dumps(before))
+    state["record_journal"][table] = held
+    state["shed_ids"] = ["msg_00009"]
+
+    with pytest.raises(ValueError, match=f"record journal holds {table}"):
+        strategy.restore_session_state(state)
+
+    assert strategy.session_state() == before
+
+
+def test_a_view_bound_to_whole_edits_is_bound_to_the_same_edits_journaled() -> None:
+    """A stored view is bound to a digest of the decisions; the journal must not move it."""
+    strategy = _strategy(_Summarizer(), budget=100_000)
+    strategy._record_order.extend(_put_back(6, "a record"))
+    state = strategy.session_state()
+    whole = dict(state)
+    whole["record_edits"] = journal_edit_states(whole.pop("record_journal"))
+    assert whole["record_edits"] == [
+        edit_state(edit, previous) for previous, edit in pairwise([None, *strategy._record_order])
+    ]
+
+    assert json_digest(_view_decisions(whole)) == strategy.view_decisions_digest()
+    assert _view_decisions(whole) == _view_decisions(state)
+    # A portable view is bound to the whole state.
+    assert _layout_digest(whole, "layout") == _layout_digest(state, "layout")
 
 
 def test_state_written_before_keeps_its_edits() -> None:
@@ -93,24 +195,24 @@ def test_state_written_before_keeps_its_edits() -> None:
     }
     strategy = _strategy(_Summarizer(), budget=100_000)
     state = strategy.session_state()
-    state.pop("record_edits")
+    state.pop("record_journal")
     state.update(legacy)
 
     strategy.restore_session_state(state)
 
     assert [e.shed_ids for e in strategy._record_order] == [e.shed_ids for e in edits]
     assert [e.shed_groups for e in strategy._record_order] == [sorted(e.shed_groups) for e in edits]
-    assert strategy.session_state()["record_edits"]
+    assert journal_edit_states(strategy.session_state()["record_journal"])
 
 
 def test_an_edit_appended_after_a_read_is_stored_after_the_ones_before() -> None:
     edits = _edits(6)
     strategy = _strategy(_Summarizer(), budget=100_000)
     strategy._record_order.extend(edits[:4])
-    first = strategy.session_state()["record_edits"]
+    first = journal_edit_states(strategy.session_state()["record_journal"])
     strategy._record_order.extend(edits[4:])
 
-    second = strategy.session_state()["record_edits"]
+    second = journal_edit_states(strategy.session_state()["record_journal"])
 
     assert second[:4] == first
     cold = _strategy(_Summarizer(), budget=100_000)
@@ -122,9 +224,9 @@ def test_a_change_to_one_read_of_session_state_reaches_no_later_read() -> None:
     edits = _edits(4)
     strategy = _strategy(_Summarizer(), budget=100_000)
     strategy._record_order.extend(edits)
-    read = strategy.session_state()["record_edits"]
-    for entry in read:
-        for value in entry.values():
+    journal = strategy.session_state()["record_journal"]
+    for entry in [*journal["edits"], *journal["members"], *journal["texts"]]:
+        for value in entry.values() if isinstance(entry, dict) else [entry]:
             if isinstance(value, list):
                 value.append("changed by a host")
 

@@ -14,6 +14,7 @@ from test_record_merge_limits import _batch_size
 from maf_compaction import SummaryRequestLimiter
 from maf_compaction import _composed as composed_module
 from maf_compaction._composed import ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+from maf_compaction._record_replay import journal_edit_states
 
 pytestmark = pytest.mark.anyio
 
@@ -106,7 +107,7 @@ async def test_a_batch_whose_values_need_several_answers_is_kept_as_one_edit(
 
     assert len(model.merges) > 1
     assert all(strategy.tokenizer.count_tokens(body) * 9 <= 200 * 10 for body in model.merges)
-    (edit,) = strategy.session_state()["record_edits"]
+    (edit,) = journal_edit_states(strategy.session_state()["record_journal"])
     assert edit["count"] == 4 and len(edit["text"]) == len(model.merges)
     assert (strategy.record_merges_skipped, strategy.record_merges_rejected) == (0, 0)
     assert _sent_values(messages) == _all_values(4)
@@ -164,7 +165,7 @@ async def test_parallel_batches_without_answer_room_are_split_rather_than_asked(
 
     assert await strategy._merge_batches(messages, None, 0.001)
 
-    edits = strategy.session_state()["record_edits"]
+    edits = journal_edit_states(strategy.session_state()["record_journal"])
     assert [edit["count"] for edit in edits] == [3, 3]
     assert all(isinstance(edit["text"], list) and len(edit["text"]) > 1 for edit in edits)
     assert strategy.record_merges_rejected == 0
