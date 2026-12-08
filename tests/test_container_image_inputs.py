@@ -93,6 +93,12 @@ def test_image_dependencies_only_open_security_updates_except_antivirus_python()
             assert update["package-ecosystem"] == "docker"
             assert update["open-pull-requests-limit"] == 1
             assert update["allow"] == [{"dependency-name": "python"}]
+            assert update["schedule"] == {
+                "interval": "cron",
+                "cronjob": "0 4 * * *",
+                "timezone": "Etc/UTC",
+            }
+            assert update["cooldown"] == {"default-days": 0}
         else:
             assert update["open-pull-requests-limit"] == 0
         assert "target-branch" not in update
@@ -141,7 +147,8 @@ def test_native_minor_updates_do_not_widen_image_compatibility_lines():
     ]
     assert len(restricted) == 5
     for update in restricted:
-        assert update["schedule"]["interval"] == "weekly"
+        if update.get("directory") != "/images/antivirus-sandbox":
+            assert update["schedule"]["interval"] == "weekly"
         assert update["ignore"] == [
             {
                 "dependency-name": "*",
