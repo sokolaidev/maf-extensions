@@ -200,13 +200,22 @@ def journal_text_positions(journal: dict[str, Any]) -> dict[str | tuple[str, ...
     }
 
 
-def journal_text(journal: dict[str, Any], position: object) -> RecordText:
-    """The text a journal holds at ``position``, the caller's own.
+def journal_texts(journal: dict[str, Any]) -> list[Any]:
+    """The texts of a journal, checked once for every :func:`journal_text` read of them.
 
     Raises:
-        ValueError: The texts are not texts, or the journal holds none at ``position``.
+        ValueError: The texts are not texts.
     """
-    return copy(_journal_entry(_journal_table(journal, JOURNAL_TEXTS, text=True), position))
+    return _journal_table(journal, JOURNAL_TEXTS, text=True)
+
+
+def journal_text(texts: list[Any], position: object) -> RecordText:
+    """The text :func:`journal_texts` holds at ``position``, the caller's own.
+
+    Raises:
+        ValueError: The texts hold none at ``position``.
+    """
+    return copy(_journal_entry(texts, position))
 
 
 def with_whole_edits(state: dict[str, Any]) -> dict[str, Any]:
