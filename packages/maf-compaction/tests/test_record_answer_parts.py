@@ -21,7 +21,7 @@ from maf_compaction._record_parts import (
     numbered_records,
     record_parts,
 )
-from maf_compaction._record_replay import LINEAGE_KEY
+from maf_compaction._record_replay import LINEAGE_KEY, journal_edit_states
 from maf_compaction._summary_input import fits_summary_input, summary_input_tokens
 from maf_compaction._summary_limiter import SummaryRateLimited, SummaryRequestLimiter
 from maf_compaction._toolsummary import consolidatable_record_groups, record_bodies
@@ -108,7 +108,9 @@ def test_partition_search_resumes_after_snapshot_and_checks_the_chain_deadline(
             parts = strategy._partition_records(bodies, 10, "rewrite", search_capacity=1)
         except PartitionPaused:
             state = json.loads(json.dumps(strategy.session_state()))
-            assert not state["refused_rewrites"] and not state["record_edits"]
+            assert not state["refused_rewrites"] and not journal_edit_states(
+                state["record_journal"]
+            )
             cursor = json.dumps(state["partition_searches"]["rewrite"])
             assert cursor not in progress
             progress.add(cursor)
@@ -243,7 +245,7 @@ async def test_multipart_answer_must_fit_a_two_record_merge_request(short_by):
     if short_by:
         assert outcome == "rejected"
         assert _sent(messages) == original
-        assert not strategy.session_state()["record_edits"]
+        assert not journal_edit_states(strategy.session_state()["record_journal"])
     else:
         assert outcome == "accepted"
         assert record_bodies(messages, consolidatable_record_groups(messages)) == parts
@@ -331,7 +333,7 @@ async def test_duplicate_sources_share_one_answer_and_both_replay():
     assert await strategy._merge_records(messages)
     assert model.merges == [numbered_records([body])]
     assert record_bodies(messages, consolidatable_record_groups(messages)) == [body]
-    (edit,) = strategy.session_state()["record_edits"]
+    (edit,) = journal_edit_states(strategy.session_state()["record_journal"])
     assert edit["count"] == 2
     assert strategy._replay_record_edits(original)
     assert _sent(original) == _sent(messages)
@@ -360,7 +362,7 @@ async def test_deadline_resumes_only_matching_multipart_work(monkeypatch, operat
     assert len(model.requests) == 1
     assert _sent(messages) == original
     state = json.loads(json.dumps(strategy.session_state()))
-    assert not state["record_edits"] and state["partial_answers"][operation]
+    assert not journal_edit_states(state["record_journal"]) and state["partial_answers"][operation]
 
     restored = strategy_for(model)
     restored.restore_session_state(state)
@@ -403,7 +405,9 @@ async def test_rate_limit_retains_the_prefix_across_empty_retry_windows(monkeypa
         assert _sent(messages) == original
         assert len(model.requests) == 1
         state = json.loads(json.dumps(strategy.session_state()))
-        assert not state["record_edits"] and state["partial_answers"]["rewrite"]
+        assert (
+            not journal_edit_states(state["record_journal"]) and state["partial_answers"]["rewrite"]
+        )
         strategy.restore_session_state(state)
 
     allowance = 10
@@ -505,7 +509,7 @@ async def test_parts_have_separate_caps_and_replay_together(count, finish):
     outputs = [m for m in messages if LINEAGE_KEY in m.additional_properties]
     assert len({m.message_id for m in outputs}) == len(parts)
     state = json.loads(json.dumps(strategy.session_state()))
-    (edit,) = state["record_edits"]
+    (edit,) = journal_edit_states(state["record_journal"])
     assert edit["count"] == count and edit["text"] == parts
     restored = strategy_for(CappedModel())
     restored.restore_session_state(state)
@@ -531,7 +535,7 @@ async def test_a_failed_or_refused_second_part_leaves_the_original_record(failur
     assert len(model.requests) >= 2
     assert _sent(messages) == original
     state = strategy.session_state()
-    assert not state["kept_records"] and not state["record_edits"]
+    assert not state["kept_records"] and not journal_edit_states(state["record_journal"])
     assert bool(state["refused_rewrites"]) == (failure == "lossy")
     if failure == "lossy":
         restored = strategy_for(CappedModel())

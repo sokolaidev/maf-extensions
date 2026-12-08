@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from copy import copy
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, cast
@@ -94,6 +94,57 @@ def edits_from_state(entries: Collection[dict[str, Any]]) -> list[RecordEdit]:
             )
         )
     return edits
+
+
+#: The record edits in session state, each text and each member list held once. A replacement
+#: is journaled again each time it is put back under other prerequisites, so whole copies grow
+#: as edits times the size of a record.
+RECORD_JOURNAL: Final[str] = "record_journal"
+JOURNAL_TEXTS: Final[str] = "texts"
+JOURNAL_MEMBERS: Final[str] = "members"
+JOURNAL_EDITS: Final[str] = "edits"
+EDIT_TEXT: Final[str] = "text"
+EDIT_MEMBERS: Final[str] = "members"
+
+
+def journal_state(states: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    """Edit states (:func:`edit_state`) with each text and member list once, named by position.
+
+    Every list is the caller's own: nothing it changes reaches ``states``.
+    """
+    texts: dict[str | tuple[str, ...], int] = {}
+    members: dict[tuple[str, ...], int] = {}
+    edits: list[dict[str, Any]] = []
+    for state in states:
+        entry: dict[str, Any] = {
+            key: list(cast("list[Any]", value)) if isinstance(value, list) else value
+            for key, value in state.items()
+        }
+        text = cast("RecordText | None", state[EDIT_TEXT])
+        if text is not None:
+            entry[EDIT_TEXT] = texts.setdefault(
+                tuple(text) if isinstance(text, list) else text, len(texts)
+            )
+        entry[EDIT_MEMBERS] = members.setdefault(tuple(state[EDIT_MEMBERS]), len(members))
+        edits.append(entry)
+    return {
+        JOURNAL_TEXTS: [list(text) if isinstance(text, tuple) else text for text in texts],
+        JOURNAL_MEMBERS: [list(batch) for batch in members],
+        JOURNAL_EDITS: edits,
+    }
+
+
+def journal_edit_states(journal: dict[str, Any]) -> list[dict[str, Any]]:
+    """The edit states :func:`journal_state` was given, each with its text and members again."""
+    texts, members = journal[JOURNAL_TEXTS], journal[JOURNAL_MEMBERS]
+    return [
+        {
+            **entry,
+            EDIT_TEXT: None if entry[EDIT_TEXT] is None else texts[entry[EDIT_TEXT]],
+            EDIT_MEMBERS: members[entry[EDIT_MEMBERS]],
+        }
+        for entry in journal[JOURNAL_EDITS]
+    ]
 
 
 @dataclass

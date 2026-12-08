@@ -257,7 +257,7 @@ def test_stack_writes_v10_snapshots_and_restores_older_versions(composed, versio
     if composed:
         legacy = deepcopy(legacy)
         if version < 8:
-            legacy["strategy"].pop("record_edits")
+            legacy["strategy"].pop("record_journal")
         if version < 7:
             legacy["strategy"].pop("reshaped_records")
             legacy["strategy"].pop("searched_records")

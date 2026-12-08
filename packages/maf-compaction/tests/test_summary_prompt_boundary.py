@@ -129,9 +129,12 @@ async def test_legacy_refusal_without_prompt_is_retried_once(operation):
     strategy.harder_attempts = 1
     assert not await record_attempt(strategy, _history(2), operation)
     state = snapshot(strategy)
-    for name in ("refused_merges", "split_merges", "refused_rewrites"):
-        for entry in state[name]:
-            entry.pop("prompt")
+    for entry in state["refused_rewrites"]:
+        entry.pop("prompt")
+    for name in ("refused_merges", "split_merges"):
+        state[name] = [
+            {"transcript": entry["digest"], "source_count": entry["count"]} for entry in state[name]
+        ]
     restored = _strategy(model, budget=100_000)
     restored.harder_attempts = 1
     restored.restore_session_state(state)

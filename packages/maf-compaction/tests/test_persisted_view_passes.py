@@ -1150,7 +1150,7 @@ def test_view_binding_distinguishes_merge_progress_from_policy_and_applied_merge
     progress["record_input_fits"] = [["prompt", "record", 1000, True]]
     progress["batch_resume"] = ["prompt", 1000, 4, "records", 2]
     progress["pending_merges"] = [[2, "records", 1, "prompt", 1000]]
-    refused = {"transcript": "source text", "source_count": 2, "prompt": "prompt"}
+    refused = {"digest": "source digest", "count": 2, "policy": "prompt"}
     progress["refused_merges"] = progress["split_merges"] = [refused]
     progress["merge_coverage"].update(
         current=0.75,

@@ -20,7 +20,7 @@ from maf_compaction import _summary_limiter as limiter_module
 from maf_compaction._composed import _ChainTimeSpent, _RecordMergeWork
 from maf_compaction._offload import steps_inline
 from maf_compaction._preserve import set_preserved
-from maf_compaction._record_replay import source_key
+from maf_compaction._record_replay import journal_edit_states, source_key
 from maf_compaction._summary_limiter import SummaryRateLimited
 from maf_compaction._toolsummary import build_record_message, consolidatable_record_groups
 
@@ -164,7 +164,9 @@ async def test_out_of_order_answers_match_sequential_edits_and_replay(
     assert await sequential._merge_batches(sequential_messages, None, 0.001)
     assert _sent(messages) == _sent(sequential_messages)
     assert strategy.records_merged == sequential.records_merged
-    assert strategy.session_state()["record_edits"] == sequential.session_state()["record_edits"]
+    assert journal_edit_states(strategy.session_state()["record_journal"]) == journal_edit_states(
+        sequential.session_state()["record_journal"]
+    )
     assert strategy.user_turns.summary_limiter.stats.peak_concurrency == 3
     assert _sent_values(messages) == _sent_values(_history(18))
     restored = configured(_Summarizer())
