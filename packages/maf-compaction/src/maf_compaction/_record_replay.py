@@ -100,6 +100,8 @@ def edits_from_state(entries: Collection[dict[str, Any]]) -> list[RecordEdit]:
 #: is journaled again each time it is put back under other prerequisites, so whole copies grow
 #: as edits times the size of a record.
 RECORD_JOURNAL: Final[str] = "record_journal"
+#: The record edits as session state held them before the journal, one whole entry an edit.
+RECORD_EDITS: Final[str] = "record_edits"
 JOURNAL_TEXTS: Final[str] = "texts"
 JOURNAL_MEMBERS: Final[str] = "members"
 JOURNAL_EDITS: Final[str] = "edits"
@@ -145,6 +147,20 @@ def journal_edit_states(journal: dict[str, Any]) -> list[dict[str, Any]]:
         }
         for entry in journal[JOURNAL_EDITS]
     ]
+
+
+def with_whole_edits(state: dict[str, Any]) -> dict[str, Any]:
+    """``state`` with its journal as the edits themselves, as a digest of the decisions reads it.
+
+    A view is bound to a digest of the decisions it was made under. Taken over the edits, the
+    digest is the one a view written before the journal carries, and does not depend on how
+    the edits are stored.
+    """
+    if RECORD_JOURNAL not in state:
+        return state
+    whole = {key: value for key, value in state.items() if key != RECORD_JOURNAL}
+    whole[RECORD_EDITS] = journal_edit_states(state[RECORD_JOURNAL])
+    return whole
 
 
 @dataclass

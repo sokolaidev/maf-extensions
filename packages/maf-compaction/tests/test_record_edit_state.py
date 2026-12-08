@@ -14,6 +14,7 @@ from test_record_budget import _strategy, _Summarizer
 
 from maf_compaction._composed import _view_decisions
 from maf_compaction._record_replay import RecordEdit, edit_state, journal_edit_states
+from maf_compaction._saved_view import _layout_digest
 from maf_compaction._view_digest import json_digest
 
 EDITS = 120
@@ -121,6 +122,8 @@ def test_a_view_bound_to_whole_edits_is_bound_to_the_same_edits_journaled() -> N
 
     assert json_digest(_view_decisions(whole)) == strategy.view_decisions_digest()
     assert _view_decisions(whole) == _view_decisions(state)
+    # A portable view is bound to the whole state.
+    assert _layout_digest(whole, "layout") == _layout_digest(state, "layout")
 
 
 def test_state_written_before_keeps_its_edits() -> None:

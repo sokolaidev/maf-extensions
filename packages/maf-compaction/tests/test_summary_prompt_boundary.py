@@ -131,10 +131,13 @@ async def test_legacy_refusal_without_prompt_is_retried_once(operation):
     state = snapshot(strategy)
     for entry in state["refused_rewrites"]:
         entry.pop("prompt")
+    transcript = model.requests[0][1]
     for name in ("refused_merges", "split_merges"):
+        assert all(entry["digest"] == composed._digest(transcript) for entry in state[name])
         state[name] = [
-            {"transcript": entry["digest"], "source_count": entry["count"]} for entry in state[name]
+            {"transcript": transcript, "source_count": entry["count"]} for entry in state[name]
         ]
+    assert bool(state["refused_merges"]) == (operation == "merge")
     restored = _strategy(model, budget=100_000)
     restored.harder_attempts = 1
     restored.restore_session_state(state)

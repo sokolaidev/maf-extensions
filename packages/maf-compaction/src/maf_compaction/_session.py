@@ -68,6 +68,8 @@ from ._view_digest import layout_text_digest
 
 #: Sessions whose strategy may keep the list its last per-call pass left.
 DEFAULT_MAX_CARRIED_VIEWS: Final[int] = 16
+#: The snapshot schema a stack writes. A reader accepts this one and every one before it.
+SNAPSHOT_VERSION: Final[int] = 11
 
 #: Set while a provider compacts stored history, in its after phase.
 _STORED_PASS: ContextVar[bool] = ContextVar("maf_compaction_stored_pass", default=False)
@@ -109,7 +111,7 @@ class CompactionStack:
             else self.strategy.decision_state().to_dict()
         )
         return {
-            "version": 10,
+            "version": SNAPSHOT_VERSION,
             "kind": "composed" if composed else "record",
             "strategy": strategy,
             "gate": self.gate.session_state(),
@@ -121,7 +123,7 @@ class CompactionStack:
         composed = isinstance(
             self.strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
         )
-        if data.get("version") not in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10) or data.get("kind") != (
+        if data.get("version") not in range(1, SNAPSHOT_VERSION + 1) or data.get("kind") != (
             "composed" if composed else "record"
         ):
             raise ValueError("Unsupported compaction state version or stack kind.")

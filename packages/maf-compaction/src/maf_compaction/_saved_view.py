@@ -35,7 +35,7 @@ from ._carryover import (
 )
 from ._handed_form import handed_contents_digest
 from ._preserve import PRESERVE_REASON_KEY, PRESERVED_KEY, is_preserved
-from ._record_replay import RECORD_ANCHOR_EXCLUDE_REASON
+from ._record_replay import RECORD_ANCHOR_EXCLUDE_REASON, with_whole_edits
 from ._shed import durable_message_id
 from ._toolsummary import (
     CONSOLIDATE_EXCLUDE_REASON,
@@ -73,7 +73,7 @@ _OWN_HOLDS = (
 
 
 def _layout_digest(decisions: dict[str, Any], layout: str) -> str:
-    checksum = hashlib.sha256(canonical_json(decisions).encode())
+    checksum = hashlib.sha256(canonical_json(with_whole_edits(decisions)).encode())
     checksum.update(b"\0")
     checksum.update(layout.encode())
     return checksum.hexdigest()

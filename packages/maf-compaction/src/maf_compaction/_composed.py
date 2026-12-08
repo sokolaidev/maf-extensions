@@ -107,6 +107,7 @@ from ._record_diagnostics import (
 from ._record_parts import PartitionPaused, PartitionSearch, numbered_records, record_parts
 from ._record_replay import (
     LINEAGE_KEY,
+    RECORD_EDITS,
     RECORD_JOURNAL,
     MessageKeyCache,
     RecordEdit,
@@ -125,6 +126,7 @@ from ._record_replay import (
     source_key_lineage,
     source_lineage,
     source_members,
+    with_whole_edits,
 )
 from ._record_roles import RecordRoleJudge, RecordRolePass, RecordRoleReport
 from ._request import RequestOverhead
@@ -503,6 +505,8 @@ def _before_cut(text: str) -> str:
 @dataclass(frozen=True)
 class _RecordRequest:
     key: tuple[str, int, str]
+    #: ``key`` as a merge refusal is kept (:func:`_refusal_key`), made where the request is.
+    refusal: tuple[str, int, str]
     part_limit: int | None
     resumable: bool = False
 
@@ -548,10 +552,6 @@ PASS_MODE_PERSISTED: Final[str] = "persisted view"
 _VIEW_CONFIGURATION_KEY: Final[str] = "configuration"
 
 
-#: The record edits as session state held them before the journal, one whole entry an edit.
-_RECORD_EDITS: Final[str] = "record_edits"
-
-
 def _without(state: dict[str, Any], *keys: str) -> dict[str, Any]:
     return {key: value for key, value in state.items() if key not in keys}
 
@@ -559,7 +559,7 @@ def _without(state: dict[str, Any], *keys: str) -> dict[str, Any]:
 def _view_decisions(state: dict[str, Any]) -> dict[str, Any]:
     """Bind applied edits and policy. A later pass can advance a search or wait on its own."""
     kept = _without(
-        state,
+        with_whole_edits(state),
         "searched_records",
         "search_prompt",
         "record_input_fits",
@@ -570,9 +570,6 @@ def _view_decisions(state: dict[str, Any]) -> dict[str, Any]:
         "refused_merges",
         "split_merges",
     )
-    if RECORD_JOURNAL in kept:
-        # Bound as the edits themselves, which a view written before the journal is bound to.
-        kept[_RECORD_EDITS] = journal_edit_states(kept.pop(RECORD_JOURNAL))
     if isinstance(coverage := state.get("merge_coverage"), dict):
         kept["merge_coverage"] = _without(cast(dict[str, Any], coverage), "current", "answers")
     if isinstance(decisions := state.get("decisions"), dict):
@@ -2347,7 +2344,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 request = await off_loop(
                     self._record_request, messages, batch, item.transcript, _digest(item.prompt)
                 )
-                key = _refusal_key(request.key)
+                key = request.refusal
                 self._record_merges_rejected += 1
                 self._refused_merges.add(key)
                 if outcome in {"lossy", "incomplete"}:
@@ -2680,9 +2677,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._reshaped = set(data.get("reshaped_records", []))
         if RECORD_JOURNAL in data:
             self._record_order = edits_from_state(journal_edit_states(data[RECORD_JOURNAL]))
-        elif _RECORD_EDITS in data:
+        elif RECORD_EDITS in data:
             # Written before each text and member list was kept once.
-            self._record_order = edits_from_state(data[_RECORD_EDITS])
+            self._record_order = edits_from_state(data[RECORD_EDITS])
         else:
             # Written before an edit's shed state was kept as what changed since the one before.
             self._record_order = [
@@ -5401,7 +5398,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         ]
         tasks = [
             asyncio.create_task(self._ask_records(messages, groups, prompt, body, "merge", request))
-            if _refusal_key(request.key) not in self._refused_merges and overflow is None
+            if request.refusal not in self._refused_merges and overflow is None
             else None
             for (groups, body, _), overflow, request in zip(
                 batches, overflows, requests, strict=True
@@ -5496,7 +5493,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             request = await off_loop(
                 self._record_request, messages, groups, transcript, _digest(self.merge_prompt)
             )
-        key = _refusal_key(request.key)
+        key = request.refusal
         checked, overflow = overflow, None
         if key in self._refused_merges:
             self._merge_event("batch_skipped", reason="previous_refusal")
@@ -6352,7 +6349,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     ]
                 )
             )
-        return _RecordRequest((transcript, len(groups), policy), part_limit, resumable)
+        key = (transcript, len(groups), policy)
+        return _RecordRequest(key, _refusal_key(key), part_limit, resumable)
 
     def _parts_fit_requests(self, parts: list[str]) -> bool:
         limit = self._record_request_limit()
