@@ -1463,6 +1463,11 @@ def test_workflow_writer_locks_and_privilege_separation():
     assert "permissions" not in monitor_workflow["jobs"]["scan"]
     assert monitor_workflow["permissions"] == {"contents": "read"}
     assert release["jobs"]["promote"]["permissions"]["actions"] == "read"
+    assert {
+        name
+        for name, job in release["jobs"].items()
+        if job.get("permissions", {}).get("artifact-metadata") == "write"
+    } == {"promote", "sign-completion"}
 
 
 def test_page_status_boundary_in_node():
