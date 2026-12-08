@@ -123,21 +123,50 @@ async def test_refusal_is_reused_only_under_the_same_prompts(operation, restore,
 
 
 @pytest.mark.parametrize("operation", ["merge", "rewrite"])
+async def test_a_refusal_stored_with_its_transcript_still_holds(operation):
+    """A refusal is stored by the digest of its transcript; one stored whole is digested (#3259)."""
+    model = _Summarizer(merge=lambda body: body * 4, rewrite=lambda body: body * 4)
+    strategy = _strategy(model, budget=100_000)
+    strategy.harder_attempts = 1
+    assert not await record_attempt(strategy, _history(2), operation)
+    state = snapshot(strategy)
+    transcript = model.requests[0][1]
+    name = "refused_merges" if operation == "merge" else "refused_rewrites"
+    (refused,) = state[name]
+    assert refused["digest"] == composed._digest(transcript)
+    assert transcript not in json.dumps(state[name])
+    whole = dict(state)
+    whole[name] = [
+        {"transcript": transcript, "source_count": refused["count"], "prompt": refused["policy"]}
+        | ({"attempt": refused["attempt"]} if operation == "rewrite" else {})
+    ]
+    restored = _strategy(model, budget=100_000)
+    restored.harder_attempts = 1
+    restored.restore_session_state(whole)
+
+    assert not await record_attempt(restored, _history(2), operation)
+
+    assert len(model.requests) == 1
+    assert snapshot(restored)[name] == [refused]
+
+
+@pytest.mark.parametrize("operation", ["merge", "rewrite"])
 async def test_legacy_refusal_without_prompt_is_retried_once(operation):
     model = _Summarizer(merge=lambda body: body * 4, rewrite=lambda body: body * 4)
     strategy = _strategy(model, budget=100_000)
     strategy.harder_attempts = 1
     assert not await record_attempt(strategy, _history(2), operation)
     state = snapshot(strategy)
-    for entry in state["refused_rewrites"]:
-        entry.pop("prompt")
     transcript = model.requests[0][1]
-    for name in ("refused_merges", "split_merges"):
+    for name in ("refused_merges", "split_merges", "refused_rewrites"):
         assert all(entry["digest"] == composed._digest(transcript) for entry in state[name])
         state[name] = [
-            {"transcript": transcript, "source_count": entry["count"]} for entry in state[name]
+            {"transcript": transcript, "source_count": entry["count"]}
+            | ({"attempt": entry["attempt"]} if "attempt" in entry else {})
+            for entry in state[name]
         ]
     assert bool(state["refused_merges"]) == (operation == "merge")
+    assert bool(state["refused_rewrites"]) == (operation == "rewrite")
     restored = _strategy(model, budget=100_000)
     restored.harder_attempts = 1
     restored.restore_session_state(state)

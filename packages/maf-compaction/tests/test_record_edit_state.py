@@ -8,14 +8,19 @@ and read again with the session.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from itertools import pairwise
 
 import pytest
-from test_record_budget import _strategy, _Summarizer
+from agent_framework._compaction import annotate_message_groups
+from test_record_budget import _history, _strategy, _Summarizer
 
-from maf_compaction._composed import _view_decisions
+from maf_compaction import _composed as composed_module
+from maf_compaction._composed import _numbering_chars, _view_decisions
+from maf_compaction._record_parts import numbered_records
 from maf_compaction._record_replay import RecordEdit, edit_state, journal_edit_states
 from maf_compaction._saved_view import _layout_digest
+from maf_compaction._toolsummary import build_record_message
 from maf_compaction._view_digest import json_digest
 
 EDITS = 120
@@ -158,6 +163,53 @@ def test_a_journal_whose_tables_hold_something_else_is_refused_and_changes_nothi
         strategy.restore_session_state(state)
 
     assert strategy.session_state() == before
+
+
+@pytest.mark.parametrize("bodies", [[], [""], ["one"], ["a\nb", "", "c" * 40] * 5])
+def test_the_length_of_a_transcript_is_told_from_its_bodies(bodies: list[str]) -> None:
+    told = sum(len(body) for body in bodies) + _numbering_chars(len(bodies))
+    assert told == len(numbered_records(bodies))
+
+
+@pytest.mark.parametrize("count", [9, 10, 11, 99, 100, 101, 999, 1000, 5000, 123_456])
+def test_the_numbering_of_a_long_run_is_counted_without_a_step_a_record(count: int) -> None:
+    """A history of thousands of records is tried from its whole length down (review of #3267)."""
+    assert _numbering_chars(count) == len(numbered_records([""] * count))
+
+
+@pytest.mark.anyio
+async def test_a_run_no_kept_record_has_the_length_of_is_not_read(monkeypatch) -> None:
+    """Records that share a first line are told apart by count and length, each in one step:
+    no run is rendered, and none of its lengths is read again (review of #3267)."""
+    strategy = _strategy(_Summarizer(), budget=100_000, share=0.001, cap=None)
+    assert await strategy._merge_batches(_history(4), None, 0.001)
+    strategy._record_order.clear()
+    kept = next(iter(strategy._kept_records.values()))
+    shared = [
+        build_record_message(f"same first line\n{index} " + "x" * index) for index in range(60)
+    ]
+    annotate_message_groups(shared)
+    head = composed_module._head("1. same first line")
+    bodies = [(f"same first line\n{index} " + "x" * index).strip() for index in range(2)]
+    strategy._kept_records = {
+        (f"digest-{count}", count): replace(kept, head=head, chars=1) for count in range(1, 30)
+    }
+    # One kept record with the length of the first two records, and another transcript.
+    strategy._kept_records[("digest-2", 2)] = replace(
+        kept, head=head, chars=len(numbered_records(bodies))
+    )
+    rendered: list[int] = []
+    transcript = composed_module._transcript
+
+    def counted(messages, groups, **options):
+        rendered.append(len(groups))
+        return transcript(messages, groups, **options)
+
+    monkeypatch.setattr(composed_module, "_transcript", counted)
+
+    assert not strategy._keep_records(shared)
+
+    assert rendered == [2]
 
 
 def test_a_view_bound_to_whole_edits_is_bound_to_the_same_edits_journaled() -> None:

@@ -194,7 +194,7 @@ async def test_stale_parallel_answers_are_discarded(change):
     for event in model.release:
         event.set()
     await task
-    assert all("VAL-000-0" not in str(edit) for edit in strategy._kept_records)
+    assert all("VAL-000-0" not in str(kept.text) for kept in strategy._kept_records.values())
     assert strategy.user_turns.summary_limiter.stats.current_concurrency == 0
 
 

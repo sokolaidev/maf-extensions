@@ -18,6 +18,7 @@ from agent_framework._compaction import (
     group_messages,
     project_included_messages,
 )
+from stored_before import whole_record_edits
 from test_record_budget import (
     _history,
     _record_pair,
@@ -35,7 +36,6 @@ from maf_compaction import CompactionBudgetExceeded
 from maf_compaction import _toolsummary as toolsummary_module
 from maf_compaction._anchored import _is_marker
 from maf_compaction._composed import DEFAULT_RECORD_MERGE_PROMPT, _transcript, harder_record_prompt
-from maf_compaction._record_replay import journal_edit_states
 from maf_compaction._request import RECALL_PROMPT_KEY
 from maf_compaction._toolsummary import (
     active_record_groups,
@@ -305,7 +305,7 @@ async def test_partial_intermediate_record_exclusions_replay_in_order(
     before = [m.to_dict() for m in messages]
     state = json.loads(json.dumps(strategy.session_state()))
     if legacy:
-        state["record_edits"] = journal_edit_states(state.pop("record_journal"))
+        state["record_edits"] = whole_record_edits(state)
         for edit in state["record_edits"]:
             edit.pop("members", None)
     cold = _strategy(_Summarizer(), budget=100_000, cap=None)
@@ -2133,7 +2133,7 @@ async def test_legacy_record_decisions_do_not_bypass_retained_reasoning(
             == "accepted"
         )
     state = json.loads(json.dumps(strategy.session_state()))
-    edits = journal_edit_states(state.pop("record_journal"))
+    edits = whole_record_edits(state)
     if certificate != "missing":
         state["record_edits"] = [
             entry | {"sources": entry["sources"].removeprefix("v2:")} for entry in edits
