@@ -41,7 +41,8 @@ from contextvars import ContextVar, copy_context
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from functools import WRAPPER_ASSIGNMENTS, partial
+from functools import WRAPPER_ASSIGNMENTS, cache, partial
+from itertools import accumulate
 from math import ceil, isfinite
 from time import monotonic
 from types import CodeType, ModuleType
@@ -1534,11 +1535,12 @@ def _head(transcript: str) -> str:
     return _digest(transcript.partition("\n")[0])
 
 
-def _numbered_chars(lengths: list[int]) -> int:
-    """``len(numbered_records(bodies))`` from the bodies' lengths, without rendering them."""
-    return sum(len(str(number)) + 2 + chars for number, chars in enumerate(lengths, 1)) + max(
-        len(lengths) - 1, 0
-    )
+@cache
+def _numbering_chars(count: int) -> int:
+    """What ``numbered_records`` adds to ``count`` bodies: each one's number and the joins."""
+    if count < 1:
+        return 0
+    return _numbering_chars(count - 1) + len(f"{count}. ") + (count > 1)
 
 
 def _refusal_key(key: tuple[str, int, str]) -> tuple[str, int, str]:
@@ -4848,7 +4850,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             # Legacy snapshots need a search until their source counts have been learned.
             legacy = range(len(groups), 0, -1) if None in source_counts else counted
             bodies = record_bodies(messages, groups)
-            lengths = [len(body) for body in bodies]
+            # The length of any run of them, without reading the run.
+            lengths = list(accumulate((len(body) for body in bodies), initial=0))
             shapes = {
                 (kept.head, count, kept.chars) for (_, count), kept in self._kept_records.items()
             }
@@ -4866,7 +4869,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 for count in legacy if start == 0 else counted:
                     if not 1 <= count <= len(groups) - start:
                         continue
-                    chars = _numbered_chars(lengths[start : start + count])
+                    chars = lengths[start + count] - lengths[start] + _numbering_chars(count)
                     if (head, count, chars) not in shapes and (
                         start or (head, None, chars) not in shapes
                     ):
