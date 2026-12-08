@@ -70,7 +70,7 @@ from agent_framework._sessions import (
 )
 from agent_framework.exceptions import ChatClientException
 
-from ._anchored import AnchoredCompactionStrategy
+from ._anchored import AnchoredCompactionStrategy, ShedLayout
 from ._artifacts import (
     RECORD_ID_DIGEST_CHARS,
     RECORD_ID_PREFIX,
@@ -2507,7 +2507,11 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         return shortened
 
     def shed_again_after_record(
-        self, messages: list[Message], message_ids: Collection[str]
+        self,
+        messages: list[Message],
+        message_ids: Collection[str],
+        *,
+        layout: ShedLayout | None = None,
     ) -> bool:
         """Take off ``messages`` the groups an earlier fallback behind a record shed, by message id.
 
@@ -2521,13 +2525,16 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         Args:
             messages: The conversation, mutated in place.
             message_ids: The ids of the messages the earlier fallback shed.
+            layout: Handed on to the fallback's ``shed_again`` when given.
 
         Returns:
             True if any group was shed.
         """
         if not message_ids:
             return False
-        return self.fallback.shed_again(messages, message_ids)
+        if layout is None:
+            return self.fallback.shed_again(messages, message_ids)
+        return self.fallback.shed_again(messages, message_ids, layout=layout)
 
     def consolidate_records(
         self,
