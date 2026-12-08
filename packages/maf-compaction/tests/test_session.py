@@ -256,9 +256,11 @@ def test_a_version_10_snapshot_keeps_its_whole_edits_and_transcript_refusals():
     transcript = "1. first record\n2. second record"
     refusal = (hashlib.sha256(transcript.encode()).hexdigest(), 2, "policy")
     stack = build_stack()
-    stack.strategy._record_order.extend(edits)
-    stack.strategy._refused_merges.add(refusal)
-    stack.strategy._split_merges.add(refusal)
+    strategy = stack.strategy
+    assert isinstance(strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy)
+    strategy._record_order.extend(edits)
+    strategy._refused_merges.add(refusal)
+    strategy._split_merges.add(refusal)
     snapshot = round_trip(stack.to_dict())
     older = deepcopy(snapshot) | {"version": 10}
     stored = older["strategy"]
@@ -271,8 +273,10 @@ def test_a_version_10_snapshot_keeps_its_whole_edits_and_transcript_refusals():
     restored = build_stack()
     restored.restore(older)
 
-    assert restored.strategy._record_order == edits
-    assert restored.strategy._split_merges == restored.strategy._refused_merges == {refusal}
+    strategy = restored.strategy
+    assert isinstance(strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy)
+    assert strategy._record_order == edits
+    assert strategy._split_merges == strategy._refused_merges == {refusal}
     assert round_trip(restored.to_dict()) == snapshot
     assert snapshot["version"] == 11 and snapshot["strategy"]["record_journal"]["texts"] == [
         "merged"
