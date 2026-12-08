@@ -12,6 +12,7 @@ import playwright_remediation as bundled
 import vendor_fix_evidence
 from bicep_source import policy
 from container_image_inputs import ANTIVIRUS_PYTHON_TAG, build_inputs, inventory
+from image_profile_inputs import RUNTIME_RECIPES
 from image_scan_policy import BICEP_ROUTES
 from plan_go_remediation import digest, evidence, locations, semver
 from select_image_security import PROFILES
@@ -19,25 +20,6 @@ from select_image_security import PROFILES
 BICEP = "images/bicep-sandbox"
 NUGET = f"{BICEP}/dependencies.csproj"
 APK_VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?-r(0|[1-9][0-9]*)")
-RUNTIME_RECIPES = {
-    "azure-pricing": "images/azure-pricing-sandbox/Dockerfile",
-    "bicep": f"{BICEP}/source.Dockerfile",
-    "bicep-avm": f"{BICEP}/source.Dockerfile",
-    "bicep-docker-sbx": f"{BICEP}/source.Dockerfile",
-    "graphviz": "images/graphviz-sandbox/Dockerfile",
-    "hyperlight-aks-probe": "images/hyperlight-sandbox/Dockerfile",
-    "document": "images/document-sandbox/Dockerfile",
-    "document-export": "images/document-export/Dockerfile",
-    "drawio": "images/drawio-sandbox/Dockerfile",
-    "drawio-export": "images/drawio-export/Dockerfile",
-    "codeact-tools": "images/shell-sandbox/Dockerfile",
-    "shell": "images/shell-sandbox/Dockerfile",
-    "antivirus": "images/antivirus-sandbox/Dockerfile",
-    **dict.fromkeys(
-        ("terraform-random", "terraform-avm", "opentofu-random", "opentofu-avm"),
-        "images/terraform-sandbox/Dockerfile",
-    ),
-}
 
 
 def inputs(root: Path) -> dict[str, str]:

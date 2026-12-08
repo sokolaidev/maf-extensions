@@ -10,6 +10,11 @@ from typing import Any
 
 STATE = re.compile(r"<!-- image-security-issue-state\n(.*?)\n-->", re.DOTALL)
 RELEASE_STATE = re.compile(r"<!-- image-release-state\n(.*?)\n-->", re.DOTALL)
+EARLIER_REPORT = re.compile(
+    r"^Earlier report: #(\d+) \(retained evidence and maintainer discussion\)\.(?:\r?\n|$)(?:\r?\n)?",
+    re.MULTILINE,
+)
+RETIREMENT = re.compile(r"^<!-- image-issue-retire:(\d+) -->(?:\r?\n|$)(?:\r?\n)?", re.MULTILINE)
 CLOSE_REQUEST = (
     "<!-- image-issue-close-request -->\n"
     "> **Please close this issue once you have verified the recovery evidence below.** "
@@ -228,14 +233,19 @@ def update(
         body = f"{body}\n\n{section}".strip()
     if marker(profile) not in body:
         body = f"{marker(profile)}\n\n{body}"
-    for previous in related or []:
-        if issue is not None and previous["number"] == issue["number"]:
-            continue
-        reference = (
-            f"Earlier report: #{previous['number']} (retained evidence and maintainer discussion)."
+    body = EARLIER_REPORT.sub("", body).rstrip()
+    if related is not None:
+        body = RETIREMENT.sub("", body).rstrip()
+        duplicates = sorted(
+            {
+                previous["number"]
+                for previous in related
+                if previous.get("state", "open") == "open"
+                and (issue is None or previous["number"] != issue["number"])
+            }
         )
-        if reference not in body:
-            body += f"\n\n{reference}"
+        for number in duplicates:
+            body += f"\n\n<!-- image-issue-retire:{number} -->"
     encoded = json.dumps(saved, sort_keys=True).replace("<", "\\u003c").replace(">", "\\u003e")
     state_block = f"\n\n<!-- image-security-issue-state\n{encoded}\n-->"
     pending = any(value["active"] for value in saved.values())
@@ -253,7 +263,7 @@ def update(
 
 
 def retirement(issue: dict, canonical: dict, profile: str) -> dict[str, str] | None:
-    """Keep the original evidence and discussion reachable from the canonical tracker."""
+    """Point the superseded open report at the canonical tracker."""
     if issue["number"] == canonical["number"] or issue.get("state") == "closed":
         return None
     return {

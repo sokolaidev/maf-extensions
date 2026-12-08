@@ -1082,6 +1082,9 @@ def test_published_workflow_fails_before_writing_on_unverified_evidence(
     assert client.calls == before
 
 
+CHANGED_INPUTS = tracker.changed_inputs
+
+
 @pytest.fixture
 def reporter(monkeypatch):
     client = Issues()
@@ -1187,7 +1190,7 @@ def test_release_migrates_to_existing_remediation_issue_without_losing_blocker(r
     assert legacy_release["number"] == 1
     shared = client.items[1]
     assert "Awaiting upstream fix" in shared["body"]
-    assert "Earlier report: #1" in shared["body"]
+    assert "Earlier report: #1" not in shared["body"]
     assert tracker.STATE.search(shared["body"])
     current["record"] = replacement()
     tracker.main()
@@ -1208,7 +1211,7 @@ def test_reporter_creates_one_successor_for_current_findings_after_manual_closur
     assert len(client.items) == len(client.calls) == 2
     assert client.items[0]["state"] == "closed"
     assert client.items[1]["state"] == "open"
-    assert "Earlier report: #1" in client.items[1]["body"]
+    assert "Earlier report: #1" not in client.items[1]["body"]
     assert not client.comments
 
 
@@ -1273,10 +1276,62 @@ def test_recurrence_creates_successor_after_verified_recovery(reporter, extra_co
     assert len(client.items) == 2
     assert client.items[0] == historical
     assert client.items[1]["state"] == "open"
-    assert "Earlier report: #1" in client.items[1]["body"]
+    assert "Earlier report: #1" not in client.items[1]["body"]
     assert len(client.calls) == 4
     assert client.calls[-1][1] == "POST"
     assert not client.comments
+
+
+def test_issue_tracks_only_image_inputs_and_the_commit_that_changed_them(
+    reporter, monkeypatch, tmp_path
+):
+    client, current = reporter
+    current["observed"] = None
+    recipe = "images/graphviz-sandbox/Dockerfile"
+    request = "images/release-requests/bicep/0.2.11.json"
+
+    def real_git(root, *args):
+        return subprocess.check_output(["git", *args], cwd=root).decode("utf-8")
+
+    monkeypatch.setattr(tracker, "ROOT", tmp_path)
+    monkeypatch.setattr(tracker, "git", real_git)
+    monkeypatch.setattr(tracker, "changed_inputs", CHANGED_INPUTS)
+    tracker.git(tmp_path, "init")
+    base = commit(tmp_path, {recipe: "FROM base\\n"})
+    current["record"]["sourceCommit"] = base
+    commit(tmp_path, {request: "{}"})
+    tracker.main()
+    assert "changedInputs" not in client.items[0]["body"]
+    change = commit(tmp_path, {recipe: "FROM newer\\n"})
+    commit(tmp_path, {request: "{ }"})
+    tracker.main()
+    body = client.items[0]["body"]
+    assert request not in body
+    match = tracker.STATE.search(body)
+    assert match is not None
+    state = json.loads(match[1])
+    assert state["changedInputs"] == {"commit": change, "paths": [recipe]}
+    assert not client.comments
+
+
+def test_reported_inputs_follow_published_profile_route_and_dependencies():
+    request = "images/release-requests/antivirus/0.2.4.json"
+    for profile in tracker.PROFILES:
+        inputs = tracker.reported_inputs(profile, "source")
+        assert inputs and request not in inputs
+        assert all((ROOT / path).is_file() for path in inputs)
+    assert tracker.reported_inputs("antivirus", None) == {"images/antivirus-sandbox/Dockerfile"}
+    tofu = tracker.reported_inputs("opentofu-random", None)
+    assert "images/terraform-sandbox/dependencies.opentofu.json" in tofu
+    assert "images/terraform-sandbox/dependencies.terraform.json" not in tofu
+    assert "images/wolfi-python/Dockerfile" in tofu
+    assert "images/terraform-sandbox/build_terraform.py" not in tofu
+    assert "images/document-export/render.py" in tracker.reported_inputs("document-export", None)
+    assert "images/shell-sandbox/runner.py" not in tracker.reported_inputs("codeact-tools", None)
+    upstream = tracker.reported_inputs("bicep-avm", "upstream")
+    assert "images/bicep-sandbox/Dockerfile" in upstream
+    assert "images/bicep-sandbox/source.Dockerfile" not in upstream
+    assert "images/bicep-sandbox/prepared.Dockerfile" in upstream
 
 
 def test_unchanged_newer_observation_prevents_delayed_intermediate_scan(reporter):
@@ -1356,11 +1411,13 @@ def test_source_commit_uses_literal_changed_filenames(reporter, monkeypatch, tmp
         revisions.append(revision)
         parent = ["-p", revision]
     git(tmp_path, "update-ref", "HEAD", revisions[-1])
+    current["record"]["sourceCommit"] = revisions[0]
     path = f"images/graphviz-sandbox/{filename}"
     assert git(tmp_path, "diff", "--name-only", "-z", revisions[0], revisions[-1]) == path + "\0"
     monkeypatch.setattr(tracker, "ROOT", tmp_path)
     monkeypatch.setattr(tracker, "git", git)
-    monkeypatch.setattr(tracker, "changed_inputs", lambda *_: [path])
+    monkeypatch.setattr(tracker, "reported_inputs", lambda *_: {path})
+    monkeypatch.setattr(tracker, "changed_inputs", CHANGED_INPUTS)
     tracker.main()
     match = tracker.STATE.search(client.items[0]["body"])
     assert match is not None
