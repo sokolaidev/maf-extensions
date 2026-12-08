@@ -297,6 +297,7 @@ jobs:
       packages: write
       id-token: write
       attestations: write
+      artifact-metadata: write
       actions: read
     env:
       APPROVED_CANDIDATE_SHA256: ${{ needs.prepare.outputs.candidate_sha256 }}
@@ -467,6 +468,7 @@ jobs:
       packages: write
       id-token: write
       attestations: write
+      artifact-metadata: write
     env:
       APPROVED_CANDIDATE_SHA256: ${{ needs.prepare.outputs.candidate_sha256 }}
     steps:
