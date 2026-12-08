@@ -171,6 +171,12 @@ def test_the_length_of_a_transcript_is_told_from_its_bodies(bodies: list[str]) -
     assert told == len(numbered_records(bodies))
 
 
+@pytest.mark.parametrize("count", [9, 10, 11, 99, 100, 101, 999, 1000, 5000, 123_456])
+def test_the_numbering_of_a_long_run_is_counted_without_a_step_a_record(count: int) -> None:
+    """A history of thousands of records is tried from its whole length down (review of #3267)."""
+    assert _numbering_chars(count) == len(numbered_records([""] * count))
+
+
 @pytest.mark.anyio
 async def test_a_run_no_kept_record_has_the_length_of_is_not_read(monkeypatch) -> None:
     """Records that share a first line are told apart by count and length, each in one step:

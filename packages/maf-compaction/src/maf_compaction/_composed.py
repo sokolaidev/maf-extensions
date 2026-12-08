@@ -41,7 +41,7 @@ from contextvars import ContextVar, copy_context
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from functools import WRAPPER_ASSIGNMENTS, cache, partial
+from functools import WRAPPER_ASSIGNMENTS, partial
 from itertools import accumulate
 from math import ceil, isfinite
 from time import monotonic
@@ -1535,12 +1535,19 @@ def _head(transcript: str) -> str:
     return _digest(transcript.partition("\n")[0])
 
 
-@cache
 def _numbering_chars(count: int) -> int:
-    """What ``numbered_records`` adds to ``count`` bodies: each one's number and the joins."""
+    """What ``numbered_records`` adds to ``count`` bodies: each one's number and the joins.
+
+    Counted by how many numbers have each width, so a long history costs a few steps.
+    """
     if count < 1:
         return 0
-    return _numbering_chars(count - 1) + len(f"{count}. ") + (count > 1)
+    digits, lowest, width = 0, 1, 1
+    while lowest <= count:
+        digits += (min(count, lowest * 10 - 1) - lowest + 1) * width
+        lowest *= 10
+        width += 1
+    return digits + len(". ") * count + count - 1
 
 
 def _refusal_key(key: tuple[str, int, str]) -> tuple[str, int, str]:
