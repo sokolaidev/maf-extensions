@@ -52,7 +52,7 @@ from __future__ import annotations
 import re
 from collections.abc import Collection
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from agent_framework import Content, Message
@@ -203,6 +203,21 @@ def _noted_group_ids(note: Message) -> list[str]:
     """Return the ids of the groups a note stands in for."""
     links = cast(dict[str, Any], note.additional_properties[GROUP_ANNOTATION_KEY])
     return cast(list[str], links[SUMMARY_OF_GROUP_IDS_KEY])
+
+
+@dataclass
+class ShedLayout:
+    """What :meth:`AnchoredCompactionStrategy.shed_again` reads off a list it then leaves alone.
+
+    A caller that sheds many id sets off one unchanged list hands the same layout to each call.
+    Only a call that changes nothing fills it, so it describes the list as that call left it;
+    a call that changes the list empties it, and the caller drops it with any other change.
+    """
+
+    #: Each group a note can stand in for, with its messages; None until a call fills it.
+    groups: list[tuple[dict[str, Any], list[Message]]] | None = None
+    removable: set[tuple[int, int]] = field(default_factory=set[tuple[int, int]])
+    noted: set[str] = field(default_factory=set[str])
 
 
 @dataclass(frozen=True, slots=True)
@@ -757,7 +772,13 @@ class AnchoredCompactionStrategy:
             return _ANSWERED_NOTE
         return _NOTES[kind]
 
-    def shed_again(self, messages: list[Message], message_ids: Collection[str]) -> bool:
+    def shed_again(
+        self,
+        messages: list[Message],
+        message_ids: Collection[str],
+        *,
+        layout: ShedLayout | None = None,
+    ) -> bool:
         """Shed again every group an earlier pass shed, found by its messages' ids.
 
         The composed row's seam for keeping a decision this strategy made on one list: the live
@@ -778,6 +799,8 @@ class AnchoredCompactionStrategy:
         Args:
             messages: The conversation, mutated in place.
             message_ids: The ids of the messages shed before.
+            layout: What an earlier call read off this same, unchanged list, reused here; an
+                empty one is filled when this call changes nothing.
 
         Returns:
             True if any group was shed or had its note put back.
@@ -787,22 +810,27 @@ class AnchoredCompactionStrategy:
                 return False
             annotate_token_counts(messages, tokenizer=self.tokenizer)
             return True
-        annotate_message_groups(messages)
-        spans = group_messages(messages)
-        removable = removable_spans(messages, spans)
-        noted = {
-            group_id
-            for message in messages
-            if _is_marker(message)
-            for group_id in _noted_group_ids(message)
-        }
+        read = layout is not None and layout.groups is not None
+        if layout is None or layout.groups is None:
+            annotate_message_groups(messages)
+            spans = group_messages(messages)
+            candidates = [
+                (group, messages[group["start_index"] : group["end_index"] + 1])
+                for group in spans
+                if group.get("kind") in _NOTES
+            ]
+            removable = removable_spans(messages, spans)
+            noted = {
+                group_id
+                for message in messages
+                if _is_marker(message)
+                for group_id in _noted_group_ids(message)
+            }
+        else:
+            candidates, removable, noted = layout.groups, layout.removable, layout.noted
         notes: list[tuple[dict[str, Any], str]] = []
         changed = False
-        for group in spans:
-            kind = group.get("kind")
-            if kind not in _NOTES:
-                continue
-            members = messages[group["start_index"] : group["end_index"] + 1]
+        for group, members in candidates:
             if not all(message.message_id in message_ids for message in members):
                 continue
             if all(message.additional_properties.get(EXCLUDED_KEY, False) for message in members):
@@ -827,11 +855,18 @@ class AnchoredCompactionStrategy:
             changed = True
             if (note := self._note_for(messages, group)) is not None:
                 notes.append((group, note))
+        if read and not changed:
+            # The call that filled the layout found nothing to coalesce on this same list.
+            return False
         self._insert_notes(messages, list(reversed(notes)))
         changed = coalesce_shed_notes(messages) or changed
         if changed:
             annotate_message_groups(messages)
             annotate_token_counts(messages, tokenizer=self.tokenizer)
+            if layout is not None:
+                layout.groups = None
+        elif layout is not None:
+            layout.groups, layout.removable, layout.noted = candidates, removable, noted
         return changed
 
     def _insert_note(self, messages: list[Message], group: dict[str, Any], note: str) -> None:
