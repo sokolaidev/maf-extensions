@@ -81,6 +81,7 @@ from ._handed_form import handed_form
 from ._media import MediaTokenEstimator, annotate_token_counts, structural_counter
 from ._merge_coverage import LossyMerge, MergeCoverage
 from ._offload import off_loop, steps_locked
+from ._pass_seconds import PassSeconds, PassStage
 from ._persisted_view import (
     join_layouts,
     names_sources,
@@ -2142,6 +2143,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # ``_carryover``. Process-local, and never part of ``session_state``.
         self._carried: CarriedView | None = None
         self._pass_handed: Handed | None = None
+        self._pass_seconds: PassSeconds | None = None
         self._saved_view: dict[str, Any] | None = None
         self._saved_view_source = PASS_MODE_SAVED
         self._calls_resumed = 0
@@ -2202,6 +2204,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         worker._merge_coverage = copy(self._merge_coverage)
         worker._merge_coverage.answers = []
         worker._carried = None
+        worker._pass_seconds = None
         worker._saved_view = None
         worker._request_budget = ContextVar("background_record_budget", default=budget)
         worker._chain_deadline = ContextVar("background_record_deadline", default=None)
@@ -2221,8 +2224,28 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         worker._background_requests = _BackgroundRequests(self.user_turns.summary_timeout_seconds)
         return worker
 
+    def _stage(self, stage: PassStage) -> AbstractContextManager[None]:
+        """Count what runs inside as ``stage`` of the pass being timed, when one is."""
+        seconds = self._pass_seconds
+        return nullcontext() if seconds is None else seconds.stage(stage)
+
+    @contextmanager
+    def _timed_stored_pass(self) -> Generator[None]:
+        """Time the stored-history pass run inside and log its stages on one INFO line."""
+        seconds = self._pass_seconds = PassSeconds()
+        try:
+            yield
+        finally:
+            self._pass_seconds = None
+            logger.info("Compaction stored pass: seconds: %s", seconds.summary())
+
     def _log_merge_events(
-        self, prefix: str, *, mode: str | None = None, resource_edits: tuple[int, int] = (0, 0)
+        self,
+        prefix: str,
+        *,
+        mode: str | None = None,
+        resource_edits: tuple[int, int] = (0, 0),
+        seconds: PassSeconds | None = None,
     ) -> None:
         """Log, at INFO, how many of each merge event this pass or worker sent, by reason code.
 
@@ -2230,6 +2253,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         merges stall: how many batches a worker selected, skipped and why, or whether it ran out
         of time. Names and reason codes only, never values. ``resource_edits`` are the results
         and arguments the superseded-resource stage shortened in the pass, named when any.
+        ``seconds`` are the pass's stages, named after its mode and outcome.
         """
         with self._merge_event_lock:
             counts = sorted(self._merge_event_counts.items())
@@ -2240,8 +2264,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if mode is None:
             logger.info("%s: merge events: %s.", prefix, events)
         else:
+            timed = "" if seconds is None else f"; seconds: {seconds.summary()}"
             logger.info(
-                "%s: mode=%s; merge events: %s. %s", prefix, mode, events, self._pass_outcome
+                "%s: mode=%s; merge events: %s. %s%s",
+                prefix,
+                mode,
+                events,
+                self._pass_outcome,
+                timed,
             )
 
     def _merge_event(
@@ -3393,20 +3423,26 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         :func:`~._handed_form.handed_form`, is recorded in the form it was first handed, as the
         per-call passes record it and the next turn matches it.
         """
-        async with handed_form(messages):
-            handed = await off_loop(Handed.take, messages)
-        if bound is None:
-            bound = await off_loop(self.view_decisions_digest)
-        self._pass_handed = handed
-        try:
-            changed = await self(messages)
-        finally:
-            self._pass_handed = None
-        if await off_loop(self.view_decisions_digest) == bound:
-            return changed, False
-        self._carried = await off_loop(CarriedView, handed, messages)
-        self._saved_view = None
-        return changed, True
+        with self._timed_stored_pass():
+            async with handed_form(messages):
+                with self._stage(PassStage.HANDED):
+                    handed = await off_loop(Handed.take, messages)
+            if bound is None:
+                with self._stage(PassStage.DECISIONS):
+                    bound = await off_loop(self.view_decisions_digest)
+            self._pass_handed = handed
+            try:
+                changed = await self(messages)
+            finally:
+                self._pass_handed = None
+            with self._stage(PassStage.DECISIONS):
+                unmoved = await off_loop(self.view_decisions_digest) == bound
+            if unmoved:
+                return changed, False
+            with self._stage(PassStage.CARRY):
+                self._carried = await off_loop(CarriedView, handed, messages)
+            self._saved_view = None
+            return changed, True
 
     def view_decisions_digest(self) -> str:
         """A digest of the decisions a persisted view written now is bound to, settings aside."""
@@ -3455,18 +3491,21 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """Compact outgoing messages, optionally starting a turn from a previously saved view.
 
         Every pass logs its summary line, a pass that fails or is cancelled included: one that
-        stops before choosing what to start from is logged as undecided.
+        stops before choosing what to start from is logged as undecided. The line ends with the
+        seconds the pass took and each stage that took measurable time (:class:`PassStage`).
         """
         self._pass_mode = PASS_MODE_UNDECIDED
         self._pass_outcome = PASS_MODE_UNDECIDED
         self._pass_continued = False
         self._pass_resumed_saved = False
         results, arguments = self.resource_results_shortened, self.resource_arguments_shortened
+        seconds = self._pass_seconds = PassSeconds()
         try:
             # Bound before a view is resumed, which reads the marks of what it hides.
             with superseding(messages, self._supersede_key):
                 return await self._compact_before(messages, options=options)
         finally:
+            self._pass_seconds = None
             self._log_merge_events(
                 "Compaction pass",
                 mode=self._pass_mode,
@@ -3474,6 +3513,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     self.resource_results_shortened - results,
                     self.resource_arguments_shortened - arguments,
                 ),
+                seconds=seconds,
             )
 
     async def _compact_before(self, messages: list[Message], *, options: Mapping[str, Any]) -> bool:
@@ -3486,16 +3526,20 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     exc.tokens, exc.budget, pending
                 ) from exc
             raise
-        handed = await off_loop(Handed.take, messages)
+        with self._stage(PassStage.HANDED):
+            handed = await off_loop(Handed.take, messages)
         handed.require_all_sources = self._require_all_sources or (
             saved_view is not None and self._saved_view_source == PASS_MODE_PERSISTED
         )
         carried, self._carried = self._carried, None
-        resumed = await off_loop(carried.resume, messages, handed) if carried is not None else None
-        if carried is None and saved_view is not None:
-            resumed = await off_loop(
-                resume_saved_view, saved_view, self.session_state(), messages, handed
+        with self._stage(PassStage.RESUME):
+            resumed = (
+                await off_loop(carried.resume, messages, handed) if carried is not None else None
             )
+            if carried is None and saved_view is not None:
+                resumed = await off_loop(
+                    resume_saved_view, saved_view, self.session_state(), messages, handed
+                )
         if resumed is not None and resumed.restored:
             self._calls_resumed += 1
         mode = _pass_mode(
@@ -3560,8 +3604,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 carried.settled_tools = steady
         return changed or (resumed is not None and resumed.changed)
 
-    @staticmethod
     async def _carry(
+        self,
         handed: Handed,
         messages: list[Message],
         *,
@@ -3570,7 +3614,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     ) -> CarriedView:
         """Capture the list this pass left; a failed capture loses the view the pass continued."""
         try:
-            return await off_loop(CarriedView, handed, messages, continuing=continuing)
+            with self._stage(PassStage.CARRY):
+                return await off_loop(CarriedView, handed, messages, continuing=continuing)
         except BaseException:
             if resumed is not None:
                 log_view_release(ViewReleaseReason.CAPTURE_FAILED)
@@ -3604,16 +3649,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """Reuse a settled prefix only across complete, independent tool exchanges."""
         tokens = None
         if steady is not None:
-            tokens = await off_loop(
-                steady.measure,
-                messages,
-                self._round_policy(),
-                tokenizer=self.tokenizer,
-                budget=self._budget,
-                trigger=int(self._budget * self.tool_results.trigger_fraction),
-                shed_ids=self._shed_ids,
-                shed_groups=self._shed_groups,
-            )
+            with self._stage(PassStage.PREPARE):
+                tokens = await off_loop(
+                    steady.measure,
+                    messages,
+                    self._round_policy(),
+                    tokenizer=self.tokenizer,
+                    budget=self._budget,
+                    trigger=int(self._budget * self.tool_results.trigger_fraction),
+                    shed_ids=self._shed_ids,
+                    shed_groups=self._shed_groups,
+                )
         if tokens is None:
             steady = None
         changed, sources, entry_tokens = await self._compact_annotated(
@@ -3622,7 +3668,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if changed:
             return True, None
         if steady is None:
-            return False, await off_loop(self._settled_tools, messages, sources, entry_tokens)
+            with self._stage(PassStage.CARRY):
+                return False, await off_loop(self._settled_tools, messages, sources, entry_tokens)
         steady.extend(messages, entry_tokens, self._round_policy())
         return False, steady
 
@@ -3717,8 +3764,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     async def _compact_annotated(
         self, messages: list[Message], *, steady: SettledTools | None = None, tokens: int = 0
     ) -> _PassResult:
-        normalized = steady is None and await off_loop(self._prepare_pass, messages)
-        refusals = await off_loop(self.user_turns.invalid_replay_summaries, messages)
+        with self._stage(PassStage.PREPARE):
+            normalized = steady is None and await off_loop(self._prepare_pass, messages)
+        with self._stage(PassStage.REPLAY):
+            refusals = await off_loop(self.user_turns.invalid_replay_summaries, messages)
         with self.user_turns.replay_scope(messages, refusals=frozenset(refusals)):
             changed, sources, entry_tokens = await self._compact(
                 messages, steady=steady, tokens=tokens
@@ -3736,57 +3785,64 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         decisions_kept = self._decisions_kept
         superseded = False
         if steady is None:
-            replayed, shed_sources, entry_tokens = await off_loop(self._enter_pass, messages)
+            with self._stage(PassStage.REPLAY):
+                replayed, shed_sources, entry_tokens = await off_loop(self._enter_pass, messages)
             trigger_tokens = int(self._budget * self.tool_results.trigger_fraction)
-            superseded, entry_tokens = await off_loop(
-                self._supersede, messages, entry_tokens, trigger_tokens
-            )
-            changed = await self.tool_results.compact_against(
-                messages,
-                prompt_tokens=entry_tokens,
-                trigger_tokens=trigger_tokens,
-                fallback_after_record=False,
-                fallback_without_record=False,
-                ceiling=self._request_budget.get(),
-            )
+            with self._stage(PassStage.SUPERSEDED):
+                superseded, entry_tokens = await off_loop(
+                    self._supersede, messages, entry_tokens, trigger_tokens
+                )
+            with self._stage(PassStage.RECORDS):
+                changed = await self.tool_results.compact_against(
+                    messages,
+                    prompt_tokens=entry_tokens,
+                    trigger_tokens=trigger_tokens,
+                    fallback_after_record=False,
+                    fallback_without_record=False,
+                    ceiling=self._request_budget.get(),
+                )
         else:
             replayed, entry_tokens = False, tokens
-            shed_sources = await off_loop(steady.shed_sources, messages)
-            with settled_recall_counts(messages, steady, entry_tokens):
-                await off_loop(
-                    self.tool_results._resume_record_phase,  # pyright: ignore[reportPrivateUsage]
-                    messages,
-                    steady=steady,
-                    budget=self._budget,
-                )
+            with self._stage(PassStage.RECORDS):
+                shed_sources = await off_loop(steady.shed_sources, messages)
+                with settled_recall_counts(messages, steady, entry_tokens):
+                    await off_loop(
+                        self.tool_results._resume_record_phase,  # pyright: ignore[reportPrivateUsage]
+                        messages,
+                        steady=steady,
+                        budget=self._budget,
+                    )
             changed = False
-        replay, prompt_tokens, holding = await off_loop(
-            self._after_record_phase,
-            messages,
-            changed=changed,
-            entry_tokens=entry_tokens,
-            steady=steady,
-        )
         compacted = False
-        if (not replay.changed or replay.new_turns) and not holding:
-            compacted = await self.user_turns.compact_against(
+        with self._stage(PassStage.USER_TURNS):
+            replay, prompt_tokens, holding = await off_loop(
+                self._after_record_phase,
                 messages,
-                prompt_tokens=prompt_tokens,
-                trigger_tokens=int(self._budget * self.user_trigger_fraction),
+                changed=changed,
+                entry_tokens=entry_tokens,
+                steady=steady,
             )
+            if (not replay.changed or replay.new_turns) and not holding:
+                compacted = await self.user_turns.compact_against(
+                    messages,
+                    prompt_tokens=prompt_tokens,
+                    trigger_tokens=int(self._budget * self.user_trigger_fraction),
+                )
         known_fit = steady is not None and not (replay.changed or compacted)
-        chained = await self._last_resort(
-            messages, replayed_user_fold=replay.chain_fold, known_fit=known_fit
-        )
+        with self._stage(PassStage.CHAIN):
+            chained = await self._last_resort(
+                messages, replayed_user_fold=replay.chain_fold, known_fit=known_fit
+            )
         if replayed and self._decisions_kept == decisions_kept:
             self._decisions_kept += 1
         self._settled = True
         try:
-            fitted = (
-                False
-                if known_fit and not chained
-                else await off_loop(self._enforce_budget, messages)
-            )
+            with self._stage(PassStage.BUDGET):
+                fitted = (
+                    False
+                    if known_fit and not chained
+                    else await off_loop(self._enforce_budget, messages)
+                )
         finally:
             self._shed_groups.update(
                 key
@@ -4052,9 +4108,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """
         changed = over = False
         if not known_fit:
-            changed = await off_loop(
-                self._keep_decisions, messages, replayed_user_fold=replayed_user_fold
-            )
+            with self._stage(PassStage.REPLAY):
+                changed = await off_loop(
+                    self._keep_decisions, messages, replayed_user_fold=replayed_user_fold
+                )
             over = await off_loop(self._over, messages)
         with _yielding_when(over_budget=over, policy=self.overflow_policy):
             await off_loop(self._refresh_merge_coverage, messages)

@@ -387,6 +387,8 @@ The view is reused when the messages, settings, and decisions match. If a host r
 
 The INFO log line `Compaction persisted view turn:` distinguishes a restore, a rebuild, and a write conflict. If a mid-turn rebuild loses the original message mapping and subsequent decisions change, the registry discards the stale view using the version it observed. A newer writer's view survives. Hosts upgrading from `saved_view_key` should configure `view_store` and can discard the unused layout under the previous key.
 
+To see where a slow pass spent its time, read the end of the INFO line `Compaction pass:`. After `seconds:` it gives the pass's total and each stage that took measurable time, in the order a pass reaches them: `handed` (reading the handed list), `resume` (fitting a carried or stored view to it), `prepare` (normalizing, grouping and counting tokens), `replay` (putting earlier passes' decisions back), `superseded`, `records`, `user_turns`, `chain` (the last-resort chain and the requests it waits for), `budget` (the closing check and what it sheds) and `carry` (capturing the list for the next pass). A stored-history pass logs `Compaction stored pass:` with the same stages and `decisions` (digesting the decisions a view is bound to). `Compaction persisted view turn:` ends with the seconds the turn's passes spent reading the view store and writing it.
+
 ## Per-call request budgets and chunked summaries
 
 There are two input limits to size. The **agent** needs room for the conversation, instructions, tool schemas, and reply. The **summarizer** needs room for its own instructions, source text, and output. A smaller summarizer can work in chunks even when the main agent has a large context window.
