@@ -17,6 +17,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from build_wolfi_python import build_image
+from hyperlight_image_inputs import WHEELS, export_requirements
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE_URL = "https://github.com/sokolaidev/maf-extensions"
@@ -79,7 +80,7 @@ def prepare(destination: Path, *, require_clean: bool = False) -> None:
         raise ValueError("build output must not contain symlinks")
     (destination / "image-verification.json").unlink(missing_ok=True)
     source = source_record(require_clean=require_clean)
-    for package in ("maf-sandbox", "maf-sandbox-hyperlight", "maf-sandbox-codeact"):
+    for package in WHEELS:
         subprocess.run(
             [
                 "uv",
@@ -93,25 +94,7 @@ def prepare(destination: Path, *, require_clean: bool = False) -> None:
             cwd=ROOT,
             check=True,
         )
-    subprocess.run(
-        [
-            "uv",
-            "export",
-            "--locked",
-            "--no-dev",
-            "--package",
-            "maf-sandbox-hyperlight",
-            "--package",
-            "maf-sandbox-codeact",
-            "--no-emit-workspace",
-            "--no-header",
-            "--output-file",
-            str(destination / "requirements.txt"),
-        ],
-        cwd=ROOT,
-        check=True,
-        stdout=subprocess.DEVNULL,
-    )
+    export_requirements(ROOT, destination / "requirements.txt")
     shutil.copyfile(ROOT / "images/hyperlight-sandbox/Dockerfile", destination / "Dockerfile")
     shutil.copyfile(ROOT / "images/hyperlight-sandbox/.dockerignore", destination / ".dockerignore")
     built = sorted(path for path in (destination / "wheels").iterdir() if path.name != ".gitignore")

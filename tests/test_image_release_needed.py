@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -1319,7 +1320,7 @@ def test_reported_inputs_follow_published_profile_route_and_dependencies():
     for profile in tracker.PROFILES:
         inputs = tracker.reported_inputs(profile, "source")
         assert inputs and request not in inputs
-        assert all((ROOT / path).is_file() for path in inputs)
+        assert all((ROOT / path).exists() for path in inputs)
     assert tracker.reported_inputs("antivirus", None) == {"images/antivirus-sandbox/Dockerfile"}
     tofu = tracker.reported_inputs("opentofu-random", None)
     assert "images/terraform-sandbox/dependencies.opentofu.json" in tofu
@@ -1332,6 +1333,94 @@ def test_reported_inputs_follow_published_profile_route_and_dependencies():
     assert "images/bicep-sandbox/Dockerfile" in upstream
     assert "images/bicep-sandbox/source.Dockerfile" not in upstream
     assert "images/bicep-sandbox/prepared.Dockerfile" in upstream
+
+
+def test_hyperlight_wheels_and_lock_changes_are_attributed_to_the_image(tmp_path, monkeypatch):
+    import image_profile_inputs
+
+    def export(root, destination, *, frozen):
+        assert frozen and (root / "packages/maf-sandbox/pyproject.toml").is_file()
+        destination.write_text(json.loads((root / "uv.lock").read_text())["runtime"])
+
+    monkeypatch.setattr(image_profile_inputs, "export_requirements", export)
+    tracker.git(tmp_path, "init")
+    profile = "hyperlight-aks-probe"
+    inputs = tracker.reported_inputs(profile, None)
+
+    def lock(runtime, dev):
+        return json.dumps({"runtime": runtime, "dev": dev})
+
+    base = commit(
+        tmp_path,
+        {
+            "uv.lock": lock("one", "one"),
+            "pyproject.toml": "",
+            "packages/maf-sandbox/pyproject.toml": "",
+        },
+    )
+    unchanged = commit(tmp_path, {"uv.lock": lock("one", "two")})
+    assert tracker.changed_inputs(tmp_path, base, unchanged, profile, inputs) == []
+    change = commit(tmp_path, {"uv.lock": lock("two", "two")})
+    head = commit(tmp_path, {"uv.lock": lock("two", "three")})
+    changed = tracker.changed_inputs(tmp_path, base, head, profile, inputs)
+    assert changed == ["uv.lock"]
+    assert tracker.input_revision(tmp_path, base, head, profile, changed) == change
+    wheel_files = [
+        "packages/maf-sandbox/src/maf_sandbox/router.py",
+        "packages/maf-sandbox-hyperlight/src/maf_sandbox_hyperlight/_pod_supervisor.py",
+        "packages/maf-sandbox-codeact/src/maf_sandbox_codeact/data.json",
+        "packages/maf-sandbox-codeact/README.md",
+        "packages/maf-sandbox-hyperlight/LICENSE",
+        "packages/maf-sandbox/pyproject.toml",
+    ]
+    wheel_commit = commit(
+        tmp_path,
+        dict.fromkeys(
+            wheel_files
+            + [
+                "packages/maf-sandbox/tests/test_unused.py",
+                "packages/maf-cachebench/src/maf_cachebench/unused.py",
+            ],
+            "new",
+        ),
+    )
+    changed = tracker.changed_inputs(tmp_path, base, wheel_commit, profile, inputs)
+    assert changed == sorted([*wheel_files, "uv.lock"])
+    assert tracker.input_revision(tmp_path, base, wheel_commit, profile, changed) == wheel_commit
+
+
+@pytest.mark.skipif(shutil.which("uv") is None, reason="uv is required for the frozen image export")
+def test_hyperlight_frozen_export_ignores_dev_hash_but_tracks_runtime_hash(tmp_path):
+    tracker.git(tmp_path, "init")
+    lock = (ROOT / "uv.lock").read_text(encoding="utf-8")
+    manifests = {
+        path.relative_to(ROOT).as_posix(): path.read_text(encoding="utf-8")
+        for path in [ROOT / "pyproject.toml", *ROOT.glob("packages/*/pyproject.toml")]
+    }
+    base = commit(tmp_path, {**manifests, "uv.lock": lock})
+
+    def replace_hash(content, package):
+        marker = f'[[package]]\nname = "{package}"'
+        before, section = content.split(marker, 1)
+        package_body, after = section.split("[[package]]", 1)
+        updated, count = re.subn(
+            r'hash = "sha256:[0-9a-f]{64}"',
+            'hash = "sha256:' + "f" * 64 + '"',
+            package_body,
+            count=1,
+        )
+        assert count == 1
+        return before + marker + updated + "[[package]]" + after
+
+    dev = replace_hash(lock, "iniconfig")
+    dev_commit = commit(tmp_path, {"uv.lock": dev})
+    runtime_commit = commit(tmp_path, {"uv.lock": replace_hash(dev, "agent-framework-core")})
+    assert tracker.locked_requirements(tmp_path, base) == tracker.locked_requirements(
+        tmp_path, dev_commit
+    )
+    assert tracker.locked_requirements(tmp_path, base) != tracker.locked_requirements(
+        tmp_path, runtime_commit
+    )
 
 
 def test_unchanged_newer_observation_prevents_delayed_intermediate_scan(reporter):

@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
+import functools
+import io
+import subprocess
+import tempfile
+import zipfile
+from pathlib import Path
+
 from build_wolfi_python import PYTHON_PROFILES
+from hyperlight_image_inputs import WHEELS, export_requirements
 from image_scan_policy import BICEP_ROUTES
 from image_security_evidence import PROVIDER_MANIFESTS
 
@@ -130,7 +138,41 @@ def reported_inputs(profile: str, bicep_route: str | None) -> set[str]:
         )
         paths.update({"scripts/terraform_dependencies.py", "scripts/terraform_manifest.py"})
     if profile == "hyperlight-aks-probe":
+        paths.add("uv.lock")
+        for wheel in WHEELS:
+            module = wheel.replace("-", "_")
+            paths.update(
+                f"packages/{wheel}/{name}"
+                for name in ("pyproject.toml", "README.md", "LICENSE", f"src/{module}")
+            )
         paths.update(
             {"samples/experimental/hyperlight-aks/probe.py", "scripts/hyperlight_image_smoke.py"}
         )
     return paths | {f"{context}/{name}" for name in files}
+
+
+@functools.lru_cache(maxsize=32)
+def locked_requirements(root: Path, revision: str) -> bytes | None:
+    """Compare the image's exported requirements independently of other workspace members."""
+    if not subprocess.check_output(["git", "ls-tree", revision, "--", "uv.lock"], cwd=root):
+        return None
+    archive = subprocess.check_output(
+        [
+            "git",
+            "archive",
+            "--format=zip",
+            revision,
+            "--",
+            "uv.lock",
+            "pyproject.toml",
+            ":(glob)packages/*/pyproject.toml",
+        ],
+        cwd=root,
+    )
+    with tempfile.TemporaryDirectory() as temporary:
+        workspace = Path(temporary)
+        with zipfile.ZipFile(io.BytesIO(archive)) as files:
+            files.extractall(workspace)
+        destination = workspace / "requirements.txt"
+        export_requirements(workspace, destination, frozen=True)
+        return destination.read_bytes()
