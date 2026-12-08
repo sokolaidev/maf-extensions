@@ -569,7 +569,7 @@ def commit(root, changes):
     for name, content in changes.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content)
+        path.write_text(content, encoding="utf-8")
     tracker.git(root, "add", ".")
     tracker.git(
         root, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "test"
