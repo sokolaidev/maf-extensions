@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from itertools import pairwise
 
+import pytest
 from test_record_budget import _strategy, _Summarizer
 
 from maf_compaction._composed import _view_decisions
@@ -107,6 +108,26 @@ def test_a_text_journaled_many_times_is_stored_once() -> None:
     assert len(json.dumps(journal)) < 3 * len(text)
     assert restored == edits
     assert all(first.members is not second.members for first, second in pairwise(restored))
+
+
+@pytest.mark.parametrize("field", ["text", "members"])
+@pytest.mark.parametrize("position", [-1, 2, True, "0", 0.0])
+def test_a_journal_that_names_an_entry_it_lacks_is_refused_and_changes_nothing(
+    field: str, position: object
+) -> None:
+    strategy = _strategy(_Summarizer(), budget=100_000)
+    strategy._record_order.extend(_put_back(2, "a record"))
+    before = json.loads(json.dumps(strategy.session_state()))
+    state = json.loads(json.dumps(before))
+    assert len(state["record_journal"]["texts"]) == 2
+    state["record_journal"]["members"].append(["another"])
+    state["record_journal"]["edits"][0][field] = position
+    state["shed_ids"] = ["msg_00009"]
+
+    with pytest.raises(ValueError, match="record journal names an entry"):
+        strategy.restore_session_state(state)
+
+    assert strategy.session_state() == before
 
 
 def test_a_view_bound_to_whole_edits_is_bound_to_the_same_edits_journaled() -> None:

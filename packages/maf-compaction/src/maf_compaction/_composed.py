@@ -2587,7 +2587,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         return journal_state(state for _, state in states)
 
     def session_state(self) -> dict[str, Any]:
-        """Return JSON-safe behavioral state for session persistence."""
+        """Return JSON-safe behavioral state for session persistence.
+
+        The state carries no version of its own. Its shape changes between releases, and
+        :meth:`restore_session_state` of an earlier release reads a later state without what
+        it does not know: without its record edits, for one. A host that keeps state across
+        releases stores :meth:`CompactionStack.to_dict`, whose version an earlier release
+        refuses.
+        """
         self._sync_merge_coverage()
         return {
             "decisions": self.decision_state().to_dict(),
@@ -2655,6 +2662,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         A snapshot other than the one the strategy would write now lets go of the list the last
         per-call pass left: that list belongs to the decisions that made it.
         """
+        # Read before anything is replaced: a journal that names an entry it lacks is refused.
+        journal = (
+            edits_from_state(journal_edit_states(data[RECORD_JOURNAL]))
+            if RECORD_JOURNAL in data
+            else None
+        )
         if self._carried is not None and data != self.session_state():
             self._carried = None
             log_view_release(ViewReleaseReason.STATE_RESTORED)
@@ -2675,8 +2688,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 for entry in kept_records
             }
         self._reshaped = set(data.get("reshaped_records", []))
-        if RECORD_JOURNAL in data:
-            self._record_order = edits_from_state(journal_edit_states(data[RECORD_JOURNAL]))
+        if journal is not None:
+            self._record_order = journal
         elif RECORD_EDITS in data:
             # Written before each text and member list was kept once.
             self._record_order = edits_from_state(data[RECORD_EDITS])

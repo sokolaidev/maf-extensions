@@ -118,15 +118,18 @@ def journal_state(states: Iterable[dict[str, Any]]) -> dict[str, Any]:
     members: dict[tuple[str, ...], int] = {}
     edits: list[dict[str, Any]] = []
     for state in states:
+        text = cast("RecordText | None", state[EDIT_TEXT])
         entry: dict[str, Any] = {
+            # The text and the members go to the tables, which hold lists of their own.
             key: list(cast("list[Any]", value)) if isinstance(value, list) else value
             for key, value in state.items()
+            if key not in (EDIT_TEXT, EDIT_MEMBERS)
         }
-        text = cast("RecordText | None", state[EDIT_TEXT])
-        if text is not None:
-            entry[EDIT_TEXT] = texts.setdefault(
-                tuple(text) if isinstance(text, list) else text, len(texts)
-            )
+        entry[EDIT_TEXT] = (
+            None
+            if text is None
+            else texts.setdefault(tuple(text) if isinstance(text, list) else text, len(texts))
+        )
         entry[EDIT_MEMBERS] = members.setdefault(tuple(state[EDIT_MEMBERS]), len(members))
         edits.append(entry)
     return {
@@ -136,14 +139,31 @@ def journal_state(states: Iterable[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _journal_entry(table: list[Any], position: object) -> Any:
+    """What a journal edit names in ``table``; a position the table does not hold is refused.
+
+    A negative number or a boolean would index the list too, and put another edit's text or
+    members on this one.
+    """
+    if type(position) is not int or not 0 <= position < len(table):
+        raise ValueError("Compaction record journal names an entry it does not hold.")
+    return table[position]
+
+
 def journal_edit_states(journal: dict[str, Any]) -> list[dict[str, Any]]:
-    """The edit states :func:`journal_state` was given, each with its text and members again."""
+    """The edit states :func:`journal_state` was given, each with its text and members again.
+
+    Raises:
+        ValueError: An edit names a text or a member list the journal does not hold.
+    """
     texts, members = journal[JOURNAL_TEXTS], journal[JOURNAL_MEMBERS]
     return [
         {
             **entry,
-            EDIT_TEXT: None if entry[EDIT_TEXT] is None else texts[entry[EDIT_TEXT]],
-            EDIT_MEMBERS: members[entry[EDIT_MEMBERS]],
+            EDIT_TEXT: (
+                None if entry[EDIT_TEXT] is None else _journal_entry(texts, entry[EDIT_TEXT])
+            ),
+            EDIT_MEMBERS: _journal_entry(members, entry[EDIT_MEMBERS]),
         }
         for entry in journal[JOURNAL_EDITS]
     ]
