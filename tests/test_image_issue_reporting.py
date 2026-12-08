@@ -760,6 +760,18 @@ class TestImageIssueReporting(unittest.TestCase):
 
     def test_delivered_source_proposal_clears_only_its_remediation_section(self):
         api = IssueAPI()
+        published = {
+            "profile": "antivirus",
+            "version": "0.3.8",
+            "registryDigest": "sha256:" + "a" * 64,
+            "imageId": "sha256:" + "b" * 64,
+        }
+        snapshot = SimpleNamespace(
+            catalogue={
+                "current": {"antivirus": "antivirus/0.3.8"},
+                "releases": {"antivirus/0.3.8": published | {"delivery": "complete"}},
+            }
+        )
         api.items.append(
             observe(
                 observe(None, "release", {"finding:CVE-test"}), "platform", {"finding:CVE-test"}
@@ -768,10 +780,11 @@ class TestImageIssueReporting(unittest.TestCase):
         values = {
             "plan.json": {
                 "schemaVersion": 1,
-                "evidence": [{"profile": "antivirus"}],
+                "evidence": [published],
                 "findings": [
                     {
                         "profile": "antivirus",
+                        "imageId": published["imageId"],
                         "id": "CVE-test",
                         "component": "python",
                         "installed": "1",
@@ -786,7 +799,10 @@ class TestImageIssueReporting(unittest.TestCase):
                 "url": "https://github.com/example/repo/pull/1",
             },
         }
-        with patch.object(attention, "gh", api.gh):
+        with (
+            patch.object(attention, "gh", api.gh),
+            patch.object(attention.History, "head", return_value=snapshot),
+        ):
             attention.notify("platform", RUN, values, "example/repo", "2", "1")
         self.assertTrue(shared.lanes(api.items[0])["release"]["active"])
         self.assertFalse(shared.lanes(api.items[0])["platform"]["active"])

@@ -863,8 +863,9 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "recall plants facts behind lookup tools; files has the model write, read and edit "
             "three files with file tools named and worded as FileAccessProvider's, then asks each "
-            "file's current value and scores it current, stale or missing. files ignores the "
-            "fill and lookup sizing flags and sizes each file body with --tool-result-tokens."
+            "file's current value and scores it current, stale, missing or corrupted. files "
+            "ignores the fill and lookup sizing flags and sizes each file body with "
+            "--tool-result-tokens."
         ),
     )
     parser.add_argument(
@@ -1232,6 +1233,7 @@ def _seed_record(
         files_current=verdicts[FileVerdict.CURRENT],
         files_stale=verdicts[FileVerdict.STALE],
         files_missing=verdicts[FileVerdict.MISSING],
+        files_corrupted=verdicts[FileVerdict.CORRUPTED],
         strategy_notes=outcome.strategy_notes,
         dropped_options=outcome.dropped_options,
         answer=outcome.answer,
@@ -2183,8 +2185,10 @@ def _flags(
         sum(getattr(record, name) for record in stats.records)
         for name in ("files_current", "files_stale", "files_missing")
     ]
-    if any(answered):
-        flags.append("FILES:" + "/".join(str(count) for count in answered))
+    corrupted = [record.files_corrupted for record in stats.records]
+    if any(answered) or any(corrupted):
+        total = "?" if None in corrupted else str(sum(n for n in corrupted if n is not None))
+        flags.append("FILES:" + "/".join([*map(str, answered), total]))
     incomplete = [record for record in stats.records if record.turns_completed < record.turns_total]
     if incomplete:
         flags.append(f"{incomplete[0].turns_completed}/{incomplete[0].turns_total}t")
@@ -2670,10 +2674,9 @@ _LEGEND: Final[tuple[str, ...]] = (
     "            superseded_resource it runs on every pass; on tool_and_user_summary_anchored",
     "            only with --resource-tools, once the prompt crossed the trigger, and then",
     "            on every later pass of the conversation.",
-    "            FILES:<c>/<s>/<m> on --scenario files: per file and per probe answer, how",
-    "            many gave the file its current value, a stale one (an earlier version, or the",
-    "            body of the write that failed) and none, summed over the row's seeds. Stale",
-    "            is a superseded copy left in context; missing is the current copy lost.",
+    "            FILES:<c>/<s>/<m>/<x> on --scenario files counts current, stale, missing",
+    "            and corrupted per file and probe. Corrupted means the stored file held a",
+    "            compaction notice. Older records show ? for that count.",
     "            REFORCED:<n> calls the recall middleware pinned at the strategy's own request,",
     "            because the standing record left tool groups uncovered: layer one of the",
     "            answer to the gap UNCOVERED beside RECFALLBACK names, where the fallback could",

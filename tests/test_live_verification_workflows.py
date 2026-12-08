@@ -154,6 +154,38 @@ def test_shell_import_is_explicit_manual_setup_and_precedes_the_read_only_check(
     assert 'image_reference(os.environ["MAF_SHELL_ACAS_IMAGE"])' in steps[importer]["run"]
 
 
+def test_codeact_acas_import_is_opt_in_and_validates_the_digest_before_import():
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/codeact-tools-acas.yml").read_text("utf-8")
+    )
+    triggers = workflow.get("on", workflow.get(True))
+    option = triggers["workflow_dispatch"]["inputs"]["import_image"]
+    assert option["type"] == "boolean" and option["default"] is False
+    job = workflow["jobs"]["qualify"]
+    steps = job["steps"]
+    importer = next(step for step in steps if "import_disk_image.py" in step.get("run", ""))
+    harness = next(step for step in steps if "--backend acas" in step.get("run", ""))
+    assert importer["if"] == "inputs.import_image" and "if" not in harness
+    assert steps.index(importer) < steps.index(harness)
+    assert importer["env"] == harness["env"] and harness["env"]["IMAGE"] == "${{ inputs.image }}"
+    command = importer["run"]
+    assert command.index("require_codeact_digest(sys.argv[1])") < command.index(
+        "import_disk_image.py"
+    )
+    assert '--image "$IMAGE"' in command and '--image "$IMAGE"' in harness["run"]
+
+
+def test_codeact_acas_queues_qualifications_for_the_same_image():
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/codeact-tools-acas.yml").read_text("utf-8")
+    )
+    assert workflow["jobs"]["qualify"]["concurrency"] == {
+        "group": "codeact-tools-acas-${{ inputs.image }}",
+        "queue": "max",
+        "cancel-in-progress": False,
+    }
+
+
 def test_shell_setup_is_isolated_from_shared_and_daily_prerequisites():
     workflow = yaml.safe_load((ROOT / ".github/workflows/verify-live.yml").read_text("utf-8"))
     shared = workflow["jobs"]["acas-images"]

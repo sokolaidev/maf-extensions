@@ -18,6 +18,8 @@ from typing import IO, Any
 
 import image_security_issue as image_issue
 from chrome_repository import MAX_PACKAGE
+from container_release import version
+from container_release_history import History
 from report_workflow_failure import gh, notification_marker
 
 WORKFLOWS = {
@@ -533,6 +535,44 @@ def retire_linked(endpoint: str, tracker: dict, profile: str, issues: list[dict]
             gh(f"{endpoint}/{previous['number']}", "--method", "PATCH", body=retired)
 
 
+def published_plan(
+    values: dict, kind: str, profile: str, latest: dict | None, findings: list[dict]
+) -> tuple[list[dict] | None, list[dict]]:
+    """Keep delayed plans from reporting a superseded digest, including after closure."""
+    plan = values.get("plan.json", {})
+    records = [r for r in plan.get("evidence", []) if r["profile"] == profile]
+    if not records:
+        return findings, []
+    if latest:
+        current = [
+            r
+            for r in records
+            if version(r["version"]) > version(latest["version"])
+            or (
+                latest["delivery"] == "complete" and r["registryDigest"] == latest["registryDigest"]
+            )
+        ]
+        if not current:
+            return None, []
+        records = current
+    selected, images = [], []
+    for r in records:
+        source = [
+            f for f in plan["findings"] if f["profile"] == profile and f["imageId"] == r["imageId"]
+        ]
+        rows = pending(values | {"plan.json": plan | {"findings": source}}, kind)
+        if rows:
+            selected.extend(rows)
+            images.append(
+                {
+                    "registryDigest": r["registryDigest"],
+                    "version": r["version"],
+                    "findings": sorted({row["id"] for row in rows}),
+                }
+            )
+    return selected, images
+
+
 def notify(
     kind: str,
     run: dict,
@@ -592,6 +632,15 @@ def notify(
     if not grouped:
         print("No retained findings require a new maintainer notification.")
         return
+    published = {}
+    if kind in {"go", "platform"} and values.get("plan.json", {}).get("evidence"):
+        snapshot = History().head()
+        if snapshot is None:
+            raise ValueError("No current release catalogue for remediation evidence")
+        published = {
+            profile: snapshot.catalogue["releases"][key]
+            for profile, key in snapshot.catalogue["current"].items()
+        }
     endpoint = f"repos/{repo}/issues"
     for profile, findings in sorted(grouped.items()):
         if not re.fullmatch(r"[a-z0-9-]+", profile):
@@ -607,6 +656,15 @@ def notify(
         )
         issues = [issue for page in pages for issue in page]
         tracker = image_issue.select(issues, profile)
+        related = image_issue.matches(issues, profile)
+        images = []
+        if kind in {"platform", "go"}:
+            selected, images = published_plan(
+                values, kind, profile, published.get(profile), findings
+            )
+            if selected is None:
+                continue
+            findings = selected
         observation = None
         if kind == "scan":
             observation = scan_observation(values[profile], run_id, attempt)
@@ -681,8 +739,9 @@ def notify(
             message,
             signals,
             active=bool(findings),
-            related=image_issue.matches(issues, profile),
+            related=related,
             observation=observation,
+            images=images,
         )
         message = image_issue.notice(tracker, signals, lane=kind)
         if message and tracker is not None:
