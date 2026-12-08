@@ -14,6 +14,7 @@ from agent_framework._compaction import (
     included_token_count,
     project_included_messages,
 )
+from stored_before import remember_transcripts, whole_kept_records
 
 import maf_compaction._composed as composed_module
 import maf_compaction._usersummary as users_module
@@ -318,6 +319,7 @@ async def test_record_merge_replaces_only_the_bounded_prefix_and_replays():
 async def test_harder_rewrite_bounds_the_request_when_merge_cannot_fit_two(legacy):
     client = BoundedClient(650)
     strategy = composed(client, harder_attempts=1)
+    transcripts = remember_transcripts(strategy)
     messages = records()
     stored = deepcopy(messages)
     newer = messages[1:]
@@ -330,7 +332,7 @@ async def test_harder_rewrite_bounds_the_request_when_merge_cannot_fit_two(legac
     restored = composed(client, harder_attempts=1)
     snapshot = json.loads(json.dumps(strategy.session_state()))
     if legacy:
-        entries = snapshot["kept_records"]
+        entries = whole_kept_records(snapshot, transcripts)
         snapshot["kept_records"] = {entry["transcript"]: entry["text"] for entry in entries}
         snapshot["kept_record_counts"] = {
             entry["transcript"]: entry["source_count"] for entry in entries
@@ -541,6 +543,7 @@ async def test_partial_replay_renders_only_saved_prefix_sizes(kind, legacy, monk
     body = "same summary " * 100
     client = BoundedClient(1_000, body)
     strategy = users(client, summary_mode="fold") if kind == "fold" else composed(client)
+    transcripts = {} if kind == "fold" else remember_transcripts(strategy)
     messages = (
         summaries(count=48, body=body)
         if kind == "fold"
@@ -562,7 +565,8 @@ async def test_partial_replay_renders_only_saved_prefix_sizes(kind, legacy, monk
             snapshot.pop("kept_fold_counts", None)
         else:
             snapshot["kept_records"] = {
-                entry["transcript"]: entry["text"] for entry in snapshot["kept_records"]
+                entry["transcript"]: entry["text"]
+                for entry in whole_kept_records(snapshot, transcripts)
             }
     restored = users(client, summary_mode="fold") if kind == "fold" else composed(client)
     restored.restore_session_state(snapshot)

@@ -33,9 +33,10 @@ from maf_compaction._composed import (
     DEFAULT_RECORD_MERGE_PROMPT,
     CompactionBudgetExceeded,
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
-    _has_prefix,
+    _head,
 )
 from maf_compaction._preserve import STANDS_IN_KEY
+from maf_compaction._record_parts import numbered_records
 from maf_compaction._summary_input import fits_summary_input
 from maf_compaction._toolsummary import (
     RECALL_TOOL_NAME,
@@ -760,35 +761,15 @@ async def test_a_batch_merged_behind_an_oversized_record_replays_on_rebuilt_hist
     assert len(summarizer.requests) == asked, "replayed, not asked again"
 
 
-def test_the_kept_transcript_index_answers_as_a_scan_of_every_transcript_would() -> None:
-    """The sorted lookup agrees with checking every retained transcript, on near misses too."""
-    transcripts = [
-        "1. alpha\n2. beta",
-        "1. alpha",
-        "1. alphabet",
-        "1. alp",
-        "1. beta\n2. gamma",
-        "1. b",
-        "1. gamma",
-        "1. \u00e9clair",
-        "",
-    ]
-    heads = [
-        "1. alpha",
-        "1. alph",
-        "1. alphabets",
-        "1. b",
-        "1. gamma",
-        "1. beta",
-        "1. betas",
-        "1. \u00e9",
-        "1. z",
-        "",
-        "2. alpha",
-    ]
-    ordered = sorted(transcripts)
-    for head in heads:
-        assert _has_prefix(ordered, head) == any(t.startswith(head) for t in transcripts), head
+def test_a_run_and_its_first_record_have_the_same_head():
+    """A kept run is looked for only where a record's first line is the run's (#3259)."""
+    bodies = ["alpha", "alpha\n2. beta", "", "\u00e9clair\nmore", "alphabet"]
+    for index, body in enumerate(bodies):
+        first = numbered_records([body])
+        for count in range(1, len(bodies) + 1):
+            run = [body, *bodies[:index], *bodies[index + 1 :]][:count]
+            assert _head(numbered_records(run)) == _head(first), (body, count)
+    assert len({_head(numbered_records([body])) for body in bodies}) == len(bodies) - 1
 
 
 def _extra_output(call_id: str, message_id: str) -> Message:

@@ -34,7 +34,6 @@ import json
 import logging
 import re
 import threading
-from bisect import bisect_left
 from collections import Counter
 from collections.abc import AsyncGenerator, Callable, Collection, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
@@ -119,6 +118,8 @@ from ._record_replay import (
     edits_from_state,
     journal_edit_states,
     journal_state,
+    journal_text,
+    journal_text_positions,
     keeps_state_in_dict,
     replacement_identity,
     replay_match,
@@ -1491,16 +1492,6 @@ def _record_values(bodies: list[str]) -> set[str]:
     return {value for body in bodies for value in _distinctive_tokens(body)}
 
 
-def _has_prefix(ordered: list[str], prefix: str) -> bool:
-    """Return whether any of the sorted ``ordered`` starts with ``prefix``.
-
-    The strings that do sort together, from the first at or after ``prefix``, so that one is
-    the only one to read.
-    """
-    index = bisect_left(ordered, prefix)
-    return index < len(ordered) and ordered[index].startswith(prefix)
-
-
 def _digest(text: str) -> str:
     """Key a decision by a record's text without storing the text in session state."""
     return hashlib.sha256(text.encode()).hexdigest()
@@ -1511,12 +1502,51 @@ _REFUSAL_COUNT: Final[str] = "count"
 _REFUSAL_POLICY: Final[str] = "policy"
 
 
-def _refusal_key(key: tuple[str, int, str]) -> tuple[str, int, str]:
-    """A merge request's key with its transcript as a digest.
+_KEPT_HEAD: Final[str] = "head"
+_KEPT_CHARS: Final[str] = "chars"
+_KEPT_JOURNAL_TEXT: Final[str] = "journal_text"
 
-    A refused merge is only ever compared with a later request, never read back, and the
-    transcript is the whole batch: kept whole, each refusal is stored and loaded with every
-    save of the session.
+
+@dataclass(frozen=True)
+class _Kept:
+    """A kept replacement of a run of records, found again by the digest of its transcript.
+
+    ``head`` and ``chars`` are the transcript's first line, digested, and its length. Both
+    can be told of a run of records from its bodies alone, so a run is rendered and digested
+    only when a kept replacement has its first line, its count and its length.
+    """
+
+    text: RecordText
+    head: str
+    chars: int
+
+    @classmethod
+    def of(cls, text: RecordText, transcript: str) -> _Kept:
+        return cls(text, _head(transcript), len(transcript))
+
+
+def _head(transcript: str) -> str:
+    """The digest of a transcript's first line, which is the first line of its first record.
+
+    Not of the whole first record: where it ends cannot be read back from a transcript stored
+    without it, since a record can hold a line that reads as the next record's number.
+    """
+    return _digest(transcript.partition("\n")[0])
+
+
+def _numbered_chars(lengths: list[int]) -> int:
+    """``len(numbered_records(bodies))`` from the bodies' lengths, without rendering them."""
+    return sum(len(str(number)) + 2 + chars for number, chars in enumerate(lengths, 1)) + max(
+        len(lengths) - 1, 0
+    )
+
+
+def _refusal_key(key: tuple[str, int, str]) -> tuple[str, int, str]:
+    """A record request's key with its transcript as a digest.
+
+    A refused merge or rewrite is only ever compared with a later request, never read back,
+    and the transcript is the whole batch: kept whole, each refusal is stored and loaded with
+    every save of the session.
     """
     transcript, count, policy = key
     return _digest(transcript), count, policy
@@ -1529,21 +1559,24 @@ def _refusal_states(refusals: set[tuple[str, int, str]]) -> list[dict[str, Any]]
     ]
 
 
-def _stored_refusals(entries: list[dict[str, Any] | str]) -> set[tuple[str, int, str]]:
-    """The merge refusals in session state, as they are compared (:func:`_refusal_key`).
+def _stored_refusal(entry: dict[str, Any] | str) -> tuple[str, int, str] | None:
+    """A refusal in session state, as it is compared (:func:`_refusal_key`), or None.
 
     An entry written with its transcript is digested here. One without its source count and
     prompt cannot suppress another request.
     """
-    found: set[tuple[str, int, str]] = set()
-    for entry in entries:
-        if isinstance(entry, str):
-            continue
-        if _REFUSAL_DIGEST in entry:
-            found.add((entry[_REFUSAL_DIGEST], entry[_REFUSAL_COUNT], entry[_REFUSAL_POLICY]))
-        elif "source_count" in entry and "prompt" in entry:
-            found.add(_refusal_key((entry["transcript"], entry["source_count"], entry["prompt"])))
-    return found
+    if isinstance(entry, str):
+        return None
+    if _REFUSAL_DIGEST in entry:
+        return entry[_REFUSAL_DIGEST], entry[_REFUSAL_COUNT], entry[_REFUSAL_POLICY]
+    if "source_count" in entry and "prompt" in entry:
+        return _refusal_key((entry["transcript"], entry["source_count"], entry["prompt"]))
+    return None
+
+
+def _stored_refusals(entries: list[dict[str, Any] | str]) -> set[tuple[str, int, str]]:
+    """The merge refusals in session state (:func:`_stored_refusal`)."""
+    return {key for entry in entries if (key := _stored_refusal(entry)) is not None}
 
 
 #: A Mersenne prime and a fixed base for the polynomial hash a batch sweep combines record
@@ -2037,7 +2070,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # to, whatever that list's size: the records a merge or rewrite replaced, by their
         # transcript and source count, with their replacement text; and the ids of the messages
         # its fallback shed. See ``_keep_decisions``. The user half keeps its fold decisions.
-        self._kept_records: dict[tuple[str, int | None], RecordText] = {}
+        # By the digest of the transcript and the source count (_Kept).
+        self._kept_records: dict[tuple[str, int | None], _Kept] = {}
         # Content caches can be reused only where current reasoning guards permit edits.
         self._reshaped: set[str] = set()
         # Merge events sent since the last summary line, by name and reason code.
@@ -2596,16 +2630,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         refuses.
         """
         self._sync_merge_coverage()
+        journal = self._record_journal()
         return {
             "decisions": self.decision_state().to_dict(),
             "user_turns": self.user_turns.session_state(),
             "merge_coverage": self._merge_coverage.snapshot(),
-            "kept_records": [
-                {"transcript": transcript, "source_count": count, "text": copy(text)}
-                for (transcript, count), text in self._kept_records.items()
-            ],
+            "kept_records": self._kept_states(journal),
             "reshaped_records": sorted(self._reshaped),
-            RECORD_JOURNAL: self._record_journal(),
+            RECORD_JOURNAL: journal,
             "searched_records": [
                 [
                     start,
@@ -2647,14 +2679,71 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             "split_merges": _refusal_states(self._split_merges),
             "refused_rewrites": [
                 {
-                    "transcript": transcript,
-                    "source_count": count,
-                    "prompt": prompt,
+                    _REFUSAL_DIGEST: digest,
+                    _REFUSAL_COUNT: count,
+                    _REFUSAL_POLICY: policy,
                     "attempt": attempt,
                 }
-                for (transcript, count, prompt), attempt in self._refused_rewrites.items()
+                for (digest, count, policy), attempt in self._refused_rewrites.items()
             ],
         }
+
+    def _kept_states(self, journal: dict[str, Any]) -> list[dict[str, Any]]:
+        """The kept replacements for session state, none with its transcript.
+
+        A kept text is nearly always an edit's too, and is then named by where ``journal``
+        holds it, not written a second time.
+        """
+        positions = journal_text_positions(journal)
+        states: list[dict[str, Any]] = []
+        for (digest, count), kept in self._kept_records.items():
+            state: dict[str, Any] = {
+                _REFUSAL_DIGEST: digest,
+                "source_count": count,
+                _KEPT_HEAD: kept.head,
+                _KEPT_CHARS: kept.chars,
+            }
+            position = positions.get(tuple(kept.text) if isinstance(kept.text, list) else kept.text)
+            if position is None:
+                state["text"] = copy(kept.text)
+            else:
+                state[_KEPT_JOURNAL_TEXT] = position
+            states.append(state)
+        return states
+
+    @staticmethod
+    def _stored_kept(data: dict[str, Any]) -> dict[tuple[str, int | None], _Kept]:
+        """The kept replacements in session state, keyed as they are found again.
+
+        One written with its transcript is digested here.
+
+        Raises:
+            ValueError: An entry names a journal text the state does not hold.
+        """
+        kept_records = data["kept_records"]
+        if isinstance(kept_records, dict):
+            counts = data.get("kept_record_counts", {})
+            return {
+                (_digest(transcript), counts.get(transcript)): _Kept.of(text, transcript)
+                for transcript, text in cast(dict[str, str], kept_records).items()
+            }
+        found: dict[tuple[str, int | None], _Kept] = {}
+        for entry in kept_records:
+            if "transcript" in entry:
+                transcript = entry["transcript"]
+                key = (_digest(transcript), entry["source_count"])
+                found[key] = _Kept.of(copy(entry["text"]), transcript)
+                continue
+            if _KEPT_JOURNAL_TEXT not in entry:
+                text = copy(entry["text"])
+            elif RECORD_JOURNAL in data:
+                text = journal_text(data[RECORD_JOURNAL], entry[_KEPT_JOURNAL_TEXT])
+            else:
+                raise ValueError("Compaction kept record names a text of a journal that is absent.")
+            found[(entry[_REFUSAL_DIGEST], entry["source_count"])] = _Kept(
+                text, entry[_KEPT_HEAD], entry[_KEPT_CHARS]
+            )
+        return found
 
     def restore_session_state(self, data: dict[str, Any]) -> None:
         """Replace behavioral state with a snapshot from :meth:`session_state`.
@@ -2668,6 +2757,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if RECORD_JOURNAL in data
             else None
         )
+        kept = self._stored_kept(data)
         if self._carried is not None and data != self.session_state():
             self._carried = None
             log_view_release(ViewReleaseReason.STATE_RESTORED)
@@ -2675,18 +2765,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self.user_turns.restore_session_state(data["user_turns"])
         self._sync_merge_coverage()
         self._merge_coverage.restore(data.get("merge_coverage", {}))
-        kept_records = data["kept_records"]
-        if isinstance(kept_records, dict):
-            counts = data.get("kept_record_counts", {})
-            self._kept_records = {
-                (transcript, counts.get(transcript)): text
-                for transcript, text in cast(dict[str, str], kept_records).items()
-            }
-        else:
-            self._kept_records = {
-                (entry["transcript"], entry["source_count"]): copy(entry["text"])
-                for entry in kept_records
-            }
+        self._kept_records = kept
         self._reshaped = set(data.get("reshaped_records", []))
         if journal is not None:
             self._record_order = journal
@@ -2746,9 +2825,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             {}
             if isinstance(rewrites, dict)
             else {
-                (entry["transcript"], entry["source_count"], entry["prompt"]): entry["attempt"]
+                key: entry["attempt"]
                 for entry in rewrites
-                if "source_count" in entry and "prompt" in entry
+                if (key := _stored_refusal(entry)) is not None
             }
         )
 
@@ -4760,6 +4839,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # replay matches none. Nothing between two of them rewrites a message in place, so
         # the fingerprints, group keys and token counts of one are the next one's too.
         keys = MessageKeyCache()
+        # A record's head, by its body: the same records are read on every round.
+        heads: dict[str, str] = {}
         while self._kept_records:
             groups = consolidatable_record_groups(messages)
             source_counts = {count for _, count in self._kept_records}
@@ -4767,26 +4848,39 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             # Legacy snapshots need a search until their source counts have been learned.
             legacy = range(len(groups), 0, -1) if None in source_counts else counted
             bodies = record_bodies(messages, groups)
-            transcripts = sorted(transcript for transcript, _ in self._kept_records)
+            lengths = [len(body) for body in bodies]
+            shapes = {
+                (kept.head, count, kept.chars) for (_, count), kept in self._kept_records.items()
+            }
+            kept_heads = {head for head, _, _ in shapes}
             found = None
             for start in range(len(groups)):
-                # Every kept transcript opens with its first record, which skips most starts.
-                head = _numbered_records(bodies[start : start + 1])
-                if not _has_prefix(transcripts, head):
+                # Every kept run opens with its first record's first line, which skips most
+                # starts, and has its count and length, which skips most runs from the rest.
+                body = bodies[start]
+                head = heads.get(body)
+                if head is None:
+                    head = heads[body] = _head(_numbered_records([body]))
+                if head not in kept_heads:
                     continue
                 for count in legacy if start == 0 else counted:
                     if not 1 <= count <= len(groups) - start:
                         continue
+                    chars = _numbered_chars(lengths[start : start + count])
+                    if (head, count, chars) not in shapes and (
+                        start or (head, None, chars) not in shapes
+                    ):
+                        continue
                     run = groups[start : start + count]
                     transcript = _transcript(messages, run, bodies=bodies[start : start + count])
-                    key = (transcript, count)
-                    text = self._kept_records.get(key)
-                    if text is None and start == 0:
-                        text = self._kept_records.pop((transcript, None), None)
-                        if text is not None:
-                            self._kept_records[key] = text
-                    if text is not None:
-                        found = (run, text)
+                    key = (_digest(transcript), count)
+                    kept = self._kept_records.get(key)
+                    if kept is None and start == 0:
+                        kept = self._kept_records.pop((key[0], None), None)
+                        if kept is not None:
+                            self._kept_records[key] = kept
+                    if kept is not None:
+                        found = (run, kept.text)
                         break
                 if found is not None:
                     break
@@ -5986,7 +6080,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 continue
             transcript = await off_loop(_numbered_records, bodies)
             request = await off_loop(self._record_request, messages, groups, transcript, policy)
-            key = request.key
+            key = request.refusal
             if self._refused_rewrites.get(key, 0) >= attempt or not await off_loop(
                 self._rewrite_target_fits, bodies, attempt, prompt
             ):
@@ -6298,7 +6392,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             return None
         edit = self._record_edit(messages, groups, text)
         self.tool_results.consolidate_records(messages, groups, text)
-        self._kept_records[(transcript, len(groups))] = text
+        self._kept_records[(_digest(transcript), len(groups))] = _Kept.of(text, transcript)
         if edit is not None and edit not in self._record_order:
             self._record_order.append(edit)
         return edit

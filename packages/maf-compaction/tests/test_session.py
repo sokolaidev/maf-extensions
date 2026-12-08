@@ -57,6 +57,7 @@ from maf_compaction import (
     make_recall_tool,
     make_session_recall_tool,
 )
+from maf_compaction._composed import _Kept
 from maf_compaction._preserve import set_preserved
 from maf_compaction._record_replay import RecordEdit, journal_edit_states
 from maf_compaction._toolsummary import (
@@ -247,8 +248,9 @@ def test_unknown_record_identity_schema_is_rejected_before_restore():
     assert stack.to_dict() == before
 
 
-def test_a_version_10_snapshot_keeps_its_whole_edits_and_transcript_refusals():
-    """Version 11 stores the edits as a journal and a merge refusal as a digest (#3259)."""
+def test_a_version_10_snapshot_keeps_its_whole_edits_and_transcript_keyed_decisions():
+    """Version 11 stores the edits as a journal, and a refusal and a kept record by the digest
+    of the transcript (#3259)."""
     edits = [
         RecordEdit("v2:sources", 2, "merged", [f"summary-{n}"], [], [], ["member"])
         for n in range(3)
@@ -261,13 +263,30 @@ def test_a_version_10_snapshot_keeps_its_whole_edits_and_transcript_refusals():
     strategy._record_order.extend(edits)
     strategy._refused_merges.add(refusal)
     strategy._split_merges.add(refusal)
+    strategy._refused_rewrites[refusal] = 2
+    kept: dict[tuple[str, int | None], _Kept] = {
+        (refusal[0], 2): _Kept.of("merged", transcript),
+        (hashlib.sha256(b"1. another").hexdigest(), 1): _Kept.of("its own text", "1. another"),
+    }
+    strategy._kept_records.update(kept)
     snapshot = round_trip(stack.to_dict())
+    assert [
+        set(entry) - {"digest", "source_count", "head", "chars"}
+        for entry in (snapshot["strategy"]["kept_records"])
+    ] == [{"journal_text"}, {"text"}]
     older = deepcopy(snapshot) | {"version": 10}
     stored = older["strategy"]
     stored["record_edits"] = journal_edit_states(stored.pop("record_journal"))
     assert [entry["text"] for entry in stored["record_edits"]] == ["merged"] * 3
     stored["refused_merges"] = stored["split_merges"] = [
         {"transcript": transcript, "source_count": 2, "prompt": "policy"}
+    ]
+    stored["refused_rewrites"] = [
+        {"transcript": transcript, "source_count": 2, "prompt": "policy", "attempt": 2}
+    ]
+    stored["kept_records"] = [
+        {"transcript": transcript, "source_count": 2, "text": "merged"},
+        {"transcript": "1. another", "source_count": 1, "text": "its own text"},
     ]
 
     restored = build_stack()
@@ -277,7 +296,10 @@ def test_a_version_10_snapshot_keeps_its_whole_edits_and_transcript_refusals():
     assert isinstance(strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy)
     assert strategy._record_order == edits
     assert strategy._split_merges == strategy._refused_merges == {refusal}
+    assert strategy._refused_rewrites == {refusal: 2}
+    assert strategy._kept_records == kept
     assert round_trip(restored.to_dict()) == snapshot
+    assert transcript not in json.dumps(snapshot)
     assert snapshot["version"] == 11 and snapshot["strategy"]["record_journal"]["texts"] == [
         "merged"
     ]

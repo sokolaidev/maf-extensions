@@ -192,6 +192,23 @@ def journal_edit_states(journal: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+def journal_text_positions(journal: dict[str, Any]) -> dict[str | tuple[str, ...], int]:
+    """Where each text of a journal :func:`journal_state` wrote is, by the text."""
+    return {
+        tuple(cast("list[str]", text)) if isinstance(text, list) else text: position
+        for position, text in enumerate(journal[JOURNAL_TEXTS])
+    }
+
+
+def journal_text(journal: dict[str, Any], position: object) -> RecordText:
+    """The text a journal holds at ``position``, the caller's own.
+
+    Raises:
+        ValueError: The texts are not texts, or the journal holds none at ``position``.
+    """
+    return copy(_journal_entry(_journal_table(journal, JOURNAL_TEXTS, text=True), position))
+
+
 def with_whole_edits(state: dict[str, Any]) -> dict[str, Any]:
     """``state`` with its journal as the edits themselves, as a digest of the decisions reads it.
 

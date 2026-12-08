@@ -7,13 +7,16 @@ and read again with the session.
 
 from __future__ import annotations
 
+import copy
 import json
 from itertools import pairwise
 
 import pytest
-from test_record_budget import _strategy, _Summarizer
+from stored_before import remember_transcripts, whole_kept_records
+from test_record_budget import _history, _sent, _strategy, _Summarizer
 
-from maf_compaction._composed import _view_decisions
+from maf_compaction._composed import _numbered_chars, _view_decisions
+from maf_compaction._record_parts import numbered_records
 from maf_compaction._record_replay import RecordEdit, edit_state, journal_edit_states
 from maf_compaction._saved_view import _layout_digest
 from maf_compaction._view_digest import json_digest
@@ -155,6 +158,61 @@ def test_a_journal_whose_tables_hold_something_else_is_refused_and_changes_nothi
     state["shed_ids"] = ["msg_00009"]
 
     with pytest.raises(ValueError, match=f"record journal holds {table}"):
+        strategy.restore_session_state(state)
+
+    assert strategy.session_state() == before
+
+
+@pytest.mark.parametrize("bodies", [[], [""], ["one"], ["a\nb", "", "c" * 40] * 5])
+def test_the_length_of_a_transcript_is_told_from_its_bodies(bodies: list[str]) -> None:
+    assert _numbered_chars([len(body) for body in bodies]) == len(numbered_records(bodies))
+
+
+@pytest.mark.anyio
+async def test_a_kept_record_is_stored_without_its_transcript_and_put_back_by_it() -> None:
+    """A kept replacement is found again by the digest of its transcript (#3259)."""
+    strategy = _strategy(_Summarizer(), budget=100_000, share=0.001, cap=None)
+    transcripts = remember_transcripts(strategy)
+    handed = _history(4)
+    messages = copy.deepcopy(handed)
+    assert await strategy._merge_batches(messages, None, 0.001)
+    state = json.loads(json.dumps(strategy.session_state()))
+    kept = state["kept_records"]
+    assert kept and len(transcripts) == len(kept)
+    assert all(
+        set(entry) == {"digest", "source_count", "head", "chars", "journal_text"} for entry in kept
+    )
+    assert all(body not in json.dumps(kept) for body in transcripts.values())
+
+    stored_whole = copy.deepcopy(state)
+    stored_whole["kept_records"] = whole_kept_records(stored_whole, transcripts)
+    assert all("transcript" in entry for entry in stored_whole["kept_records"])
+    cold = _strategy(_Summarizer(), budget=100_000, share=0.001, cap=None)
+    cold.restore_session_state(stored_whole)
+    assert cold.session_state() == state
+
+    cold._record_order.clear()
+    stored = copy.deepcopy(handed)
+    assert cold._keep_records(stored)
+    assert _sent(stored) == _sent(messages)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("position", [-1, 9, True, None])
+async def test_a_kept_record_that_names_a_text_the_journal_lacks_is_refused(
+    position: object,
+) -> None:
+    strategy = _strategy(_Summarizer(), budget=100_000, share=0.001, cap=None)
+    assert await strategy._merge_batches(_history(4), None, 0.001)
+    before = json.loads(json.dumps(strategy.session_state()))
+    state = json.loads(json.dumps(before))
+    state["kept_records"][0]["journal_text"] = position
+    state["shed_ids"] = ["msg_00009"]
+
+    with pytest.raises(ValueError, match="record journal names an entry"):
+        strategy.restore_session_state(state)
+    state.pop("record_journal")
+    with pytest.raises(ValueError, match="journal that is absent"):
         strategy.restore_session_state(state)
 
     assert strategy.session_state() == before
