@@ -139,6 +139,27 @@ def journal_state(states: Iterable[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _strings(value: object) -> bool:
+    return isinstance(value, list) and all(
+        isinstance(item, str) for item in cast("list[object]", value)
+    )
+
+
+def _journal_table(journal: dict[str, Any], name: str, *, text: bool) -> list[Any]:
+    """A journal table, refused unless it is a list of texts or of member lists.
+
+    A string indexes as a list does, and would hand one character back as a replacement; a
+    null among the texts would turn the edit that names it into a reshape.
+    """
+    table = journal[name]
+    if not isinstance(table, list) or not all(
+        _strings(entry) or (text and isinstance(entry, str))
+        for entry in cast("list[object]", table)
+    ):
+        raise ValueError(f"Compaction record journal holds {name} that are not {name}.")
+    return cast("list[Any]", table)
+
+
 def _journal_entry(table: list[Any], position: object) -> Any:
     """What a journal edit names in ``table``; a position the table does not hold is refused.
 
@@ -154,9 +175,11 @@ def journal_edit_states(journal: dict[str, Any]) -> list[dict[str, Any]]:
     """The edit states :func:`journal_state` was given, each with its text and members again.
 
     Raises:
-        ValueError: An edit names a text or a member list the journal does not hold.
+        ValueError: A table holds something other than texts or member lists, or an edit
+            names an entry its table does not hold.
     """
-    texts, members = journal[JOURNAL_TEXTS], journal[JOURNAL_MEMBERS]
+    texts = _journal_table(journal, JOURNAL_TEXTS, text=True)
+    members = _journal_table(journal, JOURNAL_MEMBERS, text=False)
     return [
         {
             **entry,

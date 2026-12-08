@@ -130,6 +130,36 @@ def test_a_journal_that_names_an_entry_it_lacks_is_refused_and_changes_nothing(
     assert strategy.session_state() == before
 
 
+@pytest.mark.parametrize(
+    ("table", "held"),
+    [
+        ("texts", "a record"),
+        ("texts", [None, "a record"]),
+        ("texts", [7, "a record"]),
+        ("texts", [["a part", 7], "a record"]),
+        ("texts", {"0": "a record"}),
+        ("members", "ab"),
+        ("members", ["member-a"]),
+        ("members", [["member-a", None]]),
+        ("members", [None]),
+    ],
+)
+def test_a_journal_whose_tables_hold_something_else_is_refused_and_changes_nothing(
+    table: str, held: object
+) -> None:
+    strategy = _strategy(_Summarizer(), budget=100_000)
+    strategy._record_order.extend(_put_back(2, "a record"))
+    before = json.loads(json.dumps(strategy.session_state()))
+    state = json.loads(json.dumps(before))
+    state["record_journal"][table] = held
+    state["shed_ids"] = ["msg_00009"]
+
+    with pytest.raises(ValueError, match=f"record journal holds {table}"):
+        strategy.restore_session_state(state)
+
+    assert strategy.session_state() == before
+
+
 def test_a_view_bound_to_whole_edits_is_bound_to_the_same_edits_journaled() -> None:
     """A stored view is bound to a digest of the decisions; the journal must not move it."""
     strategy = _strategy(_Summarizer(), budget=100_000)
