@@ -317,11 +317,10 @@ def keeps_state_in_dict(kind: type) -> bool:
 class ReplayWindows:
     """What matching an edit reads off one unchanged history, kept between a replay's edits.
 
-    A replay looks for every stored edit among the windows of record groups, and a long
-    conversation holds hundreds of edits that match none. Each of them used to fingerprint
-    every window again and, for a window holding a note, split the combined notes again, so
-    a replay cost edits times messages. The windows are fingerprinted here once for each
-    group list (``kind``) and window width, and an edit is then looked up by its key.
+    Valid only while the history it was read from stays as it was: its owner replaces it with
+    any change to the list. ``current`` and ``legacy`` give, for a group list (``kind``) and a
+    window width, the start of every window by its source key, so an edit is looked up by its
+    key.
     """
 
     current: dict[tuple[object, int], dict[str, list[int]]] = field(
