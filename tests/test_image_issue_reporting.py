@@ -299,7 +299,7 @@ class TestImageIssueReporting(unittest.TestCase):
                     self.assertEqual(api.items[0], historical)
                     self.assertEqual(api.items[1]["state"], "open")
                     self.assertEqual(set(shared.lanes(api.items[1])), {kind})
-                    self.assertIn("Earlier report: #1", api.items[1]["body"])
+                    self.assertNotIn("Earlier report: #1", api.items[1]["body"])
                     self.assertEqual(api.comments, [])
                     self.assertEqual(len(api.writes), 1)
 
@@ -495,7 +495,7 @@ class TestImageIssueReporting(unittest.TestCase):
         self.assertEqual(api.items[2]["state"], "open")
         self.assertEqual(api.comments, [])
 
-    def test_closed_legacy_reports_are_linked_without_inheriting_old_lanes(self):
+    def test_closed_legacy_reports_are_omitted_without_inheriting_old_lanes(self):
         state = {
             "resolved": False,
             "reasons": {"vulnerabilities": {"findings": [FINDING, FINDING | {"id": "CVE-other"}]}},
@@ -518,8 +518,8 @@ class TestImageIssueReporting(unittest.TestCase):
         self.assertEqual(adopted["state"], "open")
         self.assertNotIn("<!-- image-release-state", adopted["body"])
         self.assertEqual(set(shared.lanes(adopted)), {"platform"})
-        self.assertIn("Earlier report: #9", adopted["body"])
-        self.assertIn("Earlier report: #10", adopted["body"])
+        self.assertNotIn("Earlier report: #9", adopted["body"])
+        self.assertNotIn("Earlier report: #10", adopted["body"])
 
     def test_release_reconciliation_creates_successor_without_editing_closed_report(self):
         packages = [
@@ -545,7 +545,7 @@ class TestImageIssueReporting(unittest.TestCase):
         self.assertEqual(len(api.items), 2)
         self.assertEqual(api.items[1]["state"], "open")
         self.assertIn("Clarified reason", api.items[1]["body"])
-        self.assertIn("Earlier report: #1", api.items[1]["body"])
+        self.assertNotIn("Earlier report: #1", api.items[1]["body"])
         self.assertEqual(api.comments, [])
 
     def test_stale_scan_cannot_replace_newer_findings_or_recovery(self):

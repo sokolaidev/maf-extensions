@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -568,7 +569,7 @@ def commit(root, changes):
     for name, content in changes.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content)
+        path.write_text(content, encoding="utf-8")
     tracker.git(root, "add", ".")
     tracker.git(
         root, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "test"
@@ -1082,6 +1083,9 @@ def test_published_workflow_fails_before_writing_on_unverified_evidence(
     assert client.calls == before
 
 
+CHANGED_INPUTS = tracker.changed_inputs
+
+
 @pytest.fixture
 def reporter(monkeypatch):
     client = Issues()
@@ -1187,7 +1191,7 @@ def test_release_migrates_to_existing_remediation_issue_without_losing_blocker(r
     assert legacy_release["number"] == 1
     shared = client.items[1]
     assert "Awaiting upstream fix" in shared["body"]
-    assert "Earlier report: #1" in shared["body"]
+    assert "Earlier report: #1" not in shared["body"]
     assert tracker.STATE.search(shared["body"])
     current["record"] = replacement()
     tracker.main()
@@ -1208,7 +1212,7 @@ def test_reporter_creates_one_successor_for_current_findings_after_manual_closur
     assert len(client.items) == len(client.calls) == 2
     assert client.items[0]["state"] == "closed"
     assert client.items[1]["state"] == "open"
-    assert "Earlier report: #1" in client.items[1]["body"]
+    assert "Earlier report: #1" not in client.items[1]["body"]
     assert not client.comments
 
 
@@ -1273,10 +1277,150 @@ def test_recurrence_creates_successor_after_verified_recovery(reporter, extra_co
     assert len(client.items) == 2
     assert client.items[0] == historical
     assert client.items[1]["state"] == "open"
-    assert "Earlier report: #1" in client.items[1]["body"]
+    assert "Earlier report: #1" not in client.items[1]["body"]
     assert len(client.calls) == 4
     assert client.calls[-1][1] == "POST"
     assert not client.comments
+
+
+def test_issue_tracks_only_image_inputs_and_the_commit_that_changed_them(
+    reporter, monkeypatch, tmp_path
+):
+    client, current = reporter
+    current["observed"] = None
+    recipe = "images/graphviz-sandbox/Dockerfile"
+    request = "images/release-requests/bicep/0.2.11.json"
+
+    def real_git(root, *args):
+        return subprocess.check_output(["git", *args], cwd=root).decode("utf-8")
+
+    monkeypatch.setattr(tracker, "ROOT", tmp_path)
+    monkeypatch.setattr(tracker, "git", real_git)
+    monkeypatch.setattr(tracker, "changed_inputs", CHANGED_INPUTS)
+    tracker.git(tmp_path, "init")
+    base = commit(tmp_path, {recipe: "FROM base\\n"})
+    current["record"]["sourceCommit"] = base
+    commit(tmp_path, {request: "{}"})
+    tracker.main()
+    assert "changedInputs" not in client.items[0]["body"]
+    change = commit(tmp_path, {recipe: "FROM newer\\n"})
+    commit(tmp_path, {request: "{ }"})
+    tracker.main()
+    body = client.items[0]["body"]
+    assert request not in body
+    match = tracker.STATE.search(body)
+    assert match is not None
+    state = json.loads(match[1])
+    assert state["changedInputs"] == {"commit": change, "paths": [recipe]}
+    assert not client.comments
+
+
+def test_reported_inputs_follow_published_profile_route_and_dependencies():
+    request = "images/release-requests/antivirus/0.2.4.json"
+    for profile in tracker.PROFILES:
+        inputs = tracker.reported_inputs(profile, "source")
+        assert inputs and request not in inputs
+        assert all((ROOT / path).exists() for path in inputs)
+    assert tracker.reported_inputs("antivirus", None) == {"images/antivirus-sandbox/Dockerfile"}
+    tofu = tracker.reported_inputs("opentofu-random", None)
+    assert "images/terraform-sandbox/dependencies.opentofu.json" in tofu
+    assert "images/terraform-sandbox/dependencies.terraform.json" not in tofu
+    assert "images/wolfi-python/Dockerfile" in tofu
+    assert "images/terraform-sandbox/build_terraform.py" not in tofu
+    assert "images/document-export/render.py" in tracker.reported_inputs("document-export", None)
+    assert "images/shell-sandbox/runner.py" not in tracker.reported_inputs("codeact-tools", None)
+    upstream = tracker.reported_inputs("bicep-avm", "upstream")
+    assert "images/bicep-sandbox/Dockerfile" in upstream
+    assert "images/bicep-sandbox/source.Dockerfile" not in upstream
+    assert "images/bicep-sandbox/prepared.Dockerfile" in upstream
+
+
+def test_hyperlight_wheels_and_lock_changes_are_attributed_to_the_image(tmp_path, monkeypatch):
+    import image_profile_inputs
+
+    def export(root, destination, *, frozen):
+        assert frozen and (root / "packages/maf-sandbox/pyproject.toml").is_file()
+        destination.write_text(json.loads((root / "uv.lock").read_text())["runtime"])
+
+    monkeypatch.setattr(image_profile_inputs, "export_requirements", export)
+    tracker.git(tmp_path, "init")
+    profile = "hyperlight-aks-probe"
+    inputs = tracker.reported_inputs(profile, None)
+
+    def lock(runtime, dev):
+        return json.dumps({"runtime": runtime, "dev": dev})
+
+    base = commit(
+        tmp_path,
+        {
+            "uv.lock": lock("one", "one"),
+            "pyproject.toml": "",
+            "packages/maf-sandbox/pyproject.toml": "",
+        },
+    )
+    unchanged = commit(tmp_path, {"uv.lock": lock("one", "two")})
+    assert tracker.changed_inputs(tmp_path, base, unchanged, profile, inputs) == []
+    change = commit(tmp_path, {"uv.lock": lock("two", "two")})
+    head = commit(tmp_path, {"uv.lock": lock("two", "three")})
+    changed = tracker.changed_inputs(tmp_path, base, head, profile, inputs)
+    assert changed == ["uv.lock"]
+    assert tracker.input_revision(tmp_path, base, head, profile, changed) == change
+    wheel_files = [
+        "packages/maf-sandbox/src/maf_sandbox/router.py",
+        "packages/maf-sandbox-hyperlight/src/maf_sandbox_hyperlight/_pod_supervisor.py",
+        "packages/maf-sandbox-codeact/src/maf_sandbox_codeact/data.json",
+        "packages/maf-sandbox-codeact/README.md",
+        "packages/maf-sandbox-hyperlight/LICENSE",
+        "packages/maf-sandbox/pyproject.toml",
+    ]
+    wheel_commit = commit(
+        tmp_path,
+        dict.fromkeys(
+            wheel_files
+            + [
+                "packages/maf-sandbox/tests/test_unused.py",
+                "packages/maf-cachebench/src/maf_cachebench/unused.py",
+            ],
+            "new",
+        ),
+    )
+    changed = tracker.changed_inputs(tmp_path, base, wheel_commit, profile, inputs)
+    assert changed == sorted([*wheel_files, "uv.lock"])
+    assert tracker.input_revision(tmp_path, base, wheel_commit, profile, changed) == wheel_commit
+
+
+@pytest.mark.skipif(shutil.which("uv") is None, reason="uv is required for the frozen image export")
+def test_hyperlight_frozen_export_ignores_dev_hash_but_tracks_runtime_hash(tmp_path):
+    tracker.git(tmp_path, "init")
+    lock = (ROOT / "uv.lock").read_text(encoding="utf-8")
+    manifests = {
+        path.relative_to(ROOT).as_posix(): path.read_text(encoding="utf-8")
+        for path in [ROOT / "pyproject.toml", *ROOT.glob("packages/*/pyproject.toml")]
+    }
+    base = commit(tmp_path, {**manifests, "uv.lock": lock})
+
+    def replace_hash(content, package):
+        marker = f'[[package]]\nname = "{package}"'
+        before, section = content.split(marker, 1)
+        package_body, after = section.split("[[package]]", 1)
+        updated, count = re.subn(
+            r'hash = "sha256:[0-9a-f]{64}"',
+            'hash = "sha256:' + "f" * 64 + '"',
+            package_body,
+            count=1,
+        )
+        assert count == 1
+        return before + marker + updated + "[[package]]" + after
+
+    dev = replace_hash(lock, "iniconfig")
+    dev_commit = commit(tmp_path, {"uv.lock": dev})
+    runtime_commit = commit(tmp_path, {"uv.lock": replace_hash(dev, "agent-framework-core")})
+    assert tracker.locked_requirements(tmp_path, base) == tracker.locked_requirements(
+        tmp_path, dev_commit
+    )
+    assert tracker.locked_requirements(tmp_path, base) != tracker.locked_requirements(
+        tmp_path, runtime_commit
+    )
 
 
 def test_unchanged_newer_observation_prevents_delayed_intermediate_scan(reporter):
@@ -1356,11 +1500,13 @@ def test_source_commit_uses_literal_changed_filenames(reporter, monkeypatch, tmp
         revisions.append(revision)
         parent = ["-p", revision]
     git(tmp_path, "update-ref", "HEAD", revisions[-1])
+    current["record"]["sourceCommit"] = revisions[0]
     path = f"images/graphviz-sandbox/{filename}"
     assert git(tmp_path, "diff", "--name-only", "-z", revisions[0], revisions[-1]) == path + "\0"
     monkeypatch.setattr(tracker, "ROOT", tmp_path)
     monkeypatch.setattr(tracker, "git", git)
-    monkeypatch.setattr(tracker, "changed_inputs", lambda *_: [path])
+    monkeypatch.setattr(tracker, "reported_inputs", lambda *_: {path})
+    monkeypatch.setattr(tracker, "changed_inputs", CHANGED_INPUTS)
     tracker.main()
     match = tracker.STATE.search(client.items[0]["body"])
     assert match is not None

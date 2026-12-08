@@ -109,7 +109,7 @@ def test_legacy_dismissal_is_preserved_on_migration():
     assert "Old findings" in updated["body"]
 
 
-def test_migration_retains_notes_and_links_before_retiring_duplicates():
+def test_migration_retains_notes_before_retiring_duplicates():
     original = tracker("<!-- image-remediation-attention:antivirus -->\nUpstream blocker notes")
     duplicate = tracker(
         "<!-- image-release-needed:antivirus -->\nSigned release evidence", number=9
@@ -125,11 +125,25 @@ def test_migration_retains_notes_and_links_before_retiring_duplicates():
         related=[duplicate, original],
     )
     assert payload is not None and "state" not in payload
-    assert "Upstream blocker notes" in payload["body"] and "Earlier report: #9" in payload["body"]
+    assert (
+        "Upstream blocker notes" in payload["body"] and "Earlier report: #9" not in payload["body"]
+    )
     retired = issues.retirement(duplicate, original, "antivirus")
     assert retired is not None and retired["state"] == "closed"
     assert "Signed release evidence" in retired["body"] and "#7" in retired["body"]
     assert "does not establish security recovery" in retired["body"]
+
+
+def test_refresh_removes_generated_history_and_preserves_maintainer_references():
+    historical = "Earlier report: #9 (retained evidence and maintainer discussion)."
+    note = "Maintainer note: see #9 for the upstream discussion."
+    original = observe(None, {"finding:CVE-test"})
+    original["body"] = original["body"] + "\n\n" + historical + "\n\n" + note
+    refreshed = observe(original, {"finding:CVE-test"})
+    assert historical not in refreshed["body"]
+    assert note in refreshed["body"]
+    assert issues.lanes(refreshed) == issues.lanes(original)
+    assert observe(refreshed, {"finding:CVE-test"}) == refreshed
 
 
 def test_open_legacy_tracker_wins_over_closed_canonical_tracker():

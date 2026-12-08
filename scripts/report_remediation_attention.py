@@ -522,13 +522,14 @@ def publication_context(publication: dict, profile: str, repo: str) -> str:
     return f"{context}\n\npublication.json: {cell(json.dumps(delivery, sort_keys=True))}"
 
 
-def retire_linked(endpoint: str, tracker: dict, profile: str, issues: list[dict]) -> None:
-    """Retry consolidation only after the saved canonical body links the earlier report."""
+def retire_recorded(endpoint: str, tracker: dict, profile: str, issues: list[dict]) -> None:
+    """Retry only duplicate closures already recorded on the canonical issue."""
+    body = tracker.get("body") or ""
+    recorded = set(image_issue.RETIREMENT.findall(body)) | set(
+        image_issue.EARLIER_REPORT.findall(body)
+    )
     for previous in image_issue.matches(issues, profile):
-        reference = (
-            f"Earlier report: #{previous['number']} (retained evidence and maintainer discussion)."
-        )
-        if reference not in (tracker.get("body") or ""):
+        if str(previous["number"]) not in recorded:
             continue
         retired = image_issue.retirement(previous, tracker, profile)
         if retired:
@@ -681,7 +682,7 @@ def notify(
             )
             if previous is not None and observation <= previous:
                 if tracker is not None:
-                    retire_linked(endpoint, tracker, profile, issues)
+                    retire_recorded(endpoint, tracker, profile, issues)
                 continue
         if not findings and (tracker is None or kind not in image_issue.lanes(tracker)):
             continue
@@ -757,7 +758,7 @@ def notify(
             else:
                 gh(f"{endpoint}/{tracker['number']}", "--method", "PATCH", body=payload)
         if tracker is not None:
-            retire_linked(endpoint, tracker | (payload or {}), profile, issues)
+            retire_recorded(endpoint, tracker | (payload or {}), profile, issues)
 
 
 def main() -> None:

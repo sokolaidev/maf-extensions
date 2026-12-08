@@ -25,6 +25,7 @@ from container_release import (
 )
 from container_release_assets import Evidence, image_tag
 from container_release_history import GitHub, History, decode, encode, sha256
+from image_profile_inputs import locked_requirements, reported_inputs
 from image_scan_policy import BICEP_ROUTES, evidence_route
 from image_security_evidence import verify_inventory
 from report_stuck_releases import as_code
@@ -138,13 +139,34 @@ def git(root: Path, *args: str) -> str:
     return subprocess.check_output(["git", *args], cwd=root).decode("utf-8")
 
 
-def changed_inputs(root: Path, base: str, head: str, profile: str) -> list[str]:
+def changed_inputs(
+    root: Path, base: str, head: str, profile: str, report_paths: set[str] | None = None
+) -> list[str]:
     """Compare build inputs; publishing and reporting scripts do not change image payloads."""
     for revision in (base, head):
         if not re.fullmatch(r"[0-9a-f]{40}", revision):
             raise ValueError("Invalid comparison commit")
-    output = git(root, "diff", "--name-only", "--no-renames", "-z", base, head, "--")
+    if report_paths is not None and not report_paths:
+        return []
+    output = git(
+        root,
+        "--literal-pathspecs",
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        base,
+        head,
+        "--",
+        *sorted(report_paths or ()),
+    )
     paths = [path for path in output.split("\0") if path]
+    if report_paths is not None:
+        if "uv.lock" in paths and locked_requirements(root, base) == locked_requirements(
+            root, head
+        ):
+            paths.remove("uv.lock")
+        return sorted(paths)
     try:
         ignored = metadata_only(root, base, head, paths)
     except (
@@ -190,6 +212,21 @@ def changed_inputs(root: Path, base: str, head: str, profile: str) -> list[str]:
         if profile in changed_profiles(root, base, head, path):
             result.append(path)
     return sorted(result)
+
+
+def input_revision(root: Path, base: str, head: str, profile: str, paths: list[str]) -> str:
+    """Attribute a shared lockfile to the last commit that changed the image's export."""
+    if not paths:
+        return head
+    args = ("--literal-pathspecs", "log")
+    if "uv.lock" not in paths:
+        return git(root, *args, "-1", "--format=%H", head, "--", *paths).strip()
+    commits = git(root, *args, "--first-parent", "--format=%H", f"{base}..{head}", "--", *paths)
+    for commit in commits.splitlines():
+        parent = git(root, "rev-parse", f"{commit}^1").strip()
+        if changed_inputs(root, parent, commit, profile, set(paths)):
+            return commit
+    raise ValueError("No commit accounts for the changed image inputs")
 
 
 def components(sbom: dict[str, Any], image_id: str) -> list[list[str]]:
@@ -616,6 +653,7 @@ def resolved_state(state: dict[str, Any]) -> dict[str, Any]:
             else "Resolved by the completed, verified replacement release"
         )
     }
+    result.pop("changedInputs", None)
     result.pop("candidateEvidence", None)
     result.pop("candidateFindings", None)
     return result
@@ -639,7 +677,7 @@ def body(profile: str, state: dict[str, Any]) -> str:
             )
     if source := state.get("changedInputs"):
         details.append(
-            f"Build inputs changed at {as_code(source['commit'])}: "
+            f"Image build inputs changed at {as_code(source['commit'])}: "
             + ", ".join(as_code(p) for p in source["paths"])
             + ". These differences alone do not require replacement."
         )
@@ -953,17 +991,12 @@ def main() -> None:
                     previous = None
             record = snapshot.catalogue["releases"][name]
             released = baseline(client, record, root / profile)
-            changed = changed_inputs(ROOT, record["sourceCommit"], source, profile)
+            inputs = reported_inputs(profile, released.get("bicepRoute"))
+            changed = changed_inputs(ROOT, record["sourceCommit"], source, profile, inputs)
             candidate = observed.get(profile)
             if candidate and changed_inputs(ROOT, candidate["source"], source, profile):
                 candidate = None
-            required_source = (
-                git(
-                    ROOT, "--literal-pathspecs", "log", "-1", "--format=%H", source, "--", *changed
-                ).strip()
-                if changed
-                else source
-            )
+            required_source = input_revision(ROOT, record["sourceCommit"], source, profile, changed)
             state = desired(
                 record,
                 released,

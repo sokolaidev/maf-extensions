@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from build_wolfi_python import PYTHON_PROFILES
+from hyperlight_image_inputs import WHEELS
 from image_dependency_selection import affected_dependencies
 
 PROFILES = (
@@ -162,11 +163,12 @@ SCRIPT_INPUTS = {
     "scripts/bicep_docker_sbx_qualification.py": ("bicep-docker-sbx",),
     ".github/actions/setup-sbx/action.yml": ("bicep-docker-sbx",),
     "scripts/build_hyperlight_aks_image.py": ("hyperlight-aks-probe",),
+    "scripts/hyperlight_image_inputs.py": ("hyperlight-aks-probe",),
     "scripts/hyperlight_image_smoke.py": ("hyperlight-aks-probe",),
     "scripts/check_hyperlight_image_compatibility.py": ("hyperlight-aks-probe",),
     "samples/experimental/hyperlight-aks/probe.py": ("hyperlight-aks-probe",),
 }
-WHEEL_PACKAGES = {"maf-sandbox", "maf-sandbox-codeact", "maf-sandbox-hyperlight"}
+WHEEL_PACKAGES = set(WHEELS)
 SHARED_INPUTS = {
     ".github/dependabot.yml",
     "uv.lock",
