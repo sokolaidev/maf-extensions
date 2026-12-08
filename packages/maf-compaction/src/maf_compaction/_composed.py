@@ -3424,8 +3424,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         per-call passes record it and the next turn matches it.
         """
         with self._timed_stored_pass():
-            async with handed_form(messages):
-                with self._stage(PassStage.HANDED):
+            with self._stage(PassStage.HANDED):
+                async with handed_form(messages):
                     handed = await off_loop(Handed.take, messages)
             if bound is None:
                 with self._stage(PassStage.DECISIONS):

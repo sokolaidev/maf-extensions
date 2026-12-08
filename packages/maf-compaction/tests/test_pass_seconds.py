@@ -5,10 +5,11 @@ from __future__ import annotations
 import copy
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable, Sequence
+from contextlib import asynccontextmanager
 
 import pytest
-from agent_framework import AgentSession, create_harness_agent
+from agent_framework import AgentSession, Message, create_harness_agent
 from test_call_carryover import (
     _HARNESS_CALLS,
     _budget,
@@ -97,9 +98,13 @@ def test_a_stage_too_short_to_measure_is_left_out() -> None:
 def test_a_stage_that_fails_keeps_its_time() -> None:
     clock = _Clock()
     seconds = PassSeconds(clock)
-    with pytest.raises(RuntimeError), seconds.stage(PassStage.RECORDS):
+
+    def fail() -> None:
         clock.now = 5.0
         raise RuntimeError
+
+    with pytest.raises(RuntimeError), seconds.stage(PassStage.RECORDS):
+        fail()
 
     assert seconds.summary() == "total=5.0 records=5.0"
 
@@ -165,6 +170,28 @@ async def test_a_stored_pass_logs_its_stages_on_one_line(
     stages = _timed(line)
     assert {PassStage.HANDED, PassStage.DECISIONS, PassStage.REPLAY} <= set(stages)
     assert not _lines(caplog, _PASS)
+
+
+async def test_a_stored_pass_counts_noting_the_handed_form_as_handed(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _Clock()
+
+    @asynccontextmanager
+    async def noting(messages: Sequence[Message]) -> AsyncGenerator[None]:
+        clock.now += 2.0
+        yield
+        clock.now += 3.0
+
+    monkeypatch.setattr(_composed, "PassSeconds", lambda: PassSeconds(clock))
+    monkeypatch.setattr(_composed, "handed_form", noting)
+    strategy = _strategy(_Summarizer(), budget=100_000)
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await strategy.compact_stored(_history(2))
+
+    (line,) = _lines(caplog, _STORED_PASS)
+    assert _timed(line) == {"total": 5.0, PassStage.HANDED: 5.0}
 
 
 async def test_a_stored_pass_with_no_stored_view_logs_its_stages_too(
