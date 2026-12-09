@@ -103,14 +103,16 @@ class Provider:
                     self.wfile.write(payload)
                 except Exception as exc:
                     provider.errors.append(type(exc).__name__)
-                    provider.error_codes.append({
-                        "Missing operator resume": "retry-before-operator-resume",
-                        "Operator resume prompt changed": "resume-prompt-changed",
-                        "Resume reached another turn": "resume-turn-mismatch",
-                        "Model reused a tool-call identity": "reused-tool-call",
-                        "Retry changed the interrupted source": "retry-source-changed",
-                        "Parallel Bicep calls exceed the recovery budget": "parallel-bicep-calls",
-                    }.get(str(exc), "other"))
+                    provider.error_codes.append(
+                        {
+                            "Missing operator resume": "retry-before-operator-resume",
+                            "Operator resume prompt changed": "resume-prompt-changed",
+                            "Resume reached another turn": "resume-turn-mismatch",
+                            "Model reused a tool-call identity": "reused-tool-call",
+                            "Retry changed the interrupted source": "retry-source-changed",
+                            "Parallel Bicep calls exceed the recovery budget": "parallel-bicep-calls",
+                        }.get(str(exc), "other")
+                    )
                     self.send_error(502, "Sample provider failed; no acceptance recorded")
 
             def log_message(self, format: str, *args: Any) -> None:

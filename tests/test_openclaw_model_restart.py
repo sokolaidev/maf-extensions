@@ -663,13 +663,18 @@ def test_resume_checks_exact_text_without_rewriting_provider_messages(shape: str
     assert "PRIVATE_SENTINEL" not in json.dumps(recovery.resume_check)
 
 
-@pytest.mark.parametrize("reason,code", [
-    ("Missing operator resume", "retry-before-operator-resume"),
-    ("Operator resume prompt changed", "resume-prompt-changed"),
-    ("PRIVATE_SENTINEL", "other"),
-])
+@pytest.mark.parametrize(
+    "reason,code",
+    [
+        ("Missing operator resume", "retry-before-operator-resume"),
+        ("Operator resume prompt changed", "resume-prompt-changed"),
+        ("PRIVATE_SENTINEL", "other"),
+    ],
+)
 def test_provider_retains_fixed_refusal_categories_only(
-    tmp_path: Path, reason: str, code: str,
+    tmp_path: Path,
+    reason: str,
+    code: str,
 ) -> None:
     provider = agent.Provider(tmp_path / "evidence", "", "", "")
 
