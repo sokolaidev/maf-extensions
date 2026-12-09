@@ -144,6 +144,7 @@ def observations(
         predicate = operator_resume_accepted if operator_resume else recovery_accepted
         accepted = accepted and mode == "model" and predicate(recovery)
         if operator_resume and accepted:
+            assert isinstance(recovery, dict)
             completed = [
                 event for event in recovery["events"] if event["event"] == "turn_completed"
             ]
