@@ -115,7 +115,6 @@ updates:
       - "/images/shell-sandbox"
       - "/images/shell-sandbox/fixtures"
       - "/images/terraform-sandbox"
-      - "/images/wolfi-python"
       - "/packages/maf-sandbox-docker/tests/fixtures/missing-commands"
       - "/packages/maf-sandbox-wslc/tests/fixtures/*"
       - "/packages/maf-sandbox-docker-sbx/tests/images"

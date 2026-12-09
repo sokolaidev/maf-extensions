@@ -13,7 +13,6 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-from build_wolfi_python import PYTHON_PROFILES
 from hyperlight_image_inputs import WHEELS
 from image_dependency_selection import affected_dependencies
 
@@ -38,7 +37,6 @@ PROFILES = (
     "egress-proxy",
 )
 IMAGE_INPUTS = {
-    "images/wolfi-python/": PYTHON_PROFILES,
     "images/antivirus-sandbox/": ("antivirus",),
     "tests/fixtures/antivirus/": ("antivirus",),
     "packages/maf-sandbox-azure-pricing/src/": ("azure-pricing",),
@@ -66,7 +64,6 @@ IMAGE_INPUTS = {
 }
 # These exact consumer guides are not consumed by the image recipes or build helpers.
 CONSUMER_GUIDES = {
-    "images/wolfi-python/README.md",
     "images/antivirus-sandbox/README.md",
     "images/azure-pricing-sandbox/README.md",
     "images/document-sandbox/README.md",
@@ -103,9 +100,7 @@ SELECTION_TOOLING = {
     "tests/test_select_image_security.py",
 }
 SCRIPT_INPUTS = {
-    ".github/actions/prepare-wolfi-python/action.yml": PYTHON_PROFILES,
     ".github/workflows/tests.yml": ("hyperlight-aks-probe",),
-    "scripts/build_wolfi_python.py": PYTHON_PROFILES,
     "scripts/antivirus_qualification.py": ("antivirus",),
     "scripts/antivirus_cdiff_check.py": ("antivirus",),
     "tests/test_antivirus_qualification.py": ("antivirus",),
@@ -531,9 +526,6 @@ def main() -> None:
         )
         runtime_profiles = profiles
     output = f"profiles={json.dumps(profiles)}\nscan={str(bool(profiles)).lower()}\n"
-    python_profiles = [profile for profile in profiles if profile in PYTHON_PROFILES]
-    output += f"python={str(bool(python_profiles)).lower()}\n"
-    output += f"python_profiles={json.dumps(python_profiles)}\n"
     output += f"hyperlight={str('hyperlight-aks-probe' in runtime_profiles).lower()}\n"
     print(output, end="")
     if target := os.environ.get("GITHUB_OUTPUT"):

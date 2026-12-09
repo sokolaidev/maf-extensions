@@ -15,7 +15,7 @@ Image security, platform remediation, Go remediation and Chrome update workflows
 | Consumers | Authoritative declaration | Update mechanism and permitted line | Qualification |
 |---|---|---|---|
 | Antivirus | [Dockerfile](antivirus-sandbox/Dockerfile) | Dependabot patch and digest proposals for the official Python 3.14 image on Alpine 3.24; manually reviewed ClamAV 1.4 engine pin; host-managed signature snapshots between image releases | Offline seed verification, signed CDIFF/CVD updates, clean/EICAR, archive limits, freshness, closed network and disposal |
-| Shell | [Dockerfile](shell-sandbox/Dockerfile), runtime stage | Security or package-required Wolfi `latest@sha256` updates; Python stays on the explicit `python-3.13` APK package | Bash/dash semantics, PowerShell/.NET/ICU, PSScriptAnalyzer discovery, ShellCheck audit, deadlines, descendants and manifest confinement |
+| Shell | [Dockerfile](shell-sandbox/Dockerfile), runtime stage | Security or package-required Wolfi `latest@sha256` updates; Python stays on the explicit `python-3.14` APK package | Bash/dash semantics, PowerShell/.NET/ICU, PSScriptAnalyzer discovery, ShellCheck audit, deadlines, descendants and manifest confinement |
 | Azure pricing | [Dockerfile](azure-pricing-sandbox/Dockerfile), [image.json](azure-pricing-sandbox/image.json) | Security or package-required base-image updates; maintainer updates the Azure MCP npm version and SHA-512 together | CLI schema, bounded results, GET-only egress, .NET trust of the injected CA and disposable SDK calls |
 | Bicep upstream and source, Bicep AVM, Bicep Docker Sandboxes | [Dockerfile](bicep-sandbox/Dockerfile) and [source.Dockerfile](bicep-sandbox/source.Dockerfile) | Same Wolfi security and package-requirement policy | Compiler identity, valid/invalid compilation, staged and fallback policy, closed-network module refusal; AVM cache and sandbox consumer checks |
 | Draw.io, export, Graphviz | Respective image directory's Dockerfile | Same Wolfi security and package-requirement policy | SDK conversion, PNG/SVG/JPEG assets, font/license and renderer evidence |
@@ -35,7 +35,7 @@ Image security, platform remediation, Go remediation and Chrome update workflows
 
 The proxy runtime retains Alpine: its static Go executable, BusyBox entrypoint, non-root layout and removal of APK are qualified together, and changing the mirrored Windows consumer requires WSLC host evidence. The specialized Debian Haskell and .NET build stages retain their compiler/package ecosystem. These are explicit compatibility and qualification exceptions, not claims that another distribution could never work.
 
-Python-bearing Wolfi runtimes temporarily build Python 3.13.18 as signed APKs through the [shared Wolfi packaging recipe](wolfi-python/README.md). The suite maintainers own its CPython and Wolfi source pins and removal once upstream packages pass the same qualification and security gates.
+CodeAct tools, shell, document, Draw.io, Draw.io export, the Hyperlight AKS probe and all four Terraform/OpenTofu profiles install the signed `python-3.14` package from Wolfi. Each build checks the interpreter version and TLS-PSK support. Review the resolved APK revisions in each image's SBOM and rerun runtime qualification and vulnerability scans when updating the Python line.
 
 ## Non-image dependencies
 

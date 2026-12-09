@@ -81,7 +81,6 @@ def test_unmerged_source_is_refused(repo, monkeypatch):
     [
         "consumer_qualification.py",
         "select_image_security.py",
-        "build_wolfi_python.py",
         "container_release.py",
         "container_release_history.py",
         "classic_docker_store.py",

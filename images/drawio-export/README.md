@@ -1,6 +1,6 @@
 # Draw.io native-export image
 
-The `drawio-export` image creates editable `.drawio` documents and native PNG, SVG and JPEG artifacts with `maf-sandbox-drawio` on Linux/amd64. It includes Draw.io Desktop 32.6.1, its Electron runtime, Python 3.13, Pillow, Graphviz, Xvfb, bundled Draw.io assets and DejaVu fonts. The lighter [`drawio` image](../drawio-sandbox/README.md) is sufficient for editable documents without native image exports.
+The `drawio-export` image creates editable `.drawio` documents and native PNG, SVG and JPEG artifacts with `maf-sandbox-drawio` on Linux/amd64. It includes Draw.io Desktop 32.6.1, its Electron runtime, Python 3.14, Pillow, Graphviz, Xvfb, bundled Draw.io assets and DejaVu fonts. The lighter [`drawio` image](../drawio-sandbox/README.md) is sufficient for editable documents without native image exports.
 
 ## Publication and consumer verification
 
@@ -46,11 +46,11 @@ Electron's inner sandbox is disabled. The qualified Docker boundary uses closed 
 ## Local build and qualification
 
 ```bash
-uv run --locked python scripts/build_wolfi_python.py -t maf-drawio-export:local images/drawio-export
+docker build --platform linux/amd64 -t maf-drawio-export:local images/drawio-export
 uv run python scripts/check_drawio_exports.py --image maf-drawio-export:local --output out/drawio-exports
 ```
 
-The container uses a digest-pinned Wolfi base and signed APK system packages. Pillow 13.0.0 is installed from the Python 3.13 Linux/amd64 wheel with the SHA-256 pinned in requirements.txt; the build removes pip after installation. The build verifies the [Draw.io Desktop 32.6.1](https://github.com/jgraph/drawio-desktop/releases/tag/v32.6.1) Debian archive's SHA-256, extracts its application payload, installs native dependencies and a fixed DejaVu font set, and prepares /opt/maf-drawio/manifest.json. Upstream release metadata identifies Electron 44.9.3; the qualification records that metadata separately from the observed renderer identities and executable/ASAR hashes. Network access is needed at build time. Deployment should pin the resulting approved image digest; Wolfi package updates are not a reproducible-build guarantee.
+The container uses a digest-pinned Wolfi base and signed APK system packages. Pillow 13.0.0 is installed from the Python 3.14 Linux/amd64 wheel with the SHA-256 pinned in requirements.txt; the build removes pip after installation. The build verifies the [Draw.io Desktop 32.6.1](https://github.com/jgraph/drawio-desktop/releases/tag/v32.6.1) Debian archive's SHA-256, extracts its application payload, installs native dependencies and a fixed DejaVu font set, and prepares /opt/maf-drawio/manifest.json. Upstream release metadata identifies Electron 44.9.3; the qualification records that metadata separately from the observed renderer identities and executable/ASAR hashes. Network access is needed at build time. Deployment should pin the resulting approved image digest; Wolfi package updates are not a reproducible-build guarantee.
 
 install.py repacks Desktop's ASAR with guard.js to refuse missing images, unknown shapes and excessive dimensions. export.py resolves local assets, validates embedded images and HTML, runs the native exporter and validates artifacts before publishing its manifest. The host never imports or executes this runtime directly. Preserve the upstream Desktop, Electron, Draw.io and font notices shipped in the image when redistributing it; the modified export behavior is defined by these source files.
 

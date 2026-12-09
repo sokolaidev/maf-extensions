@@ -1325,7 +1325,7 @@ def test_reported_inputs_follow_published_profile_route_and_dependencies():
     tofu = tracker.reported_inputs("opentofu-random", None)
     assert "images/terraform-sandbox/dependencies.opentofu.json" in tofu
     assert "images/terraform-sandbox/dependencies.terraform.json" not in tofu
-    assert "images/wolfi-python/Dockerfile" in tofu
+    assert "images/terraform-sandbox/Dockerfile" in tofu
     assert "images/terraform-sandbox/build_terraform.py" not in tofu
     assert "images/document-export/render.py" in tracker.reported_inputs("document-export", None)
     assert "images/shell-sandbox/runner.py" not in tracker.reported_inputs("codeact-tools", None)

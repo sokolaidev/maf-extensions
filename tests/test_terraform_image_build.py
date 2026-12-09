@@ -179,13 +179,6 @@ def test_build_includes_configured_provider_manifest(config_path, monkeypatch, e
 def stage_custom_image(tmp_path, engine):
     context = tmp_path / "images/terraform-sandbox"
     context.mkdir(parents=True)
-    scripts = tmp_path / "scripts"
-    scripts.mkdir()
-    shutil.copyfile(
-        IMAGE_SOURCE.parents[1] / "scripts/build_wolfi_python.py",
-        scripts / "build_wolfi_python.py",
-    )
-    shutil.copytree(IMAGE_SOURCE.parent / "wolfi-python", context.parent / "wolfi-python")
     for name in (
         "Dockerfile",
         "build_image.py",
@@ -218,10 +211,6 @@ def test_staged_custom_image_builder_loads_without_checkout_imports(tmp_path, en
     )
     assert loaded.returncode == 0, loaded.stdout + loaded.stderr
     assert "--profile" in loaded.stdout
-    for name in ("Dockerfile", "configure.py", "build.sh"):
-        assert (tmp_path / "images/wolfi-python" / name).read_bytes() == (
-            IMAGE_SOURCE.parent / "wolfi-python" / name
-        ).read_bytes()
 
 
 @pytest.mark.parametrize("engine", ["terraform", "opentofu"])

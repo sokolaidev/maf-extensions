@@ -1,19 +1,15 @@
 FROM cgr.dev/chainguard/wolfi-base:latest@sha256:94fa13e26d449f7d78dbcd02d12ea37a0da80d24fcc3e1f17b95d515dec607a7 AS assembled
-RUN --mount=type=bind,from=python-packages,target=/python-packages \
-    cp /python-packages/maf-python.rsa.pub /etc/apk/keys/ \
-    && apk add --no-cache /python-packages/x86_64/python-3.13-3.13.18_git20261030-r0.apk /python-packages/x86_64/python-3.13-base-3.13.18_git20261030-r0.apk \
-    && rm /etc/apk/keys/maf-python.rsa.pub \
-    && python3 -c "import sys, ssl; assert sys.version_info[:3] == (3, 13, 18); assert ssl.HAS_PSK"
 
 ARG DRAWIO_VERSION=32.6.1
 ARG DRAWIO_SHA256=515a975fbdb982e0d736b6f99248dbbb856a8b07bb72d6d3648a54b850fa33db
 COPY requirements.txt /opt/maf-drawio/requirements.txt
 RUN apk upgrade --no-cache \
-    && apk add --no-cache 'openssl-4.0-libssl>=4.0.4-r0' 'openssl-4.0-libcrypto>=4.0.4-r0' ca-certificates-bundle python-3.13 \
+    && apk add --no-cache 'openssl-4.0-libssl>=4.0.4-r0' 'openssl-4.0-libcrypto>=4.0.4-r0' ca-certificates-bundle python-3.14 \
        'libbrotlicommon1>=1.2.0-r7' 'libbrotlidec1>=1.2.0-r7' 'libbrotlienc1>=1.2.0-r7' \
        graphviz xvfb-run xauth xkbcomp xkeyboard-config font-misc ttf-dejavu \
        mesa-gbm alsa-lib gtk-3 libnss cups-libs libudev \
-    && apk add --no-cache --virtual .unpack curl dpkg py3.13-pip \
+    && python3 -c "import ssl, sys; assert sys.version_info[:2] == (3, 14); assert ssl.HAS_PSK" \
+    && apk add --no-cache --virtual .unpack curl dpkg py3.14-pip \
     && curl --fail --location --retry 3 \
        "https://github.com/jgraph/drawio-desktop/releases/download/v${DRAWIO_VERSION}/drawio-amd64-${DRAWIO_VERSION}.deb" \
        --output /tmp/drawio.deb \
@@ -23,7 +19,7 @@ RUN apk upgrade --no-cache \
     && cp -a /tmp/drawio-unpacked/opt/drawio /opt/drawio \
     && rm -rf /tmp/drawio-unpacked /tmp/drawio.deb \
     && python3 -m pip install --no-cache-dir --only-binary=:all: --require-hashes \
-       --target /usr/lib/python3.13/site-packages -r /opt/maf-drawio/requirements.txt \
+       --target /usr/lib/python3.14/site-packages -r /opt/maf-drawio/requirements.txt \
     && apk del --no-cache .unpack \
     && dot -c
 

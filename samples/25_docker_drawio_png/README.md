@@ -9,7 +9,7 @@ Use uv and Docker with Linux/amd64 containers. The diagram is bundled, so the sa
 Build the [draw.io export image](../../images/drawio-export/) from the repository root, then run the sample against published packages:
 
 ```bash
-uv run --locked python scripts/build_wolfi_python.py --platform linux/amd64 -t maf-drawio-export:local images/drawio-export
+docker build --platform linux/amd64 -t maf-drawio-export:local images/drawio-export
 uv run --no-project samples/25_docker_drawio_png/agent.py --output samples/25_docker_drawio_png/out/preview
 ```
 
