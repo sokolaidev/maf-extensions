@@ -261,12 +261,15 @@ def test_edit_is_bracketed_by_receipt_and_release(probe, monkeypatch, mode):
             asyncio.run(run)
         assert "release" in order
         assert not rows[0]["complete"]
+        assert rows[0]["guest_continuity_observed"] is None
         if mode == "bad_receipt":
             assert "edit" not in order
         return
     asyncio.run(run)
     assert order == ["prime", "hold", "edit", "release", "reuse"]
     (row,) = rows
+    assert row["profile_edit"] == "description_only"
+    assert row["guest_continuity_observed"] is (mode in ("reused", "different_upstream"))
     assert row["complete"] and row["receipt_observed_ns"] <= row["exact_readback_ns"]
     assert row["in_flight"] == (
         "closed_after_origin_receipt" if mode == "lost_response" else "response_received"

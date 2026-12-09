@@ -776,7 +776,7 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
     async def transport(guest, profile, client, mint, ip, host, reconcile, record):
         assert profile.endpoint_path in probe.PROFILE_EDIT_PATHS
         assert mint == state.issuer.latest
-        record("transport", {"complete": True})
+        record("transport", {"complete": True, "guest_continuity_observed": True})
 
     monkeypatch.setattr(probe, "measure_transport", transport)
     origin, cleanup = [], []
@@ -1072,7 +1072,14 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
         assert state.requests == (24 if fault == "generation" else 25)
         result = fixture.report["credentials"]["barriers"][-1]
         assert result["winning_path"] == probe.PROFILE_EDIT_PATHS[0]
-        assert fixture.report["credentials"]["transport"] == [{"complete": True}]
+        assert fixture.report["credentials"]["transport"] == [
+            {"complete": True, "guest_continuity_observed": True}
+        ]
+        assert fixture.report["credentials"]["transport_qualification"] == {
+            "authority_change": "unqualified",
+            "edit_acknowledgement_guarantees_revocation": False,
+        }
+        assert fixture.report["credentials"]["qualification_passed"] is False
         assert result["ack_to_observation_ns"] > 0
         assert fixture.report["credentials"]["characterization_completed"]
         assert (
