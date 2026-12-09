@@ -250,12 +250,14 @@ Use `remembered_requests=2` for a composition in boundary or fold mode so it can
 
 ### Decide what can leave under pressure
 
-When the composed prompt still exceeds its sending budget, the strategy first removes eligible duplicate copies of a recall payload. It then tries to merge records, fold user summaries, and rewrite records more compactly. Completed edits can be replayed against matching history. `record_budget_share` defaults to half of the sending budget. `chain_seconds` defaults to 30 seconds for starting new requests in this last-resort chain. A request already in flight can finish later.
+When the composed prompt still exceeds its sending budget, the strategy first removes eligible duplicate copies of a recall payload. If recall has stopped for the session, it asks the summarizer to write the record the model never will (see below). It then tries to merge records, fold user summaries, and rewrite records more compactly. Completed edits can be replayed against matching history. `record_budget_share` defaults to half of the sending budget. `chain_seconds` defaults to 30 seconds for starting new requests in this last-resort chain. A request already in flight can finish later.
 
 | `overflow_policy` | If eligible unrecorded tool results still occupy too much space |
 | --- | --- |
 | `"shed"` (default) | Remove whole eligible groups, warn with the lost message IDs, and leave a note in the prompt. |
 | `"raise"` | Keep the uncovered results and raise `CompactionBudgetExceeded` before sending. |
+
+A model that never answers the recall request leaves nothing for that policy to keep. Once `recall_disabled` is true and the prompt exceeds its budget under `"shed"`, the composed strategy sends the oldest unrecorded tool groups to the summarizer and inserts the answer as a record. Tool groups whose values the record quotes are dropped behind it; the rest stay for the overflow policy. The record is marked `additional_properties["maf_compaction_record_writer"] == "summarizer"`, persists with session state, and is merged and rewritten like a record the model wrote. Each batch is one summarizer request within `chain_seconds`. Pass `summarizer_records=False` to keep the earlier behaviour.
 
 Merge coverage applies to each merge's immediate sources. It counts distinctive values, so successive merges can compound losses. The default `merge_coverage_floor` holds the acceptance threshold fixed. Opting into a lower floor allows the composition to reconsider refused answers when records still exceed their share. `current_merge_coverage_share` and `record_values_omitted` show the trade-off on this strategy instance. Retained answers can contain source text and need the same storage controls as session history.
 
@@ -462,7 +464,7 @@ By default, the middleware asks for a record by pinning `tool_choice` to the rec
 | --- | --- |
 | `pin_disabled_reason == "unsupported"` | The route rejected the pin. Prompted recall continues. |
 | `pin_disabled_reason == "prompt_cache"` | `preserve_prompt_cache=True` keeps the caller's tool list and tool choice on recall requests. The model may select another tool. |
-| `"ignored"` or `"value_free"` | Repeated requests produced no recall call or no useful target values. Recall stops for this session. Existing records remain usable. |
+| `"ignored"` or `"value_free"` | Repeated requests produced no recall call or no useful target values. Recall stops for this session. Existing records remain usable, and the summarizer writes later ones when the prompt exceeds its budget. |
 | `"failed"` or `"rejected"` | A forced attempt failed or the host's `forced_call_check` rejected it. Inspect the warning and its cause. |
 | `records_truncated` increases | Inspect the target and output cap. A truncated attempt without usable values is discarded and can queue a shorter request. |
 

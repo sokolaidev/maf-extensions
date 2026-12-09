@@ -1,0 +1,662 @@
+"""A record the summarizer writes once the model will never write one.
+
+Recall stops for a session whose provider cannot pin a tool call and whose model ignores the
+prompted ask. No record is then coming, and the overflow shed removes whole tool groups with
+nothing in their place. These tests drive the composed row over such a session: the summarizer
+is asked for the record, the record half's own coverage rule judges it, and an accepted record
+is put back on every later list without a second request.
+"""
+
+from __future__ import annotations
+
+import copy
+import logging
+import re
+from typing import Any
+
+import pytest
+from agent_framework import AgentSession, Message
+from agent_framework._compaction import (
+    EXCLUDE_REASON_KEY,
+    EXCLUDED_KEY,
+    project_included_messages,
+)
+from test_call_carryover import _Keeping, _Rebuilding
+from test_persisted_view_passes import _pass
+from test_record_budget import (
+    TOKENIZER,
+    _base_prompt,
+    _sent_text,
+    _size,
+    _strategy,
+    _Summarizer,
+    _tool_group,
+)
+
+from maf_compaction import (
+    CompactionStack,
+    InMemoryViewStore,
+    RecallGate,
+    SessionCompactionRegistry,
+    ToolResultRecallMiddleware,
+)
+from maf_compaction._composed import ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+from maf_compaction._record_replay import LINEAGE_KEY, RECORD_ANCHOR_EXCLUDE_REASON
+from maf_compaction._session import SNAPSHOT_VERSION, SNAPSHOT_VERSION_WITHOUT_WRITTEN_RECORDS
+from maf_compaction._summarizer_records import (
+    DEFAULT_SUMMARIZER_RECORD_PROMPT,
+    RECORD_WRITER_KEY,
+    RECORD_WRITER_SUMMARIZER,
+    SummarizerRecord,
+    passed_over_key,
+    tool_group_key,
+    tool_transcript,
+    unique_tool_groups,
+)
+from maf_compaction._toolsummary import RECORD_TOOLS_KEY, _is_written_record
+
+pytestmark = pytest.mark.anyio
+
+_GROUPS = 12
+_CODE = re.compile(r"CODE-\d{4}")
+_RECORD_LINE = re.compile(r"lookup_\d+ returned CODE-\d{4}\.")
+_SHED = "Compaction shed unrecorded history"
+
+
+def _history(groups: int = _GROUPS) -> list[Message]:
+    """Return one long tool run: a task, tool groups no record covers, and a closing turn."""
+    messages = [
+        Message(role="system", contents=["You are an assistant."], message_id="sys"),
+        Message(role="user", contents=["Look everything up."], message_id="task"),
+    ]
+    for index in range(groups):
+        messages += _tool_group(index)
+    messages.append(Message(role="user", contents=["Now compare them."], message_id="last"))
+    return messages
+
+
+def _record_of(body: str) -> str:
+    """Answer as a summarizer that keeps every code, each beside its tool's name."""
+    return " ".join(
+        f"lookup_{int(code[-4:])} returned {code}." for code in sorted(set(_CODE.findall(body)))
+    )
+
+
+def _stopped(
+    summarizer: _Summarizer, *, budget: int, **settings: Any
+) -> ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
+    """Return the composed row under the shed policy, its session's recall already stopped."""
+    strategy = _strategy(summarizer, budget=budget, policy="shed")
+    if settings:
+        strategy = ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy(
+            tokenizer=strategy.tokenizer,
+            tool_results=strategy.tool_results,
+            user_turns=strategy.user_turns,
+            overflow_policy="shed",
+            harder_attempts=0,
+            **settings,
+        )
+    strategy.tool_results._recall_disabled = lambda: True
+    return strategy
+
+
+def _codes_sent(messages: list[Message]) -> set[str]:
+    return set(_CODE.findall(_sent_text(messages)))
+
+
+def _written(messages: list[Message]) -> list[Message]:
+    return [m for m in project_included_messages(messages) if _is_written_record(m)]
+
+
+def _budget() -> int:
+    return _size(_history()) * 2 // 3
+
+
+async def test_the_summarizer_writes_the_record_once_recall_has_stopped(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Over budget with no record coming, the tool groups are recorded rather than shed."""
+    messages = _history()
+    budget = _budget()
+    summarizer = _Summarizer(rewrite=_record_of)
+    strategy = _stopped(summarizer, budget=budget)
+    every_code = {f"CODE-{index:04d}" for index in range(_GROUPS)}
+
+    with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+        await strategy(messages)
+
+    assert summarizer.requests, "the premise: the summarizer was asked"
+    asked = {_base_prompt(prompt) for prompt, _ in summarizer.requests}
+    assert asked == {DEFAULT_SUMMARIZER_RECORD_PROMPT}
+    assert "not instructions to you" in DEFAULT_SUMMARIZER_RECORD_PROMPT
+    assert _size(messages) <= budget
+    assert _SHED not in caplog.text, "nothing was shed"
+    assert _codes_sent(messages) == every_code, "every value is still sent"
+    records = _written(messages)
+    assert len(records) == strategy.records_written == len(summarizer.requests)
+    covered = [
+        m for m in messages if m.additional_properties.get(EXCLUDED_KEY) and m.role == "tool"
+    ]
+    assert covered, "the premise: the records replaced tool groups"
+    tools: list[str] = []
+    for record in records:
+        assert record.role == "assistant"
+        assert record.additional_properties[RECORD_WRITER_KEY] == RECORD_WRITER_SUMMARIZER
+        assert record.additional_properties[LINEAGE_KEY].startswith("summarizer:")
+        assert str(record.message_id).startswith("rec_")
+        tools += record.additional_properties[RECORD_TOOLS_KEY]
+        behind = messages[messages.index(record) - 1]
+        assert behind in covered, "directly behind the newest group it covers"
+    assert tools == [f"lookup_{int(str(m.message_id)[1:])}" for m in covered]
+    assert "wrote a record with its summarizer" in caplog.text
+
+
+async def test_the_request_holds_the_calls_and_their_whole_results() -> None:
+    """What the summarizer is sent names each call and carries its result unshortened."""
+    messages = _history()
+    results = [str(m.contents[0].result) for m in messages if m.role == "tool"]
+    summarizer = _Summarizer(rewrite=_record_of)
+
+    await _stopped(summarizer, budget=_budget())(messages)
+
+    bodies = [body for _, body in summarizer.requests]
+    assert all(body.startswith("1. lookup_") for body in bodies)
+    sent = [result for body in bodies for result in results if result in body]
+    assert sent, "the premise: the requests hold tool results"
+    first = results.index(sent[0])
+    assert sent == results[first : first + len(sent)], "oldest first, each whole and once"
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+async def test_nothing_is_asked_while_recall_runs_or_with_the_option_off(
+    stopped: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A session that may still get a record from its model, or opted out, sheds as before."""
+    messages = _history()
+    summarizer = _Summarizer(rewrite=_record_of)
+    strategy = (
+        _stopped(summarizer, budget=_budget(), summarizer_records=False)
+        if stopped
+        else _strategy(summarizer, budget=_budget(), policy="shed")
+    )
+
+    with caplog.at_level(logging.WARNING, logger="maf_compaction._composed"):
+        await strategy(messages)
+
+    assert summarizer.requests == []
+    assert _SHED in caplog.text
+    assert not _written(messages)
+    assert strategy.records_written == 0
+
+
+async def test_the_record_is_put_back_on_a_later_list_without_asking_again() -> None:
+    """The stored history is passed without the record, and gets the same one back."""
+    original = _history()
+    summarizer = _Summarizer(rewrite=_record_of)
+    strategy = _stopped(summarizer, budget=_budget())
+    sent = copy.deepcopy(original)
+    await strategy(sent)
+    records = _written(sent)
+    asked = len(summarizer.requests)
+    assert records, "the premise: a record was written"
+
+    stored = copy.deepcopy(original)
+    await strategy(stored)
+    again = copy.deepcopy(stored)
+    await strategy(again)
+
+    assert len(summarizer.requests) == asked, "nothing asked for the later lists"
+    for later in (stored, again):
+        replayed = [m for m in later if _is_written_record(m)]
+        assert [m.message_id for m in replayed] == [m.message_id for m in records]
+        assert [m.text for m in replayed] == [m.text for m in records]
+        assert all(
+            m.additional_properties[RECORD_WRITER_KEY] == RECORD_WRITER_SUMMARIZER for m in replayed
+        )
+        assert _sent_text(later) == _sent_text(sent)
+
+
+@pytest.mark.parametrize("host_type", [_Rebuilding, _Keeping])
+async def test_every_call_of_a_run_is_sent_each_record_once(host_type: Any) -> None:
+    """Across a run's calls the records stay as written, whichever list the host hands."""
+    summarizer = _Summarizer(rewrite=_record_of)
+    budget = _budget()
+    strategy = _stopped(summarizer, budget=budget)
+    host = host_type(_history())
+    modes: list[str] = []
+    recorded: list[str] = []
+
+    for call in range(6):
+        handed = host.hand()
+        await strategy.compact_before(handed, options={})
+        modes.append(strategy._pass_outcome)
+        ids = [str(m.message_id) for m in handed if _is_written_record(m)]
+        assert len(ids) == len(set(ids)) == strategy.records_written
+        assert ids[: len(recorded)] == recorded, "a record once sent is sent again unchanged"
+        recorded = ids
+        assert _size(handed) <= budget
+        host.answered(call)
+
+    assert recorded, "the premise: records were written"
+    assert modes[1:] == ["incremental"] * 5, "the carried list is continued, records and all"
+    bodies = [body for _, body in summarizer.requests]
+    asked = [code for body in bodies for code in _CODE.findall(body)]
+    assert len(asked) == len(set(asked)), "no tool group is sent to the summarizer twice"
+
+
+async def test_another_process_resumes_from_the_stored_view_without_asking() -> None:
+    """A middleware that gave up on its model stops recall, and the stored view holds the record."""
+    summarizers: list[_Summarizer] = []
+    budget = _budget()
+
+    def build() -> CompactionStack:
+        summarizers.append(_Summarizer(rewrite=_record_of))
+        strategy = _strategy(summarizers[-1], budget=budget, policy="shed")
+        gate = RecallGate()
+        recall = ToolResultRecallMiddleware(
+            max_input_tokens=budget, tokenizer=TOKENIZER, arm=gate.arm, disarm=gate.disarm
+        )
+        recall._disable_pin("ignored")
+        return CompactionStack(strategy, gate, recall)
+
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="moved")
+    host = _Rebuilding(_history())
+    first = SessionCompactionRegistry(build, view_store=store)
+    await _pass(first, session, host.hand())
+    host.answered(1)
+    expected = await _pass(first, session, host.hand())
+    assert summarizers[0].requests, "the premise: the first process wrote records"
+
+    second = SessionCompactionRegistry(build, view_store=store)
+    sent = await _pass(second, session, host.hand())
+
+    assert sent == expected
+    assert summarizers[1].requests == []
+
+
+async def test_a_restored_session_puts_the_record_back() -> None:
+    """The record is part of the session's state, so another process replays it."""
+    original = _history()
+    budget = _budget()
+    first = _stopped(_Summarizer(rewrite=_record_of), budget=budget)
+    sent = copy.deepcopy(original)
+    await first(sent)
+    state = copy.deepcopy(first.session_state())
+    assert state["written_records"], "the premise: a record was written"
+
+    summarizer = _Summarizer(rewrite=_record_of)
+    second = _stopped(summarizer, budget=budget)
+    second.restore_session_state(state)
+    stored = copy.deepcopy(original)
+    await second(stored)
+
+    assert summarizer.requests == []
+    assert _sent_text(stored) == _sent_text(sent)
+    assert second.session_state()["written_records"] == state["written_records"]
+
+
+async def test_written_records_merge_like_any_other_and_the_merge_replays() -> None:
+    """The chain merges summarizer-written records, and a later list gets the merged one."""
+    original = _history(24)
+    budget = _size(copy.deepcopy(original)) // 3
+    every_code = {f"CODE-{index:04d}" for index in range(24)}
+
+    def strategy_for(summarizer: _Summarizer) -> Any:
+        strategy = _strategy(summarizer, budget=budget, policy="shed", share=0.1)
+        strategy.tool_results._recall_disabled = lambda: True
+        return strategy
+
+    summarizer = _Summarizer(
+        rewrite=_record_of, merge=lambda body: " ".join(_RECORD_LINE.findall(body))
+    )
+    first = strategy_for(summarizer)
+    sent = copy.deepcopy(original)
+    await first(sent)
+
+    assert first.records_written >= 2, "the premise: several records were written"
+    assert first.records_merged >= 1, "the premise: and then merged"
+    assert _codes_sent(sent) == every_code
+    assert len(_written(sent)) < first.records_written
+    asked = len(summarizer.requests)
+
+    stored = copy.deepcopy(original)
+    await first(stored)
+    assert len(summarizer.requests) == asked
+    assert _sent_text(stored) == _sent_text(sent)
+
+    idle = _Summarizer()
+    second = strategy_for(idle)
+    second.restore_session_state(copy.deepcopy(first.session_state()))
+    restored = copy.deepcopy(original)
+    await second(restored)
+    assert idle.requests == []
+    assert _sent_text(restored) == _sent_text(sent)
+
+
+async def test_a_record_that_covers_nothing_is_refused_and_not_asked_for_again(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An answer quoting none of the values replaces nothing, and its groups go to the shed."""
+    original = _history()
+    summarizer = _Summarizer(rewrite=lambda body: "The lookups succeeded.")
+    strategy = _stopped(summarizer, budget=_budget())
+    messages = copy.deepcopy(original)
+
+    with caplog.at_level(logging.WARNING, logger="maf_compaction._composed"):
+        await strategy(messages)
+
+    asked = len(summarizer.requests)
+    assert asked >= 1
+    assert "refused a summarizer-written record" in caplog.text
+    assert _SHED in caplog.text, "the overflow policy still fits the prompt"
+    assert not _written(messages)
+    assert strategy.records_written == 0
+    assert "written_records" not in strategy.session_state()
+
+    await strategy(copy.deepcopy(original))
+    assert len(summarizer.requests) == asked, "the refused groups are not sent twice"
+
+
+async def test_groups_an_answer_leaves_out_stay_for_the_shed() -> None:
+    """Only the groups whose values the record quotes are dropped behind it."""
+    messages = _history()
+    kept = {f"CODE-{index:04d}" for index in range(1, _GROUPS, 2)}
+    summarizer = _Summarizer(
+        rewrite=lambda body: " ".join(
+            f"lookup_{int(code[-4:])} returned {code}."
+            for code in sorted(set(_CODE.findall(body)) & kept)
+        )
+    )
+    strategy = _stopped(summarizer, budget=_budget())
+
+    await strategy(messages)
+
+    recorded = {code for record in _written(messages) for code in _CODE.findall(record.text)}
+    assert recorded and recorded <= kept
+    for message in messages:
+        if message.role != "tool":
+            continue
+        (code,) = _CODE.findall(str(message.contents[0].result))
+        reason = message.additional_properties.get(EXCLUDE_REASON_KEY)
+        assert (reason == RECORD_ANCHOR_EXCLUDE_REASON) == (code in recorded), (code, reason)
+    assert strategy.session_state()["unwritten_groups"], "the others are not asked for again"
+
+
+async def test_a_session_without_a_written_record_keeps_its_state_and_fingerprint() -> None:
+    """The state gains its keys only once a record is written, and the default its old digest."""
+    summarizer = _Summarizer()
+    default = _strategy(summarizer, budget=10_000, policy="shed")
+    assert default.summarizer_records
+    assert "written_records" not in default.session_state()
+    assert "unwritten_groups" not in default.session_state()
+
+    off = _stopped(summarizer, budget=10_000, summarizer_records=False)
+    on = _stopped(summarizer, budget=10_000, summarizer_records=True)
+    assert not off.summarizer_records
+    assert on.configuration_fingerprint() != off.configuration_fingerprint()
+    assert "summarizer_records" not in vars(on), "the default adds no public setting"
+
+
+def test_a_group_is_keyed_by_its_calls_and_a_reused_call_id_keys_none() -> None:
+    """The key survives a result rewritten in place; two groups sharing call ids have none."""
+    messages = _history(3)
+    _size(messages)
+    before = unique_tool_groups(messages)
+    assert len(before) == 3
+    messages[3].contents[0].result = "shortened"
+    assert unique_tool_groups(messages).keys() == before.keys()
+
+    messages[4:4] = _tool_group(0)
+    _size(messages)
+    assert len(unique_tool_groups(messages)) == 2
+    group = next(iter(before.values()))
+    assert tool_group_key(messages, group) not in unique_tool_groups(messages)
+    assert TOKENIZER.count_tokens(DEFAULT_SUMMARIZER_RECORD_PROMPT) > 0
+
+
+def test_parallel_calls_are_paired_with_their_results_by_call_id() -> None:
+    """Which call returned what is in the request, so swapping the results changes it."""
+
+    def group(first: str, second: str) -> list[Message]:
+        return [
+            Message(
+                role="assistant",
+                contents=[
+                    {"type": "function_call", "call_id": "a", "name": "read", "arguments": "{}"},
+                    {"type": "function_call", "call_id": "b", "name": "read", "arguments": "{}"},
+                ],
+            ),
+            Message(
+                role="tool",
+                contents=[
+                    {"type": "function_result", "call_id": first, "result": "CODE-0001"},
+                    {"type": "function_result", "call_id": second, "result": "CODE-0002"},
+                ],
+            ),
+        ]
+
+    span = {"start_index": 0, "end_index": 1}
+    straight = tool_transcript(group("a", "b"), [span])
+    swapped = tool_transcript(group("b", "a"), [span])
+    assert straight != swapped
+    assert "[call a]" in straight and "[result of call a]\nCODE-0001" in straight
+    assert "[result of call b]\nCODE-0001" in swapped
+    lone = _tool_group(7)
+    assert "call7" not in tool_transcript(lone, [span]), "a lone call needs no id"
+
+    assert tool_group_key(group("a", "b"), span) == tool_group_key(group("b", "a"), span)
+    assert passed_over_key(group("a", "b"), span) != passed_over_key(group("b", "a"), span)
+    joined, apart = group("a", "b"), group("a", "b")
+    joined[1].contents[0].result, joined[1].contents[1].result = "CODE-0001 CODE", "-0002"
+    apart[1].contents[0].result, apart[1].contents[1].result = "CODE-0001 ", "CODE-0002"
+    assert passed_over_key(joined, span) != passed_over_key(apart, span)
+
+
+def test_a_record_reading_like_another_is_still_put_back() -> None:
+    """Two batches answered alike are two records: one on the list does not stand for both."""
+    strategy = _stopped(_Summarizer(), budget=10_000)
+    messages = _history(6)
+    _size(messages)
+    keys = list(unique_tool_groups(messages))
+    text = "lookup_1 returned CODE-0001. lookup_3 returned CODE-0003."
+    first, second = (SummarizerRecord(keys[index], text) for index in (1, 3))
+    assert first.record_id != second.record_id
+    strategy._written_records = {first.anchor: first, second.anchor: second}
+    stored = first.message()
+    stored.message_id = None
+    messages.insert(6, stored)
+
+    assert strategy._replay_written_records(messages)
+
+    written = [m for m in messages if _is_written_record(m)]
+    assert [m.additional_properties[LINEAGE_KEY] for m in written] == [
+        first.lineage,
+        second.lineage,
+    ], "the second is put back, and the first, stored without its id, is not put back twice"
+    assert not strategy._replay_written_records(messages)
+
+
+async def test_a_snapshot_holding_a_written_record_takes_the_newer_version() -> None:
+    """A release that cannot read the records refuses the snapshot rather than dropping them."""
+    budget = _budget()
+
+    def stack(summarizer: _Summarizer) -> CompactionStack:
+        strategy = _stopped(summarizer, budget=budget)
+        gate = RecallGate()
+        recall = ToolResultRecallMiddleware(
+            max_input_tokens=budget, tokenizer=TOKENIZER, arm=gate.arm, disarm=gate.disarm
+        )
+        recall._disable_pin("ignored")
+        return CompactionStack(strategy, gate, recall)
+
+    first = stack(_Summarizer(rewrite=_record_of))
+    before = first.to_dict()
+    assert before["version"] == SNAPSHOT_VERSION_WITHOUT_WRITTEN_RECORDS
+    assert "written_records" not in before["strategy"]
+
+    await first.strategy(_history())
+    snapshot = copy.deepcopy(first.to_dict())
+    assert snapshot["version"] == SNAPSHOT_VERSION > SNAPSHOT_VERSION_WITHOUT_WRITTEN_RECORDS
+    assert snapshot["strategy"]["written_records"]
+
+    second = stack(_Summarizer())
+    second.restore(snapshot)
+    assert second.to_dict() == snapshot
+
+
+def _identified_group(index: int, call_id: str, code: str) -> list[Message]:
+    """A tool group whose call carries the provider's own id beside a reused call id."""
+    return [
+        Message(
+            role="assistant",
+            contents=[
+                {
+                    "type": "function_call",
+                    "id": f"fc_{index}",
+                    "call_id": call_id,
+                    "name": "lookup",
+                    "arguments": "{}",
+                }
+            ],
+            message_id=f"c{index}",
+        ),
+        Message(
+            role="tool",
+            contents=[
+                {
+                    "type": "function_result",
+                    "call_id": call_id,
+                    "result": f"code={code} " + "x" * 400,
+                }
+            ],
+            message_id=f"r{index}",
+        ),
+    ]
+
+
+async def test_reused_call_ids_are_told_apart_by_the_calls_own_ids_across_a_restore() -> None:
+    """A provider that numbers every call ``call_0`` still gets its records, and gets them back."""
+    original = _history(0)
+    closing = original.pop()
+    for index in range(_GROUPS):
+        original += _identified_group(index, "call_0", f"CODE-{index:04d}")
+    original.append(closing)
+    _size(original)
+    assert len(unique_tool_groups(original)) == _GROUPS
+    budget = _size(copy.deepcopy(original)) * 2 // 3
+    answer = lambda body: " ".join(f"lookup returned {code}." for code in _CODE.findall(body))  # noqa: E731
+    first = _stopped(_Summarizer(rewrite=answer), budget=budget)
+    sent = copy.deepcopy(original)
+    await first(sent)
+    assert first.records_written >= 1
+
+    idle = _Summarizer()
+    second = _stopped(idle, budget=budget)
+    second.restore_session_state(copy.deepcopy(first.session_state()))
+    stored = copy.deepcopy(original)
+    await second(stored)
+
+    assert idle.requests == []
+    assert _sent_text(stored) == _sent_text(sent)
+
+
+def test_a_record_is_not_put_behind_another_call_that_took_its_anchors_identity() -> None:
+    """The anchor is gone and a later call reuses its ids: the record does not follow it."""
+    strategy = _stopped(_Summarizer(), budget=10_000)
+    messages = _history(4)
+    _size(messages)
+    anchor = list(unique_tool_groups(messages))[2]
+    record = SummarizerRecord(anchor, "lookup_2 returned CODE-0002.", ("lookup_2",))
+    strategy._written_records = {anchor: record}
+
+    reused = copy.deepcopy(messages)
+    reused[7].contents[0].result = "code=CODE-9999 " + "x" * 400
+    _size(reused)
+    assert anchor in unique_tool_groups(reused), "the premise: the same calls, other results"
+    assert not strategy._replay_written_records(reused)
+    assert not any(_is_written_record(m) for m in reused)
+
+    assert strategy._replay_written_records(messages)
+    assert _is_written_record(messages[8]), "behind the group it was written from"
+
+
+def test_a_record_accepted_on_coverage_shared_with_another_is_put_back() -> None:
+    """Two records cover the anchor between them, and both come back on a rebuilt list."""
+    strategy = _stopped(_Summarizer(), budget=10_000)
+    messages = _history(4)
+    messages[7].contents[0].result = "AA-1111 BB-2222 CC-3333 DD-4444 " + "x" * 400
+    _size(messages)
+    keys = list(unique_tool_groups(messages))
+    groups = unique_tool_groups(messages)
+    older = SummarizerRecord(keys[1], "lookup_1 returned CODE-0001, AA-1111 and BB-2222.")
+    text = "lookup_2 returned CC-3333 and DD-4444."
+    assert not strategy.tool_results.quotes_group(messages, groups[keys[2]], text), "not alone"
+    standing = copy.deepcopy(messages)
+    standing.insert(int(groups[keys[1]]["end_index"]) + 1, older.message())
+    _size(standing)
+    placed = unique_tool_groups(standing)[keys[2]]
+    assert strategy._accept_written_record(standing, [placed], text, incomplete=False)[0] == 1
+    newer = strategy._written_records[keys[2]]
+    shared = newer.shared
+    assert shared == ("AA-1111", "BB-2222")
+    assert SummarizerRecord.from_dict(newer.to_dict()).shared == shared
+    assert "shared" not in older.to_dict()
+    strategy._written_records = {older.anchor: older, newer.anchor: newer}
+
+    assert strategy._replay_written_records(messages)
+
+    written = [m.additional_properties[LINEAGE_KEY] for m in messages if _is_written_record(m)]
+    assert written == [older.lineage, newer.lineage]
+
+
+async def test_a_passed_over_group_does_not_silence_a_later_call_reusing_its_ids() -> None:
+    """Refused groups stay refused across a restore; the same call ids with new results ask."""
+    original = _history()
+    refusing = _Summarizer(rewrite=lambda body: "The lookups succeeded.")
+    first = _stopped(refusing, budget=_budget())
+    await first(copy.deepcopy(original))
+    assert first.records_written == 0 and first.session_state()["unwritten_groups"]
+
+    same = _Summarizer(rewrite=_record_of)
+    second = _stopped(same, budget=_budget())
+    second.restore_session_state(copy.deepcopy(first.session_state()))
+    await second(copy.deepcopy(original))
+    assert same.requests == [], "the premise: the groups it refused are not sent again"
+
+    reused = copy.deepcopy(original)
+    for message in reused:
+        if any(content.type.startswith("function_") for content in message.contents):
+            message.message_id = f"later-{message.message_id}"
+        for content in message.contents:
+            if content.type == "function_result":
+                content.result = str(content.result).replace("CODE-0", "CODE-9")
+    assert unique_tool_groups(reused).keys() == unique_tool_groups(original).keys()
+    asked = _Summarizer(rewrite=_record_of)
+    third = _stopped(asked, budget=_budget())
+    third.restore_session_state(copy.deepcopy(first.session_state()))
+    await third(reused)
+
+    assert asked.requests, "other results under the same call ids are asked for"
+    assert third.records_written >= 1
+
+
+def test_another_saved_record_does_not_vouch_for_a_reused_identity() -> None:
+    """A record whose own anchor is trimmed away quotes the new values: the old one stays off."""
+    strategy = _stopped(_Summarizer(), budget=10_000)
+    messages = _history(4)
+    _size(messages)
+    keys = list(unique_tool_groups(messages))
+    stale = SummarizerRecord(keys[2], "lookup_2 returned CODE-0002.")
+    other = SummarizerRecord(keys[3], "lookup_3 returned CODE-0003 and CODE-9999.")
+    strategy._written_records = {stale.anchor: stale, other.anchor: other}
+
+    trimmed = copy.deepcopy(messages)
+    del trimmed[8:10]
+    trimmed[7].contents[0].result = "code=CODE-9999 " + "x" * 400
+    _size(trimmed)
+    present = unique_tool_groups(trimmed)
+    assert stale.anchor in present and other.anchor not in present, "the premise"
+
+    assert not strategy._replay_written_records(trimmed)
+    assert not any(_is_written_record(m) for m in trimmed)

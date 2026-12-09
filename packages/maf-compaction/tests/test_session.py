@@ -61,6 +61,7 @@ from maf_compaction import (
 from maf_compaction._composed import _Kept
 from maf_compaction._preserve import set_preserved
 from maf_compaction._record_replay import RecordEdit, journal_edit_states
+from maf_compaction._session import SNAPSHOT_VERSION
 from maf_compaction._toolsummary import (
     PRESERVE_REASON_UNRECORDED,
     RECORD_MARKER,
@@ -337,7 +338,7 @@ def test_a_version_10_snapshot_keeps_its_whole_edits_and_transcript_keyed_decisi
 def test_a_snapshot_from_a_later_version_is_refused():
     stack = build_stack()
     with pytest.raises(ValueError, match="Unsupported compaction state version"):
-        stack.restore(stack.to_dict() | {"version": 12})
+        stack.restore(stack.to_dict() | {"version": SNAPSHOT_VERSION + 1})
 
 
 @pytest.mark.parametrize("composed", [False, True])

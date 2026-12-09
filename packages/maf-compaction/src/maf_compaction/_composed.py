@@ -144,6 +144,17 @@ from ._saved_view import (
     save_view,
 )
 from ._shed import durable_message_id, positional_shed_sources, unique_shed_groups
+from ._summarizer_records import (
+    DEFAULT_SUMMARIZER_RECORD_PROMPT,
+    RECORD_WRITE,
+    UNWRITTEN_GROUPS_STATE,
+    WRITTEN_RECORDS_STATE,
+    SummarizerRecord,
+    passed_over_key,
+    tool_group_key,
+    tool_transcript,
+    unique_tool_groups,
+)
 from ._summary_input import (
     async_bounded_prefix_extent,
     bounded_prefix,
@@ -558,6 +569,10 @@ PASS_MODE_PERSISTED: Final[str] = "persisted view"
 _VIEW_CONFIGURATION_KEY: Final[str] = "configuration"
 
 
+#: The configuration fingerprint's entry for a strategy whose summarizer writes no records.
+_SUMMARIZER_RECORDS_SETTING: Final[str] = "summarizer_records"
+
+
 def _without(state: dict[str, Any], *keys: str) -> dict[str, Any]:
     return {key: value for key, value in state.items() if key not in keys}
 
@@ -576,6 +591,7 @@ def _view_decisions(state: dict[str, Any]) -> dict[str, Any]:
         "refused_merges",
         "split_merges",
         "record_role_verdicts",
+        UNWRITTEN_GROUPS_STATE,
     )
     if isinstance(coverage := state.get("merge_coverage"), dict):
         kept["merge_coverage"] = _without(cast(dict[str, Any], coverage), "current", "answers")
@@ -1862,6 +1878,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             is cut off and loses every value past the cut. Requests sent without a cap are
             unchanged, a retry that drops the options included, and so is one the sentence
             would take over ``max_summary_input_tokens``.
+        summarizer_records: Have the summarizer write the record once the bound recall
+            middleware has stopped asking the model for one, under ``overflow_policy="shed"``
+            on a prompt over its budget: see :meth:`_write_records`. Default on, since the
+            alternative is the shed removing those tool groups with nothing in their place.
         merge_answer_cache_bytes: Maximum serialized UTF-8 bytes of refused merge answers,
             default 1 MiB. Oldest answers are evicted first; zero disables retention.
         supersede_key: Names the state a preserved message holds
@@ -1927,6 +1947,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         merge_coverage_step: float = 0.05,
         merge_answer_cache_bytes: int = 1_048_576,
         state_record_budget: bool = True,
+        summarizer_records: bool = True,
         supersede_key: SupersedeKey | None = None,
         resource_tools: Sequence[ResourceTool] = (),
         resource_key: ResourceKey | None = None,
@@ -2000,6 +2021,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self.record_request_input_tokens = record_request_input_tokens
         self.merge_same_tool_first = merge_same_tool_first
         self.state_record_budget = state_record_budget
+        # Private, and fingerprinted only when off, so the default keeps the digest it had.
+        self._summarizer_records = summarizer_records
+        self._written_records: dict[str, SummarizerRecord] = {}
+        self._unwritten_groups: set[str] = set()
+        self._records_written = 0
         # Private so a strategy without one keeps the configuration fingerprint it had.
         self._supersede_key = supersede_key
         self._chain_deadline: ContextVar[float | None] = ContextVar("chain_deadline", default=None)
@@ -2675,7 +2701,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """
         self._sync_merge_coverage()
         journal = self._record_journal()
+        # Written only once set, so a conversation that never had one keeps its earlier shape.
+        written: dict[str, Any] = {}
+        if self._written_records:
+            written[WRITTEN_RECORDS_STATE] = [
+                record.to_dict() for record in self._written_records.values()
+            ]
+        if self._unwritten_groups:
+            written[UNWRITTEN_GROUPS_STATE] = sorted(self._unwritten_groups)
         return {
+            **written,
             "decisions": self.decision_state().to_dict(),
             "user_turns": self.user_turns.session_state(),
             "merge_coverage": self._merge_coverage.snapshot(),
@@ -2863,6 +2898,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             }
         self._shed_ids = {value for value in data["shed_ids"] if durable_message_id(value)}
         self._shed_groups = set(data.get("shed_groups", []))
+        self._written_records = {
+            record.anchor: record
+            for record in map(SummarizerRecord.from_dict, data.get(WRITTEN_RECORDS_STATE, []))
+        }
+        self._unwritten_groups = set(data.get(UNWRITTEN_GROUPS_STATE, []))
         self._refused_merges = _stored_refusals(data["refused_merges"])
         self._split_merges = (
             _stored_refusals(data["split_merges"]) & self._refused_merges
@@ -2945,6 +2985,19 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         workload rather than with the strategy.
         """
         return self._removed_by_record
+
+    @property
+    def summarizer_records(self) -> bool:
+        """Whether the summarizer writes the record once recall has stopped for the session."""
+        return self._summarizer_records
+
+    @property
+    def records_written(self) -> int:
+        """Records the summarizer wrote for tool groups the model never recorded.
+
+        Each is a summarizer call. Counted when accepted, not when put back on another list.
+        """
+        return self._records_written
 
     @property
     def records_reshaped(self) -> int:
@@ -3360,6 +3413,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # represented declines persisted views rather than failing the call.
         try:
             composed = settings(self)
+            if not self._summarizer_records:
+                composed[_SUMMARIZER_RECORDS_SETTING] = False
             if self._supersede_key is not None:
                 composed[_SUPERSEDE_KEY_SETTING] = _callable_fingerprint(self._supersede_key)
             # Added only when on, so a configuration without it keeps the digest it had.
@@ -3642,6 +3697,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             len(self._reshaped),
             len(self._shed_ids),
             len(self._shed_groups),
+            len(self._written_records),
             tool.decision_state(),
             user.session_state(),
             self.tokenizer,
@@ -3896,9 +3952,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         Returns whether anything was put back, the shed groups this pass may lose, and the
         prompt's size as the pass began.
         """
+        # First, so an edit that merged or rewrote one of these records finds it.
+        replayed = self._replay_written_records(messages)
         replayed = (
             self._replay_record_edits(messages) if _last_reasoning_index(messages) >= 0 else False
-        )
+        ) or replayed
         replayed = self._keep_shedding(messages) or replayed
         # Before the record phase counts records, so a stand-in and the pair it replaced are
         # never both counted.
@@ -4112,6 +4170,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         which is below the budget by :data:`DEFAULT_CHAIN_GAIN_FRACTION`'s argument. A pass that
         started is counted as reaching the target or missing it.
 
+        **A record the model never wrote.** Once recall has stopped for the session, the
+        summarizer writes the record for the tool groups the shed would otherwise take --
+        :meth:`_write_records`, ahead of every other request the chain makes, because those
+        groups are what the pass loses if the chain runs out of time.
+
         **Records first.** Model-made records are reshaped into written ones, which pays their
         values once at no summarizer cost -- :meth:`_reshape_records`, run whenever the chain
         does. The merge then runs while the prompt is short of its target and, with
@@ -4157,6 +4220,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             deadline = None if self.chain_seconds is None else monotonic() + self.chain_seconds
             token = self._chain_deadline.set(deadline)
             try:
+                changed = await self._write_records(messages, start) or changed
                 if self._background is None or not self._background.defer_merges:
                     changed = await self._merge_records(messages, start) or changed
                 else:
@@ -4191,6 +4255,229 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._chain_targets_missed += 1
         else:
             self._chain_targets_reached += 1
+        return changed
+
+    def _replay_written_records(self, messages: list[Message]) -> bool:
+        """Put back each summarizer-written record a list lacks, behind the group it follows.
+
+        The chain writes one on the list a call sends, and the stored history is then passed
+        without it. Found again by its anchor group's calls, where that group still holds the
+        values it was accepted on, and told present by its own id or lineage, so
+        a list is given each record once. The record phase after this drops what it covers,
+        as it does for a record the model wrote: nothing else of the decision is replayed.
+        """
+        if not self._written_records:
+            return False
+        # By its lineage as well, for a host that stores a record without the id it was given.
+        # Never by its text: two batches can be answered alike.
+        present = {message.message_id for message in messages} | {
+            message.additional_properties.get(LINEAGE_KEY)
+            for message in messages
+            if _is_written_record(message)
+        }
+        missing = [
+            record
+            for record in self._written_records.values()
+            if record.record_id not in present and record.lineage not in present
+        ]
+        if not missing:
+            return False
+        groups = unique_tool_groups(messages)
+        # A later call can carry the calls of a group this list no longer holds. A group the
+        # record does not quote, counting the values others quoted for its anchor when it was
+        # accepted, is another occurrence, and gets no record.
+        insertions = sorted(
+            (
+                (int(groups[record.anchor]["end_index"]) + 1, record)
+                for record in missing
+                if record.anchor in groups
+                and self.tool_results.quotes_group(
+                    messages, groups[record.anchor], record.text, shared=record.shared
+                )
+            ),
+            key=lambda found: found[0],
+            reverse=True,
+        )
+        for index, record in insertions:
+            messages.insert(index, record.message())
+        if insertions:
+            annotate_message_groups(messages)
+            annotate_token_counts(messages, tokenizer=self.tokenizer)
+        return bool(insertions)
+
+    def _unrecorded_batch(self, messages: list[Message]) -> list[dict[str, Any]]:
+        """Return the oldest unrecorded tool groups that fit one summarizer request, off the loop.
+
+        A group that does not fit a request alone is passed over for good, as one an answer
+        left uncovered is; so is a group whose calls do not identify it.
+        """
+        limit = self._record_request_limit()
+        unique = unique_tool_groups(messages)
+        prompt = DEFAULT_SUMMARIZER_RECORD_PROMPT
+
+        def fits(groups: list[dict[str, Any]]) -> bool:
+            transcript = tool_transcript(messages, groups)
+            return summary_input_tokens(prompt, transcript, tokenizer=self.tokenizer) <= limit
+
+        # Each group is counted once and the sum only estimates the request, which is then
+        # counted whole: counting every longer prefix would tokenize the batch once a group.
+        room = limit - summary_input_tokens(prompt, "", tokenizer=self.tokenizer)
+        batch: list[dict[str, Any]] = []
+        for group in self.tool_results.unrecorded_groups(messages):
+            key = tool_group_key(messages, group)
+            if key is None or key not in unique:
+                continue
+            passed = str(passed_over_key(messages, group))
+            if passed in self._unwritten_groups:
+                continue
+            cost = self.tokenizer.count_tokens(tool_transcript(messages, [group]))
+            if cost <= room:
+                batch.append(group)
+                room -= cost
+            elif batch:
+                break
+            else:
+                self._unwritten_groups.add(passed)
+        while len(batch) > 1 and not fits(batch):
+            batch.pop()
+        if batch and not fits(batch):
+            self._unwritten_groups.add(str(passed_over_key(messages, batch.pop())))
+        return batch
+
+    def _accept_written_record(
+        self, messages: list[Message], batch: list[dict[str, Any]], text: str, *, incomplete: bool
+    ) -> tuple[int, int]:
+        """Judge a summarizer's record against its batch and put it in place, off the loop.
+
+        Kept when it covers at least one group of the batch by the record half's own rule and
+        is smaller than what it covers. It then stands directly behind the newest group it
+        covers. A group it leaves uncovered is not asked for again, unless the answer was cut
+        off at the output limit and covered others: that group goes into the next batch.
+
+        Returns:
+            The groups it covers and the tokens that saves, both zero when it is refused.
+        """
+        keys = {
+            (int(group["start_index"]), int(group["end_index"])): tool_group_key(messages, group)
+            for group in batch
+        }
+
+        def span(group: dict[str, Any]) -> tuple[int, int]:
+            return int(group["start_index"]), int(group["end_index"])
+
+        # Taken before the record goes in: a group is passed over as the occurrence it is now.
+        passed = {span(group): str(passed_over_key(messages, group)) for group in batch}
+
+        def refused() -> tuple[int, int]:
+            self._unwritten_groups.update(passed.values())
+            return 0, 0
+
+        covered = self.tool_results.groups_covered_by(messages, batch, text) if text else []
+        if not covered:
+            return refused()
+        anchor = covered[-1]
+        members = [
+            member
+            for group in covered
+            for member in messages[group["start_index"] : group["end_index"] + 1]
+        ]
+        names = {
+            str(content.name)
+            for member in members
+            for content in member.contents
+            if content.type == "function_call" and content.name
+        }
+        shared = (
+            ()
+            if self.tool_results.quotes_group(messages, anchor, text)
+            else self.tool_results.shared_quotes(messages, anchor, text)
+        )
+        record = SummarizerRecord(str(keys[span(anchor)]), text, tuple(sorted(names)), shared)
+        message = record.message()
+        annotate_token_counts([message], tokenizer=self.tokenizer, force_retokenize=True)
+        saved = included_token_count(members) - included_token_count([message])
+        if saved <= 0:
+            return refused()
+        if not incomplete:
+            recorded = {span(group) for group in covered}
+            self._unwritten_groups.update(
+                key for place, key in passed.items() if place not in recorded
+            )
+        self._written_records[record.anchor] = record
+        self._records_written += 1
+        self.tool_results.insert_record(messages, anchor, message)
+        return len(covered), saved
+
+    async def _write_records(self, messages: list[Message], start: _ChainStart) -> bool:
+        """Have the summarizer write the record the model never will, before the shed runs.
+
+        **When.** Under the ``"shed"`` policy, once the bound recall middleware has stopped
+        asking this session's model for records -- its provider cannot pin a tool call and the
+        prompted ask went unanswered, or its forced calls failed. No record is coming then, the
+        chain has none to merge, and the shed that closes the pass removes whole tool groups
+        with nothing standing in for them, on every pass over the budget.
+
+        **What.** The oldest tool groups that shed would take, as many as one request holds
+        (:meth:`_record_request_limit`), sent with the guidance the recall tool gives the model.
+        The answer is a written record, judged by the rule a model-made record is: each group
+        whose values it quotes at the coverage share is dropped behind it, and the others stay
+        for the shed. Asked again, batch after batch, while the prompt is short of the target.
+
+        **Remembered.** An accepted record is kept with the calls of the group it stands
+        behind, so :meth:`_replay_written_records` puts it on every later list that lacks it.
+        A group an answer did not cover is not asked for twice.
+
+        Returns:
+            True if a record was written.
+        """
+        if (
+            not self._summarizer_records
+            or self.overflow_policy != "shed"
+            or not self.tool_results.recall_stopped
+        ):
+            return False
+        changed = False
+        while self._short_of_target(messages, start):
+            batch = await off_loop(self._unrecorded_batch, messages)
+            if not batch:
+                break
+            transcript = await off_loop(tool_transcript, messages, batch)
+            try:
+                answer = await self._ask(
+                    prompt=DEFAULT_SUMMARIZER_RECORD_PROMPT,
+                    transcript=transcript,
+                    operation=RECORD_WRITE,
+                    input_limit=self._record_request_limit(),
+                )
+            except (_ChainTimeSpent, SummaryRateLimited):
+                # The chain's next step reads the deadline itself; what was written stands.
+                break
+            if answer is None:
+                break
+            text = answer.usable_text()
+            assert isinstance(text, str)
+            covered, saved = await off_loop(
+                self._accept_written_record,
+                messages,
+                batch,
+                text.strip(),
+                incomplete=answer.incomplete,
+            )
+            if not covered:
+                logger.warning(
+                    "Compaction refused a summarizer-written record for %d tool groups: it "
+                    "covers none of them in fewer tokens; they stay for the overflow policy.",
+                    len(batch),
+                )
+                continue
+            changed = True
+            logger.info(
+                "Compaction wrote a record with its summarizer, recall having stopped: "
+                "groups=%d covered=%d saved_tokens=%d.",
+                len(batch),
+                covered,
+                saved,
+            )
         return changed
 
     def _check_chain_deadline(self) -> None:
@@ -6679,7 +6966,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         *,
         prompt: str,
         transcript: str,
-        operation: RecordReduction = "merge",
+        operation: RecordReduction | Literal["write"] = "merge",
         input_limit: int | None = None,
     ) -> _RecordAnswer | None:
         """Return the summarizer's answer to one merge or rewrite request.
