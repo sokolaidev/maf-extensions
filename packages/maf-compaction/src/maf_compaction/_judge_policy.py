@@ -51,3 +51,15 @@ class RecordRolePolicy:
             or self.timeout_seconds <= 0
         ):
             raise ValueError("timeout_seconds must be finite and positive")
+
+
+@dataclass(frozen=True)
+class RecordRoleIdentity:
+    """Expected response model and non-secret host configuration identity for verdict reuse."""
+
+    model_id: str
+    configuration_id: str
+
+    def __post_init__(self) -> None:
+        if not _nonempty_text(self.model_id) or not _nonempty_text(self.configuration_id):
+            raise ValueError("model_id and configuration_id must be nonempty text")
