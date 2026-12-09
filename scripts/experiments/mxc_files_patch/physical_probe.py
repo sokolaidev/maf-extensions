@@ -20,7 +20,7 @@ from maf_sandbox_mxc.host_call import digest
 from maf_sandbox_mxc.host_store import Refused
 from maf_sandbox_mxc.native_journal import NativeJournal
 from maf_sandbox_mxc.physical import VERSION, Policy
-from maf_sandbox_mxc.process_identity import Identity, stopped
+from maf_sandbox_mxc.process_identity import Identity, capture, stopped
 from maf_sandbox_mxc.shared_store import PRELAUNCH_VERSION, SharedStore
 
 from scripts.experiments.mxc_files_patch.deletion_probe import LIMITS
@@ -95,6 +95,12 @@ def candidate_files(candidate: Path) -> dict[str, bytes]:
         item["name"]: data[item["offset"] : item["offset"] + item["bytes"]]
         for item in inventory["files"]
     }
+
+
+def supervisor_identity() -> dict[str, int | str]:
+    """Distinguish sequential workers when the OS reuses a PID."""
+    identity = capture(os.getpid())
+    return {"pid": identity.pid, "process_created": identity.created}
 
 
 def worker(
@@ -182,7 +188,7 @@ def worker(
             }
         atomic_report(
             state / f"{stage}.json",
-            {"pid": os.getpid(), "before": before, "after": audit(store, policy), **evidence},
+            {**supervisor_identity(), "before": before, "after": audit(store, policy), **evidence},
         )
 
 
