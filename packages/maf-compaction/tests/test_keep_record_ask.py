@@ -84,10 +84,14 @@ async def call(middleware, messages, options, reply, *, stream=False, lists=None
         sent.append(list(prepared))
         if lists is not None:
             lists.append(prepared)
-        response = ChatResponse(messages=reply)
+        replies = reply if isinstance(reply, list) else [reply]
+        response = ChatResponse(messages=replies)
 
         async def updates():
-            yield ChatResponseUpdate(role="assistant", contents=list(reply.contents))
+            for message in replies:
+                yield ChatResponseUpdate(
+                    role="assistant", contents=list(message.contents), message_id=message.message_id
+                )
 
         context.result = (
             ResponseStream(updates(), finalizer=lambda _: response) if stream else response
@@ -384,7 +388,7 @@ async def test_a_lookup_that_reuses_the_record_call_id_is_never_the_anchor():
     sent, _ = await call(middleware, following, options, Message("assistant", ["A."]))
     assert wire(sent[: len(forced)]) == wire(forced)
     assert [m.role for m in sent[len(forced) :]] == ["assistant", "tool"]
-    assert middleware.session_state()["kept_asks"] == [["occurrence:record1", FEEDBACK]]
+    assert middleware.session_state()["kept_asks"] == [["occurrence:record1", FEEDBACK, 0]]
 
 
 async def test_records_sharing_a_call_id_each_get_their_own_ask():
@@ -447,3 +451,58 @@ async def test_a_discarded_forced_call_resends_with_the_kept_ask_and_cleans_it_u
     assert wire(resent[: len(forced)]) == wire(forced)
     assert all(not asks(sent) for sent in lists)
     assert not asks(context.messages)
+
+
+def reasoning(index=0):
+    thought = Content.from_text_reasoning(text="Keep these facts.")
+    thought.additional_properties["signature"] = f"signature-{index}"
+    return Message("assistant", [thought], message_id=f"think{index}")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_the_ask_goes_before_reasoning_the_forced_reply_sent_ahead_of_its_record(stream):
+    middleware, gate = recall(keep_record_ask=True)
+    middleware._force_next = True
+    middleware._feedback = FEEDBACK
+    options = {"tools": [make_recall_tool(gate)]}
+    messages = history()
+    record = Message("assistant", [record_call()], message_id="answer0")
+    forced, _ = await call(middleware, messages, options, [reasoning(), record], stream=stream)
+    following = [
+        *messages,
+        reasoning(),
+        Message("assistant", [record_call()], message_id="answer0"),
+        Message("tool", [Content.from_function_result(call_id="record", result="Recorded.")]),
+    ]
+    sent, _ = await call(middleware, following, options, Message("assistant", ["A."]))
+    assert wire(sent) == wire([*forced, *following[len(messages) :]])
+    assert middleware.session_state()["kept_asks"][0][2] == 1
+
+
+async def test_a_provider_named_reply_keeps_its_ask_once_the_call_gets_an_occurrence_id():
+    middleware, gate = recall(keep_record_ask=True)
+    middleware._force_next = True
+    middleware._feedback = FEEDBACK
+    options = {"tools": [make_recall_tool(gate)]}
+    messages = history()
+    named = Message("assistant", [record_call()], message_id="resp_7f3")
+    forced, _ = await call(middleware, messages, options, named)
+    assert middleware.session_state()["kept_asks"][0][0] == "message:resp_7f3:0"
+    # Function invocation names the call's occurrence after the reply is read.
+    following = [
+        *messages,
+        Message("assistant", [record_call(occurrence="af-call-1")], message_id="resp_7f3"),
+        Message("tool", [Content.from_function_result(call_id="record", result="Recorded.")]),
+    ]
+    sent, _ = await call(middleware, following, options, Message("assistant", ["A."]))
+    assert wire(sent[: len(forced)]) == wire(forced)
+    assert middleware.session_state()["kept_asks"][0][0] == "occurrence:af-call-1"
+
+
+@pytest.mark.parametrize("lead", [-1, 17, True, "1", 1.0])
+async def test_restore_refuses_a_malformed_reply_lead(lead):
+    middleware, _ = recall(keep_record_ask=True)
+    middleware.restore_session_state(
+        {**middleware.session_state(), "kept_asks": [["call:record", FEEDBACK, lead]]}
+    )
+    assert middleware.session_state()["kept_asks"] == []

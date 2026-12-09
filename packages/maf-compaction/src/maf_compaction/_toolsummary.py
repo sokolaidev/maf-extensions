@@ -423,6 +423,30 @@ def _call_identity(message: Message, position: int) -> str:
     )
 
 
+def _identity_forms(message: Message, position: int) -> set[str]:
+    """Every form :func:`_call_identity` gives the call at ``position`` as it gains ids."""
+    content = message.contents[position]
+    forms = {_call_identity(message, position)}
+    if message.message_id and not re.fullmatch(r"msg_[0-9]+", message.message_id):
+        forms.add(f"message:{message.message_id}:{position}")
+    if content.call_id:
+        forms.add(f"call:{content.call_id}")
+    return forms
+
+
+def _reply_start(messages: Sequence[Message], index: int, lead: int) -> int:
+    """Step back over the ``lead`` sent assistant messages a forced reply put before ``index``."""
+    start = index
+    while lead and start > 0:
+        previous = messages[start - 1]
+        if not previous.additional_properties.get(EXCLUDED_KEY, False):
+            if previous.role != "assistant":
+                break
+            lead -= 1
+        start -= 1
+    return start
+
+
 def _recall_results(
     messages: Sequence[Message],
     matches: dict[ContentPosition, tuple[ContentPosition, ...]] | None = None,
@@ -3531,6 +3555,8 @@ def _restore_feedback(feedback: object) -> str:
 #: Kept asks remembered at most: each normally goes with the next pass that folds its record.
 _MAX_KEPT_ASKS: Final = 64
 _MAX_RECORD_IDENTITY_CHARS: Final = 1024
+#: Messages a forced reply may put before its record's call that a kept ask steps back over.
+_MAX_ASK_LEAD: Final = 16
 #: The forms :func:`_call_identity` writes.
 _CALL_IDENTITY_PREFIXES: Final = ("occurrence:", "message:", "call:")
 
@@ -3746,8 +3772,9 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         self.pending_record_share = pending_record_share
         self.forced_call_check = forced_call_check
         self.keep_record_ask = keep_record_ask
-        #: Each kept ask's text, by the occurrence identity of the record call that answered it.
-        self._kept_asks: dict[str, str] = {}
+        #: Each kept ask's text, and how many messages of its forced reply came before the
+        #: record's call, by the identity of the record call that answered it.
+        self._kept_asks: dict[str, tuple[str, int]] = {}
         #: The record strategy's protected head, in groups: the over-budget relief credits no
         #: group there. Set by the strategy's ``bind_recall``, or from the strategy a call
         #: carries; 0 credits every position.
@@ -3803,7 +3830,9 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             "value_records": sorted(self._value_records),
             "pin_disabled_reason": self._pin_disabled_reason,
             "feedback": self._feedback,
-            "kept_asks": [[identity, text] for identity, text in self._kept_asks.items()],
+            "kept_asks": [
+                [identity, text, lead] for identity, (text, lead) in self._kept_asks.items()
+            ],
         }
 
     def restore_session_state(self, data: dict[str, Any]) -> None:
@@ -3822,17 +3851,20 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         self._kept_asks = {}
         saved = data.get("kept_asks", [])
         for entry in cast(list[object], saved if isinstance(saved, list) else [])[-_MAX_KEPT_ASKS:]:
-            if not isinstance(entry, list) or len(cast(list[object], entry)) != 2:
+            if not isinstance(entry, list) or len(cast(list[object], entry)) not in (2, 3):
                 continue
-            identity, text = cast(list[object], entry)
+            identity, text, *rest = cast(list[object], entry)
+            lead = rest[0] if rest else 0
             if (
                 isinstance(identity, str)
                 and len(identity) <= _MAX_RECORD_IDENTITY_CHARS
                 and identity.startswith(_CALL_IDENTITY_PREFIXES)
                 and identity not in _CALL_IDENTITY_PREFIXES
                 and self._is_own_ask(text)
+                and type(lead) is int
+                and 0 <= lead <= _MAX_ASK_LEAD
             ):
-                self._kept_asks[identity] = cast(str, text)
+                self._kept_asks[identity] = (cast(str, text), lead)
 
     def _is_own_ask(self, text: object) -> bool:
         """Return whether ``text`` is an ask this middleware could have sent."""
@@ -3850,9 +3882,9 @@ class ToolResultRecallMiddleware(ChatMiddleware):
                 return True
         return False
 
-    def _keep_ask(self, identity: str, text: str) -> None:
+    def _keep_ask(self, identity: str, text: str, lead: int) -> None:
         self._kept_asks.pop(identity, None)
-        self._kept_asks[identity] = text
+        self._kept_asks[identity] = (text, min(lead, _MAX_ASK_LEAD))
         while len(self._kept_asks) > _MAX_KEPT_ASKS:
             del self._kept_asks[next(iter(self._kept_asks))]
 
@@ -3860,11 +3892,13 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         """Send each kept ask before its record's call; forget one whose call is not sent.
 
         A record is found among recall calls only, so a lookup that reuses the record's call id
-        is never an anchor, and by its call's occurrence identity. The framework gives a call
-        that identity only after the forced response is read, so an ask is first kept under
-        its record's call id and moves to the occurrence identity on the first call that sends
-        exactly one recall call with that id. A key that more than one sent recall call
-        matches, as a reused call id can, anchors nothing and is forgotten.
+        is never an anchor. An ask is kept under the identity its call had when the forced
+        reply was read; the framework can give the call its occurrence id only afterwards, so
+        any form the call's identity takes (occurrence, stable message id and position, or call
+        id) matches, and the ask moves to the call's current identity. A key that more than
+        one sent recall call matches, as a reused call id can, anchors nothing and is
+        forgotten. The ask goes before the messages of the forced reply that came before the
+        record's call, such as a separate reasoning message, as it did on the forced request.
         """
         if not self.keep_record_ask or not self._kept_asks:
             return False
@@ -3876,18 +3910,20 @@ class ToolResultRecallMiddleware(ChatMiddleware):
                 if content.type != "function_call" or content.name != RECALL_TOOL_NAME:
                     continue
                 identity = _call_identity(message, position)
-                keys = {identity, f"call:{content.call_id}"} if content.call_id else {identity}
-                for key in keys & self._kept_asks.keys():
+                for key in _identity_forms(message, position) & self._kept_asks.keys():
                     found.setdefault(key, []).append((index, identity))
-        kept: dict[str, str] = {}
+        kept: dict[str, tuple[str, int]] = {}
         anchors: dict[int, str] = {}
-        for key, text in self._kept_asks.items():
+        for key, (text, lead) in self._kept_asks.items():
             hits = found.get(key, [])
-            if len(hits) != 1 or hits[0][0] in anchors:
+            if len(hits) != 1:
                 continue
             index, identity = hits[0]
-            kept[identity] = text
-            anchors[index] = text
+            start = _reply_start(messages, index, lead)
+            if start in anchors:
+                continue
+            kept[identity] = (text, lead)
+            anchors[start] = text
         self._kept_asks = kept
         for index in sorted(anchors, reverse=True):
             messages.insert(
@@ -4251,7 +4287,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         # The ask the last attempt sent, the identity of the record call that answered it, and
         # whether the list of the call going out carries kept asks.
         sent_ask: str | None = None
-        answering_record: str | None = None
+        answering_record: tuple[str, int] | None = None
         kept_sent = False
 
         async def compact(messages: list[Message]) -> bool:
@@ -4353,8 +4389,8 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             ]
             answering_record = next(
                 (
-                    _call_identity(message, position)
-                    for message in response.messages
+                    (_call_identity(message, position), lead)
+                    for lead, message in enumerate(response.messages)
                     for position, content in enumerate(message.contents)
                     if content.type == "function_call" and content.name == RECALL_TOOL_NAME
                 ),
@@ -4491,8 +4527,8 @@ class ToolResultRecallMiddleware(ChatMiddleware):
                     await attempt_with_fallback()
             else:
                 await attempt_with_fallback()
-            if self.keep_record_ask and sent_ask is not None and answering_record:
-                self._keep_ask(answering_record, sent_ask)
+            if self.keep_record_ask and sent_ask is not None and answering_record is not None:
+                self._keep_ask(answering_record[0], sent_ask, answering_record[1])
         except (MiddlewareFailure, MiddlewareTermination):
             if forced_this_call:
                 self._requeue_forced(reforced=reforced_this_call)
