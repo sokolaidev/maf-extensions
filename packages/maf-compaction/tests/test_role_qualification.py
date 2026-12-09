@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from role_qualification import _conflicting_inputs, _summaries, compare, long_pass, qualify
+from role_qualification import _conflicting_inputs, _summaries, compare, qualify
 from role_qualification_cases import cases, read_answer
 
 pytestmark = pytest.mark.anyio
@@ -106,22 +106,54 @@ def test_reader_rejects_context_with_the_wrong_role_and_contradictions():
     assert read_answer(case, "Route the parcel to Q-9356.") == "Q-9356"
 
 
-@pytest.mark.parametrize("isolated", [False, True])
-async def test_long_qualification_transport_counts_and_source_note(isolated):
+async def test_full_qualification_accounts_for_all_model_requests(record_property):
     calls = []
 
     async def send(payload):
-        calls.append(len(payload["questions"]))
+        count = len(payload["questions"])
+        calls.append(count)
         return {
             "model": "Microsoft-Decision-1.1",
             "answers": {
                 key: {"type": "choice", "choice": "uncertain", "probabilities": {"uncertain": 1.0}}
                 for key in payload["questions"]
             },
+            "usage": {"input_tokens": count + 1, "output_tokens": count},
         }
 
-    result = await long_pass(send, "unit-test", isolated=isolated, sibling_note=True)
-    assert sum(calls) == result["summarizer_calls"] == 18
-    assert len(result["transport_attempts"]) == len(result["requests"]) == len(calls)
-    assert calls == ([1] * 18 if isolated else [8, 8, 2])
-    assert sum("archive this receipt." in str(item) for item in result["evidence"].values()) == 1
+    report = await qualify(send, "unit-test")
+    assert report["meets_fixture_criteria"] is False
+    assert report["summary"]["judge"]["transport"]["attempts"] == 26
+    assert report["summary"]["combined"]["transport"]["attempts"] == 21
+    runs = report["long_passes"]
+    assert [(run["sibling_note"], run["isolated"]) for run in runs] == [
+        (False, True),
+        (False, False),
+        (True, True),
+        (True, False),
+    ]
+    assert len(calls) == 89
+    for run in runs:
+        sizes = [1] * 18 if run["isolated"] else [8, 8, 2]
+        transport = run["transport"]
+        assert transport["questions_per_request"] == sizes
+        assert transport["attempts"] == len(run["requests"]) == len(sizes)
+        assert transport["input_tokens"] == 18 + len(sizes) and transport["output_tokens"] == 18
+        assert run["routed_questions"] == run["summarizer_calls"] == 18
+        assert run["budget_skips"] == run["decisive_routed_observations"] == 0
+        assert sum(
+            "archive this receipt." in str(item) for item in run["evidence"].values()
+        ) == int(run["sibling_note"])
+    comparisons = report["batch_comparisons"]
+    assert [len(row["changed_evidence"]) for row in comparisons] == [0, 0, 1, 1]
+    assert all(not row["changed_verdicts"] for row in comparisons)
+    record_property(
+        "qualification_transport_double",
+        json.dumps(
+            {
+                "attempts": len(calls),
+                "batch_comparisons": comparisons,
+                "long_request_sizes": [run["transport"]["questions_per_request"] for run in runs],
+            }
+        ),
+    )
