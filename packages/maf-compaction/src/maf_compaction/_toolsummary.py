@@ -2755,6 +2755,90 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         records = _preserve_records(messages)
         self._records_in_conversation = max(self._records_in_conversation, records)
 
+    @property
+    def recall_stopped(self) -> bool:
+        """Whether the bound middleware has stopped asking the model for records this session."""
+        return self._recall_disabled()
+
+    def unrecorded_groups(self, messages: list[Message]) -> list[dict[str, Any]]:
+        """Return the tool groups a record could replace that the fallback's shed would take.
+
+        Whole, unclaimed groups still being sent, between the fallback's head and tail, oldest
+        first. The composed row's seam for a record written without the model; this strategy
+        never calls it itself.
+
+        Args:
+            messages: The conversation. Already grouped.
+        """
+        spans = group_messages(messages)
+        band = {
+            (int(group["start_index"]), int(group["end_index"]))
+            for group in self.fallback._middle_band(messages, spans)  # pyright: ignore[reportPrivateUsage]
+        }
+        candidates = self._record_candidates(messages, len(messages), _recall_results(messages))
+        return [
+            group
+            for group, _, _ in candidates
+            if (int(group["start_index"]), int(group["end_index"])) in band
+            and not all(
+                message.additional_properties.get(EXCLUDED_KEY, False)
+                for message in messages[group["start_index"] : group["end_index"] + 1]
+            )
+        ]
+
+    def groups_covered_by(
+        self, messages: list[Message], groups: list[dict[str, Any]], text: str
+    ) -> list[dict[str, Any]]:
+        """Return which of ``groups`` a record reading ``text`` behind them would cover.
+
+        Judged as :meth:`_drop_before` would judge it with that record in place, standing
+        records included, and without leaving it there.
+
+        Args:
+            messages: The conversation, left as it was.
+            groups: Tool groups from :meth:`unrecorded_groups`, oldest first.
+            text: The record's own text.
+        """
+        insertion = int(groups[-1]["end_index"]) + 1
+        wanted = {(int(group["start_index"]), int(group["end_index"])) for group in groups}
+        messages.insert(insertion, build_record_message(text))
+        try:
+            anchor = find_record_index(messages)
+            if anchor is None:
+                return []
+            recall_results = _recall_results(messages)
+            candidates = self._record_candidates(messages, anchor, recall_results)
+            _, quoted, named = self._record_coverage(messages, anchor, candidates, recall_results)
+            return [
+                group
+                for group, names, values in candidates
+                if (int(group["start_index"]), int(group["end_index"])) in wanted
+                and self._is_covered(quoted, names=names, values=values, named=named)
+            ]
+        finally:
+            del messages[insertion]
+
+    def insert_record(
+        self, messages: list[Message], group: dict[str, Any], record: Message
+    ) -> None:
+        """Put a written record directly behind ``group`` and drop what the records now cover.
+
+        Args:
+            messages: The conversation, mutated in place. Already grouped.
+            group: The newest tool group the record covers.
+            record: A written record, identified.
+        """
+        insertion = int(group["end_index"]) + 1
+        messages.insert(insertion, record)
+        annotate_message_groups(messages, from_index=insertion)
+        annotate_token_counts(messages, tokenizer=self.tokenizer, from_index=insertion)
+        self._records = max(self._records, 1)
+        records = _preserve_records(messages)
+        self._records_in_conversation = max(self._records_in_conversation, records)
+        anchor = find_record_index(messages)
+        if anchor is not None:
+            self._drop_before(messages, anchor)
+
     def _record_candidates(
         self, messages: list[Message], anchor: int, recall_results: dict[int, str]
     ) -> list[_RecordCandidate]:

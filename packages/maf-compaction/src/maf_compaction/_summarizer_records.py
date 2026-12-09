@@ -1,0 +1,157 @@
+"""Records the summarizer writes for tool groups the agent's model never recorded.
+
+The record half keeps tool history by having the agent's model write a record through the
+recall tool. A provider that cannot pin a tool call, or a model that ignores the ask, ends
+recall for the session, and from then on the over-budget shed removes whole tool groups with
+nothing standing in for them. The composed strategy then asks its summarizer for the record
+instead. What is here is the request it sends and what it remembers of an accepted answer, so
+a later pass over a list that lacks the record puts it back without asking again.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Any, Final, Literal
+
+from agent_framework import Message
+from agent_framework._compaction import group_messages
+
+from ._toolsummary import (
+    RECALL_VALUES_DESCRIPTION,
+    RECORD_TOOLS_KEY,
+    merged_record_messages,
+)
+
+#: Metadata naming who wrote a written record, when it was not the agent's model.
+RECORD_WRITER_KEY: Final[str] = "maf_compaction_record_writer"
+
+#: :data:`RECORD_WRITER_KEY` on a record the summarizer wrote from tool results.
+RECORD_WRITER_SUMMARIZER: Final[str] = "summarizer"
+
+#: The operation a summarizer-written record's request is logged as.
+RECORD_WRITE: Final[Literal["write"]] = "write"
+
+#: Starts the lineage of a summarizer-written record, ahead of its anchor group's key.
+_LINEAGE_PREFIX: Final[str] = "summarizer:"
+
+#: Characters of a call's arguments the request shows. The model wrote them, so they only place
+#: the result; what the record must keep is in the result, which is sent whole.
+_CALL_ARGUMENTS_CHARS: Final[int] = 400
+
+_CUT: Final[str] = "..."
+
+#: What the summarizer is asked when it writes the record the agent's model never wrote.
+#:
+#: The same guidance the recall tool gives that model for its ``values`` argument, so both
+#: writers aim at one kind of record and the coverage check reads them alike. Each call is
+#: named because a result with no distinctive value is judged by its tool's name.
+DEFAULT_SUMMARIZER_RECORD_PROMPT: Final[str] = (
+    "You write an internal compaction record for an AI agent. The numbered tool calls below, "
+    "with their results, are about to be removed from the agent's conversation to save space, "
+    "and your record is all that will remain of them. It is not a reply shown to a user. "
+    f"Write: {RECALL_VALUES_DESCRIPTION} "
+    "Name the tool of every numbered call, once for each call. Reply with the record only."
+)
+
+
+def tool_group_key(messages: list[Message], group: dict[str, Any]) -> str | None:
+    """Identify a tool group by its calls, the same in every list that holds the group.
+
+    The provider's call ids and the tools' names, and nothing a pass rewrites in place: a
+    result shortened or an argument replaced since leaves the key as it was. None for a span
+    with no identified call.
+    """
+    calls = sorted(
+        (str(content.call_id), str(content.name or ""))
+        for message in messages[group["start_index"] : group["end_index"] + 1]
+        for content in message.contents
+        if content.type == "function_call" and content.call_id
+    )
+    if not calls:
+        return None
+    text = "\n".join(f"{call_id}\t{name}" for call_id, name in calls)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def unique_tool_groups(messages: list[Message]) -> dict[str, dict[str, Any]]:
+    """Return each tool group whose :func:`tool_group_key` no other group shares, by that key.
+
+    A provider that reuses call ids gives two groups one key; neither can then say where a
+    record belongs, so neither is offered.
+    """
+    keyed = [
+        (key, group)
+        for group in group_messages(messages)
+        if group.get("kind") == "tool_call" and (key := tool_group_key(messages, group)) is not None
+    ]
+    counts = Counter(key for key, _ in keyed)
+    return {key: group for key, group in keyed if counts[key] == 1}
+
+
+def _entry(messages: list[Message], group: dict[str, Any], number: int) -> str:
+    calls: list[str] = []
+    results: list[str] = []
+    for message in messages[group["start_index"] : group["end_index"] + 1]:
+        for content in message.contents:
+            if content.type == "function_call":
+                arguments = content.arguments
+                shown = arguments if isinstance(arguments, str) else str(arguments or "")
+                if len(shown) > _CALL_ARGUMENTS_CHARS:
+                    shown = shown[:_CALL_ARGUMENTS_CHARS] + _CUT
+                calls.append(f"{content.name}({shown})")
+            elif content.type == "function_result":
+                results.append(
+                    content.result if isinstance(content.result, str) else str(content.result)
+                )
+    return f"{number}. {'; '.join(calls)}\n" + "\n".join(results)
+
+
+def tool_transcript(messages: list[Message], groups: list[dict[str, Any]]) -> str:
+    """Return ``groups`` as the summarizer is sent them: each call, numbered, then its results."""
+    return "\n\n".join(_entry(messages, group, number) for number, group in enumerate(groups, 1))
+
+
+@dataclass
+class SummarizerRecord:
+    """One accepted summarizer-written record, as a later pass needs it to put it back.
+
+    Attributes:
+        anchor: The :func:`tool_group_key` of the newest group the record covers, which it
+            stands directly behind.
+        text: The record's own text.
+        tools: The tools whose results it covers, as a merged record carries them.
+        record_id: The id of the message it is inserted as.
+        record_text: That message's text.
+    """
+
+    anchor: str
+    text: str
+    tools: tuple[str, ...] = ()
+    record_id: str = field(init=False, compare=False)
+    record_text: str = field(init=False, compare=False)
+
+    def __post_init__(self) -> None:
+        message = self.message()
+        self.record_id = str(message.message_id)
+        self.record_text = message.text
+
+    def message(self) -> Message:
+        """Build the record's message: a written record with a lineage, an id and its writer."""
+        record = merged_record_messages(self.text, f"{_LINEAGE_PREFIX}{self.anchor}")[0]
+        record.additional_properties[RECORD_WRITER_KEY] = RECORD_WRITER_SUMMARIZER
+        if self.tools:
+            record.additional_properties[RECORD_TOOLS_KEY] = list(self.tools)
+        return record
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the record as a JSON-safe value."""
+        return {"anchor": self.anchor, "text": self.text, "tools": list(self.tools)}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SummarizerRecord:
+        """Restore a record serialized by :meth:`to_dict`."""
+        return cls(
+            str(data["anchor"]), str(data["text"]), tuple(str(name) for name in data["tools"])
+        )
