@@ -582,13 +582,42 @@ def test_a_record_accepted_on_coverage_shared_with_another_is_put_back() -> None
     keys = list(unique_tool_groups(messages))
     groups = unique_tool_groups(messages)
     older = SummarizerRecord(keys[1], "lookup_1 returned CODE-0001, AA-1111 and BB-2222.")
-    newer = SummarizerRecord(keys[2], "lookup_2 returned CC-3333 and DD-4444.")
-    quotes = strategy.tool_results.quotes_group
-    assert not quotes(messages, groups[newer.anchor], newer.text), "the premise: not alone"
-    assert quotes(messages, groups[newer.anchor], f"{older.text}\n{newer.text}")
+    text = "lookup_2 returned CC-3333 and DD-4444."
+    assert not strategy.tool_results.quotes_group(messages, groups[keys[2]], text), "not alone"
+    standing = copy.deepcopy(messages)
+    standing.insert(int(groups[keys[1]]["end_index"]) + 1, older.message())
+    _size(standing)
+    placed = unique_tool_groups(standing)[keys[2]]
+    assert strategy._accept_written_record(standing, [placed], text, incomplete=False)[0] == 1
+    newer = strategy._written_records[keys[2]]
+    shared = newer.shared
+    assert shared == ("AA-1111", "BB-2222")
+    assert SummarizerRecord.from_dict(newer.to_dict()).shared == shared
+    assert "shared" not in older.to_dict()
     strategy._written_records = {older.anchor: older, newer.anchor: newer}
 
     assert strategy._replay_written_records(messages)
 
     written = [m.additional_properties[LINEAGE_KEY] for m in messages if _is_written_record(m)]
     assert written == [older.lineage, newer.lineage]
+
+
+def test_another_saved_record_does_not_vouch_for_a_reused_identity() -> None:
+    """A record whose own anchor is trimmed away quotes the new values: the old one stays off."""
+    strategy = _stopped(_Summarizer(), budget=10_000)
+    messages = _history(4)
+    _size(messages)
+    keys = list(unique_tool_groups(messages))
+    stale = SummarizerRecord(keys[2], "lookup_2 returned CODE-0002.")
+    other = SummarizerRecord(keys[3], "lookup_3 returned CODE-0003 and CODE-9999.")
+    strategy._written_records = {stale.anchor: stale, other.anchor: other}
+
+    trimmed = copy.deepcopy(messages)
+    del trimmed[8:10]
+    trimmed[7].contents[0].result = "code=CODE-9999 " + "x" * 400
+    _size(trimmed)
+    present = unique_tool_groups(trimmed)
+    assert stale.anchor in present and other.anchor not in present, "the premise"
+
+    assert not strategy._replay_written_records(trimmed)
+    assert not any(_is_written_record(m) for m in trimmed)

@@ -2818,21 +2818,41 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         finally:
             del messages[insertion]
 
-    def standing_record_text(self, messages: list[Message]) -> str:
-        """Return the text of every record ``messages`` holds, as the coverage check reads them."""
-        recall_results = _recall_results(messages)
-        return "\n".join(
-            text for message in messages if (text := _record_text(message, recall_results))
-        )
+    def shared_quotes(
+        self, messages: list[Message], group: dict[str, Any], text: str
+    ) -> tuple[str, ...]:
+        """Return ``group``'s distinctive values the list's records quote and ``text`` does not.
 
-    def quotes_group(self, messages: list[Message], group: dict[str, Any], text: str) -> bool:
+        What a record reading ``text`` leans on the standing records for when it covers
+        ``group`` with them. Kept with the record, it lets :meth:`quotes_group` recognise the
+        group again on a list that no longer holds those records.
+        """
+        values = self._result_tokens.tokens(_group_result_text(messages, group))
+        recall_results = _recall_results(messages)
+        standing: set[str] = set()
+        for message in messages:
+            if record := _record_text(message, recall_results):
+                standing.update(_tokens(record, fold_case=False))
+        return tuple(sorted((values & standing) - set(_tokens(text, fold_case=False))))
+
+    def quotes_group(
+        self,
+        messages: list[Message],
+        group: dict[str, Any],
+        text: str,
+        *,
+        shared: Iterable[str] = (),
+    ) -> bool:
         """Return whether ``text`` quotes ``group``'s distinctive values at the coverage share.
 
         True for a group that holds none: there is nothing to tell it by. The composed row's
         check that a group found again by its calls is the one a record was written from.
+
+        Keyword Args:
+            shared: Values of that group other records quoted for it, from :meth:`shared_quotes`.
         """
         values = self._result_tokens.tokens(_group_result_text(messages, group))
-        quoted = set(_tokens(text, fold_case=False))
+        quoted = set(_tokens(text, fold_case=False)) | set(shared)
         return len(values & quoted) >= ceil(len(values) * self.coverage_share)
 
     def insert_record(

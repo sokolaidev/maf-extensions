@@ -39,6 +39,7 @@ UNWRITTEN_GROUPS_STATE: Final[str] = "unwritten_groups"
 
 #: Starts the lineage of a summarizer-written record, ahead of its anchor group's key.
 _LINEAGE_PREFIX: Final[str] = "summarizer:"
+_SHARED_FIELD: Final[str] = "shared"
 
 #: Characters of a call's arguments the request shows. The model wrote them, so they only place
 #: the result; what the record must keep is in the result, which is sent whole.
@@ -148,6 +149,7 @@ class SummarizerRecord:
             stands directly behind.
         text: The record's own text.
         tools: The tools whose results it covers, as a merged record carries them.
+        shared: The anchor's values other records quoted for it when this one was accepted.
         record_id: The id of the message it is inserted as.
         lineage: That message's lineage, which no other record's anchor gives.
     """
@@ -155,6 +157,7 @@ class SummarizerRecord:
     anchor: str
     text: str
     tools: tuple[str, ...] = ()
+    shared: tuple[str, ...] = ()
     record_id: str = field(init=False, compare=False)
     lineage: str = field(init=False, compare=False)
 
@@ -172,11 +175,21 @@ class SummarizerRecord:
 
     def to_dict(self) -> dict[str, Any]:
         """Return the record as a JSON-safe value."""
-        return {"anchor": self.anchor, "text": self.text, "tools": list(self.tools)}
+        data: dict[str, Any] = {
+            "anchor": self.anchor,
+            "text": self.text,
+            "tools": list(self.tools),
+        }
+        if self.shared:
+            data[_SHARED_FIELD] = list(self.shared)
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SummarizerRecord:
         """Restore a record serialized by :meth:`to_dict`."""
         return cls(
-            str(data["anchor"]), str(data["text"]), tuple(str(name) for name in data["tools"])
+            str(data["anchor"]),
+            str(data["text"]),
+            tuple(str(name) for name in data["tools"]),
+            tuple(str(value) for value in data.get(_SHARED_FIELD, ())),
         )

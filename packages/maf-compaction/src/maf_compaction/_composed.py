@@ -4261,7 +4261,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
 
         The chain writes one on the list a call sends, and the stored history is then passed
         without it. Found again by its anchor group's calls, where that group still holds the
-        values the records quote between them, and told present by its own id or lineage, so
+        values it was accepted on, and told present by its own id or lineage, so
         a list is given each record once. The record phase after this drops what it covers,
         as it does for a record the model wrote: nothing else of the decision is replayed.
         """
@@ -4282,22 +4282,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if not missing:
             return False
         groups = unique_tool_groups(messages)
-        # A later call can carry the calls of a group this list no longer holds. A record was
-        # accepted behind a group the records covered together, standing ones and its own
-        # answer, so the same is asked here: a group the list's records and this session's
-        # written ones do not quote between them is another occurrence, and gets no record.
-        recorded = "\n".join(
-            [
-                self.tool_results.standing_record_text(messages),
-                *(record.text for record in self._written_records.values()),
-            ]
-        )
+        # A later call can carry the calls of a group this list no longer holds. A group the
+        # record does not quote, counting the values others quoted for its anchor when it was
+        # accepted, is another occurrence, and gets no record.
         insertions = sorted(
             (
                 (int(groups[record.anchor]["end_index"]) + 1, record)
                 for record in missing
                 if record.anchor in groups
-                and self.tool_results.quotes_group(messages, groups[record.anchor], recorded)
+                and self.tool_results.quotes_group(
+                    messages, groups[record.anchor], record.text, shared=record.shared
+                )
             ),
             key=lambda found: found[0],
             reverse=True,
@@ -4385,7 +4380,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             for content in member.contents
             if content.type == "function_call" and content.name
         }
-        record = SummarizerRecord(str(keys[span(anchor)]), text, tuple(sorted(names)))
+        shared = (
+            ()
+            if self.tool_results.quotes_group(messages, anchor, text)
+            else self.tool_results.shared_quotes(messages, anchor, text)
+        )
+        record = SummarizerRecord(str(keys[span(anchor)]), text, tuple(sorted(names)), shared)
         message = record.message()
         annotate_token_counts([message], tokenizer=self.tokenizer, force_retokenize=True)
         saved = included_token_count(members) - included_token_count([message])
