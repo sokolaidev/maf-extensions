@@ -3192,6 +3192,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         host that restores one half on its own, through ``tool_results`` or ``user_turns``,
         calls this itself. ``reason`` and ``outcome`` are logged at DEBUG when a view was held,
         with ``session_id`` when the caller releases a view on behalf of another session.
+        To end a registry-managed turn, call ``registry.release_carried_view(session_id)``.
         """
         if self._carried is not None:
             log_view_release(reason, outcome, session_id=session_id)
