@@ -64,6 +64,7 @@ from ._toolsummary import (
     RecordDecisions,
     ToolResultAnchoredSummarizationCompactionStrategy,
     ToolResultRecallMiddleware,
+    _ResultTokenCache,  # pyright: ignore[reportPrivateUsage]
     make_recall_tool,
 )
 from ._view_digest import layout_text_digest
@@ -91,14 +92,17 @@ class CompactionStack:
     middleware: ToolResultRecallMiddleware
 
     def __post_init__(self) -> None:
-        records = (
+        self._record_strategy.bind_recall(self.middleware)
+
+    @property
+    def _record_strategy(self) -> ToolResultAnchoredSummarizationCompactionStrategy:
+        return (
             self.strategy.tool_results
             if isinstance(
                 self.strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
             )
             else self.strategy
         )
-        records.bind_recall(self.middleware)
 
     def to_dict(self) -> dict[str, Any]:
         """Snapshot behavioral state without configuration or diagnostic-only counts."""
@@ -198,6 +202,8 @@ class SessionCompactionRegistry:
         self.view_store = view_store
         self.view_agent = view_agent
         self.stored_view_covers_run = stored_view_covers_run
+        # Fresh stacks restoring a view can reuse the values while this registry lives.
+        self._result_tokens = _ResultTokenCache()
         # What this process knows of each session's stored view; dropped with the session.
         self._views: dict[str, _ViewState] = {}
         # Per session, how many sources the running turn's first pass was handed: what the
@@ -234,6 +240,7 @@ class SessionCompactionRegistry:
         # A removed snapshot is a reset, even when this session is still cached.
         if stack is None or data is None:
             stack = self.build()
+            stack._record_strategy._result_tokens = self._result_tokens  # pyright: ignore[reportPrivateUsage]
         if entry := self._merge_work.get(session.session_id):
             owner, work = entry
             if owner is not session:
