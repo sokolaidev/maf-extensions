@@ -11,6 +11,7 @@ a later pass over a list that lacks the record puts it back without asking again
 from __future__ import annotations
 
 import hashlib
+import json
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal
@@ -95,18 +96,24 @@ def passed_over_key(messages: list[Message], group: dict[str, Any]) -> str | Non
 
     What a decision not to ask for a group again is kept under. A later call that reuses the
     group's call ids and returns something else is another occurrence, and is asked for; so
-    is a group whose result a pass has since rewritten, once. None where the group has no key.
+    is a group whose result a pass has since rewritten, once. Each result is read with the
+    call id it answers. None where the group has no key.
     """
     key = tool_group_key(messages, group)
     if key is None:
         return None
-    results = "\n".join(
-        content.result if isinstance(content.result, str) else str(content.result)
+    # Each result with the call it answers, and apart from the next: two groups whose
+    # parallel calls returned the same texts the other way round are different occurrences.
+    results = [
+        [
+            str(content.call_id),
+            content.result if isinstance(content.result, str) else str(content.result),
+        ]
         for message in messages[group["start_index"] : group["end_index"] + 1]
         for content in message.contents
         if content.type == "function_result"
-    )
-    return hashlib.sha256(f"{key}\n{results}".encode()).hexdigest()
+    ]
+    return hashlib.sha256(json.dumps([key, results]).encode()).hexdigest()
 
 
 def unique_tool_groups(messages: list[Message]) -> dict[str, dict[str, Any]]:

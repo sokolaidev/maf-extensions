@@ -48,6 +48,7 @@ from maf_compaction._summarizer_records import (
     RECORD_WRITER_KEY,
     RECORD_WRITER_SUMMARIZER,
     SummarizerRecord,
+    passed_over_key,
     tool_group_key,
     tool_transcript,
     unique_tool_groups,
@@ -443,6 +444,13 @@ def test_parallel_calls_are_paired_with_their_results_by_call_id() -> None:
     assert "[result of call b]\nCODE-0001" in swapped
     lone = _tool_group(7)
     assert "call7" not in tool_transcript(lone, [span]), "a lone call needs no id"
+
+    assert tool_group_key(group("a", "b"), span) == tool_group_key(group("b", "a"), span)
+    assert passed_over_key(group("a", "b"), span) != passed_over_key(group("b", "a"), span)
+    joined, apart = group("a", "b"), group("a", "b")
+    joined[1].contents[0].result, joined[1].contents[1].result = "CODE-0001 CODE", "-0002"
+    apart[1].contents[0].result, apart[1].contents[1].result = "CODE-0001 ", "CODE-0002"
+    assert passed_over_key(joined, span) != passed_over_key(apart, span)
 
 
 def test_a_record_reading_like_another_is_still_put_back() -> None:
