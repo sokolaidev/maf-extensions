@@ -125,7 +125,7 @@ def observations(
                 check = recovery.get("resume_check", {})
                 public["recovery"]["resume_check"] = {
                     "content_format": check.get("content_format")
-                    if check.get("content_format") in {"text", "text-block", "other"}
+                    if check.get("content_format") in {"text", "text-block", "timestamped-text", "timestamped-text-block", "other"}
                     else "unknown",
                     "turn_matches": check.get("turn_matches") is True,
                     "prompt_matches": check.get("prompt_matches") is True,
@@ -244,7 +244,7 @@ def operator_resume_accepted(recovery: Any) -> bool:
     hashes = [*calls, *turns, *sessions, events[1].get("message_sha256")]
     return (
         recovery.get("profile") == "pre-admission-operator-resume-v1"
-        and check.get("content_format") in {"text", "text-block"}
+        and check.get("content_format") in {"text", "text-block", "timestamped-text", "timestamped-text-block"}
         and check.get("turn_matches") is True
         and check.get("prompt_matches") is True
         and type(recovery.get("attempts")) is int

@@ -152,6 +152,17 @@ class WorkerRestart:
                 and isinstance(content[0].get("text"), str)
             ):
                 content, content_format = content[0]["text"], "text-block"
+            if isinstance(content, str):
+                # The pinned Gateway stamps user text at its LLM boundary.
+                content, stamped = re.subn(
+                    r"^\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) [0-9]{4}-[0-9]{2}-[0-9]{2} "
+                    r"[0-9]{2}:[0-9]{2} UTC\] ",
+                    "",
+                    content,
+                    count=1,
+                )
+                if stamped:
+                    content_format = "timestamped-" + content_format
             self.resume_check = {
                 "content_format": content_format,
                 "turn_matches": self.turn_identity(body) == self.resume_turn,
