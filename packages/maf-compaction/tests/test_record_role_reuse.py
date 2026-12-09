@@ -177,6 +177,7 @@ async def test_a_transport_that_swallows_its_deadline_does_not_cache_approval():
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
+            # Simulate a transport that ignores its cooperative deadline.
             pass
         return await answer(batch)
 
