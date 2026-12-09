@@ -53,9 +53,12 @@ def recall(**kwargs):
     return middleware, gate
 
 
-def record_call(call_id="record"):
+def record_call(call_id="record", occurrence=None, name=RECALL_TOOL_NAME):
     return Content.from_function_call(
-        call_id=call_id, name=RECALL_TOOL_NAME, arguments={"values": "Namespace limit | 1000"}
+        call_id=call_id,
+        name=name,
+        arguments={"values": "Namespace limit | 1000"},
+        id=occurrence,
     )
 
 
@@ -67,8 +70,11 @@ def wire(messages):
     ]
 
 
-async def call(middleware, messages, options, reply, *, stream=False):
-    """Run one model call the way the client does: compaction on a copy of the history."""
+async def call(middleware, messages, options, reply, *, stream=False, lists=None):
+    """Run one model call the way the client does: compaction on a copy of the history.
+
+    Returns what the last send carried; ``lists`` collects each send's own list, as it is left.
+    """
     context = ChatContext(None, messages, options, stream=stream)
     sent: list[list[Message]] = []
 
@@ -76,6 +82,8 @@ async def call(middleware, messages, options, reply, *, stream=False):
         prepared = list(context.messages)
         await context.kwargs["compaction_strategy"](prepared)
         sent.append(list(prepared))
+        if lists is not None:
+            lists.append(prepared)
         response = ChatResponse(messages=reply)
 
         async def updates():
@@ -95,12 +103,16 @@ def history():
     return [Message("system", ["instructions"]), Message("user", ["Plan the namespace."])]
 
 
-def answered(messages, call_id="record"):
+def answered(messages, call_id="record", occurrence=None, name=RECALL_TOOL_NAME):
     return [
         *messages,
-        Message("assistant", [record_call(call_id)]),
+        Message("assistant", [record_call(call_id, occurrence, name)]),
         Message("tool", [Content.from_function_result(call_id=call_id, result="Recorded.")]),
     ]
+
+
+def asks(messages):
+    return [m.text for m in messages if m.additional_properties.get(RECALL_PROMPT_KEY)]
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -202,7 +214,7 @@ async def test_restore_keeps_only_asks_this_middleware_could_send(saved):
 async def test_restore_accepts_every_ask_shape(text):
     middleware, gate = recall(keep_record_ask=True)
     middleware.restore_session_state(
-        {**middleware.session_state(), "kept_asks": [["record", text]]}
+        {**middleware.session_state(), "kept_asks": [["call:record", text]]}
     )
     sent, _ = await call(
         middleware,
@@ -344,3 +356,94 @@ async def test_an_agent_sends_the_ask_on_every_later_call_and_never_stores_it(st
     assert all(sent[: len(forced)] == forced for sent in later)
     stored = session.state[history.source_id]["messages"]
     assert not any(FEEDBACK in message.text for message in stored)
+
+
+async def test_switched_off_a_restored_ask_is_not_sent():
+    middleware, gate = recall()
+    middleware.restore_session_state(
+        {**middleware.session_state(), "kept_asks": [["call:record", FEEDBACK]]}
+    )
+    following = answered(history())
+    sent, _ = await call(
+        middleware, following, {"tools": [make_recall_tool(gate)]}, Message("assistant", ["A."])
+    )
+    assert wire(sent) == wire(following)
+
+
+async def test_a_lookup_that_reuses_the_record_call_id_is_never_the_anchor():
+    middleware, gate = recall(keep_record_ask=True)
+    options = {"tools": [make_recall_tool(gate)]}
+    looked_up = answered(history(), "shared", "lookup1", name="lookup")
+    middleware._force_next = True
+    middleware._feedback = FEEDBACK
+    forced, _ = await call(
+        middleware, looked_up, options, Message("assistant", [record_call("shared")])
+    )
+    # The framework gives the call its occurrence id only after the response is read.
+    following = answered(looked_up, "shared", "record1")
+    sent, _ = await call(middleware, following, options, Message("assistant", ["A."]))
+    assert wire(sent[: len(forced)]) == wire(forced)
+    assert [m.role for m in sent[len(forced) :]] == ["assistant", "tool"]
+    assert middleware.session_state()["kept_asks"] == [["occurrence:record1", FEEDBACK]]
+
+
+async def test_records_sharing_a_call_id_each_get_their_own_ask():
+    middleware, gate = recall(keep_record_ask=True, record_instruction=DEFAULT_RECORD_INSTRUCTION)
+    options = {"tools": [make_recall_tool(gate)]}
+    middleware._force_next = True
+    middleware._feedback = FEEDBACK
+    await call(middleware, history(), options, Message("assistant", [record_call("shared", "r1")]))
+    first = [*answered(history(), "shared", "r1"), Message("user", ["More."])]
+    middleware._force_next = True
+    second_forced, _ = await call(
+        middleware, first, options, Message("assistant", [record_call("shared", "r2")])
+    )
+    sent, _ = await call(
+        middleware, answered(first, "shared", "r2"), options, Message("assistant", ["A."])
+    )
+    assert wire(sent[: len(second_forced)]) == wire(second_forced)
+    assert len(asks(sent)) == 2
+
+
+async def test_a_legacy_call_id_two_records_carry_anchors_nothing():
+    middleware, gate = recall(keep_record_ask=True)
+    middleware.restore_session_state(
+        {**middleware.session_state(), "kept_asks": [["call:shared", FEEDBACK]]}
+    )
+    twice = answered(answered(history(), "shared"), "shared")
+    sent, _ = await call(
+        middleware, twice, {"tools": [make_recall_tool(gate)]}, Message("assistant", ["A."])
+    )
+    assert wire(sent) == wire(twice)
+    assert middleware.session_state()["kept_asks"] == []
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_discarded_forced_call_resends_with_the_kept_ask_and_cleans_it_up(stream):
+    rejecting = False
+
+    def check(update):
+        if rejecting:
+            raise ForcedRecordRejected("not this one")
+
+    middleware, gate = recall(keep_record_ask=True, forced_call_check=check)
+    options = {"tools": [make_recall_tool(gate)]}
+    middleware._force_next = True
+    middleware._feedback = FEEDBACK
+    forced, _ = await call(middleware, history(), options, Message("assistant", [record_call()]))
+    rejecting = True
+    middleware._force_next = True
+    following = [*answered(history()), Message("user", ["More."])]
+    lists: list[list[Message]] = []
+    resent, context = await call(
+        middleware,
+        following,
+        options,
+        Message("assistant", [record_call("again")]),
+        stream=stream,
+        lists=lists,
+    )
+    assert len(lists) == 2
+    assert wire(resent[: len(forced)]) == wire(forced)
+    assert all(not asks(sent) for sent in lists)
+    assert not asks(context.messages)
