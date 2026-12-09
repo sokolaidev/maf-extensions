@@ -83,7 +83,7 @@ Reports are measurement evidence, not reusable verdict certificates. Client obje
 
 | Decision | State | Tracking |
 | --- | --- | --- |
-| Host-owned async client, explicit disclosure and versioned record-role policy | Implemented | [#2818](https://github.com/sokolaidev/maf-extensions/issues/2818) (closed) |
+| Host-owned async client, explicit disclosure and versioned record-role policy | Implemented | [#2818](https://github.com/sokolaidev/maf-extensions/issues/2818) (closed) by [#3277](https://github.com/sokolaidev/maf-extensions/pull/3277) (merged) |
 | Stale, background and restored verdict reuse | Open | [#2819](https://github.com/sokolaidev/maf-extensions/issues/2819) (open) |
 | Prompt/candidate operation wiring and enforcement | Open | [#2820](https://github.com/sokolaidev/maf-extensions/issues/2820) (open) |
 | Decision-1.1 quality and context qualification | Open | [#2817](https://github.com/sokolaidev/maf-extensions/issues/2817) (open) |
