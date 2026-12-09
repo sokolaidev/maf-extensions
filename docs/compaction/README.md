@@ -47,6 +47,7 @@ Every priced cell kept all 53 facts on every seed, and *lost facts* marks a cell
 | Page | Read it for |
 |---|---|
 | [Strategies](strategies.md) | Each strategy's mechanism, defaults, wiring, and where it fails |
+| [Decision clients](judging.md) | Host ownership, permitted disclosure, typed judgments, request bounds and cancellation |
 | [The benchmark](cachebench.md) | Running `maf-cachebench`: providers, every option, reading the table and the flags |
 | [Research records](research/) | The design argument, the run write-ups and the test philosophy as written during development |
 

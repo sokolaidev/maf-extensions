@@ -1,0 +1,53 @@
+"""Trusted policy for host-owned record-role judgments."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+
+def _nonempty_text(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+@dataclass(frozen=True)
+class RecordRoleRubric:
+    """Versioned host criteria, separate from the record text being evaluated."""
+
+    version: str = "record-role-v1"
+    instructions: str = "Does the candidate preserve the answer given by these sources?"
+    faithful: str = (
+        "The candidate preserves which value the sources assign to the role in the task."
+    )
+    changed: str = "The candidate changes or removes which value the task calls for."
+    uncertain: str = (
+        "The evidence is insufficient to tell whether the candidate preserves the answer."
+    )
+
+    def __post_init__(self) -> None:
+        for value in (self.version, self.instructions, self.faithful, self.changed, self.uncertain):
+            if not _nonempty_text(value):
+                raise ValueError("rubric version, instructions and criteria must be nonempty text")
+
+
+@dataclass(frozen=True)
+class RecordRolePolicy:
+    """Trusted rubric, confidence threshold and cooperative deadline for each judge request."""
+
+    rubric: RecordRoleRubric = field(default_factory=RecordRoleRubric)
+    min_probability: float = 0.8
+    timeout_seconds: float = 5.0
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.min_probability) not in (int, float)
+            or not math.isfinite(self.min_probability)
+            or not 0 <= self.min_probability <= 1
+        ):
+            raise ValueError("min_probability must be finite and between zero and one")
+        if (
+            type(self.timeout_seconds) not in (int, float)
+            or not math.isfinite(self.timeout_seconds)
+            or self.timeout_seconds <= 0
+        ):
+            raise ValueError("timeout_seconds must be finite and positive")
