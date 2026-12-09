@@ -3,7 +3,7 @@ name: Docs
 # This required check must report on every PR; workflow-level path filters leave it pending.
 on:
   push:
-    branches: [main, "test/3278-openclaw-operator-resume"]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -60,52 +60,3 @@ jobs:
             README.md 'packages/*/README.md' 'samples/**/*.md' RELEASING.md \
             'docs/*.md' 'docs/security/*.md' 'docs/sandbox/*.md' 'docs/sandbox/backends/*.md' 'docs/sandbox/kinds/*.md' \
             'docs/compaction/*.md' 'docs/compaction/research/*.md'
-
-  operator-resume-validation:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/test/3278-openclaw-operator-resume'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    permissions:
-      contents: write
-      actions: write
-      issues: read
-      pull-requests: read
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GITHUB_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: true
-          fetch-depth: 0
-          ref: test/3278-openclaw-operator-resume
-      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
-      - name: Format and check recovery changes
-        run: |
-          set -euo pipefail
-          uv sync --locked
-          files=(samples/experimental/openclaw_bicep_e2e/_provider.py samples/experimental/openclaw_bicep_e2e/_worker_restart.py samples/experimental/openclaw_bicep_e2e/agent.py scripts/report_openclaw_hosted.py tests/test_openclaw_model_restart.py tests/test_docker_live_workflow.py)
-          uv run ruff check --fix "${files[@]}"
-          uv run ruff format "${files[@]}"
-          git add "${files[@]}"
-          if ! git diff --cached --quiet; then
-            git config user.name 'github-actions[bot]'
-            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-            git commit -m 'test: format operator-resume qualification checks'
-            git push origin HEAD:test/3278-openclaw-operator-resume
-          fi
-          git show e42d877002f45eabee346b2f110982cde1fa4eb1:.github/workflows/docs.yml > .github/workflows/docs.yml
-          uv run pytest -q tests/test_openclaw_model_restart.py tests/test_openclaw_e2e_sample.py tests/test_openclaw_hosted_report.py tests/test_openclaw_published_sample.py tests/test_docker_live_workflow.py
-          uv run pyright
-          uv run python scripts/check_doc_paths.py
-          uv run python scripts/check_doc_trackers.py
-          uv run poe sample-floors
-      - name: Run the bounded operator-resume profile
-        run: |
-          timeout 90 gh api --method POST repos/sokolaidev/maf-extensions/actions/workflows/docker-live.yml/dispatches \
-            -f ref=test/3278-openclaw-operator-resume \
-            -F 'inputs[openclaw_bicep]=true' -f 'inputs[openclaw_mode]=model-operator-resume'
-      - name: Run the repository gate
-        env:
-          PYTEST_ADDOPTS: '-n auto'
-        run: uv run poe gate
