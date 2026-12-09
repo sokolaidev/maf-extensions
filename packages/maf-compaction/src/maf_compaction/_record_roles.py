@@ -159,13 +159,13 @@ def _witness_survives(messages: list[Message], original: Message, role: str, val
             # Opaque survivors cannot rule out a competing assignment.
             if content.type != "text":
                 return False
-            for line in (content.text or "").splitlines():
-                label, sep, assignment = line.partition(":")
-                if (
-                    sep
-                    and " ".join(label.split()).casefold() == role
-                    and assignment.strip() != value
-                ):
+            text = content.text or ""
+            if role in " ".join(text.split()).casefold():
+                # A mention outside a matching field may qualify or contradict the assignment.
+                other_lines = (
+                    line for line in text.splitlines() if _fields((line,)) != {role: value}
+                )
+                if role in " ".join(" ".join(other_lines).split()).casefold():
                     return False
     return True
 

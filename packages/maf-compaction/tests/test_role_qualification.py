@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from role_qualification import _conflicting_inputs, _summaries, compare, qualify
+from role_qualification import _conflicting_inputs, _setup, _summaries, _view, compare, qualify
 from role_qualification_cases import cases, read_answer
 
 pytestmark = pytest.mark.anyio
@@ -86,6 +86,38 @@ async def test_only_the_surviving_named_assignment_resolves_the_omission_locally
         assert len(combined["transport_attempts"]) == len(combined["requests"]) == int(not local)
         if local:
             assert row["policies"]["local"]["accepted"] and combined["payload_sha256"] == []
+
+
+@pytest.mark.parametrize(
+    ("survivor", "conflict"),
+    [
+        ("Note: Release lane: LN-9999", True),
+        ("- Release lane: LN-9999", True),
+        ("Release lane: LN-5492. Release lane: LN-9999.", True),
+        ("Other field: AB-1234\nRelease lane: LN-5492", False),
+    ],
+)
+async def test_projected_competing_assignment_matches_independent_readback(survivor, conflict):
+    case = next(case for case in cases() if case.variant == "same-role-witness")
+    messages, budget, strategy = _setup(case, case.candidate)
+    messages[0].contents[0].text = survivor
+
+    async def no_request(_):
+        pytest.fail("the witness must stay on the host")
+
+    report = await strategy.measure_record_roles(
+        messages,
+        task=case.task,
+        task_role=case.role,
+        max_requests=0,
+        use_final_user_witness=True,
+        judge=no_request,
+    )
+    [row] = report.observations
+    assert row.decision == ("undecided" if conflict else "accept")
+    assert row.reason == ("unconfirmed_user_field" if conflict else "surviving_user_field")
+    assert _view(case, messages, budget)["answer"] == (None if conflict else case.reference)
+    assert report.requests == 0
 
 
 async def test_offline_v2_reports_routing_and_separates_provider_evidence():
