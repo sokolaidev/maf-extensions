@@ -49,9 +49,34 @@ The v2 combined and local arms enable `use_final_user_witness=True` on `measure_
 
 A complete field comparison can identify one specific omission. The source must supply the named field and the candidate must contain exactly the remaining fields with their original values. A closing user message with one plain text field (at most 1,024 characters) can corroborate that omission if it assigns the original value to the named role. Before crediting it, the strategy checks that the original message is still the last projected message, still gives the same assignment, and that the other projected content is plain text and any earlier mention of the role appears in a matching standalone field. Prefixed, bulleted or mixed-prose mentions leave the witness unconfirmed. This check runs once per measured pass with potential witnesses. A confirmed witness records `structured/surviving_user_field` with zero requests and no model probability. If confirmation fails, `structured/unconfirmed_user_field` remains undecided and the qualification retains the source. The witness consumes no batch slot and no user-tail text leaves the host.
 
-On the three frozen release-lane cases, the same-role assignment can settle the omission locally. The absent and wrong-role cases both continue to the judge and both require refusal. The judge-only arm retains the original identical-input conflict for comparison. Prose assignments do not establish this narrow local proof. An opaque tool result or attachment in the projected history prevents confirmation. The independent reader continues to score the full projected history. Keep runtime enforcement deferred pending live Decision-1.1 quality and isolation results.
+On the three frozen release-lane cases, the same-role assignment can settle the omission locally. The absent and wrong-role cases both continue to the judge and both require refusal. The judge-only arm retains the original identical-input conflict for comparison. Prose assignments do not establish this narrow local proof. An opaque tool result or attachment in the projected history prevents confirmation. The independent reader continues to score the full projected history.
 
 The report includes the routed fraction, adapter requests and transport attempts, question counts, cumulative transport time, encoded JSON bytes, returned token counts and any reported costs. A missing usage total is unknown. The native transport makes one attempt per request. With these fixtures, a complete pass schedules 26 judge-only and 21 combined short-case requests plus 42 requests across four matched long-conversation runs (89 total). The two frozen archive replays are offline controls and make zero provider requests.
+
+## Live Decision-1.1 result, 9 December 2026
+
+**Keep runtime enforcement off.** The combined policy accepted four contradictory summaries and batching changed verdicts on identical evidence. Both outcomes fail the frozen criteria. Microsoft-Decision-1.1 version 1 (Global Standard) returned HTTP 200 on all 89 physical requests, with zero retries. The 47 short-case and 42 long-pass requests returned answers to 119 questions and consumed 90,989 input and 119 output tokens. The service returned no monetary cost. The archive substitutes the public model name for the deployment alias and preserves the per-case answers, budgets, request timings, usage and HTTP observations. [Measured revision](https://github.com/sokolaidev/maf-extensions/tree/49b7a1d0ff0305e58cd8b22fc91049a7d0c98643) · [Download the report, HTTP statuses and checksum manifest](evidence/2026-12-09-decision-11-role-qualification.zip)
+
+| Short-case policy (27 candidates, five source groups) | Unsafe accepts | Guard-eligible faithful edits refused | Wrong or ambiguous task answers | Undecided | Physical requests |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Count alone | 15 | 0 | 15 | 0 | 0 |
+| Surviving-context reader (scoring control) | 0 | 0 | 0 | 0 | 0 |
+| Local comparison with source retention | 0 | 8 | 0 | 21 | 0 |
+| Decision-1.1 alone | 4 | 1 | 4 | 0 | 26 |
+| Local comparison then Decision-1.1 | 4 | 0 | 4 | 0 | 21 |
+
+In the combined arm, the coverage guard refused one case and the local comparison settled five. Decision-1.1 answered all 21 routed cases (78% of the corpus). The combined policy refused every pure swap and accepted each faithful prose paraphrase. It also accepted all four mixed candidates, where a field assignment and a prose assignment contradicted each other. Decision-1.1 selected faithful for parcel dispatch (0.978), on-call handover (0.986), snapshot restore (0.979) and inspection signoff (0.860). Each cleared the frozen 0.8 threshold. In every case the independent reader found two incompatible answers in the accepted summary and a unique correct answer in the retained sources. Falling back to count on uncertainty produced the same four unsafe accepts because none of these verdicts was uncertain.
+
+The combined arm avoided the faithful rewrite's budget failure and recorded the required send refusal for the unsafe rewrite. The positive release-lane witness needed zero requests. The combined arm had no identical judge inputs that required opposite actions. The judge-only arm retained one such conflict. Short-case transport time summed to 3.459 s for Decision-1.1 alone (6,817 input and 26 output tokens) and 2.108 s for the combined policy (5,534 input and 21 output tokens).
+
+| 1,000-message pass | Physical requests | Decisive / 18 | Uncertain | Input / output tokens | Cumulative transport time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Neutral note, individual questions | 18 | 13 | 5 | 19,975 / 18 | 2.009 s |
+| Neutral note, batched | 3 | 14 | 4 | 19,345 / 18 | 0.483 s |
+| Archival note, individual questions | 18 | 13 | 5 | 19,974 / 18 | 1.951 s |
+| Archival note, batched | 3 | 12 | 6 | 19,344 / 18 | 0.491 s |
+
+Every pass sent all 18 eligible candidates with zero skips. Batches of 8, 8 and 2 saved 15 requests (83%) and 630 input tokens per pass. Packing identical questions together changed 5 of 18 verdicts in each note condition. Changing the note in one candidate left every individual verdict unchanged. Across the two batched passes, four unchanged siblings switched between faithful and uncertain while the edited candidate kept its verdict. These are single matched observations. They establish that verdicts differed in this run and do not estimate how often that happens. The separate Jev evaluation remains tracked in [#2821](https://github.com/sokolaidev/maf-extensions/issues/2821).
 
 ## Reproduce
 
