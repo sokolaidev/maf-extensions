@@ -177,7 +177,8 @@ async def test_a_transport_that_swallows_its_deadline_does_not_cache_approval():
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
-            return await answer(batch)
+            pass
+        return await answer(batch)
 
     measurement = measured(cache, policy=RecordRolePolicy(timeout_seconds=0.01))
     measurement.observe("merge", "accepted", ["source"], "candidate")
