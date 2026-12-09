@@ -124,7 +124,8 @@ def observations(
                 check = recovery.get("resume_check", {})
                 public["recovery"]["resume_check"] = {
                     "content_format": check.get("content_format")
-                    if check.get("content_format") in {"text", "text-block", "other"} else "unknown",
+                    if check.get("content_format") in {"text", "text-block", "other"}
+                    else "unknown",
                     "turn_matches": check.get("turn_matches") is True,
                     "prompt_matches": check.get("prompt_matches") is True,
                 }
