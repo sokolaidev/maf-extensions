@@ -442,7 +442,6 @@ def test_monitor_dedup_ignores_human_markers_and_reads_all_comment_pages(monkeyp
 def test_scan_only_suppresses_delivered_vulnerability_failures(monkeypatch, damage):
     jobs = [
         {"name": "Select image security profiles", "conclusion": "success"},
-        {"name": "Prepare shared Python APKs", "conclusion": "skipped"},
         {"name": "Report findings requiring maintainer action", "conclusion": "success"},
         {
             "name": "Image security (hyperlight-aks-probe)",
@@ -466,15 +465,15 @@ def test_scan_only_suppresses_delivered_vulnerability_failures(monkeypatch, dama
         }
     )
     if damage == "build":
-        jobs[3]["steps"][0].update(name="Build the selected image", conclusion="failure")
+        jobs[2]["steps"][0].update(name="Build the selected image", conclusion="failure")
     elif damage == "evidence":
-        jobs[3]["steps"].append({"name": "Retain evidence", "conclusion": "failure"})
+        jobs[2]["steps"].append({"name": "Retain evidence", "conclusion": "failure"})
     elif damage == "reporter":
-        jobs[2]["conclusion"] = "failure"
-    elif damage == "setup":
         jobs[1]["conclusion"] = "failure"
+    elif damage == "setup":
+        jobs[0]["conclusion"] = "failure"
     elif damage == "cancelled":
-        jobs[3]["conclusion"] = "cancelled"
+        jobs[2]["conclusion"] = "cancelled"
     endpoints = []
 
     def api(endpoint, *args):

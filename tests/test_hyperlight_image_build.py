@@ -139,6 +139,8 @@ def test_build_verifies_exact_image_and_never_keeps_stale_success(
                 **kwargs,
             )
         if command[1] == "build":
+            assert kwargs["check"] is True
+            assert command[:4] == ["docker", "build", "--platform", "linux/amd64"]
             assert not record.exists()
             Path(command[command.index("--iidfile") + 1]).write_text(IMAGE_ID)
             return subprocess.CompletedProcess(command, 0)
@@ -189,7 +191,6 @@ def test_build_verifies_exact_image_and_never_keeps_stale_success(
 
     monkeypatch.setattr(subprocess, "run", execute)
     monkeypatch.setattr(builder, "_smoke_output", capture)
-    monkeypatch.setattr(builder, "build_image", lambda command: execute(command, check=True))
     if failure:
         with pytest.raises((ValueError, subprocess.CalledProcessError)):
             builder.build_and_verify(tmp_path, "mutable:tag")

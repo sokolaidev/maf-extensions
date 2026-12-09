@@ -188,17 +188,8 @@ jobs:
         if: needs.changes.outputs.code == 'true'
         run: uv run python scripts/check_hyperlight_image_compatibility.py >> "$GITHUB_OUTPUT"
 
-      - name: Prepare the shared Python runtime
-        id: python-packages
-        if: needs.changes.outputs.hyperlight == 'true' && steps.hyperlight-image.outputs.build == 'true'
-        uses: ./.github/actions/prepare-wolfi-python
-        with:
-          fresh: ${{ github.event_name != 'pull_request' }}
-
       - name: Build and verify the Hyperlight runtime image
         if: needs.changes.outputs.hyperlight == 'true' && steps.hyperlight-image.outputs.build == 'true'
-        env:
-          MAF_WOLFI_PYTHON_PACKAGES: ${{ steps.python-packages.outputs.directory }}
         run: uv run python scripts/build_hyperlight_aks_image.py --require-clean --output "$RUNNER_TEMP/hyperlight-image" --tag hyperlight-sandbox:ci
 
       - name: Retain Hyperlight image verification records

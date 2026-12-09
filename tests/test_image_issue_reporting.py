@@ -814,7 +814,6 @@ def jobs():
         {
             "jobs": [
                 {"name": "Select image security profiles", "conclusion": "success"},
-                {"name": "Prepare shared Python APKs", "conclusion": "skipped"},
                 {"name": "Report findings requiring maintainer action", "conclusion": "success"},
                 {
                     "name": "Image security (antivirus)",

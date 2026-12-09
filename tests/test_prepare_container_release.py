@@ -199,24 +199,10 @@ def test_mutable_runtime_target_is_rejected_before_docker(monkeypatch, tmp_path)
 
 
 @pytest.mark.parametrize("profile", preparation.profiles())
-def test_release_build_budget_includes_python_compilation(monkeypatch, tmp_path, profile):
+def test_release_build_budget_by_profile(monkeypatch, tmp_path, profile):
     monkeypatch.setattr(preparation, "require_source", lambda *args: None)
     monkeypatch.setattr(preparation, "preflight", lambda *args: None)
-    python_profiles = {
-        "codeact-tools",
-        "document",
-        "drawio",
-        "drawio-export",
-        "shell",
-        "terraform-random",
-        "opentofu-random",
-        "terraform-avm",
-        "opentofu-avm",
-        "hyperlight-aks-probe",
-    }
     expected = 7200 if profile in {"terraform-avm", "opentofu-avm"} else 2400
-    if profile in python_profiles:
-        expected += 1800
 
     def stop_at_build(command, **kwargs):
         assert command == ["bash", "scripts/build_scan_image.sh", profile]

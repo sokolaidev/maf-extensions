@@ -13,13 +13,9 @@ COPY Dockerfile image.json install.py build_terraform.py build_go.py /recipe/
 RUN python3 /recipe/build_terraform.py && go clean -cache -modcache
 
 FROM cgr.dev/chainguard/wolfi-base:latest@sha256:94fa13e26d449f7d78dbcd02d12ea37a0da80d24fcc3e1f17b95d515dec607a7 AS runtime
-RUN --mount=type=bind,from=python-packages,target=/python-packages \
-    cp /python-packages/maf-python.rsa.pub /etc/apk/keys/ \
-    && apk add --no-cache /python-packages/x86_64/python-3.13-3.13.18_git20261030-r0.apk /python-packages/x86_64/python-3.13-base-3.13.18_git20261030-r0.apk \
-    && rm /etc/apk/keys/maf-python.rsa.pub \
-    && python3 -c "import sys, ssl; assert sys.version_info[:3] == (3, 13, 18); assert ssl.HAS_PSK"
-RUN apk upgrade --no-cache && apk add --no-cache 'openssl-4.0-libssl>=4.0.4-r0' 'openssl-4.0-libcrypto>=4.0.4-r0' python-3.13 ca-certificates-bundle \
+RUN apk upgrade --no-cache && apk add --no-cache 'openssl-4.0-libssl>=4.0.4-r0' 'openssl-4.0-libcrypto>=4.0.4-r0' python-3.14 ca-certificates-bundle \
        'libbrotlicommon1>=1.2.0-r7' 'libbrotlidec1>=1.2.0-r7' 'libbrotlienc1>=1.2.0-r7' \
+    && python3 -c "import ssl, sys; assert sys.version_info[:2] == (3, 14); assert ssl.HAS_PSK" \
     && mkdir -p /usr/local/bin \
     && ln -s /usr/bin/python3 /usr/local/bin/python3
 ARG TARGETARCH

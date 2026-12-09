@@ -9,7 +9,6 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from build_wolfi_python import PYTHON_PROFILES
 from hyperlight_image_inputs import WHEELS, export_requirements
 from image_scan_policy import BICEP_ROUTES
 from image_security_evidence import PROVIDER_MANIFESTS
@@ -95,14 +94,6 @@ def reported_inputs(profile: str, bicep_route: str | None) -> set[str]:
     context = recipe.rsplit("/", 1)[0]
     files = set(CONTEXT_FILES.get(profile, ()))
     paths = {recipe}
-    if profile in PYTHON_PROFILES:
-        paths.update(
-            {
-                "images/wolfi-python/Dockerfile",
-                "images/wolfi-python/configure.py",
-                "images/wolfi-python/build.sh",
-            }
-        )
     if profile in BICEP_ROUTES:
         files.update({"bicepconfig.json", "BICEP-LICENSE"})
         if bicep_route == "source":

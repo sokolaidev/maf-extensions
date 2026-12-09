@@ -278,8 +278,16 @@ def test_workflow_pulls_published_and_builds_only_branch(job, profile):
     assert pull["run"] == (
         f'python3 "$HARNESS"/scripts/pull_live_image.py --profile {profile} --root "$GITHUB_WORKSPACE"'
     )
-    builds = [step for step in steps if "build_" in step.get("run", "")]
+    builds = [
+        step
+        for step in steps
+        if "docker build " in step.get("run", "") or "build_image.py" in step.get("run", "")
+    ]
     assert len(builds) == 1 and builds[0]["if"] == "env.SOURCE == 'branch'"
+    if profile in {"shell", "drawio-export"}:
+        context = "shell-sandbox" if profile == "shell" else "drawio-export"
+        assert builds[0]["run"].startswith("docker build --platform linux/amd64 ")
+        assert builds[0]["run"].endswith(f" images/{context}")
     sample = next(step for step in steps if "uv run --no-project" in step.get("run", ""))
     assert steps.index(pull) < steps.index(sample)
     assert steps.index(builds[0]) < steps.index(sample)

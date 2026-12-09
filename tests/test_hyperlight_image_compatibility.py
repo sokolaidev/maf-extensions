@@ -174,7 +174,6 @@ def test_ci_only_gates_image_and_its_success_artifact():
                 assert step["if"] == "needs.changes.outputs.code == 'true'"
             assert not step.get("continue-on-error")
     assert gated == [
-        "Prepare the shared Python runtime",
         "Build and verify the Hyperlight runtime image",
         "Retain Hyperlight image verification records",
     ]

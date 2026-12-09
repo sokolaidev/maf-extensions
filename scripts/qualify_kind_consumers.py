@@ -43,7 +43,6 @@ def consumer_revision(root: Path, requested: str = "") -> str:
     policy = (
         "scripts/consumer_qualification.py",
         "scripts/select_image_security.py",
-        "scripts/build_wolfi_python.py",
         "scripts/container_release.py",
         "scripts/container_release_history.py",
         "scripts/classic_docker_store.py",

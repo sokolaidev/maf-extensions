@@ -1,6 +1,6 @@
 # Draw.io editable-document image
 
-The `drawio` image supplies Python 3.13, Graphviz and DejaVu fonts for creating editable `.drawio` documents with `maf-sandbox-drawio`. It runs on Linux/amd64. The Python SDK stages its bounded converter into the guest at call time; the image does not contain the SDK, Draw.io Desktop or Electron. Native PNG/SVG/JPEG export belongs to the separate `drawio-export` image.
+The `drawio` image supplies Python 3.14, Graphviz and DejaVu fonts for creating editable `.drawio` documents with `maf-sandbox-drawio`. It runs on Linux/amd64. The Python SDK stages its bounded converter into the guest at call time; the image does not contain the SDK, Draw.io Desktop or Electron. Native PNG/SVG/JPEG export belongs to the separate `drawio-export` image.
 
 ## Publication and verification
 
@@ -45,7 +45,7 @@ Call the tool with editable, uncompressed `mxfile` XML. A successful call delive
 For a local build and the existing four-case authoring check:
 
 ```sh
-uv run --locked python scripts/build_wolfi_python.py --pull --platform linux/amd64 -t drawio:local images/drawio-sandbox
+docker build --pull --platform linux/amd64 -t drawio:local images/drawio-sandbox
 uv run --locked python scripts/check_drawio_docker.py --image drawio:local --output drawio-check
 ```
 
@@ -63,7 +63,7 @@ These checks qualify this bounded Docker consumer path. They do not establish AC
 
 The pinned Wolfi base installs current packages from its configured repository at build time. Exact resolved versions and dependencies are recorded in each release's SBOM; a rebuild can therefore produce new bytes and must receive a new image version. No dependencies are installed when converting a document.
 
-Python retains its license at `/usr/lib/python3.13/LICENSE.txt`, Graphviz at `/usr/share/doc/graphviz/COPYING`, and the copied [DejaVu 2.37 notice](https://github.com/dejavu-fonts/dejavu-fonts/blob/version_2_37/LICENSE) at `/usr/share/licenses/drawio/DEJAVU-LICENSE`. The fonts include the upstream Bitstream and Arev terms recorded in that notice. These components retain their own licenses; the repository's MIT license does not replace them. Consult the SPDX inventory for the remaining transitive components and their license metadata.
+Python retains its license at `/usr/lib/python3.14/LICENSE.txt`, Graphviz at `/usr/share/doc/graphviz/COPYING`, and the copied [DejaVu 2.37 notice](https://github.com/dejavu-fonts/dejavu-fonts/blob/version_2_37/LICENSE) at `/usr/share/licenses/drawio/DEJAVU-LICENSE`. The fonts include the upstream Bitstream and Arev terms recorded in that notice. These components retain their own licenses; the repository's MIT license does not replace them. Consult the SPDX inventory for the remaining transitive components and their license metadata.
 
 ## Support
 

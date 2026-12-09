@@ -352,7 +352,7 @@ def test_core_only_cli_keeps_native_validation_selected(repository, tmp_path, mo
     selector.main()
     values = dict(line.split("=", 1) for line in output.read_text().splitlines())
     assert json.loads(values["profiles"]) == []
-    assert values["scan"] == values["python"] == "false"
+    assert values["scan"] == "false"
     assert values["hyperlight"] == "true"
     assert "runtime validation remains selected" in summary.read_text()
     assert "no image build, scan or security evidence" in summary.read_text()
@@ -666,10 +666,9 @@ def test_workflow_always_reports_selection_and_checks():
         "${{ github.event_name == 'workflow_run' && 'schedule' || github.event_name }}"
     )
     assert selection["run"] == 'python3 scripts/select_image_security.py --event "$SELECTION_EVENT"'
-    assert jobs["scan"]["needs"] == ["select", "python-packages"]
+    assert jobs["scan"]["needs"] == "select"
     assert "needs.select.outputs.scan == 'true'" in jobs["scan"]["if"]
-    assert "needs.python-packages.result == 'success'" in jobs["scan"]["if"]
-    assert jobs["check"]["needs"] == ["select", "python-packages", "scan"]
+    assert jobs["check"]["needs"] == ["select", "scan"]
     assert jobs["check"]["if"] == "always()"
     assert "event=workflow_run" in (ROOT / "README.md").read_text(encoding="utf-8")
 
@@ -698,8 +697,6 @@ def test_result_job_refuses_missing_or_failed_selected_scans(selection, required
             "SELECTION": selection,
             "SCAN_REQUIRED": required,
             "SCAN_RESULT": result,
-            "PYTHON_REQUIRED": "false",
-            "PYTHON_RESULT": "skipped",
         },
         check=False,
     )
@@ -717,7 +714,6 @@ def test_selector_emits_matrix_and_scope_summary(tmp_path):
     assert json.loads(values["profiles"]) == [p for p in PROFILES if p != "antivirus"]
     assert values["scan"] == "true"
     assert "signatures update separately" in summary.read_text()
-    assert values["python"] == "true"
     assert values["hyperlight"] == "true"
 
 
@@ -743,23 +739,3 @@ def test_unreadable_dependency_graph_keeps_full_coverage(repository):
     root, base = repository
     head = commit(root, {"uv.lock": LOCK.replace('name = "dependency"', 'name = "missing"')})
     assert select(root, "pull_request", base, head)[0] == list(PROFILES)
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="Production Bash check runs on Linux")
-@pytest.mark.parametrize("result", ["failure", "cancelled", "skipped", "", "success"])
-def test_result_job_requires_successful_python_preparation(result):
-    workflow = yaml.safe_load((ROOT / ".github/workflows/image-security.yml").read_text())
-    command = workflow["jobs"]["check"]["steps"][0]["run"]
-    process = subprocess.run(
-        ["bash", "-e", "-c", command],
-        env=os.environ
-        | {
-            "SELECTION": "success",
-            "SCAN_REQUIRED": "true",
-            "SCAN_RESULT": "success",
-            "PYTHON_REQUIRED": "true",
-            "PYTHON_RESULT": result,
-        },
-        check=False,
-    )
-    assert (process.returncode == 0) is (result == "success")

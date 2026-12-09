@@ -3401,7 +3401,7 @@ jobs:
         run: python3 "$HARNESS"/scripts/pull_live_image.py --profile shell --root "$GITHUB_WORKSPACE"
       - name: Build the shell validation image
         if: env.SOURCE == 'branch'
-        run: uv run --locked python scripts/build_wolfi_python.py --platform linux/amd64 -t "$SHELL_SANDBOX_IMAGE" images/shell-sandbox
+        run: docker build --platform linux/amd64 -t "$SHELL_SANDBOX_IMAGE" images/shell-sandbox
       - name: Sign in to Azure with OIDC
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
@@ -3572,7 +3572,7 @@ jobs:
         run: |
           set -euo pipefail
           docker build --platform linux/amd64 -t "$ANTIVIRUS_SANDBOX_IMAGE" images/antivirus-sandbox
-          uv run --locked python scripts/build_wolfi_python.py --platform linux/amd64 -t "$DOCUMENT_SANDBOX_IMAGE" images/document-sandbox
+          docker build --platform linux/amd64 -t "$DOCUMENT_SANDBOX_IMAGE" images/document-sandbox
           docker build --platform linux/amd64 -t "$AZURE_PRICING_SANDBOX_IMAGE" images/azure-pricing-sandbox
           source_args="$(python3 "$HARNESS"/scripts/sample_source_args.py samples/23_word_resource_estimate --source "$SOURCE")"
           uv run --no-project $source_args --with maf-sandbox-docker python -c \
@@ -3654,7 +3654,7 @@ jobs:
         run: python3 "$HARNESS"/scripts/pull_live_image.py --profile drawio-export --root "$GITHUB_WORKSPACE"
       - name: Build the draw.io export image
         if: env.SOURCE == 'branch'
-        run: uv run --locked python scripts/build_wolfi_python.py --platform linux/amd64 -t "$DRAWIO_EXPORT_IMAGE" images/drawio-export
+        run: docker build --platform linux/amd64 -t "$DRAWIO_EXPORT_IMAGE" images/drawio-export
       - name: Render the draw.io sample and verify the exported files
         run: |
           set -euo pipefail
