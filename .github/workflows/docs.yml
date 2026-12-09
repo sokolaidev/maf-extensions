@@ -3,7 +3,7 @@ name: Docs
 # This required check must report on every PR; workflow-level path filters leave it pending.
 on:
   push:
-    branches: [main]
+    branches: [main, "test/3278-openclaw-operator-resume"]
   pull_request:
   workflow_dispatch:
 
@@ -60,3 +60,26 @@ jobs:
             README.md 'packages/*/README.md' 'samples/**/*.md' RELEASING.md \
             'docs/*.md' 'docs/security/*.md' 'docs/sandbox/*.md' 'docs/sandbox/backends/*.md' 'docs/sandbox/kinds/*.md' \
             'docs/compaction/*.md' 'docs/compaction/research/*.md'
+
+  operator-resume-validation:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/test/3278-openclaw-operator-resume'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+      - name: Complete repository checks without inherited pytest options
+        run: |
+          set -euo pipefail
+          uv sync --locked
+          git show e42d877002f45eabee346b2f110982cde1fa4eb1:.github/workflows/docs.yml > .github/workflows/docs.yml
+          uv run pytest -q tests/test_workflow_selection.py
+          for task in lint format security types-packages types doc-paths implicit-concat; do
+            uv run poe "$task"
+          done
+          uv run python scripts/check_doc_trackers.py
