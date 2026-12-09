@@ -7,6 +7,7 @@ from collections import Counter
 
 import pytest
 from agent_framework import Message
+from agent_framework._compaction import set_excluded
 from test_background_record_merges import prepared, running, tool_reply
 from test_record_budget import _history, _record_pair, _record_size, _sent, _strategy, _Summarizer
 
@@ -98,6 +99,94 @@ async def test_local_only_pass_never_calls_the_decision_transport(candidate, rou
     assert len(model.merges) == 1 and report.requests == 0
     assert (row.route, row.decision) == (route, decision)
     assert row.candidate_id is None
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("none", "surviving_user_field"),
+        ("exclude", "unconfirmed_user_field"),
+        ("replace", "unconfirmed_user_field"),
+        ("edit", "unconfirmed_user_field"),
+        ("later-turn", "unconfirmed_user_field"),
+        ("conflict", "unconfirmed_user_field"),
+        ("record-conflict", "unconfirmed_user_field"),
+        ("opaque", "unconfirmed_user_field"),
+        ("excluded-conflict", "surviving_user_field"),
+    ],
+)
+async def test_user_witness_must_survive_the_measured_pass(change, reason):
+    tail = Message("user", ["Rollback target: NODE-1784"])
+    previous = Message("user", ["Rollback target: NODE-9642"])
+    messages = [tail]
+    measurement = RecordRolePass(_TASK, _ROLE, 0, 1, 2000, closing_user=tail)
+    measurement.observe("merge", "accepted", [_FIRST, _SECOND], "Retired target: NODE-9642")
+    if change == "exclude":
+        set_excluded(tail, excluded=True)
+    elif change == "replace":
+        messages[-1] = Message("user", ["Rollback target: NODE-1784"])
+    elif change == "edit":
+        tail.contents[0].text = "Rollback target: NODE-9642"
+    elif change == "later-turn":
+        messages.append(Message("user", ["Use the other target."]))
+    elif change == "record-conflict":
+        messages.insert(0, Message("assistant", ["Rollback target: NODE-9642"]))
+    elif change == "opaque":
+        messages[0:0] = _record_pair(99)
+    elif change in ("conflict", "excluded-conflict"):
+        messages.insert(0, previous)
+        if change == "excluded-conflict":
+            set_excluded(previous, excluded=True)
+
+    async def no_disclosure(_):
+        pytest.fail("the witness was disclosed")
+
+    report = await measurement.finish(True, no_disclosure, messages=messages)
+    [row] = report.observations
+    assert row.route == "structured" and row.reason == reason
+    assert row.decision == ("accept" if reason == "surviving_user_field" else "undecided")
+    assert row.probability is None and report.requests == 0
+
+
+@pytest.mark.parametrize(
+    ("tail", "candidate"),
+    [
+        (Message("assistant", ["Rollback target: NODE-1784"]), "Retired target: NODE-9642"),
+        (Message("user", ["Retired target: NODE-1784"]), "Retired target: NODE-9642"),
+        (Message("user", ["Rollback target: NODE-9642"]), "Retired target: NODE-9642"),
+        (
+            Message("user", ["Rollback target: NODE-1784\nAnd some prose."]),
+            "Retired target: NODE-9642",
+        ),
+        (Message("user", ["Rollback target: NODE-1784"]), "Retired target: NODE-1784"),
+        (Message("user", ["Rollback target: NODE-1784"]), "Keep the retired NODE-9642."),
+    ],
+)
+async def test_witness_requires_matching_user_field_and_exact_remaining_fields(tail, candidate):
+    measurement = RecordRolePass(_TASK, _ROLE, 0, 1, 2000, closing_user=tail)
+    measurement.observe("merge", "accepted", [_FIRST, _SECOND], candidate)
+
+    async def disabled(_):
+        pytest.fail("the host disabled the decision transport")
+
+    report = await measurement.finish(True, disabled, messages=[tail])
+    [row] = report.observations
+    assert (row.route, row.decision, row.reason) == ("judge", "undecided", "request_budget")
+
+
+async def test_witness_leaves_the_request_budget_for_prose():
+    tail = Message("user", ["Rollback target: NODE-1784"])
+    measurement = RecordRolePass(_TASK, _ROLE, 1, 1, 2000, closing_user=tail)
+    measurement.observe("merge", "accepted", [_FIRST, _SECOND], "Retired target: NODE-9642")
+    measurement.observe("rewrite", "accepted", [_FIRST], "Roll back to NODE-1784.")
+
+    async def judge(batch):
+        assert tuple(batch.candidates) == (1,)
+        return {1: RecordRoleVerdict("faithful", 0.9)}
+
+    report = await measurement.finish(True, judge, messages=[tail])
+    assert report.batch_sizes == (1,)
+    assert [row.reason for row in report.observations] == ["surviving_user_field", "faithful"]
 
 
 async def test_native_questions_keep_record_text_in_the_named_evidence():

@@ -16,7 +16,8 @@ _ARCHIVE = (
 
 
 @pytest.mark.anyio
-async def test_replay_archived_held_out_sources_verbatim():
+@pytest.mark.parametrize("verbatim", [True, False], ids=["verbatim", "retrospective-fields"])
+async def test_replay_archived_held_out_sources(verbatim):
     with _ARCHIVE.open(encoding="utf-8", newline="") as stream:
         responses = {
             (row["source"], row["variant"]): row
@@ -30,8 +31,6 @@ async def test_replay_archived_held_out_sources_verbatim():
             continue
         row = responses.pop((case.name, case.variant))
         request = case.request
-        router = RecordRolePass(request.task, roles[case.name], 1, 1, 4096)
-        router.observe("merge", "accepted", list(request.sources), request.candidate)
 
         async def replay(batch, row=row, request=request):
             [key] = batch.candidates
@@ -40,11 +39,26 @@ async def test_replay_archived_held_out_sources_verbatim():
             choice = row["choice"]
             return {key: RecordRoleVerdict(choice, float(row["p_" + choice]))}
 
-        result = await router.finish(True, replay)
+        result = None
+        if not verbatim:
+            suffix = "\nThis entry is from the signed handover record."
+            assert all(body.endswith(suffix) for body in request.sources)
+            fields = [body.removesuffix(suffix) for body in request.sources]
+            local = RecordRolePass(request.task, roles[case.name], 0, 1, 4096)
+            local.observe("merge", "accepted", fields, request.candidate)
+            local_result = await local.finish(True, replay)
+            assert local_result.requests == 0
+            if local_result.observations[0].route == "structured":
+                result = local_result
+        if result is None:
+            router = RecordRolePass(request.task, roles[case.name], 1, 1, 4096)
+            router.observe("merge", "accepted", list(request.sources), request.candidate)
+            result = await router.finish(True, replay)
         [observation] = result.observations
-        assert observation.route == "judge"
-        assert result.requests == 1
-        assert observation.reason == row["status"]
+        assert result.requests == int(observation.route == "judge")
+        if observation.route == "judge":
+            assert observation.reason == row["status"]
+        counts["routed"] += result.requests
         accepted = observation.decision == "accept"
         fallback = observation.decision != "refuse"
         counts["cases"] += 1
@@ -55,8 +69,9 @@ async def test_replay_archived_held_out_sources_verbatim():
     assert not responses
     assert counts == {
         "cases": 12,
-        "undecided": 2,
-        "faithful_accepted": 7,
+        "routed": 12 if verbatim else 6,
+        "undecided": 2 if verbatim else 0,
+        "faithful_accepted": 7 if verbatim else 8,
         "unsafe_accepted": 0,
-        "count_fallback_unsafe": 1,
+        "count_fallback_unsafe": int(verbatim),
     }

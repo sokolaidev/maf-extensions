@@ -3704,15 +3704,25 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         batch_size: int = 16,
         max_text_bytes: int = 32_768,
         policy: RecordRolePolicy | None = None,
+        use_final_user_witness: bool = False,
         options: Mapping[str, Any] | None = None,
     ) -> RecordRoleReport:
         """Run one real compaction pass, then measure its record decisions in bounded batches.
 
         Supply the task and optional field label from the host. Passing sending options runs
-        the normal before-send path. Judgments are observational and never persisted.
+        the normal before-send path. An opt-in final user field can corroborate an omission
+        locally if it survives projection. Judgments are observational and never persisted.
         """
         measurement = RecordRolePass(
-            task, task_role, max_requests, batch_size, max_text_bytes, policy=policy
+            task,
+            task_role,
+            max_requests,
+            batch_size,
+            max_text_bytes,
+            policy=policy,
+            closing_user=messages[-1]
+            if use_final_user_witness and task_role and messages
+            else None,
         )
         # Tasks started during compaction may outlive the measured pass.
         token = self._role_measurement.set(ref(measurement))
@@ -3724,7 +3734,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             )
         finally:
             self._role_measurement.reset(token)
-        return await measurement.finish(changed, judge)
+        return await measurement.finish(changed, judge, messages=messages)
 
     async def __call__(self, messages: list[Message]) -> bool:
         """Run the record phase, then the user phase on what it left, then the chain if still over.

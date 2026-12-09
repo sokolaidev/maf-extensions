@@ -100,7 +100,8 @@ def _transport(send, deployment, attempts, *, fingerprints=None):
                     for key in payload["questions"]
                 },
             }
-        row = {"questions": list(payload["questions"])}
+        size = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        row = {"questions": list(payload["questions"]), "request_json_bytes": size}
         attempts.append(row)
         try:
             response = await send(payload)
@@ -139,6 +140,7 @@ async def compare(case: Case, send: Send | None = None, deployment: str = "") ->
             task_role=None if mode == "judge" else case.role,
             judge=score,
             max_requests=0 if mode == "local" else 1,
+            use_final_user_witness=mode != "judge",
         )
         [row] = report.observations
         if row.operation != ("rewrite" if case.rewrite else "merge"):
@@ -226,7 +228,14 @@ async def long_pass(send: Send, deployment: str, *, isolated: bool, sibling_note
         max_requests=18 if isolated else 3,
         batch_size=1 if isolated else 16,
     )
+    observations = report.observations
     return {
+        "routed_questions": len(evidence),
+        "decisive_routed_observations": sum(
+            row.route == "judge" and row.decision != "undecided" for row in observations
+        ),
+        "budget_skips": sum(row.reason in ("oversize", "request_budget") for row in observations),
+        "transport": _transport_totals(attempts),
         "isolated": isolated,
         "sibling_note": sibling_note,
         "summarizer_calls": len(model.merges),
@@ -234,6 +243,28 @@ async def long_pass(send: Send, deployment: str, *, isolated: bool, sibling_note
         "evidence": evidence,
         "requests": [asdict(r) for r in report.request_details],
         "transport_attempts": attempts,
+    }
+
+
+def _transport_totals(attempts):
+    def tokens(key):
+        total = 0
+        for row in attempts:
+            usage = row.get("usage")
+            count = usage.get(key) if isinstance(usage, dict) else None
+            if type(count) is not int or count < 0:
+                return None
+            total += count
+        return total
+
+    return {
+        "attempts": len(attempts),
+        "questions_per_request": [len(row["questions"]) for row in attempts],
+        "seconds": sum(row["seconds"] for row in attempts),
+        "request_json_bytes": sum(row["request_json_bytes"] for row in attempts),
+        "input_tokens": tokens("input_tokens"),
+        "output_tokens": tokens("output_tokens"),
+        "reported_costs": [row.get("cost") for row in attempts],
     }
 
 
@@ -255,8 +286,10 @@ def _summaries(rows):
             budget_skips=0,
             eligible_safe_refusals=0,
         )
+        attempts = []
         for case in rows:
             arm = case["policies"].get(mode) or case[mode]
+            attempts.extend(arm.get("transport_attempts", ()))
             observation = arm.get("observation", {})
             view = arm["selected_view"]
             wrong = view["answer"] != case["expected"]
@@ -285,14 +318,18 @@ def _summaries(rows):
             )
             totals["requests"] += len(arm.get("requests", ()))
             totals["transport_attempts"] += len(arm.get("transport_attempts", ()))
-        summaries[mode] = totals
+        summaries[mode] = {
+            **totals,
+            "routed_fraction": totals["routed"] / len(rows) if rows else 0.0,
+            "transport": _transport_totals(attempts),
+        }
     return summaries
 
 
-def _conflicting_inputs(rows):
+def _conflicting_inputs(rows, mode="combined"):
     by_payload = {}
     for case in rows:
-        for fingerprint in case["policies"]["combined"]["payload_sha256"]:
+        for fingerprint in case["policies"][mode]["payload_sha256"]:
             group = by_payload.setdefault(fingerprint, [])
             group.append((case["group"], case["variant"], case["faithful"]))
     return [group for group in by_payload.values() if len({item[2] for item in group}) > 1]
@@ -366,7 +403,7 @@ async def qualify(send: Send | None, deployment: str) -> dict:
         and not any(row["changed_verdicts"] for row in comparisons)
     )
     return {
-        "protocol": "record-role-qualification-v1",
+        "protocol": "record-role-qualification-v2",
         "started_utc": started,
         "finished_utc": datetime.now(UTC).isoformat(),
         "deployment": deployment or None,
@@ -376,6 +413,7 @@ async def qualify(send: Send | None, deployment: str) -> dict:
         "long_passes": long,
         "batch_comparisons": comparisons,
         "conflicting_inputs": conflicting_inputs,
+        "judge_only_conflicting_inputs": _conflicting_inputs(rows, "judge"),
         "meets_fixture_criteria": passes if send else None,
     }
 
