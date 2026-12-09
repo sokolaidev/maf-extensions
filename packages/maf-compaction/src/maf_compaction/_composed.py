@@ -150,6 +150,7 @@ from ._summarizer_records import (
     UNWRITTEN_GROUPS_STATE,
     WRITTEN_RECORDS_STATE,
     SummarizerRecord,
+    passed_over_key,
     tool_group_key,
     tool_transcript,
     unique_tool_groups,
@@ -4324,7 +4325,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         batch: list[dict[str, Any]] = []
         for group in self.tool_results.unrecorded_groups(messages):
             key = tool_group_key(messages, group)
-            if key is None or key not in unique or key in self._unwritten_groups:
+            if key is None or key not in unique:
+                continue
+            passed = str(passed_over_key(messages, group))
+            if passed in self._unwritten_groups:
                 continue
             cost = self.tokenizer.count_tokens(tool_transcript(messages, [group]))
             if cost <= room:
@@ -4333,11 +4337,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             elif batch:
                 break
             else:
-                self._unwritten_groups.add(key)
+                self._unwritten_groups.add(passed)
         while len(batch) > 1 and not fits(batch):
             batch.pop()
         if batch and not fits(batch):
-            self._unwritten_groups.add(str(tool_group_key(messages, batch.pop())))
+            self._unwritten_groups.add(str(passed_over_key(messages, batch.pop())))
         return batch
 
     def _accept_written_record(
@@ -4361,8 +4365,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         def span(group: dict[str, Any]) -> tuple[int, int]:
             return int(group["start_index"]), int(group["end_index"])
 
+        # Taken before the record goes in: a group is passed over as the occurrence it is now.
+        passed = {span(group): str(passed_over_key(messages, group)) for group in batch}
+
         def refused() -> tuple[int, int]:
-            self._unwritten_groups.update(key for key in keys.values() if key is not None)
+            self._unwritten_groups.update(passed.values())
             return 0, 0
 
         covered = self.tool_results.groups_covered_by(messages, batch, text) if text else []
@@ -4394,7 +4401,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if not incomplete:
             recorded = {span(group) for group in covered}
             self._unwritten_groups.update(
-                key for place, key in keys.items() if place not in recorded and key is not None
+                key for place, key in passed.items() if place not in recorded
             )
         self._written_records[record.anchor] = record
         self._records_written += 1

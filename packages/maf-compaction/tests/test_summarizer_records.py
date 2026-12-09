@@ -602,6 +602,37 @@ def test_a_record_accepted_on_coverage_shared_with_another_is_put_back() -> None
     assert written == [older.lineage, newer.lineage]
 
 
+async def test_a_passed_over_group_does_not_silence_a_later_call_reusing_its_ids() -> None:
+    """Refused groups stay refused across a restore; the same call ids with new results ask."""
+    original = _history()
+    refusing = _Summarizer(rewrite=lambda body: "The lookups succeeded.")
+    first = _stopped(refusing, budget=_budget())
+    await first(copy.deepcopy(original))
+    assert first.records_written == 0 and first.session_state()["unwritten_groups"]
+
+    same = _Summarizer(rewrite=_record_of)
+    second = _stopped(same, budget=_budget())
+    second.restore_session_state(copy.deepcopy(first.session_state()))
+    await second(copy.deepcopy(original))
+    assert same.requests == [], "the premise: the groups it refused are not sent again"
+
+    reused = copy.deepcopy(original)
+    for message in reused:
+        if any(content.type.startswith("function_") for content in message.contents):
+            message.message_id = f"later-{message.message_id}"
+        for content in message.contents:
+            if content.type == "function_result":
+                content.result = str(content.result).replace("CODE-0", "CODE-9")
+    assert unique_tool_groups(reused).keys() == unique_tool_groups(original).keys()
+    asked = _Summarizer(rewrite=_record_of)
+    third = _stopped(asked, budget=_budget())
+    third.restore_session_state(copy.deepcopy(first.session_state()))
+    await third(reused)
+
+    assert asked.requests, "other results under the same call ids are asked for"
+    assert third.records_written >= 1
+
+
 def test_another_saved_record_does_not_vouch_for_a_reused_identity() -> None:
     """A record whose own anchor is trimmed away quotes the new values: the old one stays off."""
     strategy = _stopped(_Summarizer(), budget=10_000)
