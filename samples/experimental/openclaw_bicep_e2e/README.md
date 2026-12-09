@@ -106,7 +106,17 @@ Acceptance requires the model to retry the identical invalid source in the same 
 
 This is a controlled pre-admission outage. It does not qualify a compiler killed during execution, replay after an uncertain result, an unattended supervisor, host/daemon loss or every model's retry policy. The [research record](../../../docs/sandbox/research/openclaw-gateway-qualification.md#real-model-worker-restart-2026-11-28) retains measured results for [#3024](https://github.com/sokolaidev/maf-extensions/issues/3024). Raw Docker events and model messages stay in private output outside the checkout; only bounded Markdown evidence is uploaded.
 
-The recorded [attempt 46082734330](https://github.com/sokolaidev/maf-extensions/actions/runs/46082734330) reached failure observation and confirmed worker readiness, but the model ended the turn without retrying. Cleanup passed; successful model recovery is **not qualified**. The opt-in restart mode therefore remains an acceptance probe and can exit nonzero. An explicit operator resume is a separate proposed profile.
+The recorded [attempt 46082734330](https://github.com/sokolaidev/maf-extensions/actions/runs/46082734330) reached failure observation and confirmed worker readiness, but the model ended the turn without retrying. Cleanup passed; successful model recovery is **not qualified**. The opt-in restart mode therefore remains an acceptance probe and can exit nonzero. The separate operator-resume profile below tests recovery with an additional user message.
+
+## Explicit operator resume after restart
+
+On native Linux, select `openclaw_mode=model-operator-resume` with `openclaw_bicep=true` in the existing Docker live workflow, or pass `--operator-resume` alongside `--mode model` to this sample. Use the same published wheel, immutable compiler image and private output requirements as the model profile. The matching evidence collector takes `--mode model --operator-resume`.
+
+The profile injects the same pre-admission outage, observes the failed tool result, confirms worker readiness and waits for the interrupted user turn to finish without a retry. The harness then sends one explicit operator message in that same Gateway session: “The worker is ready again. Retry the interrupted Bicep validation now, using exactly the original main.bicep source. Do not repair or change it on this turn. Report the compiler result.” A third user turn requests the repair. This is a scripted operator action; the model still selects every tool call, and the relay preserves genuine model responses and tool failures.
+
+Acceptance requires three distinct completed user turns, an observed resume message, unchanged session/process and persistent owner, one authoritative invalid validation of the original source, one valid repair, and exactly two independently observed compiler executions with complete cleanup. An automatic retry, a premature or altered resume, duplicate execution or missing evidence refuses this profile. Model-request and tool-attempt budgets stay bounded. Only sanitized Markdown evidence leaves the runner; runtime JSON and messages stay in private output outside the checkout.
+
+[#3278](https://github.com/sokolaidev/maf-extensions/issues/3278) tracks qualification of this separate recovery contract. It does not satisfy #3024's automatic same-turn retry requirement. No passing operator-resume run is claimed until its dated research evidence is recorded.
 
 ## Qualification and limits
 

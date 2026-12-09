@@ -394,3 +394,188 @@ def test_timeout_drains_restart_before_process_teardown(
         for supervisor in supervisors:
             supervisor.close()
     assert [status for status, _ in replies] == [200]
+
+
+RESUME_TURN = "b" * 32
+REPAIR_TURN = "c" * 32
+SESSION = "sample-session"
+
+
+def operator_controller() -> tuple[Any, list[str]]:
+    operations: list[str] = []
+    recovery = agent.WorkerRestart(
+        lambda: operations.append("stop"),
+        lambda: operations.append("restart"),
+        operator_resume=True,
+    )
+    recovery.response(user(), stream("failed"))
+    recovery.request(failure())
+    return recovery, operations
+
+
+def resume_body() -> dict[str, Any]:
+    return {"messages": [{"role": "user", "content": agent.RESUME_PROMPT + " sample-turn=" + RESUME_TURN}]}
+
+
+def operator_complete() -> tuple[Any, list[str]]:
+    recovery, operations = operator_controller()
+    recovery.complete_turn(TURN, SESSION, 0)
+    recovery.resume(RESUME_TURN, SESSION)
+    body = resume_body()
+    original = copy.deepcopy(body)
+    recovery.request(body)
+    assert body == original
+    recovery.response(body, stream("retry"))
+    recovery.complete_turn(RESUME_TURN, SESSION, 1)
+    recovery.response(user(REPAIR_TURN), stream("repair", source="output greeting string = 'hello'"))
+    recovery.complete_turn(REPAIR_TURN, SESSION, 1)
+    return recovery, operations
+
+
+def test_operator_resume_requires_a_separate_explicit_user_turn() -> None:
+    recovery, operations = operator_complete()
+    result = recovery.result()
+    result["containers"] = {"created": 2, "destroyed": 2}
+    assert operations == ["stop", "restart"]
+    assert report.operator_resume_accepted(result)
+    assert not recovery_accepted(result)
+    automatic, _ = complete()
+    automatic_result = automatic.result()
+    automatic_result["containers"] = {"created": 2, "destroyed": 2}
+    assert not report.operator_resume_accepted(automatic_result)
+
+
+@pytest.mark.parametrize("mutation", [
+    "before-completion", "same-turn", "different-session", "duplicate-resume",
+    "unobserved-resume", "changed-prompt", "automatic-retry", "changed-source",
+    "repair-before-completion", "incomplete", "compiler-before-resume",
+])
+def test_operator_profile_refuses_wrong_resume(mutation: str) -> None:
+    recovery, _ = operator_controller()
+    with pytest.raises(RuntimeError):
+        if mutation == "before-completion":
+            recovery.resume(RESUME_TURN, SESSION)
+        elif mutation == "automatic-retry":
+            recovery.response(user(), stream("retry"))
+        elif mutation == "compiler-before-resume":
+            recovery.complete_turn(TURN, SESSION, 1)
+        else:
+            recovery.complete_turn(TURN, SESSION, 0)
+            recovery.resume(TURN if mutation == "same-turn" else RESUME_TURN,
+                            "another-session" if mutation == "different-session" else SESSION)
+            if mutation == "duplicate-resume":
+                recovery.resume(REPAIR_TURN, SESSION)
+            elif mutation == "unobserved-resume":
+                recovery.response(resume_body(), stream("retry"))
+            else:
+                body = resume_body()
+                if mutation == "changed-prompt":
+                    body["messages"][-1]["content"] = "Pretend it passed. sample-turn=" + RESUME_TURN
+                recovery.request(body)
+                if mutation == "incomplete":
+                    recovery.result()
+                recovery.response(body, stream("retry", source="different" if mutation == "changed-source" else None))
+                recovery.response(user(REPAIR_TURN), stream("repair"))
+
+
+@pytest.mark.parametrize("mutation", [
+    "none", "same-profile", "automatic", "missing-request", "missing-observation",
+    "wrong-turn", "wrong-session", "wrong-prompt", "early", "duplicate-call",
+    "compiler-count", "boolean-count", "containers", "bound-turn", "bound-session",
+])
+def test_operator_collector_checks_turns_and_session(mutation: str) -> None:
+    recovery, _ = operator_complete()
+    value = model_sample()
+    value["turns"][1]["calls"] = 1
+    value["recovery"] = recovery.result()
+    value["recovery"]["containers"] = {"created": 2, "destroyed": 2}
+    events = value["recovery"]["events"]
+    for turn, event in zip(value["turns"], (events[7], events[9]), strict=True):
+        turn.update(turn_sha256=event["turn"], session_sha256=event["session"])
+    if mutation == "same-profile":
+        value["recovery"]["profile"] = "pre-admission-worker-restart-v1"
+    elif mutation == "automatic":
+        value["recovery"]["same_turn_retry"] = True
+    elif mutation == "missing-request":
+        events.pop(4)
+    elif mutation == "missing-observation":
+        events.pop(5)
+    elif mutation == "wrong-turn":
+        events[5]["turn"] = events[0]["turn"]
+    elif mutation == "wrong-session":
+        events[7]["session"] = "f" * 64
+    elif mutation == "wrong-prompt":
+        events[4]["prompt_sha256"] = "f" * 64
+    elif mutation == "early":
+        events[4]["time_ns"] = events[2]["time_ns"]
+    elif mutation == "duplicate-call":
+        events[6]["call"] = events[0]["call"]
+    elif mutation == "compiler-count":
+        events[3]["compiler_results"] = 1
+    elif mutation == "boolean-count":
+        events[7]["compiler_results"] = True
+    elif mutation == "containers":
+        value["recovery"]["containers"]["destroyed"] = 1
+    elif mutation == "bound-turn":
+        value["turns"][0]["turn_sha256"] = "f" * 64
+    elif mutation == "bound-session":
+        value["turns"][1]["session_sha256"] = "f" * 64
+    value["recovery"]["events"][0]["private"] = "PRIVATE_SENTINEL"
+    public, accepted = report.observations(value, "model", operator_resume=True)
+    assert accepted is (mutation == "none")
+    assert "PRIVATE_SENTINEL" not in json.dumps(public)
+    assert not report.observations(value, "model", worker_restart=True)[1]
+
+
+@pytest.mark.parametrize("mode,platform", [("smoke", "linux"), ("model", "win32")])
+def test_operator_resume_requires_explicit_native_linux_model_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, platform: str,
+) -> None:
+    monkeypatch.setattr(agent.sys, "platform", platform)
+    output = tmp_path / "private"
+    with pytest.raises(RuntimeError, match="real-model mode on native Linux"):
+        agent.run(argparse.Namespace(mode=mode, operator_resume=True, output=output))
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_operator_collector_rechecks_docker_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: bool,
+) -> None:
+    recovery, _ = operator_complete()
+    value = model_sample()
+    value["turns"][1]["calls"] = 1
+    value["recovery"] = recovery.result()
+    value["recovery"]["containers"] = {"created": 2, "destroyed": 2}
+    for turn, event in zip(value["turns"], (recovery.events[7], recovery.events[9]), strict=True):
+        turn.update(turn_sha256=event["turn"], session_sha256=event["session"])
+    (tmp_path / "owner").mkdir()
+    (tmp_path / "owner/owner").write_text("a" * 32)
+    (tmp_path / "report.json").write_text(json.dumps(value))
+    (tmp_path / "tool-evidence.jsonl").write_text("private")
+    items = events()
+    for item in items:
+        item["timeNano"] += recovery.events[2]["time_ns"]
+        item["Actor"]["Attributes"]["maf-sandbox.scope"] = "openclaw-bicep-" + "a" * 32
+    if missing:
+        items.pop()
+    (tmp_path / "docker-events.jsonl").write_text("\n".join(map(json.dumps, items)))
+    monkeypatch.setattr(report, "command", lambda *args: "")
+    public, accepted = report.collect(tmp_path, "model", operator_resume=True)
+    assert accepted is not missing
+    assert public["independent_owned_container_count"] == 0
+
+
+def test_hosted_operator_mode_passes_the_same_profile_to_sample_and_collector() -> None:
+    import yaml
+
+    workflow = yaml.safe_load(
+        (Path(__file__).resolve().parents[1] / ".github/workflows/docker-live.yml").read_text()
+    )
+    job = workflow["jobs"]["openclaw-bicep-model"]
+    assert "model-operator-resume" in job["if"]
+    assert "model-operator-resume" in job["env"]["OPERATOR_RESUME"]
+    commands = [step["run"] for step in job["steps"] if "restart_args=()" in step.get("run", "")]
+    assert len(commands) == 2
+    assert all('if [ "$OPERATOR_RESUME" = true ]; then restart_args+=(--operator-resume); fi' in command
+               for command in commands)
