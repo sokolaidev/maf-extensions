@@ -698,6 +698,7 @@ def test_provider_retains_fixed_refusal_categories_only(
     finally:
         provider.close()
 
+
 @pytest.mark.parametrize(
     "prefix,suffix,accepted",
     [
