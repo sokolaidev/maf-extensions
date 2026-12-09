@@ -9,6 +9,9 @@ from dataclasses import dataclass, field, replace
 from time import perf_counter
 from typing import Literal
 
+from agent_framework import Message
+from agent_framework._compaction import project_included_messages
+
 from ._judge_policy import RecordRolePolicy, RecordRoleRubric
 from ._record_diagnostics import RecordReduction
 
@@ -136,18 +139,55 @@ def _fields(records: tuple[str, ...]) -> dict[str, str] | None:
     return fields
 
 
-def _compare(item: RecordRoleCandidate, role: str) -> _Decision:
+def _user_assignment(message: Message | None, role: str) -> str | None:
+    if message is None or message.role != "user" or len(message.contents) != 1:
+        return None
+    content = message.contents[0]
+    if content.type != "text" or not content.text or len(content.text) > 1024:
+        return None
+    fields = _fields((content.text,))
+    return fields[role] if fields and fields.keys() == {role} else None
+
+
+def _witness_survives(messages: list[Message], original: Message, role: str, value: str) -> bool:
+    projected = project_included_messages(messages)
+    if not projected or projected[-1] is not original or _user_assignment(original, role) != value:
+        return False
+    for message in projected[:-1]:
+        if message.role == "user":
+            for content in message.contents:
+                if content.type == "text" and content.text:
+                    for line in content.text.splitlines():
+                        label, sep, assignment = line.partition(":")
+                        if (
+                            sep
+                            and " ".join(label.split()).casefold() == role
+                            and assignment.strip() != value
+                        ):
+                            return False
+    return True
+
+
+def _compare(
+    item: RecordRoleCandidate, role: str, witness: str | None
+) -> Literal["match", "conflict", "witness"] | None:
     sources = _fields(item.sources)
     if not sources or role not in sources:
-        return "undecided"
+        return None
     candidate = _fields((item.candidate,))
-    if candidate is None or candidate.keys() != sources.keys():
-        return "undecided"
+    if not candidate:
+        return None
     if candidate == sources:
-        return "accept"
-    if candidate[role] != sources[role] and sorted(candidate.values()) == sorted(sources.values()):
-        return "refuse"
-    return "undecided"
+        return "match"
+    if witness == sources[role] and candidate == {k: v for k, v in sources.items() if k != role}:
+        return "witness"
+    if (
+        candidate.keys() == sources.keys()
+        and candidate[role] != sources[role]
+        and sorted(candidate.values()) == sorted(sources.values())
+    ):
+        return "conflict"
+    return None
 
 
 class RecordRolePass:
@@ -162,6 +202,7 @@ class RecordRolePass:
         max_text_bytes: int,
         *,
         policy: RecordRolePolicy | None = None,
+        closing_user: Message | None = None,
     ) -> None:
         if type(max_requests) is not int or max_requests < 0:
             raise ValueError("max_requests must be a non-negative integer")
@@ -173,6 +214,9 @@ class RecordRolePass:
         self.policy = policy if policy is not None else RecordRolePolicy()
         self.task_role = task_role
         self.role = " ".join((task_role or "").split()).casefold()
+        self.closing_user = closing_user
+        self.witness = _user_assignment(closing_user, self.role)
+        self.witness_positions: list[int] = []
         self.max_requests = max_requests
         self.batch_size = batch_size
         self.max_text_bytes = max_text_bytes
@@ -190,16 +234,21 @@ class RecordRolePass:
             self.rows.append(RecordRoleObservation(operation, outcome, "guard", "refuse", outcome))
             return
         item = RecordRoleCandidate(tuple(bodies), text)
-        decision = _compare(item, self.role) if self.role else "undecided"
-        if decision != "undecided":
-            reason = "match" if decision == "accept" else "conflict"
+        reason = _compare(item, self.role, self.witness) if self.role else None
+        if reason is not None:
+            decision: _Decision
+            if reason == "witness":
+                self.witness_positions.append(len(self.rows))
+                decision = "undecided"
+            else:
+                decision = "accept" if reason == "match" else "refuse"
             self.rows.append(
                 RecordRoleObservation(operation, outcome, "structured", decision, reason)
             )
             return
         position = len(self.rows)
-        reason = self._enqueue(item, position) if self.task.strip() else "missing_task"
-        self.rows.append(RecordRoleObservation(operation, outcome, "judge", "undecided", reason))
+        queued = self._enqueue(item, position) if self.task.strip() else "missing_task"
+        self.rows.append(RecordRoleObservation(operation, outcome, "judge", "undecided", queued))
 
     def _enqueue(self, item: RecordRoleCandidate, position: int) -> str:
         known = self.seen.get(item)
@@ -228,7 +277,19 @@ class RecordRolePass:
         self.used_bytes += size
         return "pending"
 
-    async def finish(self, changed: bool, judge: RecordRoleJudge) -> RecordRoleReport:
+    async def finish(
+        self, changed: bool, judge: RecordRoleJudge, *, messages: list[Message] | None = None
+    ) -> RecordRoleReport:
+        if self.witness_positions and self.closing_user is not None and self.witness is not None:
+            confirmed = messages is not None and _witness_survives(
+                messages, self.closing_user, self.role, self.witness
+            )
+            for position in self.witness_positions:
+                self.rows[position] = replace(
+                    self.rows[position],
+                    decision="accept" if confirmed else "undecided",
+                    reason="surviving_user_field" if confirmed else "unconfirmed_user_field",
+                )
         requests: list[RecordRoleRequest] = []
         for items in self.batches:
             start = perf_counter()

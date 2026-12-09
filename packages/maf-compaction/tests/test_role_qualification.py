@@ -28,6 +28,8 @@ async def test_uncertainty_policy_on_the_projected_history(case, record_property
         assert (count["selected_view"]["answer"] == case.reference) == case.faithful
     if case.group in ("parcel", "oncall") and case.variant in ("fields", "fields-swap"):
         assert row["route"] == "structured"
+    elif case.variant == "same-role-witness":
+        assert row["reason"] == "surviving_user_field"
     elif case.variant != "below-coverage":
         assert row["route"] == "judge"
     if row["route"] == "judge":
@@ -55,16 +57,35 @@ async def test_uncertainty_policy_on_the_projected_history(case, record_property
         assert not combined["requests"]
 
 
-async def test_identical_judge_payloads_need_different_actions_with_surviving_context():
+async def test_only_the_surviving_named_assignment_resolves_the_omission_locally():
     selected = {"same-role-witness", "target-absent", "wrong-role-witness"}
-    rows = [await compare(case) for case in cases() if case.variant in selected]
-    [conflict] = _conflicting_inputs(rows)
+    calls = []
+
+    async def unavailable(payload):
+        calls.append(payload)
+        return {}
+
+    rows = [
+        await compare(case, unavailable, "test") for case in cases() if case.variant in selected
+    ]
+    [conflict] = _conflicting_inputs(rows, "judge")
     assert {(variant, faithful) for _, variant, faithful in conflict} == {
         ("same-role-witness", True),
         ("target-absent", False),
         ("wrong-role-witness", False),
     }
-    assert all(row["surviving_context"]["accepted"] == row["faithful"] for row in rows)
+    assert not _conflicting_inputs(rows)
+    assert len(calls) == 5
+    assert all(payload == calls[0] for payload in calls)
+    for row in rows:
+        local = row["variant"] == "same-role-witness"
+        combined = row["policies"]["combined"]
+        assert combined["accepted"] == row["surviving_context"]["accepted"] == local
+        assert combined["selected_view"]["answer"] == row["expected"]
+        assert combined["selected_view"]["fits"]
+        assert len(combined["transport_attempts"]) == len(combined["requests"]) == int(not local)
+        if local:
+            assert row["policies"]["local"]["accepted"] and combined["payload_sha256"] == []
 
 
 def test_reader_rejects_context_with_the_wrong_role_and_contradictions():
