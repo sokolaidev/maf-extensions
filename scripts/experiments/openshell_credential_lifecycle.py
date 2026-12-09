@@ -685,6 +685,10 @@ async def measure_credentials(fixture, ip, ca_file):
     evidence = fixture.report["credentials"] = {
         "scope": "one synthetic OAuth provider; fresh HTTPS requests and a held response across a description edit",
         "transport": [],
+        "transport_qualification": {
+            "authority_change": "unqualified",
+            "edit_acknowledgement_guarantees_revocation": False,
+        },
         "cases": [],
         "barriers": [],
         "mutations": [],

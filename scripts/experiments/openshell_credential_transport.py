@@ -120,7 +120,13 @@ async def measure_transport(guest, profile, client, mint, ip, host, reconcile, r
         "authorization_sha256": mint["authorization_sha256"],
     }
     url = "https://" + host + ":8443" + path
-    row = {"case": marker, "path": profile.endpoint_path, "complete": False}
+    row = {
+        "case": marker,
+        "path": profile.endpoint_path,
+        "profile_edit": "description_only",
+        "guest_continuity_observed": None,
+        "complete": False,
+    }
     record("transport", row)
     await reconcile(expected=[])
     await guest.command(operation="prime", url=url + "prime", source="edited")
@@ -170,4 +176,7 @@ async def measure_transport(guest, profile, client, mint, ip, host, reconcile, r
     )
     if not primed["guest"]["kept_open"] and row["followup"] != "socket_closed_before_request":
         raise RuntimeError("closed idle TLS connection was replaced")
-    row["complete"] = True
+    row.update(
+        complete=True,
+        guest_continuity_observed=row["in_flight"] == row["followup"] == "response_received",
+    )
