@@ -233,5 +233,9 @@ async def test_a_turn_line_says_what_the_view_store_cost_its_passes(
         await agent.run(transcript, session=session)
         registry.release_carried_view(session.session_id)
 
+    assert (
+        _lines(caplog, "Compaction view save:")
+        == ["Compaction view save: seconds=1.000"] * _HARNESS_CALLS
+    )
     (line,) = _lines(caplog, _TURN)
     assert line.endswith(f". seconds: read={_HARNESS_CALLS}.0 write={_HARNESS_CALLS}.0"), line

@@ -50,6 +50,7 @@ from ._shed import durable_message_id
 from ._view_digest import content_digest
 
 if TYPE_CHECKING:
+    from ._earlier_layout import EarlierLayout
     from ._tool_rounds import SettledTools
 
 logger = logging.getLogger(__name__)
@@ -328,6 +329,7 @@ class CarriedView:
         """
         self.view = [message for message in view if not _is_transient(message)]
         self.settled_tools: SettledTools | None = None
+        self.earlier_layout: EarlierLayout | None = None
         self.portable = (
             handed.portable
             and (continuing is None or continuing.portable)
@@ -392,17 +394,17 @@ class CarriedView:
             self.standing.append(self._member(handed.stood[index], by_contents))
             self.source_ids.append(handed.stood[index].message_id)
         self._inserted = self._members.difference(id(m) for m in self.standing if m is not None)
-        self._completed = [self._member_state(message) for message in self.view]
+        self.completed = [self._member_state(message) for message in self.view]
 
     def _member_state(self, message: Message) -> tuple[Any, ...]:
         inserted = content_digest(message.contents) if id(message) in self._inserted else None
         return message.message_id, _host_state(message), _links(message), inserted
 
-    def matches_completed_view(self) -> bool:
+    def matches_completed_view(self, start: int = 0) -> bool:
         """Return whether the kept messages still carry the layout the pass produced."""
-        return len(self.view) == len(self._completed) and all(
-            self._member_state(message) == state
-            for message, state in zip(self.view, self._completed, strict=True)
+        return len(self.view) == len(self.completed) and all(
+            self._member_state(self.view[i]) == self.completed[i]
+            for i in range(start, len(self.view))
         )
 
     def _member(self, standing: Message | None, by_contents: dict[int, Message]) -> Message | None:

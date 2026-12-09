@@ -1,0 +1,134 @@
+"""An unchanged earlier layout can be reused without trusting live messages (#3299)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from agent_framework import AgentSession, Content, Message
+from agent_framework._compaction import (
+    EXCLUDED_KEY,
+    GROUP_ANNOTATION_KEY,
+    SUMMARY_OF_MESSAGE_IDS_KEY,
+)
+from test_call_carryover import _budget, _Composed, _Rebuilding, _registry, _transcript
+from test_persisted_view_passes import _run_pass
+from test_record_budget import _strategy, _Summarizer
+
+from maf_compaction import InMemoryViewStore, _composed
+from maf_compaction._carryover import CarriedView, Handed
+from maf_compaction._composed import ViewWriteSkip
+from maf_compaction._toolsummary import build_record_message
+
+
+@pytest.mark.anyio
+async def test_a_continued_turn_builds_only_the_current_layout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transcript = _transcript(14, 10, 6)
+    host = _Rebuilding(transcript)
+    built: list[_Composed] = []
+    registry = _registry(_budget(transcript, 0.6), built, view_store=InMemoryViewStore())
+    session = AgentSession(session_id="continued")
+    for call in (1, 2):
+        await _run_pass(registry, session, host.hand())
+        host.answered(call)
+
+    def unexpected(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("the complete layout was rebuilt or hashed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_composed, "_layout_data", unexpected)
+        patch.setattr(_composed, "streamed_layout_digest", unexpected)
+        await _run_pass(registry, session, host.hand())
+
+    strategy = built[0]
+    full = strategy.persisted_view_parts_or_skip(handed_sources=len(transcript))
+    assert not isinstance(full, ViewWriteSkip)
+    _, digest, current, binding, inputs = full
+    assert strategy.persisted_view_parts_or_skip(
+        unchanged_earlier=digest, handed_sources=len(transcript)
+    ) == (None, digest, current, binding, inputs)
+
+
+def test_a_first_save_hashes_the_text_it_already_needs(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unexpected(*args: Any) -> None:
+        pytest.fail("the first write encoded the earlier layout twice")
+
+    monkeypatch.setattr(_composed, "streamed_layout_digest", unexpected)
+    strategy, _, _, digest = _view()
+    assert strategy.persisted_view_parts(unchanged_earlier=digest) is not None
+
+
+def _view(*, rich: bool = False) -> tuple[_Composed, list[Message], Message, str]:
+    strategy = _strategy(_Summarizer(), budget=6000, policy="shed")
+    messages = [
+        Message("user", ["First"], message_id="first"),
+        Message("assistant", ["Answer"], message_id="answer"),
+        Message("user", ["Next"], message_id="next"),
+    ]
+    if rich:
+        messages[1].contents = [
+            Content.from_function_result("lookup", result="ok", additional_properties={"value": 1})
+        ]
+    record = build_record_message("A record.")
+    strategy._carried = CarriedView(Handed.take(messages), [*messages[:2], record, messages[2]])
+    full = strategy.persisted_view_parts()
+    assert full is not None
+    return strategy, messages, record, full[1]
+
+
+@pytest.mark.parametrize(
+    "change", ["contents", "result", "flag", "links", "insert", "insert properties"]
+)
+def test_a_warm_save_still_refuses_edits_after_the_pass(change: str) -> None:
+    strategy, messages, record, digest = _view(rich=change == "result")
+    if change == "result":
+        messages[1].contents[0].additional_properties["value"] = True
+    elif change == "contents":
+        messages[0].contents[0].text = "Changed"
+    elif change == "flag":
+        messages[0].additional_properties[EXCLUDED_KEY] = True
+    elif change == "links":
+        messages[0].additional_properties[GROUP_ANNOTATION_KEY] = {
+            SUMMARY_OF_MESSAGE_IDS_KEY: ["another"]
+        }
+    elif change == "insert":
+        record.contents[0].text = "Changed"
+    else:
+        record.additional_properties["host"] = True
+    assert (
+        strategy.persisted_view_parts_or_skip(unchanged_earlier=digest)
+        is ViewWriteSkip.UNREPRESENTABLE
+    )
+
+
+@pytest.mark.parametrize(
+    "change", ["earlier", "required", "turn", "collision", "current insert", "current"]
+)
+def test_reuse_matches_a_full_split_when_the_view_moves(change: str) -> None:
+    strategy, messages, record, digest = _view()
+    previous = strategy._carried
+    assert previous is not None and previous.earlier_layout is not None
+    if change == "earlier":
+        messages[0].additional_properties["host"] = "new"
+    if change == "turn":
+        messages.append(Message("user", ["Another turn"], message_id="later"))
+    else:
+        mid = "first" if change == "collision" else "new"
+        messages.append(Message("assistant", ["More"], message_id=mid))
+    handed = Handed.take(messages)
+    view = [*messages[:2], record, *messages[2:]]
+    if change == "required":
+        messages[-1].additional_properties[EXCLUDED_KEY] = True
+    if change == "current insert":
+        view.append(build_record_message("Another record."))
+    carried = strategy._carried = CarriedView(handed, view)
+    carried.earlier_layout = previous.earlier_layout
+    warm = strategy.persisted_view_parts_or_skip(unchanged_earlier=digest)
+    carried.earlier_layout = None
+    cold = strategy.persisted_view_parts_or_skip(unchanged_earlier=digest)
+    assert warm == cold
+    assert not isinstance(warm, ViewWriteSkip)
+    if change in {"earlier", "turn"}:
+        assert warm[0] is not None

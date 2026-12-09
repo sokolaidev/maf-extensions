@@ -153,18 +153,26 @@ def save_view(carried: CarriedView, decisions: dict[str, Any]) -> dict[str, Any]
         return None
 
 
-def _layout_data(carried: CarriedView) -> dict[str, Any] | None:
-    """The layout a cache leaves, as a mapping not yet serialized, or None when it cannot."""
-    if not carried.portable or not carried.matches_completed_view():
+def _layout_data(
+    carried: CarriedView, *, start: int = 0, first_member: int = 0
+) -> dict[str, Any] | None:
+    """Build the whole layout or its suffix, numbering sources from zero in either case.
+
+    ``first_member`` is the view position corresponding to source ``start`` after inserts and
+    omissions. The caller must have checked the prefix and the cut before skipping them.
+    """
+    if not carried.portable or not carried.matches_completed_view(first_member):
         return None
-    positions = {id(m): i for i, m in enumerate(carried.standing) if m is not None}
-    if len(positions) != sum(m is not None for m in carried.standing):
+    standing = carried.standing[start:]
+    positions = {id(m): i for i, m in enumerate(standing) if m is not None}
+    if len(positions) != sum(m is not None for m in standing):
         return None
     sources: list[Any] = []
     order: list[dict[str, Any]] = []
-    required = max(carried.replaced, default=-1) + 1
+    required = max(start, max(carried.replaced, default=-1) + 1)
     try:
-        for i, items in enumerate(carried.contents):
+        for i in range(start, len(carried.contents)):
+            items = carried.contents[i]
             digest = carried.digests[i]
             # Unchanged since it was recorded, or since this pass was handed it: a host rewrite
             # inside this pass of what an earlier pass recorded is no edit after handing.
@@ -213,8 +221,9 @@ def _layout_data(carried: CarriedView) -> dict[str, Any] | None:
                 # As a package edit left it: a host that stores the edited list hands it so.
                 source.append(staged)
             sources.append(source)
+        required -= start
         previous = -1
-        for message in carried.view:
+        for message in carried.view[first_member:]:
             position = positions.get(id(message))
             if position is None:
                 if not _insertable(message):
