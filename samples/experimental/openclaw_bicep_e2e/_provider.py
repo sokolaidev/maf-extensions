@@ -64,6 +64,7 @@ class Provider:
         self.response_models: set[str] = set()
         self.upstream_failures: list[dict[str, Any]] = []
         self.errors: list[str] = []
+        self.error_codes: list[str] = []
         self.before_request: Callable[[dict[str, Any]], None] | None = None
         self.before_response: Callable[[dict[str, Any], bytes], None] | None = None
         self.ignored_calls: set[str] = set()
@@ -102,6 +103,16 @@ class Provider:
                     self.wfile.write(payload)
                 except Exception as exc:
                     provider.errors.append(type(exc).__name__)
+                    provider.error_codes.append(
+                        {
+                            "Missing operator resume": "retry-before-operator-resume",
+                            "Operator resume prompt changed": "resume-prompt-changed",
+                            "Resume reached another turn": "resume-turn-mismatch",
+                            "Model reused a tool-call identity": "reused-tool-call",
+                            "Retry changed the interrupted source": "retry-source-changed",
+                            "Parallel Bicep calls exceed the recovery budget": "parallel-bicep-calls",
+                        }.get(str(exc), "other")
+                    )
                     self.send_error(502, "Sample provider failed; no acceptance recorded")
 
             def log_message(self, format: str, *args: Any) -> None:
@@ -325,6 +336,7 @@ class Provider:
             "requests": self.requests,
             "forwarded_responses": self.forwarded,
             "error_count": len(self.errors),
+            "error_codes": dict(Counter(self.error_codes)),
             "upstream_failures": self.upstream_failures,
             "endpoint_sha256": hashlib.sha256(self.upstream.encode()).hexdigest(),
             "requested_model_sha256": hashlib.sha256(self.model.encode()).hexdigest(),

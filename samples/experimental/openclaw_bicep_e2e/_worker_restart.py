@@ -12,6 +12,12 @@ from typing import Any
 from _evidence import INVALID, TOOL, require
 from _provider import conversation_messages
 
+RESUME_PROMPT = (
+    "The worker is ready again. Retry the interrupted Bicep validation now, using exactly "
+    "the original main.bicep source. Do not repair or change it on this turn. "
+    "Report the compiler result."
+)
+
 
 def fingerprint(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
@@ -70,7 +76,15 @@ class WorkerRestart:
         stop: Callable[[], None],
         restart: Callable[[], None],
         turn_identity: Callable[[dict[str, Any]], str] = current_turn,
+        *,
+        operator_resume: bool = False,
     ) -> None:
+        self.operator_resume = operator_resume
+        self.resume_turn = ""
+        self.resume_observed = False
+        self.resume_check: dict[str, Any] = {}
+        self.completed_turns: list[str] = []
+        self.session = ""
         self.stop = stop
         self.restart = restart
         self.turn_identity = turn_identity
@@ -103,18 +117,62 @@ class WorkerRestart:
                 self.event("worker_stopped", call=fingerprint(call["id"]), turn=fingerprint(turn))
             elif len(self.attempts) == 1:
                 require(self.failure is not None, "Retry selected before the observed failure")
-                require(turn == self.failed_turn, "Retry moved to another user turn")
+                if self.operator_resume:
+                    require(
+                        self.resume_observed and turn == self.resume_turn, "Missing operator resume"
+                    )
+                else:
+                    require(turn == self.failed_turn, "Retry moved to another user turn")
                 require(
                     call["arguments"] == self.attempts[0]["arguments"],
                     "Retry changed the interrupted source",
                 )
                 self.event("retry_selected", call=fingerprint(call["id"]), turn=fingerprint(turn))
             else:
-                require(turn != self.failed_turn, "Unexpected extra call in the recovery turn")
+                require(
+                    turn not in {self.failed_turn, self.resume_turn},
+                    "Unexpected extra call in the recovery turn",
+                )
+                if self.operator_resume:
+                    require(len(self.completed_turns) == 2, "Repair preceded completed resume")
                 self.event("repair_selected", call=fingerprint(call["id"]), turn=fingerprint(turn))
             self.attempts.append(call)
 
     def request(self, body: dict[str, Any]) -> None:
+        if self.operator_resume and self.resume_turn and not self.resume_observed:
+            messages = conversation_messages(body["messages"])
+            user = next(message for message in reversed(messages) if message["role"] == "user")
+            content = user["content"]
+            content_format = "text" if isinstance(content, str) else "other"
+            if (
+                isinstance(content, list)
+                and len(content) == 1
+                and isinstance(content[0], dict)
+                and content[0].get("type") == "text"
+                and isinstance(content[0].get("text"), str)
+            ):
+                content, content_format = content[0]["text"], "text-block"
+            if isinstance(content, str):
+                # The pinned Gateway stamps user text at its LLM boundary.
+                content, stamped = re.subn(
+                    r"^\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) [0-9]{4}-[0-9]{2}-[0-9]{2} "
+                    r"[0-9]{2}:[0-9]{2} UTC\] ",
+                    "",
+                    content,
+                    count=1,
+                )
+                if stamped:
+                    content_format = "timestamped-" + content_format
+            self.resume_check = {
+                "content_format": content_format,
+                "turn_matches": self.turn_identity(body) == self.resume_turn,
+                "prompt_matches": isinstance(content, str)
+                and content.strip() == RESUME_PROMPT + " sample-turn=" + self.resume_turn,
+            }
+            require(self.resume_check["turn_matches"], "Resume reached another turn")
+            require(self.resume_check["prompt_matches"], "Operator resume prompt changed")
+            self.resume_observed = True
+            self.event("operator_resume_observed", turn=fingerprint(self.resume_turn))
         if not self.failed_id or self.failure is not None:
             return
         messages = conversation_messages(body["messages"])
@@ -148,24 +206,97 @@ class WorkerRestart:
         self.event("worker_ready")
         self.ignored_calls.add(replay_id(self.failed_id))
 
+    @property
+    def profile(self) -> str:
+        return (
+            "pre-admission-operator-resume-v1"
+            if self.operator_resume
+            else "pre-admission-worker-restart-v1"
+        )
+
+    def complete_turn(self, turn: str, session: str, compiler_results: int) -> None:
+        """Bind each completed operator-profile turn to one unchanged Gateway session."""
+        require(self.operator_resume, "Turn completion requires the operator profile")
+        require(len(self.attempts) == len(self.completed_turns) + 1, "Unexpected turn completion")
+        require(self.attempts[-1]["turn"] == turn, "Completed another turn")
+        require(self.failure is not None, "Turn completed before the observed failure")
+        require(
+            self.events[-1]["event"] in {"worker_ready", "retry_selected", "repair_selected"},
+            "Turn completed before its recovery phase",
+        )
+        require(
+            compiler_results == (0 if not self.completed_turns else 1),
+            "Unexpected completed-turn compiler count",
+        )
+        require(
+            bool(session) and (not self.session or session == self.session),
+            "Gateway session changed",
+        )
+        self.session = session
+        self.completed_turns.append(turn)
+        self.event(
+            "turn_completed",
+            turn=fingerprint(turn),
+            session=fingerprint(session),
+            compiler_results=compiler_results,
+        )
+
+    def resume(self, turn: str, session: str) -> None:
+        """Authorize one explicit user turn after readiness and the interrupted turn's end."""
+        require(
+            self.operator_resume
+            and len(self.completed_turns) == 1
+            and len(self.attempts) == 1
+            and not self.resume_turn,
+            "Resume requires one completed interrupted turn",
+        )
+        require(session == self.session, "Gateway session changed")
+        require(
+            turn != self.failed_turn and re.fullmatch(r"[0-9a-f]{32}", turn),
+            "Resume requires a distinct turn",
+        )
+        self.resume_turn = turn
+        self.event(
+            "operator_resume_requested",
+            turn=fingerprint(turn),
+            session=fingerprint(session),
+            prompt_sha256=fingerprint(RESUME_PROMPT),
+        )
+
     def result(self) -> dict[str, Any]:
         require(len(self.attempts) == 3 and self.failure is not None, "Incomplete model recovery")
         require(
             [item["event"] for item in self.events]
-            == [
-                "worker_stopped",
-                "failure_observed",
-                "worker_ready",
-                "retry_selected",
-                "repair_selected",
-            ],
+            == (
+                [
+                    "worker_stopped",
+                    "failure_observed",
+                    "worker_ready",
+                    "turn_completed",
+                    "operator_resume_requested",
+                    "operator_resume_observed",
+                    "retry_selected",
+                    "turn_completed",
+                    "repair_selected",
+                    "turn_completed",
+                ]
+                if self.operator_resume
+                else [
+                    "worker_stopped",
+                    "failure_observed",
+                    "worker_ready",
+                    "retry_selected",
+                    "repair_selected",
+                ]
+            ),
             "Invalid worker recovery order",
         )
         return {
-            "profile": "pre-admission-worker-restart-v1",
+            "profile": self.profile,
             "attempts": len(self.attempts),
             "failed_attempts": 1,
-            "same_turn_retry": True,
+            "same_turn_retry": not self.operator_resume,
+            **({"resume_check": self.resume_check} if self.operator_resume else {}),
             "events": self.events,
         }
 
