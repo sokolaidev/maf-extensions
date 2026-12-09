@@ -545,6 +545,8 @@ Check whether a later turn can still answer a question from the original history
 
 ### Measuring whether a record preserves the task’s answer
 
+The [decision-client contract](https://github.com/sokolaidev/maf-extensions/blob/main/docs/compaction/judging.md) defines host ownership, disclosure, typed replies and cancellation. Pass a `RecordRolePolicy` to select a versioned `RecordRoleRubric`, confidence threshold and per-request timeout. Reports retain that policy and any adapter-reported model identity; missing usage stays unknown. The default rubric, threshold and timeout preserve the existing measurement behavior.
+
 The composition's `measure_record_roles` runs a real compaction pass, then compares each candidate merge or rewrite with the records it would replace. Use a fresh stack and a copy of the history for an experiment. Supply the task and field label from the application. This example accepts a judge supplied by the host and allows only local checks by default.
 
 ```python

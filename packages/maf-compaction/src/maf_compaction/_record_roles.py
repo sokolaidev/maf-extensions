@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from time import perf_counter
 from typing import Literal
 
+from ._judge_policy import RecordRolePolicy, RecordRoleRubric
 from ._record_diagnostics import RecordReduction
 
 
@@ -27,6 +28,7 @@ class RecordRoleBatch:
     task: str
     task_role: str | None
     candidates: Mapping[int, RecordRoleCandidate]
+    rubric: RecordRoleRubric = field(default_factory=RecordRoleRubric)
 
 
 @dataclass(frozen=True)
@@ -48,10 +50,13 @@ class RecordRoleResponse:
     verdicts: Mapping[int, RecordRoleVerdict]
     input_tokens: int | None = None
     output_tokens: int | None = None
+    model_id: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "input_tokens", _token_count(self.input_tokens))
         object.__setattr__(self, "output_tokens", _token_count(self.output_tokens))
+        if not isinstance(self.model_id, str) or not self.model_id.strip():
+            object.__setattr__(self, "model_id", None)
 
 
 type RecordRoleJudge = Callable[
@@ -84,6 +89,7 @@ class RecordRoleRequest:
     seconds: float
     input_tokens: int | None
     output_tokens: int | None
+    model_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -93,6 +99,7 @@ class RecordRoleReport:
     changed: bool
     observations: tuple[RecordRoleObservation, ...]
     request_details: tuple[RecordRoleRequest, ...]
+    policy: RecordRolePolicy = field(default_factory=RecordRolePolicy)
 
     @property
     def batch_sizes(self) -> tuple[int, ...]:
@@ -153,6 +160,8 @@ class RecordRolePass:
         max_requests: int,
         batch_size: int,
         max_text_bytes: int,
+        *,
+        policy: RecordRolePolicy | None = None,
     ) -> None:
         if type(max_requests) is not int or max_requests < 0:
             raise ValueError("max_requests must be a non-negative integer")
@@ -161,6 +170,7 @@ class RecordRolePass:
         if type(max_text_bytes) is not int or max_text_bytes < 1:
             raise ValueError("max_text_bytes must be a positive integer")
         self.task = task
+        self.policy = policy if policy is not None else RecordRolePolicy()
         self.task_role = task_role
         self.role = " ".join((task_role or "").split()).casefold()
         self.max_requests = max_requests
@@ -224,12 +234,16 @@ class RecordRolePass:
             start = perf_counter()
             answers: Mapping[int, RecordRoleVerdict] = {}
             input_tokens = output_tokens = None
+            model_id = None
             reason = "malformed"
             try:
-                async with asyncio.timeout(5):
-                    response = await judge(RecordRoleBatch(self.task, self.task_role, items.copy()))
+                async with asyncio.timeout(self.policy.timeout_seconds):
+                    response = await judge(
+                        RecordRoleBatch(self.task, self.task_role, items.copy(), self.policy.rubric)
+                    )
                 if isinstance(response, RecordRoleResponse):
                     input_tokens, output_tokens = response.input_tokens, response.output_tokens
+                    model_id = response.model_id
                     replies = response.verdicts
                 else:
                     replies = response
@@ -242,7 +256,9 @@ class RecordRolePass:
             except Exception:
                 reason = "unavailable"
             requests.append(
-                RecordRoleRequest(tuple(items), perf_counter() - start, input_tokens, output_tokens)
+                RecordRoleRequest(
+                    tuple(items), perf_counter() - start, input_tokens, output_tokens, model_id
+                )
             )
             for key in items:
                 verdict = answers.get(key)
@@ -255,7 +271,9 @@ class RecordRolePass:
                     and 0 <= verdict.probability <= 1
                 ):
                     probability = verdict.probability
-                    status = verdict.label if probability >= 0.8 else "uncertain"
+                    status = (
+                        verdict.label if probability >= self.policy.min_probability else "uncertain"
+                    )
                     if status == "faithful":
                         decision = "accept"
                     elif status == "changed":
@@ -268,4 +286,4 @@ class RecordRolePass:
                         probability=probability,
                         candidate_id=key,
                     )
-        return RecordRoleReport(changed, tuple(self.rows), tuple(requests))
+        return RecordRoleReport(changed, tuple(self.rows), tuple(requests), self.policy)

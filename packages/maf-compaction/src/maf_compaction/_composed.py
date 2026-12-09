@@ -78,6 +78,7 @@ from ._background_records import (
 from ._carryover import CarriedView, Handed, Resumed
 from ._carryover import logger as _carryover_logger
 from ._handed_form import handed_form
+from ._judge_policy import RecordRolePolicy
 from ._media import MediaTokenEstimator, annotate_token_counts, structural_counter
 from ._merge_coverage import LossyMerge, MergeCoverage
 from ._offload import off_loop, steps_locked
@@ -3702,6 +3703,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         max_requests: int = 1,
         batch_size: int = 16,
         max_text_bytes: int = 32_768,
+        policy: RecordRolePolicy | None = None,
         options: Mapping[str, Any] | None = None,
     ) -> RecordRoleReport:
         """Run one real compaction pass, then measure its record decisions in bounded batches.
@@ -3709,7 +3711,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         Supply the task and optional field label from the host. Passing sending options runs
         the normal before-send path. Judgments are observational and never persisted.
         """
-        measurement = RecordRolePass(task, task_role, max_requests, batch_size, max_text_bytes)
+        measurement = RecordRolePass(
+            task, task_role, max_requests, batch_size, max_text_bytes, policy=policy
+        )
         # Tasks started during compaction may outlive the measured pass.
         token = self._role_measurement.set(ref(measurement))
         try:
