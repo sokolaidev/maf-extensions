@@ -70,6 +70,13 @@ type RecordRoleJudge = Callable[
 type _Decision = Literal["accept", "refuse", "undecided"]
 
 
+async def _judge_response(
+    judge: RecordRoleJudge, batch: RecordRoleBatch
+) -> Mapping[int, RecordRoleVerdict] | RecordRoleResponse:
+    """Await a host callback in a task with its own cancellation state."""
+    return await judge(batch)
+
+
 @dataclass(frozen=True)
 class RecordRoleObservation:
     """A candidate's actual strategy outcome and the independently measured role decision.
@@ -350,20 +357,31 @@ class RecordRolePass:
             input_tokens = output_tokens = None
             model_id = None
             reason = "malformed"
+            owner = asyncio.current_task()
+            cancellations = owner.cancelling() if owner is not None else 0
+            request = None
             deadline = asyncio.timeout(self.policy.timeout_seconds)
             try:
                 try:
                     async with deadline:
-                        response = await judge(
-                            RecordRoleBatch(
-                                self.task,
-                                self.task_role,
-                                items.copy(),
-                                self.policy.rubric,
+                        request = asyncio.create_task(
+                            _judge_response(
+                                judge,
+                                RecordRoleBatch(
+                                    self.task,
+                                    self.task_role,
+                                    items.copy(),
+                                    self.policy.rubric,
+                                ),
                             )
                         )
+                        response = await request
                 finally:
-                    if (owner := asyncio.current_task()) is not None and owner.cancelling():
+                    # Ignore cancellation handled before this request. The fresh child also
+                    # detects queued cancellation that a host callback tries to suppress.
+                    if (owner is not None and owner.cancelling() > cancellations) or (
+                        request is not None and request.cancelling() and not deadline.expired()
+                    ):
                         raise asyncio.CancelledError
                 if deadline.expired():
                     raise TimeoutError

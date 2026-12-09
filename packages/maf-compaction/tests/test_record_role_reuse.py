@@ -343,3 +343,87 @@ async def test_cancellation_and_deadlines_survive_translated_transport_errors(er
         assert report.requests == 2 and calls == [(0,), (1,)]
         assert cache.current(measurement.generation)
     assert not cache.session_state()["record_role_verdicts"]["entries"]
+
+
+@pytest.mark.parametrize(
+    "ending",
+    ["normal", "service", "deadline-return", "deadline-error", "cancel-return", "cancel-error"],
+)
+async def test_handled_cancellation_does_not_poison_later_measurements(ending):
+    cache = RecordRoleCache()
+    entered = asyncio.Event()
+    measurement = measured(
+        cache,
+        policy=RecordRolePolicy(timeout_seconds=0.01 if ending.startswith("deadline") else 30),
+    )
+    measurement.observe("merge", "accepted", ["source"], "candidate")
+
+    async def judge(batch):
+        if ending == "service":
+            raise RuntimeError("service failure")
+        if ending != "normal":
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if ending.endswith("error"):
+                    raise RuntimeError("transport translated cancellation") from None
+        return await answer(batch)
+
+    async def host():
+        owner = asyncio.current_task()
+        assert owner is not None
+        owner.cancel()
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            # Simulate a host that handled cancellation without calling uncancel().
+            pass
+        assert owner.cancelling() == 1
+        report = await measurement.finish(True, judge)
+        assert owner.cancelling() == 1
+        return report
+
+    pending = asyncio.create_task(host())
+    if ending.startswith("cancel"):
+        await entered.wait()
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        assert not cache.current(measurement.generation)
+    else:
+        report = await pending
+        reason = "timeout"
+        if ending == "normal":
+            reason = "faithful"
+        elif ending == "service":
+            reason = "unavailable"
+        assert report.observations[0].reason == reason
+        assert report.requests == 1
+        assert cache.current(measurement.generation)
+    assert bool(cache.session_state()["record_role_verdicts"]["entries"]) == (ending == "normal")
+
+
+async def test_cancellation_queued_before_measurement_cannot_publish_approval():
+    cache = RecordRoleCache()
+    measurement = measured(cache)
+    measurement.observe("merge", "accepted", ["source"], "candidate")
+
+    async def judge(batch):
+        try:
+            await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            # An adapter may suppress cancellation even before its first response.
+            pass
+        return await answer(batch)
+
+    async def host():
+        owner = asyncio.current_task()
+        assert owner is not None
+        owner.cancel()
+        return await measurement.finish(True, judge)
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.create_task(host())
+    assert not cache.current(measurement.generation)
+    assert not cache.session_state()["record_role_verdicts"]["entries"]
