@@ -3574,3 +3574,9 @@ Private logs, tokens, sessions and assistant responses are not published.
 ```
 
 </details>
+
+### Repository validation
+
+[Source validation run 48211793805](https://github.com/sokolaidev/maf-extensions/actions/runs/48211793805) passed 212 focused tests with two Windows-only skips, root type checking with zero errors, 469 tracker checks and all 23 declared sample dependency environments. Its broad pytest stage recorded 32,357 passed, 777 skipped and 106 passed subtests, but one unrelated workflow-selection test failed: the temporary helper's inherited `PYTEST_ADDOPTS=-n auto` changed its child pytest summary, which no longer included the expected deselection count. That gate run is not green; its later tasks did not run.
+
+[Follow-up run 48213629876](https://github.com/sokolaidev/maf-extensions/actions/runs/48213629876) removed the inherited pytest option and passed all nine workflow-selection tests. It also passed repository lint, formatting, Bandit, all enumerated package strict type checks, root type checking (zero errors, 791 warnings), documentation paths, implicit-concatenation checks and all 469 trackers. The documentation reference/code-block job passed in both runs. No unrelated repository test or product code was changed to accommodate the helper. Final helper removal and tracker citations are documentation/workflow restoration only; full PR CI remains a separate check of the PR merge candidate.
