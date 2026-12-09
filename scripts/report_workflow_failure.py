@@ -208,6 +208,13 @@ def main(argv: list[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
 
+    ref = os.environ.get("GITHUB_REF", "")
+    if ref != "refs/heads/main" and not re.fullmatch(
+        r"refs/heads/release-please--branches--main--components--[^/]+", ref
+    ):
+        print("Skipping workflow failure reporting outside main and release branches.")
+        return
+
     if (args.image_security and scan_findings_only()) or (args.monitor and monitor_findings_only()):
         print("Vulnerability findings are tracked per image; no aggregate workflow issue needed.")
         return

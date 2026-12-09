@@ -143,6 +143,7 @@ def test_workflow_trackers_are_distinct_and_keep_the_existing_docker_marker():
 @pytest.fixture
 def actions_env(monkeypatch):
     for key, value in {
+        "GITHUB_REF": "refs/heads/main",
         "GITHUB_REPOSITORY": "example/project",
         "GITHUB_SERVER_URL": "https://github.com",
         "GITHUB_RUN_ID": "123",
@@ -153,9 +154,40 @@ def actions_env(monkeypatch):
 
 
 @pytest.mark.usefixtures("actions_env")
+@pytest.mark.parametrize(
+    "ref",
+    [
+        None,
+        "refs/heads/test/3278-openclaw-operator-resume",
+        "refs/heads/main-fix",
+        "refs/heads/release-please--manual",
+        "refs/heads/release-please--branches--main--components--",
+        "refs/tags/main",
+        "refs/tags/release-please--branches--main--components--maf-sandbox",
+        "refs/pull/42/merge",
+    ],
+)
+def test_other_refs_skip_all_github_access(monkeypatch, ref):
+    if ref is None:
+        monkeypatch.delenv("GITHUB_REF", raising=False)
+    else:
+        monkeypatch.setenv("GITHUB_REF", ref)
+    monkeypatch.setenv("GITHUB_BASE_REF", "main")
+    monkeypatch.setattr(report, "gh", lambda *a, **kw: pytest.fail("unexpected GitHub access"))
+    for name in SCHEDULED:
+        report.main(reporter_arguments(name))
+
+
+@pytest.mark.usefixtures("actions_env")
 @pytest.mark.parametrize("name", SCHEDULED)
 @pytest.mark.parametrize("existing", [False, True])
-def test_failure_opens_or_comments_on_its_own_tracker_across_all_pages(monkeypatch, name, existing):
+@pytest.mark.parametrize(
+    "ref", ["refs/heads/main", "refs/heads/release-please--branches--main--components--maf-sandbox"]
+)
+def test_failure_opens_or_comments_on_its_own_tracker_across_all_pages(
+    monkeypatch, name, existing, ref
+):
+    monkeypatch.setenv("GITHUB_REF", ref)
     monkeypatch.setattr(report, "scan_findings_only", lambda: False)
     argv = reporter_arguments(name)
     marker = argv[argv.index("--marker") + 1]
