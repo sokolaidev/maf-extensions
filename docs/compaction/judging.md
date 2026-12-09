@@ -4,7 +4,7 @@ Compaction accepts an asynchronous decision function independently of its summar
 
 ## Interface and policy
 
-`RecordRoleJudge` accepts a `RecordRoleBatch` and returns either a `RecordRoleResponse` or a mapping from the batch's integer question IDs to `RecordRoleVerdict`. Each verdict contains `faithful`, `changed` or `uncertain` and the selected answer's probability. No generated explanation is required. IDs belong to one measured pass; an unknown ID makes that batch's verdicts malformed, and a missing ID leaves that question undecided. Duplicate comparisons share a question only within that pass.
+`RecordRoleJudge` accepts a `RecordRoleBatch` and returns either a `RecordRoleResponse` or a mapping from the batch's integer question IDs to `RecordRoleVerdict`. Each verdict contains `faithful`, `changed` or `uncertain` and the selected answer's probability. No generated explanation is required. IDs belong to one measured pass; an unknown ID makes that batch's verdicts malformed, and a missing ID leaves that question undecided. Comparisons with the same operation and exact content share a question within that pass. Hosts can opt into bounded session reuse with `RecordRoleIdentity`.
 
 The batch contains the host's task, an optional task-role label, the selected source bodies and candidate for each question, and a trusted `RecordRoleRubric`. The immutable rubric carries a version, instructions and definitions for the three answers. `RecordRolePolicy` supplies that rubric, `min_probability` and `timeout_seconds`. The defaults are `record-role-v1`, 0.8 and five seconds per request. A host changes the version when it changes the rubric, and requalifies changed criteria or thresholds. Version strings describe policy; they do not prove that a provider followed it.
 
@@ -12,7 +12,7 @@ The Microsoft adapter uses the named deployment explicitly supplied to `make_dec
 
 ## Disclosure boundary
 
-The host authorizes disclosure by explicitly calling `measure_record_roles` with a judge and a positive request budget. Ordinary strategy calls make no decision requests. `max_requests=0` permits local comparison only and reports unresolved cases as `request_budget`; it does not mean that a configured service failed. This measurement entry point applies ordinary compaction first and judges afterward. Its verdicts do not authorize or undo edits, and no verdict is persisted. Source retention in the qualification policy is distinct from runtime enforcement.
+The host authorizes disclosure by explicitly calling `measure_record_roles` with a judge and a positive request budget. Ordinary strategy calls make no decision requests. `max_requests=0` permits local comparison only and reports unresolved cases as `request_budget`; it does not mean that a configured service failed. This measurement entry point applies ordinary compaction first and judges afterward. Its verdicts do not authorize or undo edits. Verdict persistence is opt-in through the identity described below. Source retention in the qualification policy is distinct from runtime enforcement.
 
 | Operation | Permitted evidence | Decision-provider requests |
 | --- | --- | --- |
@@ -77,14 +77,35 @@ Use a fresh strategy and copied history for experiments: measurement runs real c
 
 Input and output token counts are independently optional. Missing, negative, Boolean or non-integer counts become `None`, including when the verdict is malformed. Zero remains an observed zero. An exception supplies no usage, even if the provider may have processed the request. Adapter calls are not necessarily physical requests when a host transport retries. Billed cost is unknown unless separately supplied by the provider; never turn unknown usage into zero cost.
 
-Reports are measurement evidence, not reusable verdict certificates. Client objects and credentials stay outside session snapshots. A restored or replayed edit does not acquire a fresh judgment or a new rubric identity. Exact-content, model/configuration and policy binding for future verdict reuse belongs to #2819, and the operation points that enforce judgments belong to #2820. Live quality and cache-effectiveness evidence remain separate from fake-client contract tests.
+### Exact-content reuse and restart
+
+Pass `identity=RecordRoleIdentity(model_id="expected-response-model", configuration_id="host-config-v1")` to `measure_record_roles` to enable session reuse. The host chooses stable, non-secret labels and changes the configuration ID when deployment, adapter, transport or other response-affecting settings change. An adapter response must report the expected model; missing or different identity is `model_mismatch` and undecided. Omitting `identity` preserves measurement without reuse and clears any previous reusable verdicts.
+
+Each binding hashes the operation (merge or rewrite), exact ordered source bodies, candidate, host task and task-role label, complete rubric (including its text and version), confidence threshold, timeout, model and configuration identity. No whitespace or Unicode normalization is applied. Source ordering and boundaries matter. A match can reuse only a completed faithful or changed verdict meeting the original threshold. Uncertain, malformed, unavailable, timed-out and identity-mismatched responses are retried. Reuse happens after ordinary deterministic guards; it cannot override a refusal.
+
+A cache hit has `route="cache"`, its original probability and model identity, and an opaque `binding` digest. It issues no request, even with `max_requests=0`; request counts, elapsed judge time and token usage describe actual requests only. A digest identifies evidence; it is neither an authorization token nor proof that a model was correct. Applications must not use a historical report to apply a candidate to other sources.
+
+| Situation | Reuse |
+| --- | --- |
+| Identical content, operation, model/configuration and policy after JSON round-trip or restart | Reuse the completed verdict |
+| Any judged input, candidate, operation, task or role changes | Miss; the new binding needs its own verdict |
+| Model, configuration, rubric text/version, threshold or timeout changes | Discard the previous cache |
+| Snapshot predates judging or lacks verdict state | Start empty; accepted edits remain as recorded |
+| Restore, cancellation or a newer measured pass supersedes a pending pass | Pending work cannot publish into the current cache |
+| Background sources changed or became ineligible | Existing foreground guards discard the prepared candidate before measurement |
+
+Background generation does not judge or mutate the live sources. A prepared answer is measured only after the foreground validates and applies it. A late verdict can therefore describe only the immutable comparison that was submitted; it cannot replace current sources. Starting another measured pass or restoring session state invalidates the previous pass's generation. Even if its adapter returns late, the old pass reports `stale` and cannot seed reuse. Cancellation propagates and invalidates pending writes; an adapter that swallows a cooperative deadline cannot turn its expired response into cached approval.
+
+Composed session snapshots optionally contain `record_role_verdicts` schema 1: non-secret identity labels, a policy fingerprint, and at most 128 content-binding digests with labels and probabilities. Entries are evicted in write order. Pending requests, tasks, client objects, credentials, raw judged evidence and request usage are not added to the snapshot. Session snapshots already contain compaction's accepted content and require trusted storage; hashes do not anonymize guessable input. A malformed or unknown verdict-cache schema is discarded. Older readers can safely ignore this optional observational field, so the surrounding session version remains unchanged.
+
+Already accepted edits retain their existing replay and prompt-migration behavior. Changing the judging policy does not undo them, rejudge them, or certify them under that policy. Restored cache entries prove no association with an accepted edit beyond an exact binding explicitly encountered again; hosts needing an audit of past acceptance must retain the original reports. Runtime enforcement and the user-summary/fold operation points remain in #2820. Live quality, billing and cache-effectiveness evidence remain separate from offline contract tests.
 
 ## Status
 
 | Decision | State | Tracking |
 | --- | --- | --- |
 | Host-owned async client, explicit disclosure and versioned record-role policy | Implemented | [#2818](https://github.com/sokolaidev/maf-extensions/issues/2818) (closed) by [#3277](https://github.com/sokolaidev/maf-extensions/pull/3277) (merged) |
-| Stale, background and restored verdict reuse | Open | [#2819](https://github.com/sokolaidev/maf-extensions/issues/2819) (open) |
+| Stale, background and restored verdict reuse | Implemented | [#2819](https://github.com/sokolaidev/maf-extensions/issues/2819) (closed) |
 | Prompt/candidate operation wiring and enforcement | Open | [#2820](https://github.com/sokolaidev/maf-extensions/issues/2820) (open) |
 | [Decision-1.1 quality and context qualification](research/record-role-qualification.md#live-decision-11-result-9-december-2026) | Completed — runtime enforcement remains off | [#2817](https://github.com/sokolaidev/maf-extensions/issues/2817) (closed) by [#3273](https://github.com/sokolaidev/maf-extensions/pull/3273) (merged) |
 | Jev adapter qualification | Open | [#2821](https://github.com/sokolaidev/maf-extensions/issues/2821) (open) |

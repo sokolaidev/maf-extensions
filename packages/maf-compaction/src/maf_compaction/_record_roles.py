@@ -12,7 +12,8 @@ from typing import Literal
 from agent_framework import Message
 from agent_framework._compaction import project_included_messages
 
-from ._judge_policy import RecordRolePolicy, RecordRoleRubric
+from ._judge_policy import RecordRoleIdentity, RecordRolePolicy, RecordRoleRubric
+from ._record_role_cache import RecordRoleCache
 from ._offload import off_loop
 from ._record_diagnostics import RecordReduction
 
@@ -78,11 +79,13 @@ class RecordRoleObservation:
 
     operation: RecordReduction
     strategy_outcome: str
-    route: Literal["guard", "structured", "judge"]
+    route: Literal["guard", "structured", "judge", "cache"]
     decision: _Decision
     reason: str
     probability: float | None = None
     candidate_id: int | None = None
+    binding: str | None = None
+    model_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -204,6 +207,8 @@ class RecordRolePass:
         max_text_bytes: int,
         *,
         policy: RecordRolePolicy | None = None,
+        identity: RecordRoleIdentity | None = None,
+        cache: RecordRoleCache | None = None,
         closing_user: Message | None = None,
     ) -> None:
         if type(max_requests) is not int or max_requests < 0:
@@ -214,6 +219,11 @@ class RecordRolePass:
             raise ValueError("max_text_bytes must be a positive integer")
         self.task = task
         self.policy = policy if policy is not None else RecordRolePolicy()
+        self.identity = identity
+        self.cache = cache if cache is not None else RecordRoleCache()
+        self.generation = self.cache.begin(identity, self.policy)
+        self.bindings: dict[int, str] = {}
+        self.sealed = False
         self.task_role = task_role
         self.role = " ".join((task_role or "").split()).casefold()
         self.closing_user = closing_user
@@ -225,13 +235,15 @@ class RecordRolePass:
         self.context_bytes = len(task.encode()) + len((task_role or "").encode())
         self.used_bytes = 0
         self.batches: list[dict[int, RecordRoleCandidate]] = []
-        self.seen: dict[RecordRoleCandidate, int] = {}
+        self.seen: dict[tuple[RecordReduction, RecordRoleCandidate], int] = {}
         self.positions: dict[int, list[int]] = {}
         self.rows: list[RecordRoleObservation] = []
 
     def observe(
         self, operation: RecordReduction, outcome: str, bodies: list[str], text: str
     ) -> None:
+        if self.sealed:
+            return
         if outcome != "accepted":
             self.rows.append(RecordRoleObservation(operation, outcome, "guard", "refuse", outcome))
             return
@@ -249,11 +261,33 @@ class RecordRolePass:
             )
             return
         position = len(self.rows)
-        queued = self._enqueue(item, position) if self.task.strip() else "missing_task"
-        self.rows.append(RecordRoleObservation(operation, outcome, "judge", "undecided", queued))
+        binding = self.cache.binding(operation, self.task, self.task_role, item.sources, text)
+        if binding is not None and (saved := self.cache.get(binding)) is not None:
+            label, probability = saved
+            self.rows.append(
+                RecordRoleObservation(
+                    operation,
+                    outcome,
+                    "cache",
+                    "accept" if label == "faithful" else "refuse",
+                    label,
+                    probability,
+                    binding=binding,
+                    model_id=self.identity.model_id if self.identity is not None else None,
+                )
+            )
+            return
+        queued = self._enqueue(operation, item, position) if self.task.strip() else "missing_task"
+        if binding is not None:
+            self.bindings[position] = binding
+        self.rows.append(
+            RecordRoleObservation(operation, outcome, "judge", "undecided", queued, binding=binding)
+        )
 
-    def _enqueue(self, item: RecordRoleCandidate, position: int) -> str:
-        known = self.seen.get(item)
+    def _enqueue(
+        self, operation: RecordReduction, item: RecordRoleCandidate, position: int
+    ) -> str:
+        known = self.seen.get((operation, item))
         if known is not None:
             self.positions[known].append(position)
             return "pending"
@@ -274,13 +308,23 @@ class RecordRolePass:
             self.batches.append({})
             self.used_bytes = self.context_bytes
         self.batches[-1][position] = item
-        self.seen[item] = position
+        self.seen[(operation, item)] = position
         self.positions[position] = [position]
         self.used_bytes += size
         return "pending"
 
     async def finish(
         self, changed: bool, judge: RecordRoleJudge, *, messages: list[Message] | None = None
+    ) -> RecordRoleReport:
+        self.sealed = True
+        try:
+            return await self._finish(changed, judge, messages=messages)
+        except BaseException:
+            self.cache.cancel(self.generation)
+            raise
+
+    async def _finish(
+        self, changed: bool, judge: RecordRoleJudge, *, messages: list[Message] | None
     ) -> RecordRoleReport:
         if self.witness_positions and self.closing_user is not None and self.witness is not None:
             confirmed = messages is not None and await off_loop(
@@ -294,16 +338,22 @@ class RecordRolePass:
                 )
         requests: list[RecordRoleRequest] = []
         for items in self.batches:
+            if not self.cache.current(self.generation):
+                break
             start = perf_counter()
             answers: Mapping[int, RecordRoleVerdict] = {}
             input_tokens = output_tokens = None
             model_id = None
             reason = "malformed"
             try:
-                async with asyncio.timeout(self.policy.timeout_seconds):
+                async with asyncio.timeout(self.policy.timeout_seconds) as deadline:
                     response = await judge(
                         RecordRoleBatch(self.task, self.task_role, items.copy(), self.policy.rubric)
                     )
+                if (owner := asyncio.current_task()) is not None and owner.cancelling():
+                    raise asyncio.CancelledError
+                if deadline.expired():
+                    raise TimeoutError
                 if isinstance(response, RecordRoleResponse):
                     input_tokens, output_tokens = response.input_tokens, response.output_tokens
                     model_id = response.model_id
@@ -341,6 +391,21 @@ class RecordRolePass:
                         decision = "accept"
                     elif status == "changed":
                         decision = "refuse"
+                if self.identity is not None and model_id != self.identity.model_id and answers:
+                    decision, status = "undecided", "model_mismatch"
+                if not self.cache.current(self.generation):
+                    decision, status = "undecided", "stale"
+                binding = self.bindings.get(key)
+                if (
+                    binding is not None
+                    and status in ("faithful", "changed")
+                    and probability is not None
+                ):
+                    self.cache.put(
+                        self.generation,
+                        binding,
+                        ("faithful" if status == "faithful" else "changed", probability),
+                    )
                 for position in self.positions[key]:
                     self.rows[position] = replace(
                         self.rows[position],
@@ -348,5 +413,13 @@ class RecordRolePass:
                         reason=status,
                         probability=probability,
                         candidate_id=key,
+                        model_id=model_id,
                     )
+        if not self.cache.current(self.generation):
+            self.rows = [
+                replace(row, decision="undecided", reason="stale")
+                if row.route in ("judge", "cache")
+                else row
+                for row in self.rows
+            ]
         return RecordRoleReport(changed, tuple(self.rows), tuple(requests), self.policy)
