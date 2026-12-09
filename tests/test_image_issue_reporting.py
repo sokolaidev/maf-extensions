@@ -928,6 +928,7 @@ class TestWorkflowAlertDelivery(unittest.TestCase):
         environment = patch.dict(
             workflow.os.environ,
             {
+                "GITHUB_REF": "refs/heads/main",
                 "GITHUB_REPOSITORY": "example/repo",
                 "GITHUB_SERVER_URL": "https://github.com",
                 "GITHUB_RUN_ID": "123",
