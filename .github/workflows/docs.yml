@@ -100,10 +100,12 @@ jobs:
           uv run python scripts/check_doc_paths.py
           uv run python scripts/check_doc_trackers.py
           uv run poe sample-floors
-      - name: Run the repository gate
-        run: uv run poe gate
       - name: Run the bounded operator-resume profile
         run: |
           timeout 90 gh api --method POST repos/sokolaidev/maf-extensions/actions/workflows/docker-live.yml/dispatches \
             -f ref=test/3278-openclaw-operator-resume \
             -F 'inputs[openclaw_bicep]=true' -f 'inputs[openclaw_mode]=model-operator-resume'
+      - name: Run the repository gate
+        env:
+          PYTEST_ADDOPTS: '-n auto'
+        run: uv run poe gate
