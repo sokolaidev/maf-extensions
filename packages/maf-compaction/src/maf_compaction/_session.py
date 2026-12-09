@@ -32,6 +32,7 @@ from agent_framework import (
     ResponseStream,
     TokenizerProtocol,
 )
+from agent_framework._sessions import _CURRENT_RUN_IDENTITY  # pyright: ignore[reportPrivateUsage]
 
 from ._carryover import _is_transient  # pyright: ignore[reportPrivateUsage]
 from ._carryover import logger as _carryover_logger
@@ -421,6 +422,19 @@ class SessionCompactionRegistry:
         strategy: ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
         store: CompactedViewStore,
     ) -> None:
+        # A dropped list alone cannot distinguish an interrupted run from a mid-run eviction.
+        held = strategy.carries_view or strategy.has_saved_view
+        previous = self._handed.get(session_id)
+        run = _CURRENT_RUN_IDENTITY.get()
+        if (
+            not held
+            and previous is not None
+            and previous.carried
+            and run is not None
+            and previous.run_identity is not None
+            and previous.run_identity is not run
+        ):
+            self.release_carried_view(session_id)
         turn = self._view_turns.setdefault(session_id, _ViewTurn())
         # An offer stands for this pass only: one an earlier pass never matched is offered again
         # below, and a read that fails now offers nothing.
@@ -440,7 +454,6 @@ class SessionCompactionRegistry:
                 event = "unreadable"
         config = await off_loop(strategy.configuration_fingerprint)
         known = self._views.get(session_id)
-        held = strategy.carries_view or strategy.has_saved_view
         if (
             strategy.carries_view
             and known is not None
@@ -529,6 +542,7 @@ class SessionCompactionRegistry:
         elif turn.carried and not strategy.pass_continued_view:
             # After a rebuild, even an earlier pass's inserts can count as sources.
             turn.mapped = False
+        turn.run_identity = _CURRENT_RUN_IDENTITY.get()
         turn.carried = strategy.carries_view
         if not turn.mapped:
             await self._skip_unmapped_view(session_id, turn, strategy)
@@ -1009,6 +1023,8 @@ class _TurnSources:
     """How many sources a running turn was handed, and whether later passes still name them."""
 
     count: int
+    #: The framework run of the last pass, when the host supplies one.
+    run_identity: object | None = None
     #: Whether the last pass left a carried view; the next pass should begin from it.
     carried: bool = False
     #: False once a pass rebuilt after the turn's carried view was lost or declined.

@@ -11,8 +11,9 @@ from collections import Counter
 from typing import Any, cast
 
 import pytest
-from agent_framework import AgentSession, Content, Message
+from agent_framework import Agent, AgentSession, Content, Message
 from agent_framework._compaction import apply_compaction, project_included_messages
+from agent_framework._sessions import _run_identity_scope
 from test_call_carryover import _answer, _budget, _Composed, _Rebuilding, _registry, _transcript
 from test_record_budget import TOKENIZER
 
@@ -20,6 +21,7 @@ from maf_compaction import (
     CompactionBudgetExceeded,
     InMemoryViewStore,
     SessionCompactionProvider,
+    SessionToolResultRecallMiddleware,
     ViewKey,
     ViewMetadata,
     ViewPart,
@@ -1897,6 +1899,93 @@ def _turn_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
         if r.levelno == logging.INFO
         and r.getMessage().startswith("Compaction persisted view turn:")
     ]
+
+
+async def test_an_interrupted_stream_does_not_absorb_the_next_run(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from agent_framework import ChatResponse, ChatResponseUpdate, ResponseStream
+    from test_call_carryover import _Layered
+
+    class _Streaming(_Layered):
+        def _inner_get_response(self, *, stream: bool, **kwargs: Any) -> Any:
+            if not stream:
+                return super()._inner_get_response(stream=False, **kwargs)
+
+            async def updates() -> Any:
+                yield ChatResponseUpdate(role="assistant", contents=[Content.from_text("One")])
+                raise ConnectionError("stream interrupted")
+
+            return ResponseStream(updates(), finalizer=ChatResponse.from_updates)
+
+    transcript = _transcript(14, 10, 6)
+    built: list[_Composed] = []
+    registry = _registry(_budget(transcript, 0.6), built, view_store=InMemoryViewStore())
+    agent = Agent(
+        client=_Streaming(),
+        context_providers=[SessionCompactionProvider(registry, tokenizer=TOKENIZER, before=False)],
+        middleware=[SessionToolResultRecallMiddleware(registry, compact_before=True)],
+    )
+    session = AgentSession()
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        with pytest.raises(ConnectionError, match="stream interrupted"):
+            stream = agent.run(copy.deepcopy(transcript), session=session, stream=True)
+            async for _ in stream:
+                pass
+        assert not _turn_lines(caplog) and built[0].carries_view
+        built[0].forget_carried_view()
+        await agent.run(copy.deepcopy(transcript), session=session)
+
+    first, second = _turn_lines(caplog)
+    assert "start=not offered, written=1, skipped=0" in first
+    assert "start=restored from the store, written=1, skipped=0" in second
+
+
+@pytest.mark.parametrize("new_run", [True, False])
+async def test_a_lost_carried_view_only_unmaps_later_passes_of_the_same_run(
+    caplog: pytest.LogCaptureFixture, new_run: bool
+) -> None:
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = InMemoryViewStore()
+    built: list[_Composed] = []
+    registry = _registry(budget, built, view_store=store)
+    session = AgentSession(session_id="interrupted")
+    key = ViewKey(session.session_id, "agent", ViewPart.CURRENT)
+    run = object()
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        with _run_identity_scope(run):
+            await _run_pass(registry, session, copy.deepcopy(transcript))
+        first = await store.read(key)
+        assert first is not None and built[0].carries_view
+        built[0].forget_carried_view()
+
+        with _run_identity_scope(object() if new_run else run):
+            handed = [*transcript, Message("user", ["Continue."], message_id="next")]
+            in_run = copy.deepcopy(handed)
+            await _run_pass(registry, session, in_run)
+            resumed = await store.read(key)
+            pair = _call_pair("calls_run1", "{}", "af-call-1", size=20_000)
+            await _run_pass(registry, session, [*in_run, *pair])
+            registry.release_carried_view(session.session_id)
+
+    current = await store.read(key)
+    turns = _turn_lines(caplog)
+    if not new_run:
+        assert resumed == first and current is None
+        assert len(turns) == 1 and "written=1, skipped=2" in turns[0]
+        return
+
+    assert resumed is not None and resumed.etag != first.etag
+    assert current is not None and current.etag != resumed.etag
+    assert current.data["end"] == first.data["end"] + 1
+    assert len(turns) == 2
+    assert "start=not offered, written=1, skipped=0" in turns[0]
+    assert "start=restored from the store, written=2, skipped=0" in turns[1]
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _run_pass(_registry(budget, [], view_store=store), session, [*handed, *pair])
+    assert _modes(caplog) == ["persisted view restored"]
 
 
 async def test_turns_ended_through_release_carried_view_each_log_their_own_line(
