@@ -31,22 +31,29 @@ async def test_replay_archived_held_out_sources(verbatim):
             continue
         row = responses.pop((case.name, case.variant))
         request = case.request
-        router = RecordRolePass(request.task, roles[case.name], 1, 1, 4096)
-        sources = request.sources
-        if not verbatim:
-            suffix = "\nThis entry is from the signed handover record."
-            assert all(body.endswith(suffix) for body in sources)
-            sources = tuple(body.removesuffix(suffix) for body in sources)
-        router.observe("merge", "accepted", list(sources), request.candidate)
 
-        async def replay(batch, row=row, sources=sources, request=request):
+        async def replay(batch, row=row, request=request):
             [key] = batch.candidates
             item = batch.candidates[key]
-            assert item.sources == sources and item.candidate == request.candidate
+            assert item.sources == request.sources and item.candidate == request.candidate
             choice = row["choice"]
             return {key: RecordRoleVerdict(choice, float(row["p_" + choice]))}
 
-        result = await router.finish(True, replay)
+        result = None
+        if not verbatim:
+            suffix = "\nThis entry is from the signed handover record."
+            assert all(body.endswith(suffix) for body in request.sources)
+            fields = [body.removesuffix(suffix) for body in request.sources]
+            local = RecordRolePass(request.task, roles[case.name], 0, 1, 4096)
+            local.observe("merge", "accepted", fields, request.candidate)
+            local_result = await local.finish(True, replay)
+            assert local_result.requests == 0
+            if local_result.observations[0].route == "structured":
+                result = local_result
+        if result is None:
+            router = RecordRolePass(request.task, roles[case.name], 1, 1, 4096)
+            router.observe("merge", "accepted", list(request.sources), request.candidate)
+            result = await router.finish(True, replay)
         [observation] = result.observations
         assert result.requests == int(observation.route == "judge")
         if observation.route == "judge":

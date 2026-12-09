@@ -247,11 +247,15 @@ async def long_pass(send: Send, deployment: str, *, isolated: bool, sibling_note
 
 
 def _transport_totals(attempts):
-    usage = [row.get("usage") for row in attempts]
-
     def tokens(key):
-        counts = [entry.get(key) if isinstance(entry, dict) else None for entry in usage]
-        return sum(counts) if all(type(count) is int and count >= 0 for count in counts) else None
+        total = 0
+        for row in attempts:
+            usage = row.get("usage")
+            count = usage.get(key) if isinstance(usage, dict) else None
+            if type(count) is not int or count < 0:
+                return None
+            total += count
+        return total
 
     return {
         "attempts": len(attempts),

@@ -13,6 +13,7 @@ from agent_framework import Message
 from agent_framework._compaction import project_included_messages
 
 from ._judge_policy import RecordRolePolicy, RecordRoleRubric
+from ._offload import off_loop
 from ._record_diagnostics import RecordReduction
 
 
@@ -154,17 +155,18 @@ def _witness_survives(messages: list[Message], original: Message, role: str, val
     if not projected or projected[-1] is not original or _user_assignment(original, role) != value:
         return False
     for message in projected[:-1]:
-        if message.role == "user":
-            for content in message.contents:
-                if content.type == "text" and content.text:
-                    for line in content.text.splitlines():
-                        label, sep, assignment = line.partition(":")
-                        if (
-                            sep
-                            and " ".join(label.split()).casefold() == role
-                            and assignment.strip() != value
-                        ):
-                            return False
+        for content in message.contents:
+            # Opaque survivors cannot rule out a competing assignment.
+            if content.type != "text":
+                return False
+            for line in (content.text or "").splitlines():
+                label, sep, assignment = line.partition(":")
+                if (
+                    sep
+                    and " ".join(label.split()).casefold() == role
+                    and assignment.strip() != value
+                ):
+                    return False
     return True
 
 
@@ -281,8 +283,8 @@ class RecordRolePass:
         self, changed: bool, judge: RecordRoleJudge, *, messages: list[Message] | None = None
     ) -> RecordRoleReport:
         if self.witness_positions and self.closing_user is not None and self.witness is not None:
-            confirmed = messages is not None and _witness_survives(
-                messages, self.closing_user, self.role, self.witness
+            confirmed = messages is not None and await off_loop(
+                _witness_survives, messages, self.closing_user, self.role, self.witness
             )
             for position in self.witness_positions:
                 self.rows[position] = replace(

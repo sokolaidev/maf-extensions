@@ -110,6 +110,8 @@ async def test_local_only_pass_never_calls_the_decision_transport(candidate, rou
         ("edit", "unconfirmed_user_field"),
         ("later-turn", "unconfirmed_user_field"),
         ("conflict", "unconfirmed_user_field"),
+        ("record-conflict", "unconfirmed_user_field"),
+        ("opaque", "unconfirmed_user_field"),
         ("excluded-conflict", "surviving_user_field"),
     ],
 )
@@ -127,6 +129,10 @@ async def test_user_witness_must_survive_the_measured_pass(change, reason):
         tail.contents[0].text = "Rollback target: NODE-9642"
     elif change == "later-turn":
         messages.append(Message("user", ["Use the other target."]))
+    elif change == "record-conflict":
+        messages.insert(0, Message("assistant", ["Rollback target: NODE-9642"]))
+    elif change == "opaque":
+        messages[0:0] = _record_pair(99)
     elif change in ("conflict", "excluded-conflict"):
         messages.insert(0, previous)
         if change == "excluded-conflict":

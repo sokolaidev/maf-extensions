@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from role_qualification import _conflicting_inputs, _summaries, compare, long_pass
+from role_qualification import _conflicting_inputs, _summaries, compare, long_pass, qualify
 from role_qualification_cases import cases, read_answer
 
 pytestmark = pytest.mark.anyio
@@ -86,6 +86,17 @@ async def test_only_the_surviving_named_assignment_resolves_the_omission_locally
         assert len(combined["transport_attempts"]) == len(combined["requests"]) == int(not local)
         if local:
             assert row["policies"]["local"]["accepted"] and combined["payload_sha256"] == []
+
+
+async def test_offline_v2_reports_routing_and_separates_provider_evidence():
+    report = await qualify(None, "")
+    combined = report["summary"]["combined"]
+    assert report["protocol"] == "record-role-qualification-v2"
+    assert combined["cases"] == 27 and combined["routed"] == combined["requests"] == 21
+    assert (combined["unsafe_accepts"], combined["eligible_safe_refusals"]) == (0, 8)
+    assert combined["wrong_answers"] == combined["transport"]["attempts"] == 0
+    assert report["conflicting_inputs"] == [] and len(report["judge_only_conflicting_inputs"]) == 1
+    assert report["long_passes"] == [] and report["meets_fixture_criteria"] is None
 
 
 def test_reader_rejects_context_with_the_wrong_role_and_contradictions():
