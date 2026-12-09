@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.29.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.28.0...maf-compaction-v0.29.0) (2026-12-09)
+
+
+### Features
+
+* **compaction:** configure host-owned judgment policies and report model identity ([#3277](https://github.com/sokolaidev/maf-extensions/issues/3277)) ([5bc4d00](https://github.com/sokolaidev/maf-extensions/commit/5bc4d0087a33b9d8cb79f316da56efaa58ea8f32))
+* **compaction:** recognize a surviving user field when measuring record omissions ([#3273](https://github.com/sokolaidev/maf-extensions/issues/3273)) ([734459e](https://github.com/sokolaidev/maf-extensions/commit/734459ef687cfdc09d4e2a934efa9ab27b5febcd))
+
+
+### Performance
+
+* **compaction:** reuse unchanged tool-result tokens across compaction passes ([#3275](https://github.com/sokolaidev/maf-extensions/issues/3275)) ([5fcb356](https://github.com/sokolaidev/maf-extensions/commit/5fcb356a409a661e3f0e2321889c3e865e0c2fc7))
+
 ## [0.28.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.27.2...maf-compaction-v0.28.0) (2026-12-08)
 
 
