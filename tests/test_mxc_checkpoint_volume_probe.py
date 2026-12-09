@@ -104,6 +104,36 @@ def test_checkpoint_copy_recovery_contract(tmp_path, monkeypatch, prelaunch_reco
     assert not (volume / "filler.bin").exists()
 
 
+@pytest.mark.parametrize("same_lifetime", [False, True])
+def test_reused_supervisor_pid_requires_distinct_creation_times(
+    tmp_path, monkeypatch, same_lifetime
+):
+    helper = tmp_path / "helper"
+    helper.write_bytes(b"fixture")
+    volume = tmp_path / "volume"
+    volume.mkdir()
+    state = tmp_path / "state"
+    monkeypatch.setattr(probe.native, "PAYLOAD_BYTES", 1)
+    monkeypatch.setattr(probe.volume_control, "validate_volume", lambda *a, **kw: None)
+
+    def launch(helper, startup, case, volume, token, mode, stage, prelaunch_recovery):
+        created = "1" if same_lifetime else str(1 + probe.STAGES.index(stage))
+        return {
+            "pid": 42,
+            "process_created": created,
+            "seed_sha256": "seed",
+            "retry_sha256": "seed",
+        }
+
+    monkeypatch.setattr(probe, "launch", launch)
+    if same_lifetime:
+        with pytest.raises(AssertionError):
+            probe.qualify(helper, tmp_path, state, volume, "owner")
+        assert not json.loads((state / "result.json").read_bytes())["qualified"]
+    else:
+        assert probe.qualify(helper, tmp_path, state, volume, "owner")["qualified"]
+
+
 @pytest.mark.parametrize("code", [0, 1])
 def test_worker_must_succeed_and_write_report(tmp_path, monkeypatch, code):
     monkeypatch.setattr(probe.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=code))

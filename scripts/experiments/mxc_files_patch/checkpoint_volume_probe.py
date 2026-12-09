@@ -250,7 +250,7 @@ def worker(
         atomic_report(
             state / f"{stage}.json",
             {
-                "pid": os.getpid(),
+                **native.supervisor_identity(),
                 "before": before,
                 "after": native.audit(store, POLICY),
                 **evidence,
@@ -349,7 +349,7 @@ def qualify(
                 helper, startup, case, volume, token, mode, "recover", prelaunch_recovery
             )
             assert records["seed"]["seed_sha256"] == records["recover"]["retry_sha256"]
-            assert len({r["pid"] for r in records.values()}) == 3
+            assert len({(r["pid"], r["process_created"]) for r in records.values()}) == len(STAGES)
         report["qualified"] = True
     finally:
         atomic_report(state / "result.json", report)

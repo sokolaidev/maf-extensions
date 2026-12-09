@@ -144,7 +144,7 @@ SharedStore._capture = fail_capture
         assert report["payload_bytes"] == 64 * 1024**2
     assert report["qualified"]
     records = report["supervisors"]
-    assert len({record["pid"] for record in records.values()}) == 3
+    assert len({(r["pid"], r["process_created"]) for r in records.values()}) == 3
     assert records["overflow"]["sqlite_errorcode"] == sqlite3.SQLITE_FULL
     assert records["recover"]["python_and_session_files_recovered"]
     assert records["recover"]["scratch_reclaimed"]
