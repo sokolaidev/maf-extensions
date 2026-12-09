@@ -287,8 +287,9 @@ def test_replay_id_truncation_is_bounded_and_collisions_refuse() -> None:
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="POSIX worker restart")
+@pytest.mark.parametrize("operator_resume", [False, True])
 def test_timeout_drains_restart_before_process_teardown(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_resume: bool
 ) -> None:
     root = tmp_path / "private"
     restarting = threading.Event()
@@ -366,6 +367,7 @@ def test_timeout_drains_restart_before_process_teardown(
     args = argparse.Namespace(
         mode="model",
         worker_restart=True,
+        operator_resume=operator_resume,
         output=root,
         image=IMAGE,
         reasoning_effort="provider-default",

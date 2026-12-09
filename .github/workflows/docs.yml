@@ -77,14 +77,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: true
-          fetch-depth: 3
+          fetch-depth: 0
           ref: test/3278-openclaw-operator-resume
       - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
       - name: Format and check recovery changes
         run: |
           set -euo pipefail
           uv sync --locked
-          files=(samples/experimental/openclaw_bicep_e2e/_worker_restart.py samples/experimental/openclaw_bicep_e2e/agent.py scripts/report_openclaw_hosted.py tests/test_openclaw_model_restart.py)
+          files=(samples/experimental/openclaw_bicep_e2e/_worker_restart.py samples/experimental/openclaw_bicep_e2e/agent.py scripts/report_openclaw_hosted.py tests/test_openclaw_model_restart.py tests/test_docker_live_workflow.py)
           uv run ruff check --fix "${files[@]}"
           uv run ruff format "${files[@]}"
           git add "${files[@]}"
@@ -95,13 +95,15 @@ jobs:
             git push origin HEAD:test/3278-openclaw-operator-resume
           fi
           git show e42d877002f45eabee346b2f110982cde1fa4eb1:.github/workflows/docs.yml > .github/workflows/docs.yml
-          uv run pytest -q tests/test_openclaw_model_restart.py tests/test_openclaw_e2e_sample.py tests/test_openclaw_hosted_report.py tests/test_openclaw_published_sample.py
+          uv run pytest -q tests/test_openclaw_model_restart.py tests/test_openclaw_e2e_sample.py tests/test_openclaw_hosted_report.py tests/test_openclaw_published_sample.py tests/test_docker_live_workflow.py
           uv run pyright
           uv run python scripts/check_doc_paths.py
           uv run python scripts/check_doc_trackers.py
           uv run poe sample-floors
       - name: Run the bounded operator-resume profile
         run: |
+          existing=$(gh run list --workflow docker-live.yml --branch test/3278-openclaw-operator-resume --event workflow_dispatch --json databaseId --jq length)
+          if [ "$existing" -gt 0 ]; then exit 0; fi
           gh api --method POST repos/sokolaidev/maf-extensions/actions/workflows/docker-live.yml/dispatches \
             -f ref=test/3278-openclaw-operator-resume \
             -F 'inputs[openclaw_bicep]=true' -f 'inputs[openclaw_mode]=model-operator-resume'
