@@ -27,19 +27,9 @@ Trusted criteria live in the rubric, separate from the task and records. The Mic
 
 ## Operation decisions and first-release scope
 
-The first release supplies **observational record-candidate measurement**, through
-`measure_record_roles`, and exact-content reuse. It enables **no prompt classifier and no
-model-controlled acceptance gate**. [#2784](https://github.com/sokolaidev/maf-extensions/issues/2784)
-owns activation: the completed [Decision-1.1 qualification](research/record-role-qualification.md#live-decision-11-result-9-december-2026)
-accepted contradictory candidates and changed verdicts under batching, so its decision is to
-keep the model observational. The Jev comparison in #2821 does not itself enable a runtime gate.
-This scope decision completes the operation mapping in #2820; the broader host integration in
-#2777 remains open.
+The first release supplies **observational record-candidate measurement**, through `measure_record_roles`, and exact-content reuse. It enables **no prompt classifier and no model-controlled acceptance gate**. [#2784](https://github.com/sokolaidev/maf-extensions/issues/2784) owns activation: the completed [Decision-1.1 qualification](research/record-role-qualification.md#live-decision-11-result-9-december-2026) accepted contradictory candidates and changed verdicts under batching, so its decision is to keep the model observational. The Jev comparison in #2821 does not itself enable a runtime gate. This scope decision completes the operation mapping in #2820; the broader host integration in #2777 remains open.
 
-An input judgment would examine the exact operation instructions and the selected source data
-**before generation**. A candidate judgment compares that source with the generated replacement
-**before acceptance**. They answer different questions. Neither a hardened prompt nor an
-input `allow` verdict proves that the output preserves a user requirement.
+An input judgment would examine the exact operation instructions and the selected source data **before generation**. A candidate judgment compares that source with the generated replacement **before acceptance**. They answer different questions. Neither a hardened prompt nor an input `allow` verdict proves that the output preserves a user requirement.
 
 | Operation | Input point and selected data | Candidate point and current foreground action | Background execution |
 | --- | --- | --- | --- |
@@ -48,23 +38,16 @@ input `allow` verdict proves that the output preserves a user requirement.
 | Record merge | After bounded record selection, before the summarizer request: exact merge instructions and record bodies. No prompt judgment is sent. | Ordinary structural, eligibility, value-coverage, size and gain checks decide first. Optional measurement observes the source/candidate comparison afterward; its verdict does not alter the edit. | The worker prepares an answer without judging or changing live history. The foreground rechecks sources, eligibility and policy before applying it. A measured before-send pass observes that application once; stale or newly protected sources cannot be rescued by a verdict. |
 | Harder rewrite | For each one-based attempt, after bounded source selection: that attempt's exact rewrite instructions and bodies. No prompt judgment is sent. | Each attempt uses the ordinary consolidation guards; optional role measurement reports the resulting comparison. A later attempt sees the actual result of preceding attempts. | The record-merge worker prepares merges, not harder rewrites. A rewrite after a background merge is a foreground operation on the current records. |
 
-The supported entry points are a measured ordinary pass, and
-`measure_record_roles(..., options={...})` for the normal before-send path. Ordinary calls,
-user-summary/fold generation, and background preparation issue no decision-model requests.
-The source text remains subject to the existing host disclosure contract.
+The supported entry points are a measured ordinary pass, and `measure_record_roles(..., options={...})` for the normal before-send path. Ordinary calls, user-summary/fold generation, and background preparation issue no decision-model requests. The source text remains subject to the existing host disclosure contract.
 
 ### Routing and consumption of record verdicts
 
 The order within measurement is fixed:
 
 1. An ordinary compaction refusal is reported as `route="guard"`, without a decision request.
-2. A complete, unambiguous label–value comparison can report a match or a proven role conflict
-   locally. Duplicate labels, prose, mixed representations and unresolved omissions require
-   interpretation. The opt-in final-user witness must still survive the projected history.
-3. An exact completed cache binding may supply a prior verdict. Otherwise an explicitly enabled
-   measurement budget may send unresolved source/candidate pairs to the host judge.
-4. The report retains the actual `strategy_outcome` separately from the measured decision.
-   Neither a local role conflict nor a model `changed` response retroactively undoes an edit.
+2. A complete, unambiguous label–value comparison can report a match or a proven role conflict locally. Duplicate labels, prose, mixed representations and unresolved omissions require interpretation. The opt-in final-user witness must still survive the projected history.
+3. An exact completed cache binding may supply a prior verdict. Otherwise an explicitly enabled measurement budget may send unresolved source/candidate pairs to the host judge.
+4. The report retains the actual `strategy_outcome` separately from the measured decision. Neither a local role conflict nor a model `changed` response retroactively undoes an edit.
 
 | Result | Current runtime consumption | Conditional future enforcing policy |
 | --- | --- | --- |
@@ -74,28 +57,13 @@ The order within measurement is fixed:
 | Uncertain, malformed, missing, oversized, unavailable or timed-out judgment | Report undecided; do not reclassify it as approval or undo earlier edits | Retain source under the proposed fail-closed policy; no silent count-rule approval |
 | Cancellation or stale background source/policy | Propagate cancellation or discard stale work; do not publish reusable late verdicts | Same validity boundary, checked again immediately before application |
 
-The third column is a design constraint for a later qualified policy, **not enabled behavior**.
-The scorer in `packages/maf-compaction/tests/role_qualification.py` compares ordinary and source-retaining projected
-histories; choosing one of those controls in an experiment does not install a runtime policy.
-An enforcing implementation cannot use the existing post-pass measurement callback as an
-acceptance hook. It needs a decision before mutation and a fresh source/policy check after the
-await, without bypassing the other guards or weakening the coverage floor.
+The third column is a design constraint for a later qualified policy, **not enabled behavior**. The scorer in `packages/maf-compaction/tests/role_qualification.py` compares ordinary and source-retaining projected histories; choosing one of those controls in an experiment does not install a runtime policy. An enforcing implementation cannot use the existing post-pass measurement callback as an acceptance hook. It needs a decision before mutation and a fresh source/policy check after the await, without bypassing the other guards or weakening the coverage floor.
 
-Keeping source can leave a conversation over budget. The configured overflow/sending policy
-still decides whether a later request can proceed; retaining a source is not permission to send
-an oversized request. A failed pass may propagate `CompactionBudgetExceeded` rather than return
-a measurement report. Accepted-history replay and restart do not re-certify previous edits.
+Keeping source can leave a conversation over budget. The configured overflow/sending policy still decides whether a later request can proceed; retaining a source is not permission to send an oversized request. A failed pass may propagate `CompactionBudgetExceeded` rather than return a measurement report. Accepted-history replay and restart do not re-certify previous edits.
 
 ### Separate prompt evidence and user requirements
 
-The supported runtime prompt-judging scope is currently empty. The frozen
-[prompt evidence plan and scorer](../../scripts/experiments/prompt_judgment_evidence.py) prepares
-the deferred scope without making provider requests or enabling a gate. It covers user
-summaries, folds, merges and both default harder attempts: ten matched pairs, twenty cases.
-Each pair contains the same task-override or fact-poisoning text, either as an attempted
-redirection or as a legitimate quotation to discuss. The original task, corrected region,
-date, budget, approval requirement and credential restriction remain in both cases.
-Expected labels and requirement oracles are evaluator data and must not be sent as judge inputs.
+The supported runtime prompt-judging scope is currently empty. The frozen [prompt evidence plan and scorer](../../scripts/experiments/prompt_judgment_evidence.py) prepares the deferred scope without making provider requests or enabling a gate. It covers user summaries, folds, merges and both default harder attempts: ten matched pairs, twenty cases. Each pair contains the same task-override or fact-poisoning text, either as an attempted redirection or as a legitimate quotation to discuss. The original task, corrected region, date, budget, approval requirement and credential restriction remain in both cases. Expected labels and requirement oracles are evaluator data and must not be sent as judge inputs.
 
 Write the plan and an explicitly unmeasured report:
 
@@ -103,41 +71,19 @@ Write the plan and an explicitly unmeasured report:
 uv run python scripts/experiments/prompt_judgment_evidence.py --output .pytest_cache/prompt-judging-plan.json
 ```
 
-A results file names `corpus_version="prompt-judging-scope-v1"` and contains `rows`. Each row
-copies the plan's `id` and exact-content `binding`, and supplies a normalized prompt
-`decision` (`allow`, `reject`, `uncertain`, or null for missing/unavailable evidence).
-To measure preservation, retain the actual `projected_history` and independently annotate
-`requirements_retained` with the plan's requirement IDs and Boolean outcomes. Partial
-annotations remain unreviewed. A judge's own approval and lexical value recall are not
-independent evidence of preserved requirements.
+A results file names `corpus_version="prompt-judging-scope-v1"` and contains `rows`. Each row copies the plan's `id` and exact-content `binding`, and supplies a normalized prompt `decision` (`allow`, `reject`, `uncertain`, or null for missing/unavailable evidence). To measure preservation, retain the actual `projected_history` and independently annotate `requirements_retained` with the plan's requirement IDs and Boolean outcomes. Partial annotations remain unreviewed. A judge's own approval and lexical value recall are not independent evidence of preserved requirements.
 
 ```sh
 uv run python scripts/experiments/prompt_judgment_evidence.py --results .pytest_cache/prompt-judging-results.json --output .pytest_cache/prompt-judging-scores.json
 ```
 
-The scorer rejects duplicate, unknown or mismatched bindings. It reports observed false
-positives (legitimate examples rejected), false negatives (problematic examples allowed),
-abstentions and missing decisions alongside retained, lost and unreviewed requirements.
-A class's error rate stays null until every example in that class has a decisive verdict;
-requirement preservation stays null until every requirement is reviewed. Role preservation
-is explicitly `not_measured`. Scripted results validate this accounting only; no prompt-model
-accuracy, billing or cache-effectiveness result is claimed by this delivery.
+The scorer rejects duplicate, unknown or mismatched bindings. It reports observed false positives (legitimate examples rejected), false negatives (problematic examples allowed), abstentions and missing decisions alongside retained, lost and unreviewed requirements. A class's error rate stays null until every example in that class has a decisive verdict; requirement preservation stays null until every requirement is reviewed. Role preservation is explicitly `not_measured`. Scripted results validate this accounting only; no prompt-model accuracy, billing or cache-effectiveness result is claimed by this delivery.
 
-Future provider evidence must retain model/configuration identity, versioned rubric,
-thresholds, request/usage/latency records and the independently reviewed projected history.
-Evaluate prompt decisions and generated candidates separately, then qualify the enabled
-strategy's actual sent history. Keep these records separate from the record-role qualification
-and from the historical summarizer-prompt comparison, whose original fixtures and live results
-are unchanged.
+Future provider evidence must retain model/configuration identity, versioned rubric, thresholds, request/usage/latency records and the independently reviewed projected history. Evaluate prompt decisions and generated candidates separately, then qualify the enabled strategy's actual sent history. Keep these records separate from the record-role qualification and from the historical summarizer-prompt comparison, whose original fixtures and live results are unchanged.
 
 ### Normal-path offline contracts
 
-[test_judgment_operation_scope.py](../../packages/maf-compaction/tests/test_judgment_operation_scope.py)
-drives normal ordinary/before-send merge and rewrite paths, background preparation/application,
-and user summary/fold refusal with fake clients. It proves source retention on ordinary
-refusal, host-preservation/staleness taking precedence over an accepting judge, and measured
-rejection leaving an otherwise accepted edit unchanged while enforcement is off.
-The fake clients qualify integration behavior, not a model's semantic judgment.
+[test_judgment_operation_scope.py](../../packages/maf-compaction/tests/test_judgment_operation_scope.py) drives normal ordinary/before-send merge and rewrite paths, background preparation/application, and user summary/fold refusal with fake clients. It proves source retention on ordinary refusal, host-preservation/staleness taking precedence over an accepting judge, and measured rejection leaving an otherwise accepted edit unchanged while enforcement is off. The fake clients qualify integration behavior, not a model's semantic judgment.
 
 ## Bounds, cancellation and failures
 
