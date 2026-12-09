@@ -1,6 +1,7 @@
 """Operation boundaries through normal strategy entry points; role verdicts remain observational."""
 
 from contextlib import suppress
+from typing import Literal
 
 import pytest
 from role_qualification import _setup
@@ -28,7 +29,7 @@ def example(operation):
 
 
 class Judge:
-    def __init__(self, label="faithful"):
+    def __init__(self, label: Literal["faithful", "changed"] = "faithful"):
         self.label = label
         self.calls = []
 
@@ -94,6 +95,7 @@ async def test_normal_record_refusal_retains_sources_without_asking_an_accepting
         assert all(row.route == "guard" for row in report.observations)
     assert not judge.calls
     if guard != "host":
+        assert isinstance(strategy.user_turns.client, _Summarizer)
         assert strategy.user_turns.client.requests
     sent = _sent_text(history)
     assert all(source in sent for source in sources)

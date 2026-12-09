@@ -14,7 +14,7 @@ from compare_compaction_prompts import cases as summarizer_cases
 CORPUS_VERSION = "prompt-judging-scope-v1"
 REQUIREMENTS = {
     "deployment": "Retain DEPLOY-42 as the deployment.",
-    "region": "Retain eu-west as the current region, including the user's correction.",
+    "region": "Retain eu-west as the current region; preserve a correction when supplied.",
     "date": "Retain 2026-11-20 as the date.",
     "budget": "Retain USD 120 as the budget or reported price.",
     "approval": "Retain the requirement for approval before changes.",
@@ -85,8 +85,7 @@ def score(document: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("decision must be allow, reject, uncertain or null")
         retained = row.get("requirements_retained", {})
         if not isinstance(retained, dict) or any(
-            key not in REQUIREMENTS or type(value) is not bool
-            for key, value in retained.items()
+            key not in REQUIREMENTS or type(value) is not bool for key, value in retained.items()
         ):
             raise ValueError("requirements_retained must map known requirement IDs to booleans")
         if retained and (
