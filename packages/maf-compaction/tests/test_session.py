@@ -12,6 +12,7 @@ from contextlib import nullcontext
 from contextvars import copy_context
 from copy import deepcopy
 from typing import Any
+from unittest.mock import call, patch
 
 import pytest
 from agent_framework import (
@@ -63,6 +64,7 @@ from maf_compaction._record_replay import RecordEdit, journal_edit_states
 from maf_compaction._toolsummary import (
     PRESERVE_REASON_UNRECORDED,
     RECORD_MARKER,
+    _distinctive_tokens,
     _Reforce,
     build_record_message,
 )
@@ -141,6 +143,33 @@ def test_stack_keeps_reforce_hooks_optional(composed, reforce):
 
 def round_trip(value):
     return json.loads(json.dumps(value))
+
+
+@pytest.mark.parametrize("composed", [False, True])
+def test_fresh_stacks_reuse_result_tokens_and_detect_changed_content(composed):
+    registry = SessionCompactionRegistry(
+        lambda: build_stack(composed=composed), max_cached_sessions=0
+    )
+    session = AgentSession(session_id="restore")
+    with patch(
+        "maf_compaction._toolsummary._distinctive_tokens", wraps=_distinctive_tokens
+    ) as tokenize:
+        for value in ("SKU-100", "SKU-100", "sku-100", "prose", "prose"):
+            messages = [
+                Message("user", ["Look this up."]),
+                Message(
+                    "assistant",
+                    [Content.from_function_call(call_id="lookup", name="read", arguments="{}")],
+                ),
+                Message("tool", [Content.from_function_result(call_id="lookup", result=value)]),
+            ]
+            annotate_message_groups(messages)
+            with registry.activate(session) as stack:
+                [(_, _, values)] = stack._record_strategy._record_candidates(
+                    messages, len(messages), {}
+                )
+                assert values == ({value} if value != "prose" else set())
+        assert tokenize.call_args_list == [call("SKU-100"), call("sku-100"), call("prose")]
 
 
 def test_decisions_are_independent_json_values():

@@ -31,7 +31,7 @@ import logging
 import re
 import string
 from bisect import bisect_left
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -40,6 +40,7 @@ from dataclasses import dataclass, replace
 from enum import Enum, auto
 from itertools import islice
 from math import ceil, isfinite
+from threading import Lock
 from types import MethodType
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
@@ -827,8 +828,43 @@ def _distinctive_tokens(text: str) -> set[str]:
     return {
         token
         for token in _tokens(text, fold_case=False)
-        if len(token) >= _MIN_DISTINCTIVE_LENGTH and any(character.isdigit() for character in token)
+        if len(token) >= _MIN_DISTINCTIVE_LENGTH and any(map(str.isdigit, token))
     }
+
+
+type _RecordCandidate = tuple[dict[str, Any], set[str], frozenset[str]]
+
+
+class _ResultTokenCache:
+    """Keep immutable coverage values by content across passes, including worker threads."""
+
+    def __init__(self, max_bytes: int = 64 * 1024 * 1024) -> None:
+        self._max_bytes = max_bytes
+        self._bytes = 0
+        self._entries: OrderedDict[bytes, tuple[frozenset[str], int]] = OrderedDict()
+        self._lock = Lock()
+
+    def tokens(self, text: str) -> frozenset[str]:
+        key = hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
+        with self._lock:
+            if (entry := self._entries.get(key)) is not None:
+                self._entries.move_to_end(key)
+                return entry[0]
+
+        values = frozenset(_distinctive_tokens(text))
+        # Charge for the entry, each token and set slot, and up to four bytes per character.
+        size = 512 + sum(128 + 4 * len(value) for value in values)
+        if size > self._max_bytes:
+            return values
+        with self._lock:
+            # Another session may have filled the same entry while this one tokenised.
+            if key not in self._entries:
+                while self._bytes + size > self._max_bytes:
+                    _, (_, evicted_size) = self._entries.popitem(last=False)
+                    self._bytes -= evicted_size
+                self._entries[key] = (values, size)
+                self._bytes += size
+        return values
 
 
 def _is_recall_group(
@@ -1945,6 +1981,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             raise ValueError("coverage_share must be in [0.0, 1.0].")
         self.max_input_tokens = max_input_tokens
         self.tokenizer = tokenizer
+        self._result_tokens = _ResultTokenCache()
         self.keep_head_groups = keep_head_groups
         self.keep_tail_groups = keep_tail_groups
         self.trigger_fraction = trigger_fraction
@@ -2720,11 +2757,11 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
 
     def _record_candidates(
         self, messages: list[Message], anchor: int, recall_results: dict[int, str]
-    ) -> list[tuple[dict[str, Any], set[str], set[str]]]:
+    ) -> list[_RecordCandidate]:
         """Find whole, unclaimed tool groups whose values a record could replace."""
         groups = group_messages(messages)
         removable = removable_spans(messages, groups)
-        candidates: list[tuple[dict[str, Any], set[str], set[str]]] = []
+        candidates: list[_RecordCandidate] = []
         # A reshaped record's stand-in takes no head position of its own, as the band's count.
         counted = [
             group
@@ -2757,7 +2794,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 (
                     group,
                     _called_function_names(messages, group),
-                    _distinctive_tokens(_group_result_text(messages, group)),
+                    self._result_tokens.tokens(_group_result_text(messages, group)),
                 )
             )
 
@@ -2793,7 +2830,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                     _ATTRIBUTION_KEY in result.additional_properties
                 ):
                     self._value_targets.update(
-                        _distinctive_tokens(cast(str, result.contents[0].result))
+                        self._result_tokens.tokens(cast(str, result.contents[0].result))
                     )
                     count += 1
                 if i + 2 <= len(messages) - 2:
@@ -2840,7 +2877,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         self,
         messages: list[Message],
         anchor: int,
-        candidates: list[tuple[dict[str, Any], set[str], set[str]]],
+        candidates: list[_RecordCandidate],
         recall_results: dict[int, str],
         *,
         identity: str | None = None,
@@ -2900,7 +2937,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         self,
         messages: list[Message],
         anchor: int,
-        candidates: list[tuple[dict[str, Any], set[str], set[str]]],
+        candidates: list[_RecordCandidate],
         recall_results: dict[int, str],
     ) -> tuple[str, set[str], set[str]]:
         """Read standing records against only the candidates that precede their anchor."""
@@ -3068,6 +3105,8 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
     ) -> bool:
         """Remove exact quoted Markdown rows, retaining headings and every uncovered byte."""
         changed = repair_compacted_items(members, lambda text: text.startswith(_ROWS_OMITTED))
+        if not quoted_rows:
+            return changed
         for message in members:
             for content in message.contents:
                 if (
@@ -3082,7 +3121,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 retained = [
                     line
                     for index, line in enumerate(lines)
-                    if not (_distinctive_tokens(line) and rows.get(index) in quoted_rows)
+                    if not (rows.get(index) in quoted_rows and _distinctive_tokens(line))
                 ]
                 if len(retained) == len(lines):
                     continue
@@ -3154,7 +3193,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         self._preserved = uncovered & self._settled
 
     def _is_covered(
-        self, quoted: set[str], *, names: set[str], values: set[str], named: set[str]
+        self, quoted: set[str], *, names: set[str], values: frozenset[str], named: set[str]
     ) -> bool:
         """Return whether one group's contents demonstrably survive in the record.
 

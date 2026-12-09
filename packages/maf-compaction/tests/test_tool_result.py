@@ -1,7 +1,9 @@
 """Host-directed rewrites preserve labels, media and dry-run isolation."""
 
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from unittest.mock import patch
+from threading import Barrier
+from unittest.mock import call, patch
 
 import pytest
 from agent_framework import CharacterEstimatorTokenizer, Content, Message
@@ -18,7 +20,12 @@ from maf_compaction import (
     ToolResultAnchoredSummarizationCompactionStrategy,
 )
 from maf_compaction._tool_result import plan_result_items
-from maf_compaction._toolsummary import _table_rows
+from maf_compaction._toolsummary import (
+    _ROWS_OMITTED,
+    _distinctive_tokens,
+    _ResultTokenCache,
+    _table_rows,
+)
 
 TOKENIZER = CharacterEstimatorTokenizer()
 HEADER = "| Quota | Limit | Usage |\n| --- | --- | --- |\n"
@@ -89,6 +96,63 @@ def _messages(content: Content) -> list[Message]:
         ),
         Message("tool", [content]),
     ]
+
+
+def test_only_quoted_data_rows_with_distinctive_values_can_be_released():
+    header = HEADER.replace("\n", "\r\n")
+    quoted = "".join(ROWS[:4]).replace("\n", "\r\n")
+    prose_row = "| available | within limits | healthy |\r\n"
+    unquoted = ROWS[-1]
+    fenced = "```\n" + header + quoted + "```"
+    original = header + quoted + prose_row + unquoted + fenced
+    content = Content.from_function_result(call_id="lookup-1", result=original)
+    strategy = ToolResultAnchoredSummarizationCompactionStrategy(
+        max_input_tokens=100_000, tokenizer=TOKENIZER
+    )
+    quoted_rows = set(_table_rows(header + quoted + prose_row).values())
+    with patch(
+        "maf_compaction._toolsummary._distinctive_tokens", wraps=_distinctive_tokens
+    ) as tokenize:
+        assert strategy._release_recorded_rows(_messages(content), quoted_rows)
+        assert tokenize.call_args_list == [
+            call(line) for line in (quoted + prose_row).splitlines(keepends=True)
+        ]
+    assert content.result == _ROWS_OMITTED + header + prose_row + unquoted + fenced
+
+
+def test_result_token_cache_evicts_the_least_recently_used_and_skips_oversized_entries():
+    cache = _ResultTokenCache(max_bytes=1600)
+    first, second, third = "SKU-100", "SKU-200", "SKU-300"
+    oversized = "SKU-" + "0" * 2000
+    with patch(
+        "maf_compaction._toolsummary._distinctive_tokens", wraps=_distinctive_tokens
+    ) as tokenize:
+        for text in (first, second, first, third, oversized, oversized, first, second):
+            assert cache.tokens(text) == {text}
+        assert tokenize.call_args_list == [
+            call(t) for t in (first, second, third, oversized, oversized, second)
+        ]
+
+
+def test_concurrent_misses_charge_one_cache_entry():
+    cache = _ResultTokenCache(max_bytes=1600)
+    both_missed = Barrier(2)
+
+    def tokenize(text):
+        both_missed.wait(timeout=5)
+        return _distinctive_tokens(text)
+
+    with (
+        patch("maf_compaction._toolsummary._distinctive_tokens", side_effect=tokenize),
+        ThreadPoolExecutor(max_workers=2) as workers,
+    ):
+        assert list(workers.map(cache.tokens, ["SKU-100", "SKU-100"])) == [{"SKU-100"}] * 2
+    with patch(
+        "maf_compaction._toolsummary._distinctive_tokens", wraps=_distinctive_tokens
+    ) as tokenize_once:
+        assert cache.tokens("SKU-200") == {"SKU-200"}
+        assert cache.tokens("SKU-100") == {"SKU-100"}
+        tokenize_once.assert_called_once_with("SKU-200")
 
 
 @pytest.mark.parametrize("shape", ["single", "raw", "media"])
