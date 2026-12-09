@@ -86,7 +86,7 @@ async def call(middleware, messages, options, reply, *, stream=False):
         )
 
     await middleware.process(context, send)
-    if stream:
+    if isinstance(context.result, ResponseStream):
         await context.result.get_final_response()
     return sent[-1], context
 
