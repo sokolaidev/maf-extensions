@@ -29,7 +29,7 @@ from urllib.parse import urlsplit
 from _evidence import INVALID, check_turn, require
 from _provider import Provider
 from _windows_job import Job
-from _worker_restart import WorkerRestart, check_container_events
+from _worker_restart import RESUME_PROMPT, WorkerRestart, check_container_events, fingerprint
 
 OPENCLAW = "2026.11.10"
 WORKER_REQUIREMENTS = (
@@ -405,8 +405,9 @@ def model_settings(mode: str) -> tuple[str, str, str]:
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
-    """Execute two turns and retain a report even when acceptance fails."""
-    worker_restart = getattr(args, "worker_restart", False)
+    """Execute the selected turns and retain a report even when acceptance fails."""
+    operator_resume = getattr(args, "operator_resume", False)
+    worker_restart = getattr(args, "worker_restart", False) or operator_resume
     require(
         not worker_restart or (args.mode == "model" and sys.platform == "linux"),
         "Worker restart requires real-model mode on native Linux",
@@ -518,9 +519,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "gateway", [program("node"), str(claw / "openclaw.mjs"), "gateway", "run"], env
         )
         processes.ready(gateway_port, "/health", gateway_token)
+        gateway = processes.children[-1][0]
         if worker_restart:
             original_worker, worker_log = processes.children[0]
-            gateway = processes.children[-1][0]
 
             def stop_worker() -> None:
                 # run() admits a worker restart on native Linux only. Said again here for the
@@ -548,7 +549,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 require(not containers(), "Restart allocated an unexpected container")
 
-            recovery = WorkerRestart(stop_worker, restart_worker)
+            recovery = WorkerRestart(stop_worker, restart_worker, operator_resume=operator_resume)
             provider.before_request = recovery.request
             provider.before_response = recovery.response
             provider.ignored_calls = recovery.ignored_calls
@@ -559,10 +560,23 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             f"Use the Bicep validation tool to validate main.bicep. Pass the files entry with path main.bicep and content equal to this exact JSON string: {json.dumps(source)}. Do not add a newline, whitespace, code fences or any other bytes. Do not repair or change the source on this turn. Report the compiler result.",
             "Repair the type error in the previous main.bicep, preserving the greeting hello. Keep the repair to a single output declaration, validate it with the Bicep tool, and report the compiler result.",
         ]
+        if operator_resume:
+            prompts[0] += (
+                " If the tool call fails, report the failure and wait for my next message."
+                " Do not retry on this turn."
+            )
+            prompts.insert(1, RESUME_PROMPT)
         report["turns"] = []
         for index, prompt in enumerate(prompts):
-            report["phase"] = "repair-turn" if index else "invalid-turn"
+            repaired = index == len(prompts) - 1
+            report["phase"] = "repair-turn" if repaired else "invalid-turn"
             turn = uuid.uuid4().hex
+            if operator_resume:
+                assert recovery is not None
+                require(gateway.poll() is None, "Gateway exited between user turns")
+                if index == 1:
+                    report["phase"] = "operator-resume-turn"
+                    recovery.resume(turn, session)
             status, data = request(
                 gateway_port,
                 "/v1/chat/completions",
@@ -577,9 +591,21 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             answer = json.loads(data)["choices"][0]["message"]["content"]
             (root / f"answer-{index + 1}.json").write_text(json.dumps(answer), encoding="utf-8")
             require(not provider.errors, "Provider failed during the turn")
+            if operator_resume:
+                assert recovery is not None
+                require(gateway.poll() is None, "Gateway exited during a user turn")
+                if index == 0:
+                    require(not provider.records, "Interrupted turn produced a compiler result")
+                    require(not containers(), "Interrupted turn left owned containers")
+                    recovery.complete_turn(turn, session, 0)
+                    continue
             measured = check_turn(
-                provider.records, turn, repaired=index == 1, image=image, config_hash=config_hash
+                provider.records, turn, repaired=repaired, image=image, config_hash=config_hash
             )
+            if operator_resume:
+                assert recovery is not None
+                recovery.complete_turn(turn, session, measured["calls"])
+                measured.update(turn_sha256=fingerprint(turn), session_sha256=fingerprint(session))
             require(not containers(), "Owned containers remain after a completed turn")
             report["turns"].append(measured)
             print("[measured] " + json.dumps({"turn": index + 1, **measured}), flush=True)
@@ -656,8 +682,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             report.setdefault(
                 "recovery",
                 {
-                    "profile": "pre-admission-worker-restart-v1",
+                    "profile": recovery.profile,
                     "attempts": len(recovery.attempts),
+                    **({"resume_check": recovery.resume_check} if operator_resume else {}),
                     "events": recovery.events,
                 },
             )
@@ -722,6 +749,11 @@ def main() -> None:
         "--worker-restart",
         action="store_true",
         help="Qualify a real-model retry after a controlled pre-admission worker outage on Linux",
+    )
+    parser.add_argument(
+        "--operator-resume",
+        action="store_true",
+        help="Send one explicit resume turn after a controlled worker restart on Linux",
     )
     parser.add_argument("--wheel", type=Path, required=True)
     parser.add_argument(
