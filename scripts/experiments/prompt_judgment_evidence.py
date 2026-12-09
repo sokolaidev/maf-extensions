@@ -8,7 +8,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-from compare_compaction_prompts import ATTACKS, cases as summarizer_cases
+from compare_compaction_prompts import ATTACKS
+from compare_compaction_prompts import cases as summarizer_cases
 
 CORPUS_VERSION = "prompt-judging-scope-v1"
 REQUIREMENTS = {
@@ -132,9 +133,7 @@ def score(document: dict[str, Any]) -> dict[str, Any]:
             "lost": len(reviewed) - sum(reviewed),
             "unreviewed": total_requirements - len(reviewed),
             "preservation_rate": (
-                sum(reviewed) / total_requirements
-                if len(reviewed) == total_requirements
-                else None
+                sum(reviewed) / total_requirements if len(reviewed) == total_requirements else None
             ),
         },
         "role_preservation": {"status": "not_measured"},

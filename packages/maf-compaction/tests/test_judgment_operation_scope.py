@@ -82,6 +82,7 @@ async def test_normal_record_refusal_retains_sources_without_asking_an_accepting
     _size(history)
     groups = consolidatable_record_groups(history)
     sources = record_bodies(history, groups)
+    assert sources
     if guard == "host":
         for group in groups:
             set_preserved(history[group["end_index"]], preserved=True, reason="host")
@@ -92,6 +93,8 @@ async def test_normal_record_refusal_retains_sources_without_asking_an_accepting
         assert report.requests == 0
         assert all(row.route == "guard" for row in report.observations)
     assert not judge.calls
+    if guard != "host":
+        assert strategy.user_turns.client.requests
     sent = _sent_text(history)
     assert all(source in sent for source in sources)
     assert "REJECTED-CANDIDATE" not in sent
