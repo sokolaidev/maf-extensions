@@ -3528,6 +3528,11 @@ def _restore_feedback(feedback: object) -> str:
     return _GENERAL_TARGET_FEEDBACK
 
 
+#: Kept asks remembered at most: each normally goes with the next pass that folds its record.
+_MAX_KEPT_ASKS: Final = 64
+_MAX_CALL_ID_CHARS: Final = 512
+
+
 def _without_recall_prompt(messages: Sequence[Message]) -> list[Message]:
     return [
         message for message in messages if not message.additional_properties.get(RECALL_PROMPT_KEY)
@@ -3667,6 +3672,16 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             stops recall. A host's own chat middleware runs outside this one, so a check
             placed there sees a record only after it was accepted, and its exception fails
             the run. ``None`` checks nothing.
+        keep_record_ask: Keep a forced call's trailing ask on the calls after it. **Off by
+            default**, which drops the ask once the call returns. On, an ask that a record
+            answered is sent again on every later call, right before the record's call, so the
+            next request extends the forced one exactly. A provider that reuses a cached prompt
+            only up to where an earlier request ended needs this: without the ask, the next
+            call matches no earlier request's end past its tools. The ask goes once the record's
+            call is no longer sent, which only happens in a pass that already changed the
+            prompt there. It is sent after the pass, so its tokens, typically a few dozen, are
+            not measured against the budget. It is kept in :meth:`session_state`, so a later
+            turn sends it too.
     """
 
     def __init__(
@@ -3688,6 +3703,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         preserve_prompt_cache: bool = False,
         pending_record_share: float | None = DEFAULT_PENDING_RECORD_SHARE,
         forced_call_check: Callable[[ChatResponseUpdate], None] | None = None,
+        keep_record_ask: bool = False,
     ) -> None:
         """Validate and store the configuration.
 
@@ -3724,6 +3740,9 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         self.preserve_prompt_cache = preserve_prompt_cache
         self.pending_record_share = pending_record_share
         self.forced_call_check = forced_call_check
+        self.keep_record_ask = keep_record_ask
+        #: Each kept ask's text, by the call id of the record that answered it.
+        self._kept_asks: dict[str, str] = {}
         #: The record strategy's protected head, in groups: the over-budget relief credits no
         #: group there. Set by the strategy's ``bind_recall``, or from the strategy a call
         #: carries; 0 credits every position.
@@ -3779,6 +3798,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             "value_records": sorted(self._value_records),
             "pin_disabled_reason": self._pin_disabled_reason,
             "feedback": self._feedback,
+            "kept_asks": [[call_id, text] for call_id, text in self._kept_asks.items()],
         }
 
     def restore_session_state(self, data: dict[str, Any]) -> None:
@@ -3794,6 +3814,66 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         self._value_records = set(data.get("value_records", []))
         self._pin_disabled_reason = data.get("pin_disabled_reason")
         self._feedback = _restore_feedback(data.get("feedback", ""))
+        self._kept_asks = {}
+        saved = data.get("kept_asks", [])
+        for entry in cast(list[object], saved if isinstance(saved, list) else [])[-_MAX_KEPT_ASKS:]:
+            if not isinstance(entry, list) or len(cast(list[object], entry)) != 2:
+                continue
+            call_id, text = cast(list[object], entry)
+            if (
+                isinstance(call_id, str)
+                and 0 < len(call_id) <= _MAX_CALL_ID_CHARS
+                and self._is_own_ask(text)
+            ):
+                self._kept_asks[call_id] = cast(str, text)
+
+    def _is_own_ask(self, text: object) -> bool:
+        """Return whether ``text`` is an ask this middleware could have sent."""
+        if not isinstance(text, str) or not text:
+            return False
+        if _restore_feedback(text) == text:
+            return True
+        for instruction in (self.record_instruction, _RECALL_INSTRUCTION):
+            if not instruction:
+                continue
+            if text == instruction:
+                return True
+            feedback = text.removeprefix(f"{instruction}\n\n")
+            if feedback != text and feedback and _restore_feedback(feedback) == feedback:
+                return True
+        return False
+
+    def _keep_ask(self, call_id: str, text: str) -> None:
+        self._kept_asks.pop(call_id, None)
+        self._kept_asks[call_id] = text
+        while len(self._kept_asks) > _MAX_KEPT_ASKS:
+            del self._kept_asks[next(iter(self._kept_asks))]
+
+    def _insert_kept_asks(self, messages: list[Message]) -> bool:
+        """Send each kept ask before its record's call; forget one whose call is not sent."""
+        if not self._kept_asks:
+            return False
+        anchors: dict[str, int] = {}
+        for index, message in enumerate(messages):
+            if message.additional_properties.get(EXCLUDED_KEY, False):
+                continue
+            for content in message.contents:
+                call_id = content.call_id if content.type == "function_call" else None
+                if call_id in self._kept_asks and call_id not in anchors:
+                    anchors[call_id] = index
+        self._kept_asks = {
+            call_id: text for call_id, text in self._kept_asks.items() if call_id in anchors
+        }
+        for call_id, index in sorted(anchors.items(), key=lambda item: item[1], reverse=True):
+            messages.insert(
+                index,
+                Message(
+                    "user",
+                    [self._kept_asks[call_id]],
+                    additional_properties={RECALL_PROMPT_KEY: True},
+                ),
+            )
+        return bool(anchors)
 
     def forget_pending(self) -> None:
         """Drop the decision to force a record on the next call.
@@ -4147,8 +4227,19 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         # Whether the attempt going out asks for a record, and whether one was stopped unsent.
         asking = forced_this_call
         unsent = False
+        # The ask the last attempt sent, the record call that answered it, and whether this
+        # call's list carries kept asks.
+        sent_ask: str | None = None
+        answering_call: str | None = None
+        kept_sent = False
 
         async def compact(messages: list[Message]) -> bool:
+            nonlocal kept_sent
+            changed = await compact_pass(messages)
+            kept_sent = self._insert_kept_asks(messages)
+            return kept_sent or changed
+
+        async def compact_pass(messages: list[Message]) -> bool:
             nonlocal outgoing, unsent
             outgoing = messages
             if forced_this_call and self._capture_value_targets is not None:
@@ -4227,6 +4318,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             return relief
 
         def observe(response: ChatResponse[Any]) -> bool:
+            nonlocal answering_call
             try:
                 normalized = self._observe_forced(response)
             except _RecallTruncated:
@@ -4238,6 +4330,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
                 for content in message.contents
                 if content.type == "function_call" and content.name == RECALL_TOOL_NAME
             ]
+            answering_call = calls[0].call_id if calls else None
             if calls and request_budget is not None and outgoing is not None:
                 results: list[Content] = []
                 for content in calls:
@@ -4269,13 +4362,16 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             context.result = None
 
         async def attempt() -> None:
-            nonlocal prompt
+            nonlocal prompt, sent_ask, answering_call, kept_sent
             instruction = self._ask_text()
             prompt = (
                 Message("user", [instruction], additional_properties={RECALL_PROMPT_KEY: True})
                 if forced_this_call and instruction is not None
                 else None
             )
+            sent_ask = instruction if prompt is not None else None
+            answering_call = None
+            kept_sent = False
             if prompt is not None:
                 # Pinned instructions enter after history captures inputs for persistence.
                 context.messages = list(context.messages)
@@ -4295,7 +4391,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
                                 self.forced_call_check(update)
                         observe(context.result)
             finally:
-                if prompt is not None:
+                if prompt is not None or kept_sent:
                     # Downstream reconciliation can retain the sent list after this call.
                     if (
                         outgoing is not None
@@ -4352,6 +4448,8 @@ class ToolResultRecallMiddleware(ChatMiddleware):
                     await attempt_with_fallback()
             else:
                 await attempt_with_fallback()
+            if self.keep_record_ask and sent_ask is not None and answering_call:
+                self._keep_ask(answering_call, sent_ask)
         except (MiddlewareFailure, MiddlewareTermination):
             if forced_this_call:
                 self._requeue_forced(reforced=reforced_this_call)

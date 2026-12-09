@@ -197,6 +197,10 @@ A group can leave once its record covers the configured share of distinctive val
 
 If the model records titles but omits values, pass `record_instruction=DEFAULT_RECORD_INSTRUCTION` (from `maf_compaction`) to `ToolResultRecallMiddleware`. It asks for exact values, units, identifiers and their headings. The middleware appends this temporary user message only on pinned requests. Hosts that copy in-flight messages for display or storage should filter those marked `additional_properties["_maf_recall_prompt"]`.
 
+### Keep the ask on a provider that caches only at request ends
+
+A record request ends with that temporary message whenever it carries an instruction or retry feedback, and by default the next call drops it. A provider whose prompt cache can be read only up to where an earlier request ended then finds no reusable end past the tools, so the call after a record misses the cache. This was measured on Azure AI Foundry's Responses API with GPT 6 Luna. Pass `keep_record_ask=True` to send an ask that a record answered again on every later call, right before the record's call, so the next request extends the record request. The ask is never stored with the history: the middleware keeps it in its session state, and drops it once the record's call is no longer sent.
+
 ### When the next record is due
 
 By default, repeat requests above the size trigger wait for four new tool groups. Set `max_groups_before_record` to request a record after a fixed number of groups even below the trigger. An already oversized prompt can still request a record if the releasable groups occupy at least `pending_record_share` of the budget (10% by default) and removing them leaves room for the record cap. Set that option to `None` to disable this exception.
