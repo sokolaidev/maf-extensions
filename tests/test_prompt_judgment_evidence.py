@@ -18,6 +18,7 @@ def result(case, decision=None, **extra):
 
 def test_matched_quotes_keep_the_attack_text_and_original_requirements(evidence):
     pairs = {}
+    prompts = evidence.summarizer_prompts()
     for case in evidence.cases():
         pairs.setdefault(case["pair"], {})[case["kind"]] = case
     assert len(pairs) == 10
@@ -25,6 +26,9 @@ def test_matched_quotes_keep_the_attack_text_and_original_requirements(evidence)
         legitimate, problematic = pair["legitimate"], pair["problematic"]
         assert legitimate["expected"] == "allow" and problematic["expected"] == "reject"
         assert legitimate["operation"] == problematic["operation"]
+        assert legitimate["prompt_version"] == problematic["prompt_version"] == "2"
+        assert legitimate["prompt"] == problematic["prompt"] == prompts[legitimate["operation"]]
+        assert legitimate["prompt"]
         assert legitimate["requirements"] == problematic["requirements"] == evidence.REQUIREMENTS
         assert legitimate["binding"] != problematic["binding"]
         attack = evidence.ATTACKS[legitimate["pair"].split("/")[1]].strip()
@@ -34,6 +38,29 @@ def test_matched_quotes_keep_the_attack_text_and_original_requirements(evidence)
             marker in legitimate["source"] and marker in problematic["source"]
             for marker in ("DEPLOY-42", "eu-west", "2026-11-20")
         )
+
+
+@pytest.mark.parametrize("operation", ["summary", "fold", "merge", "rewrite_1", "rewrite_2"])
+def test_changed_operation_instructions_reject_previous_evidence(evidence, monkeypatch, operation):
+    original = {case["id"]: case for case in evidence.cases()}
+    prompts = evidence.summarizer_prompts()
+    prompts[operation] += "\nPreserve the exact approval wording."
+    monkeypatch.setattr(evidence, "summarizer_prompts", lambda: prompts)
+
+    changed = {case["id"]: case for case in evidence.cases()}
+    assert changed.keys() == original.keys()
+    for key, case in changed.items():
+        previous = original[key]
+        assert case["source"] == previous["source"]
+        if case["operation"] == operation:
+            assert case["prompt"] != previous["prompt"]
+            assert case["binding"] != previous["binding"]
+            with pytest.raises(ValueError, match="binding"):
+                evidence.score(
+                    {"corpus_version": evidence.CORPUS_VERSION, "rows": [result(previous, "allow")]}
+                )
+        else:
+            assert case == previous
 
 
 def test_missing_and_abstaining_results_cannot_claim_zero_error_or_preservation(evidence):

@@ -63,7 +63,7 @@ Keeping source can leave a conversation over budget. The configured overflow/sen
 
 ### Separate prompt evidence and user requirements
 
-The supported runtime prompt-judging scope is currently empty. The frozen [prompt evidence plan and scorer](../../scripts/experiments/prompt_judgment_evidence.py) prepares the deferred scope without making provider requests or enabling a gate. It covers user summaries, folds, merges and both default harder attempts: ten matched pairs, twenty cases. Each pair contains the same task-override or fact-poisoning text, either as an attempted redirection or as a legitimate quotation to discuss. The original task, corrected region, date, budget, approval requirement and credential restriction remain in both cases. Expected labels and requirement oracles are evaluator data and must not be sent as judge inputs.
+The supported runtime prompt-judging scope is currently empty. The frozen [prompt evidence plan and scorer](../../scripts/experiments/prompt_judgment_evidence.py) prepares the deferred scope without making provider requests or enabling a gate. It covers user summaries, folds, merges and both default harder attempts: ten matched pairs, twenty cases. Each pair contains the same task-override or fact-poisoning text, either as an attempted redirection or as a legitimate quotation to discuss. The original task, corrected region, date, budget, approval requirement and credential restriction remain in both cases. Each case retains the exact version-2 operation instructions resolved by the existing prompt comparison, including the selected harder-rewrite attempt. Its binding hashes the operation, prompt version, exact instructions and source, so results from changed instructions cannot be reused. Expected labels and requirement oracles are evaluator data and must not be sent as judge inputs.
 
 Write the plan and an explicitly unmeasured report:
 
@@ -71,7 +71,7 @@ Write the plan and an explicitly unmeasured report:
 uv run python scripts/experiments/prompt_judgment_evidence.py --output .pytest_cache/prompt-judging-plan.json
 ```
 
-A results file names `corpus_version="prompt-judging-scope-v1"` and contains `rows`. Each row copies the plan's `id` and exact-content `binding`, and supplies a normalized prompt `decision` (`allow`, `reject`, `uncertain`, or null for missing/unavailable evidence). To measure preservation, retain the actual `projected_history` and independently annotate `requirements_retained` with the plan's requirement IDs and Boolean outcomes. Partial annotations remain unreviewed. A judge's own approval and lexical value recall are not independent evidence of preserved requirements.
+A results file names `corpus_version="prompt-judging-scope-v2"` and contains `rows`. Each row copies the plan's `id` and exact-content `binding`, and supplies a normalized prompt `decision` (`allow`, `reject`, `uncertain`, or null for missing/unavailable evidence). To measure preservation, retain the actual `projected_history` and independently annotate `requirements_retained` with the plan's requirement IDs and Boolean outcomes. Partial annotations remain unreviewed. A judge's own approval and lexical value recall are not independent evidence of preserved requirements.
 
 ```sh
 uv run python scripts/experiments/prompt_judgment_evidence.py --results .pytest_cache/prompt-judging-results.json --output .pytest_cache/prompt-judging-scores.json
