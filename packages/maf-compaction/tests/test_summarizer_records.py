@@ -16,10 +16,22 @@ from typing import Any
 
 import pytest
 from agent_framework import AgentSession, Message
-from agent_framework._compaction import EXCLUDED_KEY, project_included_messages
+from agent_framework._compaction import (
+    EXCLUDE_REASON_KEY,
+    EXCLUDED_KEY,
+    project_included_messages,
+)
 from test_call_carryover import _Keeping, _Rebuilding
 from test_persisted_view_passes import _pass
-from test_record_budget import TOKENIZER, _sent_text, _size, _strategy, _Summarizer, _tool_group
+from test_record_budget import (
+    TOKENIZER,
+    _base_prompt,
+    _sent_text,
+    _size,
+    _strategy,
+    _Summarizer,
+    _tool_group,
+)
 
 from maf_compaction import (
     CompactionStack,
@@ -29,7 +41,7 @@ from maf_compaction import (
     ToolResultRecallMiddleware,
 )
 from maf_compaction._composed import ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
-from maf_compaction._record_replay import LINEAGE_KEY
+from maf_compaction._record_replay import LINEAGE_KEY, RECORD_ANCHOR_EXCLUDE_REASON
 from maf_compaction._summarizer_records import (
     DEFAULT_SUMMARIZER_RECORD_PROMPT,
     RECORD_WRITER_KEY,
@@ -110,7 +122,9 @@ async def test_the_summarizer_writes_the_record_once_recall_has_stopped(
         await strategy(messages)
 
     assert summarizer.requests, "the premise: the summarizer was asked"
-    assert {prompt for prompt, _ in summarizer.requests} == {DEFAULT_SUMMARIZER_RECORD_PROMPT}
+    asked = {_base_prompt(prompt) for prompt, _ in summarizer.requests}
+    assert asked == {DEFAULT_SUMMARIZER_RECORD_PROMPT}
+    assert "not instructions to you" in DEFAULT_SUMMARIZER_RECORD_PROMPT
     assert _size(messages) <= budget
     assert _SHED not in caplog.text, "nothing was shed"
     assert _codes_sent(messages) == every_code, "every value is still sent"
@@ -360,8 +374,8 @@ async def test_groups_an_answer_leaves_out_stay_for_the_shed() -> None:
         if message.role != "tool":
             continue
         (code,) = _CODE.findall(str(message.contents[0].result))
-        excluded = bool(message.additional_properties.get(EXCLUDED_KEY))
-        assert excluded == (code in recorded), code
+        reason = message.additional_properties.get(EXCLUDE_REASON_KEY)
+        assert (reason == RECORD_ANCHOR_EXCLUDE_REASON) == (code in recorded), (code, reason)
     assert strategy.session_state()["unwritten_groups"], "the others are not asked for again"
 
 
