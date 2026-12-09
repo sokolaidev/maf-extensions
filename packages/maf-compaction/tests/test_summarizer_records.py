@@ -571,3 +571,24 @@ def test_a_record_is_not_put_behind_another_call_that_took_its_anchors_identity(
 
     assert strategy._replay_written_records(messages)
     assert _is_written_record(messages[8]), "behind the group it was written from"
+
+
+def test_a_record_accepted_on_coverage_shared_with_another_is_put_back() -> None:
+    """Two records cover the anchor between them, and both come back on a rebuilt list."""
+    strategy = _stopped(_Summarizer(), budget=10_000)
+    messages = _history(4)
+    messages[7].contents[0].result = "AA-1111 BB-2222 CC-3333 DD-4444 " + "x" * 400
+    _size(messages)
+    keys = list(unique_tool_groups(messages))
+    groups = unique_tool_groups(messages)
+    older = SummarizerRecord(keys[1], "lookup_1 returned CODE-0001, AA-1111 and BB-2222.")
+    newer = SummarizerRecord(keys[2], "lookup_2 returned CC-3333 and DD-4444.")
+    quotes = strategy.tool_results.quotes_group
+    assert not quotes(messages, groups[newer.anchor], newer.text), "the premise: not alone"
+    assert quotes(messages, groups[newer.anchor], f"{older.text}\n{newer.text}")
+    strategy._written_records = {older.anchor: older, newer.anchor: newer}
+
+    assert strategy._replay_written_records(messages)
+
+    written = [m.additional_properties[LINEAGE_KEY] for m in messages if _is_written_record(m)]
+    assert written == [older.lineage, newer.lineage]

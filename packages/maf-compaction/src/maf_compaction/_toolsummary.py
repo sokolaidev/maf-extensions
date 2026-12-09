@@ -2818,6 +2818,13 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         finally:
             del messages[insertion]
 
+    def standing_record_text(self, messages: list[Message]) -> str:
+        """Return the text of every record ``messages`` holds, as the coverage check reads them."""
+        recall_results = _recall_results(messages)
+        return "\n".join(
+            text for message in messages if (text := _record_text(message, recall_results))
+        )
+
     def quotes_group(self, messages: list[Message], group: dict[str, Any], text: str) -> bool:
         """Return whether ``text`` quotes ``group``'s distinctive values at the coverage share.
 
