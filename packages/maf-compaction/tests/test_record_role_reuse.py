@@ -297,3 +297,49 @@ async def test_invalid_restored_verdicts_never_supply_approval(damage):
         data["entries"][0][index] = value
     cache.restore(state)
     assert (await query(cache)).requests == 1
+
+
+@pytest.mark.parametrize("error", [RuntimeError, TimeoutError])
+@pytest.mark.parametrize("ending", ["cancel", "deadline", "service"])
+async def test_cancellation_and_deadlines_survive_translated_transport_errors(error, ending):
+    cache = RecordRoleCache()
+    entered = asyncio.Event()
+    calls = []
+
+    async def failing(batch):
+        calls.append(tuple(batch.candidates))
+        if ending == "service" or (ending == "cancel" and len(calls) > 1):
+            raise error("service failure")
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise error("transport translated cancellation") from None
+
+    measurement = RecordRolePass(
+        "task",
+        None,
+        2,
+        1,
+        1000,
+        identity=IDENTITY,
+        cache=cache,
+        policy=RecordRolePolicy(timeout_seconds=0.01 if ending == "deadline" else 30),
+    )
+    for candidate in ("first candidate", "second candidate"):
+        measurement.observe("merge", "accepted", ["source"], candidate)
+    pending = asyncio.create_task(measurement.finish(True, failing))
+    if ending == "cancel":
+        await entered.wait()
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        assert calls == [(0,)]
+        assert not cache.current(measurement.generation)
+    else:
+        report = await pending
+        reason = "timeout" if ending == "deadline" or error is TimeoutError else "unavailable"
+        assert [row.reason for row in report.observations] == [reason, reason]
+        assert report.requests == 2 and calls == [(0,), (1,)]
+        assert cache.current(measurement.generation)
+    assert not cache.session_state()["record_role_verdicts"]["entries"]

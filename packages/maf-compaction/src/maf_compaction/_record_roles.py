@@ -350,13 +350,21 @@ class RecordRolePass:
             input_tokens = output_tokens = None
             model_id = None
             reason = "malformed"
+            deadline = asyncio.timeout(self.policy.timeout_seconds)
             try:
-                async with asyncio.timeout(self.policy.timeout_seconds) as deadline:
-                    response = await judge(
-                        RecordRoleBatch(self.task, self.task_role, items.copy(), self.policy.rubric)
-                    )
-                if (owner := asyncio.current_task()) is not None and owner.cancelling():
-                    raise asyncio.CancelledError
+                try:
+                    async with deadline:
+                        response = await judge(
+                            RecordRoleBatch(
+                                self.task,
+                                self.task_role,
+                                items.copy(),
+                                self.policy.rubric,
+                            )
+                        )
+                finally:
+                    if (owner := asyncio.current_task()) is not None and owner.cancelling():
+                        raise asyncio.CancelledError
                 if deadline.expired():
                     raise TimeoutError
                 if isinstance(response, RecordRoleResponse):
@@ -372,7 +380,7 @@ class RecordRolePass:
             except TimeoutError:
                 reason = "timeout"
             except Exception:
-                reason = "unavailable"
+                reason = "timeout" if deadline.expired() else "unavailable"
             requests.append(
                 RecordRoleRequest(
                     tuple(items), perf_counter() - start, input_tokens, output_tokens, model_id
