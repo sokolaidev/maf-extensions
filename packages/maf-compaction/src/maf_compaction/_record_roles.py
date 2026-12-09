@@ -289,9 +289,7 @@ class RecordRolePass:
             RecordRoleObservation(operation, outcome, "judge", "undecided", queued, binding=binding)
         )
 
-    def _enqueue(
-        self, operation: RecordReduction, item: RecordRoleCandidate, position: int
-    ) -> str:
+    def _enqueue(self, operation: RecordReduction, item: RecordRoleCandidate, position: int) -> str:
         known = self.seen.get((operation, item))
         if known is not None:
             self.positions[known].append(position)
@@ -327,6 +325,8 @@ class RecordRolePass:
         except BaseException:
             self.cache.cancel(self.generation)
             raise
+        finally:
+            self.sealed = False
 
     async def _finish(
         self, changed: bool, judge: RecordRoleJudge, *, messages: list[Message] | None

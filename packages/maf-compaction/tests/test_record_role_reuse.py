@@ -61,7 +61,11 @@ async def query(cache, *, operation="merge", sources=("source",), candidate="can
         {"policy": RecordRolePolicy(min_probability=0.96)},
         {"policy": RecordRolePolicy(timeout_seconds=6)},
         {"policy": RecordRolePolicy(rubric=replace(RecordRolePolicy().rubric, version="v2"))},
-        {"policy": RecordRolePolicy(rubric=replace(RecordRolePolicy().rubric, faithful="Other criteria."))},
+        {
+            "policy": RecordRolePolicy(
+                rubric=replace(RecordRolePolicy().rubric, faithful="Other criteria.")
+            )
+        },
     ],
 )
 async def test_exact_binding_survives_json_restart_and_invalidates_each_changed_input(change):
@@ -185,20 +189,28 @@ async def test_a_transport_that_swallows_its_deadline_does_not_cache_approval():
 async def test_snapshot_is_bounded_and_contains_no_evidence_or_client():
     cache = RecordRoleCache()
     for i in range(130):
-        await query(cache, task="private task", sources=("private source",), candidate=f"private {i}")
+        await query(
+            cache, task="private task", sources=("private source",), candidate=f"private {i}"
+        )
     state = json.loads(json.dumps(cache.session_state()))
     assert len(state["record_role_verdicts"]["entries"]) == 128
     assert "private" not in json.dumps(state)
     assert "client" not in json.dumps(state)
     restored = RecordRoleCache()
     restored.restore(state)
-    assert (await query(restored, task="private task", sources=("private source",), candidate="private 0")).requests == 1
+    assert (
+        await query(
+            restored, task="private task", sources=("private source",), candidate="private 0"
+        )
+    ).requests == 1
 
 
 @pytest.mark.parametrize("legacy", [False, True])
 async def test_real_strategy_restart_keeps_edits_without_relabeling_them(legacy):
     strategy, history, _ = _pair(CANDIDATE)
-    report = await strategy.measure_record_roles(history, task="task", judge=answer, identity=IDENTITY)
+    report = await strategy.measure_record_roles(
+        history, task="task", judge=answer, identity=IDENTITY
+    )
     assert report.requests == 1
     state = json.loads(json.dumps(strategy.session_state()))
     if legacy:
@@ -218,12 +230,12 @@ async def test_real_strategy_restart_keeps_edits_without_relabeling_them(legacy)
 
 async def test_real_strategy_snapshot_restores_identical_verdict_for_exact_inputs():
     strategy, history, _ = _pair(CANDIDATE)
-    first = await strategy.measure_record_roles(history, task="task", judge=answer, identity=IDENTITY)
+    first = await strategy.measure_record_roles(
+        history, task="task", judge=answer, identity=IDENTITY
+    )
     restored, _, _ = _pair(CANDIDATE)
     restored.restore_session_state(json.loads(json.dumps(strategy.session_state())))
-    cached = await query(
-        restored._role_verdicts, sources=(_FIRST, _SECOND), candidate=CANDIDATE
-    )
+    cached = await query(restored._role_verdicts, sources=(_FIRST, _SECOND), candidate=CANDIDATE)
     assert cached.requests == 0
     assert cached.observations[0].binding == first.observations[0].binding
 

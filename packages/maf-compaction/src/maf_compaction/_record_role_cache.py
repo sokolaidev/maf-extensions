@@ -23,9 +23,7 @@ def _digest(value: object) -> str:
 
 def _is_digest(value: object) -> bool:
     return (
-        isinstance(value, str)
-        and len(value) == 64
-        and all(c in "0123456789abcdef" for c in value)
+        isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
     )
 
 
@@ -87,8 +85,7 @@ class RecordRoleCache:
                 "identity": asdict(self.identity),
                 "policy": self.policy,
                 "entries": [
-                    [key, label, probability]
-                    for key, (label, probability) in self.entries.items()
+                    [key, label, probability] for key, (label, probability) in self.entries.items()
                 ],
             }
         }
@@ -98,45 +95,52 @@ class RecordRoleCache:
         self.identity = None
         self.policy = None
         self.entries.clear()
-        data = state.get(_STATE_KEY)
-        if not isinstance(data, dict):
+        raw = state.get(_STATE_KEY)
+        if not isinstance(raw, dict):
             return
-        data = cast(dict[str, Any], data)
+        data = cast(dict[str, Any], raw)
         if type(data.get("version")) is not int or data["version"] != 1:
             return
-        identity = data.get("identity")
+        raw_identity = data.get("identity")
         policy = data.get("policy")
-        entries = data.get("entries")
+        raw_entries = data.get("entries")
         if (
-            not isinstance(identity, dict)
+            not isinstance(raw_identity, dict)
+            or not isinstance(policy, str)
             or not _is_digest(policy)
-            or not isinstance(entries, list)
-            or len(entries) > _MAX_VERDICTS
+            or not isinstance(raw_entries, list)
         ):
             return
-        identity = cast(dict[str, Any], identity)
-        entries = cast(list[Any], entries)
+        identity = cast(dict[str, Any], raw_identity)
+        entries = cast(list[object], raw_entries)
+        if len(entries) > _MAX_VERDICTS:
+            return
+        model, configuration = identity.get("model_id"), identity.get("configuration_id")
+        if not isinstance(model, str) or not isinstance(configuration, str):
+            return
         try:
-            restored = RecordRoleIdentity(
-                model_id=identity.get("model_id"),
-                configuration_id=identity.get("configuration_id"),
-            )
-        except (TypeError, ValueError):
+            restored = RecordRoleIdentity(model, configuration)
+        except ValueError:
             return
         valid: OrderedDict[str, _Answer] = OrderedDict()
-        for entry in entries:
+        for raw_entry in entries:
+            if not isinstance(raw_entry, list):
+                return
+            entry = cast(list[object], raw_entry)
+            if len(entry) != 3:
+                return
+            key, label, probability = entry
             if (
-                not isinstance(entry, list)
-                or len(entry) != 3
-                or not _is_digest(entry[0])
-                or entry[1] not in ("faithful", "changed")
-                or type(entry[2]) not in (int, float)
-                or not 0 <= entry[2] <= 1
-                or entry[0] in valid
+                not isinstance(key, str)
+                or not _is_digest(key)
+                or label not in ("faithful", "changed")
+                or not isinstance(probability, (int, float))
+                or isinstance(probability, bool)
+                or not 0 <= probability <= 1
+                or key in valid
             ):
                 return
-            entry = cast(list[Any], entry)
-            valid[entry[0]] = (entry[1], entry[2])
+            valid[key] = ("faithful" if label == "faithful" else "changed", probability)
         self.identity = restored
         self.policy = policy
         self.entries = valid
