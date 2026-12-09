@@ -1,4 +1,4 @@
-FROM python:3.14.10-alpine3.24@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67 AS base
+FROM python:3.14.11-alpine3.24@sha256:1f1c76639ff21e4f10a23a20bfff1a9a091ccad835232faa7c9e0570416fa91f AS base
 
 FROM base AS sqlite-build
 
