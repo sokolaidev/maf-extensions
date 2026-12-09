@@ -78,7 +78,7 @@ from ._background_records import (
 from ._carryover import CarriedView, Handed, Resumed
 from ._carryover import logger as _carryover_logger
 from ._handed_form import handed_form
-from ._judge_policy import RecordRolePolicy
+from ._judge_policy import RecordRoleIdentity, RecordRolePolicy
 from ._media import MediaTokenEstimator, annotate_token_counts, structural_counter
 from ._merge_coverage import LossyMerge, MergeCoverage
 from ._offload import off_loop, steps_locked
@@ -133,6 +133,7 @@ from ._record_replay import (
     source_members,
     with_whole_edits,
 )
+from ._record_role_cache import RecordRoleCache
 from ._record_roles import RecordRoleJudge, RecordRolePass, RecordRoleReport
 from ._request import RequestOverhead
 from ._saved_view import _VERSION as SAVED_VIEW_VERSION  # pyright: ignore[reportPrivateUsage]
@@ -574,6 +575,7 @@ def _view_decisions(state: dict[str, Any]) -> dict[str, Any]:
         "partition_searches",
         "refused_merges",
         "split_merges",
+        "record_role_verdicts",
     )
     if isinstance(coverage := state.get("merge_coverage"), dict):
         kept["merge_coverage"] = _without(cast(dict[str, Any], coverage), "current", "answers")
@@ -2125,6 +2127,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._refused_rewrites: dict[tuple[str, int, str], int] = {}
         self._background_records: BackgroundRecords | None = None
         self._background: _RecordMergeWork | None = None
+        self._role_verdicts = RecordRoleCache()
         self._record_answer_ready: (
             Callable[
                 [
@@ -2676,6 +2679,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             "decisions": self.decision_state().to_dict(),
             "user_turns": self.user_turns.session_state(),
             "merge_coverage": self._merge_coverage.snapshot(),
+            **self._role_verdicts.session_state(),
             "kept_records": self._kept_states(journal),
             "reshaped_records": sorted(self._reshaped),
             RECORD_JOURNAL: journal,
@@ -2805,6 +2809,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if self._carried is not None and data != self.session_state():
             self._carried = None
             log_view_release(ViewReleaseReason.STATE_RESTORED)
+        self._role_verdicts.restore(data)
         self._put_decisions(ChainDecisions.from_dict(data["decisions"]))
         self.user_turns.restore_session_state(data["user_turns"])
         self._sync_merge_coverage()
@@ -3704,6 +3709,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         batch_size: int = 16,
         max_text_bytes: int = 32_768,
         policy: RecordRolePolicy | None = None,
+        identity: RecordRoleIdentity | None = None,
         use_final_user_witness: bool = False,
         options: Mapping[str, Any] | None = None,
     ) -> RecordRoleReport:
@@ -3711,7 +3717,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
 
         Supply the task and optional field label from the host. Passing sending options runs
         the normal before-send path. An opt-in final user field can corroborate an omission
-        locally if it survives projection. Judgments are observational and never persisted.
+        locally if it survives projection. An explicit model/configuration identity enables
+        bounded session reuse of observational verdicts; judgments never authorize edits.
         """
         measurement = RecordRolePass(
             task,
@@ -3720,6 +3727,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             batch_size,
             max_text_bytes,
             policy=policy,
+            identity=identity,
+            cache=self._role_verdicts,
             closing_user=messages[-1]
             if use_final_user_witness and task_role and messages
             else None,
