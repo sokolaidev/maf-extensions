@@ -33,6 +33,10 @@ RECORD_WRITER_SUMMARIZER: Final[str] = "summarizer"
 #: The operation a summarizer-written record's request is logged as.
 RECORD_WRITE: Final[Literal["write"]] = "write"
 
+#: Session-state keys of the accepted records and of the groups an answer left uncovered.
+WRITTEN_RECORDS_STATE: Final[str] = "written_records"
+UNWRITTEN_GROUPS_STATE: Final[str] = "unwritten_groups"
+
 #: Starts the lineage of a summarizer-written record, ahead of its anchor group's key.
 _LINEAGE_PREFIX: Final[str] = "summarizer:"
 
@@ -41,6 +45,10 @@ _LINEAGE_PREFIX: Final[str] = "summarizer:"
 _CALL_ARGUMENTS_CHARS: Final[int] = 400
 
 _CUT: Final[str] = "..."
+
+#: How a call and its result name their shared id in a group of several calls.
+_CALL_LABEL: Final[str] = "{call} [call {call_id}]"
+_RESULT_LABEL: Final[str] = "[result of call {call_id}]\n"
 
 #: What the summarizer is asked when it writes the record the agent's model never wrote.
 #:
@@ -95,20 +103,32 @@ def unique_tool_groups(messages: list[Message]) -> dict[str, dict[str, Any]]:
 
 
 def _entry(messages: list[Message], group: dict[str, Any], number: int) -> str:
+    """Render one group: its calls, then its results.
+
+    A group of several calls names each call's id on the call and again on its result, or
+    nothing would say which call returned what. A lone call needs no id to pair them.
+    """
+    contents = [
+        content
+        for message in messages[group["start_index"] : group["end_index"] + 1]
+        for content in message.contents
+    ]
+    paired = sum(content.type == "function_call" for content in contents) > 1
     calls: list[str] = []
     results: list[str] = []
-    for message in messages[group["start_index"] : group["end_index"] + 1]:
-        for content in message.contents:
-            if content.type == "function_call":
-                arguments = content.arguments
-                shown = arguments if isinstance(arguments, str) else str(arguments or "")
-                if len(shown) > _CALL_ARGUMENTS_CHARS:
-                    shown = shown[:_CALL_ARGUMENTS_CHARS] + _CUT
-                calls.append(f"{content.name}({shown})")
-            elif content.type == "function_result":
-                results.append(
-                    content.result if isinstance(content.result, str) else str(content.result)
-                )
+    for content in contents:
+        if content.type == "function_call":
+            arguments = content.arguments
+            shown = arguments if isinstance(arguments, str) else str(arguments or "")
+            if len(shown) > _CALL_ARGUMENTS_CHARS:
+                shown = shown[:_CALL_ARGUMENTS_CHARS] + _CUT
+            call = f"{content.name}({shown})"
+            calls.append(_CALL_LABEL.format(call=call, call_id=content.call_id) if paired else call)
+        elif content.type == "function_result":
+            result = content.result if isinstance(content.result, str) else str(content.result)
+            results.append(
+                _RESULT_LABEL.format(call_id=content.call_id) + result if paired else result
+            )
     return f"{number}. {'; '.join(calls)}\n" + "\n".join(results)
 
 
@@ -127,23 +147,22 @@ class SummarizerRecord:
         text: The record's own text.
         tools: The tools whose results it covers, as a merged record carries them.
         record_id: The id of the message it is inserted as.
-        record_text: That message's text.
+        lineage: That message's lineage, which no other record's anchor gives.
     """
 
     anchor: str
     text: str
     tools: tuple[str, ...] = ()
     record_id: str = field(init=False, compare=False)
-    record_text: str = field(init=False, compare=False)
+    lineage: str = field(init=False, compare=False)
 
     def __post_init__(self) -> None:
-        message = self.message()
-        self.record_id = str(message.message_id)
-        self.record_text = message.text
+        self.lineage = f"{_LINEAGE_PREFIX}{self.anchor}"
+        self.record_id = str(self.message().message_id)
 
     def message(self) -> Message:
         """Build the record's message: a written record with a lineage, an id and its writer."""
-        record = merged_record_messages(self.text, f"{_LINEAGE_PREFIX}{self.anchor}")[0]
+        record = merged_record_messages(self.text, self.lineage)[0]
         record.additional_properties[RECORD_WRITER_KEY] = RECORD_WRITER_SUMMARIZER
         if self.tools:
             record.additional_properties[RECORD_TOOLS_KEY] = list(self.tools)

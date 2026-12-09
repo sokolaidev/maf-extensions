@@ -42,11 +42,14 @@ from maf_compaction import (
 )
 from maf_compaction._composed import ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
 from maf_compaction._record_replay import LINEAGE_KEY, RECORD_ANCHOR_EXCLUDE_REASON
+from maf_compaction._session import SNAPSHOT_VERSION, SNAPSHOT_VERSION_WITHOUT_WRITTEN_RECORDS
 from maf_compaction._summarizer_records import (
     DEFAULT_SUMMARIZER_RECORD_PROMPT,
     RECORD_WRITER_KEY,
     RECORD_WRITER_SUMMARIZER,
+    SummarizerRecord,
     tool_group_key,
+    tool_transcript,
     unique_tool_groups,
 )
 from maf_compaction._toolsummary import RECORD_TOOLS_KEY, _is_written_record
@@ -409,3 +412,85 @@ def test_a_group_is_keyed_by_its_calls_and_a_reused_call_id_keys_none() -> None:
     group = next(iter(before.values()))
     assert tool_group_key(messages, group) not in unique_tool_groups(messages)
     assert TOKENIZER.count_tokens(DEFAULT_SUMMARIZER_RECORD_PROMPT) > 0
+
+
+def test_parallel_calls_are_paired_with_their_results_by_call_id() -> None:
+    """Which call returned what is in the request, so swapping the results changes it."""
+
+    def group(first: str, second: str) -> list[Message]:
+        return [
+            Message(
+                role="assistant",
+                contents=[
+                    {"type": "function_call", "call_id": "a", "name": "read", "arguments": "{}"},
+                    {"type": "function_call", "call_id": "b", "name": "read", "arguments": "{}"},
+                ],
+            ),
+            Message(
+                role="tool",
+                contents=[
+                    {"type": "function_result", "call_id": first, "result": "CODE-0001"},
+                    {"type": "function_result", "call_id": second, "result": "CODE-0002"},
+                ],
+            ),
+        ]
+
+    span = {"start_index": 0, "end_index": 1}
+    straight = tool_transcript(group("a", "b"), [span])
+    swapped = tool_transcript(group("b", "a"), [span])
+    assert straight != swapped
+    assert "[call a]" in straight and "[result of call a]\nCODE-0001" in straight
+    assert "[result of call b]\nCODE-0001" in swapped
+    lone = _tool_group(7)
+    assert "call7" not in tool_transcript(lone, [span]), "a lone call needs no id"
+
+
+def test_a_record_reading_like_another_is_still_put_back() -> None:
+    """Two batches answered alike are two records: one on the list does not stand for both."""
+    strategy = _stopped(_Summarizer(), budget=10_000)
+    messages = _history(6)
+    _size(messages)
+    keys = list(unique_tool_groups(messages))
+    first, second = (SummarizerRecord(keys[index], "Nothing notable.") for index in (1, 3))
+    assert first.record_id != second.record_id
+    strategy._written_records = {first.anchor: first, second.anchor: second}
+    stored = first.message()
+    stored.message_id = None
+    messages.insert(6, stored)
+
+    assert strategy._replay_written_records(messages)
+
+    written = [m for m in messages if _is_written_record(m)]
+    assert [m.additional_properties[LINEAGE_KEY] for m in written] == [
+        first.lineage,
+        second.lineage,
+    ], "the second is put back, and the first, stored without its id, is not put back twice"
+    assert not strategy._replay_written_records(messages)
+
+
+async def test_a_snapshot_holding_a_written_record_takes_the_newer_version() -> None:
+    """A release that cannot read the records refuses the snapshot rather than dropping them."""
+    budget = _budget()
+
+    def stack(summarizer: _Summarizer) -> CompactionStack:
+        strategy = _stopped(summarizer, budget=budget)
+        gate = RecallGate()
+        recall = ToolResultRecallMiddleware(
+            max_input_tokens=budget, tokenizer=TOKENIZER, arm=gate.arm, disarm=gate.disarm
+        )
+        recall._disable_pin("ignored")
+        return CompactionStack(strategy, gate, recall)
+
+    first = stack(_Summarizer(rewrite=_record_of))
+    before = first.to_dict()
+    assert before["version"] == SNAPSHOT_VERSION_WITHOUT_WRITTEN_RECORDS
+    assert "written_records" not in before["strategy"]
+
+    await first.strategy(_history())
+    snapshot = copy.deepcopy(first.to_dict())
+    assert snapshot["version"] == SNAPSHOT_VERSION > SNAPSHOT_VERSION_WITHOUT_WRITTEN_RECORDS
+    assert snapshot["strategy"]["written_records"]
+
+    second = stack(_Summarizer())
+    second.restore(snapshot)
+    assert second.to_dict() == snapshot

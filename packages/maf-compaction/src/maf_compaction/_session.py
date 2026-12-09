@@ -58,6 +58,7 @@ from ._persisted_view import (
     ViewPart,
     ViewWriteConflict,
 )
+from ._summarizer_records import WRITTEN_RECORDS_STATE
 from ._toolsummary import (
     DEFAULT_RECORD_TARGET_TOKENS,
     RecallGate,
@@ -71,8 +72,12 @@ from ._view_digest import layout_text_digest
 
 #: Sessions whose strategy may keep the list its last per-call pass left.
 DEFAULT_MAX_CARRIED_VIEWS: Final[int] = 16
-#: The snapshot schema a stack writes. A reader accepts this one and every one before it.
-SNAPSHOT_VERSION: Final[int] = 11
+#: The newest snapshot schema a stack writes. A reader accepts this one and every one before it.
+SNAPSHOT_VERSION: Final[int] = 12
+#: The schema written for a state that holds no summarizer-written record, which is the same
+#: state it was before those existed: a release that cannot read them still reads every other
+#: session, and refuses the one whose records it would otherwise drop without a word.
+SNAPSHOT_VERSION_WITHOUT_WRITTEN_RECORDS: Final[int] = 11
 
 #: Set while a provider compacts stored history, in its after phase.
 _STORED_PASS: ContextVar[bool] = ContextVar("maf_compaction_stored_pass", default=False)
@@ -117,7 +122,9 @@ class CompactionStack:
             else self.strategy.decision_state().to_dict()
         )
         return {
-            "version": SNAPSHOT_VERSION,
+            "version": SNAPSHOT_VERSION
+            if WRITTEN_RECORDS_STATE in strategy
+            else SNAPSHOT_VERSION_WITHOUT_WRITTEN_RECORDS,
             "kind": "composed" if composed else "record",
             "strategy": strategy,
             "gate": self.gate.session_state(),

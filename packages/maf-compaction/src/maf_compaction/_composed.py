@@ -147,6 +147,8 @@ from ._shed import durable_message_id, positional_shed_sources, unique_shed_grou
 from ._summarizer_records import (
     DEFAULT_SUMMARIZER_RECORD_PROMPT,
     RECORD_WRITE,
+    UNWRITTEN_GROUPS_STATE,
+    WRITTEN_RECORDS_STATE,
     SummarizerRecord,
     tool_group_key,
     tool_transcript,
@@ -566,10 +568,6 @@ PASS_MODE_PERSISTED: Final[str] = "persisted view"
 _VIEW_CONFIGURATION_KEY: Final[str] = "configuration"
 
 
-#: Session-state keys of the summarizer-written records and of the groups one left uncovered.
-_WRITTEN_RECORDS: Final[str] = "written_records"
-_UNWRITTEN_GROUPS: Final[str] = "unwritten_groups"
-
 #: The configuration fingerprint's entry for a strategy whose summarizer writes no records.
 _SUMMARIZER_RECORDS_SETTING: Final[str] = "summarizer_records"
 
@@ -592,7 +590,7 @@ def _view_decisions(state: dict[str, Any]) -> dict[str, Any]:
         "refused_merges",
         "split_merges",
         "record_role_verdicts",
-        _UNWRITTEN_GROUPS,
+        UNWRITTEN_GROUPS_STATE,
     )
     if isinstance(coverage := state.get("merge_coverage"), dict):
         kept["merge_coverage"] = _without(cast(dict[str, Any], coverage), "current", "answers")
@@ -2705,11 +2703,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # Written only once set, so a conversation that never had one keeps its earlier shape.
         written: dict[str, Any] = {}
         if self._written_records:
-            written[_WRITTEN_RECORDS] = [
+            written[WRITTEN_RECORDS_STATE] = [
                 record.to_dict() for record in self._written_records.values()
             ]
         if self._unwritten_groups:
-            written[_UNWRITTEN_GROUPS] = sorted(self._unwritten_groups)
+            written[UNWRITTEN_GROUPS_STATE] = sorted(self._unwritten_groups)
         return {
             **written,
             "decisions": self.decision_state().to_dict(),
@@ -2901,9 +2899,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._shed_groups = set(data.get("shed_groups", []))
         self._written_records = {
             record.anchor: record
-            for record in map(SummarizerRecord.from_dict, data.get(_WRITTEN_RECORDS, []))
+            for record in map(SummarizerRecord.from_dict, data.get(WRITTEN_RECORDS_STATE, []))
         }
-        self._unwritten_groups = set(data.get(_UNWRITTEN_GROUPS, []))
+        self._unwritten_groups = set(data.get(UNWRITTEN_GROUPS_STATE, []))
         self._refused_merges = _stored_refusals(data["refused_merges"])
         self._split_merges = (
             _stored_refusals(data["split_merges"]) & self._refused_merges
@@ -4268,14 +4266,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """
         if not self._written_records:
             return False
-        # By its text as well, for a host that stores a record without the id it was given.
+        # By its lineage as well, for a host that stores a record without the id it was given.
+        # Never by its text: two batches can be answered alike.
         present = {message.message_id for message in messages} | {
-            message.text for message in messages if _is_written_record(message)
+            message.additional_properties.get(LINEAGE_KEY)
+            for message in messages
+            if _is_written_record(message)
         }
         missing = [
             record
             for record in self._written_records.values()
-            if record.record_id not in present and record.record_text not in present
+            if record.record_id not in present and record.lineage not in present
         ]
         if not missing:
             return False
