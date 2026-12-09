@@ -12,7 +12,12 @@ from test_background_record_merges import prepared, running, tool_reply
 from test_record_budget import _sent
 from test_record_roles import _FIRST, _SECOND, _pair
 
-from maf_compaction import RecordRoleIdentity, RecordRolePolicy, RecordRoleResponse, RecordRoleVerdict
+from maf_compaction import (
+    RecordRoleIdentity,
+    RecordRolePolicy,
+    RecordRoleResponse,
+    RecordRoleVerdict,
+)
 from maf_compaction._record_role_cache import RecordRoleCache
 from maf_compaction._record_roles import RecordRolePass
 
@@ -256,3 +261,25 @@ async def test_changed_background_sources_cannot_be_replaced_by_a_cached_approva
 def test_identity_requires_nonempty_host_labels(field):
     with pytest.raises(ValueError, match="nonempty"):
         replace(IDENTITY, **{field: " "})
+
+
+@pytest.mark.parametrize("damage", ["version", "probability", "label", "key", "legacy", "low"])
+async def test_invalid_restored_verdicts_never_supply_approval(damage):
+    cache = RecordRoleCache()
+    await query(cache)
+    state = cache.session_state()
+    data = state["record_role_verdicts"]
+    if damage == "version":
+        data["version"] = 2
+    elif damage == "legacy":
+        state = {}
+    else:
+        index, value = {
+            "probability": (2, float("nan")),
+            "label": (1, "allow"),
+            "key": (0, "not-a-binding"),
+            "low": (2, 0.1),
+        }[damage]
+        data["entries"][0][index] = value
+    cache.restore(state)
+    assert (await query(cache)).requests == 1

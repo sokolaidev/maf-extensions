@@ -102,7 +102,7 @@ class RecordRoleCache:
         if not isinstance(data, dict):
             return
         data = cast(dict[str, Any], data)
-        if data.get("version") != 1:
+        if type(data.get("version")) is not int or data["version"] != 1:
             return
         identity = data.get("identity")
         policy = data.get("policy")
@@ -135,6 +135,7 @@ class RecordRoleCache:
                 or entry[0] in valid
             ):
                 return
+            entry = cast(list[Any], entry)
             valid[entry[0]] = (entry[1], entry[2])
         self.identity = restored
         self.policy = policy

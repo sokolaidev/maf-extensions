@@ -105,7 +105,7 @@ Already accepted edits retain their existing replay and prompt-migration behavio
 | Decision | State | Tracking |
 | --- | --- | --- |
 | Host-owned async client, explicit disclosure and versioned record-role policy | Implemented | [#2818](https://github.com/sokolaidev/maf-extensions/issues/2818) (closed) by [#3277](https://github.com/sokolaidev/maf-extensions/pull/3277) (merged) |
-| Stale, background and restored verdict reuse | Implemented | [#2819](https://github.com/sokolaidev/maf-extensions/issues/2819) (closed) |
+| Stale, background and restored verdict reuse | Implemented | [#2819](https://github.com/sokolaidev/maf-extensions/issues/2819) (closed) by [#3293](https://github.com/sokolaidev/maf-extensions/pull/3293) (merged) |
 | Prompt/candidate operation wiring and enforcement | Open | [#2820](https://github.com/sokolaidev/maf-extensions/issues/2820) (open) |
 | [Decision-1.1 quality and context qualification](research/record-role-qualification.md#live-decision-11-result-9-december-2026) | Completed — runtime enforcement remains off | [#2817](https://github.com/sokolaidev/maf-extensions/issues/2817) (closed) by [#3273](https://github.com/sokolaidev/maf-extensions/pull/3273) (merged) |
 | Jev adapter qualification | Open | [#2821](https://github.com/sokolaidev/maf-extensions/issues/2821) (open) |

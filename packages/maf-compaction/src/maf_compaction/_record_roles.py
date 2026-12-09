@@ -13,9 +13,9 @@ from agent_framework import Message
 from agent_framework._compaction import project_included_messages
 
 from ._judge_policy import RecordRoleIdentity, RecordRolePolicy, RecordRoleRubric
-from ._record_role_cache import RecordRoleCache
 from ._offload import off_loop
 from ._record_diagnostics import RecordReduction
+from ._record_role_cache import RecordRoleCache
 
 
 @dataclass(frozen=True)
@@ -242,7 +242,7 @@ class RecordRolePass:
     def observe(
         self, operation: RecordReduction, outcome: str, bodies: list[str], text: str
     ) -> None:
-        if self.sealed:
+        if self.sealed or not self.cache.current(self.generation):
             return
         if outcome != "accepted":
             self.rows.append(RecordRoleObservation(operation, outcome, "guard", "refuse", outcome))
@@ -262,7 +262,12 @@ class RecordRolePass:
             return
         position = len(self.rows)
         binding = self.cache.binding(operation, self.task, self.task_role, item.sources, text)
-        if binding is not None and (saved := self.cache.get(binding)) is not None:
+        if (
+            self.task.strip()
+            and binding is not None
+            and (saved := self.cache.get(binding)) is not None
+            and saved[1] >= self.policy.min_probability
+        ):
             label, probability = saved
             self.rows.append(
                 RecordRoleObservation(
