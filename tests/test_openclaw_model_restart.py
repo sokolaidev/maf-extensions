@@ -334,6 +334,9 @@ def test_timeout_drains_restart_before_process_teardown(
             super().close()
 
     def timeout(*args: Any) -> None:
+        prompt = args[3]["messages"][0]["content"]
+        assert ("Do not retry on this turn." in prompt) is operator_resume
+        assert ("wait for my next message." in prompt) is operator_resume
         provider = providers[0]
         provider.before_response(user(), stream("failed"))
         client = threading.Thread(

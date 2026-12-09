@@ -561,6 +561,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "Repair the type error in the previous main.bicep, preserving the greeting hello. Keep the repair to a single output declaration, validate it with the Bicep tool, and report the compiler result.",
         ]
         if operator_resume:
+            prompts[0] += (
+                " If the tool call fails, report the failure and wait for my next message."
+                " Do not retry on this turn."
+            )
             prompts.insert(1, RESUME_PROMPT)
         report["turns"] = []
         for index, prompt in enumerate(prompts):
