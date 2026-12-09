@@ -24,7 +24,11 @@ def command(*args: str) -> str:
 
 
 def observations(
-    report: dict[str, Any], mode: str = "smoke", *, worker_restart: bool = False, operator_resume: bool = False
+    report: dict[str, Any],
+    mode: str = "smoke",
+    *,
+    worker_restart: bool = False,
+    operator_resume: bool = False,
 ) -> tuple[dict[str, Any], bool]:
     """Require the requested profile, observed compiler results and complete cleanup."""
     flags = ("passed", "owned_empty", "owner_lock_released", "processes_stopped")
@@ -34,8 +38,15 @@ def observations(
         if key in report:
             public[key] = report[key]
     fields = (
-        "calls", "completed", "verdict", "cleanup", "source_sha256", "config_sha256", "image",
-        "turn_sha256", "session_sha256",
+        "calls",
+        "completed",
+        "verdict",
+        "cleanup",
+        "source_sha256",
+        "config_sha256",
+        "image",
+        "turn_sha256",
+        "session_sha256",
     )
     turns = [{key: turn.get(key) for key in fields} for turn in report.get("turns", [])]
     public["turns"] = turns
@@ -115,8 +126,16 @@ def observations(
             public["recovery"]["events"] = [
                 {
                     key: event.get(key)
-                    for key in ("event", "time_ns", "call", "turn", "message_sha256",
-                                "session", "compiler_results", "prompt_sha256")
+                    for key in (
+                        "event",
+                        "time_ns",
+                        "call",
+                        "turn",
+                        "message_sha256",
+                        "session",
+                        "compiler_results",
+                        "prompt_sha256",
+                    )
                     if key in event
                 }
                 for event in recovery.get("events", [])
@@ -125,7 +144,9 @@ def observations(
         predicate = operator_resume_accepted if operator_resume else recovery_accepted
         accepted = accepted and mode == "model" and predicate(recovery)
         if operator_resume and accepted:
-            completed = [event for event in recovery["events"] if event["event"] == "turn_completed"]
+            completed = [
+                event for event in recovery["events"] if event["event"] == "turn_completed"
+            ]
             accepted = all(
                 turn.get("turn_sha256") == event["turn"]
                 and turn.get("session_sha256") == event["session"]
@@ -182,9 +203,16 @@ def operator_resume_accepted(recovery: Any) -> bool:
         return False
     events = recovery.get("events", [])
     names = [
-        "worker_stopped", "failure_observed", "worker_ready", "turn_completed",
-        "operator_resume_requested", "operator_resume_observed", "retry_selected",
-        "turn_completed", "repair_selected", "turn_completed",
+        "worker_stopped",
+        "failure_observed",
+        "worker_ready",
+        "turn_completed",
+        "operator_resume_requested",
+        "operator_resume_observed",
+        "retry_selected",
+        "turn_completed",
+        "repair_selected",
+        "turn_completed",
     ]
     if (
         not isinstance(events, list)
@@ -202,22 +230,29 @@ def operator_resume_accepted(recovery: Any) -> bool:
     hashes = [*calls, *turns, *sessions, events[1].get("message_sha256")]
     return (
         recovery.get("profile") == "pre-admission-operator-resume-v1"
-        and type(recovery.get("attempts")) is int and recovery["attempts"] == 3
-        and type(recovery.get("failed_attempts")) is int and recovery["failed_attempts"] == 1
+        and type(recovery.get("attempts")) is int
+        and recovery["attempts"] == 3
+        and type(recovery.get("failed_attempts")) is int
+        and recovery["failed_attempts"] == 1
         and recovery.get("same_turn_retry") is False
         and all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) for value in hashes)
-        and calls[0] == calls[1] and len(set(calls)) == 3
+        and calls[0] == calls[1]
+        and len(set(calls)) == 3
         and turns[0] == turns[1] == turns[2]
         and turns[3] == turns[4] == turns[5] == turns[6]
         and turns[7] == turns[8]
         and len({turns[0], turns[3], turns[7]}) == 3
         and len(set(sessions)) == 1
-        and all(type(count) is int for count in counts) and counts == [0, 1, 1]
-        and events[4].get("prompt_sha256") == hashlib.sha256(json.dumps(
-            "The worker is ready again. Retry the interrupted Bicep validation now, using exactly "
-            "the original main.bicep source. Do not repair or change it on this turn. "
-            "Report the compiler result."
-        ).encode()).hexdigest()
+        and all(type(count) is int for count in counts)
+        and counts == [0, 1, 1]
+        and events[4].get("prompt_sha256")
+        == hashlib.sha256(
+            json.dumps(
+                "The worker is ready again. Retry the interrupted Bicep validation now, using exactly "
+                "the original main.bicep source. Do not repair or change it on this turn. "
+                "Report the compiler result."
+            ).encode()
+        ).hexdigest()
         and recovery.get("containers") == {"created": 2, "destroyed": 2}
     )
 
@@ -322,7 +357,10 @@ def main() -> int:
             )
         root = Path(os.environ["RUNNER_TEMP"]) / "openclaw-bicep-private"
         observed, accepted = collect(
-            root, args.mode, worker_restart=args.worker_restart, operator_resume=args.operator_resume
+            root,
+            args.mode,
+            worker_restart=args.worker_restart,
+            operator_resume=args.operator_resume,
         )
         evidence.update(observed)
         evidence["worker_python"] = command(str(root / "worker/bin/python"), "--version")

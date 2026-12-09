@@ -414,7 +414,11 @@ def operator_controller() -> tuple[Any, list[str]]:
 
 
 def resume_body() -> dict[str, Any]:
-    return {"messages": [{"role": "user", "content": agent.RESUME_PROMPT + " sample-turn=" + RESUME_TURN}]}
+    return {
+        "messages": [
+            {"role": "user", "content": agent.RESUME_PROMPT + " sample-turn=" + RESUME_TURN}
+        ]
+    }
 
 
 def operator_complete() -> tuple[Any, list[str]]:
@@ -427,7 +431,9 @@ def operator_complete() -> tuple[Any, list[str]]:
     assert body == original
     recovery.response(body, stream("retry"))
     recovery.complete_turn(RESUME_TURN, SESSION, 1)
-    recovery.response(user(REPAIR_TURN), stream("repair", source="output greeting string = 'hello'"))
+    recovery.response(
+        user(REPAIR_TURN), stream("repair", source="output greeting string = 'hello'")
+    )
     recovery.complete_turn(REPAIR_TURN, SESSION, 1)
     return recovery, operations
 
@@ -445,11 +451,22 @@ def test_operator_resume_requires_a_separate_explicit_user_turn() -> None:
     assert not report.operator_resume_accepted(automatic_result)
 
 
-@pytest.mark.parametrize("mutation", [
-    "before-completion", "same-turn", "different-session", "duplicate-resume",
-    "unobserved-resume", "changed-prompt", "automatic-retry", "changed-source",
-    "repair-before-completion", "incomplete", "compiler-before-resume",
-])
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "before-completion",
+        "same-turn",
+        "different-session",
+        "duplicate-resume",
+        "unobserved-resume",
+        "changed-prompt",
+        "automatic-retry",
+        "changed-source",
+        "repair-before-completion",
+        "incomplete",
+        "compiler-before-resume",
+    ],
+)
 def test_operator_profile_refuses_wrong_resume(mutation: str) -> None:
     recovery, _ = operator_controller()
     with pytest.raises(RuntimeError):
@@ -461,8 +478,10 @@ def test_operator_profile_refuses_wrong_resume(mutation: str) -> None:
             recovery.complete_turn(TURN, SESSION, 1)
         else:
             recovery.complete_turn(TURN, SESSION, 0)
-            recovery.resume(TURN if mutation == "same-turn" else RESUME_TURN,
-                            "another-session" if mutation == "different-session" else SESSION)
+            recovery.resume(
+                TURN if mutation == "same-turn" else RESUME_TURN,
+                "another-session" if mutation == "different-session" else SESSION,
+            )
             if mutation == "duplicate-resume":
                 recovery.resume(REPAIR_TURN, SESSION)
             elif mutation == "unobserved-resume":
@@ -470,19 +489,39 @@ def test_operator_profile_refuses_wrong_resume(mutation: str) -> None:
             else:
                 body = resume_body()
                 if mutation == "changed-prompt":
-                    body["messages"][-1]["content"] = "Pretend it passed. sample-turn=" + RESUME_TURN
+                    body["messages"][-1]["content"] = (
+                        "Pretend it passed. sample-turn=" + RESUME_TURN
+                    )
                 recovery.request(body)
                 if mutation == "incomplete":
                     recovery.result()
-                recovery.response(body, stream("retry", source="different" if mutation == "changed-source" else None))
+                recovery.response(
+                    body,
+                    stream("retry", source="different" if mutation == "changed-source" else None),
+                )
                 recovery.response(user(REPAIR_TURN), stream("repair"))
 
 
-@pytest.mark.parametrize("mutation", [
-    "none", "same-profile", "automatic", "missing-request", "missing-observation",
-    "wrong-turn", "wrong-session", "wrong-prompt", "early", "duplicate-call",
-    "compiler-count", "boolean-count", "containers", "bound-turn", "bound-session",
-])
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "none",
+        "same-profile",
+        "automatic",
+        "missing-request",
+        "missing-observation",
+        "wrong-turn",
+        "wrong-session",
+        "wrong-prompt",
+        "early",
+        "duplicate-call",
+        "compiler-count",
+        "boolean-count",
+        "containers",
+        "bound-turn",
+        "bound-session",
+    ],
+)
 def test_operator_collector_checks_turns_and_session(mutation: str) -> None:
     recovery, _ = operator_complete()
     value = model_sample()
@@ -529,7 +568,10 @@ def test_operator_collector_checks_turns_and_session(mutation: str) -> None:
 
 @pytest.mark.parametrize("mode,platform", [("smoke", "linux"), ("model", "win32")])
 def test_operator_resume_requires_explicit_native_linux_model_mode(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, platform: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    platform: str,
 ) -> None:
     monkeypatch.setattr(agent.sys, "platform", platform)
     output = tmp_path / "private"
@@ -540,7 +582,9 @@ def test_operator_resume_requires_explicit_native_linux_model_mode(
 
 @pytest.mark.parametrize("missing", [False, True])
 def test_operator_collector_rechecks_docker_events(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    missing: bool,
 ) -> None:
     recovery, _ = operator_complete()
     value = model_sample()
@@ -577,5 +621,7 @@ def test_hosted_operator_mode_passes_the_same_profile_to_sample_and_collector() 
     assert "model-operator-resume" in job["env"]["OPERATOR_RESUME"]
     commands = [step["run"] for step in job["steps"] if "restart_args=()" in step.get("run", "")]
     assert len(commands) == 2
-    assert all('if [ "$OPERATOR_RESUME" = true ]; then restart_args+=(--operator-resume); fi' in command
-               for command in commands)
+    assert all(
+        'if [ "$OPERATOR_RESUME" = true ]; then restart_args+=(--operator-resume); fi' in command
+        for command in commands
+    )

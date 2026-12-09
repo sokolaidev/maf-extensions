@@ -117,7 +117,9 @@ class WorkerRestart:
             elif len(self.attempts) == 1:
                 require(self.failure is not None, "Retry selected before the observed failure")
                 if self.operator_resume:
-                    require(self.resume_observed and turn == self.resume_turn, "Missing operator resume")
+                    require(
+                        self.resume_observed and turn == self.resume_turn, "Missing operator resume"
+                    )
                 else:
                     require(turn == self.failed_turn, "Retry moved to another user turn")
                 require(
@@ -193,51 +195,75 @@ class WorkerRestart:
         require(len(self.attempts) == len(self.completed_turns) + 1, "Unexpected turn completion")
         require(self.attempts[-1]["turn"] == turn, "Completed another turn")
         require(self.failure is not None, "Turn completed before the observed failure")
-        require(self.events[-1]["event"] in {"worker_ready", "retry_selected", "repair_selected"},
-                "Turn completed before its recovery phase")
-        require(compiler_results == (0 if not self.completed_turns else 1),
-                "Unexpected completed-turn compiler count")
-        require(bool(session) and (not self.session or session == self.session),
-                "Gateway session changed")
+        require(
+            self.events[-1]["event"] in {"worker_ready", "retry_selected", "repair_selected"},
+            "Turn completed before its recovery phase",
+        )
+        require(
+            compiler_results == (0 if not self.completed_turns else 1),
+            "Unexpected completed-turn compiler count",
+        )
+        require(
+            bool(session) and (not self.session or session == self.session),
+            "Gateway session changed",
+        )
         self.session = session
         self.completed_turns.append(turn)
-        self.event("turn_completed", turn=fingerprint(turn), session=fingerprint(session),
-                   compiler_results=compiler_results)
+        self.event(
+            "turn_completed",
+            turn=fingerprint(turn),
+            session=fingerprint(session),
+            compiler_results=compiler_results,
+        )
 
     def resume(self, turn: str, session: str) -> None:
         """Authorize one explicit user turn after readiness and the interrupted turn's end."""
-        require(self.operator_resume and len(self.completed_turns) == 1
-                and len(self.attempts) == 1 and not self.resume_turn,
-                "Resume requires one completed interrupted turn")
+        require(
+            self.operator_resume
+            and len(self.completed_turns) == 1
+            and len(self.attempts) == 1
+            and not self.resume_turn,
+            "Resume requires one completed interrupted turn",
+        )
         require(session == self.session, "Gateway session changed")
-        require(turn != self.failed_turn and re.fullmatch(r"[0-9a-f]{32}", turn),
-                "Resume requires a distinct turn")
+        require(
+            turn != self.failed_turn and re.fullmatch(r"[0-9a-f]{32}", turn),
+            "Resume requires a distinct turn",
+        )
         self.resume_turn = turn
-        self.event("operator_resume_requested", turn=fingerprint(turn),
-                   session=fingerprint(session), prompt_sha256=fingerprint(RESUME_PROMPT))
+        self.event(
+            "operator_resume_requested",
+            turn=fingerprint(turn),
+            session=fingerprint(session),
+            prompt_sha256=fingerprint(RESUME_PROMPT),
+        )
 
     def result(self) -> dict[str, Any]:
         require(len(self.attempts) == 3 and self.failure is not None, "Incomplete model recovery")
         require(
             [item["event"] for item in self.events]
-            == ([
-                "worker_stopped",
-                "failure_observed",
-                "worker_ready",
-                "turn_completed",
-                "operator_resume_requested",
-                "operator_resume_observed",
-                "retry_selected",
-                "turn_completed",
-                "repair_selected",
-                "turn_completed",
-            ] if self.operator_resume else [
-                "worker_stopped",
-                "failure_observed",
-                "worker_ready",
-                "retry_selected",
-                "repair_selected",
-            ]),
+            == (
+                [
+                    "worker_stopped",
+                    "failure_observed",
+                    "worker_ready",
+                    "turn_completed",
+                    "operator_resume_requested",
+                    "operator_resume_observed",
+                    "retry_selected",
+                    "turn_completed",
+                    "repair_selected",
+                    "turn_completed",
+                ]
+                if self.operator_resume
+                else [
+                    "worker_stopped",
+                    "failure_observed",
+                    "worker_ready",
+                    "retry_selected",
+                    "repair_selected",
+                ]
+            ),
             "Invalid worker recovery order",
         )
         return {
