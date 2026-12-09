@@ -680,6 +680,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 {
                     "profile": recovery.profile,
                     "attempts": len(recovery.attempts),
+                    **({"resume_check": recovery.resume_check} if operator_resume else {}),
                     "events": recovery.events,
                 },
             )

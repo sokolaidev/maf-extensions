@@ -82,6 +82,7 @@ class WorkerRestart:
         self.operator_resume = operator_resume
         self.resume_turn = ""
         self.resume_observed = False
+        self.resume_check: dict[str, Any] = {}
         self.completed_turns: list[str] = []
         self.session = ""
         self.stop = stop
@@ -141,11 +142,24 @@ class WorkerRestart:
         if self.operator_resume and self.resume_turn and not self.resume_observed:
             messages = conversation_messages(body["messages"])
             user = next(message for message in reversed(messages) if message["role"] == "user")
-            require(self.turn_identity(body) == self.resume_turn, "Resume reached another turn")
-            require(
-                str(user["content"]).strip() == RESUME_PROMPT + " sample-turn=" + self.resume_turn,
-                "Operator resume prompt changed",
-            )
+            content = user["content"]
+            content_format = "text" if isinstance(content, str) else "other"
+            if (
+                isinstance(content, list)
+                and len(content) == 1
+                and isinstance(content[0], dict)
+                and content[0].get("type") == "text"
+                and isinstance(content[0].get("text"), str)
+            ):
+                content, content_format = content[0]["text"], "text-block"
+            self.resume_check = {
+                "content_format": content_format,
+                "turn_matches": self.turn_identity(body) == self.resume_turn,
+                "prompt_matches": isinstance(content, str)
+                and content.strip() == RESUME_PROMPT + " sample-turn=" + self.resume_turn,
+            }
+            require(self.resume_check["turn_matches"], "Resume reached another turn")
+            require(self.resume_check["prompt_matches"], "Operator resume prompt changed")
             self.resume_observed = True
             self.event("operator_resume_observed", turn=fingerprint(self.resume_turn))
         if not self.failed_id or self.failure is not None:
@@ -271,6 +285,7 @@ class WorkerRestart:
             "attempts": len(self.attempts),
             "failed_attempts": 1,
             "same_turn_retry": not self.operator_resume,
+            **({"resume_check": self.resume_check} if self.operator_resume else {}),
             "events": self.events,
         }
 

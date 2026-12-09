@@ -120,6 +120,14 @@ def observations(
                 key: recovery.get(key)
                 for key in ("profile", "attempts", "failed_attempts", "same_turn_retry")
             }
+            if operator_resume:
+                check = recovery.get("resume_check", {})
+                public["recovery"]["resume_check"] = {
+                    "content_format": check.get("content_format")
+                    if check.get("content_format") in {"text", "text-block", "other"} else "unknown",
+                    "turn_matches": check.get("turn_matches") is True,
+                    "prompt_matches": check.get("prompt_matches") is True,
+                }
             public["recovery"]["containers"] = {
                 key: recovery.get("containers", {}).get(key) for key in ("created", "destroyed")
             }
