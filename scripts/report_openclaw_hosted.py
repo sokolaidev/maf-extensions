@@ -233,6 +233,9 @@ def operator_resume_accepted(recovery: Any) -> bool:
     stamps = [event.get("time_ns") for event in events]
     if not all(type(stamp) is int for stamp in stamps) or stamps != sorted(set(stamps)):
         return False
+    check = recovery.get("resume_check")
+    if not isinstance(check, dict):
+        return False
     calls = [events[index].get("call") for index in (0, 1, 6, 8)]
     turns = [events[index].get("turn") for index in (0, 1, 3, 4, 5, 6, 7, 8, 9)]
     sessions = [events[index].get("session") for index in (3, 4, 7, 9)]
@@ -240,6 +243,9 @@ def operator_resume_accepted(recovery: Any) -> bool:
     hashes = [*calls, *turns, *sessions, events[1].get("message_sha256")]
     return (
         recovery.get("profile") == "pre-admission-operator-resume-v1"
+        and check.get("content_format") in {"text", "text-block"}
+        and check.get("turn_matches") is True
+        and check.get("prompt_matches") is True
         and type(recovery.get("attempts")) is int
         and recovery["attempts"] == 3
         and type(recovery.get("failed_attempts")) is int

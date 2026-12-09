@@ -522,6 +522,8 @@ def test_operator_profile_refuses_wrong_resume(mutation: str) -> None:
         "containers",
         "bound-turn",
         "bound-session",
+        "missing-check",
+        "wrong-check",
     ],
 )
 def test_operator_collector_checks_turns_and_session(mutation: str) -> None:
@@ -533,7 +535,11 @@ def test_operator_collector_checks_turns_and_session(mutation: str) -> None:
     events = value["recovery"]["events"]
     for turn, event in zip(value["turns"], (events[7], events[9]), strict=True):
         turn.update(turn_sha256=event["turn"], session_sha256=event["session"])
-    if mutation == "same-profile":
+    if mutation == "missing-check":
+        value["recovery"].pop("resume_check")
+    elif mutation == "wrong-check":
+        value["recovery"]["resume_check"]["prompt_matches"] = False
+    elif mutation == "same-profile":
         value["recovery"]["profile"] = "pre-admission-worker-restart-v1"
     elif mutation == "automatic":
         value["recovery"]["same_turn_retry"] = True
