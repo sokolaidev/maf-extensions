@@ -2818,6 +2818,16 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         finally:
             del messages[insertion]
 
+    def quotes_group(self, messages: list[Message], group: dict[str, Any], text: str) -> bool:
+        """Return whether ``text`` quotes ``group``'s distinctive values at the coverage share.
+
+        True for a group that holds none: there is nothing to tell it by. The composed row's
+        check that a group found again by its calls is the one a record was written from.
+        """
+        values = self._result_tokens.tokens(_group_result_text(messages, group))
+        quoted = set(_tokens(text, fold_case=False))
+        return len(values & quoted) >= ceil(len(values) * self.coverage_share)
+
     def insert_record(
         self, messages: list[Message], group: dict[str, Any], record: Message
     ) -> None:

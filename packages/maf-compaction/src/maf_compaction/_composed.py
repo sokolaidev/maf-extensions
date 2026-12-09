@@ -4260,8 +4260,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """Put back each summarizer-written record a list lacks, behind the group it follows.
 
         The chain writes one on the list a call sends, and the stored history is then passed
-        without it. Found again by its anchor group's calls and told present by its own id, so
-        a list is given each record once. The record phase after this drops what it covers, as
+        without it. Found again by its anchor group's calls, where that group still holds the
+        values the record quotes, and told present by its own id or lineage, so a list is given
+        each record once. The record phase after this drops what it covers, as
         it does for a record the model wrote: nothing else of the decision is replayed.
         """
         if not self._written_records:
@@ -4281,11 +4282,15 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if not missing:
             return False
         groups = unique_tool_groups(messages)
+        # A later call can carry the calls of a group this list no longer holds. The record
+        # quoted its anchor's values when it was accepted, so a group it does not quote is
+        # another occurrence, and the record is not put behind it.
         insertions = sorted(
             (
                 (int(groups[record.anchor]["end_index"]) + 1, record)
                 for record in missing
                 if record.anchor in groups
+                and self.tool_results.quotes_group(messages, groups[record.anchor], record.text)
             ),
             key=lambda found: found[0],
             reverse=True,

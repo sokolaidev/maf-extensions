@@ -451,7 +451,8 @@ def test_a_record_reading_like_another_is_still_put_back() -> None:
     messages = _history(6)
     _size(messages)
     keys = list(unique_tool_groups(messages))
-    first, second = (SummarizerRecord(keys[index], "Nothing notable.") for index in (1, 3))
+    text = "lookup_1 returned CODE-0001. lookup_3 returned CODE-0003."
+    first, second = (SummarizerRecord(keys[index], text) for index in (1, 3))
     assert first.record_id != second.record_id
     strategy._written_records = {first.anchor: first, second.anchor: second}
     stored = first.message()
@@ -494,3 +495,79 @@ async def test_a_snapshot_holding_a_written_record_takes_the_newer_version() -> 
     second = stack(_Summarizer())
     second.restore(snapshot)
     assert second.to_dict() == snapshot
+
+
+def _identified_group(index: int, call_id: str, code: str) -> list[Message]:
+    """A tool group whose call carries the provider's own id beside a reused call id."""
+    return [
+        Message(
+            role="assistant",
+            contents=[
+                {
+                    "type": "function_call",
+                    "id": f"fc_{index}",
+                    "call_id": call_id,
+                    "name": "lookup",
+                    "arguments": "{}",
+                }
+            ],
+            message_id=f"c{index}",
+        ),
+        Message(
+            role="tool",
+            contents=[
+                {
+                    "type": "function_result",
+                    "call_id": call_id,
+                    "result": f"code={code} " + "x" * 400,
+                }
+            ],
+            message_id=f"r{index}",
+        ),
+    ]
+
+
+async def test_reused_call_ids_are_told_apart_by_the_calls_own_ids_across_a_restore() -> None:
+    """A provider that numbers every call ``call_0`` still gets its records, and gets them back."""
+    original = _history(0)
+    closing = original.pop()
+    for index in range(_GROUPS):
+        original += _identified_group(index, "call_0", f"CODE-{index:04d}")
+    original.append(closing)
+    _size(original)
+    assert len(unique_tool_groups(original)) == _GROUPS
+    budget = _size(copy.deepcopy(original)) * 2 // 3
+    answer = lambda body: " ".join(f"lookup returned {code}." for code in _CODE.findall(body))  # noqa: E731
+    first = _stopped(_Summarizer(rewrite=answer), budget=budget)
+    sent = copy.deepcopy(original)
+    await first(sent)
+    assert first.records_written >= 1
+
+    idle = _Summarizer()
+    second = _stopped(idle, budget=budget)
+    second.restore_session_state(copy.deepcopy(first.session_state()))
+    stored = copy.deepcopy(original)
+    await second(stored)
+
+    assert idle.requests == []
+    assert _sent_text(stored) == _sent_text(sent)
+
+
+def test_a_record_is_not_put_behind_another_call_that_took_its_anchors_identity() -> None:
+    """The anchor is gone and a later call reuses its ids: the record does not follow it."""
+    strategy = _stopped(_Summarizer(), budget=10_000)
+    messages = _history(4)
+    _size(messages)
+    anchor = list(unique_tool_groups(messages))[2]
+    record = SummarizerRecord(anchor, "lookup_2 returned CODE-0002.", ("lookup_2",))
+    strategy._written_records = {anchor: record}
+
+    reused = copy.deepcopy(messages)
+    reused[7].contents[0].result = "code=CODE-9999 " + "x" * 400
+    _size(reused)
+    assert anchor in unique_tool_groups(reused), "the premise: the same calls, other results"
+    assert not strategy._replay_written_records(reused)
+    assert not any(_is_written_record(m) for m in reused)
+
+    assert strategy._replay_written_records(messages)
+    assert _is_written_record(messages[8]), "behind the group it was written from"
