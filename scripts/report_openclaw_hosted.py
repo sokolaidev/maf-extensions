@@ -79,6 +79,7 @@ def observations(
                 "requests",
                 "forwarded_responses",
                 "error_count",
+                "error_codes",
                 "upstream_failures",
                 "endpoint_sha256",
                 "requested_model_sha256",

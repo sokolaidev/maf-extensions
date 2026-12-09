@@ -84,7 +84,7 @@ jobs:
         run: |
           set -euo pipefail
           uv sync --locked
-          files=(samples/experimental/openclaw_bicep_e2e/_worker_restart.py samples/experimental/openclaw_bicep_e2e/agent.py scripts/report_openclaw_hosted.py tests/test_openclaw_model_restart.py tests/test_docker_live_workflow.py)
+          files=(samples/experimental/openclaw_bicep_e2e/_provider.py samples/experimental/openclaw_bicep_e2e/_worker_restart.py samples/experimental/openclaw_bicep_e2e/agent.py scripts/report_openclaw_hosted.py tests/test_openclaw_model_restart.py tests/test_docker_live_workflow.py)
           uv run ruff check --fix "${files[@]}"
           uv run ruff format "${files[@]}"
           git add "${files[@]}"

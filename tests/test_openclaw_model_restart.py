@@ -661,3 +661,31 @@ def test_resume_checks_exact_text_without_rewriting_provider_messages(shape: str
         assert not recovery.resume_observed
     assert body == original
     assert "PRIVATE_SENTINEL" not in json.dumps(recovery.resume_check)
+
+
+@pytest.mark.parametrize("reason,code", [
+    ("Missing operator resume", "retry-before-operator-resume"),
+    ("Operator resume prompt changed", "resume-prompt-changed"),
+    ("PRIVATE_SENTINEL", "other"),
+])
+def test_provider_retains_fixed_refusal_categories_only(
+    tmp_path: Path, reason: str, code: str,
+) -> None:
+    provider = agent.Provider(tmp_path / "evidence", "", "", "")
+
+    def refuse(body: dict[str, Any]) -> None:
+        raise RuntimeError(reason)
+
+    provider.before_request = refuse
+    provider.start()
+    try:
+        status, _ = agent.request(
+            provider.server.server_port, "/v1/chat/completions", provider.token, user()
+        )
+        assert status == 502
+        observed = provider.observations()
+        assert observed["error_count"] == 1
+        assert observed["error_codes"] == {code: 1}
+        assert "PRIVATE_SENTINEL" not in json.dumps(observed)
+    finally:
+        provider.close()
