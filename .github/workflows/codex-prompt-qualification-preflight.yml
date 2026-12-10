@@ -1,4 +1,4 @@
-name: Live Decision prompt qualification
+name: Decision endpoint diagnosis
 on:
   push:
     branches: ["codex/prompt-qualification-preflight-3314"]
@@ -7,7 +7,7 @@ permissions:
 jobs:
   qualify:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 10
     environment: live-verify
     permissions:
       contents: write
@@ -37,7 +37,7 @@ jobs:
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           enable-AzPSSession: false
       - name: Run frozen live prompt qualification
-        run: uv run python scripts/experiments/run_prompt_live_3314.py
+        run: uv run python scripts/experiments/probe_prompt_connection_3314.py
       - name: Publish retained synthetic evidence
         if: always()
         env:
