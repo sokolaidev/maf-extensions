@@ -22,7 +22,7 @@ import asyncio
 import logging
 import math
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
@@ -1164,8 +1164,8 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
             return restored
 
         selected = [messages[int(span["start_index"])] for span in band]
+        current = await source_guard(self, messages, band)
         transcript, source_key = await off_loop(_band_transcript, selected, bodies)
-        current = source_guard(self, messages)
         remembered = self._recall(self.prompt, transcript, source_key=source_key)
         replayed = remembered is not None
         if remembered is None:
@@ -1208,7 +1208,7 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
             for span in band
             for message in messages[span["start_index"] : span["end_index"] + 1]
         ]
-        if not current() or any_preserved(replaced):
+        if any_preserved(replaced):
             return restored
         if not await off_loop(self._smaller, replaced, band, summary, summary_id=summary_id):
             # Remembered all the same, so the other list replays the refusal instead of asking.
@@ -2032,7 +2032,7 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
         if not self._fold_due(messages, standing):
             self._declined += 1
             return False
-        current = source_guard(self, messages)
+        current = await source_guard(self, messages, standing)
         with prompt_sources(current):
             answer = await self._fold_answer(messages, standing)
         if answer is None:
@@ -2086,7 +2086,7 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
         )
         if len(standing) < 2:
             return "skipped"
-        current = source_guard(self, messages)
+        current = await source_guard(self, messages, standing)
         with prompt_sources(current):
             answer = await self._fold_answer(messages, standing)
         if answer is None:
@@ -2405,39 +2405,46 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
                 if row.action != "generate":
                     raise PromptJudgmentRefused(row.reason)
 
-            def check_current() -> None:
-                if before_request is not None:
-                    before_request()
-                if row is not None and (
+            def check_policy() -> None:
+                if prompt_operation is not None and (
                     self.prompt_judging is not judging
-                    or judging is None
-                    or not judging.current()
-                    or not prompt_sources_current()
+                    or (judging is not None and not judging.current())
                 ):
-                    row.outcome = "stale"
+                    if row is not None:
+                        row.outcome = "stale"
                     raise PromptJudgmentRefused("stale")
 
-            check_current()
-            if self.summary_limiter is None:
+            def check_admission() -> None:
+                if before_request is not None:
+                    before_request()
+                check_policy()
+
+            async def check_source() -> None:
+                if row is not None and not await prompt_sources_current():
+                    row.outcome = "stale"
+                    raise PromptJudgmentRefused("stale")
+                check_policy()
+
+            limiter = self.summary_limiter
+            if limiter is not None:
+                limiter.configure_request(self.max_summary_input_tokens, call_options)
+                if progress is not None:
+                    progress.waiting_for_capacity = True
+            async with limiter.request(check_admission) if limiter is not None else nullcontext():
+                if progress is not None:
+                    progress.waiting_for_capacity = False
+                await check_source()
+                if before_request is not None:
+                    before_request()
                 response = await self.client.get_response(
                     summary_request(request_prompt, transcript), stream=False, options=call_options
                 )
-            else:
-                self.summary_limiter.configure_request(self.max_summary_input_tokens, call_options)
-                if progress is not None:
-                    progress.waiting_for_capacity = True
-                async with self.summary_limiter.request(check_current):
-                    if progress is not None:
-                        progress.waiting_for_capacity = False
-                    response = await self.client.get_response(
-                        summary_request(request_prompt, transcript),
-                        stream=False,
-                        options=call_options,
-                    )
+                task = asyncio.current_task()
+                if task is not None and task.cancelling():
+                    raise asyncio.CancelledError
             if row is not None:
                 row.outcome = "generated"
-                # A newer pass or restore cannot make this late answer current.
-                check_current()
+            await check_source()
             if observe is not None:
                 observe(response)
             summary = response.text.strip() if response.text else ""

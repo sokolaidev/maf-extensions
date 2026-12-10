@@ -29,6 +29,7 @@ from maf_compaction import (
     RecordRoleIdentity,
     make_systemone_prompt_judge,
 )
+from maf_compaction._prompt_judging import current_prompt_attempt
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts" / "experiments"))
 development_cases = import_module("prompt_judgment_evidence").cases
@@ -208,7 +209,7 @@ class Recorder:
         self.requests.append(row)
         started = perf_counter()
         try:
-            if self.prepare_second_attempt and len(self.requests) == 1:
+            if self.prepare_second_attempt and current_prompt_attempt() == 1:
                 from agent_framework import ChatResponse, Message
 
                 # A recorded no-gain control forces the normal loop to reach attempt two.

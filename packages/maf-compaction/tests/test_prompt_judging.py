@@ -199,10 +199,9 @@ async def test_cancellation_even_when_transport_swallows_it():
 
     async def stubborn(request):
         entered.set()
-        try:
+        with suppress(asyncio.CancelledError):
             await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            return PromptVerdict("allow", 1, IDENTITY.model_id)
+        return PromptVerdict("allow", 1, IDENTITY.model_id)
 
     judging = controller(stubborn)
     task = asyncio.create_task(judging.evaluate("summary", 0, "instructions", "source"))
@@ -539,6 +538,8 @@ async def test_policy_change_while_waiting_to_apply_cannot_commit(operation, mon
     await run(strategy, history)
     assert reached
     if operation in ("merge", "rewrite"):
+        assert strategy.record_consolidations_by_coverage == {}
+        assert strategy.record_values_omitted == 0
         assert all(source in _sent_text(history) for source in sources)
     else:
         assert _sent(history) == before
@@ -568,3 +569,112 @@ async def test_partial_background_refusal_reports_no_applied_edit():
         assert all(row.outcome in ("failed", "not_applied") for row in judging.observations)
     finally:
         await work.close()
+
+
+@pytest.mark.parametrize("operation", OPERATIONS)
+async def test_controller_attached_during_generation_retains_sources(operation):
+    strategy, user, history = await scenario(operation)
+    model = cast(Any, user.client)
+    original = model.get_response
+    judging = controller(Judge("reject"))
+
+    async def attach(*args, **kwargs):
+        user.prompt_judging = judging
+        return await original(*args, **kwargs)
+
+    model.get_response = attach
+    before = _sent(history)
+    _size(history)
+    sources = record_bodies(history, consolidatable_record_groups(history))
+    await run(strategy, history)
+    assert user.prompt_judging is judging
+    if operation in ("merge", "rewrite"):
+        assert sources and all(source in _sent_text(history) for source in sources)
+        assert strategy.record_consolidations_by_coverage == {}
+    else:
+        assert _sent(history) == before
+
+
+async def test_cancelled_generation_retains_source_even_if_summarizer_returns():
+    strategy, user, history = await scenario("summary")
+    entered = asyncio.Event()
+    model = cast(Any, user.client)
+    original = model.get_response
+
+    async def stubborn(*args, **kwargs):
+        entered.set()
+        with suppress(asyncio.CancelledError):
+            await asyncio.Event().wait()
+        return await original(*args, **kwargs)
+
+    model.get_response = stubborn
+    judging = controller(Judge())
+    user.prompt_judging = judging
+    before = _sent(history)
+    task = asyncio.create_task(strategy(history))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert _sent(history) == before
+    assert judging.observations[-1].outcome == "cancelled"
+
+
+async def test_disabled_judge_keeps_pre_upgrade_settings_fingerprint():
+    strategy, user, _ = await scenario("merge")
+    disabled = strategy.configuration_fingerprint()
+    user.prompt_judging = controller(Judge())
+    assert disabled is not None and strategy.configuration_fingerprint() != disabled
+    # A constructor from before prompt judging had no controller attribute.
+    del user.prompt_judging
+    assert strategy.configuration_fingerprint() == disabled
+
+
+async def test_source_guard_hashes_only_selected_contents_off_loop(monkeypatch):
+    from threading import get_ident
+
+    from maf_compaction import _prompt_judging as module
+
+    strategy, _, history = await scenario("summary")
+    strategy.prompt_judging = controller(Judge())
+    loop_thread = get_ident()
+    original = module.content_digest
+    inspected = []
+
+    def record(contents):
+        inspected.append((get_ident(), id(contents)))
+        return original(contents)
+
+    monkeypatch.setattr(module, "content_digest", record)
+    assert await strategy(history)
+    assert inspected
+    assert all(thread != loop_thread for thread, _ in inspected)
+    inspected_ids = {value for _, value in inspected}
+    assert id(history[0].contents) not in inspected_ids
+
+
+@pytest.mark.parametrize("mode", ["observe", "enforce"])
+@pytest.mark.parametrize("saved", ["same", "other", "legacy"])
+async def test_adaptive_merge_requires_matching_saved_judge(mode, saved):
+    from test_merge_coverage import _configured, _records
+
+    strategy = _configured(merge_coverage_floor=0.7)
+    history = _records(2)
+    judging = controller(Judge(), mode=mode)
+    strategy.user_turns.prompt_judging = judging
+    with judging.scope():
+        assert not await strategy._merge_batches(history, None, strategy.record_budget_share)
+    state = json.loads(json.dumps(strategy.session_state()))
+    [answer] = state["merge_coverage"]["answers"]
+    assert answer["prompt_policy"] == judging.fingerprint
+    if saved == "legacy":
+        del answer["prompt_policy"]
+    restored = _configured(merge_coverage_floor=0.7)
+    restored_judge = controller(Judge(), mode=mode)
+    if saved == "other":
+        restored_judge.policy = replace(restored_judge.policy, rubric=PromptRubric(version="other"))
+    restored.user_turns.prompt_judging = restored_judge
+    restored.restore_session_state(state)
+    with restored_judge.scope():
+        assert await restored._relax_merge_coverage(history) is (saved == "same")
+    assert not cast(Any, restored.user_turns.client).requests

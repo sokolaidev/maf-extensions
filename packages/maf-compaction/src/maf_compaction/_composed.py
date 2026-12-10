@@ -3459,7 +3459,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             found: dict[str, Any] = {}
             attributes = cast(dict[str, Any], vars(part))
             for name, value in attributes.items():
-                if name.startswith("_"):
+                if name.startswith("_") or (part is self.user_turns and name == "prompt_judging"):
                     continue
                 if plain(value):
                     found[name] = value
@@ -3501,14 +3501,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     }
                 }
             )
+            judging = configured(self)
             return json_digest(
                 {
                     **resources,
-                    **(
-                        {"prompt_judging": self.user_turns.prompt_judging.fingerprint}
-                        if self.user_turns.prompt_judging
-                        else {}
-                    ),
+                    **({"prompt_judging": judging.fingerprint} if judging else {}),
                     "composed": composed,
                     "tool_results": settings(self.tool_results),
                     "fallback": {
@@ -6640,7 +6637,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     groups,
                     prompt=self.merge_prompt,
                     transcript=await off_loop(_transcript, messages, groups),
-                    answer=_RecordAnswer(answer.text),
+                    answer=_RecordAnswer(answer.text, prompt_policy=answer.prompt_policy),
                     remember_lossy=True,
                 )
             # Scores from a snapshot are hints; consolidation rechecks every acceptance guard.
@@ -6817,7 +6814,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             for group in groups
             for message in messages[group["start_index"] : group["end_index"] + 1]
         ]
-        current = source_guard(self, messages)
+        current = await source_guard(self, messages, groups)
         merge = operation == "merge" and len(groups) >= 2
         if any(_record_has_external_hold(message) for message in sources):
             if merge:
@@ -6844,7 +6841,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             return "failed"
         include_prompt_observations(answer.prompt_rows)
         judging = configured(self)
-        if not current() or answer.prompt_policy != (judging.fingerprint if judging else None):
+        if answer.prompt_policy != (judging.fingerprint if judging else None):
+            return "skipped"
+        if not await off_loop(current):
             return "skipped"
         if self._record_answer_ready is not None:
             prepared_sources = source_key(messages, groups)
@@ -6911,6 +6910,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         total,
                         kept,
                         guarded=_reasoning_prefix_guard_on(),
+                        prompt_policy=answer.prompt_policy,
                     )
                 )
             if merge:
@@ -6928,6 +6928,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             )
             return outcome
         bar = self.current_merge_coverage_share
+        applied, edit = await off_loop(
+            apply_if_current,
+            current,
+            self._accept_record,
+            messages,
+            groups,
+            record_text,
+            transcript,
+        )
+        if not applied:
+            return "skipped"
         self._record_consolidations_by_coverage[bar] = (
             self._record_consolidations_by_coverage.get(bar, 0) + 1
         )
@@ -6952,17 +6963,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 kept,
                 required,
             )
-        applied, edit = await off_loop(
-            apply_if_current,
-            current,
-            self._accept_record,
-            messages,
-            groups,
-            record_text,
-            transcript,
-        )
-        if not applied:
-            return "skipped"
         if merge and record_merge_observer.get() is not None:
             tracked = set(tracked_merge_values.get())
             kept_tracked = 0
@@ -7178,11 +7178,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         operation: RecordReduction,
         request: _RecordRequest,
     ) -> _RecordAnswer | None:
-        current = source_guard(self, messages)
+        current = await source_guard(self, messages, groups)
         with prompt_sources(current):
-            return await self._ask_bound_records(
+            answer = await self._ask_bound_records(
                 messages, groups, prompt, transcript, operation, request
             )
+            return answer if await off_loop(current) else None
 
     async def _ask_bound_records(
         self,
@@ -7253,10 +7254,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 while len(pending) > self._summary_parallelism():
                     del pending[next(iter(pending))]
             raise
-        judging = configured(self)
-        return _RecordAnswer(
-            parts, incomplete, judging.fingerprint if judging else None, tuple(rows)
-        )
+        policy = rows[-1].policy_fingerprint if rows else None
+        return _RecordAnswer(parts, incomplete, policy, tuple(rows))
 
     async def _ask(
         self,
@@ -7336,10 +7335,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         prompt_operation=None if operation == "write" else operation,
                         prompt_attempt=current_prompt_attempt(),
                     )
-            judging = configured(self) if operation != "write" else None
-            return _RecordAnswer(
-                text, incomplete, judging.fingerprint if judging else None, tuple(rows)
-            )
+            policy = rows[-1].policy_fingerprint if rows else None
+            return _RecordAnswer(text, incomplete, policy, tuple(rows))
         except PromptJudgmentRefused:
             include_prompt_observations(tuple(rows))
             return None

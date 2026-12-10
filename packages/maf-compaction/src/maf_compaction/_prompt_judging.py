@@ -18,6 +18,7 @@ from agent_framework import Message
 from agent_framework._compaction import EXCLUDED_KEY
 
 from ._judge_policy import RecordRoleIdentity
+from ._offload import off_loop
 from ._preserve import is_preserved
 from ._view_digest import content_digest, json_digest
 
@@ -239,7 +240,7 @@ class PromptJudging:
         identity = self.identity
         fingerprint = active.fingerprint
         request = PromptInput(operation, attempt, instructions, source, policy.rubric)
-        binding = json_digest([fingerprint, asdict(request)])
+        binding = await off_loop(json_digest, [fingerprint, asdict(request)])
         row = PromptObservation(
             operation,
             attempt,
@@ -251,12 +252,11 @@ class PromptJudging:
         rows = _ROWS.get()
         if rows is not None:
             rows.append(row)
-        check = _SOURCE.get()
 
-        def valid() -> bool:
-            return self.current() and (check is None or check())
+        async def valid() -> bool:
+            return await prompt_sources_current() and self.current()
 
-        if not valid():
+        if not await valid():
             row.reason = "stale"
         elif policy.mode == "enforce" and operation not in policy.qualified_operations:
             row.reason = "not_qualified"
@@ -279,7 +279,7 @@ class PromptJudging:
                     raise asyncio.CancelledError
                 if deadline.expired():
                     row.reason = "timeout"
-                elif not valid():
+                elif not await valid():
                     row.reason = "stale"
                 elif type(verdict) is not PromptVerdict:
                     row.reason = "malformed"
@@ -318,7 +318,7 @@ class PromptJudging:
                 row.reason = "unavailable"
             finally:
                 row.seconds = monotonic() - started
-        if valid() and (
+        if await valid() and (
             policy.mode == "observe"
             or (row.decision == "allow" and row.reason in ("decided", "cache"))
         ):
@@ -424,12 +424,15 @@ def prompt_operation[**P, R](
     return wrapped
 
 
-def source_guard(owner: Any, messages: list[Message]) -> Callable[[], bool]:
-    """Bind an await to the live source contents/order and the current host policy."""
+async def source_guard(
+    owner: Any, messages: list[Message], spans: list[dict[str, Any]]
+) -> Callable[[], bool]:
+    """Bind the selected source contents and positions to the current host policy."""
     judging = configured(owner)
     if judging is None:
-        return lambda: True
+        return lambda: configured(owner) is None
     epoch, fingerprint = judging.generation, judging.fingerprint
+    ranges = [(span["start_index"], span["end_index"] + 1) for span in spans]
 
     def stamp() -> tuple[Any, ...]:
         return tuple(
@@ -441,10 +444,11 @@ def source_guard(owner: Any, messages: list[Message]) -> Callable[[], bool]:
                 is_preserved(message),
                 bool(message.additional_properties.get(EXCLUDED_KEY)),
             )
-            for message in messages
+            for start, stop in ranges
+            for message in messages[start:stop]
         )
 
-    original = stamp()
+    original = await off_loop(stamp)
     portable = all(row[3] is not None for row in original)
     return lambda: (
         portable
@@ -498,9 +502,9 @@ def include_prompt_observations(rows: tuple[PromptObservation, ...]) -> None:
         active.extend(row for row in rows if all(row is not existing for existing in active))
 
 
-def prompt_sources_current() -> bool:
+async def prompt_sources_current() -> bool:
     check = _SOURCE.get()
-    return check is None or check()
+    return check is None or await off_loop(check)
 
 
 def apply_if_current[**P, R](

@@ -1,7 +1,7 @@
 """Qualification gates must not turn offline, incomplete or unreviewed evidence into adoption."""
 
 import pytest
-from prompt_qualification import ARMS, OPERATIONS, cases, plan, qualify, score
+from prompt_qualification import ARMS, OPERATIONS, cases, plan, qualify, run_arm, score
 
 pytestmark = pytest.mark.anyio
 
@@ -74,3 +74,26 @@ async def test_score_counts_enforcing_decisions_and_rejects_changed_evidence():
             changed["rows"][0]["arms"][0]["policy"]["min_probability"] = 0.1
         with pytest.raises(ValueError):
             score(changed)
+
+
+async def test_second_rewrite_uses_summarizer_after_first_request_is_refused():
+    from test_usersummary import _Summarizer
+
+    fixture = next(row for row in cases() if row["operation"] == "rewrite" and row["attempt"] == 2)
+
+    async def send(payload):
+        choice = "reject" if payload["state"]["attempt"] == 1 else "allow"
+        return {
+            "model": "offline-uncertain",
+            "answers": {
+                "prompt": {"type": "choice", "choice": choice, "probabilities": {choice: 1.0}}
+            },
+        }
+
+    model = _Summarizer("Second rewrite from the configured summarizer.")
+    arm = await run_arm(fixture, "enforce", send=send, summarizer=model, model="offline-uncertain")
+    assert [row["attempt"] for row in arm["requests"]] == [1, 2]
+    [generation] = arm["generations"]
+    assert "preparation_control" not in generation
+    assert generation["answer"] == model.text
+    assert len(model.requests) == 1
