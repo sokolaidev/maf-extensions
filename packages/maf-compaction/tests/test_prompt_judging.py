@@ -431,8 +431,11 @@ async def test_chunked_summary_and_intermediate_fold_are_both_judged(reject_fold
 
     async def judge(request):
         requests.append(request)
-        return PromptVerdict("reject" if reject_fold and request.operation == "fold" else "allow",
-                             1, IDENTITY.model_id)
+        return PromptVerdict(
+            "reject" if reject_fold and request.operation == "fold" else "allow",
+            1,
+            IDENTITY.model_id,
+        )
 
     strategy.prompt_judging = controller(judge)
     history = conversation()
@@ -446,7 +449,8 @@ async def test_chunked_summary_and_intermediate_fold_are_both_judged(reject_fold
     else:
         assert len(model.requests) == len(requests)
         assert [(request[0].text, request[-1].text) for request in model.requests] == [
-            (request.instructions, request.source) for request in requests]
+            (request.instructions, request.source) for request in requests
+        ]
 
 
 @pytest.mark.parametrize("change", ["schema", "duplicate", "probability", "digest"])
