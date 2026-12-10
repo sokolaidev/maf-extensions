@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import math
 from collections import OrderedDict, deque
-from collections.abc import Awaitable, Callable, Coroutine, Generator
+from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from functools import wraps
 from time import monotonic
+from types import CoroutineType
 from typing import Any, Literal, cast
 
 from agent_framework import Message
@@ -117,6 +118,8 @@ class PromptObservation:
     operation: PromptOperation
     attempt: int
     binding: str
+    configuration_id: str = ""
+    policy_fingerprint: str = ""
     decision: PromptDecision = "uncertain"
     probability: float | None = None
     model_id: str | None = None
@@ -236,7 +239,10 @@ class PromptJudging:
         fingerprint = active.fingerprint
         request = PromptInput(operation, attempt, instructions, source, policy.rubric)
         binding = json_digest([fingerprint, asdict(request)])
-        row = PromptObservation(operation, attempt, binding)
+        row = PromptObservation(
+            operation, attempt, binding, configuration_id=identity.configuration_id,
+            policy_fingerprint=fingerprint,
+        )
         self._observations.append(row)
         rows = _ROWS.get()
         if rows is not None:
@@ -334,7 +340,7 @@ class PromptJudging:
         if not isinstance(data, dict):
             return
         data = cast(dict[str, Any], data)
-        if data.get("schema") != 1 or data.get("policy") != self.fingerprint:
+        if type(data.get("schema")) is not int or data.get("schema") != 1 or data.get("policy") != self.fingerprint:
             return
         entries: Any = data.get("entries")
         if not isinstance(entries, list) or len(cast(list[Any], entries)) > 128:
@@ -347,6 +353,7 @@ class PromptJudging:
             number = _cost(probability)
             if (
                 not isinstance(key, str)
+                or key in self._cache
                 or len(key) != 64
                 or any(c not in "0123456789abcdef" for c in key)
                 or decision not in ("allow", "reject")
@@ -363,8 +370,8 @@ def configured(owner: Any) -> PromptJudging | None:
 
 
 def prompt_pass[**P, R](
-    function: Callable[P, Coroutine[Any, Any, R]],
-) -> Callable[P, Coroutine[Any, Any, R]]:
+    function: Callable[P, CoroutineType[Any, Any, R]],
+) -> Callable[P, CoroutineType[Any, Any, R]]:
     """Share one bounded budget through nested calls and parallel requests in a pass."""
 
     @wraps(function)
@@ -379,8 +386,8 @@ def prompt_pass[**P, R](
 
 
 def prompt_operation[**P, R](
-    function: Callable[P, Coroutine[Any, Any, R]],
-) -> Callable[P, Coroutine[Any, Any, R]]:
+    function: Callable[P, CoroutineType[Any, Any, R]],
+) -> Callable[P, CoroutineType[Any, Any, R]]:
     """Attach the final operation result to its own request observations, including failures."""
 
     @wraps(function)

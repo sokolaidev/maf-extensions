@@ -101,6 +101,7 @@ from ._preserve import (
     superseding,
 )
 from ._prompt_judging import (
+    PromptJudgmentRefused,
     PromptObservation,
     configured,
     current_prompt_attempt,
@@ -7323,6 +7324,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             return _RecordAnswer(
                 text, incomplete, judging.fingerprint if judging else None, tuple(rows)
             )
+        except PromptJudgmentRefused:
+            include_prompt_observations(tuple(rows))
+            return None
         except asyncio.CancelledError:
             if merge:
                 self._merge_event("request_cancelled")

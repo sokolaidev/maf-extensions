@@ -53,7 +53,7 @@ def controller(judge, **kwargs):
     return PromptJudging(judge, identity=IDENTITY, policy=PromptPolicy(**kwargs))
 
 
-async def scenario(operation):
+async def scenario(operation) -> tuple[Any, Any, Any]:
     if operation in ("merge", "rewrite"):
         case = example(operation)
         history, _, strategy = _setup(case, case.candidate)
@@ -310,7 +310,7 @@ async def test_reject_background_keeps_history_and_makes_no_generation():
         await work.start(tool_reply())
         await running(work)
         assert judge.calls
-        assert len(strategy.user_turns.client.requests) == requests
+        assert len(cast(Any, strategy.user_turns.client).requests) == requests
         assert not await work.apply_ready(history)
         assert _sent(history) == before
     finally:
