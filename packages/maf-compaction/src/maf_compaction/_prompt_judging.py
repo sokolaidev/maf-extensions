@@ -62,7 +62,11 @@ class PromptPolicy:
         if self.mode not in ("observe", "enforce") or not isinstance(self.rubric, PromptRubric):
             raise ValueError("invalid prompt policy")
         for value in (self.min_probability, self.timeout_seconds):
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+            ):
                 raise ValueError("probability and timeout must be finite numbers")
         if not 0 <= self.min_probability <= 1 or self.timeout_seconds <= 0:
             raise ValueError("invalid probability or timeout")
@@ -158,7 +162,11 @@ class PromptJudging:
     """Configure one session's host-owned judge; no transport is created or closed here."""
 
     def __init__(
-        self, judge: PromptJudge, *, identity: RecordRoleIdentity, policy: PromptPolicy | None = None
+        self,
+        judge: PromptJudge,
+        *,
+        identity: RecordRoleIdentity,
+        policy: PromptPolicy | None = None,
     ) -> None:
         self.judge = judge
         self.identity = identity
@@ -274,7 +282,8 @@ class PromptJudging:
                         row.decision = verdict.decision
                         row.reason = (
                             "decided"
-                            if probability >= policy.min_probability and verdict.decision != "uncertain"
+                            if probability >= policy.min_probability
+                            and verdict.decision != "uncertain"
                             else "uncertain"
                         )
                         if row.reason == "decided":
@@ -302,7 +311,9 @@ class PromptJudging:
         return {
             "schema": 1,
             "policy": self.fingerprint,
-            "entries": [[key, decision, probability] for key, (decision, probability) in self._cache.items()]
+            "entries": [
+                [key, decision, probability] for key, (decision, probability) in self._cache.items()
+            ]
             if self._cache_policy == self.fingerprint
             else [],
         }
@@ -344,6 +355,7 @@ def configured(owner: Any) -> PromptJudging | None:
 
 def prompt_pass[**P, R](function: Callable[P, Awaitable[R]]) -> Callable[P, Awaitable[R]]:
     """Share one bounded budget through nested calls and parallel requests in a pass."""
+
     @wraps(function)
     async def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
         judging = configured(args[0])
@@ -351,11 +363,13 @@ def prompt_pass[**P, R](function: Callable[P, Awaitable[R]]) -> Callable[P, Awai
             return await function(*args, **kwargs)
         with judging.scope(background=function.__name__ == "_prepare_record_merges"):
             return await function(*args, **kwargs)
+
     return wrapped
 
 
 def prompt_operation[**P, R](function: Callable[P, Awaitable[R]]) -> Callable[P, Awaitable[R]]:
     """Attach the final operation result to its own request observations, including failures."""
+
     @wraps(function)
     async def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
         if configured(args[0]) is None:
@@ -378,6 +392,7 @@ def prompt_operation[**P, R](function: Callable[P, Awaitable[R]]) -> Callable[P,
             for row in rows:
                 row.outcome = outcome
             _ROWS.reset(token)
+
     return wrapped
 
 
@@ -390,7 +405,13 @@ def source_guard(owner: Any, messages: list[Message]) -> Callable[[], bool]:
 
     def stamp() -> tuple[Any, ...]:
         return tuple(
-            (id(message), message.role, message.message_id, content_digest(message.contents), is_preserved(message))
+            (
+                id(message),
+                message.role,
+                message.message_id,
+                content_digest(message.contents),
+                is_preserved(message),
+            )
             for message in messages
         )
 

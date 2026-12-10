@@ -100,6 +100,18 @@ from ._preserve import (
     set_preserved,
     superseding,
 )
+from ._prompt_judging import (
+    PromptObservation,
+    configured,
+    current_prompt_attempt,
+    include_prompt_observations,
+    prompt_attempt,
+    prompt_observations,
+    prompt_operation,
+    prompt_pass,
+    prompt_sources,
+    source_guard,
+)
 from ._record_diagnostics import (
     RecordMergePhase,
     RecordReduction,
@@ -135,18 +147,6 @@ from ._record_replay import (
     with_whole_edits,
 )
 from ._record_role_cache import RecordRoleCache
-from ._prompt_judging import (
-    PromptObservation,
-    configured,
-    current_prompt_attempt,
-    include_prompt_observations,
-    prompt_attempt,
-    prompt_observations,
-    prompt_operation,
-    prompt_pass,
-    prompt_sources,
-    source_guard,
-)
 from ._record_roles import RecordRoleJudge, RecordRolePass, RecordRoleReport
 from ._request import RequestOverhead
 from ._saved_view import _VERSION as SAVED_VIEW_VERSION  # pyright: ignore[reportPrivateUsage]
@@ -3502,7 +3502,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             return json_digest(
                 {
                     **resources,
-                    **({"prompt_judging": self.user_turns.prompt_judging.fingerprint} if self.user_turns.prompt_judging else {}),
+                    **(
+                        {"prompt_judging": self.user_turns.prompt_judging.fingerprint}
+                        if self.user_turns.prompt_judging
+                        else {}
+                    ),
                     "composed": composed,
                     "tool_results": settings(self.tool_results),
                     "fallback": {
@@ -7166,11 +7170,18 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     ) -> _RecordAnswer | None:
         current = source_guard(self, messages)
         with prompt_sources(current):
-            return await self._ask_bound_records(messages, groups, prompt, transcript, operation, request)
+            return await self._ask_bound_records(
+                messages, groups, prompt, transcript, operation, request
+            )
 
     async def _ask_bound_records(
-        self, messages: list[Message], groups: list[dict[str, Any]], prompt: str,
-        transcript: str, operation: RecordReduction, request: _RecordRequest,
+        self,
+        messages: list[Message],
+        groups: list[dict[str, Any]],
+        prompt: str,
+        transcript: str,
+        operation: RecordReduction,
+        request: _RecordRequest,
     ) -> _RecordAnswer | None:
         limit = request.part_limit
         if limit is None:
@@ -7227,7 +7238,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     del pending[next(iter(pending))]
             raise
         judging = configured(self)
-        return _RecordAnswer(parts, incomplete, judging.fingerprint if judging else None, tuple(rows))
+        return _RecordAnswer(
+            parts, incomplete, judging.fingerprint if judging else None, tuple(rows)
+        )
 
     async def _ask(
         self,
@@ -7307,7 +7320,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         prompt_attempt=current_prompt_attempt(),
                     )
             judging = configured(self) if operation != "write" else None
-            return _RecordAnswer(text, incomplete, judging.fingerprint if judging else None, tuple(rows))
+            return _RecordAnswer(
+                text, incomplete, judging.fingerprint if judging else None, tuple(rows)
+            )
         except asyncio.CancelledError:
             if merge:
                 self._merge_event("request_cancelled")

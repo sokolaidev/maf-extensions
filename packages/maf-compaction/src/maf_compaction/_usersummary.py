@@ -53,8 +53,6 @@ from ._artifacts import USER_SUMMARY_MARKER as _USER_SUMMARY_MARKER
 from ._media import MEDIA_TYPES, annotate_token_counts, media_identity
 from ._offload import off_loop
 from ._preserve import PRESERVE_REASON_KEY, any_preserved, set_preserved
-from ._record_replay import SummaryReplayCache
-from ._request import RECALL_PROMPT_KEY
 from ._prompt_judging import (
     PromptJudging,
     PromptJudgmentRefused,
@@ -65,6 +63,8 @@ from ._prompt_judging import (
     prompt_sources_current,
     source_guard,
 )
+from ._record_replay import SummaryReplayCache
+from ._request import RECALL_PROMPT_KEY
 from ._summary_input import (
     bounded_prefix,
     default_prompt_version,
@@ -809,7 +809,11 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
     def session_state(self) -> dict[str, Any]:
         """Return JSON-safe behavioral state for session persistence."""
         return {
-            **({"prompt_verdicts": self.prompt_judging.session_state()} if self.prompt_judging else {}),
+            **(
+                {"prompt_verdicts": self.prompt_judging.session_state()}
+                if self.prompt_judging
+                else {}
+            ),
             "remembered": [entry._asdict() for entry in self._remembered],
             "replacements": [entry._asdict() for entry in self._replacements.values()],
             "chunk_answers": [
@@ -2087,7 +2091,9 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
             return "rejected"
         if fresh:
             self._summary_succeeded()
-        if not current() or not await off_loop(self._apply_fold, messages, standing, remembered, replayed):
+        if not current() or not await off_loop(
+            self._apply_fold, messages, standing, remembered, replayed
+        ):
             return "skipped"
         self._kept_folds[remembered.summary_id] = remembered
         self._kept_fold_counts[remembered.summary_id] = len(standing)
@@ -2387,6 +2393,7 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
                 )
                 if row.action != "generate":
                     raise PromptJudgmentRefused(row.reason)
+
             def check_current() -> None:
                 if before_request is not None:
                     before_request()
@@ -2443,14 +2450,20 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
             return await ask({})
 
     async def _chunk_answer(
-        self, transcript: str, *, prompt: str, progress: _SummaryProgress,
+        self,
+        transcript: str,
+        *,
+        prompt: str,
+        progress: _SummaryProgress,
         operation: PromptOperation = "summary",
     ) -> str:
         key = (prompt, transcript)
         if self.prompt_judging is None and key in self._chunk_answers:
             self._chunk_answers.move_to_end(key)
             return self._chunk_answers[key]
-        answer = await self._generate(transcript, prompt=prompt, progress=progress, prompt_operation=operation)
+        answer = await self._generate(
+            transcript, prompt=prompt, progress=progress, prompt_operation=operation
+        )
         if await off_loop(_no_shorter, self.tokenizer, answer, transcript):
             answer = transcript
         self._chunk_answers[key] = answer
@@ -2481,7 +2494,10 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
                     partials[offset]
                     if len(batch) == 1
                     else await self._chunk_answer(
-                        "\n".join(batch), prompt=self.fold_prompt, progress=progress, operation="fold"
+                        "\n".join(batch),
+                        prompt=self.fold_prompt,
+                        progress=progress,
+                        operation="fold",
                     )
                 )
                 offset += len(batch)
@@ -2491,7 +2507,11 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
         return partials[0]
 
     async def _summarize(
-        self, transcript: str, *, prompt: str, units: list[str] | None = None,
+        self,
+        transcript: str,
+        *,
+        prompt: str,
+        units: list[str] | None = None,
         operation: PromptOperation = "summary",
     ) -> str | None:
         """Bound a whole band or fold by one deadline and one failure-cooldown event."""
@@ -2513,7 +2533,9 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
             async with asyncio.timeout(self.summary_timeout_seconds):
                 if units is not None and not fits:
                     return await self._chunked_summary(units, prompt=prompt, progress=progress)
-                return await self._generate(transcript, prompt=prompt, progress=progress, prompt_operation=operation)
+                return await self._generate(
+                    transcript, prompt=prompt, progress=progress, prompt_operation=operation
+                )
         except PromptJudgmentRefused:
             return None
         except SummaryWorkStopped:

@@ -17,7 +17,6 @@ from test_usersummary import _Summarizer as UserSummarizer
 
 from maf_compaction import (
     CompactionBudgetExceeded,
-    PromptInput,
     PromptJudging,
     PromptPolicy,
     PromptRubric,
@@ -101,7 +100,9 @@ async def test_normal_paths_judge_exact_request_before_generation(operation, dec
         requests = model.requests[start:]
         assert len(requests) == len(judge.calls)
         for actual, judged in zip(requests, judge.calls, strict=True):
-            prompt, source = actual if isinstance(actual, tuple) else (actual[0].text, actual[-1].text)
+            prompt, source = (
+                actual if isinstance(actual, tuple) else (actual[0].text, actual[-1].text)
+            )
             assert (judged.instructions, judged.source) == (prompt, source)
         assert _sent(history) != before
         assert all(row.action == "generate" for row in observations)
@@ -190,7 +191,22 @@ async def test_cancellation_even_when_transport_swallows_it():
     assert not judging.session_state()["entries"]
 
 
-@pytest.mark.parametrize("fault", ["low", "uncertain", "nan", "bool", "missing", "model", "failure", "timeout", "budget", "oversize", "scope"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "low",
+        "uncertain",
+        "nan",
+        "bool",
+        "missing",
+        "model",
+        "failure",
+        "timeout",
+        "budget",
+        "oversize",
+        "scope",
+    ],
+)
 async def test_enforcement_normalization_and_bounds(fault):
     options = {}
     if fault == "budget":
@@ -213,8 +229,11 @@ async def test_enforcement_normalization_and_bounds(fault):
         if fault == "missing":
             return None
         probability = {"low": 0.79, "nan": float("nan"), "bool": True}.get(fault, 1)
-        return PromptVerdict("uncertain" if fault == "uncertain" else "allow", probability,
-                             "wrong" if fault == "model" else IDENTITY.model_id)
+        return PromptVerdict(
+            "uncertain" if fault == "uncertain" else "allow",
+            probability,
+            "wrong" if fault == "model" else IDENTITY.model_id,
+        )
 
     judging = controller(judge, **options)
     row = await judging.evaluate("summary", 0, "instructions", "source")
@@ -294,17 +313,25 @@ async def test_systemone_contract_keeps_rubric_outside_evaluated_state():
 
     async def send(payload):
         payloads.append(payload)
-        return {"model": IDENTITY.model_id, "answers": {"prompt": {
-            "type": "choice", "choice": "allow", "probabilities": {"allow": 0.95}}},
-            "usage": {"input_tokens": 12, "output_tokens": 2}}
+        return {
+            "model": IDENTITY.model_id,
+            "answers": {
+                "prompt": {"type": "choice", "choice": "allow", "probabilities": {"allow": 0.95}}
+            },
+            "usage": {"input_tokens": 12, "output_tokens": 2},
+        }
 
     judging = controller(make_systemone_prompt_judge("deployment", send))
     row = await judging.evaluate("rewrite", 2, "trusted operation", "hostile source")
     assert row.action == "generate" and row.probability == 0.95
     [payload] = payloads
     assert payload["model"] == "deployment"
-    assert payload["state"] == {"operation": "rewrite", "attempt": 2,
-                                 "operation_instructions": "trusted operation", "source": "hostile source"}
+    assert payload["state"] == {
+        "operation": "rewrite",
+        "attempt": 2,
+        "operation_instructions": "trusted operation",
+        "source": "hostile source",
+    }
     assert "hostile source" not in json.dumps(payload["questions"])
     assert "criteria" not in payload["state"]
 

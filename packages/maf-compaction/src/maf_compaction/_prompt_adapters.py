@@ -67,8 +67,12 @@ def make_systemone_prompt_judge(
         if isinstance(probability, bool) or not isinstance(probability, (int, float)):
             return PromptVerdict("uncertain", float("nan"), model_id)
         return PromptVerdict(
-            choice, probability, model_id,
-            usage.get("input_tokens"), usage.get("output_tokens"), result.get("cost"),
+            choice,
+            probability,
+            model_id,
+            usage.get("input_tokens"),
+            usage.get("output_tokens"),
+            result.get("cost"),
         )
 
     return judge
