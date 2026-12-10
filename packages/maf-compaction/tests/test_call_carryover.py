@@ -325,6 +325,67 @@ async def test_a_write_rechecks_the_settled_read_it_retires(
                 )
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        "none",
+        "resources",
+        "save",
+        "record",
+        "source",
+        "preserved",
+        "reused-call",
+        "new-turn",
+        "trigger",
+    ],
+)
+async def test_stored_round_replays_the_same_history_and_decisions(
+    monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    transcript = _transcript(16, 50, 80)
+    budget = _budget(transcript, 0.6)
+    strategy = _strategy(_Summarizer(), budget=budget, policy="shed")
+    full = _strategy(_Summarizer(), budget=budget, policy="shed")
+    if change == "resources":
+        for compactor in (strategy, full):
+            compactor._superseded = _on()._superseded
+    host = _Rebuilding(transcript)
+    await _run(host, strategy)
+    actual = host.hand()
+    if change == "record":
+        next(m for m in actual if m.message_id == "rec2_res").contents[0].result = "changed"
+    elif change == "source":
+        actual[2].contents[0].text = "A different question."
+    elif change == "preserved":
+        actual[2].additional_properties["_preserved"] = True
+    elif change == "reused-call":
+        actual[-2:] = _answer(2)
+    elif change == "new-turn":
+        actual.append(Message("user", ["Continue."], message_id="next"))
+
+    expected = copy.deepcopy(actual)
+    if change == "trigger":
+        strategy.tool_results.trigger_fraction = full.tool_results.trigger_fraction = 0.99
+    full.restore_session_state(strategy.session_state())
+    work: Counter[str] = Counter()
+    _counting(monkeypatch, strategy, "_enter_pass", work)
+    _counting(monkeypatch, strategy, "_replay_record_candidates", work)
+    bound = "previous" if change == "save" else None
+    assert await strategy.compact_stored(actual, bound=bound) == await full.compact_stored(
+        expected, bound=bound
+    )
+    assert [m.to_dict() for m in actual] == [m.to_dict() for m in expected]
+    assert included_token_count(actual) == included_token_count(expected)
+    assert strategy.session_state() == full.session_state()
+    if change == "save":
+        saved = strategy.take_saved_view()
+        assert saved is not None and saved == full.take_saved_view()
+    if change in {"none", "save", "resources"}:
+        assert not work
+    else:
+        assert work["_enter_pass"] == 1
+
+
 @pytest.mark.parametrize("edited", [False, True])
 async def test_stored_merges_share_a_view_only_for_matching_windows(
     monkeypatch: pytest.MonkeyPatch, edited: bool

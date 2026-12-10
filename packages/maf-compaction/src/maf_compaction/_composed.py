@@ -145,6 +145,7 @@ from ._saved_view import (
     save_view,
 )
 from ._shed import durable_message_id, positional_shed_sources, unique_shed_groups
+from ._stored_replay import StoredRecords, prepare_stored_records
 from ._summarizer_records import (
     DEFAULT_SUMMARIZER_RECORD_PROMPT,
     RECORD_WRITE,
@@ -3876,7 +3877,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             True if anything changed the outgoing messages. A successful return fits the budget;
             an irreducible overflow raises CompactionBudgetExceeded.
         """
+        stored = None
         if self._carried is not None:
+            if (
+                self._pass_handed is not None
+                and self._carried.settled_tools is not None
+                and self._stock_phases()
+            ):
+                stored = copy(self._carried)
             self._carried.settled_tools = None
             # A separate stored-history pass can advance the decisions after the last model call.
             if self._carried.decisions_before_storage is None:
@@ -3886,7 +3894,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._merge_coverage.answers = []
             return False
         with superseding(messages, self._supersede_key):
-            changed, _, _ = await self._compact_annotated(messages)
+            if stored is None:
+                changed, _, _ = await self._compact_annotated(messages)
+            else:
+                changed, _, _ = await self._compact_annotated(messages, stored=stored)
         return changed
 
     @property
@@ -3900,16 +3911,27 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         return changed
 
     async def _compact_annotated(
-        self, messages: list[Message], *, steady: SettledTools | None = None, tokens: int = 0
+        self,
+        messages: list[Message],
+        *,
+        steady: SettledTools | None = None,
+        tokens: int = 0,
+        stored: CarriedView | None = None,
     ) -> _PassResult:
         with self._stage(PassStage.PREPARE):
             normalized = steady is None and await off_loop(self._prepare_pass, messages)
         with self._stage(PassStage.REPLAY):
             refusals = await off_loop(self.user_turns.invalid_replay_summaries, messages)
+            records = None
+            if stored is not None and not normalized and not refusals:
+                records = await off_loop(self._stored_records, messages, stored)
         with self.user_turns.replay_scope(messages, refusals=frozenset(refusals)):
-            changed, sources, entry_tokens = await self._compact(
-                messages, steady=steady, tokens=tokens
-            )
+            if records is None:
+                changed, sources, entry_tokens = await self._compact(
+                    messages, steady=steady, tokens=tokens
+                )
+            else:
+                changed, sources, entry_tokens = await self._compact(messages, stored=records)
         return changed or normalized, sources, entry_tokens
 
     async def _compact(
@@ -3918,10 +3940,15 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         *,
         steady: SettledTools | None = None,
         tokens: int = 0,
+        stored: StoredRecords | None = None,
     ) -> _PassResult:
         """Apply all phases within the caller's replay-refusal scope."""
         decisions_kept = self._decisions_kept
-        if steady is None:
+        if stored is not None:
+            replayed = True
+            shed_sources = await off_loop(positional_shed_sources, messages)
+            entry_tokens = included_token_count(messages)
+        elif steady is None:
             with self._stage(PassStage.REPLAY):
                 replayed, shed_sources, entry_tokens = await off_loop(self._enter_pass, messages)
         else:
@@ -3974,6 +4001,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     trigger_tokens=int(self._budget * self.user_trigger_fraction),
                 )
         known_fit = steady is not None and not (replay.changed or compacted)
+        if stored is not None and not (changed or replay.changed or compacted or superseded):
+            with self._stage(PassStage.REPLAY):
+                known_fit = await off_loop(self._finish_stored_records, messages, stored)
         with self._stage(PassStage.CHAIN):
             chained = await self._last_resort(
                 messages, replayed_user_fold=replay.chain_fold, known_fit=known_fit
@@ -4925,8 +4955,52 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             )
         return None if required_outputs else changed
 
+    def _stored_records(
+        self, messages: list[Message], carried: CarriedView
+    ) -> StoredRecords | None:
+        if (
+            self._pass_handed is None
+            or not self._record_order
+            or self._supersede_key is not None
+            or self._background is not None
+            or self._written_records
+            or self._shed_groups
+            or self.tool_results.rewrite_result_text is not None
+            or self.tool_results.tokenizer is not self.tokenizer
+            or structural_counter(self.tokenizer) is not None
+        ):
+            return None
+        return prepare_stored_records(
+            messages,
+            self._pass_handed,
+            carried,
+            self._record_order,
+            self._shed_ids,
+            self.user_turns.replay_summary_ids(carried.view),
+            self.tool_results,
+            self._round_policy(),
+            self._budget,
+        )
+
+    def _finish_stored_records(self, messages: list[Message], stored: StoredRecords) -> bool:
+        """Merge only after the record and user phases have seen the unmerged records."""
+        view = ReplayView(messages[stored.start : stored.end])
+        match = self._match_record_edit(view, self._record_order[1])
+        if match is None or match[0] is not view:
+            return False
+        groups = match[1]
+        if not self._replay_independent_merges(view, 1, groups, require_all=True):
+            return False
+        stored.commit(messages, view.messages, int(groups[-1]["end_index"]) + 1)
+        return included_token_count(messages) <= self._budget
+
     def _replay_independent_merges(
-        self, view: ReplayView, start: int, groups: list[dict[str, Any]]
+        self,
+        view: ReplayView,
+        start: int,
+        groups: list[dict[str, Any]],
+        *,
+        require_all: bool = False,
     ) -> int:
         """Commit consecutive independent merges on one staged view, or return zero.
 
@@ -4977,7 +5051,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 break
             end = groups[-1]["end_index"]
             merges.append((groups, merged_record_messages(edit.text, lineage)))
-        if len(merges) < 2:
+        if len(merges) < 2 or (require_all and start + len(merges) != len(self._record_order)):
             return 0
         self.tool_results._apply_merges(  # pyright: ignore[reportPrivateUsage]
             view.messages, merges, active_record_groups(view.messages), {}, view.key_cache
