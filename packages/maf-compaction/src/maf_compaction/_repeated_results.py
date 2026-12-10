@@ -44,6 +44,10 @@ def is_repeated_notice(text: str) -> bool:
     return text == RESULT_ABSENT or _NOTICE.fullmatch(text) is not None
 
 
+def is_repeat_key(key: str) -> bool:
+    return key.startswith(f'["{REPEAT_KEY}",')
+
+
 @dataclass(slots=True)
 class RepeatCandidate:
     message: Message
@@ -87,7 +91,7 @@ def _body_parts(result: Content, text: str) -> list[str] | None:
 def _recorded(accepted: Mapping[str, str]) -> dict[_Binding, tuple[str, str, str]]:
     recorded: dict[_Binding, tuple[str, str, str]] = {}
     for key, target in accepted.items():
-        if key.startswith(f'["{REPEAT_KEY}",'):
+        if is_repeat_key(key):
             _, message, slot, call_id, (call, body) = json.loads(key)
             recorded[message, slot, call_id, call] = (key, body, target)
     return recorded
@@ -112,16 +116,16 @@ def repeated_edits(
         for content in message.contents
         if content.type == "function_result"
     )
+    reused_occurrences = Counter(
+        (candidate.message.message_id, candidate.slot, candidate.result.call_id)
+        for candidate in candidates
+        if result_ids[candidate.result.call_id] > 1
+    )
     groups: dict[tuple[str, str], list[_Copy]] = defaultdict(list)
     for candidate in candidates:
         result, message = candidate.result, candidate.message
         text, call_id = result.result, result.call_id
-        if (
-            not isinstance(text, str)
-            or not call_id
-            or result_ids[call_id] != 1
-            or not _CALL_ID.fullmatch(call_id)
-        ):
+        if not isinstance(text, str) or not call_id or not _CALL_ID.fullmatch(call_id):
             continue
         notice = is_stand_in(text)
         if not notice and (
@@ -152,6 +156,11 @@ def repeated_edits(
             if binding is not None and prior is None:
                 message_id, slot, _, call = binding
                 key = json.dumps([REPEAT_KEY, message_id, slot, call_id, [call, digest]])
+        # A reused ID cannot name a full copy. An accepted edit can still identify its source.
+        if result_ids[call_id] > 1 and (
+            target is None or reused_occurrences[message.message_id, candidate.slot, call_id] != 1
+        ):
+            continue
         protected = positions[id(message)] <= barrier or _host_preserved(message)
         groups[candidate.tool, digest].append(_Copy(candidate, key, call_id, target, protected))
 

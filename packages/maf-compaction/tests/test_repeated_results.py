@@ -151,6 +151,44 @@ def test_signed_prefix_replays_exactly_and_keeps_its_named_full_copy() -> None:
     assert _points_to(original, "a", "c") and _points_to(original, "b", "c")
 
 
+@pytest.mark.parametrize("same_occurrence", [False, True])
+def test_replay_with_a_reused_call_id_requires_one_durable_occurrence(
+    same_occurrence: bool,
+) -> None:
+    stage = SupersededResourceCompactionStrategy([TOOL])
+    assert stage.apply([*_read("a"), *_read("b")])
+    restored = SupersededResourceCompactionStrategy([TOOL])
+    restored.restore_session_state(stage.session_state())
+    later_call, later_result = _read("a")
+    later_call.message_id = "another-call"
+    if not same_occurrence:
+        later_result.message_id = "another-answer"
+    history = [*_read("a"), *_read("b"), _reasoning("signed"), later_call, later_result]
+    assert restored.apply(history) is (not same_occurrence)
+    if same_occurrence:
+        assert _result_of(history, "a").result == BODY
+    else:
+        assert _points_to(history, "a", "b")
+    assert later_result.contents[0].result == BODY
+
+
+@pytest.mark.anyio
+async def test_stack_uses_version_13_only_after_accepting_a_repeat() -> None:
+    def registry():
+        return _stage_registry(None, (TOOL,))
+
+    with registry().activate(AgentSession(session_id="original")) as stack:
+        assert stack.to_dict()["version"] == 11
+        messages = [*_read("a", BODY * 2), *_read("b", BODY * 2)]
+        await stack.strategy(messages)
+        assert _points_to(messages, "a", "b")
+        snapshot = stack.to_dict()
+        assert snapshot["version"] == 13
+    with registry().activate(AgentSession(session_id="restored")) as restored:
+        restored.restore(snapshot)
+        assert restored.to_dict() == snapshot
+
+
 def test_replaying_the_original_reproduces_a_notice_the_host_already_handed_back() -> None:
     stage = SupersededResourceCompactionStrategy([TOOL])
     messages = [*_read("a"), *_read("b")]

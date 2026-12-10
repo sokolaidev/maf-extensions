@@ -1763,7 +1763,7 @@ class _ChainStart:
 
 
 _RESOURCES_LATCHED_KEY: Final[str] = "resources_latched"
-_RESOURCE_EDITS_KEY: Final[str] = "resource_edits"
+RESOURCE_EDITS_KEY: Final[str] = "resource_edits"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1804,7 +1804,7 @@ class ChainDecisions:
         if self.resources_latched:
             data[_RESOURCES_LATCHED_KEY] = True
         if self.resource_edits:
-            data[_RESOURCE_EDITS_KEY] = [list(edit) for edit in self.resource_edits]
+            data[RESOURCE_EDITS_KEY] = [list(edit) for edit in self.resource_edits]
         return data
 
     @classmethod
@@ -1828,8 +1828,7 @@ class ChainDecisions:
             RecordDecisions.from_dict(data["records"]),
             data.get(_RESOURCES_LATCHED_KEY, False) is True,
             tuple(
-                (str(key), str(by))
-                for key, by in cast(list[Any], data.get(_RESOURCE_EDITS_KEY, []))
+                (str(key), str(by)) for key, by in cast(list[Any], data.get(RESOURCE_EDITS_KEY, []))
             ),
         )
 

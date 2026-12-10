@@ -58,6 +58,7 @@ from ._preserve import _marked as _host_preserved  # pyright: ignore[reportPriva
 from ._repeated_results import (
     REPEAT_KEY,
     RepeatCandidate,
+    is_repeat_key,
     is_repeated_notice,
     repeated_edits,
 )
@@ -694,9 +695,7 @@ class SupersededResourceCompactionStrategy:
     @property
     def has_repeated_result_decisions(self) -> bool:
         """Whether a later compaction phase may need to repair a repeated-result notice."""
-        return self._repeats_enabled and any(
-            key.startswith(f'["{REPEAT_KEY}",') for key in self._accepted
-        )
+        return self._repeats_enabled and any(is_repeat_key(key) for key in self._accepted)
 
     def _replace(
         self,
