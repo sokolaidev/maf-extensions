@@ -2540,6 +2540,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     def _remember_record_search(
         self, worker: ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
     ) -> None:
+        self._unwritten_groups.update(worker._unwritten_groups)
         if worker.merge_prompt != self.merge_prompt:
             return
         if worker.user_turns._summary_options_disabled:  # pyright: ignore[reportPrivateUsage]

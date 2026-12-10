@@ -17,7 +17,7 @@ import threading
 from typing import Any
 
 import pytest
-from agent_framework import AgentSession, Message, tool
+from agent_framework import AgentSession, Content, Message, tool
 from agent_framework._compaction import (
     EXCLUDE_REASON_KEY,
     EXCLUDED_KEY,
@@ -43,6 +43,7 @@ from maf_compaction import (
     SessionCompactionRegistry,
     ToolResultRecallMiddleware,
 )
+from maf_compaction._background_records import write_snapshot
 from maf_compaction._composed import (
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     _RecordMergeWork,
@@ -116,6 +117,57 @@ def _written(messages: list[Message]) -> list[Message]:
 
 def _budget() -> int:
     return _size(_history()) * 2 // 3
+
+
+def test_write_snapshot_omits_provider_objects_on_nested_result_items() -> None:
+    provider = threading.Lock()
+    item = Content.from_text("original")
+    item.raw_representation = provider
+    result = Content("function_result", call_id="lookup", items=[item], raw_representation=provider)
+    message = Message("tool", [result], raw_representation=provider)
+
+    (snapshot,) = write_snapshot([message])
+    copied = snapshot.contents[0]
+    assert copied.items
+    assert snapshot.raw_representation is None
+    assert copied.raw_representation is None
+    assert copied.items[0].raw_representation is None
+    assert copied.items[0].text == "original"
+    copied.items[0].text = "changed"
+    assert item.text == "original"
+    assert all(part.raw_representation is provider for part in (message, result, item))
+
+
+async def test_worker_refusals_survive_the_next_round_and_the_foreground_pass() -> None:
+    messages = _history(5)
+    budget = _size(messages) + 60
+    summarizer = _Summarizer(rewrite=lambda _: "The lookups succeeded.")
+    strategy = _stopped(summarizer, budget=budget)
+    work = _RecordMergeWork()
+    work.bind(strategy, None)
+    call, result = _tool_group(5)
+
+    async def tool_round() -> None:
+        await strategy(messages)
+        await work.start([call])
+        await running(work)
+
+    try:
+        await tool_round()
+        first = summarizer.requests.copy()
+        assert first
+        await tool_round()
+        assert summarizer.requests == first
+        outgoing = [*copy.deepcopy(messages), call, result]
+        changed = next(m.contents[0] for m in outgoing if m.message_id == "r0")
+        changed.result = str(changed.result).replace("CODE-0000", "CODE-0100")
+        assert _size(outgoing) > budget
+        await strategy(outgoing)
+        assert len(summarizer.requests) == len(first) + 1
+        assert _CODE.findall(summarizer.requests[-1][1]) == ["CODE-0100"]
+        assert not _written(outgoing)
+    finally:
+        await work.close()
 
 
 async def test_worker_writes_before_budget_and_the_next_call_applies_every_batch() -> None:
