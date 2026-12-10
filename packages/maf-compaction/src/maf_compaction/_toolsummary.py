@@ -2656,46 +2656,69 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             raise ValueError("A record handed to consolidate_records contains unrelated content.")
         if not all(_plain_record_results(messages, group) for group in groups):
             raise ValueError("A record handed to consolidate_records carries more than bare text.")
-        replaces_value_anchor = (
-            bool(self._value_target_anchor)
-            and self._value_targets is not None
-            and any(
-                _record_identity(message, recall_results) == self._value_target_anchor
-                for group in groups
-                for message in messages[group["start_index"] : group["end_index"] + 1]
-            )
-        )
         if lineage is None:
             lineage = source_lineage(messages, groups, keys=keys)
-        # Taken while the sources are still active: once excluded, a record between them that
-        # stays would end what the earlier ones covered.
-        active = _active_record_groups(messages, spans, recall_results)
-        tools = sorted(
-            {name for covered in covered_tools(messages, groups, active) for name in covered}
-        )
         replacements = merged_record_messages(text, lineage)
         if not replacements:
             raise ValueError("A record edit requires at least one replacement.")
-        if tools:
-            for replacement in replacements:
-                replacement.additional_properties[RECORD_TOOLS_KEY] = list(tools)
-        for group in groups:
-            _exclude_record(messages, group)
-        insertion_index = int(groups[-1]["end_index"]) + 1
-        messages[insertion_index:insertion_index] = replacements
-        if replaces_value_anchor:
-            self._value_target_anchor = _record_identity(replacements[-1], {})
-        annotate_message_groups(messages, from_index=insertion_index)
+        self._apply_merges(
+            messages,
+            [(groups, replacements)],
+            _active_record_groups(messages, spans, recall_results),
+            recall_results,
+            keys,
+        )
+
+    def _apply_merges(
+        self,
+        messages: list[Message],
+        merges: list[tuple[list[dict[str, Any]], list[Message]]],
+        active: list[dict[str, Any]],
+        recall_results: dict[int, str],
+        keys: MessageKeyCache | None,
+    ) -> None:
+        """Commit validated, disjoint windows in source order, annotating their suffix once."""
+        for groups, replacements in merges:
+            if (
+                self._value_target_anchor
+                and self._value_targets is not None
+                and any(
+                    _record_identity(message, recall_results) == self._value_target_anchor
+                    for group in groups
+                    for message in messages[group["start_index"] : group["end_index"] + 1]
+                )
+            ):
+                self._value_target_anchor = _record_identity(replacements[-1], {})
+            # Each replacement ends coverage where its newest source ended it.
+            tools = sorted(
+                {name for covered in covered_tools(messages, groups, active) for name in covered}
+            )
+            if tools:
+                for replacement in replacements:
+                    replacement.additional_properties[RECORD_TOOLS_KEY] = list(tools)
+            for group in groups:
+                _exclude_record(messages, group)
+        # Insert newest first so the spans still index the unshifted sources.
+        for groups, replacements in reversed(merges):
+            insertion_index = int(groups[-1]["end_index"]) + 1
+            messages[insertion_index:insertion_index] = replacements
+        # A batch counts the suffix once. Single edits can share counts with later edits.
         annotate_token_counts(
             messages,
             tokenizer=self.tokenizer,
-            from_index=insertion_index,
-            counts=None if keys is None else keys.counts,
+            from_index=int(merges[0][0][-1]["end_index"]) + 1,
+            counts=keys.counts if keys is not None and len(merges) == 1 else None,
         )
         records = _preserve_records(messages)
+        if len(merges) > 1:
+            # Each independent merge emits one record, so the first leaves the most.
+            records = max(records, len(active) - len(merges[0][0]) + 1)
         self._records_in_conversation = max(self._records_in_conversation, records)
         if self._reforce is not None:
-            self._reforce.records = max(self._reforce.records - len(groups) + len(replacements), 0)
+            for groups, replacements in merges:
+                self._reforce.records = max(
+                    self._reforce.records - len(groups) + len(replacements), 0
+                )
 
     def reshape_records(
         self, messages: list[Message], groups: list[dict[str, Any]], *, replay: bool = False
