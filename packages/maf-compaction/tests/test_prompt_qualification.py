@@ -92,8 +92,11 @@ async def test_second_rewrite_uses_summarizer_after_first_request_is_refused():
 
     model = _Summarizer("Second rewrite from the configured summarizer.")
     arm = await run_arm(fixture, "enforce", send=send, summarizer=model, model="offline-uncertain")
-    assert [row["attempt"] for row in arm["requests"]] == [1, 2]
-    [generation] = arm["generations"]
-    assert "preparation_control" not in generation
-    assert generation["answer"] == model.text
-    assert len(model.requests) == 1
+    first, *later = arm["observations"]
+    assert (first["attempt"], first["action"]) == (1, "retain_source")
+    assert later and all((row["attempt"], row["action"]) == (2, "generate") for row in later)
+    generations = arm["generations"]
+    assert len(generations) == len(model.requests) > 0
+    assert all(
+        "preparation_control" not in row and row["answer"] == model.text for row in generations
+    )

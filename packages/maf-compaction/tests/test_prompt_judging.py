@@ -634,16 +634,16 @@ async def test_source_guard_hashes_only_selected_contents_off_loop(monkeypatch):
     from threading import get_ident
 
     from maf_compaction import _prompt_judging as module
+    from maf_compaction._view_digest import content_digest
 
     strategy, _, history = await scenario("summary")
     strategy.prompt_judging = controller(Judge())
     loop_thread = get_ident()
-    original = module.content_digest
     inspected = []
 
     def record(contents):
         inspected.append((get_ident(), id(contents)))
-        return original(contents)
+        return content_digest(contents)
 
     monkeypatch.setattr(module, "content_digest", record)
     assert await strategy(history)
