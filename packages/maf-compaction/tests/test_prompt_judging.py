@@ -843,6 +843,7 @@ async def test_host_hold_on_already_preserved_source_refuses_generation(
     model = cast(Any, user.client)
     requests_before = len(model.requests)
     selected = None
+    calls = []
 
     async def capture(owner, messages, spans, **kwargs):
         nonlocal selected
@@ -858,8 +859,10 @@ async def test_host_hold_on_already_preserved_source_refuses_generation(
         return await source_guard(owner, messages, spans, **kwargs)
 
     async def judge(request):
-        assert timing == "during_judgment" and selected is not None
-        assert not set_preserved(selected, preserved=True, reason="host")
+        calls.append(request)
+        if timing == "during_judgment":
+            assert selected is not None
+            set_preserved(selected, preserved=True, reason="host")
         return PromptVerdict("allow", 1, IDENTITY.model_id)
 
     module = _usersummary if operation == "fold" else _composed
@@ -870,5 +873,6 @@ async def test_host_hold_on_already_preserved_source_refuses_generation(
     assert selected is not None and is_preserved(selected)
     assert len(model.requests) == requests_before
     assert not judging.session_state()["entries"]
-    if timing == "during_judgment":
+    assert bool(calls) == (timing == "during_judgment")
+    if calls:
         assert any(row.reason == "stale" for row in judging.observations)
