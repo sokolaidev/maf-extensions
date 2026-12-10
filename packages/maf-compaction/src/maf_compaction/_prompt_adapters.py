@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from ._decision_roles import _json_object
+from ._decision_roles import _json_object  # pyright: ignore[reportPrivateUsage]
 from ._prompt_judging import PromptInput, PromptJudge, PromptVerdict
 
 

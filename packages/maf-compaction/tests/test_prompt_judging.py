@@ -4,13 +4,15 @@ import asyncio
 import json
 from contextlib import suppress
 from dataclasses import replace
+from typing import Any, cast
 
 import pytest
 from agent_framework import Content
 from role_qualification import _setup
 from test_background_record_merges import prepared, running, tool_reply
 from test_judgment_operation_scope import example
-from test_record_budget import _sent, _sent_text
+from test_record_budget import _sent, _sent_text, _size
+from maf_compaction._toolsummary import consolidatable_record_groups, record_bodies
 from test_usersummary import _LARGE_SUMMARY_CHARS, _conversation, _fold_scenario, _three_standing
 from test_usersummary import _strategy as user_strategy
 from test_usersummary import _Summarizer as UserSummarizer
@@ -84,7 +86,7 @@ async def run(strategy, history, before_send=False):
 async def test_normal_paths_judge_exact_request_before_generation(operation, decision, before_send):
     strategy, user, history = await scenario(operation)
     judge = Judge(decision if decision != "failure" else "allow", fail=decision == "failure")
-    model = user.client
+    model = cast(Any, user.client)
     start = len(model.requests)
 
     async def ordered(request):
@@ -93,6 +95,8 @@ async def test_normal_paths_judge_exact_request_before_generation(operation, dec
 
     user.prompt_judging = controller(ordered)
     before = _sent(history)
+    _size(history)
+    sources = record_bodies(history, consolidatable_record_groups(history))
     await run(strategy, history, before_send)
     assert judge.calls and all(call.operation == operation for call in judge.calls)
     observations = user.prompt_judging.observations
@@ -108,7 +112,10 @@ async def test_normal_paths_judge_exact_request_before_generation(operation, dec
         assert all(row.action == "generate" for row in observations)
     else:
         assert len(model.requests) == start
-        assert _sent(history) == before
+        if operation in ("merge", "rewrite"):
+            assert sources and all(source in _sent_text(history) for source in sources)
+        else:
+            assert _sent(history) == before
         assert all(row.action == "retain_source" for row in observations)
     assert all(row.input_tokens == 12 for row in observations if row.reason == "decided")
     assert all(row.cost is None for row in observations)
@@ -134,10 +141,12 @@ async def test_allow_cannot_override_missing_candidate_values(operation):
     strategy.overflow_policy = "raise"
     judge = Judge()
     strategy.user_turns.prompt_judging = controller(judge)
+    _size(history)
+    sources = record_bodies(history, consolidatable_record_groups(history))
     await run(strategy, history)
     assert judge.calls
     assert "REJECTED-CANDIDATE" not in _sent_text(history)
-    assert all(source in _sent_text(history) for source in case.sources)
+    assert all(source in _sent_text(history) for source in sources)
     assert all(row.outcome != "accepted" for row in strategy.user_turns.prompt_judging.observations)
 
 
@@ -167,7 +176,7 @@ async def test_pending_judge_cannot_authorize_changed_state(change):
     before = _sent(history)
     release.set()
     await task
-    assert not user.client.requests
+    assert not cast(Any, user.client).requests
     assert _sent(history) == before
     assert not judging.session_state()["entries"]
 
@@ -296,7 +305,7 @@ async def test_reject_background_keeps_history_and_makes_no_generation():
     judge = Judge("reject")
     strategy.user_turns.prompt_judging = controller(judge)
     before = _sent(history)
-    requests = len(strategy.user_turns.client.requests)
+    requests = len(cast(Any, strategy.user_turns.client).requests)
     try:
         await work.start(tool_reply())
         await running(work)
@@ -340,3 +349,69 @@ def test_enforcement_requires_recorded_host_qualification():
     with pytest.raises(ValueError, match="qualification"):
         PromptPolicy(mode="enforce")
     assert PromptJudging(Judge(), identity=IDENTITY).policy.mode == "observe"
+
+
+@pytest.mark.parametrize("decision", ["allow", "reject"])
+async def test_last_resort_fold_has_the_same_pre_generation_hook(decision):
+    strategy, user, history = await scenario("fold")
+    judge = Judge(decision)
+    user.prompt_judging = controller(judge)
+    before = _sent(history)
+    requests = len(cast(Any, user.client).requests)
+    await strategy.fold_if_smaller(history)
+    assert judge.calls and all(call.operation == "fold" for call in judge.calls)
+    assert len(cast(Any, user.client).requests) - requests == int(decision == "allow")
+    assert (_sent(history) != before) == (decision == "allow")
+
+
+async def test_each_harder_attempt_is_judged_and_rejection_cannot_bypass():
+    strategy, user, history = await scenario("rewrite")
+    strategy.harder_attempts = 2
+    judge = Judge("reject")
+    user.prompt_judging = controller(judge)
+    await run(strategy, history)
+    assert [call.attempt for call in judge.calls] == [1, 2]
+    assert judge.calls[0].instructions != judge.calls[1].instructions
+    assert not cast(Any, user.client).requests
+
+
+async def test_changed_source_after_generation_is_never_applied():
+    strategy, user, history = await scenario("summary")
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = cast(Any, user.client).get_response
+
+    async def delayed(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return await original(*args, **kwargs)
+
+    cast(Any, user.client).get_response = delayed
+    user.prompt_judging = controller(Judge())
+    task = asyncio.create_task(strategy(history))
+    await entered.wait()
+    history[3].contents = [Content.from_text("Changed selected source")]
+    before = _sent(history)
+    release.set()
+    await task
+    assert _sent(history) == before
+
+
+@pytest.mark.parametrize("mutation", ["extra", "missing", "type", "probability", "identity"])
+async def test_systemone_malformed_responses_never_authorize(mutation):
+    async def send(payload):
+        response = {"model": IDENTITY.model_id, "answers": {"prompt": {
+            "type": "choice", "choice": "allow", "probabilities": {"allow": 1.0}}}}
+        if mutation == "extra":
+            response["answers"]["unrequested"] = response["answers"]["prompt"]
+        elif mutation == "missing":
+            response["answers"].clear()
+        elif mutation == "type":
+            response["answers"]["prompt"]["type"] = "text"
+        elif mutation == "probability":
+            response["answers"]["prompt"]["probabilities"]["allow"] = True
+        else:
+            response["model"] = "wrong"
+        return response
+
+    judging = controller(make_systemone_prompt_judge("deployment", send))
+    assert (await judging.evaluate("merge", 0, "instructions", "source")).action == "retain_source"

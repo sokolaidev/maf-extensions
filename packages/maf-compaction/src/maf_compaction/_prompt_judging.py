@@ -5,13 +5,13 @@ from __future__ import annotations
 import asyncio
 import math
 from collections import OrderedDict, deque
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import Awaitable, Callable, Coroutine, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from functools import wraps
 from time import monotonic
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from agent_framework import Message
 
@@ -59,12 +59,12 @@ class PromptPolicy:
     qualified_operations: tuple[PromptOperation, ...] = ()
 
     def __post_init__(self) -> None:
-        if self.mode not in ("observe", "enforce") or not isinstance(self.rubric, PromptRubric):
+        if self.mode not in ("observe", "enforce") or type(self.rubric) is not PromptRubric:
             raise ValueError("invalid prompt policy")
         for value in (self.min_probability, self.timeout_seconds):
             if (
                 isinstance(value, bool)
-                or not isinstance(value, (int, float))
+                or type(value) not in (int, float)
                 or not math.isfinite(value)
             ):
                 raise ValueError("probability and timeout must be finite numbers")
@@ -74,7 +74,7 @@ class PromptPolicy:
             raise ValueError("max_requests must be a nonnegative integer")
         if type(self.max_text_bytes) is not int or self.max_text_bytes <= 0:
             raise ValueError("max_text_bytes must be a positive integer")
-        if not isinstance(self.qualified_operations, tuple) or any(
+        if type(self.qualified_operations) is not tuple or any(
             operation not in _OPERATIONS for operation in self.qualified_operations
         ):
             raise ValueError("qualified_operations must name supported operations")
@@ -209,6 +209,11 @@ class PromptJudging:
         finally:
             _ACTIVE.reset(token)
 
+    @property
+    def generation(self) -> int:
+        """Current pass generation, used to reject superseded source snapshots."""
+        return self._epoch
+
     def current(self) -> bool:
         active = _ACTIVE.get()
         return (
@@ -237,7 +242,8 @@ class PromptJudging:
         if rows is not None:
             rows.append(row)
         check = _SOURCE.get()
-        valid = lambda: self.current() and (check is None or check())
+        def valid() -> bool:
+            return self.current() and (check is None or check())
         if not valid():
             row.reason = "stale"
         elif policy.mode == "enforce" and operation not in policy.qualified_operations:
@@ -255,7 +261,7 @@ class PromptJudging:
             started = monotonic()
             try:
                 async with asyncio.timeout(policy.timeout_seconds) as deadline:
-                    verdict = await self.judge(request)
+                    verdict: object = await self.judge(request)
                 task = asyncio.current_task()
                 if task is not None and task.cancelling():
                     raise asyncio.CancelledError
@@ -263,7 +269,7 @@ class PromptJudging:
                     row.reason = "timeout"
                 elif not valid():
                     row.reason = "stale"
-                elif not isinstance(verdict, PromptVerdict):
+                elif type(verdict) is not PromptVerdict:
                     row.reason = "malformed"
                 else:
                     row.model_id = verdict.model_id
@@ -325,16 +331,17 @@ class PromptJudging:
         self._cache_policy = self.fingerprint
         if not isinstance(data, dict):
             return
+        data = cast(dict[str, Any], data)
         if data.get("schema") != 1 or data.get("policy") != self.fingerprint:
             return
-        entries = data.get("entries")
-        if not isinstance(entries, list) or len(entries) > 128:
+        entries: Any = data.get("entries")
+        if not isinstance(entries, list) or len(cast(list[Any], entries)) > 128:
             return
-        for entry in entries:
-            if not isinstance(entry, list) or len(entry) != 3:
+        for entry in cast(list[Any], entries):
+            if not isinstance(entry, list) or len(cast(list[Any], entry)) != 3:
                 self._cache.clear()
                 return
-            key, decision, probability = entry
+            key, decision, probability = cast(list[Any], entry)
             number = _cost(probability)
             if (
                 not isinstance(key, str)
@@ -353,7 +360,7 @@ def configured(owner: Any) -> PromptJudging | None:
     return getattr(getattr(owner, "user_turns", owner), "prompt_judging", None)
 
 
-def prompt_pass[**P, R](function: Callable[P, Awaitable[R]]) -> Callable[P, Awaitable[R]]:
+def prompt_pass[**P, R](function: Callable[P, Coroutine[Any, Any, R]]) -> Callable[P, Coroutine[Any, Any, R]]:
     """Share one bounded budget through nested calls and parallel requests in a pass."""
 
     @wraps(function)
@@ -367,7 +374,7 @@ def prompt_pass[**P, R](function: Callable[P, Awaitable[R]]) -> Callable[P, Awai
     return wrapped
 
 
-def prompt_operation[**P, R](function: Callable[P, Awaitable[R]]) -> Callable[P, Awaitable[R]]:
+def prompt_operation[**P, R](function: Callable[P, Coroutine[Any, Any, R]]) -> Callable[P, Coroutine[Any, Any, R]]:
     """Attach the final operation result to its own request observations, including failures."""
 
     @wraps(function)
@@ -401,7 +408,7 @@ def source_guard(owner: Any, messages: list[Message]) -> Callable[[], bool]:
     judging = configured(owner)
     if judging is None:
         return lambda: True
-    epoch, fingerprint = judging._epoch, judging.fingerprint
+    epoch, fingerprint = judging.generation, judging.fingerprint
 
     def stamp() -> tuple[Any, ...]:
         return tuple(
@@ -420,7 +427,7 @@ def source_guard(owner: Any, messages: list[Message]) -> Callable[[], bool]:
     return lambda: (
         portable
         and configured(owner) is judging
-        and judging._epoch == epoch
+        and judging.generation == epoch
         and judging.fingerprint == fingerprint
         and stamp() == original
     )
