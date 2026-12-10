@@ -483,14 +483,19 @@ def prompt_observations() -> Generator[list[PromptObservation]]:
     token = _ROWS.set(rows)
     try:
         yield rows
+    except BaseException as error:
+        for row in rows:
+            row.outcome = "cancelled" if isinstance(error, asyncio.CancelledError) else "failed"
+        raise
     finally:
         _ROWS.reset(token)
+        include_prompt_observations(tuple(rows))
 
 
 def include_prompt_observations(rows: tuple[PromptObservation, ...]) -> None:
     active = _ROWS.get()
     if active is not None:
-        active.extend(rows)
+        active.extend(row for row in rows if all(row is not existing for existing in active))
 
 
 def prompt_sources_current() -> bool:

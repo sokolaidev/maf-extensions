@@ -513,9 +513,7 @@ async def test_policy_change_while_waiting_to_apply_cannot_commit(operation, mon
         nonlocal reached
         if step is apply_if_current:
             reached = True
-            judging.policy = replace(
-                judging.policy, rubric=PromptRubric(version="changed-at-apply")
-            )
+            judging.policy = replace(judging.policy, rubric=PromptRubric(version="changed-at-apply"))
         return await original(step, *args, **kwargs)
 
     monkeypatch.setattr(module, "off_loop", delayed)
@@ -529,3 +527,28 @@ async def test_policy_change_while_waiting_to_apply_cannot_commit(operation, mon
     else:
         assert _sent(history) == before
     assert all(row.outcome != "accepted" for row in judging.observations)
+
+
+async def test_partial_background_refusal_reports_no_applied_edit():
+    strategy, work, history = await prepared()
+    strategy.user_turns.summary_options = {"max_tokens": 500}
+    strategy.record_request_input_tokens = 1200
+    calls = []
+
+    async def judge(request):
+        calls.append(request)
+        return PromptVerdict("allow" if len(calls) == 1 else "reject", 1, IDENTITY.model_id)
+
+    judging = controller(judge)
+    strategy.user_turns.prompt_judging = judging
+    before = _sent(history)
+    try:
+        await work.start(tool_reply())
+        await running(work)
+        assert len(calls) == 2
+        assert len(cast(Any, strategy.user_turns.client).requests) == 1
+        assert not await work.apply_ready(history)
+        assert _sent(history) == before
+        assert all(row.outcome in ("failed", "not_applied") for row in judging.observations)
+    finally:
+        await work.close()

@@ -101,9 +101,9 @@ from ._preserve import (
     superseding,
 )
 from ._prompt_judging import (
+    apply_if_current,
     PromptJudgmentRefused,
     PromptObservation,
-    apply_if_current,
     configured,
     current_prompt_attempt,
     include_prompt_observations,
@@ -6953,13 +6953,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 required,
             )
         applied, edit = await off_loop(
-            apply_if_current,
-            current,
-            self._accept_record,
-            messages,
-            groups,
-            record_text,
-            transcript,
+            apply_if_current, current, self._accept_record, messages, groups, record_text, transcript
         )
         if not applied:
             return "skipped"
@@ -7234,6 +7228,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     prompt=prompt, transcript=part, operation=operation, input_limit=input_limit
                 )
                 if answer is None:
+                    for row in rows:
+                        row.outcome = "not_applied"
+                    include_prompt_observations(tuple(rows))
                     return None
                 usable = answer.usable_text()
                 assert isinstance(usable, str)
@@ -7241,6 +7238,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 rows.extend(answer.prompt_rows)
                 incomplete |= answer.incomplete
         except (_ChainTimeSpent, SummaryRateLimited):
+            for row in rows:
+                row.outcome = "not_applied"
+            include_prompt_observations(tuple(rows))
             if key is not None and parts:
                 # A pass may pause one batch per concurrent request.
                 pending[key] = (tuple(parts), incomplete)
