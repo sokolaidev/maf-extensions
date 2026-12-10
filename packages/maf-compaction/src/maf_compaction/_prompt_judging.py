@@ -385,8 +385,9 @@ def background_prompt_host(host: Any, worker: Any) -> Generator[None]:
     judging = configured(worker)
     fingerprint = judging.fingerprint if judging is not None else None
     token = _HOST.set(
-        lambda: configured(host) is judging
-        and (judging is None or judging.fingerprint == fingerprint)
+        lambda: (
+            configured(host) is judging and (judging is None or judging.fingerprint == fingerprint)
+        )
     )
     try:
         yield
