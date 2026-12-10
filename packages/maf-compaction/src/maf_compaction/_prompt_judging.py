@@ -496,3 +496,12 @@ def include_prompt_observations(rows: tuple[PromptObservation, ...]) -> None:
 def prompt_sources_current() -> bool:
     check = _SOURCE.get()
     return check is None or check()
+
+
+def apply_if_current[**P, R](
+    current: Callable[[], bool], function: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs
+) -> tuple[bool, R | None]:
+    """Revalidate inside the synchronous mutation step, after executor admission."""
+    if not current():
+        return False, None
+    return True, function(*args, **kwargs)

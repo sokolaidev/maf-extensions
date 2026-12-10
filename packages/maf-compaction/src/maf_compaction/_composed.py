@@ -101,6 +101,7 @@ from ._preserve import (
     superseding,
 )
 from ._prompt_judging import (
+    apply_if_current,
     PromptJudgmentRefused,
     PromptObservation,
     configured,
@@ -6951,9 +6952,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 kept,
                 required,
             )
-        if not current():
+        applied, edit = await off_loop(
+            apply_if_current, current, self._accept_record, messages, groups, record_text, transcript
+        )
+        if not applied:
             return "skipped"
-        edit = await off_loop(self._accept_record, messages, groups, record_text, transcript)
         if merge and record_merge_observer.get() is not None:
             tracked = set(tracked_merge_values.get())
             kept_tracked = 0

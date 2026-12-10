@@ -494,3 +494,36 @@ async def test_options_retry_rejudges_changed_instructions_and_can_refuse():
     assert calls[0].instructions != calls[1].instructions
     assert calls[0].source == calls[1].source
     assert user.prompt_judging.observations[-1].action == "retain_source"
+
+
+@pytest.mark.parametrize("operation", OPERATIONS)
+async def test_policy_change_while_waiting_to_apply_cannot_commit(operation, monkeypatch):
+    import maf_compaction._composed as records_module
+    import maf_compaction._usersummary as users_module
+    from maf_compaction._prompt_judging import apply_if_current
+
+    strategy, user, history = await scenario(operation)
+    judging = controller(Judge())
+    user.prompt_judging = judging
+    module = records_module if operation in ("merge", "rewrite") else users_module
+    original = module.off_loop
+    reached = False
+
+    async def delayed(step, *args, **kwargs):
+        nonlocal reached
+        if step is apply_if_current:
+            reached = True
+            judging.policy = replace(judging.policy, rubric=PromptRubric(version="changed-at-apply"))
+        return await original(step, *args, **kwargs)
+
+    monkeypatch.setattr(module, "off_loop", delayed)
+    before = _sent(history)
+    _size(history)
+    sources = record_bodies(history, consolidatable_record_groups(history))
+    await run(strategy, history)
+    assert reached
+    if operation in ("merge", "rewrite"):
+        assert all(source in _sent_text(history) for source in sources)
+    else:
+        assert _sent(history) == before
+    assert all(row.outcome != "accepted" for row in judging.observations)

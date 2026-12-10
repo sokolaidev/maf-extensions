@@ -54,6 +54,7 @@ from ._media import MEDIA_TYPES, annotate_token_counts, media_identity
 from ._offload import off_loop
 from ._preserve import PRESERVE_REASON_KEY, any_preserved, set_preserved
 from ._prompt_judging import (
+    apply_if_current,
     PromptJudging,
     PromptJudgmentRefused,
     PromptOperation,
@@ -1214,15 +1215,18 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
             if remembered is None:
                 self._summary_failed()
             return restored
+        applied, _ = await off_loop(
+            apply_if_current, current, self._replace, messages, band, summary,
+            summary_id=summary_id,
+        )
+        if not applied:
+            return restored
         if remembered is None:
             self._summary_succeeded()
         if replayed:
             self._replayed += 1
         else:
             self._compactions += 1
-        if not current():
-            return restored
-        await off_loop(self._replace, messages, band, summary, summary_id=summary_id)
         self._replaced = len(band)
         return True
 
@@ -2037,11 +2041,12 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
             if fresh:
                 self._summary_failed(count_failure=False)
             return False
-        if fresh:
+        _, applied = await off_loop(
+            apply_if_current, current, self._apply_fold, messages, standing, remembered, replayed
+        )
+        if applied and fresh:
             self._summary_succeeded()
-        if not current():
-            return False
-        return await off_loop(self._apply_fold, messages, standing, remembered, replayed)
+        return bool(applied)
 
     @prompt_pass
     @prompt_operation
@@ -2089,12 +2094,13 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
             if fresh:
                 self._summary_failed(count_failure=False)
             return "rejected"
+        _, applied = await off_loop(
+            apply_if_current, current, self._apply_fold, messages, standing, remembered, replayed
+        )
+        if not applied:
+            return "skipped"
         if fresh:
             self._summary_succeeded()
-        if not current() or not await off_loop(
-            self._apply_fold, messages, standing, remembered, replayed
-        ):
-            return "skipped"
         self._kept_folds[remembered.summary_id] = remembered
         self._kept_fold_counts[remembered.summary_id] = len(standing)
         return "folded"
