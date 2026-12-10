@@ -23,6 +23,8 @@ in order (#3031):
 
 A superseded result is replaced with a short stand-in naming the superseding call. Call
 arguments stay intact unless the host permits omitting superseded content fields on replay.
+For tools opting into repeated results, earlier identical bodies point to the newest full
+copy and editable notices follow it when the included results change.
 Nothing at or before the last retained reasoning block is edited anew, since a signed
 reasoning block is bound to the prefix it was produced on; a replacement accepted before that
 reasoning existed is put back there from the strategy's accepted edits, whatever the current
@@ -53,6 +55,14 @@ from ._carryover import (
 from ._occurrences import function_result_candidates
 from ._offload import off_loop
 from ._preserve import _marked as _host_preserved  # pyright: ignore[reportPrivateUsage]
+from ._repeated_results import (
+    REPEAT_KEY,
+    RepeatCandidate,
+    is_repeat_key,
+    is_repeated_notice,
+    protected_repeat_targets,
+    repeated_edits,
+)
 from ._shed import durable_message_id
 from ._toolsummary import (  # pyright: ignore[reportPrivateUsage]
     _last_reasoning_index,  # pyright: ignore[reportPrivateUsage]
@@ -96,8 +106,8 @@ def is_superseded_stand_in(value: object) -> bool:
     Hosts can reject this value before executing a write. Text alone cannot establish
     whether the strategy edited a message.
     """
-    return isinstance(value, str) and any(
-        pattern.fullmatch(value) for pattern in _STAND_IN_PATTERNS
+    return isinstance(value, str) and (
+        is_repeated_notice(value) or any(pattern.fullmatch(value) for pattern in _STAND_IN_PATTERNS)
     )
 
 
@@ -120,6 +130,8 @@ class ResourceTool:
         whole: Whether the call reads or writes the whole resource or a slice of it.
         omit_content_args: Allow replay without these fields once their content is superseded.
             Enable only if the provider accepts the remaining historical arguments.
+        repeated_results: Allow identical plain-text results of this read-only tool to share a copy.
+        repeated_result_min_chars: Minimum size in characters for a full result to qualify.
     """
 
     name: str
@@ -128,6 +140,8 @@ class ResourceTool:
     content_args: tuple[str, ...] = ()
     whole: bool = True
     omit_content_args: bool = False
+    repeated_results: bool = False
+    repeated_result_min_chars: int = 2_000
 
     def __post_init__(self) -> None:
         """Normalise sequences to tuples and refuse a spec that could never act."""
@@ -136,8 +150,12 @@ class ResourceTool:
             object.__setattr__(self, attribute, tuple(str(name) for name in names))
         if not self.name:
             raise ValueError("ResourceTool.name must be non-empty.")
-        if not self.reads and not self.changes:
+        if not self.reads and not self.changes and not self.repeated_results:
             raise ValueError(f"ResourceTool {self.name!r} must read or change a resource.")
+        if self.repeated_results and self.changes:
+            raise ValueError("Repeated results require a read-only tool.")
+        if self.repeated_result_min_chars < 1:
+            raise ValueError("repeated_result_min_chars must be positive.")
         if self.content_args and not self.changes:
             raise ValueError(f"ResourceTool {self.name!r} has content_args but changes nothing.")
         if self.omit_content_args and set(self.content_args).intersection(
@@ -401,6 +419,8 @@ def _occurrence_of(key: str) -> str:
     occurrence = json.loads(key)[:-1]
     if occurrence and occurrence[0] == _EditHalf.OMITTED_ARGUMENTS:
         occurrence[0] = _EditHalf.ARGUMENTS
+    if occurrence and occurrence[0] == REPEAT_KEY:
+        occurrence[0] = _EditHalf.RESULT
     return json.dumps(occurrence)
 
 
@@ -524,6 +544,7 @@ class SupersededResourceCompactionStrategy:
         self._chars_reclaimed = 0
         self._copies_visited = 0
         self._accepted: dict[str, str] = {}
+        self._repeats_enabled = any(tool.repeated_results for tool in self.tools)
 
     @property
     def resource_results_shortened(self) -> int:
@@ -552,7 +573,12 @@ class SupersededResourceCompactionStrategy:
 
     def settings(self) -> dict[str, Any]:
         """The specs as plain values, for fingerprinting a configuration."""
-        return {"tools": [asdict(tool) for tool in self.tools]}
+        specs = [asdict(tool) for tool in self.tools]
+        for spec in specs:
+            if not spec["repeated_results"]:
+                # Preserve the configuration fingerprint of hosts using only resource identity.
+                del spec["repeated_results"], spec["repeated_result_min_chars"]
+        return {"tools": specs}
 
     async def __call__(self, messages: list[Message]) -> bool:
         """Replace what later calls superseded, in place, on a worker thread.
@@ -593,12 +619,31 @@ class SupersededResourceCompactionStrategy:
         """
         barrier = -1 if across_reasoning else _last_reasoning_index(messages)
         positions = {id(message): index for index, message in enumerate(messages)}
-        occurrences = self._occurrences(messages)
+        repeat_sources: list[RepeatCandidate] | None = None
+        if self.has_repeated_result_decisions and (
+            barrier >= 0 or any(_host_preserved(message) for message in messages)
+        ):
+            repeat_sources = []
+        occurrences = self._occurrences(messages, repeat_sources)
+        pinned: set[int] = (
+            protected_repeat_targets(
+                repeat_sources,
+                messages,
+                self._accepted,
+                barrier=barrier,
+                is_stand_in=is_superseded_stand_in,
+            )
+            if repeat_sources
+            else set()
+        )
         counts = Counter(key for _, key in occurrences)
         changed = False
         # An accepted edit is a decision already sent, so it is put back wherever its source
         # still stands, whatever the current plan says about the call that superseded it.
         for owner, key in occurrences:
+            if id(owner.content) in pinned:
+                self._accepted.pop(key, None)
+                continue
             recorded = self._accepted.get(key)
             if recorded is not None and counts[key] == 1 and not _host_preserved(owner.message):
                 legacy = not owner.is_result and json.loads(key)[0] == _EditHalf.ARGUMENTS
@@ -608,8 +653,9 @@ class SupersededResourceCompactionStrategy:
         # An accepted edit is final: editing its stand-in again would record a second step that
         # replay over the originals, blocked by later reasoning, could not take.
         edited = {_occurrence_of(key) for key in self._accepted}
-        for owner, superseded_by in self._plan(messages):
-            if positions[id(owner.message)] <= barrier:
+        repeats: list[RepeatCandidate] = []
+        for owner, superseded_by in self._plan(messages, repeats):
+            if positions[id(owner.message)] <= barrier or id(owner.content) in pinned:
                 continue
             key = _edit_key(owner)
             if key is not None and _occurrence_of(key) in edited:
@@ -626,7 +672,50 @@ class SupersededResourceCompactionStrategy:
                 self._change_hook_results += any(copy.changed_by_hook for copy in owner.copies)
             if key is not None and counts[key] == 1:
                 self._accepted[key] = superseded_by
+        if repeats:
+            changed = self._apply_repeats(messages, repeats, barrier, before_edit) or changed
         return changed
+
+    def _apply_repeats(
+        self,
+        messages: list[Message],
+        repeats: list[RepeatCandidate],
+        barrier: int,
+        before_edit: Callable[[Message], None] | None,
+        *,
+        repair_only: bool = False,
+    ) -> bool:
+        changed = False
+        for candidate, text in repeated_edits(
+            repeats,
+            messages,
+            self._accepted,
+            barrier=barrier,
+            is_stand_in=is_superseded_stand_in,
+            repair_only=repair_only,
+        ):
+            owner = _Owner(candidate.message, candidate.result, is_result=True)
+            self._write_result(owner, text, before_edit, current=candidate.result.result)
+            changed = True
+        return changed
+
+    def repair_repeated_results(
+        self,
+        messages: list[Message],
+        *,
+        across_reasoning: bool,
+        before_edit: Callable[[Message], None] | None = None,
+    ) -> bool:
+        """Refresh accepted notices after a later stage changed the included results."""
+        repeats: list[RepeatCandidate] = []
+        self._plan(messages, repeats, repair_only=True)
+        barrier = -1 if across_reasoning else _last_reasoning_index(messages)
+        return self._apply_repeats(messages, repeats, barrier, before_edit, repair_only=True)
+
+    @property
+    def has_repeated_result_decisions(self) -> bool:
+        """Whether a later compaction phase may need to repair a repeated-result notice."""
+        return self._repeats_enabled and any(is_repeat_key(key) for key in self._accepted)
 
     def _replace(
         self,
@@ -643,7 +732,9 @@ class SupersededResourceCompactionStrategy:
         )
         return self._replace_arguments(owner, legacy_text, before_edit)
 
-    def _occurrences(self, messages: list[Message]) -> list[tuple[_Owner, str]]:
+    def _occurrences(
+        self, messages: list[Message], repeat_sources: list[RepeatCandidate] | None = None
+    ) -> list[tuple[_Owner, str]]:
         """Every included result and tracked call's content arguments, with its edit key."""
         found: list[tuple[_Owner, str]] = []
         included = [message for message in messages if not _is_excluded(message)]
@@ -655,13 +746,35 @@ class SupersededResourceCompactionStrategy:
                 result = included[result_index].contents[result_slot]
                 calls_of[id(result)] = included[call_index].contents[call_slot]
         for message in included:
-            for content in message.contents:
+            for slot, content in enumerate(message.contents):
                 if content.type == "function_result":
                     call = calls_of.get(id(content))
-                    if call is None or (
-                        self.resources_read is None and (call.name or "") not in self._by_name
+                    if call is None:
+                        continue
+                    spec = self._by_name.get(call.name or "")
+                    if self.resources_read is None and (
+                        spec is None or (spec.repeated_results and not spec.reads)
                     ):
                         continue
+                    if (
+                        repeat_sources is not None
+                        and spec is not None
+                        and spec.repeated_results
+                        and not call.hosted
+                        and not call.informational_only
+                        and call.call_id
+                        and (parsed := _arguments(call)) is not None
+                    ):
+                        repeat_sources.append(
+                            RepeatCandidate(
+                                message,
+                                content,
+                                slot,
+                                spec.name,
+                                parsed[0],
+                                spec.repeated_result_min_chars,
+                            )
+                        )
                     owner = _Owner(message, content, is_result=True, call=call)
                 elif content.type == "function_call" and (
                     spec := self._by_name.get(content.name or "")
@@ -752,7 +865,9 @@ class SupersededResourceCompactionStrategy:
             change = _Access(reported_change, whole, True, complete, reported=True)
         return read, change
 
-    def _plan(self, messages: list[Message]) -> list[tuple[_Owner, str]]:
+    def _plan(
+        self, messages: list[Message], repeats: list[RepeatCandidate], *, repair_only: bool = False
+    ) -> list[tuple[_Owner, str]]:
         """Return each piece to replace with the call that superseded it, in message order."""
         included = [message for message in messages if not _is_excluded(message)]
         # Copies not yet superseded, per resource: a supersession visits only these, so each
@@ -777,6 +892,8 @@ class SupersededResourceCompactionStrategy:
             result = included[result_index].contents[result_slot]
             name = call.name or ""
             spec = self._by_name.get(name)
+            if repair_only and not (spec and spec.repeated_results):
+                continue
             if call.hosted or call.informational_only or not call.call_id:
                 continue
             if spec is None and self.resources_read is None and self.resources_changed is None:
@@ -790,7 +907,27 @@ class SupersededResourceCompactionStrategy:
             if stand_in and self.resources_read is not None:
                 # A stand-in for a reported slice cannot establish a whole read.
                 continue
-            read, change = self._access(name, spec, arguments, text, stand_in)
+            repeat_notice = bool(spec and spec.repeated_results and is_repeated_notice(text))
+            read, change = self._access(name, spec, arguments, text, stand_in or repeat_notice)
+            if (
+                spec
+                and spec.repeated_results
+                and not stand_in
+                and not change.keys
+                and (not spec.reads or self.succeeded is None or read.succeeded)
+            ):
+                repeats.append(
+                    RepeatCandidate(
+                        included[result_index],
+                        result,
+                        result_slot,
+                        name,
+                        arguments,
+                        spec.repeated_result_min_chars,
+                    )
+                )
+            if repair_only or repeat_notice:
+                continue
             if change.succeeded:
                 for key in change.keys:
                     self._retire(
@@ -899,6 +1036,19 @@ class SupersededResourceCompactionStrategy:
         synced = content.result == text and (not items or [i.text for i in items] == [text])
         if synced or len(text) >= len(current):
             return False
+        self._write_result(owner, text, before_edit, current=current)
+        return True
+
+    def _write_result(
+        self,
+        owner: _Owner,
+        text: str,
+        before_edit: Callable[[Message], None] | None,
+        *,
+        current: str,
+    ) -> None:
+        content = owner.content
+        items = content.items or []
         properties = dict(items[0].additional_properties or {}) if items else {}
         if before_edit is not None:
             before_edit(owner.message)
@@ -916,7 +1066,6 @@ class SupersededResourceCompactionStrategy:
         self._results_shortened += 1
         self._chars_reclaimed += len(current) - len(text)
         _drop_token_count(owner.message)
-        return True
 
     def _replace_arguments(
         self, owner: _Owner, legacy_text: str | None, before_edit: Callable[[Message], None] | None

@@ -1763,7 +1763,7 @@ class _ChainStart:
 
 
 _RESOURCES_LATCHED_KEY: Final[str] = "resources_latched"
-_RESOURCE_EDITS_KEY: Final[str] = "resource_edits"
+RESOURCE_EDITS_KEY: Final[str] = "resource_edits"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1804,7 +1804,7 @@ class ChainDecisions:
         if self.resources_latched:
             data[_RESOURCES_LATCHED_KEY] = True
         if self.resource_edits:
-            data[_RESOURCE_EDITS_KEY] = [list(edit) for edit in self.resource_edits]
+            data[RESOURCE_EDITS_KEY] = [list(edit) for edit in self.resource_edits]
         return data
 
     @classmethod
@@ -1828,8 +1828,7 @@ class ChainDecisions:
             RecordDecisions.from_dict(data["records"]),
             data.get(_RESOURCES_LATCHED_KEY, False) is True,
             tuple(
-                (str(key), str(by))
-                for key, by in cast(list[Any], data.get(_RESOURCE_EDITS_KEY, []))
+                (str(key), str(by)) for key, by in cast(list[Any], data.get(RESOURCE_EDITS_KEY, []))
             ),
         )
 
@@ -3981,6 +3980,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             with self._stage(PassStage.RECORDS):
                 shed_sources = await off_loop(steady.shed_sources, messages)
         trigger_tokens = int(self._budget * self.tool_results.trigger_fraction)
+        across_reasoning = entry_tokens > self._budget and self.overflow_policy == "shed"
         superseded = False
         if steady is None or self._superseded is not None:
             with self._stage(PassStage.SUPERSEDED):
@@ -4041,7 +4041,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 fitted = (
                     False
                     if known_fit and not chained
-                    else await off_loop(self._enforce_budget, messages)
+                    else await off_loop(
+                        self._fit_resource_notices,
+                        messages,
+                        later_edits=changed or replay.changed or compacted or chained,
+                        across_reasoning=across_reasoning,
+                    )
                 )
         finally:
             self._shed_groups.update(
@@ -4138,6 +4143,29 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             messages, entry_tokens=entry_tokens, prompt_tokens=prompt_tokens
         )
         return replay, prompt_tokens, holding
+
+    def _fit_resource_notices(
+        self, messages: list[Message], *, later_edits: bool, across_reasoning: bool
+    ) -> bool:
+        stage = self._superseded
+        if stage is None or not self._resources_latched or not stage.has_repeated_result_decisions:
+            return self._enforce_budget(messages)
+        handed = self._pass_handed
+        changed = False
+        while True:
+            if later_edits:
+                repaired = stage.repair_repeated_results(
+                    messages,
+                    across_reasoning=across_reasoning,
+                    before_edit=None if handed is None else handed.editing,
+                )
+                if handed is not None and repaired:
+                    handed.edited()
+                changed = changed or repaired
+            # Shedding can remove a notice's target. A repaired notice must still fit.
+            if not self._enforce_budget(messages):
+                return changed
+            changed = later_edits = True
 
     def _enforce_budget(self, messages: list[Message]) -> bool:
         """Shed unrecorded groups as a last resort, or refuse an oversized prompt."""

@@ -42,7 +42,7 @@ from maf_compaction import (
 )
 from maf_compaction._composed import ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
 from maf_compaction._record_replay import LINEAGE_KEY, RECORD_ANCHOR_EXCLUDE_REASON
-from maf_compaction._session import SNAPSHOT_VERSION, SNAPSHOT_VERSION_WITHOUT_WRITTEN_RECORDS
+from maf_compaction._session import SNAPSHOT_VERSION_WITHOUT_WRITTEN_RECORDS
 from maf_compaction._summarizer_records import (
     DEFAULT_SUMMARIZER_RECORD_PROMPT,
     RECORD_WRITER_KEY,
@@ -497,7 +497,7 @@ async def test_a_snapshot_holding_a_written_record_takes_the_newer_version() -> 
 
     await first.strategy(_history())
     snapshot = copy.deepcopy(first.to_dict())
-    assert snapshot["version"] == SNAPSHOT_VERSION > SNAPSHOT_VERSION_WITHOUT_WRITTEN_RECORDS
+    assert snapshot["version"] == 12
     assert snapshot["strategy"]["written_records"]
 
     second = stack(_Summarizer())

@@ -523,6 +523,8 @@ file_history = SupersededResourceCompactionStrategy(
 
 For your own tools, declare `ResourceTool` specifications and supply success or per-result resource callbacks. A failed write leaves the previous read usable. A partial edit can supersede an earlier read of the changed file, but two edits to different slices may both still matter. To run this stage first in the composition once its record trigger is crossed, pass `resource_tools`, `resource_succeeded` and `resources_read` to the composition.
 
+For a read-only tool that often returns the same text, pass `ResourceTool("load_skill", repeated_results=True)` in `resource_tools`. The stage keeps the newest full result and replaces earlier byte-identical copies from that tool with a notice naming its call ID. The default minimum is 2,000 characters, configurable per tool with `repeated_result_min_chars`. This works without resource arguments or a success hook. The composition applies the same trigger, reasoning-prefix protection and result-edit counters as it does for file reads.
+
 The file preset keeps write and edit arguments intact so replay satisfies the original tool schema. For a tool whose provider accepts historical calls without the declared `content_args`, set `omit_content_args=True` on its `ResourceTool` to drop those fields once superseded. When resuming older sessions, use `is_superseded_stand_in(content)` before executing a write to reject a copied compaction notice. Previously accepted edits replay exactly to preserve signed reasoning.
 
 ## Shortening labelled tool results

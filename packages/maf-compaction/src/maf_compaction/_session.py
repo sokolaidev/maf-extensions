@@ -38,6 +38,7 @@ from ._carryover import _is_transient  # pyright: ignore[reportPrivateUsage]
 from ._carryover import logger as _carryover_logger
 from ._composed import (
     PASS_MODE_PERSISTED,
+    RESOURCE_EDITS_KEY,
     VIEW_INPUT_DECISIONS,
     VIEW_INPUT_EARLIER,
     VIEW_INPUT_SETTINGS,
@@ -59,6 +60,7 @@ from ._persisted_view import (
     ViewPart,
     ViewWriteConflict,
 )
+from ._repeated_results import is_repeat_key
 from ._summarizer_records import WRITTEN_RECORDS_STATE
 from ._toolsummary import (
     DEFAULT_RECORD_TARGET_TOKENS,
@@ -74,10 +76,8 @@ from ._view_digest import layout_text_digest
 #: Sessions whose strategy may keep the list its last per-call pass left.
 DEFAULT_MAX_CARRIED_VIEWS: Final[int] = 16
 #: The newest snapshot schema a stack writes. A reader accepts this one and every one before it.
-SNAPSHOT_VERSION: Final[int] = 12
-#: The schema written for a state that holds no summarizer-written record, which is the same
-#: state it was before those existed: a release that cannot read them still reads every other
-#: session, and refuses the one whose records it would otherwise drop without a word.
+SNAPSHOT_VERSION: Final[int] = 13
+SNAPSHOT_VERSION_WITH_WRITTEN_RECORDS: Final[int] = 12
 SNAPSHOT_VERSION_WITHOUT_WRITTEN_RECORDS: Final[int] = 11
 
 #: Set while a provider compacts stored history, in its after phase.
@@ -122,10 +122,15 @@ class CompactionStack:
             )
             else self.strategy.decision_state().to_dict()
         )
+        resource_edits = strategy.get("decisions", {}).get(RESOURCE_EDITS_KEY, ())
+        if any(is_repeat_key(key) for key, _ in resource_edits):
+            version = SNAPSHOT_VERSION
+        elif WRITTEN_RECORDS_STATE in strategy:
+            version = SNAPSHOT_VERSION_WITH_WRITTEN_RECORDS
+        else:
+            version = SNAPSHOT_VERSION_WITHOUT_WRITTEN_RECORDS
         return {
-            "version": SNAPSHOT_VERSION
-            if WRITTEN_RECORDS_STATE in strategy
-            else SNAPSHOT_VERSION_WITHOUT_WRITTEN_RECORDS,
+            "version": version,
             "kind": "composed" if composed else "record",
             "strategy": strategy,
             "gate": self.gate.session_state(),
