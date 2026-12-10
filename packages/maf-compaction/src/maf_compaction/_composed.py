@@ -4970,17 +4970,21 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             or structural_counter(self.tokenizer) is not None
         ):
             return None
-        return prepare_stored_records(
+        summaries = self.user_turns.replay_summary_ids(carried.view)
+        stored = prepare_stored_records(
             messages,
             self._pass_handed,
             carried,
             self._record_order,
             self._shed_ids,
-            self.user_turns.replay_summary_ids(carried.view),
+            summaries,
             self.tool_results,
             self._round_policy(),
             self._budget,
         )
+        if stored is not None:
+            self.user_turns.accept_replayed_summary(messages, summaries[0])
+        return stored
 
     def _finish_stored_records(self, messages: list[Message], stored: StoredRecords) -> bool:
         """Merge only after the record and user phases have seen the unmerged records."""

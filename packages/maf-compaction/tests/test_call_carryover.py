@@ -73,6 +73,7 @@ from maf_compaction._anchored import AnchoredCompactionStrategy, _is_marker
 from maf_compaction._carryover import CarriedView, Handed, _positions, _removals_unfit, apply_view
 from maf_compaction._preserve import IN_LINKED_GROUP, MIXED_ATTRIBUTION
 from maf_compaction._request import RECALL_PROMPT_KEY
+from maf_compaction._summary_input import summary_input_tokens
 from maf_compaction._toolsummary import build_record_message
 
 pytestmark = pytest.mark.anyio
@@ -331,6 +332,8 @@ async def test_a_write_rechecks_the_settled_read_it_retires(
         "none",
         "resources",
         "save",
+        "wait",
+        "bounded",
         "record",
         "source",
         "preserved",
@@ -350,7 +353,24 @@ async def test_stored_round_replays_the_same_history_and_decisions(
         for compactor in (strategy, full):
             compactor._superseded = _on()._superseded
     host = _Rebuilding(transcript)
-    await _run(host, strategy)
+    if change == "bounded":
+        user = strategy.user_turns
+        limit = user.max_summary_input_tokens
+        for call in range(1, _CALLS + 1):
+            if strategy._record_order and not user._replacements:
+                user.max_summary_input_tokens = (
+                    summary_input_tokens(user.prompt, "", tokenizer=TOKENIZER) + 90
+                )
+            await _compact(strategy, host.hand())
+            host.answered(call)
+            if user._replacements:
+                user.max_summary_input_tokens = limit
+                strategy.user_trigger_fraction = 1.0
+        (replacement,) = user._replacements.values()
+        assert len(replacement.tail) > user.keep_tail_user_turns
+        strategy.user_trigger_fraction = full.user_trigger_fraction
+    else:
+        await _run(host, strategy)
     actual = host.hand()
     if change == "record":
         next(m for m in actual if m.message_id == "rec2_res").contents[0].result = "changed"
@@ -366,7 +386,16 @@ async def test_stored_round_replays_the_same_history_and_decisions(
     expected = copy.deepcopy(actual)
     if change == "trigger":
         strategy.tool_results.trigger_fraction = full.tool_results.trigger_fraction = 0.99
+    if change == "wait":
+        strategy._wait_since = 1
     full.restore_session_state(strategy.session_state())
+    phase: list[Counter[str]] = []
+    replay_counts = [compactor.user_summaries_replayed for compactor in (strategy, full)]
+    for compactor in (strategy, full):
+        counts: Counter[str] = Counter()
+        _counting(monkeypatch, compactor, "_holds_for_record", counts)
+        _counting(monkeypatch, compactor.user_turns, "compact_against", counts)
+        phase.append(counts)
     work: Counter[str] = Counter()
     _counting(monkeypatch, strategy, "_enter_pass", work)
     _counting(monkeypatch, strategy, "_replay_record_candidates", work)
@@ -377,11 +406,15 @@ async def test_stored_round_replays_the_same_history_and_decisions(
     assert [m.to_dict() for m in actual] == [m.to_dict() for m in expected]
     assert included_token_count(actual) == included_token_count(expected)
     assert strategy.session_state() == full.session_state()
+    assert phase[0] == phase[1]
     if change == "save":
         saved = strategy.take_saved_view()
         assert saved is not None and saved == full.take_saved_view()
-    if change in {"none", "save", "resources"}:
+    if change in {"none", "save", "resources", "wait", "bounded"}:
         assert not work
+        assert strategy.user_summaries_replayed - replay_counts[0] == (
+            full.user_summaries_replayed - replay_counts[1]
+        )
     else:
         assert work["_enter_pass"] == 1
 
