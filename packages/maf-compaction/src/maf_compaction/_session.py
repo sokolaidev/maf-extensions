@@ -64,8 +64,10 @@ from ._repeated_results import is_repeat_key
 from ._summarizer_records import WRITTEN_RECORDS_STATE
 from ._toolsummary import (
     DEFAULT_RECORD_TARGET_TOKENS,
+    DEFAULT_RESULT_TOKEN_CACHE_BYTES,
     RecallGate,
     RecordDecisions,
+    ResultTokenStore,
     ToolResultAnchoredSummarizationCompactionStrategy,
     ToolResultRecallMiddleware,
     _ResultTokenCache,  # pyright: ignore[reportPrivateUsage]
@@ -189,6 +191,9 @@ class SessionCompactionRegistry:
     the turn, for a host that rebuilds its history and hands the run's messages back in another
     form (#3075). The store must be trusted
     storage, as session state is: see :class:`CompactedViewStore`.
+
+    All stacks share this registry's ``result_token_cache_bytes`` budget and optional
+    trusted ``result_token_store``. Zero disables retention between passes in this registry.
     """
 
     def __init__(
@@ -198,6 +203,8 @@ class SessionCompactionRegistry:
         state_key: str = "maf_compaction",
         max_cached_sessions: int = 128,
         max_carried_views: int = DEFAULT_MAX_CARRIED_VIEWS,
+        result_token_cache_bytes: int = DEFAULT_RESULT_TOKEN_CACHE_BYTES,
+        result_token_store: ResultTokenStore | None = None,
         view_store: CompactedViewStore | None = None,
         view_agent: str = DEFAULT_VIEW_AGENT,
         stored_view_covers_run: bool = True,
@@ -216,7 +223,7 @@ class SessionCompactionRegistry:
         self.view_agent = view_agent
         self.stored_view_covers_run = stored_view_covers_run
         # Fresh stacks restoring a view can reuse the values while this registry lives.
-        self._result_tokens = _ResultTokenCache()
+        self._result_tokens = _ResultTokenCache(result_token_cache_bytes, result_token_store)
         # What this process knows of each session's stored view; dropped with the session.
         self._views: dict[str, _ViewState] = {}
         # Per session, how many sources the running turn's first pass was handed: what the
