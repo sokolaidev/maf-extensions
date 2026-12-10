@@ -23,10 +23,17 @@ class LossyMerge:
     #: The reasoning-prefix guard the batch was judged eligible under; None for an answer
     #: stored before it was recorded. Only False changes matching: it lifts the guard again.
     guarded: bool | None = None
+    prompt_policy: str | None = None
+
+    def snapshot(self) -> dict[str, Any]:
+        state = asdict(self)
+        if self.prompt_policy is None:
+            del state["prompt_policy"]
+        return state
 
     @property
     def size(self) -> int:
-        return len(json.dumps(asdict(self)).encode("utf-8"))
+        return len(json.dumps(self.snapshot()).encode("utf-8"))
 
 
 class MergeCoverage:
@@ -100,7 +107,7 @@ class MergeCoverage:
         return {
             "policy": [self.start, self.floor, self.step, self.prompt],
             "current": self.current,
-            "answers": [asdict(answer) for answer in self.answers],
+            "answers": [answer.snapshot() for answer in self.answers],
         }
 
     def restore(self, state: dict[str, Any]) -> None:
@@ -133,6 +140,14 @@ class MergeCoverage:
                 and type(answer.kept) is int
                 and 0 <= answer.kept <= answer.total
                 and (answer.guarded is None or type(answer.guarded) is bool)
+                and (
+                    answer.prompt_policy is None
+                    or (
+                        isinstance(entry["prompt_policy"], str)
+                        and len(answer.prompt_policy) == 64
+                        and all(char in "0123456789abcdef" for char in answer.prompt_policy)
+                    )
+                )
             ):
                 self.remember(replace(answer, text=copy(answer.text)))
 

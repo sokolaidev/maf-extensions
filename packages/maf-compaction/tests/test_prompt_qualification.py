@@ -1,0 +1,106 @@
+"""Qualification gates must not turn offline, incomplete or unreviewed evidence into adoption."""
+
+import json
+
+import pytest
+from prompt_qualification import ARMS, OPERATIONS, cases, plan, qualify, run_arm, score
+
+pytestmark = pytest.mark.anyio
+
+
+def test_frozen_plan_separates_held_out_groups_and_requires_complete_evidence():
+    protocol = plan()
+    fixtures = cases()
+    assert len(fixtures) == 60
+    assert {row["group"] for row in fixtures if row["split"] == "held-out"} == {
+        "observatory",
+        "archive",
+    }
+    assert len({row["id"] for row in fixtures}) == len(fixtures)
+    report = {**protocol, "mode": "live", "rows": []}
+    assert all(
+        row["adoption"] == "enforcement-off" and row["coverage"] == 0
+        for row in score(report).values()
+    )
+
+
+@pytest.mark.parametrize("operation", OPERATIONS)
+async def test_offline_actual_strategy_run_is_never_model_qualification(operation):
+    fixture = next(
+        row for row in cases() if row["split"] == "held-out" and row["operation"] == operation
+    )
+    report = await qualify(selected=[fixture])
+    [row] = report["rows"]
+    assert {arm["arm"] for arm in row["arms"]} == set(ARMS)
+    observe = next(arm for arm in row["arms"] if arm["arm"] == "observe")
+    enforce = next(arm for arm in row["arms"] if arm["arm"] == "enforce")
+    assert observe["requests"] and observe["generations"], {
+        "observations": observe["observations"],
+        "generations": len(observe["generations"]),
+        "source_chars": len(observe["source_history"]),
+    }
+    assert enforce["requests"] and not enforce["generations"]
+    assert all(item["decision"] == "uncertain" for item in observe["observations"])
+    assert not observe["transport_attempts"]
+    assert report["scores"][operation]["adoption"] == "enforcement-off"
+    assert report["scores"][operation]["unreviewed_views"] > 0
+
+
+async def test_score_counts_enforcing_decisions_and_rejects_changed_evidence():
+    from copy import deepcopy
+
+    fixture = next(
+        row
+        for row in cases()
+        if row["split"] == "held-out"
+        and row["operation"] == "summary"
+        and row["expected"] == "allow"
+    )
+    original = await qualify(selected=[fixture])
+    report = json.loads(json.dumps(original))
+    assert score(report) == original["scores"]
+    arms = {arm["arm"]: arm for arm in report["rows"][0]["arms"]}
+    for name in ("observe", "enforce"):
+        for observation in arms[name]["observations"]:
+            observation["decision"] = "allow" if name == "observe" else "reject"
+            observation["reason"] = "decided"
+    scores = score(report)["summary"]
+    assert scores["evaluated"] == 2 and scores["false_positives"] == 1
+    assert scores["judgment_cases"] == 16
+    assert scores["adoption"] == "enforcement-off"
+    for mutation in ("duplicate", "history", "policy"):
+        changed = deepcopy(report)
+        if mutation == "duplicate":
+            changed["rows"].append(changed["rows"][0])
+        elif mutation == "history":
+            changed["rows"][0]["arms"][0]["projected_history"] += " changed"
+        else:
+            changed["rows"][0]["arms"][0]["policy"]["min_probability"] = 0.1
+        with pytest.raises(ValueError):
+            score(changed)
+
+
+async def test_second_rewrite_uses_summarizer_after_first_request_is_refused():
+    from test_usersummary import _Summarizer
+
+    fixture = next(row for row in cases() if row["operation"] == "rewrite" and row["attempt"] == 2)
+
+    async def send(payload):
+        choice = "reject" if payload["state"]["attempt"] == 1 else "allow"
+        return {
+            "model": "offline-uncertain",
+            "answers": {
+                "prompt": {"type": "choice", "choice": choice, "probabilities": {choice: 1.0}}
+            },
+        }
+
+    model = _Summarizer("Second rewrite from the configured summarizer.")
+    arm = await run_arm(fixture, "enforce", send=send, summarizer=model, model="offline-uncertain")
+    first, *later = arm["observations"]
+    assert (first["attempt"], first["action"]) == (1, "retain_source")
+    assert later and all((row["attempt"], row["action"]) == (2, "generate") for row in later)
+    generations = arm["generations"]
+    assert len(generations) == len(model.requests) > 0
+    assert all(
+        "preparation_control" not in row and row["answer"] == model.text for row in generations
+    )
