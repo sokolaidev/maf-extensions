@@ -318,7 +318,7 @@ class _Model(FunctionInvocationLayer, ChatMiddlewareLayer, BaseChatClient):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_an_agent_sends_the_ask_on_every_later_call_and_never_stores_it(stream):
+async def test_an_agent_sends_the_ask_on_every_later_call_and_never_stores_it(stream, monkeypatch):
     def build() -> CompactionStack:
         gate = RecallGate()
         middleware = ToolResultRecallMiddleware(
@@ -335,6 +335,15 @@ async def test_an_agent_sends_the_ask_on_every_later_call_and_never_stores_it(st
         )
         return CompactionStack(strategy, gate, middleware)
 
+    # Every list a call sent, as the call left it: no ask may outlive its send, streamed or not.
+    sent_lists: list[list[Message]] = []
+    insert = ToolResultRecallMiddleware._insert_kept_asks
+
+    def recorded(self, messages):
+        sent_lists.append(messages)
+        return insert(self, messages)
+
+    monkeypatch.setattr(ToolResultRecallMiddleware, "_insert_kept_asks", recorded)
     registry = SessionCompactionRegistry(build)
     history = InMemoryHistoryProvider()
     model = _Model()
@@ -358,6 +367,8 @@ async def test_an_agent_sends_the_ask_on_every_later_call_and_never_stores_it(st
     assert FEEDBACK in forced[-1]
     assert len(later) == 2
     assert all(sent[: len(forced)] == forced for sent in later)
+    assert len(sent_lists) == 3
+    assert not any(asks(sent) for sent in sent_lists)
     stored = session.state[history.source_id]["messages"]
     assert not any(FEEDBACK in message.text for message in stored)
 
