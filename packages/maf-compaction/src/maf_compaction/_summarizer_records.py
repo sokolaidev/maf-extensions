@@ -19,6 +19,7 @@ from typing import Any, Final, Literal
 from agent_framework import Message
 from agent_framework._compaction import group_messages
 
+from ._record_replay import window_message_key
 from ._toolsummary import (
     RECALL_VALUES_DESCRIPTION,
     RECORD_TOOLS_KEY,
@@ -164,6 +165,49 @@ def _entry(messages: list[Message], group: dict[str, Any], number: int) -> str:
 def tool_transcript(messages: list[Message], groups: list[dict[str, Any]]) -> str:
     """Return ``groups`` as the summarizer is sent them: each call, numbered, then its results."""
     return "\n\n".join(_entry(messages, group, number) for number, group in enumerate(groups, 1))
+
+
+@dataclass(frozen=True)
+class PreparedWrite:
+    """A speculative answer bound to the ordered calls and the input the summarizer saw."""
+
+    calls: tuple[str, ...]
+    members: tuple[str, ...]
+    text: str
+    incomplete: bool
+
+    @classmethod
+    def capture(
+        cls, messages: list[Message], batch: list[dict[str, Any]], text: str, incomplete: bool
+    ) -> PreparedWrite:
+        """Bind the answer before acceptance changes the batch's message positions."""
+        calls = tuple(str(tool_group_key(messages, group)) for group in batch)
+        return cls(calls, cls.source_members(messages, batch), text, incomplete)
+
+    @staticmethod
+    def source_members(messages: list[Message], groups: list[dict[str, Any]]) -> tuple[str, ...]:
+        """Fingerprint the full calls and results, including arguments shortened in the request."""
+        return tuple(
+            window_message_key(message)
+            for group in groups
+            for message in messages[group["start_index"] : group["end_index"] + 1]
+        )
+
+    def matching_batch(
+        self, messages: list[Message], eligible: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Locate every source in its original order, still unique and eligible."""
+        unique = unique_tool_groups(messages)
+        wanted = set(self.calls)
+        matched = {
+            key: group
+            for group in eligible
+            if (key := tool_group_key(messages, group)) in wanted and key in unique
+        }
+        if tuple(matched) != self.calls:
+            return []
+        batch = list(matched.values())
+        return batch if self.source_members(messages, batch) == self.members else []
 
 
 @dataclass

@@ -261,7 +261,7 @@ When the composed prompt still exceeds its sending budget, the strategy first re
 | `"shed"` (default) | Remove whole eligible groups, warn with the lost message IDs, and leave a note in the prompt. |
 | `"raise"` | Keep the uncovered results and raise `CompactionBudgetExceeded` before sending. |
 
-A model that never answers the recall request leaves nothing for that policy to keep. Once `recall_disabled` is true and the prompt exceeds its budget under `"shed"`, the composed strategy sends the oldest unrecorded tool groups to the summarizer and inserts the answer as a record. Tool groups whose values the record quotes are dropped behind it; the rest stay for the overflow policy. The record is marked `additional_properties["maf_compaction_record_writer"] == "summarizer"`, persists with session state, and is merged and rewritten like a record the model wrote. Each batch is one summarizer request within `chain_seconds`. Pass `summarizer_records=False` to keep the earlier behaviour.
+A model that never answers the recall request leaves nothing for that policy to keep. Once `recall_disabled` is true under `"shed"`, the composed strategy can send unrecorded tool groups between the fallback's head and tail to the summarizer, oldest first. With `make_session_record_merge_middleware`, the worker starts writing records during tools once the prompt exceeds the record trigger. The next pass checks that the original calls and results still match and accepts records that cover eligible groups in fewer tokens. An over-budget pass asks for any records it still needs. The record is marked `additional_properties["maf_compaction_record_writer"] == "summarizer"`, persists with session state, and is merged and rewritten like a record the model wrote. Each batch is one summarizer request within `chain_seconds`. Pass `summarizer_records=False` to turn off summarizer-written records.
 
 Merge coverage applies to each merge's immediate sources. It counts distinctive values, so successive merges can compound losses. The default `merge_coverage_floor` holds the acceptance threshold fixed. Opting into a lower floor allows the composition to reconsider refused answers when records still exceed their share. `current_merge_coverage_share` and `record_values_omitted` show the trade-off on this strategy instance. Retained answers can contain source text and need the same storage controls as session history.
 
@@ -470,7 +470,7 @@ middleware = [
 ]
 ```
 
-The background worker prepares candidate answers. A foreground pass accepts an answer only while its source records still match. A successful turn can leave admitted work on a cached stack for the next turn. Cancellation, early stream closure, eviction, and `registry.release(session_id)` discard outstanding work. Use an explicit session and close streams when a consumer stops early.
+The background worker prepares merges of existing records and can write new records once recall has stopped. A foreground pass accepts an answer only while its sources still match. A successful turn can leave admitted work on a cached stack for the next turn. Cancellation, early stream closure, eviction, and `registry.release(session_id)` discard outstanding work. Use an explicit session and close streams when a consumer stops early.
 
 ## Provider support for forced recall
 

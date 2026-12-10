@@ -74,6 +74,7 @@ from ._background_records import (
     earlier_turn_records,
     has_records,
     member_key,
+    write_snapshot,
 )
 from ._carryover import CarriedView, Handed, Resumed
 from ._carryover import logger as _carryover_logger
@@ -167,6 +168,7 @@ from ._summarizer_records import (
     RECORD_WRITE,
     UNWRITTEN_GROUPS_STATE,
     WRITTEN_RECORDS_STATE,
+    PreparedWrite,
     SummarizerRecord,
     passed_over_key,
     tool_group_key,
@@ -983,7 +985,7 @@ class _RecordMergeWork:
         self._history: list[Message] | None = None
         self._budget = 0
         self._generation = 0
-        self._ready: list[_PreparedMerge] = []
+        self._ready: list[_PreparedMerge | PreparedWrite] = []
         self._task: asyncio.Task[None] | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         self._worker: ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy | None = None
@@ -1081,17 +1083,28 @@ class _RecordMergeWork:
         strategy = self.strategy
         budget = self._budget
 
-        def snapshot() -> tuple[BackgroundRecords, bool]:
-            if not has_records(history) and not has_records(response):
-                return BackgroundRecords([], {}, 0, {}), _reasoning_prefix_guard_on()
+        def snapshot() -> tuple[BackgroundRecords, list[Message] | None, bool]:
+            merges = has_records(history) or has_records(response)
+            writes = strategy._can_write_records()  # pyright: ignore[reportPrivateUsage]
+            records = BackgroundRecords([], {}, 0, {})
+            if not merges and not writes:
+                return records, None, _reasoning_prefix_guard_on()
             messages = counted_history(history, response, strategy.tokenizer)
-            with _yielding_when(
-                over_budget=included_token_count(messages) > budget, policy=strategy.overflow_policy
-            ):
-                return BackgroundRecords.capture(messages), _reasoning_prefix_guard_on()
+            tokens = included_token_count(messages)
+            with _yielding_when(over_budget=tokens > budget, policy=strategy.overflow_policy):
+                if merges:
+                    records = BackgroundRecords.capture(messages)
+                write_history = (
+                    write_snapshot(messages)
+                    if writes and tokens > int(budget * strategy.tool_results.trigger_fraction)
+                    else None
+                )
+                return records, write_history, _reasoning_prefix_guard_on()
 
         try:
-            records, captured_guarded = await off_loop(self._in_run_context, snapshot)
+            records, write_history, captured_guarded = await off_loop(
+                self._in_run_context, snapshot
+            )
         except Exception as error:
             self.defer_merges = False
             self._in_run_context(strategy._merge_event, "worker_failed", phase="background")  # pyright: ignore[reportPrivateUsage]
@@ -1132,6 +1145,10 @@ class _RecordMergeWork:
                         "answer_prepared", records=count, batch=_digest(f"{sources}:{answer.text}")
                     )
 
+        def written(item: PreparedWrite) -> None:
+            if generation == self._generation:
+                self._ready.append(item)
+
         worker = self.strategy._record_worker(  # pyright: ignore[reportPrivateUsage]
             budget,
             partial(self._in_run_context, ready),
@@ -1142,7 +1159,9 @@ class _RecordMergeWork:
         self._worker_captured_guarded = captured_guarded
         self._worker_steps = threading.Lock()
         self._task = asyncio.create_task(
-            self._run_worker(strategy, worker, records.messages, self._worker_steps),
+            self._run_worker(
+                strategy, worker, records.messages, self._worker_steps, write_history, written
+            ),
             context=self._run_context.copy(),
         )
         self._tasks.add(self._task)
@@ -1154,11 +1173,13 @@ class _RecordMergeWork:
         worker: ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
         messages: list[Message],
         steps: threading.Lock,
+        write_history: list[Message] | None,
+        written: Callable[[PreparedWrite], None],
     ) -> None:
         try:
             with steps_locked(steps), background_prompt_host(host, worker):
                 if prompt_host_current():
-                    await worker._prepare_record_merges(messages)  # pyright: ignore[reportPrivateUsage]
+                    await worker._prepare_record_merges(messages, write_history, written)  # pyright: ignore[reportPrivateUsage]
         finally:
             worker._log_merge_events("Compaction background worker finished")  # pyright: ignore[reportPrivateUsage]
             worker._background_records = None  # pyright: ignore[reportPrivateUsage]
@@ -1924,7 +1945,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             would take over ``max_summary_input_tokens``.
         summarizer_records: Have the summarizer write the record once the bound recall
             middleware has stopped asking the model for one, under ``overflow_policy="shed"``
-            on a prompt over its budget: see :meth:`_write_records`. Default on, since the
+            during tools above the record trigger or on an over-budget pass. Default on, since the
             alternative is the shed removing those tool groups with nothing in their place.
         merge_answer_cache_bytes: Maximum serialized UTF-8 bytes of refused merge answers,
             default 1 MiB. Oldest answers are evicted first; zero disables retention.
@@ -2262,6 +2283,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             "_searched",
             "_record_input_fits",
             "_pending_merges",
+            "_unwritten_groups",
         )
         # Every container it can write is its own, so its steps and the foreground's run on
         # worker threads side by side (_offload).
@@ -2272,6 +2294,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             "rewrite": {},
         }
         worker.tool_results = _worker_copy(self.tool_results)
+        worker.tool_results._observe_record_values = None  # pyright: ignore[reportPrivateUsage]
         worker.tool_results.fallback = _worker_copy(self.tool_results.fallback)
         worker.user_turns = _worker_copy(self.user_turns)
         worker.user_turns.summary_options = deepcopy(self.user_turns.summary_options)
@@ -2374,11 +2397,22 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 logger.warning("Record merge observer failed (%s).", type(error).__name__)
 
     @prompt_pass
-    async def _prepare_record_merges(self, messages: list[Message]) -> None:
+    async def _prepare_record_merges(
+        self,
+        messages: list[Message],
+        write_history: list[Message] | None,
+        written: Callable[[PreparedWrite], None],
+    ) -> None:
         self._completed_merge_sweep = None
         deadline = None if self.chain_seconds is None else monotonic() + self.chain_seconds
         token = self._chain_deadline.set(deadline)
         try:
+            if write_history is not None:
+                with _yielding_when(
+                    over_budget=await off_loop(included_token_count, write_history) > self._budget,
+                    policy=self.overflow_policy,
+                ):
+                    await self._write_records(write_history, None, ready=written)
             await off_loop(self._annotate_messages, messages)
             start = _ChainStart.take(messages) if await off_loop(self._over, messages) else None
             if start is None and self.record_budget_share is None:
@@ -2438,10 +2472,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         )
 
     async def _apply_record_answers(
-        self, messages: list[Message], prepared: list[_PreparedMerge]
+        self, messages: list[Message], prepared: Sequence[_PreparedMerge | PreparedWrite]
     ) -> bool:
         changed = False
         for item in prepared:
+            if isinstance(item, PreparedWrite):
+                changed = await off_loop(self._apply_prepared_write, messages, item) or changed
+                continue
             if item.prompt != self.merge_prompt:
                 self._discard_ready_answer(item, "prompt_changed")
                 continue
@@ -4489,7 +4526,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         return batch
 
     def _accept_written_record(
-        self, messages: list[Message], batch: list[dict[str, Any]], text: str, *, incomplete: bool
+        self,
+        messages: list[Message],
+        batch: list[dict[str, Any]],
+        text: str,
+        *,
+        incomplete: bool,
+        remember_refusal: bool = True,
     ) -> tuple[int, int]:
         """Judge a summarizer's record against its batch and put it in place, off the loop.
 
@@ -4513,7 +4556,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         passed = {span(group): str(passed_over_key(messages, group)) for group in batch}
 
         def refused() -> tuple[int, int]:
-            self._unwritten_groups.update(passed.values())
+            if remember_refusal:
+                self._unwritten_groups.update(passed.values())
             return 0, 0
 
         covered = self.tool_results.groups_covered_by(messages, batch, text) if text else []
@@ -4552,7 +4596,31 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self.tool_results.insert_record(messages, anchor, message)
         return len(covered), saved
 
-    async def _write_records(self, messages: list[Message], start: _ChainStart) -> bool:
+    def _can_write_records(self) -> bool:
+        return (
+            self._summarizer_records
+            and self.overflow_policy == "shed"
+            and self.tool_results.recall_stopped
+        )
+
+    def _apply_prepared_write(self, messages: list[Message], item: PreparedWrite) -> bool:
+        if not self._can_write_records():
+            return False
+        batch = item.matching_batch(messages, self.tool_results.unrecorded_groups(messages))
+        if not batch:
+            return False
+        covered, _ = self._accept_written_record(
+            messages, batch, item.text, incomplete=item.incomplete, remember_refusal=False
+        )
+        return covered > 0
+
+    async def _write_records(
+        self,
+        messages: list[Message],
+        start: _ChainStart | None,
+        *,
+        ready: Callable[[PreparedWrite], None] | None = None,
+    ) -> bool:
         """Have the summarizer write the record the model never will, before the shed runs.
 
         **When.** Under the ``"shed"`` policy, once the bound recall middleware has stopped
@@ -4560,6 +4628,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         prompted ask went unanswered, or its forced calls failed. No record is coming then, the
         chain has none to merge, and the shed that closes the pass removes whole tool groups
         with nothing standing in for them, on every pass over the budget.
+
+        A worker with no chain target prepares eligible batches on its snapshot until the
+        deadline. Only the foreground accepts a prepared answer into session history.
 
         **What.** The oldest tool groups that shed would take, as many as one request holds
         (:meth:`_record_request_limit`), sent with the guidance the recall tool gives the model.
@@ -4574,14 +4645,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         Returns:
             True if a record was written.
         """
-        if (
-            not self._summarizer_records
-            or self.overflow_policy != "shed"
-            or not self.tool_results.recall_stopped
-        ):
+        if not self._can_write_records():
             return False
         changed = False
-        while self._short_of_target(messages, start):
+        while start is None or self._short_of_target(messages, start):
             batch = await off_loop(self._unrecorded_batch, messages)
             if not batch:
                 break
@@ -4600,6 +4667,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 break
             text = answer.usable_text()
             assert isinstance(text, str)
+            prepared = (
+                await off_loop(
+                    PreparedWrite.capture, messages, batch, text.strip(), answer.incomplete
+                )
+                if ready is not None
+                else None
+            )
             covered, saved = await off_loop(
                 self._accept_written_record,
                 messages,
@@ -4615,9 +4689,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 )
                 continue
             changed = True
+            if ready is not None and prepared is not None:
+                ready(prepared)
             logger.info(
-                "Compaction wrote a record with its summarizer, recall having stopped: "
+                "Compaction %s a record with its summarizer, recall having stopped: "
                 "groups=%d covered=%d saved_tokens=%d.",
+                "prepared" if ready is not None else "wrote",
                 len(batch),
                 covered,
                 saved,

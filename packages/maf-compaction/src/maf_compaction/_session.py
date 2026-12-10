@@ -1090,7 +1090,7 @@ class _RecordMergeChatMiddleware(ChatMiddleware):
 
 
 def make_session_record_merge_middleware(registry: SessionCompactionRegistry) -> MiddlewareBundle:
-    """Prepare record merges during tools and retain late answers on the cached session.
+    """Prepare record writes and merges during tools and retain late answers on the cached session.
 
     Install on the agent alongside session compaction and recall middleware. The bundle
     requires explicit sessions and must not be installed on a chat client alone.
