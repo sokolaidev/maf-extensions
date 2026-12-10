@@ -4445,6 +4445,8 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             sent_messages = context.messages
             try:
                 await call_next()
+                if not forced_this_call:
+                    clean_when_streamed(sent_messages)
                 if forced_this_call:
                     if isinstance(context.result, ResponseStream):
                         context.result, _ = await _buffer_recall_stream(
@@ -4476,6 +4478,17 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             else:
                 context.messages = cleaned
 
+        def clean_when_streamed(sent_messages: Sequence[Message]) -> None:
+            """Clean again once a stream ends, for a client that compacts while it streams."""
+            if not isinstance(context.result, ResponseStream):
+                return
+
+            def clean() -> None:
+                if kept_sent:
+                    clean_sent(sent_messages)
+
+            context.result.with_cleanup_hook(clean)
+
         async def resend() -> None:
             """Send the request as it was handed, after a forced attempt was discarded."""
             nonlocal kept_sent
@@ -4483,6 +4496,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             sent_messages = context.messages
             try:
                 await call_next()
+                clean_when_streamed(sent_messages)
             finally:
                 if kept_sent:
                     clean_sent(sent_messages)

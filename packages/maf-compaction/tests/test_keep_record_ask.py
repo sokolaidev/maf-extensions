@@ -517,3 +517,85 @@ async def test_restore_refuses_a_malformed_reply_lead(lead):
         {**middleware.session_state(), "kept_asks": [["call:record", FEEDBACK, lead]]}
     )
     assert middleware.session_state()["kept_asks"] == []
+
+
+async def lazy_call(middleware, messages, options, reply, lists):
+    """A client that compacts only while its stream is consumed, after the middleware returned."""
+    context = ChatContext(None, messages, options, stream=True)
+
+    async def send():
+        compact = context.kwargs["compaction_strategy"]
+        prepared = list(context.messages)
+        lists.append(prepared)
+
+        async def updates():
+            await compact(prepared)
+            lists.append(list(prepared))
+            yield ChatResponseUpdate(role="assistant", contents=list(reply.contents))
+
+        context.result = ResponseStream(
+            updates(), finalizer=lambda _: ChatResponse(messages=[reply])
+        )
+
+    await middleware.process(context, send)
+    assert isinstance(context.result, ResponseStream)
+    await context.result.get_final_response()
+    return context
+
+
+@pytest.mark.parametrize("path", ["ordinary", "resend"])
+async def test_a_client_that_compacts_while_streaming_is_left_no_ask(path):
+    rejecting = False
+
+    def check(update):
+        if rejecting:
+            raise ForcedRecordRejected("not this one")
+
+    middleware, gate = recall(keep_record_ask=True, forced_call_check=check)
+    options = {"tools": [make_recall_tool(gate)]}
+    middleware._force_next = True
+    middleware._feedback = FEEDBACK
+    await call(middleware, history(), options, Message("assistant", [record_call()]))
+    following = [*answered(history()), Message("user", ["More."])]
+    if path == "resend":
+        rejecting = True
+        middleware._force_next = True
+        # The discarded forced attempt is buffered eagerly; only the resend streams lazily.
+        lists: list[list[Message]] = []
+        context = ChatContext(None, following, options, stream=True)
+        attempts = 0
+
+        async def send():
+            nonlocal attempts
+            attempts += 1
+            compact = context.kwargs["compaction_strategy"]
+            prepared = list(context.messages)
+            reply = Message("assistant", [record_call("again")] if attempts == 1 else ["A."])
+            if attempts == 1:
+                await compact(prepared)
+            else:
+                lists.append(prepared)
+
+            async def updates():
+                if attempts > 1:
+                    await compact(prepared)
+                    lists.append(list(prepared))
+                yield ChatResponseUpdate(role="assistant", contents=list(reply.contents))
+
+            context.result = ResponseStream(
+                updates(), finalizer=lambda _: ChatResponse(messages=[reply])
+            )
+
+        await middleware.process(context, send)
+        assert isinstance(context.result, ResponseStream)
+        await context.result.get_final_response()
+        assert attempts == 2
+    else:
+        lists = []
+        context = await lazy_call(
+            middleware, following, options, Message("assistant", ["A."]), lists
+        )
+    sent_list, snapshot = lists
+    assert asks(snapshot) == [FEEDBACK]
+    assert not asks(sent_list)
+    assert not asks(context.messages)
