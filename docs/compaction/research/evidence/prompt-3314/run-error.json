@@ -1,0 +1,42 @@
+{
+  "error_type": "RuntimeError",
+  "completed_transport_attempts": 0,
+  "location": [
+    {
+      "file": "run_prompt_live_3314.py",
+      "line": 211,
+      "function": "<module>"
+    },
+    {
+      "file": "runners.py",
+      "line": 204,
+      "function": "run"
+    },
+    {
+      "file": "runners.py",
+      "line": 127,
+      "function": "run"
+    },
+    {
+      "file": "base_events.py",
+      "line": 719,
+      "function": "run_until_complete"
+    },
+    {
+      "file": "tasks.py",
+      "line": 488,
+      "function": "wait_for"
+    },
+    {
+      "file": "run_prompt_live_3314.py",
+      "line": 167,
+      "function": "run"
+    },
+    {
+      "file": "run_prompt_live_3314.py",
+      "line": 35,
+      "function": "write"
+    }
+  ],
+  "reason": "Private configuration appeared in evidence"
+}
