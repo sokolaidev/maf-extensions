@@ -24,6 +24,7 @@ def test_replication_separates_consumed_source_groups_and_preserves_original_pla
         row["source"] for row in fixtures if row["split"] == "held-out"
     )
     assert digest(original) == "17283540281e473003a434e4e808b260749f5fcb664f60017411b8d5c4d7ead5"
+    assert digest(fixtures) == "9148d26e018f8334bced484399af5128c3caeb2706a9eac37bba1680f4169ebd"
 
 
 @pytest.mark.parametrize("model,probability", [("wrong", 1.0), ("correct", None), ("correct", 2)])

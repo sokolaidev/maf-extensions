@@ -1,5 +1,7 @@
 # Prompt qualification access result: 10 December 2026
 
+The [subsequent Decision-1.1 run with an inference-authorized identity](prompt-qualification-decision-2026-12-10.md) completed all four operations on fresh held-out cases. This report retains the earlier GitHub identity's access result.
+
 **Decision: keep prompt enforcement off for summary, fold, merge and both harder-rewrite attempts.** The live attempt was blocked by the configured identity's inference permissions. It produced no successful Decision-1.1 response and therefore no prompt-judge quality result. Jev remains untested because an existing connection reference was not available. Neither #3314 nor #2777 is complete.
 
 ## Scope and retained configuration
