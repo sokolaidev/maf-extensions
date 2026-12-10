@@ -757,6 +757,89 @@ def _table_rows(text: str) -> dict[int, tuple[str, str]]:
     return rows
 
 
+_SHORT_ESCAPE = r'\\["\\/bfnrt]'
+_UNICODE_ESCAPE = r"\\u[0-9a-fA-F]{4}"
+_JSON_ESCAPES = re.compile(rf"(?:{_SHORT_ESCAPE}|{_UNICODE_ESCAPE})+")
+_JSON_START = re.compile(r'[\[{]|(?:^|(?<=\r))[ \t]*"', re.MULTILINE)
+_JSON_LINE_END = re.compile(r"[ \t]*(?=[\r\n]|\Z)")
+_JSON_DECODER = json.JSONDecoder(parse_int=str, parse_float=str)
+_PATH_PREFIX = re.compile(r"(?:(?:[A-Za-z]:|\.{1,2})\\(?!\\)|\\\\(?=[\w.-]+\\(?!\\)))")
+_PATH_END = re.compile(rf"[\s{re.escape(RECORD_VALUE_SEPARATORS)}]")
+_PATH_QUOTES = frozenset({'"', "'", "`"})
+_FRAGMENT_TOKEN = re.compile(
+    rf"(?P<path>(?<![\w.]){_PATH_PREFIX.pattern})|{_SHORT_ESCAPE}|(?:{_UNICODE_ESCAPE})+"
+)
+
+
+def _decode_escapes(match: re.Match[str]) -> str:
+    return cast(str, json.loads(f'"{match[0]}"'))
+
+
+def _literal_path_end(text: str, start: int, quote: str) -> int:
+    if quote:
+        closing = re.compile(rf"{re.escape(quote)}|[\r\n]").search(text, start)
+        if closing and closing[0] == quote:
+            return closing.start()
+    separator = _PATH_END.search(text, start)
+    return separator.start() if separator else len(text)
+
+
+def _read_fragment(text: str) -> str:
+    parts: list[str] = []
+    end = 0
+    while token := _FRAGMENT_TOKEN.search(text, end):
+        start = token.start()
+        parts.append(text[end:start])
+        end = token.end()
+        if token.lastgroup == "path":
+            before = text[start - 1 : start]
+            quote = before if before in _PATH_QUOTES else ""
+        else:
+            decoded = _decode_escapes(token)
+            parts.append(decoded)
+            # A decoded separator can introduce a literal path on this same fragment.
+            if decoded[-1].isalnum() or decoded[-1] in "_.":
+                continue
+            path = _PATH_PREFIX.match(text, end)
+            if path is None:
+                continue
+            start, end = path.span()
+            quote = token[0][token[0].rindex("\\") :] if decoded[-1] in _PATH_QUOTES else ""
+        end = _literal_path_end(text, end, quote)
+        parts.append(text[start:end])
+    parts.append(text[end:])
+    return "".join(parts)
+
+
+def _read_coverage_text(text: str) -> str:
+    """Decode JSON values by their syntax and preserve literal paths in surrounding prose."""
+    if not _PATH_PREFIX.search(text):
+        return _JSON_ESCAPES.sub(_decode_escapes, text)
+    parts: list[str] = []
+    start = search_from = 0
+    while opening := _JSON_START.search(text, search_from):
+        value_start = opening.end() - 1
+        try:
+            _, end = _JSON_DECODER.raw_decode(text, value_start)
+        except json.JSONDecodeError as error:
+            search_from = max(opening.end(), error.pos)
+            continue
+        except RecursionError:
+            break
+        search_from = end
+        # Groups join their result texts on newlines. A quote inside prose can enclose a raw path.
+        if text[value_start] == '"' and not _JSON_LINE_END.match(text, end):
+            continue
+        if text.find("\\", value_start, end) < 0:
+            continue
+        parts.append(_read_fragment(text[start:value_start]))
+        # Keep numeric spellings and repeated keys in the original JSON.
+        parts.append(_JSON_ESCAPES.sub(_decode_escapes, text[value_start:end]))
+        start = end
+    parts.append(_read_fragment(text[start:]))
+    return "".join(parts)
+
+
 def _tokens(text: str, *, fold_case: bool = True) -> list[str]:
     """Split ``text`` into the words a record and a tool result can be compared through.
 
@@ -793,9 +876,9 @@ def _tokens(text: str, *, fold_case: bool = True) -> list[str]:
     - *Values containing a separator.* A quoted string with a comma inside it comes out as two
       tokens. The record is read with this same function, so a record quoting it verbatim comes
       out as the same two tokens and still matches; what is lost is the one-token form.
-    - *Windows paths and escapes.* The backslash is not a separator, so a path like
-      ``C:/logs/app2.log`` written with backslashes stays whole, and a JSON string with escaped
-      quotes keeps its escapes.
+
+    JSON strings and escape sequences in text fragments are decoded once before splitting.
+    In prose, Windows drive, UNC and explicitly relative paths retain their backslashes.
 
     Args:
         text: The text to read.
@@ -806,6 +889,8 @@ def _tokens(text: str, *, fold_case: bool = True) -> list[str]:
     Returns:
         The tokens, in order, duplicates included.
     """
+    if "\\" in text:
+        text = _read_coverage_text(text)
     found: list[str] = []
     for piece in text.translate(_SEPARATOR_TABLE).split():
         token = piece.strip(string.punctuation)
@@ -862,7 +947,7 @@ type _RecordCandidate = tuple[dict[str, Any], set[str], frozenset[str]]
 
 DEFAULT_RESULT_TOKEN_CACHE_BYTES: Final = 64 * 1024 * 1024
 # Bump when group text, distinctive tokens or table-row handling changes their meaning.
-_RESULT_TOKEN_VERSION: Final = 1
+_RESULT_TOKEN_VERSION: Final = 2
 
 
 class ResultTokenStore(Protocol):

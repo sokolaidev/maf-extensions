@@ -1000,6 +1000,99 @@ def test_the_value_rule_finds_what_cannot_be_reconstructed_and_leaves_prose_alon
     assert {token.lower() for token in _distinctive_tokens(text)} == expected
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        (
+            r'{"hits":[{"text":"app\u0027s rule.\n1. \u0060SKU-123\u0060"},'
+            r'{"text":"doesn\u0027t use \ud83d\ude80456 or caf\u00e9789"}]}'
+        ),
+        r"app\u0027s rule.\n1. \u0060SKU-123\u0060 doesn\u0027t use \ud83d\ude80456 or café789",
+    ],
+)
+def test_json_and_escaped_prose_yield_only_the_visible_values(text: str) -> None:
+    assert _distinctive_tokens(text) == {"SKU-123", "🚀456", "café789"}
+
+
+def test_literal_backslashes_and_json_number_spellings_survive_tokenization() -> None:
+    path = r"C:\new\test42.log"
+    unc = r"\\server\new\test42.log"
+    literal = r"ID-42\nsuffix"
+    assert _distinctive_tokens(f"{path} {unc}") == {path, unc.lstrip("\\")}
+    encoded = json.dumps([path, unc, literal])
+    assert _distinctive_tokens(f'{{"paths":{encoded},"value":1.2300e+04}}') == {
+        path,
+        unc.lstrip("\\"),
+        literal,
+        "1.2300e+04",
+    }
+    assert _distinctive_tokens(r"ID-42\unknown\u12xz") == {r"ID-42\unknown\u12xz"}
+
+
+@pytest.mark.parametrize(
+    "path",
+    [r"C:\new\test42.log", r"\\server\new\test42.log", r".\new\test42.log", r"..\new\test42.log"],
+)
+def test_record_must_quote_the_whole_windows_path(path: str) -> None:
+    strategy = _strategy()
+    group = {"start_index": 0, "end_index": 0}
+    encoded = json.dumps({"path": path})
+    for source in (encoded, f'Saved to "{path}"', path):
+        messages = [Message("tool", [Content.from_function_result("read", result=source)])]
+        for record in (path, f'Saved to "{path}"', encoded):
+            assert strategy.quotes_group(messages, group, record), (source, record)
+        assert not strategy.quotes_group(messages, group, "est42.log"), source
+
+
+def test_json_control_escapes_after_path_like_prefixes_still_separate_values() -> None:
+    text = r'Saved to "C:\new[1234]\test42.log". Results: {"parts":["C:\nID-123",".\tSKU-456"]}'
+    assert _distinctive_tokens(text) == {"1234", "test42.log", "ID-123", "SKU-456"}
+
+
+@pytest.mark.parametrize("quote", ['"', "'", "`", r"\u0060"])
+def test_quoted_path_with_spaces_keeps_its_literal_backslashes(quote: str) -> None:
+    path = r"C:\Program Files\new\test42.log"
+    expected = _distinctive_tokens(json.dumps({"path": path}))
+    assert expected == {r"Files\new\test42.log"}
+    assert _distinctive_tokens(f"Saved to {quote}{path}{quote}") == expected
+
+
+@pytest.mark.parametrize("separator", [r"\n", r"\r\n", r"\t", r"\u0020"])
+@pytest.mark.parametrize(
+    "path", [r"C:\new\test42.log", r".\new\test42.log", r"\\srv\new\test42.log"]
+)
+def test_escaped_whitespace_can_introduce_a_literal_path(separator: str, path: str) -> None:
+    expected = _distinctive_tokens(json.dumps({"path": path}))
+    assert "est42.log" not in expected
+    assert _distinctive_tokens(f"Recorded:{separator}{path}") == expected
+
+
+@pytest.mark.parametrize("visible", ["C:\nID-123", ".\tSKU-456"])
+def test_standalone_json_string_reads_the_same_as_a_string_in_an_object(visible: str) -> None:
+    scalar = json.dumps(visible)
+    expected = _distinctive_tokens(visible)
+    assert _distinctive_tokens(json.dumps({"text": visible})) == expected
+    assert _distinctive_tokens(f"  {scalar}\t") == expected
+    path = r"C:\new\test42.log"
+    assert _distinctive_tokens(f'Notes\n{scalar}\n"{path}" was saved.') == expected | {path}
+
+
+async def test_record_coverage_compares_decoded_values_on_both_sides() -> None:
+    strategy = _strategy(max_input_tokens=5_000)
+    messages = _conversation(
+        tool_turns=2,
+        result_values=lambda index: (
+            rf'{{"text":"app\u0027s rule.\n1. \u0060SKU-{index}234\u0060"}}'
+        ),
+        record=r"Recorded:\nSKU-0234 and sku-1234",
+    )
+
+    assert await strategy(messages)
+    assert strategy.groups_kept_uncovered == 1
+    assert "SKU-0234\\u0060" not in _rendered(messages)
+    assert "SKU-1234\\u0060" in _rendered(messages)
+
+
 async def test_a_record_that_changes_a_values_case_does_not_cover_it() -> None:
     """A case-sensitive identifier quoted in another case is another value, so the group stays."""
     verbatim, lowered = _strategy(max_input_tokens=16_000), _strategy(max_input_tokens=16_000)

@@ -450,6 +450,20 @@ async def test_the_summarizer_writes_the_record_once_recall_has_stopped(
     assert "wrote a record with its summarizer" in caplog.text
 
 
+async def test_summarizer_records_cover_json_results_with_plain_text_codes() -> None:
+    messages = _history()
+    for message in messages:
+        if message.role == "tool":
+            content = message.contents[0]
+            content.result = rf'{{"text":"app\u0027s rule.\n1. {content.result}"}}'
+    strategy = _stopped(_Summarizer(rewrite=_record_of), budget=_size(messages) * 2 // 3)
+
+    await strategy(messages)
+
+    assert strategy.records_written > 0
+    assert _codes_sent(messages) == {f"CODE-{i:04d}" for i in range(_GROUPS)}
+
+
 async def test_the_request_holds_the_calls_and_their_whole_results() -> None:
     """What the summarizer is sent names each call and carries its result unshortened."""
     messages = _history()
