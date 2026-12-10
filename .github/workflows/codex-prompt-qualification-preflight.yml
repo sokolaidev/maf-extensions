@@ -31,7 +31,7 @@ jobs:
           git switch -c "$evidence_branch"
           git config user.name "Anton Sokolovskyi"
           git config user.email "antsok@users.noreply.github.com"
-          git add docs/compaction/research/evidence/2026-12-10-prompt-qualification-blocked.* docs/compaction/research/evidence/prompt-3314-review-packets
+          git add docs/compaction/research/evidence/2026-12-10-prompt-qualification-blocked.*
           git -c commit.gpgsign=false commit -m "docs(compaction): package blocked prompt qualification evidence"
           auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push origin "HEAD:refs/heads/$evidence_branch"

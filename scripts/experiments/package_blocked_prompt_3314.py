@@ -61,30 +61,26 @@ for row in report["rows"]:
         if binding in control_views:
             assert arm["projected_history"] == control_views[binding]["projected_history"]
             reviews[row["id"] + "/" + arm["arm"]] = assessments[binding]
-unreviewed = {}
-for row in heldout_rows if "heldout_rows" in locals() else [item for item in report["rows"] if fixtures[item["id"]]["split"] == "held-out"]:
+control_matches = len(reviews)
+generated = json.loads((ROOT / "scripts/experiments/prompt_generated_assessments_3314.json").read_text())
+put("attempt/independent-assessments-by-binding.json", generated)
+assert len(generated) == 63
+used_generated = set()
+for row in report["rows"]:
+    if fixtures[row["id"]]["split"] != "held-out":
+        continue
     for arm in row["arms"]:
         key = row["id"] + "/" + arm["arm"]
         if key in reviews:
             continue
         binding = arm["view_binding"]
-        item = unreviewed.setdefault(binding, {"view_binding": binding, "case_arms": [], "display_history": arm["projected_history"]})
-        item["case_arms"].append(key)
-import re
-packets = list(unreviewed.values())
-for item in packets:
-    text = re.sub(r"([a-zA-Z])\1{99,}", "[synthetic repeated-character padding]", item["display_history"])
-    text = re.sub(r" {20,}", " [padding] ", text)
-    lines = []
-    for line in text.splitlines():
-        if not lines or line != lines[-1]:
-            lines.append(line)
-    item["display_history"] = "\n".join(lines)
-packet_dir = OUT / "prompt-3314-review-packets"
-packet_dir.mkdir(exist_ok=True)
-for i in range(0, len(packets), 6):
-    (packet_dir / f"packet-{i // 6:02}.json").write_text(json.dumps(packets[i:i+6], indent=2) + "\n")
-print("REVIEW_PACKETS " + json.dumps({"unique_views": len(packets), "packets": (len(packets)+5)//6}))
+        assert binding == protocol.digest(arm["projected_history"])
+        assert binding in generated
+        assert generated[binding]["view_binding"] == binding
+        reviews[key] = generated[binding]
+        used_generated.add(binding)
+assert set(generated) == used_generated
+assert len(reviews) == 128
 put("attempt/independent-reviews.json", reviews)
 scores = protocol.score(report, reviews)
 assert len(report["rows"]) == 52
@@ -116,11 +112,12 @@ summary = {
     "scope": "partial synthetic strategy execution; no cache-effectiveness or production qualification",
     "independent_control_case_reviews": len(control_reviews),
     "independent_control_unique_views": len(control_views),
-    "independent_live_view_reviews_by_exact_control_match": len(reviews),
+    "independent_live_view_reviews_by_exact_control_match": control_matches,
+    "independent_live_views_reviewed": len(reviews),
     "live_views_requiring_further_independent_review": len(heldout_rows) * 4 - len(reviews),
     "all_heldout_views_without_review_including_missing_cases": 160 - len(reviews),
     "scorer": scores,
-    "score_warning": "Zero false-positive or false-negative counts do not measure error rates: there are no decisive judge results. Unreviewed generated views have no preservation assessment."
+    "score_warning": "Zero false-positive or false-negative counts do not measure error rates: there are no decisive judge results. The eight unfinished cases have no complete live-arm preservation assessment."
 }
 put("summary.json", summary)
 for sha, path, destination in (
@@ -130,6 +127,7 @@ for sha, path, destination in (
 ):
     files[destination] = subprocess.check_output(["git", "show", sha + ":" + path])
 files["reproduce/package_blocked_prompt_3314.py"] = pathlib.Path(__file__).read_bytes()
+files["reproduce/prompt_generated_assessments_3314.json"] = (ROOT / "scripts/experiments/prompt_generated_assessments_3314.json").read_bytes()
 files["reproduce/prompt_control_assessments_3314.json"] = (ROOT / "scripts/experiments/prompt_control_assessments_3314.json").read_bytes()
 put("checksums.json", {name: hashlib.sha256(value).hexdigest() for name, value in sorted(files.items())})
 archive = OUT / "2026-12-10-prompt-qualification-blocked.zip"
