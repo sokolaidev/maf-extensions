@@ -240,7 +240,10 @@ class PromptJudging:
         request = PromptInput(operation, attempt, instructions, source, policy.rubric)
         binding = json_digest([fingerprint, asdict(request)])
         row = PromptObservation(
-            operation, attempt, binding, configuration_id=identity.configuration_id,
+            operation,
+            attempt,
+            binding,
+            configuration_id=identity.configuration_id,
             policy_fingerprint=fingerprint,
         )
         self._observations.append(row)
@@ -340,7 +343,11 @@ class PromptJudging:
         if not isinstance(data, dict):
             return
         data = cast(dict[str, Any], data)
-        if type(data.get("schema")) is not int or data.get("schema") != 1 or data.get("policy") != self.fingerprint:
+        if (
+            type(data.get("schema")) is not int
+            or data.get("schema") != 1
+            or data.get("policy") != self.fingerprint
+        ):
             return
         entries: Any = data.get("entries")
         if not isinstance(entries, list) or len(cast(list[Any], entries)) > 128:
