@@ -7,6 +7,21 @@ from agent_framework import Content, Message
 
 type ResultTextRewriter = Callable[[Content, str], bool]
 
+_STAND_IN_FIELDS = {"text", "additional_properties"}
+_PLAIN_TEXT_ITEM = Content.from_text("").to_dict(exclude=_STAND_IN_FIELDS)
+
+
+def can_replace_with_stand_in(content: Content) -> bool:
+    """A single notice can carry the properties shared by all text items."""
+    items = content.items or []
+    return all(
+        item.type == "text"
+        and item.raw_representation is None
+        and item.to_dict(exclude=_STAND_IN_FIELDS) == _PLAIN_TEXT_ITEM
+        and item.additional_properties == items[0].additional_properties
+        for item in items
+    )
+
 
 def _copy_result(content: Content) -> Content:
     """Copy result state without Content's deepcopy dropping provider representations."""

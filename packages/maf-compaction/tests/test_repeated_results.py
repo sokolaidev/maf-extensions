@@ -7,7 +7,7 @@ from copy import deepcopy
 from typing import Any
 
 import pytest
-from agent_framework import AgentSession, Content, Message
+from agent_framework import AgentSession, Annotation, Content, Message
 from agent_framework._compaction import EXCLUDED_KEY
 from test_persisted_view_passes import _LOGGER, _modes, _pass
 from test_superseded import _composed, _exchange, _reasoning, _result_of, _stale
@@ -65,13 +65,46 @@ def test_keeps_the_newest_identical_result_of_each_opted_in_tool() -> None:
     ).apply(original)
 
 
+def test_repeat_notices_keep_the_properties_of_the_copy_they_replace() -> None:
+    messages: list[Message] = []
+    copies = [
+        ("a", {"label": {"integrity": "untrusted"}}, {}),
+        ("b", {}, {"source": "b"}),
+        ("c", {"label": {"integrity": "trusted"}}, {"source": "c"}),
+    ]
+    for call_id, item_properties, result_properties in copies:
+        call, answer = _read(call_id)
+        items = [
+            Content.from_text(part, additional_properties=item_properties) for part in (BODY, "end")
+        ]
+        answer.contents = [
+            Content.from_function_result(
+                call_id, result=items, additional_properties=result_properties
+            )
+        ]
+        messages.extend((call, answer))
+    newest = deepcopy(_result_of(messages, "c").to_dict())
+    stage = SupersededResourceCompactionStrategy([TOOL])
+    assert stage.apply(messages)
+    assert stage.resource_results_shortened == 2
+    for call_id, item_properties, result_properties in copies[:-1]:
+        assert _points_to(messages, call_id, "c")
+        notice = _result_of(messages, call_id)
+        assert notice.items and notice.items[0].additional_properties == item_properties
+        assert notice.additional_properties == result_properties
+    assert _result_of(messages, "c").to_dict() == newest
+    assert not stage.apply(messages)
+
+
 @pytest.mark.parametrize("bad_index", [0, 1])
 @pytest.mark.parametrize(
     "form",
     [
         "media",
-        "properties",
-        "item_properties",
+        "mixed_properties",
+        "annotations",
+        "item_annotations",
+        "item_provider",
         "provider",
         "split",
         "mismatch",
@@ -87,11 +120,21 @@ def test_only_unambiguous_full_plain_results_can_replace_one_another(
     result = _result_of(messages, call_id)
     if form == "media":
         result.items = [Content.from_uri("https://example.com/image.png", media_type="image/png")]
-    elif form == "properties":
-        result.additional_properties["label"] = 1
-    elif form == "item_properties":
+    elif form == "mixed_properties":
+        for copy_id in ("a", "b"):
+            copy = _result_of(messages, copy_id)
+            copy.items = [Content.from_text(BODY), Content.from_text(BODY)]
+            copy.result = BODY + "\n" + BODY
         assert result.items
         result.items[0].additional_properties["label"] = 1
+    elif form == "annotations":
+        result.annotations = [Annotation(type="citation", title="source")]
+    elif form == "item_annotations":
+        assert result.items
+        result.items[0].annotations = [Annotation(type="citation", title="source")]
+    elif form == "item_provider":
+        assert result.items
+        result.items[0].raw_representation = object()
     elif form == "provider":
         result.raw_representation = object()
     elif form == "split":
@@ -335,6 +378,9 @@ async def test_restoring_a_persisted_repeat_notice_matches_rebuilding_the_view(
         *_read("a", BODY * 2),
         *_read("b", BODY * 2),
     ]
+    first = _result_of(history, "a")
+    assert first.items
+    first.items[0].additional_properties["label"] = {"integrity": "untrusted"}
     next_turn = [
         *deepcopy(history),
         Message("user", ["Load it again."], message_id="next"),
@@ -350,3 +396,7 @@ async def test_restoring_a_persisted_repeat_notice_matches_rebuilding_the_view(
     assert _modes(caplog) == ["persisted view restored"]
     assert sent == expected
     assert _points_to(next_turn, "a", "c") and _points_to(next_turn, "b", "c")
+    notice = _result_of(next_turn, "a")
+    assert notice.items and notice.items[0].additional_properties["label"] == {
+        "integrity": "untrusted"
+    }
