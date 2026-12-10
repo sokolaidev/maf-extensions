@@ -64,6 +64,7 @@ from ._repeated_results import (
     repeated_edits,
 )
 from ._shed import durable_message_id
+from ._tool_result import can_replace_with_stand_in
 from ._toolsummary import (  # pyright: ignore[reportPrivateUsage]
     _last_reasoning_index,  # pyright: ignore[reportPrivateUsage]
     _reasoning_prefix_guard_on,  # pyright: ignore[reportPrivateUsage]
@@ -460,28 +461,8 @@ def _result_text(content: Content) -> str:
     return content.result if isinstance(content.result, str) else str(content.result or "")
 
 
-def _rewritable_result(content: Content) -> bool:
-    """Plain text items sharing one set of properties, all a stand-in can carry unchanged.
-
-    The stand-in keeps a text item's ``additional_properties`` and nothing else, so an item
-    with annotations, a provider representation or any other field is left as it is.
-    """
-    items = content.items or []
-    plain = Content.from_text("").to_dict(exclude=_STAND_IN_FIELDS)
-    if any(
-        item.type != "text"
-        or item.raw_representation is not None
-        or item.to_dict(exclude=_STAND_IN_FIELDS) != plain
-        for item in items
-    ):
-        return False
-    return all(item.additional_properties == items[0].additional_properties for item in items)
-
-
 _COMPACT: Final[tuple[str, str]] = (",", ":")
 _ACCEPTED_EDITS_KEY: Final[str] = "accepted_edits"
-#: The text item fields a stand-in carries over: its text and its properties.
-_STAND_IN_FIELDS: Final[set[str]] = {"text", "additional_properties"}
 
 
 def _value_text(value: Any) -> str:
@@ -1028,7 +1009,7 @@ class SupersededResourceCompactionStrategy:
         self, owner: _Owner, superseded_by: str, before_edit: Callable[[Message], None] | None
     ) -> bool:
         content = owner.content
-        if not _rewritable_result(content):
+        if not can_replace_with_stand_in(content):
             return False
         text = SUPERSEDED_RESULT_TEMPLATE.format(call_id=superseded_by)
         items = content.items or []

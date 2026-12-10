@@ -16,7 +16,7 @@ from ._anchored import _SHORTENED  # pyright: ignore[reportPrivateUsage]
 from ._carryover import SUPERSEDED_RESULTS_KEY
 from ._preserve import _marked as _host_preserved  # pyright: ignore[reportPrivateUsage]
 from ._shed import durable_message_id
-from ._tool_result import can_shorten_result
+from ._tool_result import can_replace_with_stand_in
 from ._toolsummary import _ROWS_OMITTED  # pyright: ignore[reportPrivateUsage]
 from ._view_digest import json_digest
 
@@ -26,7 +26,7 @@ REPEATED_RESULT_TEMPLATE: Final = (
 )
 RESULT_ABSENT: Final = "[Repeated result: the full content is no longer in context.]"
 REPEAT_KEY: Final = "repeated_result"
-_RESULT_FIELDS = {"call_id", "id", "items", "result"}
+_RESULT_FIELDS = {"additional_properties", "call_id", "id", "items", "result"}
 _PLAIN_RESULT = Content.from_function_result("id", result="").to_dict(exclude=_RESULT_FIELDS)
 _CALL_ID = re.compile(r"[^\s\[\]]+")
 _NOTICE = re.compile(
@@ -81,7 +81,7 @@ def _body_parts(result: Content, text: str) -> list[str] | None:
     if (
         result.raw_representation is not None
         or result.to_dict(exclude=_RESULT_FIELDS) != _PLAIN_RESULT
-        or not can_shorten_result(result)
+        or not can_replace_with_stand_in(result)
     ):
         return None
     parts = [item.text or "" for item in result.items] if result.items is not None else [text]
