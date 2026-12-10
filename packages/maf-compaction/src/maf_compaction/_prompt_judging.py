@@ -242,8 +242,10 @@ class PromptJudging:
         if rows is not None:
             rows.append(row)
         check = _SOURCE.get()
+
         def valid() -> bool:
             return self.current() and (check is None or check())
+
         if not valid():
             row.reason = "stale"
         elif policy.mode == "enforce" and operation not in policy.qualified_operations:
@@ -360,7 +362,9 @@ def configured(owner: Any) -> PromptJudging | None:
     return getattr(getattr(owner, "user_turns", owner), "prompt_judging", None)
 
 
-def prompt_pass[**P, R](function: Callable[P, Coroutine[Any, Any, R]]) -> Callable[P, Coroutine[Any, Any, R]]:
+def prompt_pass[**P, R](
+    function: Callable[P, Coroutine[Any, Any, R]],
+) -> Callable[P, Coroutine[Any, Any, R]]:
     """Share one bounded budget through nested calls and parallel requests in a pass."""
 
     @wraps(function)
@@ -374,7 +378,9 @@ def prompt_pass[**P, R](function: Callable[P, Coroutine[Any, Any, R]]) -> Callab
     return wrapped
 
 
-def prompt_operation[**P, R](function: Callable[P, Coroutine[Any, Any, R]]) -> Callable[P, Coroutine[Any, Any, R]]:
+def prompt_operation[**P, R](
+    function: Callable[P, Coroutine[Any, Any, R]],
+) -> Callable[P, Coroutine[Any, Any, R]]:
     """Attach the final operation result to its own request observations, including failures."""
 
     @wraps(function)

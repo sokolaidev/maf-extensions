@@ -12,7 +12,6 @@ from role_qualification import _setup
 from test_background_record_merges import prepared, running, tool_reply
 from test_judgment_operation_scope import example
 from test_record_budget import _sent, _sent_text, _size
-from maf_compaction._toolsummary import consolidatable_record_groups, record_bodies
 from test_usersummary import _LARGE_SUMMARY_CHARS, _conversation, _fold_scenario, _three_standing
 from test_usersummary import _strategy as user_strategy
 from test_usersummary import _Summarizer as UserSummarizer
@@ -26,6 +25,7 @@ from maf_compaction import (
     RecordRoleIdentity,
     make_systemone_prompt_judge,
 )
+from maf_compaction._toolsummary import consolidatable_record_groups, record_bodies
 
 pytestmark = pytest.mark.anyio
 IDENTITY = RecordRoleIdentity("offline-prompt-v1", "fixture-v1")
@@ -399,8 +399,12 @@ async def test_changed_source_after_generation_is_never_applied():
 @pytest.mark.parametrize("mutation", ["extra", "missing", "type", "probability", "identity"])
 async def test_systemone_malformed_responses_never_authorize(mutation):
     async def send(payload):
-        response = {"model": IDENTITY.model_id, "answers": {"prompt": {
-            "type": "choice", "choice": "allow", "probabilities": {"allow": 1.0}}}}
+        response = {
+            "model": IDENTITY.model_id,
+            "answers": {
+                "prompt": {"type": "choice", "choice": "allow", "probabilities": {"allow": 1.0}}
+            },
+        }
         if mutation == "extra":
             response["answers"]["unrequested"] = response["answers"]["prompt"]
         elif mutation == "missing":
