@@ -1,41 +1,33 @@
-name: Prompt qualification connection preflight
+name: Live Decision prompt qualification
 on:
   push:
     branches: ["codex/prompt-qualification-preflight-3314"]
 permissions:
   contents: read
 jobs:
-  connections:
+  qualify:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 35
     environment: live-verify
     permissions:
-      contents: read
+      contents: write
       id-token: write
     env:
       SOURCE_SHA: 4e680ca54a2b4f2bb3c913a84964a8eae97411b9
       AZURE_OPENAI_ENDPOINT: ${{ secrets.AZURE_OPENAI_ENDPOINT }}
       AZURE_OPENAI_CHAT_MODEL: ${{ vars.AZURE_OPENAI_CHAT_MODEL }}
     steps:
-      - name: Check existing live configuration
-        env:
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          missing=()
-          for name in AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID AZURE_OPENAI_ENDPOINT AZURE_OPENAI_CHAT_MODEL; do
-            [ -n "${!name}" ] || missing+=("$name")
-          done
-          if [ "${#missing[@]}" -ne 0 ]; then
-            echo "::error::live-verify configuration missing: ${missing[*]}"
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+      - name: Check frozen source and live harness
+        run: |
+          set -euo pipefail
+          git diff --exit-code "$SOURCE_SHA" -- packages scripts/experiments/compare_compaction_prompts.py scripts/experiments/prompt_judgment_evidence.py uv.lock pyproject.toml
+          uv sync --locked
+          uv run python -m py_compile scripts/experiments/run_prompt_live_3314.py
+          uv run pytest -q packages/maf-compaction/tests/test_prompt_qualification.py
       - name: Use existing live environment identity
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906
         with:
@@ -43,13 +35,32 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
           enable-AzPSSession: false
-      - name: Read public model metadata
-        run: python3 scripts/experiments/prompt_connection_preflight.py
-      - name: Retain connection evidence
+      - name: Run frozen live prompt qualification
+        run: uv run python scripts/experiments/run_prompt_live_3314.py
+      - name: Publish retained synthetic evidence
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d "$RUNNER_TEMP/prompt-live-evidence" || exit 0
+          evidence_branch="evidence/prompt-3314-${{ github.run_id }}"
+          git switch -c "$evidence_branch"
+          mkdir -p docs/compaction/research/evidence/prompt-3314
+          cp -a "$RUNNER_TEMP/prompt-live-evidence/." docs/compaction/research/evidence/prompt-3314/
+          git config user.name "Anton Sokolovskyi"
+          git config user.email "antsok@users.noreply.github.com"
+          git add docs/compaction/research/evidence/prompt-3314
+          git -c commit.gpgsign=false commit -m "docs(compaction): retain prompt qualification evidence"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push origin "HEAD:refs/heads/$evidence_branch"
+          echo "Evidence branch: $evidence_branch" >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain raw synthetic evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: prompt-qualification-preflight
-          path: ${{ runner.temp }}/prompt-preflight
+          name: prompt-qualification-live
+          path: ${{ runner.temp }}/prompt-live-evidence
           if-no-files-found: warn
           retention-days: 30
