@@ -60,6 +60,7 @@ from ._repeated_results import (
     RepeatCandidate,
     is_repeat_key,
     is_repeated_notice,
+    protected_repeat_targets,
     repeated_edits,
 )
 from ._shed import durable_message_id
@@ -618,12 +619,31 @@ class SupersededResourceCompactionStrategy:
         """
         barrier = -1 if across_reasoning else _last_reasoning_index(messages)
         positions = {id(message): index for index, message in enumerate(messages)}
-        occurrences = self._occurrences(messages)
+        repeat_sources: list[RepeatCandidate] | None = None
+        if self.has_repeated_result_decisions and (
+            barrier >= 0 or any(_host_preserved(message) for message in messages)
+        ):
+            repeat_sources = []
+        occurrences = self._occurrences(messages, repeat_sources)
+        pinned: set[int] = (
+            protected_repeat_targets(
+                repeat_sources,
+                messages,
+                self._accepted,
+                barrier=barrier,
+                is_stand_in=is_superseded_stand_in,
+            )
+            if repeat_sources
+            else set()
+        )
         counts = Counter(key for _, key in occurrences)
         changed = False
         # An accepted edit is a decision already sent, so it is put back wherever its source
         # still stands, whatever the current plan says about the call that superseded it.
         for owner, key in occurrences:
+            if id(owner.content) in pinned:
+                self._accepted.pop(key, None)
+                continue
             recorded = self._accepted.get(key)
             if recorded is not None and counts[key] == 1 and not _host_preserved(owner.message):
                 legacy = not owner.is_result and json.loads(key)[0] == _EditHalf.ARGUMENTS
@@ -635,7 +655,7 @@ class SupersededResourceCompactionStrategy:
         edited = {_occurrence_of(key) for key in self._accepted}
         repeats: list[RepeatCandidate] = []
         for owner, superseded_by in self._plan(messages, repeats):
-            if positions[id(owner.message)] <= barrier:
+            if positions[id(owner.message)] <= barrier or id(owner.content) in pinned:
                 continue
             key = _edit_key(owner)
             if key is not None and _occurrence_of(key) in edited:
@@ -712,7 +732,9 @@ class SupersededResourceCompactionStrategy:
         )
         return self._replace_arguments(owner, legacy_text, before_edit)
 
-    def _occurrences(self, messages: list[Message]) -> list[tuple[_Owner, str]]:
+    def _occurrences(
+        self, messages: list[Message], repeat_sources: list[RepeatCandidate] | None = None
+    ) -> list[tuple[_Owner, str]]:
         """Every included result and tracked call's content arguments, with its edit key."""
         found: list[tuple[_Owner, str]] = []
         included = [message for message in messages if not _is_excluded(message)]
@@ -724,7 +746,7 @@ class SupersededResourceCompactionStrategy:
                 result = included[result_index].contents[result_slot]
                 calls_of[id(result)] = included[call_index].contents[call_slot]
         for message in included:
-            for content in message.contents:
+            for slot, content in enumerate(message.contents):
                 if content.type == "function_result":
                     call = calls_of.get(id(content))
                     if call is None:
@@ -734,6 +756,25 @@ class SupersededResourceCompactionStrategy:
                         spec is None or (spec.repeated_results and not spec.reads)
                     ):
                         continue
+                    if (
+                        repeat_sources is not None
+                        and spec is not None
+                        and spec.repeated_results
+                        and not call.hosted
+                        and not call.informational_only
+                        and call.call_id
+                        and (parsed := _arguments(call)) is not None
+                    ):
+                        repeat_sources.append(
+                            RepeatCandidate(
+                                message,
+                                content,
+                                slot,
+                                spec.name,
+                                parsed[0],
+                                spec.repeated_result_min_chars,
+                            )
+                        )
                     owner = _Owner(message, content, is_result=True, call=call)
                 elif content.type == "function_call" and (
                     spec := self._by_name.get(content.name or "")

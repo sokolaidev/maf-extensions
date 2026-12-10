@@ -10,7 +10,7 @@ import pytest
 from agent_framework import AgentSession, Content, Message
 from agent_framework._compaction import EXCLUDED_KEY
 from test_persisted_view_passes import _LOGGER, _modes, _pass
-from test_superseded import _composed, _exchange, _reasoning, _result_of
+from test_superseded import _composed, _exchange, _reasoning, _result_of, _stale
 from test_superseded_view import _stage_registry
 
 from maf_compaction import (
@@ -149,6 +149,32 @@ def test_signed_prefix_replays_exactly_and_keeps_its_named_full_copy() -> None:
     assert not stage.apply(original)
     assert stage.apply(original, across_reasoning=True)
     assert _points_to(original, "a", "c") and _points_to(original, "b", "c")
+
+
+@pytest.mark.parametrize("accepted_write", [False, True])
+def test_resource_supersession_keeps_the_full_target_of_a_protected_repeat(
+    accepted_write: bool,
+) -> None:
+    stage = SupersededResourceCompactionStrategy(
+        [
+            ResourceTool(TOOL.name, reads=("path",), repeated_results=True),
+            ResourceTool("write", changes=("path",)),
+        ],
+        succeeded=lambda *_: True,
+    )
+    initial = [*_read("a"), *_read("b")]
+    assert stage.apply(initial) and _points_to(initial, "a", "b")
+    write = _exchange("w", "write", {"path": "b"}, "ok")
+    if accepted_write:
+        editable = [*_read("b"), *deepcopy(write)]
+        assert stage.apply(editable) and _stale(editable, "b", by="w")
+    history = [*_read("a"), _reasoning("signed"), *_read("b"), *write]
+    assert stage.apply(history)
+    assert _points_to(history, "a", "b")
+    assert _result_of(history, "b").result == BODY
+    assert not stage.apply(history)
+    assert stage.apply(history, across_reasoning=True)
+    assert _stale(history, "b", by="w")
 
 
 @pytest.mark.parametrize("same_occurrence", [False, True])

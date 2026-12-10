@@ -97,16 +97,14 @@ def _recorded(accepted: Mapping[str, str]) -> dict[_Binding, tuple[str, str, str
     return recorded
 
 
-def repeated_edits(
+def _repeat_groups(
     candidates: list[RepeatCandidate],
     messages: list[Message],
-    accepted: dict[str, str],
+    accepted: Mapping[str, str],
     *,
     barrier: int,
     is_stand_in: Callable[[object], bool],
-    repair_only: bool = False,
-) -> Iterator[tuple[RepeatCandidate, str]]:
-    """Choose the newest remaining full copy in result order, replaying signed prefixes exactly."""
+) -> Iterator[tuple[list[_Copy], set[int]]]:
     positions = {id(message): i for i, message in enumerate(messages)}
     recorded = _recorded(accepted)
     result_ids = Counter(
@@ -169,14 +167,47 @@ def repeated_edits(
         groups[candidate.tool, digest].append(_Copy(candidate, key, call_id, target, protected))
 
     for copies in groups.values():
-        # A signed pointer must keep both its wording and its referent while the latter is present.
-        pinned = {copy.recorded_target for copy in copies if copy.protected}
+        targets = {copy.recorded_target for copy in copies if copy.protected}
+        pinned = {
+            id(copy.candidate.result)
+            for copy in copies
+            if copy.call_id in targets
+            and result_ids[copy.call_id] == 1
+            and not is_repeated_notice(copy.candidate.result.result)
+        }
+        yield copies, pinned
+
+
+def protected_repeat_targets(
+    candidates: list[RepeatCandidate],
+    messages: list[Message],
+    accepted: Mapping[str, str],
+    *,
+    barrier: int,
+    is_stand_in: Callable[[object], bool],
+) -> set[int]:
+    """Identify full results that a protected notice needs before resource supersession."""
+    groups = _repeat_groups(
+        candidates, messages, accepted, barrier=barrier, is_stand_in=is_stand_in
+    )
+    return {result_id for _, pinned in groups for result_id in pinned}
+
+
+def repeated_edits(
+    candidates: list[RepeatCandidate],
+    messages: list[Message],
+    accepted: dict[str, str],
+    *,
+    barrier: int,
+    is_stand_in: Callable[[object], bool],
+    repair_only: bool = False,
+) -> Iterator[tuple[RepeatCandidate, str]]:
+    """Choose the newest remaining full copy in result order, replaying signed prefixes exactly."""
+    for copies, pinned in _repeat_groups(
+        candidates, messages, accepted, barrier=barrier, is_stand_in=is_stand_in
+    ):
         for copy in copies:
-            if (
-                copy.call_id in pinned
-                and result_ids[copy.call_id] == 1
-                and not is_repeated_notice(copy.candidate.result.result)
-            ):
+            if id(copy.candidate.result) in pinned:
                 if copy.key is not None:
                     accepted.pop(copy.key, None)
                 copy.recorded_target = None
@@ -188,7 +219,10 @@ def repeated_edits(
                 continue
             old = copy.recorded_target
             if old is None and (
-                repair_only or copy.protected or copy.call_id in pinned or copy.call_id == newest
+                repair_only
+                or copy.protected
+                or id(candidate.result) in pinned
+                or copy.call_id == newest
             ):
                 continue
             target = old if copy.protected and old is not None else newest
