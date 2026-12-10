@@ -3891,8 +3891,9 @@ class ToolResultRecallMiddleware(ChatMiddleware):
     def _insert_kept_asks(self, messages: list[Message]) -> bool:
         """Send each kept ask before its record's call; forget one whose call is not sent.
 
-        A record is found among recall calls only, so a lookup that reuses the record's call id
-        is never an anchor. An ask is kept under the identity its call had when the forced
+        A record is found among the model's own recall calls only, in assistant messages, so
+        neither a lookup that reuses the record's call id nor a call a user or host message
+        carries is ever an anchor. An ask is kept under the identity its call had when the forced
         reply was read; the framework can give the call its occurrence id only afterwards, so
         any form the call's identity takes (occurrence, stable message id and position, or call
         id) matches, and the ask moves to the call's current identity. A key that more than
@@ -3904,7 +3905,9 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             return False
         found: dict[str, list[tuple[int, str]]] = {}
         for index, message in enumerate(messages):
-            if message.additional_properties.get(EXCLUDED_KEY, False):
+            if message.role != "assistant" or message.additional_properties.get(
+                EXCLUDED_KEY, False
+            ):
                 continue
             for position, content in enumerate(message.contents):
                 if content.type != "function_call" or content.name != RECALL_TOOL_NAME:

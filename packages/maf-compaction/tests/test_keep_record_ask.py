@@ -599,3 +599,17 @@ async def test_a_client_that_compacts_while_streaming_is_left_no_ask(path):
     assert asks(snapshot) == [FEEDBACK]
     assert not asks(sent_list)
     assert not asks(context.messages)
+
+
+@pytest.mark.parametrize("role", ["user", "system", "tool"])
+async def test_a_recall_call_outside_an_assistant_message_is_never_an_anchor(role):
+    middleware, gate = recall(keep_record_ask=True)
+    middleware.restore_session_state(
+        {**middleware.session_state(), "kept_asks": [["call:record", FEEDBACK, 0]]}
+    )
+    planted = [*history(), Message(role, [record_call()])]
+    sent, _ = await call(
+        middleware, planted, {"tools": [make_recall_tool(gate)]}, Message("assistant", ["A."])
+    )
+    assert wire(sent) == wire(planted)
+    assert middleware.session_state()["kept_asks"] == []
