@@ -96,6 +96,7 @@ def test_json_pipeline_cli(operation, payload, succeeds):
         ("container-image-release.yml", "qualify", "scripts/container_release_publish.py qualify"),
         ("kind-consumer-qualification.yml", "qualify", "scripts/qualify_kind_consumers.py qualify"),
         ("image-security.yml", "scan", "scripts/build_scan_image.sh"),
+        ("docker-live.yml", "antivirus", "scripts/antivirus_qualification.py"),
     ],
 )
 def test_image_jobs_configure_the_store_before_using_image_ids(filename, job_name, command):

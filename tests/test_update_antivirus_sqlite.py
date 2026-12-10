@@ -83,7 +83,12 @@ def test_scheduled_pr_uses_the_qualified_recipe():
     assert set(workflow[True]) == {"schedule", "workflow_dispatch"}
     assert workflow[True]["schedule"] == [{"cron": "17 4 * * *"}]
     jobs = workflow["jobs"]
-    assert "antivirus_qualification.py" in jobs["qualify"]["steps"][-1]["run"]
+    steps = jobs["qualify"]["steps"]
+    setup, build = steps[-2:]
+    assert setup["uses"] == "./.github/actions/setup-classic-docker"
+    assert setup["if"] == build["if"] == "steps.discover.outputs.digest != ''"
+    assert "docker build" in build["run"]
+    assert "antivirus_qualification.py" in build["run"]
     propose = jobs["propose"]
     assert propose["needs"] == "qualify"
     verify = next(step for step in propose["steps"] if step.get("id") == "verify")

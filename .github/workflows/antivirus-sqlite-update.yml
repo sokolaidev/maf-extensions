@@ -35,6 +35,8 @@ jobs:
           fi
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         if: steps.discover.outputs.digest != ''
+      - uses: ./.github/actions/setup-classic-docker
+        if: steps.discover.outputs.digest != ''
       - name: Build and exercise the antivirus image
         if: steps.discover.outputs.digest != ''
         run: |
