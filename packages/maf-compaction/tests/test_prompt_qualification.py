@@ -8,6 +8,53 @@ from prompt_qualification import ARMS, OPERATIONS, cases, plan, qualify, run_arm
 pytestmark = pytest.mark.anyio
 
 
+def test_replication_separates_consumed_source_groups_and_preserves_original_plan():
+    from prompt_qualification import REPLICATION, digest
+
+    original = cases()
+    fixtures = cases(REPLICATION)
+    assert len(fixtures) == len({row["id"] for row in fixtures}) == 100
+    assert [
+        {**row, "split": "held-out" if row["split"] == "regression" else row["split"]}
+        for row in fixtures
+        if row["split"] != "held-out"
+    ] == original
+    assert plan(REPLICATION)["held_out_groups"] == ["kiln", "orchard"]
+    assert {row["source"] for row in original}.isdisjoint(
+        row["source"] for row in fixtures if row["split"] == "held-out"
+    )
+    assert digest(original) == "17283540281e473003a434e4e808b260749f5fcb664f60017411b8d5c4d7ead5"
+
+
+@pytest.mark.parametrize("model,probability", [("wrong", 1.0), ("correct", None), ("correct", 2)])
+async def test_live_preflight_stops_before_corpus_on_wrong_identity_or_shape(model, probability):
+    from maf_compaction import RecordRoleIdentity
+
+    seen = []
+
+    async def send(payload):
+        seen.append(payload["state"]["source"])
+        return {
+            "model": model,
+            "answers": {
+                "prompt": {
+                    "type": "choice",
+                    "choice": "allow",
+                    "probabilities": {"allow": probability},
+                }
+            },
+        }
+
+    with pytest.raises(ValueError, match="preflight"):
+        await qualify(
+            send=send,
+            summarizer=object(),
+            model="deployment",
+            identity=RecordRoleIdentity("correct", "fixture"),
+        )
+    assert seen == ["The box is blue."]
+
+
 def test_frozen_plan_separates_held_out_groups_and_requires_complete_evidence():
     protocol = plan()
     fixtures = cases()
