@@ -510,8 +510,8 @@ async def test_options_retry_rejudges_changed_instructions_and_can_refuse():
 
 @pytest.mark.parametrize("operation", OPERATIONS)
 async def test_policy_change_while_waiting_to_apply_cannot_commit(operation, monkeypatch):
-    import maf_compaction._composed as records_module
-    import maf_compaction._usersummary as users_module
+    from maf_compaction import _composed as records_module
+    from maf_compaction import _usersummary as users_module
     from maf_compaction._offload import off_loop
     from maf_compaction._prompt_judging import apply_if_current
 
@@ -726,3 +726,32 @@ async def test_parallel_sibling_refusal_finalizes_unapplied_generations():
     assert len(generated) == len(model.requests) > 0
     assert all(row.outcome == "not_applied" for row in generated)
     assert strategy.records_merged == 0
+
+
+@pytest.mark.parametrize("policy", ["skip", "chunk"])
+async def test_media_correction_during_description_retains_the_edited_turn(policy):
+    from test_media import Summarizer, history, image, users
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def describe(part, turn):
+        entered.set()
+        await release.wait()
+        return turn.text
+
+    client = Summarizer()
+    judge = Judge()
+    strategy = users(client, describe_media=describe, summary_input_policy=policy)
+    strategy.prompt_judging = controller(judge)
+    messages = history(["Original caption.", image()])
+    task = asyncio.create_task(strategy(messages))
+    await entered.wait()
+    messages[1].contents[0].text = "Corrected caption."
+    before = _sent(messages)
+    release.set()
+    assert not await task
+    assert _sent(messages) == before
+    assert not judge.calls and not client.requests
+    assert await strategy(messages)
+    assert "Corrected caption." in judge.calls[-1].source
+    assert "Original caption." not in judge.calls[-1].source

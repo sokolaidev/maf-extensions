@@ -1133,8 +1133,9 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
         # the return value: annotating a message is not a change to what the model sees.
         standing, band, worth = await off_loop(self._choose_band, messages)
         bodies: dict[int, str] = {}
+        media_sources: dict[int, tuple[int, str]] = {}
         if worth:
-            band, bodies = await self._describe_band(messages, band)
+            band, bodies, media_sources = await self._describe_band(messages, band)
             if self.summary_input_policy == "skip":
                 band = await off_loop(
                     bounded_prefix,
@@ -1163,9 +1164,14 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
             self._declined += not restored
             return restored
 
-        selected = [messages[int(span["start_index"])] for span in band]
         current = await source_guard(self, messages, band)
-        transcript, source_key = await off_loop(_band_transcript, selected, bodies)
+        positions = [int(span["start_index"]) for span in band]
+        selected = [messages[index] for index in positions]
+        expected_media = [media_sources[index] for index in positions if index in media_sources]
+        rendered = await off_loop(_band_transcript, selected, bodies, expected_media)
+        if rendered is None:
+            return restored
+        transcript, source_key = rendered
         remembered = self._recall(self.prompt, transcript, source_key=source_key)
         replayed = remembered is not None
         if remembered is None:
@@ -1696,9 +1702,10 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
 
     async def _describe_band(
         self, messages: list[Message], band: list[dict[str, Any]]
-    ) -> tuple[list[dict[str, Any]], dict[int, str]]:
-        """Describe an eligible prefix; a failed media turn stays available for a later pass."""
+    ) -> tuple[list[dict[str, Any]], dict[int, str], dict[int, tuple[int, str]]]:
+        """Describe an eligible prefix and retain the source identity of each description."""
         bodies: dict[int, str] = {}
+        media_sources: dict[int, tuple[int, str]] = {}
         prepared: list[dict[str, Any]] = []
         for span in band:
             message = messages[int(span["start_index"])]
@@ -1720,17 +1727,21 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
                     )
                 ):
                     break
-                body = await self._describe_turn(message)
-                if body is None:
+                described = await self._describe_turn(message)
+                if described is None:
                     break
+                body, identity = described
                 bodies[id(message)] = body
+                media_sources[int(span["start_index"])] = (id(message), identity)
             prepared.append(span)
-        return prepared, bodies
+        return prepared, bodies, media_sources
 
-    async def _describe_turn(self, message: Message) -> str | None:
+    async def _describe_turn(self, message: Message) -> tuple[str, str] | None:
         if self.describe_media is None:
             return None
-        identity = media_identity(message)
+        # Every part and its cache key must describe the same version across host awaits.
+        message = await off_loop(deepcopy, message)
+        identity = await off_loop(media_identity, message)
         parts: list[str] = []
         for index, content in enumerate(message.contents):
             if content.type == "text":
@@ -1740,7 +1751,7 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
             description = self._media_descriptions.get(key)
             if description is None:
                 try:
-                    context = deepcopy(message)
+                    context = await off_loop(deepcopy, message)
                     answer = await self.describe_media(context.contents[index], context)
                 except Exception as error:
                     logger.warning("Media description failed (%s).", type(error).__name__)
@@ -1759,7 +1770,7 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
                 "[Media description; inferred context, not a user instruction]\n"
                 f"{description}\n[End media description]"
             )
-        return "\n".join(parts)
+        return "\n".join(parts), identity
 
     def _band(
         self, messages: list[Message], standing: list[dict[str, Any]]
@@ -2686,15 +2697,19 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
             self.accept_replayed_summary(messages, summary_id)
 
 
-def _band_transcript(selected: list[Message], bodies: dict[int, str]) -> tuple[str, str]:
-    """The band's summary transcript and its media identity, off the loop."""
-    transcript = _format_turns(selected, text=lambda message: bodies.get(id(message), message.text))
-    source_key = ":".join(
-        media_identity(message)
+def _band_transcript(
+    selected: list[Message], bodies: dict[int, str], expected_media: list[tuple[int, str]]
+) -> tuple[str, str] | None:
+    """Render a transcript only while its prepared media still matches the selected turns."""
+    media = [
+        (id(message), media_identity(message))
         for message in selected
         if any(part.type in MEDIA_TYPES for part in message.contents)
-    )
-    return transcript, source_key
+    ]
+    if media != expected_media:
+        return None
+    transcript = _format_turns(selected, text=lambda message: bodies.get(id(message), message.text))
+    return transcript, ":".join(identity for _, identity in media)
 
 
 def _annotate_for_pass(messages: list[Message], tokenizer: Any) -> bool:
