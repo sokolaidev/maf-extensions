@@ -23,6 +23,8 @@ from maf_compaction import (
     PromptRubric,
     PromptVerdict,
     RecordRoleIdentity,
+    ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
+    ToolResultAnchoredSummarizationCompactionStrategy,
     make_systemone_prompt_judge,
 )
 from maf_compaction._toolsummary import consolidatable_record_groups, record_bodies
@@ -85,6 +87,14 @@ async def run(strategy, history, before_send=False):
 @pytest.mark.parametrize("before_send", [False, True])
 async def test_normal_paths_judge_exact_request_before_generation(operation, decision, before_send):
     strategy, user, history = await scenario(operation)
+    if before_send and operation in ("summary", "fold"):
+        strategy = ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy(
+            tokenizer=user.tokenizer,
+            tool_results=ToolResultAnchoredSummarizationCompactionStrategy(
+                max_input_tokens=user.max_input_tokens, tokenizer=user.tokenizer
+            ),
+            user_turns=user, overflow_policy="raise", harder_attempts=0,
+        )
     judge = Judge(decision if decision != "failure" else "allow", fail=decision == "failure")
     model = cast(Any, user.client)
     start = len(model.requests)
