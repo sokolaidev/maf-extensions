@@ -88,6 +88,7 @@ async def run(strategy, history, before_send=False):
 async def test_normal_paths_judge_exact_request_before_generation(operation, decision, before_send):
     strategy, user, history = await scenario(operation)
     if before_send and operation in ("summary", "fold"):
+        user.remembered_requests = max(user.remembered_requests, 2)
         strategy = ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy(
             tokenizer=user.tokenizer,
             tool_results=ToolResultAnchoredSummarizationCompactionStrategy(
