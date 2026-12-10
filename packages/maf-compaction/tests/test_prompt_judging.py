@@ -500,13 +500,14 @@ async def test_options_retry_rejudges_changed_instructions_and_can_refuse():
 async def test_policy_change_while_waiting_to_apply_cannot_commit(operation, monkeypatch):
     import maf_compaction._composed as records_module
     import maf_compaction._usersummary as users_module
+    from maf_compaction._offload import off_loop
     from maf_compaction._prompt_judging import apply_if_current
 
     strategy, user, history = await scenario(operation)
     judging = controller(Judge())
     user.prompt_judging = judging
     module = records_module if operation in ("merge", "rewrite") else users_module
-    original = module.off_loop
+    original = off_loop
     reached = False
 
     async def delayed(step, *args, **kwargs):
