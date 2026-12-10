@@ -141,8 +141,8 @@ def assess(directory: Path, image_id: str, *, require_clean: bool = True) -> dic
     runtime = directory / "runtime.json"
     runtime_data = read(runtime) if runtime.exists() else {}
     profile = runtime_data.get("profile")
-    if profile == "document-export":
-        verify_profile_inventory(sbom, "document-export")
+    if profile == "document-export" or (require_clean and profile in {"shell", "codeact-tools"}):
+        verify_profile_inventory(sbom, profile)
     if profile in BICEP_PROFILES:
         from bicep_source import verify_crypto_inventory
         from bicep_source import verify_inventory as verify_bicep_inventory

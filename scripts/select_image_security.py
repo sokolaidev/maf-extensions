@@ -122,6 +122,7 @@ SCRIPT_INPUTS = {
     "images/shell-sandbox/Dockerfile": ("codeact-tools", "shell"),
     "images/shell-sandbox/image.json": ("codeact-tools", "shell"),
     "images/shell-sandbox/install.py": ("codeact-tools", "shell"),
+    "images/shell-sandbox/test_crypto.ps1": ("codeact-tools", "shell"),
     "scripts/acas_qualification.py": (),
     "scripts/codeact_tools_qualification.py": ("codeact-tools",),
     "scripts/check_shell_image.py": ("shell",),

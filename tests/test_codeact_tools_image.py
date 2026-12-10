@@ -20,7 +20,7 @@ from image_layer_archive import ACAS_PROFILES  # noqa: E402
 from select_image_security import affected  # noqa: E402
 
 
-@pytest.mark.parametrize("filename", ["Dockerfile", "install.py", "image.json"])
+@pytest.mark.parametrize("filename", ["Dockerfile", "install.py", "image.json", "test_crypto.ps1"])
 def test_shared_inputs_select_both_profiles(filename):
     assert set(affected("images/shell-sandbox/" + filename)) == {"shell", "codeact-tools"}
 
@@ -29,6 +29,9 @@ def test_codeact_target_uses_common_interpreters_and_checksum_pinned_jq():
     assert "codeact-tools" in ACAS_PROFILES
     recipe = (ROOT / "images/shell-sandbox/Dockerfile").read_text()
     common, tools = recipe.split("FROM runtime AS codeact-runtime")
+    assert "libssl3" not in common and "libcrypto3" not in common
+    assert "openssl-4.0-libssl>=4.0.4-r0" in common
+    assert "openssl-4.0-libcrypto>=4.0.4-r0" in common
     assert "/recipe/install.py bash " in common and "/recipe/install.py powershell " in common
     tools = tools.split("FROM python:")[0]
     assert "FROM scratch AS codeact-tools" in tools and "USER 0" in tools

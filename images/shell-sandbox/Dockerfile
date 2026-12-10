@@ -1,6 +1,6 @@
 FROM cgr.dev/chainguard/wolfi-base:latest@sha256:94fa13e26d449f7d78dbcd02d12ea37a0da80d24fcc3e1f17b95d515dec607a7 AS runtime
 RUN apk upgrade --no-cache && apk add --no-cache 'openssl-4.0-libssl>=4.0.4-r0' 'openssl-4.0-libcrypto>=4.0.4-r0' \
-    python-3.14 ca-certificates-bundle icu libssl3 libcrypto3 libstdc++ \
+    python-3.14 ca-certificates-bundle icu libstdc++ \
     && python3 -c "import ssl, sys; assert sys.version_info[:2] == (3, 14); assert ssl.HAS_PSK" \
     && mkdir -p /usr/local/bin \
     && ln -s /usr/bin/python3 /usr/local/bin/python3

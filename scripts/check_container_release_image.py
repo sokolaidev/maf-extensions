@@ -5,7 +5,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import subprocess
+import tarfile
+import tempfile
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -47,6 +50,9 @@ def check(
             published = published_runtime[identity_key]
             if not isinstance(published, dict) or not published:
                 raise ValueError("Published runtime lacks the image's build identity")
+    crypto: dict[str, Any] = {}
+    if profile in {"shell", "codeact-tools"} and published_runtime is None:
+        crypto["powerShellCrypto"] = _check_powershell_crypto(profile, image_id)
     if profile == "antivirus":
         import antivirus_qualification
 
@@ -88,6 +94,7 @@ def check(
             "kind": "offline-sdk-consumer",
             "passed": True,
             "codeactTools": result,
+            **crypto,
             "containersRemaining": result["containersRemaining"],
             "liveDeploymentVerified": False,
         }
@@ -213,6 +220,104 @@ def check(
         ]
     else:
         raise ValueError("No runtime qualification for this profile")
+    output = _run_smoke(profile, image_id, command)
+    result = None
+    evidence_key = "bicepAvm" if profile == "bicep-avm" else "terraformAvm"
+    if profile == "bicep":
+        evidence_key = "bicep"
+        result = bicep_qualification.evidence(output, published=published)
+    elif profile == "bicep-avm":
+        result = bicep_avm_qualification.evidence(output, published=published)
+    elif profile in {"terraform-avm", "opentofu-avm"}:
+        evidence_key = "terraformAvm" if profile == "terraform-avm" else "opentofuAvm"
+        result = terraform_avm_qualification.evidence(
+            output, profile.split("-")[0], published=published
+        )
+    elif profile == "terraform-random":
+        evidence_key = "terraformRandom"
+        result = terraform_random_qualification.evidence(output, published=published)
+    elif profile == "opentofu-random":
+        evidence_key = "opentofuRandom"
+        result = opentofu_random_qualification.evidence(output, published=published)
+    if profile == "shell":
+        import shell_qualification
+
+        result = asyncio.run(shell_qualification.check(image_id))
+        result["analyzerFixturesPassed"] = True
+        return {
+            "imageId": image_id,
+            "profile": profile,
+            "checkedAt": now(),
+            "kind": "offline-sdk-consumer",
+            "passed": True,
+            "shell": result,
+            **crypto,
+            "containersRemaining": result["containersRemaining"],
+            "liveDeploymentVerified": False,
+        }
+    return {
+        "imageId": image_id,
+        "profile": profile,
+        "checkedAt": now(),
+        **({evidence_key: result} if result is not None else {}),
+        "containersRemaining": [],
+        "kind": "offline-packaging",
+        "passed": True,
+        "liveDeploymentVerified": False,
+    }
+
+
+def _check_powershell_crypto(profile: str, image_id: str) -> dict[str, Any]:
+    context = ROOT / "images/shell-sandbox"
+    probe = (context / "test_crypto.ps1").read_text(encoding="utf-8")
+    command = [
+        "/opt/powershell/pwsh",
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        probe,
+    ]
+    evidence = json.loads(_run_smoke(profile, image_id, command, verify_openssl=True))
+    libraries = sorted(evidence["libraries"])
+    if (
+        evidence["powerShell"] != read(context / "image.json")["powershell"]["version"]
+        or evidence["signatureVerified"] is not True
+        or evidence["tls"] not in {"Tls12", "Tls13"}
+        or not evidence["pythonSSL"].startswith("OpenSSL 4.")
+        or len(libraries) != 2
+        or not re.fullmatch(r"libcrypto\.so\.4(?:\.\d+)*", libraries[0])
+        or not re.fullmatch(r"libssl\.so\.4(?:\.\d+)*", libraries[1])
+    ):
+        raise ValueError(f"{profile} failed OpenSSL 4 qualification")
+    evidence["filesystemVerified"] = True
+    print(f"{profile} {image_id} PowerShell crypto: {json.dumps(evidence)}")
+    return evidence
+
+
+def _verify_openssl_filesystem(name: str) -> None:
+    # Export before starting the probe so private directories are covered without extra capabilities.
+    required = {"libcrypto", "libssl"}
+    with tempfile.TemporaryFile() as rootfs:
+        subprocess.run(["docker", "export", name], stdout=rootfs, check=True, timeout=120)
+        rootfs.seek(0)
+        with tarfile.open(fileobj=rootfs, mode="r|") as archive:
+            for entry in archive:
+                for path in (entry.name, entry.linkname):
+                    match = re.search(r"(?:^|/)(libcrypto|libssl)\.so\.([34])(?:\.|$)", path)
+                    if not match:
+                        continue
+                    if match[2] == "3":
+                        raise ValueError(f"OpenSSL 3 library in container filesystem: {path!r}")
+                    if entry.isfile() or entry.islnk():
+                        required.discard(match[1])
+    if required:
+        raise ValueError(f"Missing OpenSSL 4 libraries in container filesystem: {sorted(required)}")
+
+
+def _run_smoke(
+    profile: str, image_id: str, command: list[str], *, verify_openssl: bool = False
+) -> bytes:
     name = "maf-release-check-" + uuid4().hex
     create = [
         "docker",
@@ -244,36 +349,22 @@ def check(
         image_id,
         *command[1:],
     ]
+    if verify_openssl:
+        create[2:2] = ["--env", "HOME=/tmp"]
     if profile in {"bicep", "bicep-avm"}:
         create[2:2] = ["--env", "DOTNET_BUNDLE_EXTRACT_BASE_DIR=/tmp/dotnet-bundle"]
     if profile == "bicep":
         create[2:2] = ["--tmpfs", f"{bicep_qualification.WORK}:rw,noexec,size=16m"]
     subprocess.run(create, check=True, capture_output=True, timeout=30)
     try:
+        if verify_openssl:
+            _verify_openssl_filesystem(name)
         start = ["docker", "start", "--attach", name]
         output = asyncio.run(
             _smoke_output(start, timeout=360)
             if profile in {"terraform-avm", "opentofu-avm", "opentofu-random", "terraform-random"}
             else _smoke_output(start)
         )
-        result = None
-        evidence_key = "bicepAvm" if profile == "bicep-avm" else "terraformAvm"
-        if profile == "bicep":
-            evidence_key = "bicep"
-            result = bicep_qualification.evidence(output, published=published)
-        elif profile == "bicep-avm":
-            result = bicep_avm_qualification.evidence(output, published=published)
-        elif profile in {"terraform-avm", "opentofu-avm"}:
-            evidence_key = "terraformAvm" if profile == "terraform-avm" else "opentofuAvm"
-            result = terraform_avm_qualification.evidence(
-                output, profile.split("-")[0], published=published
-            )
-        elif profile == "terraform-random":
-            evidence_key = "terraformRandom"
-            result = terraform_random_qualification.evidence(output, published=published)
-        elif profile == "opentofu-random":
-            evidence_key = "opentofuRandom"
-            result = opentofu_random_qualification.evidence(output, published=published)
     finally:
         subprocess.run(
             ["docker", "rm", "--force", name], check=True, capture_output=True, timeout=30
@@ -287,31 +378,7 @@ def check(
     ).stdout.strip()
     if remaining:
         raise ValueError(f"{profile} qualification left its container behind")
-    if profile == "shell":
-        import shell_qualification
-
-        result = asyncio.run(shell_qualification.check(image_id))
-        result["analyzerFixturesPassed"] = True
-        return {
-            "imageId": image_id,
-            "profile": profile,
-            "checkedAt": now(),
-            "kind": "offline-sdk-consumer",
-            "passed": True,
-            "shell": result,
-            "containersRemaining": result["containersRemaining"],
-            "liveDeploymentVerified": False,
-        }
-    return {
-        "imageId": image_id,
-        "profile": profile,
-        "checkedAt": now(),
-        **({evidence_key: result} if result is not None else {}),
-        "containersRemaining": [],
-        "kind": "offline-packaging",
-        "passed": True,
-        "liveDeploymentVerified": False,
-    }
+    return output
 
 
 def main() -> None:

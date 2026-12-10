@@ -80,6 +80,24 @@ def outcome(data, *, policy=ShellPolicy(), hidden=False):
     )
 
 
+@pytest.mark.parametrize("version", ["7.6.8", "7.6.11"])
+def test_accepts_matching_shell_images(version):
+    data = envelope()
+    data["identity"] = {**IDENTITY, "powershell": version}
+    outcome(data)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"powershell": "7.6.10"}, {"powershell": "7.6.8", "shellcheck": "unknown"}],
+)
+def test_rejects_unqualified_analyzer_combinations(changes):
+    data = envelope()
+    data["identity"] = {**IDENTITY, **changes}
+    with pytest.raises(ValueError, match="unsupported launcher identity"):
+        outcome(data)
+
+
 class RecordingSandbox(InProcessSandbox):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
