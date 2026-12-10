@@ -1321,7 +1321,10 @@ def test_reported_inputs_follow_published_profile_route_and_dependencies():
         inputs = tracker.reported_inputs(profile, "source")
         assert inputs and request not in inputs
         assert all((ROOT / path).exists() for path in inputs)
-    assert tracker.reported_inputs("antivirus", None) == {"images/antivirus-sandbox/Dockerfile"}
+    assert tracker.reported_inputs("antivirus", None) == {
+        "images/antivirus-sandbox/Dockerfile",
+        "images/antivirus-sandbox/APKBUILD",
+    }
     tofu = tracker.reported_inputs("opentofu-random", None)
     assert "images/terraform-sandbox/dependencies.opentofu.json" in tofu
     assert "images/terraform-sandbox/dependencies.terraform.json" not in tofu

@@ -259,6 +259,7 @@ def test_failure_opens_or_comments_on_its_own_tracker_across_all_pages(
         else:
             assert "does not automatically close" in body["body"]
         expected_packages = {
+            "antivirus-sqlite-update.yml": {"maf-sandbox-antivirus"},
             "daily-image-schedule.yml": {"maf-sandbox"},
             "codeql.yml": {"maf-sandbox-docker", "maf-sandbox-wslc"},
             "bicep-catalog.yml": {"maf-sandbox-bicep"},

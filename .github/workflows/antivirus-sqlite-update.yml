@@ -1,0 +1,117 @@
+name: Antivirus SQLite updates
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: antivirus-sqlite-update
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    if: github.repository == 'sokolaidev/maf-extensions' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      digest: ${{ steps.discover.outputs.digest }}
+      version: ${{ steps.discover.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the official SQLite source archives
+        id: discover
+        run: |
+          version=$(python3 scripts/update_antivirus_sqlite.py)
+          recipe=images/antivirus-sandbox/APKBUILD
+          if ! git diff --quiet -- "$recipe"; then
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+            sha256sum "$recipe" | awk '{print "digest=" $1}' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: steps.discover.outputs.digest != ''
+      - name: Build and exercise the antivirus image
+        if: steps.discover.outputs.digest != ''
+        run: |
+          docker build --platform linux/amd64 -t maf-antivirus:sqlite-update images/antivirus-sandbox
+          uv run --locked python scripts/antivirus_qualification.py --image maf-antivirus:sqlite-update --output "$RUNNER_TEMP/antivirus"
+
+  propose:
+    needs: qualify
+    if: needs.qualify.outputs.digest != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Recheck the qualified recipe on current main
+        id: verify
+        env:
+          DIGEST: ${{ needs.qualify.outputs.digest }}
+        run: |
+          if [[ $(git rev-parse HEAD) != "$GITHUB_SHA" ]]; then
+            echo "Main changed during qualification. The next check will use the new commit." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python3 scripts/update_antivirus_sqlite.py
+          echo "$DIGEST  images/antivirus-sandbox/APKBUILD" | sha256sum --check
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Mint the image update identity
+        if: steps.verify.outputs.ready == 'true'
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.IMAGE_REMEDIATION_APP_CLIENT_ID }}
+          private-key: ${{ secrets.IMAGE_REMEDIATION_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: maf-extensions
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Open or refresh the SQLite update PR
+        if: steps.verify.outputs.ready == 'true'
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
+        with:
+          token: ${{ steps.app.outputs.token }}
+          branch: bot/antivirus-sqlite-update
+          base: main
+          add-paths: images/antivirus-sandbox/APKBUILD
+          commit-message: "build: update SQLite to ${{ needs.qualify.outputs.version }} in the antivirus image"
+          title: "build: update SQLite to ${{ needs.qualify.outputs.version }} in the antivirus image"
+          body: |
+            ## Summary
+
+            Update the antivirus image to SQLite ${{ needs.qualify.outputs.version }} using the [official source archives](https://www.sqlite.org/download.html).
+
+            ## Verification
+
+            The [updater run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) verified both archive hashes, built the Linux/amd64 image, checked the SQLite version loaded by Python, and ran offline antivirus scan and signed database-update checks. Image publication follows the protected release workflow.
+
+  report-failure:
+    needs: [qualify, propose]
+    if: always() && (needs.qualify.result == 'failure' || needs.propose.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Report an incomplete SQLite update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 scripts/report_workflow_failure.py
+          --marker '<!-- antivirus-sqlite-update-failure -->'
+          --title 'Antivirus SQLite updates need attention'
+          --reproduce 'Inspect the failed updater run or dispatch antivirus-sqlite-update.yml on main.'
+          --expected 'Verify both SQLite release archives and open a source PR after the new image passes antivirus qualification.'
+          --packages maf-sandbox-antivirus

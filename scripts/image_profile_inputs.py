@@ -35,6 +35,7 @@ RUNTIME_RECIPES = {
 
 # Files consumed from the primary build context by each target.
 CONTEXT_FILES = {
+    "antivirus": ("APKBUILD",),
     "azure-pricing": ("image.json", "install.py"),
     "document": ("requirements.txt",),
     "document-export": (

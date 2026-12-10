@@ -111,7 +111,7 @@ def build_inputs(root: Path) -> list[Path]:
         if path.is_file()
         and (
             (parent == "images" and path.suffix in {".json", ".csproj", ".props"})
-            or path.name in {"go.mod", "go.sum", "requirements.txt"}
+            or path.name in {"APKBUILD", "go.mod", "go.sum", "requirements.txt"}
             or (path.name == "imports.go" and path.parent.name == "dependencies")
         )
     ]

@@ -2,14 +2,15 @@ FROM python:3.14.11-alpine3.24@sha256:1f1c76639ff21e4f10a23a20bfff1a9a091ccad835
 
 FROM base AS sqlite-build
 
-# Build the newer recipe against the same Alpine release as the runtime.
-ADD --checksum=sha256:de648fc75c4ec249f958c9cf557793ab35a5a9e90b7d8758a3ec654f483117bd https://raw.githubusercontent.com/alpinelinux/aports/f8081b25590214e2695a4faa77c7892bd902a4e8/main/sqlite/APKBUILD /build/sqlite/APKBUILD
+ADD --checksum=sha256:de648fc75c4ec249f958c9cf557793ab35a5a9e90b7d8758a3ec654f483117bd https://raw.githubusercontent.com/alpinelinux/aports/f8081b25590214e2695a4faa77c7892bd902a4e8/main/sqlite/APKBUILD /build/sqlite/alpine.APKBUILD
 WORKDIR /build/sqlite
+COPY APKBUILD .
 RUN apk add --no-cache abuild build-base readline-dev \
     && abuild-keygen -anq \
     && cp /root/.abuild/*.rsa.pub /etc/apk/keys/ \
     && abuild -FK \
     && mkdir /sqlite-package \
+    && sed -n 's/^pkgver=//p' APKBUILD > /sqlite-package/version \
     && cp /root/packages/*/"$(apk --print-arch)"/sqlite-libs-*.apk /root/.abuild/*.rsa.pub /sqlite-package/ \
     && cp src/sqlite-src-*/LICENSE.md /sqlite-package/LICENSE.md
 
@@ -36,7 +37,7 @@ RUN --mount=type=bind,from=sqlite-build,source=/sqlite-package,target=/sqlite-pa
     && apk add --no-network --keys-dir /sqlite-package /sqlite-package/sqlite-libs-*.apk \
     && apk add --no-cache clamav-scanner=1.4.7-r0 \
     && install -Dm644 /sqlite-package/LICENSE.md /usr/share/licenses/sqlite/LICENSE.md \
-    && python3 -I -c 'import sqlite3; assert sqlite3.sqlite_version == "3.54.1", sqlite3.sqlite_version' \
+    && test "$(python3 -I -c 'import sqlite3; print(sqlite3.sqlite_version)')" = "$(cat /sqlite-package/version)" \
     && mkdir -p /maf-sandbox/work
 COPY --from=seed /opt/maf-antivirus/seed /opt/maf-antivirus/seed
 

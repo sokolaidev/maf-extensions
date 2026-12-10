@@ -1,0 +1,13 @@
+# Keep Alpine's build flags and package split while tracking SQLite's release archives.
+. "$startdir/alpine.APKBUILD"
+pkgver=3.55.0
+pkgrel=0
+_year=2026
+_ver=3550000
+source="https://www.sqlite.org/$_year/sqlite-autoconf-$_ver.tar.gz
+	https://www.sqlite.org/$_year/sqlite-src-$_ver.zip"
+builddir="$srcdir/$pkgname-autoconf-$_ver"
+sha512sums="
+442141e24bd3b0eac045c876faaefede5033b2e8517aaf3bc66e57cf0b391c3688c891dd27756040a738892d759500a5f2effca45ed84c768ca0f768d4249867  sqlite-autoconf-3550000.tar.gz
+baa5202363cce1f38c90f9671487191c173e95e3dd0bcf2dacb5238cf1bc031d1846d9ad6a80f368dddbd06bf61ee7f409e284cd63fdc368d402a27145f50bf9  sqlite-src-3550000.zip
+"
