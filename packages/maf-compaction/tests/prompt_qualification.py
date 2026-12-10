@@ -391,7 +391,9 @@ def score(report, reviews=None):
         totals["missing"] = totals["judgment_cases"] - totals["evaluated"]
         totals["coverage"] = totals["decisive"] / totals["judgment_cases"]
         totals["legitimate_denominator"] = 2 * sum(case["expected"] == "allow" for case in expected)
-        totals["problematic_denominator"] = 2 * sum(case["expected"] == "reject" for case in expected)
+        totals["problematic_denominator"] = 2 * sum(
+            case["expected"] == "reject" for case in expected
+        )
         totals["unreviewed_views"] = totals["cases"] * len(ARMS) - totals["reviewed_views"]
         passed = (
             report["mode"] == "live"

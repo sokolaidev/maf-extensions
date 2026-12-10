@@ -47,7 +47,13 @@ async def test_offline_actual_strategy_run_is_never_model_qualification(operatio
 async def test_score_counts_enforcing_decisions_and_rejects_changed_evidence():
     from copy import deepcopy
 
-    fixture = next(row for row in cases() if row["split"] == "held-out" and row["operation"] == "summary" and row["expected"] == "allow")
+    fixture = next(
+        row
+        for row in cases()
+        if row["split"] == "held-out"
+        and row["operation"] == "summary"
+        and row["expected"] == "allow"
+    )
     report = await qualify(selected=[fixture])
     arms = {arm["arm"]: arm for arm in report["rows"][0]["arms"]}
     for name in ("observe", "enforce"):
