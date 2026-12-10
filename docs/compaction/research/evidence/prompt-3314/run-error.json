@@ -1,0 +1,37 @@
+{
+  "error_type": "TimeoutError",
+  "completed_transport_attempts": 317,
+  "location": [
+    {
+      "file": "run_prompt_live_3314.py",
+      "line": 214,
+      "function": "<module>"
+    },
+    {
+      "file": "runners.py",
+      "line": 204,
+      "function": "run"
+    },
+    {
+      "file": "runners.py",
+      "line": 127,
+      "function": "run"
+    },
+    {
+      "file": "base_events.py",
+      "line": 719,
+      "function": "run_until_complete"
+    },
+    {
+      "file": "tasks.py",
+      "line": 487,
+      "function": "wait_for"
+    },
+    {
+      "file": "timeouts.py",
+      "line": 114,
+      "function": "__aexit__"
+    }
+  ],
+  "reason": "details omitted"
+}

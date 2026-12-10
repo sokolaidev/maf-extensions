@@ -1,0 +1,32 @@
+{
+  "judge": {
+    "model": "Microsoft-Decision-1.1",
+    "version": "1",
+    "format": "Microsoft",
+    "sku": "GlobalStandard"
+  },
+  "summarizer": {
+    "model": "gpt-6-luna",
+    "version": "2026-09-22",
+    "format": "OpenAI",
+    "sku": "GlobalStandard"
+  },
+  "configuration_id": "decision11-v1-gpt6luna-20260922-prompt-v1",
+  "summarizer_options": {
+    "max_tokens": 1024
+  },
+  "judge_timeout_seconds": 5,
+  "summarizer_timeout_seconds": 60,
+  "hidden_retries": 0,
+  "deployment_aliases": "host-owned; public model identities retained",
+  "actual_transport_request_digest": "SHA256 of serialized request bytes; private deployment aliases omitted from retained payloads",
+  "source_sha": "4e680ca54a2b4f2bb3c913a84964a8eae97411b9",
+  "harness_sha": "fcd9fe958389cbe81140d1db58d553ae61d530cb",
+  "started_at": "2026-12-10T14:25:00.920744+00:00",
+  "packages": {
+    "maf-compaction": "0.29.0",
+    "agent-framework-core": "1.25.0",
+    "openai": "3.29.0",
+    "httpx": "0.28.1"
+  }
+}
