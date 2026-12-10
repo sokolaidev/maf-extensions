@@ -42,7 +42,12 @@ def _freeze(value: Any) -> Any:
     if type(value) in (int, bool, float):
         return (type(value), value)
     if isinstance(value, Content):
-        return tuple((key, _freeze(item)) for key, item in vars(value).items() if item is not None)
+        # Compaction checks only whether the client attached a raw representation.
+        return tuple(
+            (key, True if key == "raw_representation" else _freeze(item))
+            for key, item in vars(value).items()
+            if item is not None
+        )
     if isinstance(value, dict):
         return (
             dict,

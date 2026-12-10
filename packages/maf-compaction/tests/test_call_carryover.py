@@ -257,6 +257,7 @@ async def test_settled_tool_rounds_match_full_passes(
     ):
         _counting(monkeypatch, owner, name, work)
     asked = len(summarizer.requests)
+    raw = None
     for call in range(1, 10):
         work.clear()
         actual, expected = host.hand(), reference.hand()
@@ -264,13 +265,21 @@ async def test_settled_tool_rounds_match_full_passes(
         assert included_token_count(actual) == included_token_count(expected)
         assert [m.to_dict() for m in actual] == [m.to_dict() for m in expected]
         assert strategy.session_state() == full.session_state()
+        if raw is not None:
+            assert any(
+                part.raw_representation is raw
+                for message in project_included_messages(actual)
+                for part in message.contents
+            )
         if call >= 3:
             assert work["_resume_record_phase"] == 1
             assert work["_over"] == work["_replay_record_edits"] == work["_annotate_messages"] == 0
         if call >= 8:
             assert work["_record_candidates"] == 0
+        raw = object()
         for loop in (host, reference):
             loop.answered(call)
+            loop.store[-1].contents[0].raw_representation = raw
             loop.store[-1].contents.insert(0, Content.from_text_reasoning(text="checking"))
             loop.carried_in[0].contents[0].result = f"delivery CODE-{call:05}"
     assert strategy.calls_resumed == 8
@@ -450,7 +459,17 @@ async def test_stored_merges_share_a_view_only_for_matching_windows(
 
 @pytest.mark.parametrize(
     "change",
-    ["new-record", "reused-call", "edited-result", "budget", "saved-edit", "trigger", "new-turn"],
+    [
+        "new-record",
+        "reused-call",
+        "edited-result",
+        "raw-added",
+        "raw-removed",
+        "budget",
+        "saved-edit",
+        "trigger",
+        "new-turn",
+    ],
 )
 async def test_settled_tool_round_rechecks_changed_inputs(
     monkeypatch: pytest.MonkeyPatch,
@@ -468,12 +487,16 @@ async def test_settled_tool_round_rechecks_changed_inputs(
         for call in (1, 2, 3):
             await _compact(compactor, loop.hand())
             loop.answered(call)
+            if change == "raw-removed":
+                loop.carried_in[0].contents[0].raw_representation = {}
         if change == "new-record":
             loop.store[-1], loop.carried_in[0] = _record_pair(999)
         elif change == "reused-call":
             loop.store[-1].contents[0].call_id = loop.carried_in[0].contents[0].call_id = "run1"
         elif change == "edited-result":
             loop.store[-2].contents[0].result = "edited in place"
+        elif change in {"raw-added", "raw-removed"}:
+            loop.store[-2].contents[0].raw_representation = {} if change == "raw-added" else None
         elif change == "budget":
             compactor.max_input_tokens = 256
         elif change == "trigger":
