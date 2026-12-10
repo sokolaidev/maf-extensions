@@ -1000,6 +1000,51 @@ def test_the_value_rule_finds_what_cannot_be_reconstructed_and_leaves_prose_alon
     assert {token.lower() for token in _distinctive_tokens(text)} == expected
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        (
+            r'{"hits":[{"text":"app\u0027s rule.\n1. \u0060SKU-123\u0060"},'
+            r'{"text":"doesn\u0027t use \ud83d\ude80456 or caf\u00e9789"}]}'
+        ),
+        r"app\u0027s rule.\n1. \u0060SKU-123\u0060 doesn\u0027t use \ud83d\ude80456 or café789",
+    ],
+)
+def test_json_and_escaped_prose_yield_only_the_visible_values(text: str) -> None:
+    assert _distinctive_tokens(text) == {"SKU-123", "🚀456", "café789"}
+
+
+def test_literal_backslashes_and_json_number_spellings_survive_tokenization() -> None:
+    path = r"C:\new\test42.log"
+    unc = r"\\server\new\test42.log"
+    literal = r"ID-42\nsuffix"
+    assert _distinctive_tokens(f"{path} {unc}") == {path, unc.lstrip("\\")}
+    encoded = json.dumps([path, unc, literal])
+    assert _distinctive_tokens(f'{{"paths":{encoded},"value":1.2300e+04}}') == {
+        path,
+        unc.lstrip("\\"),
+        literal,
+        "1.2300e+04",
+    }
+    assert _distinctive_tokens(r"ID-42\unknown\u12xz") == {r"ID-42\unknown\u12xz"}
+
+
+async def test_record_coverage_compares_decoded_values_on_both_sides() -> None:
+    strategy = _strategy(max_input_tokens=5_000)
+    messages = _conversation(
+        tool_turns=2,
+        result_values=lambda index: (
+            rf'{{"text":"app\u0027s rule.\n1. \u0060SKU-{index}234\u0060"}}'
+        ),
+        record=r"Recorded:\nSKU-0234 and sku-1234",
+    )
+
+    assert await strategy(messages)
+    assert strategy.groups_kept_uncovered == 1
+    assert "SKU-0234\\u0060" not in _rendered(messages)
+    assert "SKU-1234\\u0060" in _rendered(messages)
+
+
 async def test_a_record_that_changes_a_values_case_does_not_cover_it() -> None:
     """A case-sensitive identifier quoted in another case is another value, so the group stays."""
     verbatim, lowered = _strategy(max_input_tokens=16_000), _strategy(max_input_tokens=16_000)

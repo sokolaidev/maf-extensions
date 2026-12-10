@@ -757,6 +757,25 @@ def _table_rows(text: str) -> dict[int, tuple[str, str]]:
     return rows
 
 
+_JSON_ESCAPE = r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})'
+_PATH_CHAR = rf"[^\s{re.escape(RECORD_VALUE_SEPARATORS)}]"
+_COVERAGE_TEXT = re.compile(
+    rf'"(?:[^"\\\x00-\x1f]++|{_JSON_ESCAPE})*+"'
+    rf"|(?P<path>(?:\b[A-Za-z]:\\(?!\\)|\\\\(?=[\w.-]+\\(?!\\))){_PATH_CHAR}*)"
+    rf"|(?:{_JSON_ESCAPE})+"
+)
+
+
+def _read_coverage_text(match: re.Match[str]) -> str:
+    """Decode one JSON string or escape run, leaving bare Windows paths literal."""
+    piece = match[0]
+    if "\\" not in piece or match.lastgroup == "path":
+        return piece
+    if piece.startswith('"'):
+        return f" {json.loads(piece)} "
+    return cast(str, json.loads(f'"{piece}"'))
+
+
 def _tokens(text: str, *, fold_case: bool = True) -> list[str]:
     """Split ``text`` into the words a record and a tool result can be compared through.
 
@@ -793,9 +812,9 @@ def _tokens(text: str, *, fold_case: bool = True) -> list[str]:
     - *Values containing a separator.* A quoted string with a comma inside it comes out as two
       tokens. The record is read with this same function, so a record quoting it verbatim comes
       out as the same two tokens and still matches; what is lost is the one-token form.
-    - *Windows paths and escapes.* The backslash is not a separator, so a path like
-      ``C:/logs/app2.log`` written with backslashes stays whole, and a JSON string with escaped
-      quotes keeps its escapes.
+
+    JSON strings and escape sequences in text fragments are decoded once before splitting.
+    Bare Windows drive and UNC paths retain their backslashes.
 
     Args:
         text: The text to read.
@@ -806,6 +825,8 @@ def _tokens(text: str, *, fold_case: bool = True) -> list[str]:
     Returns:
         The tokens, in order, duplicates included.
     """
+    if "\\" in text:
+        text = _COVERAGE_TEXT.sub(_read_coverage_text, text)
     found: list[str] = []
     for piece in text.translate(_SEPARATOR_TABLE).split():
         token = piece.strip(string.punctuation)
@@ -862,7 +883,7 @@ type _RecordCandidate = tuple[dict[str, Any], set[str], frozenset[str]]
 
 DEFAULT_RESULT_TOKEN_CACHE_BYTES: Final = 64 * 1024 * 1024
 # Bump when group text, distinctive tokens or table-row handling changes their meaning.
-_RESULT_TOKEN_VERSION: Final = 1
+_RESULT_TOKEN_VERSION: Final = 2
 
 
 class ResultTokenStore(Protocol):
