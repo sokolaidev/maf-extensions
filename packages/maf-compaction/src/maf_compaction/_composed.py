@@ -101,9 +101,9 @@ from ._preserve import (
     superseding,
 )
 from ._prompt_judging import (
-    apply_if_current,
     PromptJudgmentRefused,
     PromptObservation,
+    apply_if_current,
     configured,
     current_prompt_attempt,
     include_prompt_observations,
@@ -6953,7 +6953,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 required,
             )
         applied, edit = await off_loop(
-            apply_if_current, current, self._accept_record, messages, groups, record_text, transcript
+            apply_if_current,
+            current,
+            self._accept_record,
+            messages,
+            groups,
+            record_text,
+            transcript,
         )
         if not applied:
             return "skipped"

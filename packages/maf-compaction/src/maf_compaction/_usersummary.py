@@ -54,10 +54,10 @@ from ._media import MEDIA_TYPES, annotate_token_counts, media_identity
 from ._offload import off_loop
 from ._preserve import PRESERVE_REASON_KEY, any_preserved, set_preserved
 from ._prompt_judging import (
-    apply_if_current,
     PromptJudging,
     PromptJudgmentRefused,
     PromptOperation,
+    apply_if_current,
     prompt_operation,
     prompt_pass,
     prompt_sources,
@@ -1216,7 +1216,12 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
                 self._summary_failed()
             return restored
         applied, _ = await off_loop(
-            apply_if_current, current, self._replace, messages, band, summary,
+            apply_if_current,
+            current,
+            self._replace,
+            messages,
+            band,
+            summary,
             summary_id=summary_id,
         )
         if not applied:

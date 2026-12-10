@@ -513,7 +513,9 @@ async def test_policy_change_while_waiting_to_apply_cannot_commit(operation, mon
         nonlocal reached
         if step is apply_if_current:
             reached = True
-            judging.policy = replace(judging.policy, rubric=PromptRubric(version="changed-at-apply"))
+            judging.policy = replace(
+                judging.policy, rubric=PromptRubric(version="changed-at-apply")
+            )
         return await original(step, *args, **kwargs)
 
     monkeypatch.setattr(module, "off_loop", delayed)
