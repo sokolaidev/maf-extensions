@@ -31,10 +31,13 @@ def _jobs():
             yield path.name, name, job
 
 
-def _pushes(job: dict) -> bool:
+def _pushes_with_checkout_credentials(job: dict) -> bool:
     return any(
         "git push" in step.get("run", "")
-        or step.get("uses", "").startswith("peter-evans/create-pull-request@")
+        or (
+            step.get("uses", "").startswith("peter-evans/create-pull-request@")
+            and not step.get("with", {}).get("token")
+        )
         for step in job.get("steps", [])
     )
 
@@ -68,7 +71,11 @@ def test_a_checkout_keeps_no_token_unless_its_job_pushes():
 
 
 def test_the_jobs_that_keep_it_are_the_ones_that_push():
-    assert {(workflow, name) for workflow, name, job in _jobs() if _pushes(job)} == _PUSHING
+    assert {
+        (workflow, name)
+        for workflow, name, job in _jobs()
+        if _pushes_with_checkout_credentials(job)
+    } == _PUSHING
 
 
 def test_dependabot_moves_the_action_pins_under_a_title_that_releases_nothing():
