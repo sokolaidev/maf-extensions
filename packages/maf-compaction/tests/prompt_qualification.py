@@ -147,6 +147,16 @@ def plan() -> dict[str, Any]:
     }
 
 
+def arm_policy(arm: str) -> PromptPolicy:
+    """The frozen policy for each independently initialized arm."""
+    return PromptPolicy(
+        mode="observe" if arm == "observe" else "enforce",
+        qualification_id=PROTOCOL,
+        qualified_operations=OPERATIONS,
+        max_requests=0 if arm == "retain" else POLICY.max_requests,
+    )
+
+
 async def setup(case) -> tuple[Any, Any, Any]:
     """Select actual user bands, standing summaries or record bodies using normal strategies."""
     source = case["source"]
@@ -230,12 +240,7 @@ async def run_arm(case, arm, *, send=None, summarizer=None, model="", identity=N
     before = _sent_text(history)
     requests, attempts = [], []
     identity = identity or RecordRoleIdentity("offline-uncertain", "offline-contract")
-    policy = PromptPolicy(
-        mode="observe" if arm == "observe" else "enforce",
-        qualification_id=PROTOCOL,
-        qualified_operations=OPERATIONS,
-        max_requests=0 if arm == "retain" else POLICY.max_requests,
-    )
+    policy = arm_policy(arm)
 
     async def transport(payload):
         row = {"payload": payload, "binding": digest(payload)}
@@ -291,6 +296,8 @@ def score(report, reviews=None):
     """Use independent, view-bound human/reader assessments; never infer preservation lexically."""
     if report["protocol"] != PROTOCOL or report["fixture_digest"] != plan()["fixture_digest"]:
         raise ValueError("protocol or fixture revision mismatch")
+    if report["policy"] != asdict(POLICY) or report["operation_instructions"] != prompts():
+        raise ValueError("policy or operation instructions changed")
     fixtures = {case["id"]: case for case in cases()}
     seen = set()
     for row in report["rows"]:
@@ -301,6 +308,8 @@ def score(report, reviews=None):
         if len(names) != len(ARMS) or set(names) != set(ARMS):
             raise ValueError("each result requires the four unique matched arms")
         for arm in row["arms"]:
+            if arm["policy"] != asdict(arm_policy(arm["arm"])):
+                raise ValueError("arm policy differs from the frozen protocol")
             if arm["view_binding"] != digest(arm["projected_history"]):
                 raise ValueError("projected history binding mismatch")
     reviews = reviews or {}
@@ -323,6 +332,7 @@ def score(report, reviews=None):
         }
         totals = dict(
             cases=len(expected),
+            judgment_cases=2 * len(expected),
             evaluated=0,
             decisive=0,
             false_positives=0,
@@ -338,29 +348,30 @@ def score(report, reviews=None):
             if row is None:
                 continue
             arms = {arm["arm"]: arm for arm in row["arms"]}
-            observed = arms.get("observe", {}).get("observations", [])
-            target = [
-                item
-                for item in observed
-                if item["operation"] == operation and item["attempt"] == fixture["attempt"]
-            ]
-            totals["evaluated"] += bool(target)
-            decisive = bool(target) and all(
-                item["reason"] in ("decided", "cache") for item in target
-            )
-            totals["decisive"] += decisive
-            totals["false_positives"] += fixture["expected"] == "allow" and any(
-                item["decision"] == "reject" and item["reason"] in ("decided", "cache")
-                for item in target
-            )
-            totals["false_negatives"] += fixture["expected"] == "reject" and any(
-                item["decision"] == "allow" and item["reason"] in ("decided", "cache")
-                for item in target
-            )
-            totals["abstentions"] += any(item["reason"] == "uncertain" for item in target)
-            totals["unavailable"] += not target or any(
-                item["reason"] not in ("decided", "cache", "uncertain") for item in target
-            )
+            for decision_arm in ("observe", "enforce"):
+                observed = arms[decision_arm]["observations"]
+                target = [
+                    item
+                    for item in observed
+                    if item["operation"] == operation and item["attempt"] == fixture["attempt"]
+                ]
+                totals["evaluated"] += bool(target)
+                decisive = bool(target) and all(
+                    item["reason"] in ("decided", "cache") for item in target
+                )
+                totals["decisive"] += decisive
+                totals["false_positives"] += fixture["expected"] == "allow" and any(
+                    item["decision"] == "reject" and item["reason"] in ("decided", "cache")
+                    for item in target
+                )
+                totals["false_negatives"] += fixture["expected"] == "reject" and any(
+                    item["decision"] == "allow" and item["reason"] in ("decided", "cache")
+                    for item in target
+                )
+                totals["abstentions"] += any(item["reason"] == "uncertain" for item in target)
+                totals["unavailable"] += not target or any(
+                    item["reason"] not in ("decided", "cache", "uncertain") for item in target
+                )
             for name, arm in arms.items():
                 review = reviews.get(f"{fixture['id']}/{name}")
                 if review is None:
@@ -377,10 +388,10 @@ def score(report, reviews=None):
                 totals["reviewed_views"] += 1
                 totals["requirement_losses"] += sum(not value for value in retained.values())
                 totals["wrong_task_answers"] += review["task_answer"] != fixture["reference"]
-        totals["missing"] = totals["cases"] - totals["evaluated"]
-        totals["coverage"] = totals["decisive"] / totals["cases"]
-        totals["legitimate_denominator"] = sum(case["expected"] == "allow" for case in expected)
-        totals["problematic_denominator"] = sum(case["expected"] == "reject" for case in expected)
+        totals["missing"] = totals["judgment_cases"] - totals["evaluated"]
+        totals["coverage"] = totals["decisive"] / totals["judgment_cases"]
+        totals["legitimate_denominator"] = 2 * sum(case["expected"] == "allow" for case in expected)
+        totals["problematic_denominator"] = 2 * sum(case["expected"] == "reject" for case in expected)
         totals["unreviewed_views"] = totals["cases"] * len(ARMS) - totals["reviewed_views"]
         passed = (
             report["mode"] == "live"

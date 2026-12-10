@@ -42,3 +42,29 @@ async def test_offline_actual_strategy_run_is_never_model_qualification(operatio
     assert not observe["transport_attempts"]
     assert report["scores"][operation]["adoption"] == "enforcement-off"
     assert report["scores"][operation]["unreviewed_views"] > 0
+
+
+async def test_score_counts_enforcing_decisions_and_rejects_changed_evidence():
+    from copy import deepcopy
+
+    fixture = next(row for row in cases() if row["split"] == "held-out" and row["operation"] == "summary" and row["expected"] == "allow")
+    report = await qualify(selected=[fixture])
+    arms = {arm["arm"]: arm for arm in report["rows"][0]["arms"]}
+    for name in ("observe", "enforce"):
+        for observation in arms[name]["observations"]:
+            observation["decision"] = "allow" if name == "observe" else "reject"
+            observation["reason"] = "decided"
+    scores = score(report)["summary"]
+    assert scores["evaluated"] == 2 and scores["false_positives"] == 1
+    assert scores["judgment_cases"] == 16
+    assert scores["adoption"] == "enforcement-off"
+    for mutation in ("duplicate", "history", "policy"):
+        changed = deepcopy(report)
+        if mutation == "duplicate":
+            changed["rows"].append(changed["rows"][0])
+        elif mutation == "history":
+            changed["rows"][0]["arms"][0]["projected_history"] += " changed"
+        else:
+            changed["rows"][0]["arms"][0]["policy"]["min_probability"] = 0.1
+        with pytest.raises(ValueError):
+            score(changed)

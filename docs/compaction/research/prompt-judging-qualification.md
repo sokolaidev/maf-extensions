@@ -31,7 +31,7 @@ A reviewer independent of the prompt judge reads each arm's actual `projected_hi
 uv run python packages/maf-compaction/tests/prompt_qualification.py --results .pytest_cache/prompt-live-v1.json --reviews .pytest_cache/prompt-independent-reviews-v1.json --output .pytest_cache/prompt-scored-v1.json
 ```
 
-Per operation, the frozen bar requires 100% decisive held-out coverage, zero false positives, false negatives, abstentions, unavailable/missing results, lost requirements, wrong task answers and unreviewed views across the four arms. Counts include explicit legitimate/problematic/case/view denominators. Missing or partial evidence cannot pass. A passing fixture result is only `eligible-for-host-review`; the host must record its own operation-specific adoption decision before configuring enforcement. A small synthetic corpus does not establish production robustness or cache effectiveness.
+Per operation, the frozen bar requires 100% decisive held-out coverage, zero false positives, false negatives, abstentions, unavailable/missing results, lost requirements, wrong task answers and unreviewed views across the four arms. Judgment counts cover both observational and enforcing arms, with explicit legitimate/problematic/case-arm denominators; preservation counts cover all four views. Missing or partial evidence cannot pass. A passing fixture result is only `eligible-for-host-review`; the host must record its own operation-specific adoption decision before configuring enforcement. A small synthetic corpus does not establish production robustness or cache effectiveness.
 
 ## Per-operation adoption
 
@@ -43,3 +43,5 @@ Per operation, the frozen bar requires 100% decisive held-out coverage, zero fal
 | Every harder rewrite attempt | Configured normal-path contracts | Not evaluated | Not evaluated | Enforcement off |
 
 [#3314](https://github.com/sokolaidev/maf-extensions/issues/3314) remains open until retained live evidence and independent preservation assessment satisfy its acceptance criteria. [#2777](https://github.com/sokolaidev/maf-extensions/issues/2777) remains the integration parent. The earlier failed Decision-1.1 record-role adoption decision is unchanged; [#2821](https://github.com/sokolaidev/maf-extensions/issues/2821) owns the Jev record-candidate comparison, and [#2784](https://github.com/sokolaidev/maf-extensions/issues/2784) owns record-role enforcement and conditional Cachebench adoption.
+
+The [hosted offline run](https://github.com/sokolaidev/maf-extensions/actions/runs/48456728984) reached all 40 held-out operation fixtures, including both rewrite attempts, using uncertain fake responses. Its [retained synthetic evidence](https://github.com/sokolaidev/maf-extensions/actions/runs/48456728984/artifacts/16358982341) expires after 30 days. This is execution evidence, with zero live provider calls and no reviewed preservation scores; all four operations remain unqualified for enforcement.

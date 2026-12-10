@@ -230,7 +230,7 @@ class PromptJudging:
     async def evaluate(
         self, operation: PromptOperation, attempt: int, instructions: str, source: str
     ) -> PromptObservation:
-        """Evaluate one request; a request budget of zero may still reuse exact evidence."""
+        """Evaluate one request; completed exact evidence does not spend the pass budget."""
         active = _ACTIVE.get()
         if active is None or active.owner is not self:
             with self.scope():
