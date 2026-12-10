@@ -297,8 +297,10 @@ def score(report, reviews=None):
     """Use independent, view-bound human/reader assessments; never infer preservation lexically."""
     if report["protocol"] != PROTOCOL or report["fixture_digest"] != plan()["fixture_digest"]:
         raise ValueError("protocol or fixture revision mismatch")
-    if report["policy"] != asdict(POLICY) or report["operation_instructions"] != prompts():
-        raise ValueError("policy or operation instructions changed")
+    if digest(report["policy"]) != digest(asdict(POLICY)):
+        raise ValueError("policy changed")
+    if report["operation_instructions"] != prompts():
+        raise ValueError("operation instructions changed")
     fixtures = {case["id"]: case for case in cases()}
     seen = set()
     for row in report["rows"]:
@@ -309,7 +311,7 @@ def score(report, reviews=None):
         if len(names) != len(ARMS) or set(names) != set(ARMS):
             raise ValueError("each result requires the four unique matched arms")
         for arm in row["arms"]:
-            if arm["policy"] != asdict(arm_policy(arm["arm"])):
+            if digest(arm["policy"]) != digest(asdict(arm_policy(arm["arm"]))):
                 raise ValueError("arm policy differs from the frozen protocol")
             if arm["view_binding"] != digest(arm["projected_history"]):
                 raise ValueError("projected history binding mismatch")

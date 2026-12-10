@@ -425,7 +425,11 @@ def prompt_operation[**P, R](
 
 
 async def source_guard(
-    owner: Any, messages: list[Message], spans: list[dict[str, Any]]
+    owner: Any,
+    messages: list[Message],
+    spans: list[dict[str, Any]],
+    *,
+    matches_request: Callable[[], bool] | None = None,
 ) -> Callable[[], bool]:
     """Bind the selected source contents and positions to the current host policy."""
     judging = configured(owner)
@@ -452,10 +456,11 @@ async def source_guard(
     portable = all(row[3] is not None for row in original)
     return lambda: (
         portable
+        and stamp() == original
+        and (matches_request is None or matches_request())
         and configured(owner) is judging
         and judging.generation == epoch
         and judging.fingerprint == fingerprint
-        and stamp() == original
     )
 
 

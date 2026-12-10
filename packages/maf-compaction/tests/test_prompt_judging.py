@@ -678,3 +678,51 @@ async def test_adaptive_merge_requires_matching_saved_judge(mode, saved):
     with restored_judge.scope():
         assert await restored._relax_merge_coverage(history) is (saved == "same")
     assert not cast(Any, restored.user_turns.client).requests
+
+
+async def test_merge_planning_cannot_authorize_an_older_transcript(monkeypatch):
+    from test_merge_coverage import _configured, _records
+
+    from maf_compaction._composed import _transcript
+
+    strategy = _configured()
+    history = _records(2)
+    groups = consolidatable_record_groups(history)
+    transcript = _transcript(history, groups)
+    judge = Judge()
+    judging = controller(judge)
+    strategy.user_turns.prompt_judging = judging
+    plan = strategy._record_request
+
+    def change_during_planning(*args, **kwargs):
+        request = plan(*args, **kwargs)
+        history[groups[0]["end_index"]].contents[0].result += " Corrected wording."
+        return request
+
+    monkeypatch.setattr(strategy, "_record_request", change_during_planning)
+    with judging.scope():
+        changed, _ = await strategy._merge_batch(history, groups, transcript=transcript)
+    assert not changed and "Corrected wording." in _sent_text(history)
+    assert not judge.calls and not cast(Any, strategy.user_turns.client).requests
+
+
+async def test_parallel_sibling_refusal_finalizes_unapplied_generations():
+    from test_parallel_record_merges import configured
+    from test_record_budget import _history, _Summarizer
+
+    model = _Summarizer()
+    strategy = configured(model)
+    history = _history(18)
+
+    async def judge(request):
+        decision = "reject" if "VAL-000-0" in request.source else "allow"
+        return PromptVerdict(decision, 1, IDENTITY.model_id)
+
+    judging = controller(judge)
+    strategy.user_turns.prompt_judging = judging
+    with judging.scope():
+        assert not await strategy._merge_batches(history, None, 0.001)
+    generated = [row for row in judging.observations if row.action == "generate"]
+    assert len(generated) == len(model.requests) > 0
+    assert all(row.outcome == "not_applied" for row in generated)
+    assert strategy.records_merged == 0

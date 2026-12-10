@@ -6814,7 +6814,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             for group in groups
             for message in messages[group["start_index"] : group["end_index"] + 1]
         ]
-        current = await source_guard(self, messages, groups)
+        current = await source_guard(
+            self,
+            messages,
+            groups,
+            matches_request=lambda: _transcript(messages, groups) == transcript,
+        )
         merge = operation == "merge" and len(groups) >= 2
         if any(_record_has_external_hold(message) for message in sources):
             if merge:
@@ -7178,7 +7183,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         operation: RecordReduction,
         request: _RecordRequest,
     ) -> _RecordAnswer | None:
-        current = await source_guard(self, messages, groups)
+        current = await source_guard(
+            self,
+            messages,
+            groups,
+            matches_request=lambda: _transcript(messages, groups) == transcript,
+        )
         with prompt_sources(current):
             answer = await self._ask_bound_records(
                 messages, groups, prompt, transcript, operation, request
@@ -7335,6 +7345,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         prompt_operation=None if operation == "write" else operation,
                         prompt_attempt=current_prompt_attempt(),
                     )
+            # A parallel wave can discard this response before it reaches consolidation.
+            for row in rows:
+                if row.outcome == "generated":
+                    row.outcome = "not_applied"
             policy = rows[-1].policy_fingerprint if rows else None
             return _RecordAnswer(text, incomplete, policy, tuple(rows))
         except PromptJudgmentRefused:

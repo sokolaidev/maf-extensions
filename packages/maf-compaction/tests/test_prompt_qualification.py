@@ -1,5 +1,7 @@
 """Qualification gates must not turn offline, incomplete or unreviewed evidence into adoption."""
 
+import json
+
 import pytest
 from prompt_qualification import ARMS, OPERATIONS, cases, plan, qualify, run_arm, score
 
@@ -54,7 +56,9 @@ async def test_score_counts_enforcing_decisions_and_rejects_changed_evidence():
         and row["operation"] == "summary"
         and row["expected"] == "allow"
     )
-    report = await qualify(selected=[fixture])
+    original = await qualify(selected=[fixture])
+    report = json.loads(json.dumps(original))
+    assert score(report) == original["scores"]
     arms = {arm["arm"]: arm for arm in report["rows"][0]["arms"]}
     for name in ("observe", "enforce"):
         for observation in arms[name]["observations"]:
