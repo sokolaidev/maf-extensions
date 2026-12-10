@@ -242,20 +242,32 @@ def test_replay_with_a_reused_call_id_requires_one_durable_occurrence(
 
 
 @pytest.mark.anyio
-async def test_stack_uses_version_13_only_after_accepting_a_repeat() -> None:
+@pytest.mark.parametrize("labelled", [False, True])
+async def test_stack_versions_repeated_edits_and_replays_them_in_signed_history(
+    labelled: bool,
+) -> None:
     def registry():
         return _stage_registry(None, (TOOL,))
 
     with registry().activate(AgentSession(session_id="original")) as stack:
         assert stack.to_dict()["version"] == 11
         messages = [*_read("a", BODY * 2), *_read("b", BODY * 2)]
+        if labelled:
+            items = _result_of(messages, "a").items
+            assert items
+            items[0].additional_properties["label"] = {"integrity": "untrusted"}
+        history = [*deepcopy(messages), _reasoning("signed")]
         await stack.strategy(messages)
         assert _points_to(messages, "a", "b")
         snapshot = stack.to_dict()
-        assert snapshot["version"] == 13
+        assert snapshot["version"] == 14
     with registry().activate(AgentSession(session_id="restored")) as restored:
-        restored.restore(snapshot)
+        # Version 13 recorded the same decision shape for plain repeats.
+        restored.restore(snapshot if labelled else snapshot | {"version": 13})
         assert restored.to_dict() == snapshot
+        await restored.strategy(history)
+        assert _points_to(history, "a", "b")
+        assert _result_of(history, "a").to_dict() == _result_of(messages, "a").to_dict()
 
 
 def test_replaying_the_original_reproduces_a_notice_the_host_already_handed_back() -> None:
