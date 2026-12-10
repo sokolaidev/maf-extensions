@@ -437,8 +437,7 @@ async def test_live_cell_accounts_for_an_unfinished_request_before_returning(mon
 async def test_background_merges_follow_the_cached_session_across_runs(
     stream, kind, mode, ready, history
 ):
-    entered, release, answered, cancelled = (asyncio.Event() for _ in range(4))
-    prepared = asyncio.Event()
+    entered, release, prepared, cancelled = (asyncio.Event() for _ in range(4))
 
     def observe(phase, event, counts):
         if phase == "background" and event == "answer_prepared":
@@ -453,7 +452,6 @@ async def test_background_merges_follow_the_cached_session_across_runs(
                 cancelled.set()
                 raise
             text = " ".join(sorted(set(re.findall(r"CODE-\d+", messages[-1].text))))
-            answered.set()
             return ChatResponse(
                 messages=Message("assistant", [text]),
                 usage_details={"input_token_count": 100, "output_token_count": 20},
@@ -464,7 +462,7 @@ async def test_background_merges_follow_the_cached_session_across_runs(
         await asyncio.wait_for(entered.wait(), 5)
         if ready:
             release.set()
-            await asyncio.wait_for(answered.wait(), 5)
+            await asyncio.wait_for(prepared.wait(), 5)
         return "lookup complete"
 
     model = Model(tool="lookup")
