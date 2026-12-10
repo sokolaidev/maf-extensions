@@ -1,0 +1,29 @@
+name: Jev connection availability
+on:
+  push:
+    branches: ["codex/jev-connection-probe-3314"]
+permissions:
+  contents: read
+jobs:
+  configured:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: live-verify
+    env:
+      JEV_API_KEY: ${{ secrets.JEV_API_KEY || vars.JEV_API_KEY }}
+      TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY || vars.TYPESAFE_API_KEY }}
+      JEV_ENDPOINT: ${{ secrets.JEV_ENDPOINT || vars.JEV_ENDPOINT }}
+      JEV_SYSTEMONE_URL: ${{ secrets.JEV_SYSTEMONE_URL || vars.JEV_SYSTEMONE_URL }}
+      TYPESAFE_ENDPOINT: ${{ secrets.TYPESAFE_ENDPOINT || vars.TYPESAFE_ENDPOINT }}
+      TYPESAFE_BASE_URL: ${{ secrets.TYPESAFE_BASE_URL || vars.TYPESAFE_BASE_URL }}
+      JEV_MODEL: ${{ secrets.JEV_MODEL || vars.JEV_MODEL }}
+      TYPESAFE_MODEL: ${{ secrets.TYPESAFE_MODEL || vars.TYPESAFE_MODEL }}
+    steps:
+      - name: Report configuration presence without values
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os
+          names = ["JEV_API_KEY","TYPESAFE_API_KEY","JEV_ENDPOINT","JEV_SYSTEMONE_URL","TYPESAFE_ENDPOINT","TYPESAFE_BASE_URL","JEV_MODEL","TYPESAFE_MODEL"]
+          print(json.dumps({"provider_calls": 0, "configured_names": {name: bool(os.environ.get(name)) for name in names}}, indent=2))
+          PY
