@@ -626,9 +626,9 @@ async def test_every_cached_fingerprint_is_the_one_a_fresh_reading_gives(
     key = MessageKeyCache.key
     answers: Counter[str] = Counter()
 
-    def checked(self: MessageKeyCache, message: Message) -> str:
+    def checked(self: MessageKeyCache, message: Message, *, retain: bool = True) -> str:
         known = len(self.entries)
-        answer = key(self, message)
+        answer = key(self, message, retain=retain)
         answers["cached" if len(self.entries) == known else "read"] += 1
         assert answer == _message_key(message)
         return answer

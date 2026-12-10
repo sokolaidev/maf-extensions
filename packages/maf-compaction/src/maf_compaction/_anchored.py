@@ -81,7 +81,7 @@ from ._artifacts import (
     normalize_compaction_artifacts,
     note_parts,
 )
-from ._media import TokenCounts, annotate_token_counts, first_uncounted
+from ._media import TokenCounts, annotate_token_counts, first_uncounted, structural_counter
 from ._offload import off_loop
 from ._preserve import any_preserved, is_preserved, removable_spans, stands_in
 from ._request import RECALL_PROMPT_KEY
@@ -864,8 +864,13 @@ class AnchoredCompactionStrategy:
         changed = coalesce_shed_notes(messages) or changed
         if changed:
             annotate_message_groups(messages)
-            counts = None if layout is None else layout.counts
-            # A note put back near the start leaves every message behind it to be counted again.
+            # A tokenizer that counts whole messages can read what a replay changed on any of
+            # them, so it counts them all; a text count is shared, from the first note put back.
+            counts = (
+                None
+                if layout is None or structural_counter(self.tokenizer) is not None
+                else layout.counts
+            )
             annotate_token_counts(
                 messages,
                 tokenizer=self.tokenizer,

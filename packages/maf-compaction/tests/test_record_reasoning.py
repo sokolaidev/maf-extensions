@@ -2264,6 +2264,8 @@ def test_ordered_replay_misses_share_message_fingerprints(
     for group in consolidatable_record_groups(messages):
         edit = strategy._record_edit(messages, [group], "replacement")
         assert edit is not None
+        # Without members every edit goes on to look for its window.
+        edit.members.clear()
         strategy._record_order.append(edit)
     for message in messages[:40]:
         message.contents[0].text += " changed"
@@ -2282,12 +2284,21 @@ def test_ordered_replay_misses_share_message_fingerprints(
         serializations += 1
         return original(self, *args, **kwargs)
 
+    matched = 0
+    match = type(strategy)._match_record_edit
+
+    def matching(self, *args, **kwargs):
+        nonlocal matched
+        matched += 1
+        return match(self, *args, **kwargs)
+
     monkeypatch.setattr(Content, "to_dict", counted)
     monkeypatch.setattr(type(strategy.user_turns), "replay_summaries", restore)
+    monkeypatch.setattr(type(strategy), "_match_record_edit", matching)
     assert not strategy._replay_record_edits(messages)
     assert restorations <= 1
-    # Each message once for the member check; the held summary's validity check reads two more.
-    assert serializations <= len(messages) * (2 if shedding else 1) + 2 * user_summary
+    assert matched == len(strategy._record_order)
+    assert serializations <= len(messages) * (2 if shedding else 1)
 
 
 @pytest.mark.anyio

@@ -4775,7 +4775,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         candidates: dict[
             tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[int, ...]], ReplayView
         ] = {}
-        staged_under: tuple[int, ...] | None = None
         restored_summaries: set[tuple[str, ...]] = set()
         applied_until = 0
         for edit_index, edit in enumerate(self._record_order):
@@ -4816,11 +4815,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             )
             view = candidates.get(prerequisites)
             if view is None:
-                # The held outputs only shrink as the edits advance over one base, so a view
-                # staged under another set is never asked for again; each is a copy of the list.
-                if prerequisites[-1] != staged_under:
-                    candidates.clear()
-                    staged_under = prerequisites[-1]
+                # A staged view is a copy of the list, so one is kept; the base costs nothing.
+                for staged in [key for key, kept in candidates.items() if kept is not base]:
+                    del candidates[staged]
                 view = self._record_replay_view(base, edit, record_indices)
                 candidates[prerequisites] = view
             if self._keep_shedding(
@@ -5064,7 +5061,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             base.available_members = set()
             for index, message in enumerate(base.messages):
                 if not _is_excluded(message):
-                    base.available_members.add(base.message_key(index))
+                    base.available_members.add(base.message_key(index, retain=False))
                 elif message.additional_properties.get(EXCLUDE_REASON_KEY) != (
                     CONSOLIDATE_EXCLUDE_REASON
                 ):
@@ -5072,7 +5069,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     candidate.additional_properties = dict(message.additional_properties)
                     set_excluded(candidate, excluded=False)
                     base.available_members.add(
-                        ReplayView([candidate], key_cache=base.key_cache).message_key(0)
+                        ReplayView([candidate], key_cache=base.key_cache).message_key(
+                            0, retain=False
+                        )
                     )
         return base.available_members
 
@@ -5094,7 +5093,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     candidate.additional_properties = dict(message.additional_properties)
                     set_excluded(candidate, excluded=False)
                     base.possible_members.add(
-                        ReplayView([candidate], key_cache=base.key_cache).message_key(0)
+                        ReplayView([candidate], key_cache=base.key_cache).message_key(
+                            0, retain=False
+                        )
                     )
         return base.possible_members
 
