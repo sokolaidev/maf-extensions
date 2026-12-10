@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.31.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.30.0...maf-compaction-v0.31.0) (2026-12-10)
+
+
+### Features
+
+* **compaction:** configure tool-result token retention and reuse tokens across replicas ([#3321](https://github.com/sokolaidev/maf-extensions/issues/3321)) ([37d4555](https://github.com/sokolaidev/maf-extensions/commit/37d45555e3f82dc6dba19b0fd9680eaee84aa509))
+* **compaction:** write tool records between calls once recall stops ([#3320](https://github.com/sokolaidev/maf-extensions/issues/3320)) ([0c6694a](https://github.com/sokolaidev/maf-extensions/commit/0c6694a1702efadddd86117ec170c2fd7bba6e1b))
+
+
+### Fixes
+
+* **compaction:** admit larger tool groups and bound record-writing latency ([#3331](https://github.com/sokolaidev/maf-extensions/issues/3331)) ([afd1a2a](https://github.com/sokolaidev/maf-extensions/commit/afd1a2a84d17ab2ed0877f2ddd6044064487e3d1))
+* **compaction:** collapse repeated tool results while preserving each copy's labels ([#3332](https://github.com/sokolaidev/maf-extensions/issues/3332)) ([5972d11](https://github.com/sokolaidev/maf-extensions/commit/5972d11e1a35e575edd02e185cc972329ee6edcc))
+* **compaction:** compare records with decoded JSON tool values ([#3330](https://github.com/sokolaidev/maf-extensions/issues/3330)) ([d63e96b](https://github.com/sokolaidev/maf-extensions/commit/d63e96bc68e3a75d341dc6002d8eb6362117d467))
+* **compaction:** reuse settled tool rounds when a client retains its raw response ([#3333](https://github.com/sokolaidev/maf-extensions/issues/3333)) ([00d496f](https://github.com/sokolaidev/maf-extensions/commit/00d496fa885897eef1b2ba323d9a5468784ba318))
+
 ## [0.30.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.29.0...maf-compaction-v0.30.0) (2026-12-10)
 
 
