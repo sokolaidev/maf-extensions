@@ -77,6 +77,7 @@ from ._background_records import (
 )
 from ._carryover import CarriedView, Handed, Resumed
 from ._carryover import logger as _carryover_logger
+from ._earlier_layout import EarlierLayout
 from ._handed_form import handed_form
 from ._judge_policy import RecordRoleIdentity, RecordRolePolicy
 from ._media import MediaTokenEstimator, annotate_token_counts, structural_counter
@@ -214,7 +215,7 @@ from ._usersummary import (
 from ._usersummary import (
     _release_sources as _release_user_sources,  # pyright: ignore[reportPrivateUsage]
 )
-from ._view_digest import canonical_json, json_digest, streamed_layout_digest
+from ._view_digest import canonical_json, json_digest, layout_text_digest, streamed_layout_digest
 
 if TYPE_CHECKING:
     from agent_framework import ChatResponse, TokenizerProtocol
@@ -3255,9 +3256,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         Returns the earlier-turns layout, its digest, the current-turn layout and the current
         part's binding (:meth:`persisted_view_binding`), or None when the view cannot be
         represented, as :meth:`take_saved_view` would refuse it. The earlier layout is None when
-        its digest is ``unchanged_earlier``: it is hashed as a stream and serialized only when
-        it changed. The decisions are built once and each part serialized at most once, from the
-        layout mapping: on a long conversation the layout is several MiB.
+        its digest is ``unchanged_earlier``. A continued view reuses that digest when its earlier
+        inputs still match. A full comparison hashes the layout as a stream, so an unchanged
+        earlier part never needs to be serialized in full.
 
         ``handed_sources`` limits the view to the first that many sources: the messages the
         host handed the run, which it has stored. A message the run produced reaches the next
@@ -3288,9 +3289,21 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             carried.decisions_before_storage
         ) != _view_decisions(decisions):
             return ViewWriteSkip.DECISIONS_MOVED
+        boundary = source_turn_boundary(carried.states)
+        cached = carried.earlier_layout
+        if cached is not None and cached.digest == unchanged_earlier and cached.count == boundary:
+            current_data = cached.current(carried, handed_sources)
+            if current_data is not None:
+                try:
+                    current = canonical_json(current_data)
+                except (TypeError, ValueError, RecursionError):
+                    return ViewWriteSkip.NOT_SERIALIZABLE
+                return self._bound_parts(decisions, None, cached.digest, current)
+
         data = _layout_data(carried)
         if data is None:
             return ViewWriteSkip.UNREPRESENTABLE
+        required = data["required"]
         if handed_sources is not None and handed_sources < len(data["sources"]):
             handed = split_layout_data(data, handed_sources)
             # The split refuses an insert that names sources on both sides. One that names none
@@ -3321,18 +3334,27 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 if handed is None:
                     return ViewWriteSkip.PRODUCED_ACROSS_CUT
             data = handed[0]
-        boundary = min(source_turn_boundary(carried.states), len(data["sources"]))
+        boundary = min(boundary, len(data["sources"]))
         parts = split_layout_data(data, boundary)
         del data
         if parts is None:
             return ViewWriteSkip.NO_TURN_SPLIT
         try:
-            earlier_digest = streamed_layout_digest(parts[0])
-            earlier = None if earlier_digest == unchanged_earlier else canonical_json(parts[0])
+            if unchanged_earlier is None:
+                earlier = canonical_json(parts[0])
+                earlier_digest = layout_text_digest(earlier)
+            else:
+                earlier_digest = streamed_layout_digest(parts[0])
+                earlier = None if earlier_digest == unchanged_earlier else canonical_json(parts[0])
             current = canonical_json(parts[1])
         except (TypeError, ValueError, RecursionError):
             return ViewWriteSkip.NOT_SERIALIZABLE
-        del parts
+        carried.earlier_layout = EarlierLayout.capture(carried, parts[0], earlier_digest, required)
+        return self._bound_parts(decisions, earlier, earlier_digest, current)
+
+    def _bound_parts(
+        self, decisions: dict[str, Any], earlier: str | None, earlier_digest: str, current: str
+    ) -> tuple[str | None, str, str, str, dict[str, Any]] | ViewWriteSkip:
         binding = self._view_binding(decisions, earlier_digest, current)
         inputs = self.view_binding_inputs(earlier_digest, decisions)
         if binding is None or inputs is None:
@@ -3624,8 +3646,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._rebuild_reason = None
         self._pass_continued = carried is not None and resumed is not None
         self._pass_resumed_saved = carried is None and resumed is not None
-        # Handed back as the last pass left it, the list is no account of the stored messages.
-        continuing = carried if resumed is not None and not resumed.restored else None
         self._settled = False
         token = self._request_budget.set(budget)
         steady = carried.settled_tools if resumed is not None and carried is not None else None
@@ -3651,7 +3671,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             # The closing budget check refuses a list every phase has already worked on.
             if self._settled:
                 self._carried = await self._carry(
-                    handed, messages, continuing=continuing, resumed=resumed
+                    handed, messages, previous=carried, resumed=resumed
                 )
             elif resumed is not None:
                 log_view_release(ViewReleaseReason.OVER_BUDGET_UNSETTLED)
@@ -3664,7 +3684,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._pass_handed = None
             self._request_budget.reset(token)
         if changed or resumed is not None:
-            carried = await self._carry(handed, messages, continuing=continuing, resumed=resumed)
+            carried = await self._carry(handed, messages, previous=carried, resumed=resumed)
             self._carried = carried
             if len(carried.view) == len(messages):
                 carried.settled_tools = steady
@@ -3675,13 +3695,18 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         handed: Handed,
         messages: list[Message],
         *,
-        continuing: CarriedView | None,
+        previous: CarriedView | None,
         resumed: Resumed | None,
     ) -> CarriedView:
         """Capture the list this pass left; a failed capture loses the view the pass continued."""
         try:
             with self._stage(PassStage.CARRY):
-                return await off_loop(CarriedView, handed, messages, continuing=continuing)
+                # A list handed back as the pass left it cannot describe the stored sources.
+                continuing = previous if resumed is not None and not resumed.restored else None
+                view = await off_loop(CarriedView, handed, messages, continuing=continuing)
+                if resumed is not None and previous is not None:
+                    view.earlier_layout = previous.earlier_layout
+                return view
         except BaseException:
             if resumed is not None:
                 log_view_release(ViewReleaseReason.CAPTURE_FAILED)

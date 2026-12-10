@@ -392,7 +392,10 @@ class SessionCompactionRegistry:
             await _guarded_view_io(io)
         finally:
             if (turn := self._view_turns.get(session_id)) is not None:
-                turn.seconds[kind] += monotonic() - started
+                elapsed = monotonic() - started
+                turn.seconds[kind] += elapsed
+                if kind is _ViewIo.WRITE:
+                    logger.info("Compaction view save: seconds=%.3f", elapsed)
 
     def _view_key(self, session_id: str, part: ViewPart | ViewMetadata) -> ViewKey:
         return ViewKey(session_id, self.view_agent, part)
