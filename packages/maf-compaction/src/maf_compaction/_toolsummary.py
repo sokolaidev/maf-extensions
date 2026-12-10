@@ -757,21 +757,57 @@ def _table_rows(text: str) -> dict[int, tuple[str, str]]:
     return rows
 
 
-_JSON_ESCAPES = re.compile(r'(?:\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))+')
+_SHORT_ESCAPE = r'\\["\\/bfnrt]'
+_UNICODE_ESCAPE = r"\\u[0-9a-fA-F]{4}"
+_JSON_ESCAPES = re.compile(rf"(?:{_SHORT_ESCAPE}|{_UNICODE_ESCAPE})+")
 _JSON_CONTAINER = re.compile(r"[\[{]")
 _JSON_DECODER = json.JSONDecoder(parse_int=str, parse_float=str)
-_PATH_PREFIX = re.compile(r"(?<![\w.])(?:(?:[A-Za-z]:|\.{1,2})\\(?!\\)|\\\\(?=[\w.-]+\\(?!\\)))")
-_PATH_CHAR = rf"[^\s{re.escape(RECORD_VALUE_SEPARATORS)}]"
-_FRAGMENT_ESCAPES = re.compile(
-    rf'(?P<path>"{_PATH_PREFIX.pattern}[^"\r\n]*"|{_PATH_PREFIX.pattern}{_PATH_CHAR}*)'
-    rf"|{_JSON_ESCAPES.pattern}"
+_PATH_PREFIX = re.compile(r"(?:(?:[A-Za-z]:|\.{1,2})\\(?!\\)|\\\\(?=[\w.-]+\\(?!\\)))")
+_PATH_END = re.compile(rf"[\s{re.escape(RECORD_VALUE_SEPARATORS)}]")
+_PATH_QUOTES = frozenset({'"', "'", "`"})
+_FRAGMENT_TOKEN = re.compile(
+    rf"(?P<path>(?<![\w.]){_PATH_PREFIX.pattern})|{_SHORT_ESCAPE}|(?:{_UNICODE_ESCAPE})+"
 )
 
 
 def _decode_escapes(match: re.Match[str]) -> str:
-    if match.lastgroup == "path":
-        return match[0]
     return cast(str, json.loads(f'"{match[0]}"'))
+
+
+def _literal_path_end(text: str, start: int, quote: str) -> int:
+    if quote:
+        closing = re.compile(rf"{re.escape(quote)}|[\r\n]").search(text, start)
+        if closing and closing[0] == quote:
+            return closing.start()
+    separator = _PATH_END.search(text, start)
+    return separator.start() if separator else len(text)
+
+
+def _read_fragment(text: str) -> str:
+    parts: list[str] = []
+    end = 0
+    while token := _FRAGMENT_TOKEN.search(text, end):
+        start = token.start()
+        parts.append(text[end:start])
+        end = token.end()
+        if token.lastgroup == "path":
+            before = text[start - 1 : start]
+            quote = before if before in _PATH_QUOTES else ""
+        else:
+            decoded = _decode_escapes(token)
+            parts.append(decoded)
+            # A decoded separator can introduce a literal path on this same fragment.
+            if decoded[-1].isalnum() or decoded[-1] in "_.":
+                continue
+            path = _PATH_PREFIX.match(text, end)
+            if path is None:
+                continue
+            start, end = path.span()
+            quote = token[0][token[0].rindex("\\") :] if decoded[-1] in _PATH_QUOTES else ""
+        end = _literal_path_end(text, end, quote)
+        parts.append(text[start:end])
+    parts.append(text[end:])
+    return "".join(parts)
 
 
 def _read_coverage_text(text: str) -> str:
@@ -791,11 +827,11 @@ def _read_coverage_text(text: str) -> str:
         search_from = end
         if text.find("\\", opening.start(), end) < 0:
             continue
-        parts.append(_FRAGMENT_ESCAPES.sub(_decode_escapes, text[start : opening.start()]))
+        parts.append(_read_fragment(text[start : opening.start()]))
         # Keep numeric spellings and repeated keys in the original JSON.
         parts.append(_JSON_ESCAPES.sub(_decode_escapes, text[opening.start() : end]))
         start = end
-    parts.append(_FRAGMENT_ESCAPES.sub(_decode_escapes, text[start:]))
+    parts.append(_read_fragment(text[start:]))
     return "".join(parts)
 
 

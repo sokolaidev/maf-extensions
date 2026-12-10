@@ -1049,6 +1049,24 @@ def test_json_control_escapes_after_path_like_prefixes_still_separate_values() -
     assert _distinctive_tokens(text) == {"1234", "test42.log", "ID-123", "SKU-456"}
 
 
+@pytest.mark.parametrize("quote", ['"', "'", "`", r"\u0060"])
+def test_quoted_path_with_spaces_keeps_its_literal_backslashes(quote: str) -> None:
+    path = r"C:\Program Files\new\test42.log"
+    expected = _distinctive_tokens(json.dumps({"path": path}))
+    assert expected == {r"Files\new\test42.log"}
+    assert _distinctive_tokens(f"Saved to {quote}{path}{quote}") == expected
+
+
+@pytest.mark.parametrize("separator", [r"\n", r"\r\n", r"\t", r"\u0020"])
+@pytest.mark.parametrize(
+    "path", [r"C:\new\test42.log", r".\new\test42.log", r"\\srv\new\test42.log"]
+)
+def test_escaped_whitespace_can_introduce_a_literal_path(separator: str, path: str) -> None:
+    expected = _distinctive_tokens(json.dumps({"path": path}))
+    assert "est42.log" not in expected
+    assert _distinctive_tokens(f"Recorded:{separator}{path}") == expected
+
+
 async def test_record_coverage_compares_decoded_values_on_both_sides() -> None:
     strategy = _strategy(max_input_tokens=5_000)
     messages = _conversation(
