@@ -204,6 +204,44 @@ def test_replaying_the_original_reproduces_a_notice_the_host_already_handed_back
     assert _points_to(original, "a", "b")
 
 
+@pytest.mark.parametrize("absent", [False, True])
+@pytest.mark.parametrize("host_preserved", [False, True])
+def test_protected_earlier_view_overrides_later_repeat_decisions(
+    absent: bool, host_preserved: bool
+) -> None:
+    stage = SupersededResourceCompactionStrategy([TOOL])
+    messages = [*_read("a"), *_read("b")]
+    assert stage.apply(messages)
+    if absent:
+        messages = messages[:2]
+        assert stage.apply(messages)
+    handed = deepcopy(messages)
+    earlier_notice = _result_of(handed, "a").result
+    messages.extend(_read("c"))
+    assert stage.apply(messages) and _points_to(messages, "a", "c")
+
+    restored = SupersededResourceCompactionStrategy([TOOL])
+    restored.restore_session_state(stage.session_state())
+    if host_preserved:
+        set_preserved(handed[1], preserved=True)
+    else:
+        handed.insert(2, _reasoning("signed"))
+    handed.extend(_read("c"))
+    before = [message.to_dict() for message in handed]
+    assert not restored.apply(handed)
+    assert [message.to_dict() for message in handed] == before
+
+    rebuilt = [*_read("a"), _reasoning("signed")]
+    if not absent:
+        rebuilt.extend(_read("b"))
+    rebuilt.extend(_read("c"))
+    assert restored.apply(rebuilt)
+    assert _result_of(rebuilt, "a").result == earlier_notice
+    if not absent:
+        assert _result_of(rebuilt, "b").result == BODY
+    assert not restored.apply(rebuilt)
+
+
 def test_preserved_results_remain_whole_and_changed_sources_do_not_inherit_decisions() -> None:
     stage = SupersededResourceCompactionStrategy([TOOL])
     messages = [*_read("p"), *_read("a"), *_read("b")]

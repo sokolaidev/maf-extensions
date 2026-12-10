@@ -30,7 +30,7 @@ _RESULT_FIELDS = {"call_id", "id", "items", "result"}
 _PLAIN_RESULT = Content.from_function_result("id", result="").to_dict(exclude=_RESULT_FIELDS)
 _CALL_ID = re.compile(r"[^\s\[\]]+")
 _NOTICE = re.compile(
-    re.escape(REPEATED_RESULT_TEMPLATE).replace(re.escape("{call_id}"), _CALL_ID.pattern)
+    re.escape(REPEATED_RESULT_TEMPLATE).replace(re.escape("{call_id}"), f"({_CALL_ID.pattern})")
 )
 
 type _Binding = tuple[str, int, str, str]
@@ -140,18 +140,23 @@ def repeated_edits(
         binding = candidate.binding(call_id)
         prior = recorded.get(binding) if binding is not None else None
         key, digest, target = prior or (None, None, None)
+        protected = positions[id(message)] <= barrier or _host_preserved(message)
         if notice:
             if digest is None or target is None or not is_repeated_notice(text):
                 continue
             marked = message.additional_properties.get(SUPERSEDED_RESULTS_KEY, [])
-            if text != _notice(target) and (
-                not isinstance(marked, list) or f"{candidate.slot}:{call_id}" not in marked
-            ):
-                continue
+            if text != _notice(target):
+                if not isinstance(marked, list) or f"{candidate.slot}:{call_id}" not in marked:
+                    continue
+                if protected:
+                    match = _NOTICE.fullmatch(text)
+                    target = match[1] if match else ""
         else:
             body = json_digest(parts)
-            if digest != body or _host_preserved(message):
+            if digest != body:
                 key, target = None, None
+            elif _host_preserved(message):
+                target = None
             digest = body
             if binding is not None and prior is None:
                 message_id, slot, _, call = binding
@@ -161,17 +166,25 @@ def repeated_edits(
             target is None or reused_occurrences[message.message_id, candidate.slot, call_id] != 1
         ):
             continue
-        protected = positions[id(message)] <= barrier or _host_preserved(message)
         groups[candidate.tool, digest].append(_Copy(candidate, key, call_id, target, protected))
 
     for copies in groups.values():
-        full = [copy for copy in copies if copy.recorded_target is None]
-        newest = full[-1].call_id if full else ""
         # A signed pointer must keep both its wording and its referent while the latter is present.
         pinned = {copy.recorded_target for copy in copies if copy.protected}
         for copy in copies:
+            if (
+                copy.call_id in pinned
+                and result_ids[copy.call_id] == 1
+                and not is_repeated_notice(copy.candidate.result.result)
+            ):
+                if copy.key is not None:
+                    accepted.pop(copy.key, None)
+                copy.recorded_target = None
+        full = [copy for copy in copies if copy.recorded_target is None]
+        newest = full[-1].call_id if full else ""
+        for copy in copies:
             candidate, key = copy.candidate, copy.key
-            if key is None or _host_preserved(candidate.message):
+            if key is None:
                 continue
             old = copy.recorded_target
             if old is None and (
