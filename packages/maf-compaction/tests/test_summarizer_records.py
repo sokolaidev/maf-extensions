@@ -212,6 +212,38 @@ async def test_worker_writes_before_budget_and_the_next_call_applies_every_batch
         await work.close()
 
 
+async def test_worker_merges_its_new_records_and_the_next_call_applies_the_merge() -> None:
+    history = _history()
+    budget = _size(history) + 60
+    summarizer = _Summarizer(
+        rewrite=_record_of, merge=lambda body: " ".join(_RECORD_LINE.findall(body))
+    )
+    strategy = _stopped(
+        summarizer, budget=budget, record_request_input_tokens=650, record_budget_share=0.01
+    )
+    work = _RecordMergeWork()
+    work.bind(strategy, None)
+    call, result = _tool_group(_GROUPS, chars=7_300)
+    try:
+        await strategy(history)
+        await work.start([call])
+        await running(work)
+        assert summarizer.merges
+        prepared = summarizer.requests.copy()
+        assert strategy.records_merged == 0
+
+        outgoing = [*copy.deepcopy(history), call, result]
+        await strategy(outgoing)
+        assert strategy.records_written >= 2
+        assert strategy.records_merged >= 1
+        assert strategy.last_resort_fallbacks == 0
+        assert _size(outgoing) <= budget
+        assert _codes_sent(outgoing) == {f"CODE-{i:04d}" for i in range(_GROUPS + 1)}
+        assert summarizer.requests == prepared
+    finally:
+        await work.close()
+
+
 async def test_session_middleware_records_tool_history_while_the_tool_runs() -> None:
     history = _history()
     budget = _size(history) + 3000

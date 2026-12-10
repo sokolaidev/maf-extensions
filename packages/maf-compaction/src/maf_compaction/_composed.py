@@ -2412,7 +2412,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     over_budget=await off_loop(included_token_count, write_history) > self._budget,
                     policy=self.overflow_policy,
                 ):
-                    await self._write_records(write_history, None, ready=written)
+                    if await self._write_records(write_history, None, ready=written):
+                        self._background_records = await off_loop(
+                            BackgroundRecords.capture, write_history
+                        )
+                        messages = self._background_records.messages
             await off_loop(self._annotate_messages, messages)
             start = _ChainStart.take(messages) if await off_loop(self._over, messages) else None
             if start is None and self.record_budget_share is None:
