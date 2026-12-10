@@ -25,13 +25,16 @@ OUTPUT = pathlib.Path(os.environ["RUNNER_TEMP"], "prompt-live-evidence")
 OUTPUT.mkdir(exist_ok=True)
 WIRE = []
 PRIVATE = []
+PRIVATE_ALIASES = []
 METADATA = {}
 
 def write(name, value):
     path = OUTPUT / name
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
-    if any(secret and secret in text for secret in PRIVATE):
+    if any(secret and secret in text for secret in PRIVATE) or any(
+        json.dumps(alias, ensure_ascii=False) in text for alias in PRIVATE_ALIASES
+    ):
         raise RuntimeError("Private configuration appeared in evidence")
     path.write_text(text, encoding="utf-8")
 
@@ -80,10 +83,10 @@ def discover():
         raise RuntimeError("Unsupported Decision resource endpoint")
     PRIVATE.extend([endpoint, endpoint_host, os.environ["AZURE_OPENAI_ENDPOINT"], target])
     if alias != decision["model"]:
-        PRIVATE.append(alias)
+        PRIVATE_ALIASES.append(alias)
     summary_alias = os.environ["AZURE_OPENAI_CHAT_MODEL"]
     if summary_alias != summary["model"]:
-        PRIVATE.append(summary_alias)
+        PRIVATE_ALIASES.append(summary_alias)
     METADATA.update(judge=decision, summarizer=summary, configuration_id="decision11-v1-gpt6luna-20260922-prompt-v1",
                     summarizer_options={"max_tokens": 1024}, judge_timeout_seconds=5,
                     summarizer_timeout_seconds=60, hidden_retries=0,
