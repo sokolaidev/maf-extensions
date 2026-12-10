@@ -23,8 +23,8 @@ from maf_compaction import (
     PromptRubric,
     PromptVerdict,
     RecordRoleIdentity,
-    ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     ToolResultAnchoredSummarizationCompactionStrategy,
+    ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     make_systemone_prompt_judge,
 )
 from maf_compaction._toolsummary import consolidatable_record_groups, record_bodies
@@ -93,7 +93,9 @@ async def test_normal_paths_judge_exact_request_before_generation(operation, dec
             tool_results=ToolResultAnchoredSummarizationCompactionStrategy(
                 max_input_tokens=user.max_input_tokens, tokenizer=user.tokenizer
             ),
-            user_turns=user, overflow_policy="raise", harder_attempts=0,
+            user_turns=user,
+            overflow_policy="raise",
+            harder_attempts=0,
         )
     judge = Judge(decision if decision != "failure" else "allow", fail=decision == "failure")
     model = cast(Any, user.client)
