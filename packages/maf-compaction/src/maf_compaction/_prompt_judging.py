@@ -19,7 +19,7 @@ from agent_framework._compaction import EXCLUDED_KEY
 
 from ._judge_policy import RecordRoleIdentity
 from ._offload import off_loop
-from ._preserve import is_preserved
+from ._preserve import PRESERVE_REASON_KEY, is_preserved
 from ._view_digest import content_digest, json_digest
 
 type PromptOperation = Literal["summary", "fold", "merge", "rewrite"]
@@ -452,6 +452,7 @@ async def source_guard(
     messages: list[Message],
     spans: list[dict[str, Any]],
     *,
+    externally_preserved: Callable[[Message], bool],
     matches_request: Callable[[], bool] | None = None,
 ) -> Callable[[], bool]:
     """Bind the selected source contents and positions to the current host policy."""
@@ -461,24 +462,31 @@ async def source_guard(
     epoch, fingerprint = judging.generation, judging.fingerprint
     ranges = [(span["start_index"], span["end_index"] + 1) for span in spans]
 
-    def stamp() -> tuple[Any, ...]:
-        return tuple(
-            (
-                id(message),
-                message.role,
-                message.message_id,
-                content_digest(message.contents),
-                is_preserved(message),
-                bool(message.additional_properties.get(EXCLUDED_KEY)),
-            )
-            for start, stop in ranges
-            for message in messages[start:stop]
-        )
+    def stamp() -> tuple[Any, ...] | None:
+        rows: list[tuple[Any, ...]] = []
+        for start, stop in ranges:
+            for message in messages[start:stop]:
+                if externally_preserved(message):
+                    return None
+                digest = content_digest(message.contents)
+                if digest is None:
+                    return None
+                rows.append(
+                    (
+                        id(message),
+                        message.role,
+                        message.message_id,
+                        digest,
+                        is_preserved(message),
+                        message.additional_properties.get(PRESERVE_REASON_KEY),
+                        bool(message.additional_properties.get(EXCLUDED_KEY)),
+                    )
+                )
+        return tuple(rows)
 
     original = await off_loop(stamp)
-    portable = all(row[3] is not None for row in original)
     return lambda: (
-        portable
+        original is not None
         and stamp() == original
         and (matches_request is None or matches_request())
         and configured(owner) is judging

@@ -6822,6 +6822,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self,
             messages,
             groups,
+            externally_preserved=_record_has_external_hold,
             matches_request=lambda: _transcript(messages, groups) == transcript,
         )
         merge = operation == "merge" and len(groups) >= 2
@@ -7191,6 +7192,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self,
             messages,
             groups,
+            externally_preserved=_record_has_external_hold,
             matches_request=lambda: _transcript(messages, groups) == transcript,
         )
         with prompt_sources(current):

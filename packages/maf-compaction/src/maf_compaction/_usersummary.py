@@ -1165,7 +1165,9 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
             self._declined += not restored
             return restored
 
-        current = await source_guard(self, messages, band)
+        current = await source_guard(
+            self, messages, band, externally_preserved=_externally_preserved
+        )
         positions = [int(span["start_index"]) for span in band]
         selected = [messages[index] for index in positions]
         expected_media = [media_sources[index] for index in positions if index in media_sources]
@@ -2044,7 +2046,9 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
         if not self._fold_due(messages, standing):
             self._declined += 1
             return False
-        current = await source_guard(self, messages, standing)
+        current = await source_guard(
+            self, messages, standing, externally_preserved=_externally_preserved
+        )
         with prompt_sources(current):
             answer = await self._fold_answer(messages, standing)
         if answer is None:
@@ -2098,7 +2102,9 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
         )
         if len(standing) < 2:
             return "skipped"
-        current = await source_guard(self, messages, standing)
+        current = await source_guard(
+            self, messages, standing, externally_preserved=_externally_preserved
+        )
         with prompt_sources(current):
             answer = await self._fold_answer(messages, standing)
         if answer is None:

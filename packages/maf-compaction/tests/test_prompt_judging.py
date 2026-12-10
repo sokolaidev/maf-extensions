@@ -829,3 +829,46 @@ async def test_background_request_admission_rechecks_live_controller(initially_j
     finally:
         release.set()
         await work.close()
+
+
+@pytest.mark.parametrize("operation", ["fold", "merge", "rewrite"])
+@pytest.mark.parametrize("timing", ["before_guard", "during_judgment"])
+async def test_host_hold_on_already_preserved_source_refuses_generation(
+    operation, timing, monkeypatch
+):
+    from maf_compaction import _composed, _usersummary, is_preserved, set_preserved
+    from maf_compaction._prompt_judging import source_guard
+
+    strategy, user, history = await scenario(operation)
+    model = cast(Any, user.client)
+    requests_before = len(model.requests)
+    selected = None
+
+    async def capture(owner, messages, spans, **kwargs):
+        nonlocal selected
+        if selected is None:
+            selected = next(
+                message
+                for span in spans
+                for message in messages[span["start_index"] : span["end_index"] + 1]
+                if is_preserved(message)
+            )
+            if timing == "before_guard":
+                assert not set_preserved(selected, preserved=True, reason="host")
+        return await source_guard(owner, messages, spans, **kwargs)
+
+    async def judge(request):
+        assert timing == "during_judgment" and selected is not None
+        assert not set_preserved(selected, preserved=True, reason="host")
+        return PromptVerdict("allow", 1, IDENTITY.model_id)
+
+    module = _usersummary if operation == "fold" else _composed
+    monkeypatch.setattr(module, "source_guard", capture)
+    judging = controller(judge)
+    user.prompt_judging = judging
+    await run(strategy, history)
+    assert selected is not None and is_preserved(selected)
+    assert len(model.requests) == requests_before
+    assert not judging.session_state()["entries"]
+    if timing == "during_judgment":
+        assert any(row.reason == "stale" for row in judging.observations)
