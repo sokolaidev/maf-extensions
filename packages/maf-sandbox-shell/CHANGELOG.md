@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.2](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-shell-v0.5.1...maf-sandbox-shell-v0.5.2) (2026-12-10)
+
+
+### Fixes
+
+* **shell:** accept PowerShell 7.6.11 reports from OpenSSL 4 images ([#3311](https://github.com/sokolaidev/maf-extensions/issues/3311)) ([f6596a8](https://github.com/sokolaidev/maf-extensions/commit/f6596a8546579bcc29aec9c7e84f67c6de3a5427))
+
 ## [0.5.1](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-shell-v0.5.0...maf-sandbox-shell-v0.5.1) (2026-12-05)
 
 
