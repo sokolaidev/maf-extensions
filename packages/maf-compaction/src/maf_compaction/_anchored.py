@@ -81,7 +81,7 @@ from ._artifacts import (
     normalize_compaction_artifacts,
     note_parts,
 )
-from ._media import annotate_token_counts
+from ._media import TokenCounts, annotate_token_counts, first_uncounted
 from ._offload import off_loop
 from ._preserve import any_preserved, is_preserved, removable_spans, stands_in
 from ._request import RECALL_PROMPT_KEY
@@ -218,6 +218,8 @@ class ShedLayout:
     groups: list[tuple[dict[str, Any], list[Message]]] | None = None
     removable: set[tuple[int, int]] = field(default_factory=set[tuple[int, int]])
     noted: set[str] = field(default_factory=set[str])
+    #: Shared by every list one replay call sheds, so a message is counted once for all of them.
+    counts: TokenCounts | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -862,7 +864,14 @@ class AnchoredCompactionStrategy:
         changed = coalesce_shed_notes(messages) or changed
         if changed:
             annotate_message_groups(messages)
-            annotate_token_counts(messages, tokenizer=self.tokenizer)
+            counts = None if layout is None else layout.counts
+            # A note put back near the start leaves every message behind it to be counted again.
+            annotate_token_counts(
+                messages,
+                tokenizer=self.tokenizer,
+                from_index=None if counts is None else first_uncounted(messages),
+                counts=counts,
+            )
             if layout is not None:
                 layout.groups = None
         elif layout is not None:

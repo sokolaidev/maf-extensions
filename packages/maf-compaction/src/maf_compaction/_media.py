@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from copy import copy, deepcopy
 from dataclasses import dataclass, field
 from typing import Any, cast
@@ -277,6 +277,14 @@ def annotate_token_counts(
         messages[index].additional_properties[_MEDIA_COUNTED] = True
     for message in previously_structural:
         message.additional_properties.pop(MESSAGE_COUNTED, None)
+
+
+def first_uncounted(messages: Sequence[Message]) -> int | None:
+    """The index of the first message that carries no token count, or None when all do."""
+    return next(
+        (index for index, message in enumerate(messages) if _token_count(message) is None),
+        None,
+    )
 
 
 def structural_counter(tokenizer: TokenizerProtocol) -> Callable[[Message], int] | None:

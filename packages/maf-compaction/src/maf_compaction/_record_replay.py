@@ -498,6 +498,7 @@ class ReplayView:
     key_cache: MessageKeyCache | None = None
     record_index: RecordReplayIndex | None = None
     available_members: set[str] | None = None
+    possible_members: set[str] | None = None
     #: Read off the history as it stands, and dropped with it by :meth:`invalidate`.
     windows: ReplayWindows = field(default_factory=ReplayWindows)
     record_groups: dict[bool, list[dict[str, Any]]] = field(
@@ -538,6 +539,7 @@ class ReplayView:
             summary_cache=self.summary_cache.fork(),
             record_index=None,
             available_members=None,
+            possible_members=None,
             windows=ReplayWindows(),
             record_groups={},
             owned_exclusions=None,
@@ -553,6 +555,7 @@ class ReplayView:
         self.summary_cache = self.summary_cache.fork()
         self.record_index = None
         self.available_members = None
+        self.possible_members = None
         self.windows = ReplayWindows()
         self.record_groups = {}
         self.owned_exclusions = None

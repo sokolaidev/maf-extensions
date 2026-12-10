@@ -9,6 +9,7 @@ from collections import Counter
 
 import pytest
 from agent_framework import Message
+from agent_framework._compaction import GROUP_ANNOTATION_KEY, GROUP_TOKEN_COUNT_KEY
 from test_pass_cost import (
     DEFAULT_RECORD_MERGE_PROMPT,
     _counting,
@@ -17,10 +18,11 @@ from test_pass_cost import (
     _transcript,
     consolidatable_record_groups,
 )
-from test_record_budget import _sent, _size, _strategy, _Summarizer
+from test_record_budget import TOKENIZER, _sent, _size, _strategy, _Summarizer
 
 from maf_compaction import _anchored, _record_replay
 from maf_compaction._composed import ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+from maf_compaction._media import TokenCounts
 
 pytestmark = pytest.mark.anyio
 
@@ -31,6 +33,8 @@ MERGES = 3
 WIDTHS = 3
 FEW = 6
 MANY = 4 * FEW
+#: A fingerprint no message has.
+GONE_MEMBER = "0" * 64
 PER_HISTORY = ("_source_key", "split_combined_notes", "group_messages")
 
 
@@ -135,3 +139,83 @@ async def test_a_shed_layout_is_refilled_after_a_call_that_sheds() -> None:
     assert anchored.shed_again(plain, shed[:1])
     assert anchored.shed_again(plain, shed)
     assert _sent(handed) == _sent(plain)
+
+
+def _staged(messages: list[Message]) -> list[Message]:
+    """Copies that share their contents with ``messages``, as a replay's staged list does."""
+    copies = [copy.copy(message) for message in messages]
+    for message in copies:
+        message.additional_properties = copy.deepcopy(message.additional_properties)
+    return copies
+
+
+async def test_lists_shed_in_one_replay_count_each_message_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    strategy, _, handed = await _unmatched(FEW)
+    anchored = strategy.tool_results.fallback
+    shed = sorted(strategy._shed_ids)
+    counted: Counter[str] = Counter()
+    _counting(monkeypatch, type(TOKENIZER), "count_tokens", counted)
+    shared = TokenCounts()
+    lists: dict[str, list[Message]] = {}
+    calls: dict[str, int] = {}
+    for name, counts in (("plain", None), ("first", shared), ("second", shared)):
+        lists[name] = _staged(handed)
+        before = counted["count_tokens"]
+        assert anchored.shed_again(lists[name], shed, layout=_anchored.ShedLayout(counts=counts))
+        calls[name] = counted["count_tokens"] - before
+
+    assert calls["plain"] > len(handed) // 2
+    assert calls["second"] <= NARRATION
+    assert _token_counts(lists["second"]) == _token_counts(lists["plain"])
+    assert _token_counts(lists["first"]) == _token_counts(lists["plain"])
+
+
+def _token_counts(messages: list[Message]) -> list[object]:
+    return [
+        message.additional_properties[GROUP_ANNOTATION_KEY].get(GROUP_TOKEN_COUNT_KEY)
+        for message in messages
+    ]
+
+
+@pytest.mark.parametrize("which", ["applied", "handed"])
+async def test_an_edit_with_a_member_gone_builds_no_candidate(
+    monkeypatch: pytest.MonkeyPatch, which: str
+) -> None:
+    strategy, messages, handed = await _unmatched(0)
+    history = messages if which == "applied" else handed
+    expected = copy.deepcopy(history)
+    strategy._replay_record_edits(expected)
+    merged = strategy._record_order[-1]
+    assert merged.members
+    # Accepted before anything was shed, so each needs a list of its own with the sheds undone.
+    strategy._record_order.extend(
+        dataclasses.replace(
+            merged,
+            sources=f"v2:{hashlib.sha256(str(index).encode()).hexdigest()}:",
+            members=[*merged.members, GONE_MEMBER],
+            shed_ids=[],
+        )
+        for index in range(FEW)
+    )
+    calls: Counter[str] = Counter()
+    composed = ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+    for name in ("_record_replay_view", "_match_record_edit"):
+        _counting(monkeypatch, composed, name, calls)
+    before = Counter(calls)
+    control = copy.deepcopy(history)
+    for edit in strategy._record_order[-FEW:]:
+        edit.members.remove(GONE_MEMBER)
+    strategy._replay_record_edits(control)
+    present = calls - before
+    for edit in strategy._record_order[-FEW:]:
+        edit.members.append(GONE_MEMBER)
+    before = Counter(calls)
+
+    strategy._replay_record_edits(history)
+
+    gone = calls - before
+    assert present["_match_record_edit"] - gone["_match_record_edit"] == FEW
+    assert gone["_record_replay_view"] <= present["_record_replay_view"]
+    assert _sent(history) == _sent(expected) == _sent(control)

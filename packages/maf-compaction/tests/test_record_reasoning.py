@@ -2286,7 +2286,8 @@ def test_ordered_replay_misses_share_message_fingerprints(
     monkeypatch.setattr(type(strategy.user_turns), "replay_summaries", restore)
     assert not strategy._replay_record_edits(messages)
     assert restorations <= 1
-    assert serializations <= len(messages) * (2 if shedding else 1)
+    # Each message once for the member check; the held summary's validity check reads two more.
+    assert serializations <= len(messages) * (2 if shedding else 1) + 2 * user_summary
 
 
 @pytest.mark.anyio
