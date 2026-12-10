@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.30.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.29.0...maf-compaction-v0.30.0) (2026-12-10)
+
+
+### Features
+
+* **compaction:** have the summarizer write the record once recall has stopped for a session ([#3290](https://github.com/sokolaidev/maf-extensions/issues/3290)) ([4aad43d](https://github.com/sokolaidev/maf-extensions/commit/4aad43dda679ae6dc5e509fbcbe19e3bdcad7989))
+* **compaction:** integrate host-owned prompt judging across generation paths ([#3317](https://github.com/sokolaidev/maf-extensions/issues/3317)) ([4e680ca](https://github.com/sokolaidev/maf-extensions/commit/4e680ca54a2b4f2bb3c913a84964a8eae97411b9))
+* **compaction:** keep the newest copy of repeated read-only tool results ([#3318](https://github.com/sokolaidev/maf-extensions/issues/3318)) ([700c62a](https://github.com/sokolaidev/maf-extensions/commit/700c62a23506677c450106ff598fc3b235279a7d))
+* **compaction:** keep_record_ask sends a record request's trailing ask again before the record, so the next call extends the record request ([#3308](https://github.com/sokolaidev/maf-extensions/issues/3308)) ([f64e5ad](https://github.com/sokolaidev/maf-extensions/commit/f64e5ad020c28fbae072aa7ede9bc4bdb5acbd20))
+* **compaction:** reuse judgments only for matching content and host policy ([#3293](https://github.com/sokolaidev/maf-extensions/issues/3293)) ([d2776da](https://github.com/sokolaidev/maf-extensions/commit/d2776da689d6446ab4e4fc2407ce34a69fa1a848))
+
+
+### Fixes
+
+* **compaction:** keep persisted views writable after an interrupted run ([#3305](https://github.com/sokolaidev/maf-extensions/issues/3305)) ([e1c9938](https://github.com/sokolaidev/maf-extensions/commit/e1c9938efdf200c2178d0c9b08e9f38dac5bcdc9))
+* **compaction:** stop recounting, building and keeping staged copies a record-edit replay does not need ([#3313](https://github.com/sokolaidev/maf-extensions/issues/3313)) ([75e1fd0](https://github.com/sokolaidev/maf-extensions/commit/75e1fd05f3c44e6f864952df2ff493d3cc09f99f))
+
+
+### Performance
+
+* **compaction:** reuse settled summaries and removal notes when storing a long turn ([#3315](https://github.com/sokolaidev/maf-extensions/issues/3315)) ([8f5e0e5](https://github.com/sokolaidev/maf-extensions/commit/8f5e0e5a1318dd4a3c21b5f88659ca5a791a06f4))
+* **compaction:** reuse settled tool rounds and replay independent record merges together ([#3307](https://github.com/sokolaidev/maf-extensions/issues/3307)) ([e2b7849](https://github.com/sokolaidev/maf-extensions/commit/e2b7849e47b90682c9d3aeb1cf6962d9b6805c8e))
+* **compaction:** reuse the earlier-turn layout digest when saving a continued view ([#3306](https://github.com/sokolaidev/maf-extensions/issues/3306)) ([c6ceb1d](https://github.com/sokolaidev/maf-extensions/commit/c6ceb1d2378cc9c587351df6615473d8a673e3e2))
+
 ## [0.29.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.28.0...maf-compaction-v0.29.0) (2026-12-09)
 
 
