@@ -53,6 +53,8 @@ from test_record_budget import (
     _Summarizer,
     _tool_group,
 )
+from test_superseded import _on, _write
+from test_superseded import _read as _file_read
 
 from maf_compaction import (
     DEFAULT_MAX_CARRIED_VIEWS,
@@ -220,14 +222,27 @@ async def test_a_rebuilt_list_sends_what_a_kept_list_sends(
 
 
 @pytest.mark.parametrize("trigger", [0.0001, 0.9])
+@pytest.mark.parametrize("configuration", ["stock", "subclass", "resources", "both"])
 async def test_settled_tool_rounds_match_full_passes(
     monkeypatch: pytest.MonkeyPatch,
     trigger: float,
+    configuration: str,
 ) -> None:
     strategy, summarizer, _, handed = await _applied(9, 4)
+    if configuration in {"subclass", "both"}:
+        for part in (
+            strategy,
+            strategy.tool_results,
+            strategy.user_turns,
+            strategy.tool_results.fallback,
+        ):
+            monkeypatch.setattr(part, "__class__", type("Host", (type(part),), {}))
     strategy.tool_results.trigger_fraction = trigger
     full = _strategy(_Summarizer(), budget=strategy.max_input_tokens, cap=None)
     full.tool_results.trigger_fraction = trigger
+    if configuration in {"resources", "both"}:
+        strategy._superseded = _on()._superseded
+        full._superseded = _on()._superseded
     full.restore_session_state(strategy.session_state())
     monkeypatch.setattr(full, "_settled_tools", lambda *_: None)
     host, reference = _Rebuilding(copy.deepcopy(handed)), _Rebuilding(copy.deepcopy(handed))
@@ -259,6 +274,84 @@ async def test_settled_tool_rounds_match_full_passes(
             loop.carried_in[0].contents[0].result = f"delivery CODE-{call:05}"
     assert strategy.calls_resumed == 8
     assert len(summarizer.requests) == asked
+
+
+async def test_an_overridden_phase_still_runs_on_an_unchanged_prefix() -> None:
+    class Host(_Composed):
+        entries = 0
+
+        def _enter_pass(self, messages: list[Message]) -> Any:
+            self.entries += 1
+            return super()._enter_pass(messages)
+
+    strategy, _, _, handed = await _applied(9, 4)
+    strategy.__class__ = Host
+    assert isinstance(strategy, Host)
+    await _run(_Rebuilding(handed), strategy, calls=5)
+    assert strategy.calls_resumed == 4
+    assert strategy.entries == 5
+
+
+async def test_a_write_rechecks_the_settled_read_it_retires(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    strategy, _, _, handed = await _applied(9, 4)
+    full = _strategy(_Summarizer(), budget=strategy.max_input_tokens, cap=None)
+    full.restore_session_state(strategy.session_state())
+    monkeypatch.setattr(full, "_settled_tools", lambda *_: None)
+    for compactor in (strategy, full):
+        compactor._superseded = _on()._superseded
+        compactor.tool_results.trigger_fraction = 0.0001
+    work: Counter[str] = Counter()
+    _counting(monkeypatch, strategy.tool_results, "_resume_record_phase", work)
+    host, reference = _Rebuilding(handed), _Rebuilding(copy.deepcopy(handed))
+    for call in range(1, 8):
+        work.clear()
+        actual, expected = host.hand(), reference.hand()
+        assert await _compact(strategy, actual) == await _compact(full, expected)
+        assert [m.to_dict() for m in actual] == [m.to_dict() for m in expected]
+        assert included_token_count(actual) == included_token_count(expected)
+        assert strategy.session_state() == full.session_state()
+        if call in (3, 4, 7):
+            assert work["_resume_record_phase"] == 1
+        if call == 5:
+            assert strategy.resource_results_shortened == 1
+            assert work["_resume_record_phase"] == 0
+        for loop in (host, reference):
+            loop.answered(call)
+            if call in (2, 4):
+                loop.store[-1], loop.carried_in[0] = (
+                    _file_read("read-file") if call == 2 else _write("write-file")
+                )
+
+
+@pytest.mark.parametrize("edited", [False, True])
+async def test_stored_merges_share_a_view_only_for_matching_windows(
+    monkeypatch: pytest.MonkeyPatch, edited: bool
+) -> None:
+    transcript = _transcript(40, 90, 120)
+    budget = _budget(transcript, 0.6)
+    strategy = _strategy(_Summarizer(), budget=budget, policy="shed")
+    host = _Rebuilding(transcript)
+    await _run(host, strategy, calls=4)
+    actual = host.hand()
+    if edited:
+        result = next(m for m in actual if m.message_id == "rec12_res")
+        result.contents[0].result = "Changed by the host."
+    expected = copy.deepcopy(actual)
+    full = _strategy(_Summarizer(), budget=budget, policy="shed")
+    full.restore_session_state(strategy.session_state())
+    monkeypatch.setattr(full, "_replay_independent_merges", lambda *_: 0)
+    batched: Counter[str] = Counter()
+    sequential: Counter[str] = Counter()
+    _counting(monkeypatch, strategy, "_record_replay_view", batched)
+    _counting(monkeypatch, full, "_record_replay_view", sequential)
+    assert await strategy.compact_stored(actual) == await full.compact_stored(expected)
+    assert [m.to_dict() for m in actual] == [m.to_dict() for m in expected]
+    assert included_token_count(actual) == included_token_count(expected)
+    assert strategy.session_state() == full.session_state()
+    if not edited:
+        assert batched["_record_replay_view"] < sequential["_record_replay_view"] // 2
 
 
 @pytest.mark.parametrize(

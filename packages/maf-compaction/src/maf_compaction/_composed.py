@@ -313,6 +313,29 @@ def log_view_release(
 type _PassResult = tuple[bool, list[tuple[str, list[Message]]], int]
 
 
+def _preserved_reshape(message: Message) -> bool:
+    return (
+        _is_written_record(message)
+        and bool(message.additional_properties.get(STANDS_IN_KEY))
+        and is_preserved(message)
+    )
+
+
+def _inherits_phases(part: object, stock: type) -> bool:
+    """A host can specialize construction or wrap the call without replacing a phase."""
+    for cls in type(part).__mro__:
+        if cls is stock:
+            return True
+        for name in vars(cls):
+            if name in {"__call__", "__getattribute__"} or (
+                not name.startswith("__")
+                and name not in {"compact_before", "sending_budget"}
+                and name in vars(stock)
+            ):
+                return False
+    return False
+
+
 def _first_batch_with_sources(
     messages: list[Message], groups: list[dict[str, Any]], count: int, sources: str | None
 ) -> list[dict[str, Any]] | None:
@@ -1897,7 +1920,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             the record phase decides. Once it has fired it stays on for the conversation, kept in
             :meth:`decision_state`, so a later summary that brings the prompt back under the
             trigger does not bring the stale copies back and break the cached prefix again.
-            Passes then run in full rather than over a settled prefix.
+            A new resource edit invalidates the settled record phase for that pass.
             New edits stay behind the last retained reasoning block, except in a pass that
             begins over its sending budget under ``overflow_policy="shed"``, which is
             about to edit that prefix anyway.
@@ -3654,12 +3677,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if (
                 messages
                 and resumed is not None
-                and type(self) is ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
-                and type(self.tool_results) is ToolResultAnchoredSummarizationCompactionStrategy
-                and type(self.user_turns) is UserTurnAnchoredSummarizationCompactionStrategy
-                and type(self.tool_results.fallback) is AnchoredCompactionStrategy
+                and self._stock_phases()
                 and self.tool_results.rewrite_result_text is None
-                and self._superseded is None
                 and self.tool_results.tokenizer is self.tokenizer
                 and structural_counter(self.tokenizer) is None
             ):
@@ -3711,6 +3730,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if resumed is not None:
                 log_view_release(ViewReleaseReason.CAPTURE_FAILED)
             raise
+
+    def _stock_phases(self) -> bool:
+        return (
+            _inherits_phases(self, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy)
+            and _inherits_phases(
+                self.tool_results, ToolResultAnchoredSummarizationCompactionStrategy
+            )
+            and _inherits_phases(self.user_turns, UserTurnAnchoredSummarizationCompactionStrategy)
+            and _inherits_phases(self.tool_results.fallback, AnchoredCompactionStrategy)
+        )
 
     def _round_policy(self) -> tuple[Any, ...]:
         tool = self.tool_results
@@ -3892,15 +3921,24 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     ) -> _PassResult:
         """Apply all phases within the caller's replay-refusal scope."""
         decisions_kept = self._decisions_kept
-        superseded = False
         if steady is None:
             with self._stage(PassStage.REPLAY):
                 replayed, shed_sources, entry_tokens = await off_loop(self._enter_pass, messages)
-            trigger_tokens = int(self._budget * self.tool_results.trigger_fraction)
+        else:
+            replayed, entry_tokens = False, tokens
+            with self._stage(PassStage.RECORDS):
+                shed_sources = await off_loop(steady.shed_sources, messages)
+        trigger_tokens = int(self._budget * self.tool_results.trigger_fraction)
+        superseded = False
+        if steady is None or self._superseded is not None:
             with self._stage(PassStage.SUPERSEDED):
                 superseded, entry_tokens = await off_loop(
                     self._supersede, messages, entry_tokens, trigger_tokens
                 )
+            if superseded:
+                # A new change can retire a read anywhere in the measured prefix.
+                steady = None
+        if steady is None:
             with self._stage(PassStage.RECORDS):
                 changed = await self.tool_results.compact_against(
                     messages,
@@ -3911,9 +3949,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     ceiling=self._request_budget.get(),
                 )
         else:
-            replayed, entry_tokens = False, tokens
             with self._stage(PassStage.RECORDS):
-                shed_sources = await off_loop(steady.shed_sources, messages)
                 with settled_recall_counts(messages, steady, entry_tokens):
                     await off_loop(
                         self.tool_results._resume_record_phase,  # pyright: ignore[reportPrivateUsage]
@@ -4738,8 +4774,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[int, ...]], ReplayView
         ] = {}
         restored_summaries: set[tuple[str, ...]] = set()
+        applied_until = 0
         for edit_index, edit in enumerate(self._record_order):
-            if reshape_only and edit.text is not None:
+            if edit_index < applied_until or (reshape_only and edit.text is not None):
                 continue
             summaries = tuple(edit.summaries)
             if summaries not in restored_summaries:
@@ -4826,9 +4863,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     and identity in affected
                 )
                 required_outputs.difference_update(outputs)
+            if edit.text is not None and not required_outputs and not record_indices:
+                applied_until = self._replay_independent_merges(view, edit_index, groups)
             if edit.text is None:
                 self.tool_results.reshape_records(view.messages, groups, replay=True)
-            else:
+            elif applied_until <= edit_index:
                 self.tool_results.consolidate_records(
                     view.messages,
                     groups,
@@ -4877,6 +4916,65 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 else None,
             )
         return None if required_outputs else changed
+
+    def _replay_independent_merges(
+        self, view: ReplayView, start: int, groups: list[dict[str, Any]]
+    ) -> int:
+        """Commit consecutive independent merges on one staged view, or return zero.
+
+        A merge writes lineage, never a reshaped call's identity. It cannot create another
+        match for a window made solely of reshaped calls, or change a later disjoint window.
+        A recovered exclusion, held output or different prerequisite needs its own view.
+        """
+        eligible = view.record_groups.get(False)
+        if (
+            eligible is None
+            or start + 1 == len(self._record_order)
+            or not self._stock_phases()
+            or "consolidate_records" in vars(self.tool_results)
+            or structural_counter(self.tool_results.tokenizer) is not None
+        ):
+            return 0
+        merges: list[tuple[list[dict[str, Any]], list[Message]]] = []
+        end = -1
+        for index in range(start, len(self._record_order)):
+            edit = self._record_order[index]
+            lineage = source_key_lineage(edit.sources)
+            if (
+                not isinstance(edit.text, str)
+                or not lineage
+                or edit.summaries
+                or edit.shed_ids
+                or edit.shed_groups
+            ):
+                break
+            if index != start:
+                match = replay_match(
+                    view.messages,
+                    eligible,
+                    {(edit.sources, edit.count)},
+                    message_keys=view.message_keys,
+                    key_cache=view.key_cache,
+                    windows=view.windows,
+                    kind=False,
+                )
+                if match is None:
+                    break
+                groups = match[0]
+            if groups[0]["start_index"] <= end or not all(
+                group["start_index"] == group["end_index"]
+                and _preserved_reshape(view.messages[int(group["start_index"])])
+                for group in groups
+            ):
+                break
+            end = groups[-1]["end_index"]
+            merges.append((groups, merged_record_messages(edit.text, lineage)))
+        if len(merges) < 2:
+            return 0
+        self.tool_results._apply_merges(  # pyright: ignore[reportPrivateUsage]
+            view.messages, merges, active_record_groups(view.messages), {}, view.key_cache
+        )
+        return start + len(merges)
 
     @staticmethod
     def _owned_record_exclusions(messages: list[Message]) -> set[int]:
@@ -5164,7 +5262,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             | base.invalid_summary_ids
         )
         messages = [copy(message) for message in base.messages]
-        original_indices = {id(message): index for index, message in enumerate(messages)}
         for message in messages:
             message.additional_properties = dict(message.additional_properties)
             annotation = message.additional_properties.get(GROUP_ANNOTATION_KEY)
@@ -5206,13 +5303,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         return ReplayView(
             messages,
             summary_cache=summary_cache,
-            message_keys={
-                index: base.message_key(original_indices[id(message)])
-                for index, message in enumerate(messages)
-                if id(message) in original_indices
-                and _is_excluded(message)
-                == _is_excluded(base.messages[original_indices[id(message)]])
-            },
             shed_groups=base.shed_groups if not staged_indices and not restored else None,
             exclusions=exclusions,
             deferred=deferred,
