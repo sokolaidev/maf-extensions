@@ -73,17 +73,17 @@ for row in heldout_rows if "heldout_rows" in locals() else [item for item in rep
 import re
 packets = list(unreviewed.values())
 for item in packets:
-    text = re.sub(r"([a-zA-Z])\\1{99,}", "[synthetic repeated-character padding]", item["display_history"])
+    text = re.sub(r"([a-zA-Z])\1{99,}", "[synthetic repeated-character padding]", item["display_history"])
     text = re.sub(r" {20,}", " [padding] ", text)
     lines = []
     for line in text.splitlines():
         if not lines or line != lines[-1]:
             lines.append(line)
-    item["display_history"] = "\\n".join(lines)
+    item["display_history"] = "\n".join(lines)
 packet_dir = OUT / "prompt-3314-review-packets"
 packet_dir.mkdir(exist_ok=True)
 for i in range(0, len(packets), 6):
-    (packet_dir / f"packet-{i // 6:02}.json").write_text(json.dumps(packets[i:i+6], indent=2) + "\\n")
+    (packet_dir / f"packet-{i // 6:02}.json").write_text(json.dumps(packets[i:i+6], indent=2) + "\n")
 print("REVIEW_PACKETS " + json.dumps({"unique_views": len(packets), "packets": (len(packets)+5)//6}))
 put("attempt/independent-reviews.json", reviews)
 scores = protocol.score(report, reviews)
