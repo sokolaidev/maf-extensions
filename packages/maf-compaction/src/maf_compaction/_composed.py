@@ -4003,8 +4003,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         else:
             with self._stage(PassStage.RECORDS):
                 with settled_recall_counts(messages, steady, entry_tokens):
-                    await off_loop(
-                        self.tool_results._resume_record_phase,  # pyright: ignore[reportPrivateUsage]
+                    await self.tool_results._resume_record_scan(  # pyright: ignore[reportPrivateUsage]
                         messages,
                         steady=steady,
                         budget=self._budget,
