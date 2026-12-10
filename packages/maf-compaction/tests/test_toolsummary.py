@@ -1029,6 +1029,26 @@ def test_literal_backslashes_and_json_number_spellings_survive_tokenization() ->
     assert _distinctive_tokens(r"ID-42\unknown\u12xz") == {r"ID-42\unknown\u12xz"}
 
 
+@pytest.mark.parametrize(
+    "path",
+    [r"C:\new\test42.log", r"\\server\new\test42.log", r".\new\test42.log", r"..\new\test42.log"],
+)
+def test_record_must_quote_the_whole_windows_path(path: str) -> None:
+    strategy = _strategy()
+    group = {"start_index": 0, "end_index": 0}
+    encoded = json.dumps({"path": path})
+    for source in (encoded, f'Saved to "{path}"', path):
+        messages = [Message("tool", [Content.from_function_result("read", result=source)])]
+        for record in (path, f'Saved to "{path}"', encoded):
+            assert strategy.quotes_group(messages, group, record), (source, record)
+        assert not strategy.quotes_group(messages, group, "est42.log"), source
+
+
+def test_json_control_escapes_after_path_like_prefixes_still_separate_values() -> None:
+    text = r'Saved to "C:\new[1234]\test42.log". Results: {"parts":["C:\nID-123",".\tSKU-456"]}'
+    assert _distinctive_tokens(text) == {"1234", "test42.log", "ID-123", "SKU-456"}
+
+
 async def test_record_coverage_compares_decoded_values_on_both_sides() -> None:
     strategy = _strategy(max_input_tokens=5_000)
     messages = _conversation(

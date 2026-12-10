@@ -757,23 +757,46 @@ def _table_rows(text: str) -> dict[int, tuple[str, str]]:
     return rows
 
 
-_JSON_ESCAPE = r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})'
+_JSON_ESCAPES = re.compile(r'(?:\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))+')
+_JSON_CONTAINER = re.compile(r"[\[{]")
+_JSON_DECODER = json.JSONDecoder(parse_int=str, parse_float=str)
+_PATH_PREFIX = re.compile(r"(?<![\w.])(?:(?:[A-Za-z]:|\.{1,2})\\(?!\\)|\\\\(?=[\w.-]+\\(?!\\)))")
 _PATH_CHAR = rf"[^\s{re.escape(RECORD_VALUE_SEPARATORS)}]"
-_COVERAGE_TEXT = re.compile(
-    rf'"(?:[^"\\\x00-\x1f]++|{_JSON_ESCAPE})*+"'
-    rf"|(?P<path>(?:\b[A-Za-z]:\\(?!\\)|\\\\(?=[\w.-]+\\(?!\\))){_PATH_CHAR}*)"
-    rf"|(?:{_JSON_ESCAPE})+"
+_FRAGMENT_ESCAPES = re.compile(
+    rf'(?P<path>"{_PATH_PREFIX.pattern}[^"\r\n]*"|{_PATH_PREFIX.pattern}{_PATH_CHAR}*)'
+    rf"|{_JSON_ESCAPES.pattern}"
 )
 
 
-def _read_coverage_text(match: re.Match[str]) -> str:
-    """Decode one JSON string or escape run, leaving bare Windows paths literal."""
-    piece = match[0]
-    if "\\" not in piece or match.lastgroup == "path":
-        return piece
-    if piece.startswith('"'):
-        return f" {json.loads(piece)} "
-    return cast(str, json.loads(f'"{piece}"'))
+def _decode_escapes(match: re.Match[str]) -> str:
+    if match.lastgroup == "path":
+        return match[0]
+    return cast(str, json.loads(f'"{match[0]}"'))
+
+
+def _read_coverage_text(text: str) -> str:
+    """Decode JSON containers by their syntax and preserve literal paths in surrounding prose."""
+    if not _PATH_PREFIX.search(text):
+        return _JSON_ESCAPES.sub(_decode_escapes, text)
+    parts: list[str] = []
+    start = search_from = 0
+    while opening := _JSON_CONTAINER.search(text, search_from):
+        try:
+            _, end = _JSON_DECODER.raw_decode(text, opening.start())
+        except json.JSONDecodeError as error:
+            search_from = max(opening.end(), error.pos)
+            continue
+        except RecursionError:
+            break
+        search_from = end
+        if text.find("\\", opening.start(), end) < 0:
+            continue
+        parts.append(_FRAGMENT_ESCAPES.sub(_decode_escapes, text[start : opening.start()]))
+        # Keep numeric spellings and repeated keys in the original JSON.
+        parts.append(_JSON_ESCAPES.sub(_decode_escapes, text[opening.start() : end]))
+        start = end
+    parts.append(_FRAGMENT_ESCAPES.sub(_decode_escapes, text[start:]))
+    return "".join(parts)
 
 
 def _tokens(text: str, *, fold_case: bool = True) -> list[str]:
@@ -814,7 +837,7 @@ def _tokens(text: str, *, fold_case: bool = True) -> list[str]:
       out as the same two tokens and still matches; what is lost is the one-token form.
 
     JSON strings and escape sequences in text fragments are decoded once before splitting.
-    Bare Windows drive and UNC paths retain their backslashes.
+    In prose, Windows drive, UNC and explicitly relative paths retain their backslashes.
 
     Args:
         text: The text to read.
@@ -826,7 +849,7 @@ def _tokens(text: str, *, fold_case: bool = True) -> list[str]:
         The tokens, in order, duplicates included.
     """
     if "\\" in text:
-        text = _COVERAGE_TEXT.sub(_read_coverage_text, text)
+        text = _read_coverage_text(text)
     found: list[str] = []
     for piece in text.translate(_SEPARATOR_TABLE).split():
         token = piece.strip(string.punctuation)
