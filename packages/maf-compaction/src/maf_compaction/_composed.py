@@ -171,6 +171,7 @@ from ._summarizer_records import (
     PreparedWrite,
     SummarizerRecord,
     passed_over_key,
+    pending_tool_group_keys,
     tool_group_key,
     tool_transcript,
     unique_tool_groups,
@@ -4491,7 +4492,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             annotate_token_counts(messages, tokenizer=self.tokenizer)
         return bool(insertions)
 
-    def _unrecorded_batch(self, messages: list[Message]) -> list[dict[str, Any]]:
+    def _unrecorded_batch(self, messages: list[Message], pending: set[str]) -> list[dict[str, Any]]:
         """Return the oldest unrecorded tool groups that fit one summarizer request, off the loop.
 
         A group that does not fit a request alone is passed over for good, as one an answer
@@ -4511,7 +4512,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         batch: list[dict[str, Any]] = []
         for group in self.tool_results.unrecorded_groups(messages):
             key = tool_group_key(messages, group)
-            if key is None or key not in unique:
+            if key is None or key not in unique or key in pending:
                 continue
             passed = str(passed_over_key(messages, group))
             if passed in self._unwritten_groups:
@@ -4652,9 +4653,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """
         if not self._can_write_records():
             return False
+        pending: set[str] = (
+            await off_loop(pending_tool_group_keys, messages) if ready is not None else set()
+        )
         changed = False
         while start is None or self._short_of_target(messages, start):
-            batch = await off_loop(self._unrecorded_batch, messages)
+            batch = await off_loop(self._unrecorded_batch, messages, pending)
             if not batch:
                 break
             transcript = await off_loop(tool_transcript, messages, batch)

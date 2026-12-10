@@ -212,6 +212,44 @@ async def test_worker_writes_before_budget_and_the_next_call_applies_every_batch
         await work.close()
 
 
+@pytest.mark.parametrize("partly_answered", [False, True])
+async def test_worker_writes_only_completed_groups_with_no_protected_tail(
+    partly_answered: bool,
+) -> None:
+    history = _history(5)
+    budget = _size(history) * 2
+    summarizer = _Summarizer(rewrite=_record_of)
+    strategy = _stopped(summarizer, budget=budget, record_budget_share=None)
+    strategy.tool_results.fallback.keep_tail_groups = 0
+    work = _RecordMergeWork()
+    work.bind(strategy, None)
+    call, result = _tool_group(5, chars=5_000)
+    response = [call]
+    if partly_answered:
+        other_call, other_result = _tool_group(6)
+        call.contents.extend(other_call.contents)
+        response.append(other_result)
+    try:
+        await strategy(history)
+        await work.start(response)
+        await running(work)
+        assert len(summarizer.requests) == 1
+        prepared = summarizer.requests.copy()
+        assert "lookup_5" not in prepared[0][1]
+        assert "lookup_6" not in prepared[0][1]
+
+        outgoing = [*copy.deepcopy(history), *response, result]
+        assert _size(outgoing) > budget
+        await strategy(outgoing)
+        assert strategy.records_written == 1
+        assert _codes_sent(outgoing) == {
+            f"CODE-{i:04d}" for i in range(7 if partly_answered else 6)
+        }
+        assert summarizer.requests == prepared
+    finally:
+        await work.close()
+
+
 async def test_worker_merges_its_new_records_and_the_next_call_applies_the_merge() -> None:
     history = _history()
     budget = _size(history) + 60

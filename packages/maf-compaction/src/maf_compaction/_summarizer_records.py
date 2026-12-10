@@ -19,6 +19,7 @@ from typing import Any, Final, Literal
 from agent_framework import Message
 from agent_framework._compaction import group_messages
 
+from ._occurrences import function_result_candidates
 from ._record_replay import window_message_key
 from ._toolsummary import (
     RECALL_VALUES_DESCRIPTION,
@@ -130,6 +131,23 @@ def unique_tool_groups(messages: list[Message]) -> dict[str, dict[str, Any]]:
     ]
     counts = Counter(key for key, _ in keyed)
     return {key: group for key, group in keyed if counts[key] == 1}
+
+
+def pending_tool_group_keys(messages: list[Message]) -> set[str]:
+    """Groups whose inputs can still change when an outstanding call returns."""
+    answered = {
+        calls[0] for calls in function_result_candidates(messages).values() if len(calls) == 1
+    }
+    return {
+        key
+        for key, group in unique_tool_groups(messages).items()
+        if any(
+            (index, position) not in answered
+            for index in range(group["start_index"], group["end_index"] + 1)
+            for position, content in enumerate(messages[index].contents)
+            if content.type == "function_call"
+        )
+    }
 
 
 def _entry(messages: list[Message], group: dict[str, Any], number: int) -> str:
