@@ -293,7 +293,13 @@ class MessageKeyCache:
     shed_groups: ShedGroupKeys = field(default_factory=ShedGroupKeys)
     counts: TokenCounts = field(default_factory=TokenCounts)
 
-    def key(self, message: Message, *, as_included: bool = False) -> str:
+    def key(self, message: Message, *, as_included: bool = False, retain: bool = True) -> str:
+        """Fingerprint ``message``; ``retain=False`` keeps the fingerprint but not its JSON.
+
+        The serialized contents are kept so a message's other fingerprint need not serialize
+        them again. A caller that fingerprints every message for one fingerprint each passes
+        ``retain=False``, and nothing as large as the conversation is held for the call.
+        """
         properties = message.additional_properties
         contents = message.contents
         fields = (
@@ -316,12 +322,14 @@ class MessageKeyCache:
         ):
             return entry[2]
         fingerprint = _message_key(
-            message, as_included=as_included, contents_json=self._contents_json(contents)
+            message,
+            as_included=as_included,
+            contents_json=self._contents_json(contents, retain=retain),
         )
         self.entries[slot] = (contents, tuple(contents), fingerprint)
         return fingerprint
 
-    def _contents_json(self, contents: list[Content]) -> str:
+    def _contents_json(self, contents: list[Content], *, retain: bool = True) -> str:
         held = self.serialized.get(id(contents))
         if (
             held is not None
@@ -330,7 +338,8 @@ class MessageKeyCache:
         ):
             return held[2]
         serialized = _serialize_contents(contents)
-        self.serialized[id(contents)] = (contents, tuple(contents), serialized)
+        if retain:
+            self.serialized[id(contents)] = (contents, tuple(contents), serialized)
         return serialized
 
 
@@ -498,6 +507,7 @@ class ReplayView:
     key_cache: MessageKeyCache | None = None
     record_index: RecordReplayIndex | None = None
     available_members: set[str] | None = None
+    possible_members: set[str] | None = None
     #: Read off the history as it stands, and dropped with it by :meth:`invalidate`.
     windows: ReplayWindows = field(default_factory=ReplayWindows)
     record_groups: dict[bool, list[dict[str, Any]]] = field(
@@ -538,6 +548,7 @@ class ReplayView:
             summary_cache=self.summary_cache.fork(),
             record_index=None,
             available_members=None,
+            possible_members=None,
             windows=ReplayWindows(),
             record_groups={},
             owned_exclusions=None,
@@ -553,17 +564,20 @@ class ReplayView:
         self.summary_cache = self.summary_cache.fork()
         self.record_index = None
         self.available_members = None
+        self.possible_members = None
         self.windows = ReplayWindows()
         self.record_groups = {}
         self.owned_exclusions = None
         self.shed_layout = None
         self.shed_noops = set()
 
-    def message_key(self, index: int) -> str:
+    def message_key(self, index: int, *, retain: bool = True) -> str:
         if index not in self.message_keys:
             message = self.messages[index]
             self.message_keys[index] = (
-                _message_key(message) if self.key_cache is None else self.key_cache.key(message)
+                _message_key(message)
+                if self.key_cache is None
+                else self.key_cache.key(message, retain=retain)
             )
         return self.message_keys[index]
 

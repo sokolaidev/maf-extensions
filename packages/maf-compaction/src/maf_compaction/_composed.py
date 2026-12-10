@@ -4633,7 +4633,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if view is None:
                 return self.tool_results.shed_again_after_record(messages, message_ids)
             if view.shed_layout is None:
-                view.shed_layout = ShedLayout()
+                view.shed_layout = ShedLayout(
+                    counts=None if view.key_cache is None else view.key_cache.counts
+                )
             changed = self.tool_results.shed_again_after_record(
                 messages, message_ids, layout=view.shed_layout
             )
@@ -4802,6 +4804,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 and not self._available_record_members(base).intersection(edit.members)
             ):
                 continue
+            # A window matches only with every member in it, so one gone rules the edit out.
+            if edit.members and not self._possible_record_members(base).issuperset(edit.members):
+                continue
             prerequisites = (
                 tuple(edit.summaries),
                 tuple(edit.shed_ids),
@@ -4810,6 +4815,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             )
             view = candidates.get(prerequisites)
             if view is None:
+                # A staged view is a copy of the list, so one is kept; the base costs nothing.
+                for staged in [key for key, kept in candidates.items() if kept is not base]:
+                    del candidates[staged]
                 view = self._record_replay_view(base, edit, record_indices)
                 candidates[prerequisites] = view
             if self._keep_shedding(
@@ -5053,7 +5061,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             base.available_members = set()
             for index, message in enumerate(base.messages):
                 if not _is_excluded(message):
-                    base.available_members.add(base.message_key(index))
+                    base.available_members.add(base.message_key(index, retain=False))
                 elif message.additional_properties.get(EXCLUDE_REASON_KEY) != (
                     CONSOLIDATE_EXCLUDE_REASON
                 ):
@@ -5061,9 +5069,35 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     candidate.additional_properties = dict(message.additional_properties)
                     set_excluded(candidate, excluded=False)
                     base.available_members.add(
-                        ReplayView([candidate], key_cache=base.key_cache).message_key(0)
+                        ReplayView([candidate], key_cache=base.key_cache).message_key(
+                            0, retain=False
+                        )
                     )
         return base.available_members
+
+    def _possible_record_members(self, base: ReplayView) -> set[str]:
+        """Bound the members any candidate of ``base`` can include, record exclusions released.
+
+        :meth:`_available_record_members` and, for the exclusions :meth:`_match_record_edit`
+        can release on a fork, each excluded record's fingerprint as included.
+        """
+        if base.possible_members is None:
+            base.possible_members = set(self._available_record_members(base))
+            for message in base.messages:
+                if (
+                    _is_excluded(message)
+                    and message.additional_properties.get(EXCLUDE_REASON_KEY)
+                    == CONSOLIDATE_EXCLUDE_REASON
+                ):
+                    candidate = copy(message)
+                    candidate.additional_properties = dict(message.additional_properties)
+                    set_excluded(candidate, excluded=False)
+                    base.possible_members.add(
+                        ReplayView([candidate], key_cache=base.key_cache).message_key(
+                            0, retain=False
+                        )
+                    )
+        return base.possible_members
 
     def _index_record_replacements(self, base: ReplayView) -> RecordReplayIndex:
         messages = base.messages

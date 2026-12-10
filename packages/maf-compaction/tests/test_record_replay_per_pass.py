@@ -4,11 +4,19 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import gc
 import hashlib
+import weakref
 from collections import Counter
+from typing import Any
 
 import pytest
 from agent_framework import Message
+from agent_framework._compaction import (
+    EXCLUDED_KEY,
+    GROUP_ANNOTATION_KEY,
+    GROUP_TOKEN_COUNT_KEY,
+)
 from test_pass_cost import (
     DEFAULT_RECORD_MERGE_PROMPT,
     _counting,
@@ -17,10 +25,13 @@ from test_pass_cost import (
     _transcript,
     consolidatable_record_groups,
 )
-from test_record_budget import _sent, _size, _strategy, _Summarizer
+from test_record_budget import TOKENIZER, _sent, _size, _strategy, _Summarizer
 
 from maf_compaction import _anchored, _record_replay
+from maf_compaction._anchored import AnchoredCompactionStrategy
 from maf_compaction._composed import ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+from maf_compaction._media import TokenCounts, annotate_token_counts
+from maf_compaction._record_replay import MessageKeyCache, RecordEdit, ReplayView
 
 pytestmark = pytest.mark.anyio
 
@@ -31,11 +42,17 @@ MERGES = 3
 WIDTHS = 3
 FEW = 6
 MANY = 4 * FEW
+WEIGHT_KEY = "_test_weight"
+WEIGHED = 50
+#: A fingerprint no message has.
+GONE_MEMBER = "0" * 64
 PER_HISTORY = ("_source_key", "split_combined_notes", "group_messages")
 
 
 async def _unmatched(
     edits: int,
+    *,
+    merges: int = MERGES,
 ) -> tuple[
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy, list[Message], list[Message]
 ]:
@@ -52,7 +69,7 @@ async def _unmatched(
     strategy = _strategy(_Summarizer(), budget=1_000_000, cap=None)
     _size(messages)
     assert strategy._reshape_records(messages)
-    for _ in range(MERGES):
+    for _ in range(merges):
         groups = consolidatable_record_groups(messages)[:3]
         accepted = await strategy._consolidate(
             messages,
@@ -135,3 +152,182 @@ async def test_a_shed_layout_is_refilled_after_a_call_that_sheds() -> None:
     assert anchored.shed_again(plain, shed[:1])
     assert anchored.shed_again(plain, shed)
     assert _sent(handed) == _sent(plain)
+
+
+def _staged(messages: list[Message]) -> list[Message]:
+    """Copies that share their contents with ``messages``, as a replay's staged list does."""
+    copies = [copy.copy(message) for message in messages]
+    for message in copies:
+        message.additional_properties = copy.deepcopy(message.additional_properties)
+    return copies
+
+
+async def test_lists_shed_in_one_replay_count_each_message_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    strategy, _, handed = await _unmatched(FEW)
+    anchored = strategy.tool_results.fallback
+    shed = sorted(strategy._shed_ids)
+    counted: Counter[str] = Counter()
+    _counting(monkeypatch, type(TOKENIZER), "count_tokens", counted)
+    shared = TokenCounts()
+    lists: dict[str, list[Message]] = {}
+    calls: dict[str, int] = {}
+    for name, counts in (("plain", None), ("first", shared), ("second", shared)):
+        lists[name] = _staged(handed)
+        before = counted["count_tokens"]
+        assert anchored.shed_again(lists[name], shed, layout=_anchored.ShedLayout(counts=counts))
+        calls[name] = counted["count_tokens"] - before
+
+    assert calls["plain"] > len(handed) // 2
+    assert calls["second"] <= NARRATION
+    assert _token_counts(lists["second"]) == _token_counts(lists["plain"])
+    assert _token_counts(lists["first"]) == _token_counts(lists["plain"])
+
+
+def _token_counts(messages: list[Message]) -> list[object]:
+    return [
+        message.additional_properties[GROUP_ANNOTATION_KEY].get(GROUP_TOKEN_COUNT_KEY)
+        for message in messages
+    ]
+
+
+@pytest.mark.parametrize("which", ["applied", "handed"])
+async def test_an_edit_with_a_member_gone_builds_no_candidate(
+    monkeypatch: pytest.MonkeyPatch, which: str
+) -> None:
+    strategy, messages, handed = await _unmatched(0)
+    history = messages if which == "applied" else handed
+    expected = copy.deepcopy(history)
+    strategy._replay_record_edits(expected)
+    merged = strategy._record_order[-1]
+    assert merged.members
+    # Accepted before anything was shed, so each needs a list of its own with the sheds undone.
+    strategy._record_order.extend(
+        dataclasses.replace(
+            merged,
+            sources=f"v2:{hashlib.sha256(str(index).encode()).hexdigest()}:",
+            members=[*merged.members, GONE_MEMBER],
+            shed_ids=[],
+        )
+        for index in range(FEW)
+    )
+    calls: Counter[str] = Counter()
+    composed = ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+    for name in ("_record_replay_view", "_match_record_edit"):
+        _counting(monkeypatch, composed, name, calls)
+    before = Counter(calls)
+    control = copy.deepcopy(history)
+    for edit in strategy._record_order[-FEW:]:
+        edit.members.remove(GONE_MEMBER)
+    strategy._replay_record_edits(control)
+    present = calls - before
+    for edit in strategy._record_order[-FEW:]:
+        edit.members.append(GONE_MEMBER)
+    before = Counter(calls)
+
+    strategy._replay_record_edits(history)
+
+    gone = calls - before
+    assert present["_match_record_edit"] - gone["_match_record_edit"] == FEW
+    assert gone["_record_replay_view"] <= present["_record_replay_view"]
+    assert _sent(history) == _sent(expected) == _sent(control)
+
+
+@pytest.mark.parametrize("held", ["changing", "constant"])
+async def test_one_staged_view_is_alive_at_a_time(
+    monkeypatch: pytest.MonkeyPatch, held: str
+) -> None:
+    alive: dict[int, int] = {}
+    built: dict[int, int] = {}
+    for merges in (MERGES, 2 * MERGES):
+        strategy, history, _ = await _unmatched(0, merges=merges)
+        real = list(strategy._record_order)
+        shed = sorted(strategy._shed_ids)
+
+        def unmatched(index: int, shed_ids: list[str], last: RecordEdit = real[-1]) -> RecordEdit:
+            return dataclasses.replace(
+                last,
+                sources=f"v2:{hashlib.sha256(str(index).encode()).hexdigest()}:",
+                members=[],
+                shed_ids=shed_ids,
+            )
+
+        if held == "changing":
+            # One before each merge, so each is staged under other held outputs.
+            strategy._record_order[:] = [
+                edit
+                for index, accepted in enumerate(real)
+                for edit in (unmatched(index, []), accepted)
+            ]
+        else:
+            # All behind the last merge, each accepted after a different shed.
+            strategy._record_order.extend(
+                unmatched(index, shed[: index + 1]) for index in range(merges)
+            )
+        staged: list[weakref.ref[ReplayView]] = []
+        most = 0
+        original = ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy._record_replay_view
+
+        def staging(self: Any, base: ReplayView, *args: Any) -> ReplayView:
+            nonlocal most
+            gc.collect()
+            most = max(most, sum(view() is not None for view in staged))
+            view = original(self, base, *args)
+            if view is not base:
+                staged.append(weakref.ref(view))
+            return view
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
+                "_record_replay_view",
+                staging,
+            )
+            strategy._replay_record_edits(history)
+        alive[merges] = most
+        built[merges] = len(staged)
+
+    assert built[2 * MERGES] > built[MERGES] > 1
+    assert alive[2 * MERGES] == alive[MERGES] <= 1
+
+
+async def test_the_member_bound_keeps_no_serialized_contents() -> None:
+    strategy, messages, _ = await _unmatched(0)
+    base = ReplayView(messages, key_cache=MessageKeyCache())
+
+    possible = strategy._possible_record_members(base)
+
+    assert not base.key_cache.serialized
+    assert set(strategy._record_order[-1].members) <= possible
+    assert {
+        base.message_key(index)
+        for index, message in enumerate(messages)
+        if not message.additional_properties.get(EXCLUDED_KEY)
+    } <= possible
+
+
+class _WholeMessages:
+    """Counts a message by a property no serialized text shows."""
+
+    def count_tokens(self, text: str) -> int:
+        return len(text)
+
+    def count_message_tokens(self, message: Message) -> int:
+        return WEIGHED if message.additional_properties.get(WEIGHT_KEY) else 1
+
+
+async def test_a_whole_message_tokenizer_recounts_every_message_after_a_shed() -> None:
+    strategy, _, handed = await _unmatched(0)
+    tokenizer = _WholeMessages()
+    anchored = AnchoredCompactionStrategy(max_input_tokens=1_000_000, tokenizer=tokenizer)
+    annotate_token_counts(handed, tokenizer=tokenizer, force_retokenize=True)
+    handed[0].additional_properties[WEIGHT_KEY] = True
+
+    assert anchored.shed_again(
+        handed,
+        sorted(strategy._shed_ids),
+        layout=_anchored.ShedLayout(counts=TokenCounts()),
+    )
+
+    assert _token_counts(handed)[0] == WEIGHED
