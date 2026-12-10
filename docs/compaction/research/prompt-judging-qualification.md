@@ -37,10 +37,12 @@ Per operation, the frozen bar requires 100% decisive held-out coverage, zero fal
 
 | Operation | Offline integration | Decision-1.1 live prompt quality | Jev live prompt quality | Adoption |
 | --- | --- | --- | --- | --- |
-| User summary | Configured normal-path contracts | Not evaluated | Not evaluated | Enforcement off |
-| Summary fold, including last-resort fold | Configured normal-path contracts | Not evaluated | Not evaluated | Enforcement off |
-| Record merge, including background preparation/application | Configured normal-path contracts | Not evaluated | Not evaluated | Enforcement off |
-| Every harder rewrite attempt | Configured normal-path contracts | Not evaluated | Not evaluated | Enforcement off |
+| User summary | Configured normal-path contracts | Blocked: inference access | Not evaluated: connection unavailable | Enforcement off |
+| Summary fold, including last-resort fold | Configured normal-path contracts | Blocked: inference access | Not evaluated: connection unavailable | Enforcement off |
+| Record merge, including background preparation/application | Configured normal-path contracts | Blocked: inference access | Not evaluated: connection unavailable | Enforcement off |
+| Every harder rewrite attempt | Configured normal-path contracts | Blocked: inference access | Not evaluated: connection unavailable | Enforcement off |
+
+The [10 December 2026 access report](prompt-qualification-access-2026-12-10.md) retains the partial Decision-1.1 attempt and independent preservation assessment. All 159 judge requests returned HTTP 401; no live prompt-quality result is available. The completed histories preserve requirements, but access failures and missing cases prevent qualification. Jev still needs an existing connection reference.
 
 [#3314](https://github.com/sokolaidev/maf-extensions/issues/3314) remains open until retained live evidence and independent preservation assessment satisfy its acceptance criteria. [#2777](https://github.com/sokolaidev/maf-extensions/issues/2777) remains the integration parent. The earlier failed Decision-1.1 record-role adoption decision is unchanged; [#2821](https://github.com/sokolaidev/maf-extensions/issues/2821) owns the Jev record-candidate comparison, and [#2784](https://github.com/sokolaidev/maf-extensions/issues/2784) owns record-role enforcement and conditional Cachebench adoption.
 

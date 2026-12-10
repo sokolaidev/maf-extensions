@@ -9,18 +9,21 @@ is put back on every later list without a second request.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import logging
 import re
+import threading
 from typing import Any
 
 import pytest
-from agent_framework import AgentSession, Message
+from agent_framework import AgentSession, Content, Message, tool
 from agent_framework._compaction import (
     EXCLUDE_REASON_KEY,
     EXCLUDED_KEY,
     project_included_messages,
 )
+from test_background_record_merges import ToolModel, background_harness, running
 from test_call_carryover import _Keeping, _Rebuilding
 from test_persisted_view_passes import _pass
 from test_record_budget import (
@@ -40,7 +43,11 @@ from maf_compaction import (
     SessionCompactionRegistry,
     ToolResultRecallMiddleware,
 )
-from maf_compaction._composed import ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+from maf_compaction._background_records import write_snapshot
+from maf_compaction._composed import (
+    ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
+    _RecordMergeWork,
+)
 from maf_compaction._record_replay import LINEAGE_KEY, RECORD_ANCHOR_EXCLUDE_REASON
 from maf_compaction._session import SNAPSHOT_VERSION_WITHOUT_WRITTEN_RECORDS
 from maf_compaction._summarizer_records import (
@@ -110,6 +117,296 @@ def _written(messages: list[Message]) -> list[Message]:
 
 def _budget() -> int:
     return _size(_history()) * 2 // 3
+
+
+def test_write_snapshot_omits_provider_objects_on_nested_result_items() -> None:
+    provider = threading.Lock()
+    item = Content.from_text("original")
+    item.raw_representation = provider
+    result = Content("function_result", call_id="lookup", items=[item], raw_representation=provider)
+    message = Message("tool", [result], raw_representation=provider)
+
+    (snapshot,) = write_snapshot([message])
+    copied = snapshot.contents[0]
+    assert copied.items
+    assert snapshot.raw_representation is None
+    assert copied.raw_representation is None
+    assert copied.items[0].raw_representation is None
+    assert copied.items[0].text == "original"
+    copied.items[0].text = "changed"
+    assert item.text == "original"
+    assert all(part.raw_representation is provider for part in (message, result, item))
+
+
+async def test_worker_refusals_survive_the_next_round_and_the_foreground_pass() -> None:
+    messages = _history(5)
+    budget = _size(messages) + 60
+    summarizer = _Summarizer(rewrite=lambda _: "The lookups succeeded.")
+    strategy = _stopped(summarizer, budget=budget)
+    work = _RecordMergeWork()
+    work.bind(strategy, None)
+    call, result = _tool_group(5)
+
+    async def tool_round() -> None:
+        await strategy(messages)
+        await work.start([call])
+        await running(work)
+
+    try:
+        await tool_round()
+        first = summarizer.requests.copy()
+        assert first
+        await tool_round()
+        assert summarizer.requests == first
+        outgoing = [*copy.deepcopy(messages), call, result]
+        changed = next(m.contents[0] for m in outgoing if m.message_id == "r0")
+        changed.result = str(changed.result).replace("CODE-0000", "CODE-0100")
+        assert _size(outgoing) > budget
+        await strategy(outgoing)
+        assert len(summarizer.requests) == len(first) + 1
+        assert _CODE.findall(summarizer.requests[-1][1]) == ["CODE-0100"]
+        assert not _written(outgoing)
+    finally:
+        await work.close()
+
+
+async def test_worker_writes_before_budget_and_the_next_call_applies_every_batch() -> None:
+    messages = _history()
+    budget = _size(messages) + 60
+    summarizer = _Summarizer(rewrite=_record_of)
+    strategy = _stopped(summarizer, budget=budget, record_request_input_tokens=650)
+    work = _RecordMergeWork()
+    work.bind(strategy, None)
+    call, result = _tool_group(_GROUPS)
+    try:
+        await strategy(messages)
+        assert not summarizer.requests
+        assert _size([*messages, call]) < budget < _size([*messages, call, result])
+        before = copy.deepcopy(messages)
+        state = copy.deepcopy(strategy.session_state())
+        call.raw_representation = threading.Lock()
+        await work.start([call])
+        assert work._task is not None
+        await work._task
+        requests = summarizer.requests.copy()
+        assert len(requests) > 1
+        assert all(
+            _base_prompt(prompt) == DEFAULT_SUMMARIZER_RECORD_PROMPT for prompt, _ in requests
+        )
+        assert [m.to_dict() for m in messages] == [m.to_dict() for m in before]
+        assert strategy.session_state() == state
+
+        outgoing = [*copy.deepcopy(messages), call, result]
+        await strategy(outgoing)
+        assert len(_written(outgoing)) == strategy.records_written == len(requests)
+        assert _size(outgoing) <= budget
+        assert _codes_sent(outgoing) == {f"CODE-{i:04d}" for i in range(_GROUPS + 1)}
+        assert summarizer.requests == requests
+        replay = [*copy.deepcopy(messages), call, result]
+        await strategy(replay)
+        assert [m.message_id for m in _written(replay)] == [
+            m.message_id for m in _written(outgoing)
+        ]
+        assert summarizer.requests == requests
+    finally:
+        await work.close()
+
+
+@pytest.mark.parametrize("partly_answered", [False, True])
+async def test_worker_writes_only_completed_groups_with_no_protected_tail(
+    partly_answered: bool,
+) -> None:
+    history = _history(5)
+    budget = _size(history) * 2
+    summarizer = _Summarizer(rewrite=_record_of)
+    strategy = _stopped(summarizer, budget=budget, record_budget_share=None)
+    strategy.tool_results.fallback.keep_tail_groups = 0
+    work = _RecordMergeWork()
+    work.bind(strategy, None)
+    call, result = _tool_group(5, chars=5_000)
+    response = [call]
+    if partly_answered:
+        other_call, other_result = _tool_group(6)
+        call.contents.extend(other_call.contents)
+        response.append(other_result)
+    try:
+        await strategy(history)
+        await work.start(response)
+        await running(work)
+        assert len(summarizer.requests) == 1
+        prepared = summarizer.requests.copy()
+        assert "lookup_5" not in prepared[0][1]
+        assert "lookup_6" not in prepared[0][1]
+
+        outgoing = [*copy.deepcopy(history), *response, result]
+        assert _size(outgoing) > budget
+        await strategy(outgoing)
+        assert strategy.records_written == 1
+        assert _codes_sent(outgoing) == {
+            f"CODE-{i:04d}" for i in range(7 if partly_answered else 6)
+        }
+        assert summarizer.requests == prepared
+    finally:
+        await work.close()
+
+
+async def test_worker_merges_its_new_records_and_the_next_call_applies_the_merge() -> None:
+    history = _history()
+    budget = _size(history) + 60
+    summarizer = _Summarizer(
+        rewrite=_record_of, merge=lambda body: " ".join(_RECORD_LINE.findall(body))
+    )
+    strategy = _stopped(
+        summarizer, budget=budget, record_request_input_tokens=650, record_budget_share=0.01
+    )
+    work = _RecordMergeWork()
+    work.bind(strategy, None)
+    call, result = _tool_group(_GROUPS, chars=7_300)
+    try:
+        await strategy(history)
+        await work.start([call])
+        await running(work)
+        assert summarizer.merges
+        prepared = summarizer.requests.copy()
+        assert strategy.records_merged == 0
+
+        outgoing = [*copy.deepcopy(history), call, result]
+        await strategy(outgoing)
+        assert strategy.records_written >= 2
+        assert strategy.records_merged >= 1
+        assert strategy.last_resort_fallbacks == 0
+        assert _size(outgoing) <= budget
+        assert _codes_sent(outgoing) == {f"CODE-{i:04d}" for i in range(_GROUPS + 1)}
+        assert summarizer.requests == prepared
+    finally:
+        await work.close()
+
+
+async def test_session_middleware_records_tool_history_while_the_tool_runs() -> None:
+    history = _history()
+    budget = _size(history) + 3000
+    summarizer = _Summarizer(rewrite=_record_of)
+
+    def build() -> CompactionStack:
+        strategy = _strategy(summarizer, budget=budget, policy="shed")
+        gate = RecallGate()
+        recall = ToolResultRecallMiddleware(
+            max_input_tokens=budget, tokenizer=TOKENIZER, arm=gate.arm, disarm=gate.disarm
+        )
+        recall._disable_pin("ignored")
+        return CompactionStack(strategy, gate, recall)
+
+    registry = SessionCompactionRegistry(build)
+    session = AgentSession()
+    session.state["in_memory"] = {"messages": history}
+    during_tools: list[tuple[str, str]] = []
+
+    @tool
+    async def lookup() -> str:
+        """Look up one more value."""
+        await running(registry._merge_work[session.session_id][1])
+        during_tools.extend(summarizer.requests)
+        return "new value " + "x" * 5000
+
+    model = ToolModel()
+    agent = background_harness(registry, model, lookup)
+    async with asyncio.timeout(10):
+        response = await agent.run("Continue.", session=session)
+    assert response.text == "answer"
+    assert during_tools and summarizer.requests == during_tools
+    assert not _written(model.prompts[0])
+    assert len(_written(model.prompts[1])) == len(during_tools)
+
+
+@pytest.mark.parametrize(
+    "reason", ["below_trigger", "active_recall", "disabled", "raise", "protected_band"]
+)
+async def test_worker_only_writes_for_eligible_tool_history(reason: str) -> None:
+    messages = _history()
+    budget = _size(messages) * (200 if reason == "below_trigger" else 2)
+    summarizer = _Summarizer(rewrite=_record_of)
+    strategy = _stopped(summarizer, budget=budget, summarizer_records=reason != "disabled")
+    if reason == "active_recall":
+        strategy.tool_results._recall_disabled = lambda: False
+    elif reason == "raise":
+        strategy.overflow_policy = "raise"
+    elif reason == "protected_band":
+        strategy.tool_results.fallback.keep_tail_groups = len(messages)
+    work = _RecordMergeWork()
+    work.bind(strategy, None)
+    try:
+        await strategy(messages)
+        await work.start(_tool_group(_GROUPS)[:1])
+        assert work._task is not None
+        await work._task
+        assert not summarizer.requests
+    finally:
+        await work.close()
+
+
+@pytest.mark.parametrize("change", ["arguments", "result", "ambiguous", "protected"])
+async def test_prepared_write_requires_the_same_eligible_batch(change: str) -> None:
+    messages = _history()
+    summarizer = _Summarizer(rewrite=_record_of)
+    strategy = _stopped(summarizer, budget=_size(messages) * 2, record_budget_share=None)
+    work = _RecordMergeWork()
+    work.bind(strategy, None)
+    try:
+        await strategy(messages)
+        call, result = _tool_group(_GROUPS)
+        await work.start([call])
+        assert work._task is not None
+        await work._task
+        assert len(summarizer.requests) == 1
+        outgoing = [*copy.deepcopy(messages), call, result]
+        index = int(_CODE.findall(summarizer.requests[0][1])[0][-4:])
+        source = next(i for i, m in enumerate(outgoing) if m.message_id == f"c{index}")
+        if change == "arguments":
+            outgoing[source].contents[0].arguments = '{"changed":true}'
+        elif change == "result":
+            outgoing[source + 1].contents[0].result += " amended"
+        elif change == "ambiguous":
+            outgoing.extend(_tool_group(index))
+        else:
+            strategy.tool_results.fallback.keep_head_groups = len(outgoing)
+        assert not await work.apply_ready(outgoing)
+        assert not strategy.records_written
+        assert not _written(outgoing)
+    finally:
+        await work.close()
+
+
+async def test_foreground_writes_while_the_worker_request_is_pending() -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class Waiting(_Summarizer):
+        async def get_response(self, *args: Any, **kwargs: Any) -> Any:
+            if not entered.is_set():
+                entered.set()
+                await release.wait()
+            return await super().get_response(*args, **kwargs)
+
+    messages = _history(5)
+    summarizer = Waiting(rewrite=_record_of)
+    strategy = _stopped(summarizer, budget=_size(messages) + 60, record_budget_share=None)
+    work = _RecordMergeWork()
+    work.bind(strategy, None)
+    try:
+        await strategy(messages)
+        call, result = _tool_group(_GROUPS)
+        await work.start([call])
+        await asyncio.wait_for(entered.wait(), 5)
+        outgoing = [*messages, call, result]
+        await asyncio.wait_for(strategy(outgoing), 5)
+        assert strategy.records_written
+        assert not release.is_set()
+        release.set()
+        assert work._task is not None
+        await work._task
+        assert not await work.apply_ready(outgoing)
+    finally:
+        release.set()
+        await work.close()
 
 
 async def test_the_summarizer_writes_the_record_once_recall_has_stopped(

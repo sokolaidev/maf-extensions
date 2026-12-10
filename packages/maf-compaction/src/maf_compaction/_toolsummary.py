@@ -41,8 +41,9 @@ from enum import Enum, auto
 from itertools import islice
 from math import ceil, isfinite
 from threading import Lock
+from time import monotonic
 from types import MethodType
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
 from agent_framework import (
     ChatContext,
@@ -859,23 +860,99 @@ def _distinctive_tokens(text: str) -> set[str]:
 type _RecordCandidate = tuple[dict[str, Any], set[str], frozenset[str]]
 
 
+DEFAULT_RESULT_TOKEN_CACHE_BYTES: Final = 64 * 1024 * 1024
+# Bump when group text, distinctive tokens or table-row handling changes their meaning.
+_RESULT_TOKEN_VERSION: Final = 1
+
+
+class ResultTokenStore(Protocol):
+    """Trusted, host-scoped storage for tokens used to decide which tool results may be removed.
+
+    Isolate tenants, key entries by both version and digest, and enforce I/O deadlines and
+    retention in the adapter. Values are case-sensitive and may contain private source data.
+    """
+
+    async def get_many(
+        self, version: int, digests: Sequence[bytes]
+    ) -> Mapping[bytes, frozenset[str]]:
+        """Return known entries. Omit misses and preserve empty token sets."""
+        ...
+
+    async def put_many(self, version: int, entries: Mapping[bytes, frozenset[str]]) -> None:
+        """Upsert immutable values for the supplied version and SHA-256 digests."""
+        ...
+
+
+@dataclass
+class _TokenBatch:
+    hits: Mapping[bytes, frozenset[str]]
+    computed: dict[bytes, frozenset[str]]
+
+
+def _result_digest(text: str) -> bytes:
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
+
+
+def _read_hits(
+    missing: Sequence[bytes], found: Mapping[bytes, object]
+) -> dict[bytes, frozenset[str]]:
+    hits: dict[bytes, frozenset[str]] = {}
+    for key in missing:
+        if key in found:
+            value = found[key]
+            if not isinstance(value, frozenset) or not all(
+                isinstance(token, str) for token in cast(frozenset[object], value)
+            ):
+                raise ValueError("Invalid stored token set.")
+            hits[key] = cast(frozenset[str], value)
+    return hits
+
+
+def _settled_target_texts(messages: list[Message], start: int) -> Iterable[tuple[int, str | None]]:
+    for i in range(start, len(messages), 2):
+        call, result = messages[i : i + 2]
+        matched = (_ATTRIBUTION_KEY in call.additional_properties) == (
+            _ATTRIBUTION_KEY in result.additional_properties
+        )
+        yield i, cast(str, result.contents[0].result) if matched else None
+
+
 class _ResultTokenCache:
     """Keep immutable coverage values by content across passes, including worker threads."""
 
-    def __init__(self, max_bytes: int = 64 * 1024 * 1024) -> None:
+    def __init__(
+        self,
+        max_bytes: int = DEFAULT_RESULT_TOKEN_CACHE_BYTES,
+        store: ResultTokenStore | None = None,
+    ) -> None:
+        if max_bytes < 0:
+            raise ValueError("result_token_cache_bytes must be non-negative.")
         self._max_bytes = max_bytes
+        self._store = store
+        self._batch: ContextVar[_TokenBatch | None] = ContextVar("result_token_batch", default=None)
         self._bytes = 0
         self._entries: OrderedDict[bytes, tuple[frozenset[str], int]] = OrderedDict()
         self._lock = Lock()
 
     def tokens(self, text: str) -> frozenset[str]:
-        key = hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
+        if self._max_bytes == 0 and self._store is None:
+            return frozenset(_distinctive_tokens(text))
+        key = _result_digest(text)
         with self._lock:
             if (entry := self._entries.get(key)) is not None:
                 self._entries.move_to_end(key)
                 return entry[0]
 
-        values = frozenset(_distinctive_tokens(text))
+        batch = self._batch.get() if self._store is not None else None
+        values = batch.hits.get(key) if batch is not None else None
+        if values is None:
+            if batch is not None and key in batch.computed:
+                return batch.computed[key]
+            values = frozenset(_distinctive_tokens(text))
+            if batch is not None:
+                batch.computed[key] = values
+        if self._max_bytes == 0:
+            return values
         # Charge for the entry, each token and set slot, and up to four bytes per character.
         size = 512 + sum(128 + 4 * len(value) for value in values)
         if size > self._max_bytes:
@@ -889,6 +966,60 @@ class _ResultTokenCache:
                 self._entries[key] = (values, size)
                 self._bytes += size
         return values
+
+    def _missing(self, texts: Iterable[str]) -> list[bytes]:
+        keys = dict.fromkeys(map(_result_digest, texts))
+        with self._lock:
+            return [key for key in keys if key not in self._entries]
+
+    async def run[**P, R](
+        self,
+        texts: Callable[[], Iterable[str]],
+        step: Callable[P, R],
+        /,
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> R:
+        """Batch optional store I/O around a synchronous record scan, scoped to this pass."""
+        store = self._store
+        if store is None:
+            return await off_loop(step, *args, **kwargs)
+        missing = await off_loop(lambda: self._missing(texts()))
+        hits: dict[bytes, frozenset[str]] = {}
+        errors = 0
+        seconds = 0.0
+        if missing:
+            started = monotonic()
+            try:
+                found = await store.get_many(_RESULT_TOKEN_VERSION, missing)
+                hits = await off_loop(_read_hits, missing, found)
+            except Exception:
+                errors += 1
+            seconds += monotonic() - started
+        batch = _TokenBatch(hits, {})
+        binding = self._batch.set(batch)
+        try:
+            result = await off_loop(step, *args, **kwargs)
+        finally:
+            self._batch.reset(binding)
+        if batch.computed:
+            started = monotonic()
+            try:
+                await store.put_many(_RESULT_TOKEN_VERSION, batch.computed)
+            except Exception:
+                errors += 1
+            seconds += monotonic() - started
+        if missing or batch.computed:
+            logger.log(
+                logging.WARNING if errors else logging.INFO,
+                "Result token store: hits=%d misses=%d computed=%d errors=%d seconds=%.3f",
+                len(hits),
+                len(missing) - len(hits),
+                len(batch.computed),
+                errors,
+                seconds,
+            )
+        return result
 
 
 def _is_recall_group(
@@ -1951,6 +2082,8 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             :data:`DEFAULT_COVERAGE_SHARE` for where the default sits and why. Zero means any
             group holding a distinctive value at all counts as covered, which restores the
             behaviour this check replaced and is there so the two can be run side by side.
+        result_token_cache_bytes: Estimated local retention budget. Zero disables local retention.
+        result_token_store: Optional trusted batched store shared across processes.
         record_target_tokens: Expected record size, matching make_recall_tool(target_tokens=...).
             Larger results can release exactly quoted table rows while retaining the remainder.
             Also used to estimate whether whole-group value coverage can fit. None disables
@@ -1975,6 +2108,8 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         trigger_fraction: float = DEFAULT_TRIGGER_FRACTION,
         fallback_fraction: float = DEFAULT_FALLBACK_FRACTION,
         coverage_share: float = DEFAULT_COVERAGE_SHARE,
+        result_token_cache_bytes: int = DEFAULT_RESULT_TOKEN_CACHE_BYTES,
+        result_token_store: ResultTokenStore | None = None,
         record_target_tokens: int | None = DEFAULT_RECORD_TARGET_TOKENS,
         fallback: AnchoredCompactionStrategy | None = None,
         rewrite_result_text: ResultTextRewriter | None = None,
@@ -2005,7 +2140,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             raise ValueError("coverage_share must be in [0.0, 1.0].")
         self.max_input_tokens = max_input_tokens
         self.tokenizer = tokenizer
-        self._result_tokens = _ResultTokenCache()
+        self._result_tokens = _ResultTokenCache(result_token_cache_bytes, result_token_store)
         self.keep_head_groups = keep_head_groups
         self.keep_tail_groups = keep_tail_groups
         self.trigger_fraction = trigger_fraction
@@ -2417,7 +2552,8 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             True if the outgoing messages changed.
         """
         budget = self.max_input_tokens if ceiling is None else ceiling
-        changed, after = await off_loop(
+        changed, after = await self._result_tokens.run(
+            lambda: self._candidate_texts(messages, ceiling),
             self._against,
             messages,
             prompt_tokens=prompt_tokens,
@@ -2497,6 +2633,18 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             # dropped yet: the record is the only thing that would replace it.
             return repaired, _After.DONE
         return repaired, _After.FALL_BACK
+
+    async def _resume_record_scan(
+        self, messages: list[Message], *, steady: SettledTools, budget: int
+    ) -> None:
+        """Advance the record phase for an already judged prefix and new tool rounds."""
+        await self._result_tokens.run(
+            lambda: self._candidate_texts(messages, budget, steady),
+            self._resume_record_phase,
+            messages,
+            steady=steady,
+            budget=budget,
+        )
 
     def _resume_record_phase(
         self,
@@ -2927,9 +3075,35 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         self, messages: list[Message], anchor: int, recall_results: dict[int, str]
     ) -> list[_RecordCandidate]:
         """Find whole, unclaimed tool groups whose values a record could replace."""
+        return [
+            (
+                group,
+                _called_function_names(messages, group),
+                self._result_tokens.tokens(_group_result_text(messages, group)),
+            )
+            for group in self._candidate_groups(messages, anchor, recall_results)
+        ]
+
+    def _candidate_texts(
+        self, messages: list[Message], budget: int | None, steady: SettledTools | None = None
+    ) -> Iterable[str]:
+        anchor = find_record_index(messages) if steady is None else steady.anchor
+        if anchor is None or (steady is not None and steady.identity in self._value_judgments):
+            if not self._target_capture_due(messages, budget):
+                return
+            if steady is not None and steady.target_end and self._value_targets is not None:
+                for _, text in _settled_target_texts(messages, steady.target_end):
+                    if text is not None:
+                        yield text
+                return
+        for group in self._candidate_groups(messages, len(messages), _recall_results(messages)):
+            yield _group_result_text(messages, group)
+
+    def _candidate_groups(
+        self, messages: list[Message], anchor: int, recall_results: dict[int, str]
+    ) -> Iterable[dict[str, Any]]:
         groups = group_messages(messages)
         removable = removable_spans(messages, groups)
-        candidates: list[_RecordCandidate] = []
         # A reshaped record's stand-in takes no head position of its own, as the band's count.
         counted = [
             group
@@ -2958,28 +3132,22 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 # of this strategy's own is not that: the group is a candidate still, so the
                 # record it was held for can release it -- see ``PRESERVE_REASON_UNCOVERED``.
                 continue
-            candidates.append(
-                (
-                    group,
-                    _called_function_names(messages, group),
-                    self._result_tokens.tokens(_group_result_text(messages, group)),
-                )
-            )
-
-        return candidates
+            yield group
 
     @property
     def last_record_value_judgment(self) -> str | None:
         """Latest judgment: has_values, value_free, no_candidates, no_values, or None before one."""
         return self._last_record_value_judgment
 
+    def _target_capture_due(self, messages: list[Message], budget: int | None) -> bool:
+        return self.record_pending(messages, max_input_tokens=budget) or (
+            self._value_capture_due is not None and self._value_capture_due(messages, budget)
+        )
+
     def _capture_pending_value_targets(
         self, messages: list[Message], budget: int | None, *, steady: SettledTools | None = None
     ) -> None:
-        due = self.record_pending(messages, max_input_tokens=budget) or (
-            self._value_capture_due is not None and self._value_capture_due(messages, budget)
-        )
-        if due:
+        if self._target_capture_due(messages, budget):
             self._capture_value_targets(messages, steady=steady)
 
     def _capture_value_targets(
@@ -2992,14 +3160,9 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             return
         if steady is not None and steady.target_end and self._value_targets is not None:
             count = steady.target_count
-            for i in range(steady.target_end, len(messages), 2):
-                call, result = messages[i : i + 2]
-                if (_ATTRIBUTION_KEY in call.additional_properties) == (
-                    _ATTRIBUTION_KEY in result.additional_properties
-                ):
-                    self._value_targets.update(
-                        self._result_tokens.tokens(cast(str, result.contents[0].result))
-                    )
+            for i, text in _settled_target_texts(messages, steady.target_end):
+                if text is not None:
+                    self._value_targets.update(self._result_tokens.tokens(text))
                     count += 1
                 if i + 2 <= len(messages) - 2:
                     steady.target_end, steady.target_count = i + 2, count

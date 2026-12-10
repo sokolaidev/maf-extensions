@@ -42,6 +42,7 @@ from maf_compaction._artifacts import (
 from maf_compaction._background_records import BackgroundRecords
 from maf_compaction._composed import (
     DEFAULT_RECORD_MERGE_PROMPT,
+    _PreparedMerge,
     _RecordMergeWork,
     _transcript,
     harder_record_prompt,
@@ -298,7 +299,9 @@ async def test_an_answer_captured_over_budget_applies_in_a_pass_that_fits():
     await work.start(tool_reply())
     await running(work)
     assert work._ready, "the premise: the worker prepared an answer"
-    assert (work._ready[0].captured_guarded, work._ready[0].searched_guarded) == (False, False)
+    answer = work._ready[0]
+    assert isinstance(answer, _PreparedMerge)
+    assert (answer.captured_guarded, answer.searched_guarded) == (False, False)
     # The pass that applies it fits, so its own guard is on.
     assert await work.apply_ready(messages)
     assert strategy.records_merged == 1

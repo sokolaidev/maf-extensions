@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.13.4](https://github.com/sokolaidev/maf-extensions/compare/maf-cachebench-v0.13.3...maf-cachebench-v0.13.4) (2026-12-10)
+
+
+### Fixes
+
+* require maf-compaction 0.30.0 in the dependents, and admit the 0.30 line ([#3319](https://github.com/sokolaidev/maf-extensions/issues/3319)) ([164058d](https://github.com/sokolaidev/maf-extensions/commit/164058dc4e63138501927d6fdfae645879ec6553))
+
 ## [0.13.3](https://github.com/sokolaidev/maf-extensions/compare/maf-cachebench-v0.13.2...maf-cachebench-v0.13.3) (2026-12-09)
 
 
