@@ -4775,6 +4775,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         candidates: dict[
             tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[int, ...]], ReplayView
         ] = {}
+        staged_under: tuple[int, ...] | None = None
         restored_summaries: set[tuple[str, ...]] = set()
         applied_until = 0
         for edit_index, edit in enumerate(self._record_order):
@@ -4815,6 +4816,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             )
             view = candidates.get(prerequisites)
             if view is None:
+                # The held outputs only shrink as the edits advance over one base, so a view
+                # staged under another set is never asked for again; each is a copy of the list.
+                if prerequisites[-1] != staged_under:
+                    candidates.clear()
+                    staged_under = prerequisites[-1]
                 view = self._record_replay_view(base, edit, record_indices)
                 candidates[prerequisites] = view
             if self._keep_shedding(

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import gc
 import hashlib
+import weakref
 from collections import Counter
+from typing import Any
 
 import pytest
 from agent_framework import Message
@@ -23,6 +26,7 @@ from test_record_budget import TOKENIZER, _sent, _size, _strategy, _Summarizer
 from maf_compaction import _anchored, _record_replay
 from maf_compaction._composed import ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
 from maf_compaction._media import TokenCounts
+from maf_compaction._record_replay import ReplayView
 
 pytestmark = pytest.mark.anyio
 
@@ -40,6 +44,8 @@ PER_HISTORY = ("_source_key", "split_combined_notes", "group_messages")
 
 async def _unmatched(
     edits: int,
+    *,
+    merges: int = MERGES,
 ) -> tuple[
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy, list[Message], list[Message]
 ]:
@@ -56,7 +62,7 @@ async def _unmatched(
     strategy = _strategy(_Summarizer(), budget=1_000_000, cap=None)
     _size(messages)
     assert strategy._reshape_records(messages)
-    for _ in range(MERGES):
+    for _ in range(merges):
         groups = consolidatable_record_groups(messages)[:3]
         accepted = await strategy._consolidate(
             messages,
@@ -219,3 +225,52 @@ async def test_an_edit_with_a_member_gone_builds_no_candidate(
     assert present["_match_record_edit"] - gone["_match_record_edit"] == FEW
     assert gone["_record_replay_view"] <= present["_record_replay_view"]
     assert _sent(history) == _sent(expected) == _sent(control)
+
+
+async def test_staged_views_of_earlier_held_outputs_are_released(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alive: dict[int, int] = {}
+    built: dict[int, int] = {}
+    for merges in (MERGES, 2 * MERGES):
+        strategy, history, _ = await _unmatched(0, merges=merges)
+        real = list(strategy._record_order)
+        # One edit no window matches before each merge, so each is staged under other outputs.
+        strategy._record_order[:] = [
+            edit
+            for index, accepted in enumerate(real)
+            for edit in (
+                dataclasses.replace(
+                    real[-1],
+                    sources=f"v2:{hashlib.sha256(str(index).encode()).hexdigest()}:",
+                    members=[],
+                    shed_ids=[],
+                ),
+                accepted,
+            )
+        ]
+        staged: list[weakref.ref[ReplayView]] = []
+        most = 0
+        original = ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy._record_replay_view
+
+        def staging(self: Any, base: ReplayView, *args: Any) -> ReplayView:
+            nonlocal most
+            gc.collect()
+            most = max(most, sum(view() is not None for view in staged))
+            view = original(self, base, *args)
+            if view is not base:
+                staged.append(weakref.ref(view))
+            return view
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
+                "_record_replay_view",
+                staging,
+            )
+            strategy._replay_record_edits(history)
+        alive[merges] = most
+        built[merges] = len(staged)
+
+    assert built[2 * MERGES] > built[MERGES] > 1
+    assert alive[2 * MERGES] == alive[MERGES] <= 1
