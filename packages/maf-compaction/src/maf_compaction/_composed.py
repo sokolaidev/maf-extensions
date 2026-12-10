@@ -104,10 +104,12 @@ from ._prompt_judging import (
     PromptJudgmentRefused,
     PromptObservation,
     apply_if_current,
+    background_prompt_host,
     configured,
     current_prompt_attempt,
     include_prompt_observations,
     prompt_attempt,
+    prompt_host_current,
     prompt_observations,
     prompt_operation,
     prompt_pass,
@@ -1140,7 +1142,7 @@ class _RecordMergeWork:
         self._worker_captured_guarded = captured_guarded
         self._worker_steps = threading.Lock()
         self._task = asyncio.create_task(
-            self._run_worker(worker, records.messages, self._worker_steps),
+            self._run_worker(strategy, worker, records.messages, self._worker_steps),
             context=self._run_context.copy(),
         )
         self._tasks.add(self._task)
@@ -1148,13 +1150,15 @@ class _RecordMergeWork:
 
     @staticmethod
     async def _run_worker(
+        host: ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
         worker: ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
         messages: list[Message],
         steps: threading.Lock,
     ) -> None:
         try:
-            with steps_locked(steps):
-                await worker._prepare_record_merges(messages)  # pyright: ignore[reportPrivateUsage]
+            with steps_locked(steps), background_prompt_host(host, worker):
+                if prompt_host_current():
+                    await worker._prepare_record_merges(messages)  # pyright: ignore[reportPrivateUsage]
         finally:
             worker._log_merge_events("Compaction background worker finished")  # pyright: ignore[reportPrivateUsage]
             worker._background_records = None  # pyright: ignore[reportPrivateUsage]

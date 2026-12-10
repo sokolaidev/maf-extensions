@@ -755,3 +755,77 @@ async def test_media_correction_during_description_retains_the_edited_turn(polic
     assert await strategy(messages)
     assert "Corrected caption." in judge.calls[-1].source
     assert "Original caption." not in judge.calls[-1].source
+
+
+@pytest.mark.parametrize("replacement", ["same_fingerprint", "removed", "policy_changed"])
+async def test_pending_background_judge_rechecks_live_controller(replacement):
+    strategy, work, history = await prepared()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed(request):
+        entered.set()
+        await release.wait()
+        return PromptVerdict("allow", 1, IDENTITY.model_id)
+
+    judging = controller(delayed)
+    user = strategy.user_turns
+    user.prompt_judging = judging
+    before = _sent(history)
+    try:
+        await work.start(tool_reply())
+        task = running(work)
+        await asyncio.wait_for(entered.wait(), 5)
+        if replacement == "same_fingerprint":
+            user.prompt_judging = controller(Judge("reject"))
+            assert user.prompt_judging.fingerprint == judging.fingerprint
+        elif replacement == "removed":
+            user.prompt_judging = None
+        else:
+            judging.policy = replace(judging.policy, rubric=PromptRubric(version="new-policy"))
+        release.set()
+        await task
+        assert not cast(Any, user.client).requests
+        assert not judging.session_state()["entries"]
+        assert judging.observations[-1].reason == "stale"
+        assert not await work.apply_ready(history)
+        assert _sent(history) == before
+    finally:
+        release.set()
+        await work.close()
+
+
+@pytest.mark.parametrize("initially_judged", [True, False])
+async def test_background_request_admission_rechecks_live_controller(initially_judged, monkeypatch):
+    from contextlib import asynccontextmanager
+
+    from maf_compaction import SummaryRequestLimiter
+
+    strategy, work, history = await prepared()
+    user = strategy.user_turns
+    if initially_judged:
+        user.prompt_judging = controller(Judge())
+    limiter = SummaryRequestLimiter(10_000_000, max_parallel_summary_requests=1)
+    user.summary_limiter = limiter
+    original = limiter.request
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    @asynccontextmanager
+    async def delayed(before_request=None):
+        entered.set()
+        await release.wait()
+        async with original(before_request):
+            yield
+
+    monkeypatch.setattr(limiter, "request", delayed)
+    try:
+        await work.start(tool_reply())
+        task = running(work)
+        await asyncio.wait_for(entered.wait(), 5)
+        user.prompt_judging = controller(Judge("reject"))
+        release.set()
+        await task
+        assert not cast(Any, user.client).requests
+        assert not await work.apply_ready(history)
+    finally:
+        release.set()
+        await work.close()

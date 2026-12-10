@@ -58,6 +58,7 @@ from ._prompt_judging import (
     PromptJudgmentRefused,
     PromptOperation,
     apply_if_current,
+    prompt_host_current,
     prompt_operation,
     prompt_pass,
     prompt_sources,
@@ -2419,6 +2420,7 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
             def check_policy() -> None:
                 if prompt_operation is not None and (
                     self.prompt_judging is not judging
+                    or not prompt_host_current()
                     or (judging is not None and not judging.current())
                 ):
                     if row is not None:

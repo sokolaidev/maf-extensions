@@ -147,6 +147,7 @@ _ACTIVE: ContextVar[_Pass | None] = ContextVar("prompt_judging_pass", default=No
 _ROWS: ContextVar[list[PromptObservation] | None] = ContextVar("prompt_judging_rows", default=None)
 _SOURCE: ContextVar[Callable[[], bool] | None] = ContextVar("prompt_judging_source", default=None)
 _ATTEMPT: ContextVar[int] = ContextVar("prompt_judging_attempt", default=0)
+_HOST: ContextVar[Callable[[], bool] | None] = ContextVar("prompt_judging_host", default=None)
 
 
 class PromptJudgmentRefused(Exception):
@@ -226,6 +227,7 @@ class PromptJudging:
             and active.owner is self
             and active.epoch == self._epoch
             and active.fingerprint == self.fingerprint
+            and prompt_host_current()
         )
 
     async def evaluate(
@@ -377,6 +379,26 @@ def configured(owner: Any) -> PromptJudging | None:
     return getattr(getattr(owner, "user_turns", owner), "prompt_judging", None)
 
 
+@contextmanager
+def background_prompt_host(host: Any, worker: Any) -> Generator[None]:
+    """Bind the copied worker's controller to the live host for the lifetime of its work."""
+    judging = configured(worker)
+    fingerprint = judging.fingerprint if judging is not None else None
+    token = _HOST.set(
+        lambda: configured(host) is judging
+        and (judging is None or judging.fingerprint == fingerprint)
+    )
+    try:
+        yield
+    finally:
+        _HOST.reset(token)
+
+
+def prompt_host_current() -> bool:
+    check = _HOST.get()
+    return check is None or check()
+
+
 def prompt_pass[**P, R](
     function: Callable[P, CoroutineType[Any, Any, R]],
 ) -> Callable[P, CoroutineType[Any, Any, R]]:
@@ -434,7 +456,7 @@ async def source_guard(
     """Bind the selected source contents and positions to the current host policy."""
     judging = configured(owner)
     if judging is None:
-        return lambda: configured(owner) is None
+        return lambda: configured(owner) is None and prompt_host_current()
     epoch, fingerprint = judging.generation, judging.fingerprint
     ranges = [(span["start_index"], span["end_index"] + 1) for span in spans]
 
@@ -461,6 +483,7 @@ async def source_guard(
         and configured(owner) is judging
         and judging.generation == epoch
         and judging.fingerprint == fingerprint
+        and prompt_host_current()
     )
 
 
