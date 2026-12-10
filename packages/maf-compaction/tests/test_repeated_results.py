@@ -151,6 +151,21 @@ def test_signed_prefix_replays_exactly_and_keeps_its_named_full_copy() -> None:
     assert _points_to(original, "a", "c") and _points_to(original, "b", "c")
 
 
+def test_replaying_the_original_reproduces_a_notice_the_host_already_handed_back() -> None:
+    stage = SupersededResourceCompactionStrategy([TOOL])
+    messages = [*_read("a"), *_read("b")]
+    assert stage.apply(messages)
+    handed = deepcopy(messages)
+    messages.extend(_read("c"))
+    assert stage.apply(messages) and _points_to(messages, "a", "c")
+
+    set_preserved(handed[-1], preserved=True)
+    assert not stage.apply(handed)
+    original = [*_read("a"), _reasoning("signed"), *handed[2:]]
+    assert stage.apply(original)
+    assert _points_to(original, "a", "b")
+
+
 def test_preserved_results_remain_whole_and_changed_sources_do_not_inherit_decisions() -> None:
     stage = SupersededResourceCompactionStrategy([TOOL])
     messages = [*_read("p"), *_read("a"), *_read("b")]

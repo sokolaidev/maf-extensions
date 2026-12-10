@@ -172,7 +172,8 @@ def repeated_edits(
             target = old if copy.protected and old is not None else newest
             replacement = _notice(target)
             current = candidate.result.result
-            if replacement == current or (old is None and len(replacement) >= len(current)):
+            if old is None and len(replacement) >= len(current):
                 continue
             accepted[key] = target
-            yield candidate, replacement
+            if replacement != current:
+                yield candidate, replacement
