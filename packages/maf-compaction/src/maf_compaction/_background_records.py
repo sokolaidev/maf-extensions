@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 
@@ -125,6 +125,18 @@ def counted_history(
         if GROUP_TOKEN_COUNT_KEY not in message.additional_properties.get(GROUP_ANNOTATION_KEY, {}):
             annotate_token_counts([message], tokenizer=tokenizer)
     return messages
+
+
+def write_snapshot(messages: list[Message]) -> list[Message]:
+    """Own the contents and annotations the record writer can edit, omitting provider objects."""
+    snapshot: list[Message] = []
+    for message in messages:
+        owned = copy(message)
+        owned.raw_representation = None
+        owned.contents = deepcopy(message.contents)
+        owned.additional_properties = deepcopy(message.additional_properties)
+        snapshot.append(owned)
+    return snapshot
 
 
 def member_key(message: Message) -> str | None:
