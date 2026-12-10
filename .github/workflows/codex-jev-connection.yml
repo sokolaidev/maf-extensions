@@ -27,3 +27,32 @@ jobs:
           names = ["JEV_API_KEY","TYPESAFE_API_KEY","JEV_ENDPOINT","JEV_SYSTEMONE_URL","TYPESAFE_ENDPOINT","TYPESAFE_BASE_URL","JEV_MODEL","TYPESAFE_MODEL"]
           print(json.dumps({"provider_calls": 0, "configured_names": {name: bool(os.environ.get(name)) for name in names}}, indent=2))
           PY
+  retention:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+      - run: uv sync --locked
+      - name: Materialize source-retention controls without provider calls
+        run: uv run python scripts/experiments/prompt_retention_controls.py
+      - name: Retain control views
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          branch="evidence/prompt-retention-3314-${{ github.run_id }}"
+          git switch -c "$branch"
+          mkdir -p docs/compaction/research/evidence/prompt-retention-3314
+          cp -a "$RUNNER_TEMP/prompt-retention-controls/." docs/compaction/research/evidence/prompt-retention-3314/
+          git config user.name "Anton Sokolovskyi"
+          git config user.email "antsok@users.noreply.github.com"
+          git add docs/compaction/research/evidence/prompt-retention-3314
+          git -c commit.gpgsign=false commit -m "docs(compaction): retain provider-free source control views"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push origin "HEAD:refs/heads/$branch"
