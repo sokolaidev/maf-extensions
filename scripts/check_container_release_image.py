@@ -7,6 +7,8 @@ import asyncio
 import json
 import re
 import subprocess
+import tarfile
+import tempfile
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -276,24 +278,46 @@ def _check_powershell_crypto(profile: str, image_id: str) -> dict[str, Any]:
         "-Command",
         probe,
     ]
-    evidence = json.loads(_run_smoke(profile, image_id, command))
+    evidence = json.loads(_run_smoke(profile, image_id, command, verify_openssl=True))
     libraries = sorted(evidence["libraries"])
     if (
         evidence["powerShell"] != read(context / "image.json")["powershell"]["version"]
         or evidence["signatureVerified"] is not True
         or evidence["tls"] not in {"Tls12", "Tls13"}
-        or evidence["legacyLibraries"] != []
         or not evidence["pythonSSL"].startswith("OpenSSL 4.")
         or len(libraries) != 2
         or not re.fullmatch(r"libcrypto\.so\.4(?:\.\d+)*", libraries[0])
         or not re.fullmatch(r"libssl\.so\.4(?:\.\d+)*", libraries[1])
     ):
         raise ValueError(f"{profile} failed OpenSSL 4 qualification")
+    evidence["filesystemVerified"] = True
     print(f"{profile} {image_id} PowerShell crypto: {json.dumps(evidence)}")
     return evidence
 
 
-def _run_smoke(profile: str, image_id: str, command: list[str]) -> bytes:
+def _verify_openssl_filesystem(name: str) -> None:
+    # Export before starting the probe so private directories are covered without extra capabilities.
+    required = {"libcrypto", "libssl"}
+    with tempfile.TemporaryFile() as rootfs:
+        subprocess.run(["docker", "export", name], stdout=rootfs, check=True, timeout=120)
+        rootfs.seek(0)
+        with tarfile.open(fileobj=rootfs, mode="r|") as archive:
+            for entry in archive:
+                for path in (entry.name, entry.linkname):
+                    match = re.search(r"(?:^|/)(libcrypto|libssl)\.so\.([34])(?:\.|$)", path)
+                    if not match:
+                        continue
+                    if match[2] == "3":
+                        raise ValueError(f"OpenSSL 3 library in container filesystem: {path!r}")
+                    if entry.isfile() or entry.islnk():
+                        required.discard(match[1])
+    if required:
+        raise ValueError(f"Missing OpenSSL 4 libraries in container filesystem: {sorted(required)}")
+
+
+def _run_smoke(
+    profile: str, image_id: str, command: list[str], *, verify_openssl: bool = False
+) -> bytes:
     name = "maf-release-check-" + uuid4().hex
     create = [
         "docker",
@@ -325,7 +349,7 @@ def _run_smoke(profile: str, image_id: str, command: list[str]) -> bytes:
         image_id,
         *command[1:],
     ]
-    if profile in {"shell", "codeact-tools"}:
+    if verify_openssl:
         create[2:2] = ["--env", "HOME=/tmp"]
     if profile in {"bicep", "bicep-avm"}:
         create[2:2] = ["--env", "DOTNET_BUNDLE_EXTRACT_BASE_DIR=/tmp/dotnet-bundle"]
@@ -333,6 +357,8 @@ def _run_smoke(profile: str, image_id: str, command: list[str]) -> bytes:
         create[2:2] = ["--tmpfs", f"{bicep_qualification.WORK}:rw,noexec,size=16m"]
     subprocess.run(create, check=True, capture_output=True, timeout=30)
     try:
+        if verify_openssl:
+            _verify_openssl_filesystem(name)
         start = ["docker", "start", "--attach", name]
         output = asyncio.run(
             _smoke_output(start, timeout=360)

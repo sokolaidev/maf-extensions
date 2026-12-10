@@ -56,14 +56,6 @@ $libraries = [IO.File]::ReadAllLines('/proc/self/maps') |
     Where-Object { $_ -match '/lib(ssl|crypto)\.so\.' } |
     ForEach-Object { [IO.Path]::GetFileName($_) } | Sort-Object -Unique
 
-# Include bundled and unowned libraries, skipping only the container's virtual filesystems.
-$roots = Get-ChildItem -LiteralPath / -Force | Where-Object { $_.Name -notin 'dev', 'proc', 'sys' }
-$directories = $roots | Where-Object { $_.PSIsContainer -and !$_.LinkType }
-$legacy = @($roots.Name -match '^lib(ssl|crypto)\.so\.3(\.|$)')
-$legacy += Get-ChildItem -LiteralPath $directories.FullName -Recurse -Force -Filter 'lib*.so.3*' |
-    Where-Object { $_.Name -match '^lib(ssl|crypto)\.so\.3(\.|$)' } |
-    ForEach-Object FullName
-if ($legacy.Count) { throw "OpenSSL 3 libraries remain in the image: $legacy" }
 $python = & python3 -I -B -c 'import ssl; assert ssl.HAS_PSK and ssl.OPENSSL_VERSION_INFO[0] == 4; print(ssl.OPENSSL_VERSION)'
 if ($LASTEXITCODE -ne 0) { throw 'Python SSL check failed' }
 @{
@@ -71,6 +63,5 @@ if ($LASTEXITCODE -ne 0) { throw 'Python SSL check failed' }
     signatureVerified = $true
     tls = $protocol
     libraries = @($libraries)
-    legacyLibraries = @($legacy)
     pythonSSL = $python
 } | ConvertTo-Json -Compress

@@ -6,6 +6,7 @@ import asyncio
 import json
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -30,7 +31,6 @@ CRYPTO = {
     "signatureVerified": True,
     "tls": "Tls13",
     "libraries": ["libssl.so.4", "libcrypto.so.4"],
-    "legacyLibraries": [],
     "pythonSSL": "OpenSSL 4.0.4",
 }
 
@@ -55,8 +55,9 @@ def test_candidate_requires_both_openssl_4_packages_and_no_legacy_apks(profile):
 def test_crypto_evidence_is_bound_to_the_candidate(monkeypatch, tmp_path, profile):
     commands = []
 
-    def smoke(selected, image, command):
+    def smoke(selected, image, command, *, verify_openssl=False):
         assert (selected, image) == (profile, IMAGE)
+        assert verify_openssl == command[0].endswith("pwsh")
         commands.append(command[0])
         return json.dumps(CRYPTO).encode() if command[0].endswith("pwsh") else b""
 
@@ -66,7 +67,7 @@ def test_crypto_evidence_is_bound_to_the_candidate(monkeypatch, tmp_path, profil
         codeact, "check_docker", AsyncMock(return_value={"containersRemaining": []})
     )
     report = runtime.check(profile, IMAGE, tmp_path)
-    assert report["powerShellCrypto"] == CRYPTO
+    assert report["powerShellCrypto"] == {**CRYPTO, "filesystemVerified": True}
     assert commands.count("/opt/powershell/pwsh") == 1
     commands.clear()
     published = {key: value for key, value in report.items() if key != "powerShellCrypto"}
@@ -82,13 +83,12 @@ def test_crypto_evidence_is_bound_to_the_candidate(monkeypatch, tmp_path, profil
         {"tls": "None"},
         {"libraries": ["libssl.so.4"]},
         {"libraries": ["libssl.so.4", "libcrypto.so.3"]},
-        {"legacyLibraries": ["/opt/libssl.so.3"]},
         {"pythonSSL": "OpenSSL 3.6.5"},
     ],
 )
 def test_crypto_probe_rejects_incomplete_or_legacy_results(monkeypatch, tmp_path, change):
     output = json.dumps({**CRYPTO, **change}).encode()
-    monkeypatch.setattr(runtime, "_run_smoke", lambda *args: output)
+    monkeypatch.setattr(runtime, "_run_smoke", lambda *args, **kwargs: output)
     with pytest.raises(ValueError, match="OpenSSL 4 qualification"):
         runtime.check("codeact-tools", IMAGE, tmp_path)
 
@@ -218,18 +218,34 @@ def test_public_tools_require_each_result_and_cleanup(monkeypatch, fault):
         assert purges == [["container"]]
 
 
-@pytest.mark.parametrize("fault", [None, "fixtures", "survivor", "sdk"])
+@pytest.mark.parametrize(
+    "fault", [None, "fixtures", "survivor", "sdk", "legacy", "link", "missing"]
+)
 def test_release_hook_requires_fixtures_sdk_and_cleanup(monkeypatch, tmp_path, fault):
     commands = []
 
     def run(command, **kwargs):
         commands.append(command)
+        if command[1] == "export":
+            create = commands[-2]
+            assert command[2] == create[create.index("--name") + 1]
+            with tarfile.open(fileobj=kwargs["stdout"], mode="w") as archive:
+                archive.addfile(tarfile.TarInfo("usr/lib/libssl.so.4"))
+                if fault != "missing":
+                    archive.addfile(tarfile.TarInfo("usr/lib/libcrypto.so.4.0.4"))
+                if fault == "legacy":
+                    archive.addfile(tarfile.TarInfo("home/nonroot/libssl.so.3.6.5"))
+                if fault == "link":
+                    link = tarfile.TarInfo("opt/vendor/libcrypto.so")
+                    link.type = tarfile.SYMTYPE
+                    link.linkname = "libcrypto.so.3"
+                    archive.addfile(link)
         return subprocess.CompletedProcess(
             command, 0, "container" if command[1] == "ps" and fault == "survivor" else ""
         )
 
     async def output(*args, **kwargs):
-        if commands[-1][commands[-1].index("--entrypoint") + 1].endswith("pwsh"):
+        if commands[-1][1] == "export":
             return json.dumps(CRYPTO).encode()
         if fault == "fixtures":
             raise ValueError("fixtures failed")
@@ -255,7 +271,7 @@ def test_release_hook_requires_fixtures_sdk_and_cleanup(monkeypatch, tmp_path, f
         rows = evidence_rows({"runtime.json": report}, {"profile": "shell", "imageId": IMAGE})
         assert ("Shell check", result["checks"][0]) in rows
     assert any(command[1:3] == ["rm", "--force"] for command in commands)
-    if fault in {"fixtures", "survivor"}:
+    if fault in {"fixtures", "survivor", "legacy", "link", "missing"}:
         probe.assert_not_awaited()
     else:
         probe.assert_awaited_once_with(IMAGE)
