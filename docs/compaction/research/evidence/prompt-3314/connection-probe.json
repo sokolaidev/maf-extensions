@@ -1,0 +1,19 @@
+{
+  "scope_matches_documentation": true,
+  "principal_type": "app",
+  "requests": [
+    {
+      "endpoint_kind": "default",
+      "domain_family": "cognitiveservices.azure.com",
+      "http_status": 401,
+      "error": "{\"code\": \"PermissionDenied\", \"message\": \"The principal `[identifier]` lacks the required data action `Microsoft.CognitiveServices/accounts/AIServices/providers/action` to perform `POST /providers/{providerName}/*` operation.\"}"
+    },
+    {
+      "endpoint_kind": "services",
+      "domain_family": "services.ai.azure.com",
+      "http_status": 401,
+      "error": "{\"code\": \"PermissionDenied\", \"message\": \"The principal `[identifier]` lacks the required data action `Microsoft.CognitiveServices/accounts/AIServices/providers/action` to perform `POST /providers/{providerName}/*` operation.\"}"
+    }
+  ],
+  "corpus_calls": 0
+}
