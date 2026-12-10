@@ -60,6 +60,7 @@ from maf_compaction._summarizer_records import (
     tool_transcript,
     unique_tool_groups,
 )
+from maf_compaction._summary_input import summary_input_tokens
 from maf_compaction._toolsummary import RECORD_TOOLS_KEY, _is_written_record
 
 pytestmark = pytest.mark.anyio
@@ -155,15 +156,16 @@ async def test_worker_refusals_survive_the_next_round_and_the_foreground_pass() 
     try:
         await tool_round()
         first = summarizer.requests.copy()
-        assert first
+        assert len(first) == 1
         await tool_round()
-        assert summarizer.requests == first
+        assert len(summarizer.requests) == 2
+        assert set(_CODE.findall(first[0][1])).isdisjoint(_CODE.findall(summarizer.requests[1][1]))
         outgoing = [*copy.deepcopy(messages), call, result]
         changed = next(m.contents[0] for m in outgoing if m.message_id == "r0")
         changed.result = str(changed.result).replace("CODE-0000", "CODE-0100")
         assert _size(outgoing) > budget
         await strategy(outgoing)
-        assert len(summarizer.requests) == len(first) + 1
+        assert len(summarizer.requests) == 3
         assert _CODE.findall(summarizer.requests[-1][1]) == ["CODE-0100"]
         assert not _written(outgoing)
     finally:
@@ -174,7 +176,8 @@ async def test_worker_writes_before_budget_and_the_next_call_applies_every_batch
     messages = _history()
     budget = _size(messages) + 60
     summarizer = _Summarizer(rewrite=_record_of)
-    strategy = _stopped(summarizer, budget=budget, record_request_input_tokens=650)
+    strategy = _stopped(summarizer, budget=budget)
+    strategy.user_turns.max_summary_input_tokens = 650
     work = _RecordMergeWork()
     work.bind(strategy, None)
     call, result = _tool_group(_GROUPS)
@@ -256,9 +259,8 @@ async def test_worker_merges_its_new_records_and_the_next_call_applies_the_merge
     summarizer = _Summarizer(
         rewrite=_record_of, merge=lambda body: " ".join(_RECORD_LINE.findall(body))
     )
-    strategy = _stopped(
-        summarizer, budget=budget, record_request_input_tokens=650, record_budget_share=0.01
-    )
+    strategy = _stopped(summarizer, budget=budget, record_budget_share=0.01)
+    strategy.user_turns.max_summary_input_tokens = 650
     work = _RecordMergeWork()
     work.bind(strategy, None)
     call, result = _tool_group(_GROUPS, chars=7_300)
@@ -464,6 +466,82 @@ async def test_the_request_holds_the_calls_and_their_whole_results() -> None:
     assert sent == results[first : first + len(sent)], "oldest first, each whole and once"
 
 
+@pytest.mark.parametrize("fits", [True, False])
+async def test_parallel_group_uses_the_summary_input_limit(
+    fits: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    messages = _history()
+    messages[2].contents.extend(messages.pop(4).contents)
+    _size(messages)
+    group = next(iter(unique_tool_groups(messages).values()))
+    transcript = tool_transcript(messages, [group])
+    assert "[result of call call0]" in transcript and "[result of call call1]" in transcript
+    tokens = summary_input_tokens(DEFAULT_SUMMARIZER_RECORD_PROMPT, transcript, tokenizer=TOKENIZER)
+    limit = tokens if fits else tokens - 1
+    summarizer = _Summarizer(rewrite=_record_of)
+    strategy = _stopped(summarizer, budget=_budget(), record_request_input_tokens=1)
+    strategy.user_turns.max_summary_input_tokens = limit
+
+    await strategy(messages)
+
+    assert summarizer.requests
+    for prompt, body in summarizer.requests:
+        assert summary_input_tokens(prompt, body, tokenizer=TOKENIZER) <= limit
+    if fits:
+        assert summarizer.requests[0][1] == transcript
+        assert any(
+            {"CODE-0000", "CODE-0001"} <= set(_CODE.findall(m.text)) for m in _written(messages)
+        )
+    else:
+        assert (
+            f"group_tokens={TOKENIZER.count_tokens(transcript)} request_tokens={tokens} limit={limit}"
+            in caplog.text
+        )
+        assert all(
+            "CODE-0000" not in body and "CODE-0001" not in body for _, body in summarizer.requests
+        )
+        assert "CODE-0002" in summarizer.requests[0][1]
+
+
+@pytest.mark.parametrize(("write_seconds", "chain_seconds"), [(1.0, None), (30.0, 1.0)])
+async def test_write_deadline_cancels_an_outstanding_request_and_keeps_completed_records(
+    write_seconds: float, chain_seconds: float | None
+) -> None:
+    cancelled = asyncio.Event()
+
+    class Stalling(_Summarizer):
+        async def get_response(self, messages: list[Message], **kwargs: Any) -> Any:
+            if self.requests:
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+            return await super().get_response(messages, **kwargs)
+
+    messages = _history()
+    summarizer = Stalling(rewrite=_record_of)
+    strategy = _stopped(
+        summarizer,
+        budget=_budget(),
+        chain_seconds=chain_seconds,
+        record_write_seconds=write_seconds,
+    )
+    _size(messages)
+    first_group = next(iter(unique_tool_groups(messages).values()))
+    strategy.user_turns.max_summary_input_tokens = summary_input_tokens(
+        DEFAULT_SUMMARIZER_RECORD_PROMPT,
+        tool_transcript(messages, [first_group]),
+        tokenizer=TOKENIZER,
+    )
+    await asyncio.wait_for(strategy(messages), 10)
+
+    assert cancelled.is_set()
+    assert strategy.records_written == len(_written(messages)) == 1
+    assert _size(messages) <= _budget()
+    assert strategy.chain_timeouts == int(chain_seconds is not None)
+
+
 @pytest.mark.parametrize("stopped", [False, True])
 async def test_nothing_is_asked_while_recall_runs_or_with_the_option_off(
     stopped: bool, caplog: pytest.LogCaptureFixture
@@ -644,7 +722,8 @@ async def test_a_record_that_covers_nothing_is_refused_and_not_asked_for_again(
         await strategy(messages)
 
     asked = len(summarizer.requests)
-    assert asked >= 1
+    assert asked == 1
+    assert len(_CODE.findall(summarizer.requests[0][1])) < _GROUPS - 2
     assert "refused a summarizer-written record" in caplog.text
     assert _SHED in caplog.text, "the overflow policy still fits the prompt"
     assert not _written(messages)
@@ -693,6 +772,14 @@ async def test_a_session_without_a_written_record_keeps_its_state_and_fingerprin
     assert not off.summarizer_records
     assert on.configuration_fingerprint() != off.configuration_fingerprint()
     assert "summarizer_records" not in vars(on), "the default adds no public setting"
+    shorter = _stopped(summarizer, budget=10_000, record_write_seconds=1)
+    assert shorter.configuration_fingerprint() != on.configuration_fingerprint()
+
+
+@pytest.mark.parametrize("seconds", [0, -1, True, float("inf"), float("nan")])
+def test_record_write_seconds_must_be_positive_and_finite(seconds: float) -> None:
+    with pytest.raises(ValueError, match="record_write_seconds"):
+        _stopped(_Summarizer(), budget=10_000, record_write_seconds=seconds)
 
 
 def test_a_group_is_keyed_by_its_calls_and_a_reused_call_id_keys_none() -> None:

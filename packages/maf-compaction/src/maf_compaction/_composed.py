@@ -1279,6 +1279,8 @@ _MergeStop = Literal["failed", "rate_limited"]
 #: Shared time allowance for the chain's merges, user fold and record rewrites.
 DEFAULT_CHAIN_SECONDS: Final[float] = 30.0
 
+_DEFAULT_RECORD_WRITE_SECONDS: Final[float] = 5.0
+
 #: Rewrites of the record the chain may try on one pass, each asking for more compression.
 #:
 #: **Two.** Each attempt costs a summarizer call and, if kept, rewrites a preserved message the
@@ -1948,6 +1950,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             middleware has stopped asking the model for one, under ``overflow_policy="shed"``
             during tools above the record trigger or on an over-budget pass. Default on, since the
             alternative is the shed removing those tool groups with nothing in their place.
+        record_write_seconds: Time shared by all requests to write records on one pass, including
+            an in-flight request. Defaults to five seconds, capped by the remaining chain time.
         merge_answer_cache_bytes: Maximum serialized UTF-8 bytes of refused merge answers,
             default 1 MiB. Oldest answers are evicted first; zero disables retention.
         supersede_key: Names the state a preserved message holds
@@ -2014,6 +2018,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         merge_answer_cache_bytes: int = 1_048_576,
         state_record_budget: bool = True,
         summarizer_records: bool = True,
+        record_write_seconds: float = _DEFAULT_RECORD_WRITE_SECONDS,
         supersede_key: SupersedeKey | None = None,
         resource_tools: Sequence[ResourceTool] = (),
         resource_key: ResourceKey | None = None,
@@ -2064,6 +2069,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             isinstance(chain_seconds, bool) or not isfinite(chain_seconds) or chain_seconds <= 0
         ):
             raise ValueError("chain_seconds must be positive and finite or None.")
+        if (
+            isinstance(record_write_seconds, bool)
+            or not isfinite(record_write_seconds)
+            or record_write_seconds <= 0
+        ):
+            raise ValueError("record_write_seconds must be positive and finite.")
         if type(record_merge_split_depth) is not int or record_merge_split_depth < 0:
             raise ValueError("record_merge_split_depth must be a non-negative integer.")
         if run_past_limit_factor is not None and (
@@ -2082,6 +2093,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             raise ValueError("record_merge_max_records must be an integer of at least 2, or None.")
         self.record_merge_max_records = record_merge_max_records
         self.chain_seconds = chain_seconds
+        self.record_write_seconds = record_write_seconds
         self.record_merge_split_depth = record_merge_split_depth
         self.run_past_limit_factor = run_past_limit_factor
         self.record_request_input_tokens = record_request_input_tokens
@@ -3523,6 +3535,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # represented declines persisted views rather than failing the call.
         try:
             composed = settings(self)
+            if self.record_write_seconds == _DEFAULT_RECORD_WRITE_SECONDS:
+                del composed["record_write_seconds"]
             if not self._summarizer_records:
                 composed[_SUMMARIZER_RECORDS_SETTING] = False
             if self._supersede_key is not None:
@@ -4498,17 +4512,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         A group that does not fit a request alone is passed over for good, as one an answer
         left uncovered is; so is a group whose calls do not identify it.
         """
-        limit = self._record_request_limit()
+        limit = self.user_turns.max_summary_input_tokens
         unique = unique_tool_groups(messages)
         prompt = DEFAULT_SUMMARIZER_RECORD_PROMPT
 
-        def fits(groups: list[dict[str, Any]]) -> bool:
-            transcript = tool_transcript(messages, groups)
-            return summary_input_tokens(prompt, transcript, tokenizer=self.tokenizer) <= limit
-
-        # Each group is counted once and the sum only estimates the request, which is then
-        # counted whole: counting every longer prefix would tokenize the batch once a group.
-        room = limit - summary_input_tokens(prompt, "", tokenizer=self.tokenizer)
+        room = limit
         batch: list[dict[str, Any]] = []
         for group in self.tool_results.unrecorded_groups(messages):
             key = tool_group_key(messages, group)
@@ -4517,18 +4525,30 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             passed = str(passed_over_key(messages, group))
             if passed in self._unwritten_groups:
                 continue
-            cost = self.tokenizer.count_tokens(tool_transcript(messages, [group]))
-            if cost <= room:
-                batch.append(group)
-                room -= cost
-            elif batch:
-                break
+            transcript = tool_transcript(messages, [group])
+            if batch:
+                cost = self.tokenizer.count_tokens(transcript)
+                if cost > room:
+                    break
             else:
-                self._unwritten_groups.add(passed)
-        while len(batch) > 1 and not fits(batch):
+                cost = summary_input_tokens(prompt, transcript, tokenizer=self.tokenizer)
+                if cost > limit:
+                    logger.warning(
+                        "Compaction skipped a tool group too large for a summarizer-written "
+                        "record: group_tokens=%d request_tokens=%d limit=%d.",
+                        self.tokenizer.count_tokens(transcript),
+                        cost,
+                        limit,
+                    )
+                    self._unwritten_groups.add(passed)
+                    continue
+            batch.append(group)
+            room -= cost
+        # Separators and numbering can make the complete request larger than the estimate.
+        while len(batch) > 1 and not fits_summary_input(
+            prompt, tool_transcript(messages, batch), tokenizer=self.tokenizer, limit=limit
+        ):
             batch.pop()
-        if batch and not fits(batch):
-            self._unwritten_groups.add(str(passed_over_key(messages, batch.pop())))
         return batch
 
     def _accept_written_record(
@@ -4639,10 +4659,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         deadline. Only the foreground accepts a prepared answer into session history.
 
         **What.** The oldest tool groups that shed would take, as many as one request holds
-        (:meth:`_record_request_limit`), sent with the guidance the recall tool gives the model.
+        within ``max_summary_input_tokens``, sent with the guidance the recall tool gives the model.
         The answer is a written record, judged by the rule a model-made record is: each group
         whose values it quotes at the coverage share is dropped behind it, and the others stay
-        for the shed. Asked again, batch after batch, while the prompt is short of the target.
+        for the shed. A refusal or the shared write deadline ends this pass's requests.
 
         **Remembered.** An accepted record is kept with the calls of the group it stands
         behind, so :meth:`_replay_written_records` puts it on every later list that lacks it.
@@ -4653,22 +4673,33 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """
         if not self._can_write_records():
             return False
+        seconds = self.record_write_seconds
+        chain_deadline = self._chain_deadline.get()
+        if chain_deadline is not None:
+            seconds = min(seconds, chain_deadline - monotonic())
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + seconds
         pending: set[str] = (
             await off_loop(pending_tool_group_keys, messages) if ready is not None else set()
         )
         changed = False
         while start is None or self._short_of_target(messages, start):
-            batch = await off_loop(self._unrecorded_batch, messages, pending)
-            if not batch:
-                break
-            transcript = await off_loop(tool_transcript, messages, batch)
             try:
-                answer = await self._ask(
-                    prompt=DEFAULT_SUMMARIZER_RECORD_PROMPT,
-                    transcript=transcript,
-                    operation=RECORD_WRITE,
-                    input_limit=self._record_request_limit(),
-                )
+                async with asyncio.timeout_at(deadline):
+                    batch = await off_loop(self._unrecorded_batch, messages, pending)
+                    if not batch:
+                        break
+                    transcript = await off_loop(tool_transcript, messages, batch)
+                    if loop.time() >= deadline:
+                        raise TimeoutError
+                    answer = await self._ask(
+                        prompt=DEFAULT_SUMMARIZER_RECORD_PROMPT,
+                        transcript=transcript,
+                        operation=RECORD_WRITE,
+                    )
+            except TimeoutError:
+                logger.info("Compaction stopped writing records at this pass's write deadline.")
+                break
             except (_ChainTimeSpent, SummaryRateLimited):
                 # The chain's next step reads the deadline itself; what was written stands.
                 break
@@ -4696,7 +4727,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     "covers none of them in fewer tokens; they stay for the overflow policy.",
                     len(batch),
                 )
-                continue
+                break
             changed = True
             if ready is not None and prepared is not None:
                 ready(prepared)
