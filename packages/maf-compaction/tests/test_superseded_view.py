@@ -14,6 +14,7 @@ from test_persisted_view_passes import _LOGGER, _modes, _pass
 from test_superseded import (
     BODY,
     CEILING,
+    OMIT_TOOLS,
     READ,
     TOKENIZER,
     WRITE,
@@ -31,6 +32,7 @@ from maf_compaction import (
     CompactionStack,
     InMemoryViewStore,
     RecallGate,
+    ResourceTool,
     SessionCompactionRegistry,
     ToolResultRecallMiddleware,
     handed_form,
@@ -85,13 +87,15 @@ async def test_a_pass_whose_stage_edited_still_leaves_a_view_to_persist(
     assert not isinstance(_parts(strategy), ViewWriteSkip)
 
 
-def _stage_registry(store: InMemoryViewStore | None) -> SessionCompactionRegistry:
+def _stage_registry(
+    store: InMemoryViewStore | None, tools: tuple[ResourceTool, ...] = OMIT_TOOLS
+) -> SessionCompactionRegistry:
     def build() -> CompactionStack:
         gate = RecallGate()
         recall = ToolResultRecallMiddleware(
             max_input_tokens=CEILING, tokenizer=TOKENIZER, arm=gate.arm, disarm=gate.disarm
         )
-        return CompactionStack(_on(), gate, recall)
+        return CompactionStack(_on(tools=tools), gate, recall)
 
     return SessionCompactionRegistry(build, view_store=store)
 
