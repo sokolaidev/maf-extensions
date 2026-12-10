@@ -419,3 +419,74 @@ async def test_systemone_malformed_responses_never_authorize(mutation):
 
     judging = controller(make_systemone_prompt_judge("deployment", send))
     assert (await judging.evaluate("merge", 0, "instructions", "source")).action == "retain_source"
+
+
+@pytest.mark.parametrize("reject_fold", [False, True])
+async def test_chunked_summary_and_intermediate_fold_are_both_judged(reject_fold):
+    from test_summary_input import BoundedClient, conversation, users
+
+    model = BoundedClient(1000)
+    strategy = users(model, summary_input_policy="chunk", max_summary_input_tokens=1000)
+    requests = []
+
+    async def judge(request):
+        requests.append(request)
+        return PromptVerdict("reject" if reject_fold and request.operation == "fold" else "allow",
+                             1, IDENTITY.model_id)
+
+    strategy.prompt_judging = controller(judge)
+    history = conversation()
+    before = _sent(history)
+    changed = await strategy(history)
+    assert {row.operation for row in requests} == {"summary", "fold"}
+    assert bool(changed) != reject_fold
+    if reject_fold:
+        assert _sent(history) == before
+        assert all(request[0].text == strategy.prompt for request in model.requests)
+    else:
+        assert len(model.requests) == len(requests)
+        assert [(request[0].text, request[-1].text) for request in model.requests] == [
+            (request.instructions, request.source) for request in requests]
+
+
+@pytest.mark.parametrize("change", ["schema", "duplicate", "probability", "digest"])
+async def test_malformed_restore_is_discarded(change):
+    judging = controller(Judge())
+    await judging.evaluate("summary", 0, "instructions", "source")
+    state = judging.session_state()
+    if change == "schema":
+        state["schema"] = True
+    elif change == "duplicate":
+        state["entries"].append(state["entries"][0])
+    elif change == "probability":
+        state["entries"][0][2] = True
+    else:
+        state["entries"][0][0] = "not-a-digest"
+    judging.restore(state)
+    assert judging.session_state()["entries"] == []
+
+
+async def test_options_retry_rejudges_changed_instructions_and_can_refuse():
+    strategy, user, history = await scenario("merge")
+    user.summary_options = {"max_tokens": 400}
+    strategy.record_request_input_tokens = 12_000
+    strategy.state_record_budget = True
+    user.retry_without_summary_options = True
+    requests = []
+    calls = []
+
+    async def judge(request):
+        calls.append(request)
+        return PromptVerdict("allow" if len(calls) == 1 else "reject", 1, IDENTITY.model_id)
+
+    async def unsupported(messages, **kwargs):
+        requests.append(messages)
+        raise ValueError("unsupported options")
+
+    cast(Any, user.client).get_response = unsupported
+    user.prompt_judging = controller(judge)
+    await run(strategy, history)
+    assert len(calls) == 2 and len(requests) == 1
+    assert calls[0].instructions != calls[1].instructions
+    assert calls[0].source == calls[1].source
+    assert user.prompt_judging.observations[-1].action == "retain_source"

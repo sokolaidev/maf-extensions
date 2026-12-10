@@ -7306,6 +7306,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             )
 
         capped_prompt = await off_loop(self._budgeted_prompt, prompt, request_tokens)
+        rows: list[PromptObservation] = []
         try:
             requests = self._background_requests
             with prompt_observations() as rows:
