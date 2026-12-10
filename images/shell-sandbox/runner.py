@@ -23,7 +23,7 @@ IDENTITY = {
     "bash": "5.3-r14",
     "dash": "0.5.13.5-r2",
     "shellcheck": "0.11.0",
-    "powershell": "7.6.8",
+    "powershell": "7.6.11",
     "psscriptanalyzer": "1.25.0",
 }
 

@@ -75,8 +75,28 @@ def verify_providers(sbom: dict[str, Any], manifest: dict[str, Any]) -> None:
             )
 
 
+def _verify_openssl_inventory(sbom: dict[str, Any]) -> None:
+    required = {"openssl-4.0-libcrypto", "openssl-4.0-libssl"}
+    for package in sbom["artifacts"]:
+        if package.get("type") != "apk":
+            continue
+        name, version = package["name"], package["version"]
+        if name.startswith(("openssl", "libcrypto", "libssl")) and (
+            version.startswith("3.")
+            or name in {"libssl3", "libcrypto3"}
+            or name.startswith("openssl-3.")
+        ):
+            raise ValueError(f"OpenSSL 3 package remains in the image: {name} {version}")
+        if name in required and version.startswith("4."):
+            required.remove(name)
+    if required:
+        raise ValueError(f"Missing OpenSSL 4 packages: {sorted(required)}")
+
+
 def verify_profile_inventory(sbom: dict[str, Any], profile: str) -> None:
     """Require the selected profile's application inventory in addition to OS packages."""
+    if profile in {"shell", "codeact-tools"}:
+        _verify_openssl_inventory(sbom)
     if profile == "document-export" and chrome_inventory.component(sbom) is None:
         raise ValueError("Document export inventory omits Google Chrome")
     if profile in {"bicep", "bicep-avm", "bicep-docker-sbx"}:

@@ -17,9 +17,11 @@ IDENTITY = {
     "bash": "5.3-r14",
     "dash": "0.5.13.5-r2",
     "shellcheck": "0.11.0",
-    "powershell": "7.6.8",
+    "powershell": "7.6.11",
     "psscriptanalyzer": "1.25.0",
 }
+# The previous image remains usable while the package and image roll out separately.
+_PREVIOUS_IDENTITY = {**IDENTITY, "powershell": "7.6.8"}
 _CATALOG = {
     "SC1090": "A dynamically selected source could not be followed.",
     "SC1091": "A referenced source could not be read.",
@@ -136,7 +138,7 @@ def report_outcome(
     if (
         type(envelope.get("protocol")) is not int
         or envelope["protocol"] != 1
-        or envelope.get("identity") != IDENTITY
+        or envelope.get("identity") not in (IDENTITY, _PREVIOUS_IDENTITY)
         or envelope.get("flavor") != flavor
         or "error" not in envelope
     ):

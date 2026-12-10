@@ -17,12 +17,80 @@ from maf_sandbox.maf import COMPLETED_TEXT, NOT_COMPLETED_TEXT
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import check_container_release_image as runtime  # noqa: E402
+import codeact_tools_qualification as codeact  # noqa: E402
 import shell_qualification as shell  # noqa: E402
 from container_release import ROOT  # noqa: E402
 from container_release_approval import UNAVAILABLE, evidence_rows  # noqa: E402
+from image_security_evidence import verify_profile_inventory  # noqa: E402
 from select_image_security import affected  # noqa: E402
 
 IMAGE = "sha256:" + "a" * 64
+CRYPTO = {
+    "powerShell": "7.6.11",
+    "signatureVerified": True,
+    "tls": "Tls13",
+    "libraries": ["libssl.so.4", "libcrypto.so.4"],
+    "legacyLibraries": [],
+    "pythonSSL": "OpenSSL 4.0.4",
+}
+
+
+@pytest.mark.parametrize("profile", ["shell", "codeact-tools"])
+def test_candidate_requires_both_openssl_4_packages_and_no_legacy_apks(profile):
+    packages = [
+        {"type": "apk", "name": f"openssl-4.0-{library}", "version": "4.0.4-r1"}
+        for library in ("libssl", "libcrypto")
+    ]
+    verify_profile_inventory({"artifacts": packages}, profile)
+    for package in packages:
+        with pytest.raises(ValueError, match="Missing OpenSSL 4"):
+            verify_profile_inventory({"artifacts": [package]}, profile)
+    for name in ("openssl-3.6-libcrypto", "openssl-3.6-libssl", "libcrypto3", "libssl3"):
+        legacy = {"type": "apk", "name": name, "version": "3.6.5-r7"}
+        with pytest.raises(ValueError, match="OpenSSL 3 package"):
+            verify_profile_inventory({"artifacts": [*packages, legacy]}, profile)
+
+
+@pytest.mark.parametrize("profile", ["shell", "codeact-tools"])
+def test_crypto_evidence_is_bound_to_the_candidate(monkeypatch, tmp_path, profile):
+    commands = []
+
+    def smoke(selected, image, command):
+        assert (selected, image) == (profile, IMAGE)
+        commands.append(command[0])
+        return json.dumps(CRYPTO).encode() if command[0].endswith("pwsh") else b""
+
+    monkeypatch.setattr(runtime, "_run_smoke", smoke)
+    monkeypatch.setattr(shell, "check", AsyncMock(return_value={"containersRemaining": []}))
+    monkeypatch.setattr(
+        codeact, "check_docker", AsyncMock(return_value={"containersRemaining": []})
+    )
+    report = runtime.check(profile, IMAGE, tmp_path)
+    assert report["powerShellCrypto"] == CRYPTO
+    assert commands.count("/opt/powershell/pwsh") == 1
+    commands.clear()
+    published = {key: value for key, value in report.items() if key != "powerShellCrypto"}
+    runtime.check(profile, IMAGE, tmp_path, published_runtime=published)
+    assert "/opt/powershell/pwsh" not in commands
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"powerShell": "7.6.8"},
+        {"signatureVerified": False},
+        {"tls": "None"},
+        {"libraries": ["libssl.so.4"]},
+        {"libraries": ["libssl.so.4", "libcrypto.so.3"]},
+        {"legacyLibraries": ["/opt/libssl.so.3"]},
+        {"pythonSSL": "OpenSSL 3.6.5"},
+    ],
+)
+def test_crypto_probe_rejects_incomplete_or_legacy_results(monkeypatch, tmp_path, change):
+    output = json.dumps({**CRYPTO, **change}).encode()
+    monkeypatch.setattr(runtime, "_run_smoke", lambda *args: output)
+    with pytest.raises(ValueError, match="OpenSSL 4 qualification"):
+        runtime.check("codeact-tools", IMAGE, tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -161,6 +229,8 @@ def test_release_hook_requires_fixtures_sdk_and_cleanup(monkeypatch, tmp_path, f
         )
 
     async def output(*args, **kwargs):
+        if commands[-1][commands[-1].index("--entrypoint") + 1].endswith("pwsh"):
+            return json.dumps(CRYPTO).encode()
         if fault == "fixtures":
             raise ValueError("fixtures failed")
         return b""
