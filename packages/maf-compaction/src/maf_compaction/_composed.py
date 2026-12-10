@@ -135,6 +135,18 @@ from ._record_replay import (
     with_whole_edits,
 )
 from ._record_role_cache import RecordRoleCache
+from ._prompt_judging import (
+    PromptObservation,
+    configured,
+    current_prompt_attempt,
+    include_prompt_observations,
+    prompt_attempt,
+    prompt_observations,
+    prompt_operation,
+    prompt_pass,
+    prompt_sources,
+    source_guard,
+)
 from ._record_roles import RecordRoleJudge, RecordRolePass, RecordRoleReport
 from ._request import RequestOverhead
 from ._saved_view import _VERSION as SAVED_VIEW_VERSION  # pyright: ignore[reportPrivateUsage]
@@ -559,6 +571,8 @@ class _RecordAnswer:
 
     text: RecordText
     incomplete: bool = False
+    prompt_policy: str | None = None
+    prompt_rows: tuple[PromptObservation, ...] = ()
 
     def usable_text(self) -> RecordText:
         # Multipart answers have already discarded the cut word of each unfinished part.
@@ -2354,6 +2368,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             except Exception as error:
                 logger.warning("Record merge observer failed (%s).", type(error).__name__)
 
+    @prompt_pass
     async def _prepare_record_merges(self, messages: list[Message]) -> None:
         self._completed_merge_sweep = None
         deadline = None if self.chain_seconds is None else monotonic() + self.chain_seconds
@@ -3487,6 +3502,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             return json_digest(
                 {
                     **resources,
+                    **({"prompt_judging": self.user_turns.prompt_judging.fingerprint} if self.user_turns.prompt_judging else {}),
                     "composed": composed,
                     "tool_results": settings(self.tool_results),
                     "fallback": {
@@ -3599,6 +3615,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             raise CompactionBudgetExceeded(overhead, available)
         return available - overhead
 
+    @prompt_pass
     async def compact_before(self, messages: list[Message], *, options: Mapping[str, Any]) -> bool:
         """Compact outgoing messages, optionally starting a turn from a previously saved view.
 
@@ -3857,6 +3874,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._role_measurement.reset(token)
         return await measurement.finish(changed, judge, messages=messages)
 
+    @prompt_pass
     async def __call__(self, messages: list[Message]) -> bool:
         """Run the record phase, then the user phase on what it left, then the chain if still over.
 
@@ -6696,15 +6714,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 self._record_rewrites_skipped += 1
                 continue
             self._record_rewrites += 1
-            outcome = await self._consolidate(
-                messages,
-                groups,
-                prompt=prompt,
-                transcript=transcript,
-                min_gain_fraction=self.rewrite_gain_fraction,
-                operation="rewrite",
-                request=request,
-            )
+            with prompt_attempt(attempt):
+                outcome = await self._consolidate(
+                    messages,
+                    groups,
+                    prompt=prompt,
+                    transcript=transcript,
+                    min_gain_fraction=self.rewrite_gain_fraction,
+                    operation="rewrite",
+                    request=request,
+                )
             if outcome == "accepted":
                 changed = True
             elif outcome in {"rejected", "lossy", "incomplete"}:
@@ -6744,6 +6763,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         minimum = sum(lengths[:required]) + max(0, required - 1)
         return 100 * minimum <= _rewrite_percent(attempt) * sum(map(len, bodies))
 
+    @prompt_operation
     async def _consolidate(
         self,
         messages: list[Message],
@@ -6791,6 +6811,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             for group in groups
             for message in messages[group["start_index"] : group["end_index"] + 1]
         ]
+        current = source_guard(self, messages)
         merge = operation == "merge" and len(groups) >= 2
         if any(_record_has_external_hold(message) for message in sources):
             if merge:
@@ -6815,6 +6836,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 return "rate_limited"
         if answer is None:
             return "failed"
+        include_prompt_observations(answer.prompt_rows)
+        judging = configured(self)
+        if not current() or answer.prompt_policy != (judging.fingerprint if judging else None):
+            return "skipped"
         if self._record_answer_ready is not None:
             prepared_sources = source_key(messages, groups)
             identity = (
@@ -6921,6 +6946,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 kept,
                 required,
             )
+        if not current():
+            return "skipped"
         edit = await off_loop(self._accept_record, messages, groups, record_text, transcript)
         if merge and record_merge_observer.get() is not None:
             tracked = set(tracked_merge_values.get())
@@ -7137,6 +7164,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         operation: RecordReduction,
         request: _RecordRequest,
     ) -> _RecordAnswer | None:
+        current = source_guard(self, messages)
+        with prompt_sources(current):
+            return await self._ask_bound_records(messages, groups, prompt, transcript, operation, request)
+
+    async def _ask_bound_records(
+        self, messages: list[Message], groups: list[dict[str, Any]], prompt: str,
+        transcript: str, operation: RecordReduction, request: _RecordRequest,
+    ) -> _RecordAnswer | None:
         limit = request.part_limit
         if limit is None:
             return await self._ask(prompt=prompt, transcript=transcript, operation=operation)
@@ -7166,9 +7201,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 operation=operation,
                 input_limit=input_limit,
             )
+        if configured(self) is not None:
+            key = None  # Unapplied historical parts have no prompt-judgment provenance.
         pending = self._partial_answers[operation]
         prefix, incomplete = pending.pop(key, ((), False)) if key is not None else ((), False)
         parts = list(prefix)
+        rows: list[PromptObservation] = []
         try:
             for part in transcripts[len(parts) :]:
                 answer = await self._ask(
@@ -7179,6 +7217,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 usable = answer.usable_text()
                 assert isinstance(usable, str)
                 parts.append(usable)
+                rows.extend(answer.prompt_rows)
                 incomplete |= answer.incomplete
         except (_ChainTimeSpent, SummaryRateLimited):
             if key is not None and parts:
@@ -7187,7 +7226,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 while len(pending) > self._summary_parallelism():
                     del pending[next(iter(pending))]
             raise
-        return _RecordAnswer(parts, incomplete)
+        judging = configured(self)
+        return _RecordAnswer(parts, incomplete, judging.fingerprint if judging else None, tuple(rows))
 
     async def _ask(
         self,
@@ -7254,16 +7294,20 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         capped_prompt = await off_loop(self._budgeted_prompt, prompt, request_tokens)
         try:
             requests = self._background_requests
-            async with requests.request() if requests is not None else nullcontext():
-                text = await self.user_turns._generate(  # pyright: ignore[reportPrivateUsage]
-                    transcript,
-                    prompt=prompt,
-                    observe=observe,
-                    allow_empty_on_length=True,
-                    before_request=self._check_chain_deadline,
-                    capped_prompt=capped_prompt,
-                )
-            return _RecordAnswer(text, incomplete)
+            with prompt_observations() as rows:
+                async with requests.request() if requests is not None else nullcontext():
+                    text = await self.user_turns._generate(  # pyright: ignore[reportPrivateUsage]
+                        transcript,
+                        prompt=prompt,
+                        observe=observe,
+                        allow_empty_on_length=True,
+                        before_request=self._check_chain_deadline,
+                        capped_prompt=capped_prompt,
+                        prompt_operation=None if operation == "write" else operation,
+                        prompt_attempt=current_prompt_attempt(),
+                    )
+            judging = configured(self) if operation != "write" else None
+            return _RecordAnswer(text, incomplete, judging.fingerprint if judging else None, tuple(rows))
         except asyncio.CancelledError:
             if merge:
                 self._merge_event("request_cancelled")

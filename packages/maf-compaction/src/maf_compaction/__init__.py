@@ -94,6 +94,18 @@ from ._preserve import (
     superseded_messages,
     superseding,
 )
+from ._prompt_adapters import make_systemone_prompt_judge
+from ._prompt_judging import (
+    PromptDecision,
+    PromptInput,
+    PromptJudge,
+    PromptJudging,
+    PromptObservation,
+    PromptOperation,
+    PromptPolicy,
+    PromptRubric,
+    PromptVerdict,
+)
 from ._record_diagnostics import observe_record_merges, record_merge_identity
 from ._record_roles import (
     RecordRoleBatch,
@@ -173,6 +185,16 @@ from ._usersummary import (
 from ._view_stores import VIEW_PREFIX, BlobViewStore, FileViewStore, view_name
 
 __all__ = [
+    "make_systemone_prompt_judge",
+    "PromptDecision",
+    "PromptInput",
+    "PromptJudge",
+    "PromptJudging",
+    "PromptObservation",
+    "PromptOperation",
+    "PromptPolicy",
+    "PromptRubric",
+    "PromptVerdict",
     "DEFAULT_BAND_SHARE",
     "DEFAULT_CHAIN_GAIN_FRACTION",
     "DEFAULT_CHAIN_SECONDS",
