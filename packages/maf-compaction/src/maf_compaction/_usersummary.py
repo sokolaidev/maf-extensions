@@ -1223,6 +1223,14 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
         self._replaced = preview._replaced
         self._observe_summaries(messages)
 
+    def accept_replayed_summary(self, messages: list[Message], summary_id: str) -> None:
+        """Record a restored replacement and the standing boundaries it leaves."""
+        kept = self._replacements[summary_id]
+        self._replayed += 1
+        if kept.reason == EXCLUDE_REASON:
+            self._replaced = len(kept.selected)
+        self._observe_summaries(messages)
+
     @contextmanager
     def replay_scope(
         self, messages: list[Message], *, refusals: frozenset[str] | None = None
@@ -1554,9 +1562,6 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
                 remember=False,
             )
             spans = None
-            self._replayed += 1
-            if kept.reason == EXCLUDE_REASON:
-                self._replaced = len(selected)
             changed = True
             grew = identities[start + width :] != kept.tail
             chain_fold = kept.summary_id in self._kept_folds or chain_fold
@@ -2571,7 +2576,10 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
         # index before it counts, so this is the framework's own order.
         annotate_message_groups(messages, from_index=insertion_index, force_reannotate=False)
         annotate_token_counts(messages, tokenizer=self.tokenizer, from_index=insertion_index)
-        self._observe_summaries(messages)
+        if remember:
+            self._observe_summaries(messages)
+        else:
+            self.accept_replayed_summary(messages, summary_id)
 
 
 def _band_transcript(selected: list[Message], bodies: dict[int, str]) -> tuple[str, str]:
