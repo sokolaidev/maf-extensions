@@ -760,7 +760,8 @@ def _table_rows(text: str) -> dict[int, tuple[str, str]]:
 _SHORT_ESCAPE = r'\\["\\/bfnrt]'
 _UNICODE_ESCAPE = r"\\u[0-9a-fA-F]{4}"
 _JSON_ESCAPES = re.compile(rf"(?:{_SHORT_ESCAPE}|{_UNICODE_ESCAPE})+")
-_JSON_CONTAINER = re.compile(r"[\[{]")
+_JSON_START = re.compile(r'[\[{]|(?:^|(?<=\r))[ \t]*"', re.MULTILINE)
+_JSON_LINE_END = re.compile(r"[ \t]*(?=[\r\n]|\Z)")
 _JSON_DECODER = json.JSONDecoder(parse_int=str, parse_float=str)
 _PATH_PREFIX = re.compile(r"(?:(?:[A-Za-z]:|\.{1,2})\\(?!\\)|\\\\(?=[\w.-]+\\(?!\\)))")
 _PATH_END = re.compile(rf"[\s{re.escape(RECORD_VALUE_SEPARATORS)}]")
@@ -811,25 +812,29 @@ def _read_fragment(text: str) -> str:
 
 
 def _read_coverage_text(text: str) -> str:
-    """Decode JSON containers by their syntax and preserve literal paths in surrounding prose."""
+    """Decode JSON values by their syntax and preserve literal paths in surrounding prose."""
     if not _PATH_PREFIX.search(text):
         return _JSON_ESCAPES.sub(_decode_escapes, text)
     parts: list[str] = []
     start = search_from = 0
-    while opening := _JSON_CONTAINER.search(text, search_from):
+    while opening := _JSON_START.search(text, search_from):
+        value_start = opening.end() - 1
         try:
-            _, end = _JSON_DECODER.raw_decode(text, opening.start())
+            _, end = _JSON_DECODER.raw_decode(text, value_start)
         except json.JSONDecodeError as error:
             search_from = max(opening.end(), error.pos)
             continue
         except RecursionError:
             break
         search_from = end
-        if text.find("\\", opening.start(), end) < 0:
+        # Groups join their result texts on newlines. A quote inside prose can enclose a raw path.
+        if text[value_start] == '"' and not _JSON_LINE_END.match(text, end):
             continue
-        parts.append(_read_fragment(text[start : opening.start()]))
+        if text.find("\\", value_start, end) < 0:
+            continue
+        parts.append(_read_fragment(text[start:value_start]))
         # Keep numeric spellings and repeated keys in the original JSON.
-        parts.append(_JSON_ESCAPES.sub(_decode_escapes, text[opening.start() : end]))
+        parts.append(_JSON_ESCAPES.sub(_decode_escapes, text[value_start:end]))
         start = end
     parts.append(_read_fragment(text[start:]))
     return "".join(parts)

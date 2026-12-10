@@ -1067,6 +1067,16 @@ def test_escaped_whitespace_can_introduce_a_literal_path(separator: str, path: s
     assert _distinctive_tokens(f"Recorded:{separator}{path}") == expected
 
 
+@pytest.mark.parametrize("visible", ["C:\nID-123", ".\tSKU-456"])
+def test_standalone_json_string_reads_the_same_as_a_string_in_an_object(visible: str) -> None:
+    scalar = json.dumps(visible)
+    expected = _distinctive_tokens(visible)
+    assert _distinctive_tokens(json.dumps({"text": visible})) == expected
+    assert _distinctive_tokens(f"  {scalar}\t") == expected
+    path = r"C:\new\test42.log"
+    assert _distinctive_tokens(f'Notes\n{scalar}\n"{path}" was saved.') == expected | {path}
+
+
 async def test_record_coverage_compares_decoded_values_on_both_sides() -> None:
     strategy = _strategy(max_input_tokens=5_000)
     messages = _conversation(
