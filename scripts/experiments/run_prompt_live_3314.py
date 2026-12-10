@@ -9,6 +9,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import traceback
 from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 from importlib.metadata import version
@@ -209,7 +210,16 @@ if __name__ == "__main__":
     try:
         asyncio.run(asyncio.wait_for(run(), timeout=1500))
     except BaseException as error:
-        write("run-error.json", {"error_type": type(error).__name__, "completed_transport_attempts": len(WIRE)})
+        write("run-error.json", {
+            "error_type": type(error).__name__, "completed_transport_attempts": len(WIRE),
+            "location": [{"file": pathlib.Path(frame.filename).name, "line": frame.lineno, "function": frame.name}
+                         for frame in traceback.extract_tb(error.__traceback__)],
+            "reason": str(error) if isinstance(error, RuntimeError) and str(error) in (
+                "Azure metadata query unavailable", "Decision resource endpoint unavailable",
+                "Live deployment selection is missing or ambiguous", "Deployment metadata changed after connection preflight",
+                "Unsupported Decision resource endpoint", "Private configuration appeared in evidence"
+            ) else "details omitted"
+        })
         write("transport.json", WIRE)
         print("Qualification stopped: " + type(error).__name__, flush=True)
         raise SystemExit(1) from None
