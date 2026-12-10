@@ -1,0 +1,54 @@
+name: Validate managed MXC setup
+on:
+  push:
+    branches: [antsok-mxc-3339-validation]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+      - run: uv sync --locked
+      - name: Format and check
+        run: |
+          files="$(git diff --name-only c103cf088451087817c2055d6fae5c36938769ec HEAD -- '*.py')"
+          uv run ruff check --fix $files || true
+          uv run ruff format $files
+          python - <<'PY'
+          import json, pathlib, subprocess
+          for p in subprocess.check_output(['git','diff','--name-only','--','*.py'], text=True).splitlines():
+              print('FORMATTED '+json.dumps([p,pathlib.Path(p).read_text()]))
+          PY
+          uv run ruff check $files
+      - name: Type check
+        if: always()
+        working-directory: packages/maf-sandbox-mxc
+        run: uv run pyright
+      - name: Managed setup security and recovery tests
+        if: always()
+        run: uv run pytest -q packages/maf-sandbox-mxc/tests/test_managed_setup.py
+  pins:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        profile: [linux-x86_64, windows-x86_64]
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          run-id: 48676789379
+          github-token: ${{ github.token }}
+          name: mxc-${{ matrix.profile }}
+      - run: |
+          file=mxc-${{ matrix.profile }}.zip
+          sha256sum "$file"
+          unzip -p "$file" helper | sha256sum
