@@ -472,7 +472,11 @@ middleware = [
 ]
 ```
 
-The background worker prepares merges of existing records and can write new records once recall has stopped. A foreground pass accepts an answer only while its sources still match. A successful turn can leave admitted work on a cached stack for the next turn. Cancellation, early stream closure, eviction, and `registry.release(session_id)` discard outstanding work. Use an explicit session and close streams when a consumer stops early.
+The background worker prepares merges of existing records and can write new records once recall has stopped. A foreground pass accepts an answer only while its sources still match. A successful turn can leave admitted work on a cached stack for the next turn.
+
+By default the pass over the stored history at the end of a run asks its own merges and waits for them, so the run stays open until they answer. `make_session_record_merge_middleware(registry, defer_stored_chain=True)` hands that work to a worker that outlives the run instead. The stored pass then asks nothing, sheds nothing and can leave the stored list over the budget. The worker is bounded by `chain_seconds` and each request's timeout. The next pass that sends applies its answers, waits for the worker if it is still running, and enforces the budget, so use the option only where a pass runs before every model call. A stack that is evicted or rebuilt before the next turn loses the worker's answers, and that turn's first pass asks again.
+
+Cancellation, early stream closure, eviction, and `registry.release(session_id)` discard outstanding work. Use an explicit session and close streams when a consumer stops early.
 
 ## Provider support for forced recall
 

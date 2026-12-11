@@ -1,0 +1,248 @@
+"""A stored pass may leave its summarizer work to a worker that outlives the run."""
+
+import asyncio
+import logging
+
+import pytest
+from agent_framework import AgentSession, Message, create_harness_agent, tool
+from agent_framework._compaction import included_token_count
+from test_background_record_merges import (
+    OVER_BUDGET,
+    ToolModel,
+    over_budget_pass,
+    running,
+    tool_reply,
+)
+from test_record_budget import _history, _strategy, _Summarizer
+from test_session import TOKENIZER, build_stack
+
+from maf_compaction import (
+    CompactionBudgetExceeded,
+    SessionCompactionProvider,
+    SessionCompactionRegistry,
+    SessionToolResultRecallMiddleware,
+    make_session_recall_tool,
+    make_session_record_merge_middleware,
+    observe_record_merges,
+)
+from maf_compaction._composed import (
+    _BackgroundRequests,
+    _RecordMergeWork,
+    _RetainedRequestExpired,
+    _RunFinished,
+)
+
+pytestmark = pytest.mark.anyio
+
+
+def bound(model, *, defer: bool):
+    strategy = _strategy(model, budget=100_000, share=None, cap=None, policy="shed")
+    work = _RecordMergeWork()
+    work.defer_stored_chain = defer
+    work.bind(strategy, None)
+    return strategy, work
+
+
+async def stored_pass(strategy, messages):
+    """The stored-history pass on a list over the budget."""
+    token = strategy._request_budget.set(OVER_BUDGET)
+    try:
+        return await strategy.compact_stored(messages)
+    finally:
+        strategy._request_budget.reset(token)
+
+
+async def test_a_stored_pass_hands_its_chain_to_a_worker_and_leaves_the_list_whole():
+    """With the option, the pass asks nothing, sheds nothing and starts the worker."""
+    model = _Summarizer()
+    strategy, work = bound(model, defer=True)
+    messages = _history(4)
+    events: list[str] = []
+
+    with observe_record_merges(lambda phase, event, details: events.append(event)):
+        await stored_pass(strategy, messages)
+        asked_by_the_pass = len(model.requests)
+        size = included_token_count(messages)
+        await running(work)
+
+    assert not asked_by_the_pass
+    assert size > OVER_BUDGET, "left over the budget, with nothing shed for it"
+    assert "stored_deferred" in events
+    assert "chain_started" not in events[: events.index("stored_deferred") + 1]
+    assert model.merges, "the worker asked what the pass left it"
+
+    await over_budget_pass(strategy, messages)
+    assert strategy.records_merged >= 1, "the next pass that sends applied the answers"
+    await work.close()
+
+
+async def test_a_stored_pass_keeps_its_chain_without_the_option():
+    """Off by default: the pass merges in the foreground and holds its list to the budget."""
+    model = _Summarizer()
+    strategy, work = bound(model, defer=False)
+
+    with pytest.raises(CompactionBudgetExceeded):
+        await stored_pass(strategy, _history(4))
+
+    assert model.merges
+    assert work._task is None
+    await work.close()
+
+
+async def test_a_stored_pass_keeps_its_chain_while_a_tool_round_worker_runs():
+    """A worker a tool round started admits nothing after the run, so the pass keeps its chain."""
+    gate = asyncio.Event()
+
+    class Held(_Summarizer):
+        async def get_response(self, messages, **kwargs):
+            await gate.wait()
+            return await super().get_response(messages, **kwargs)
+
+    strategy, work = bound(Held(), defer=True)
+    messages = _history(4)
+    await over_budget_pass_deferred(strategy, work, messages)
+    await work.start(tool_reply())
+    task = running(work)
+    events: list[str] = []
+
+    with (
+        observe_record_merges(lambda phase, event, details: events.append(event)),
+        pytest.raises(CompactionBudgetExceeded),
+    ):
+        await stored_pass(strategy, messages)
+
+    assert "stored_deferred" not in events
+    assert work._task is task
+    gate.set()
+    await work.close()
+
+
+async def over_budget_pass_deferred(strategy, work, messages):
+    """A per-call pass whose merges an earlier tool round left to the worker."""
+    work.defer_merges = True
+    await over_budget_pass(strategy, messages)
+
+
+async def test_the_next_pass_waits_for_the_handed_over_worker(caplog):
+    """A pass that sends waits for the answers the stored pass left its list over budget for."""
+    gate = asyncio.Event()
+
+    class Held(_Summarizer):
+        async def get_response(self, messages, **kwargs):
+            await gate.wait()
+            return await super().get_response(messages, **kwargs)
+
+    model = Held()
+    strategy, work = bound(model, defer=True)
+    messages = _history(4)
+    await stored_pass(strategy, messages)
+    assert not running(work).done()
+
+    with caplog.at_level(logging.INFO, logger="maf_compaction"):
+        sending = asyncio.ensure_future(over_budget_pass(strategy, messages))
+        await asyncio.sleep(0.05)
+        assert not sending.done(), "the pass waits while the worker's request is out"
+        gate.set()
+        await sending
+
+    assert strategy.records_merged >= 1
+    assert "for the record work the previous run's stored pass handed over" in caplog.text
+    assert work._task is None
+    assert not work.defer_merges, "what is still over is the foreground's again"
+    await work.close()
+
+
+async def test_per_call_passes_enforce_the_budget_after_a_handed_over_stored_pass():
+    """Only the stored pass is let off the budget, not the passes after it."""
+    strategy, work = bound(_Summarizer(), defer=True)
+    messages = _history(4)
+
+    await stored_pass(strategy, messages)
+    await running(work)
+
+    await over_budget_pass(strategy, messages)
+    await over_budget_pass(strategy, messages)
+    await work.close()
+
+
+@pytest.mark.parametrize("admits_after_run", [False, True])
+async def test_only_a_handed_over_worker_starts_requests_after_the_run(admits_after_run):
+    """A tool round's worker finishes what it started; a stored pass's worker starts more."""
+    requests = _BackgroundRequests(0.01, admits_after_run=admits_after_run)
+    requests.finish_run()
+
+    if not admits_after_run:
+        assert requests.closed
+        with pytest.raises(_RunFinished):
+            async with requests.request(fallback_seconds=1.0):
+                pass
+        return
+
+    assert not requests.closed
+    async with requests.request(fallback_seconds=1.0):
+        pass
+    with pytest.raises(_RetainedRequestExpired):
+        async with requests.request(fallback_seconds=1.0):
+            await asyncio.sleep(1.0)
+
+
+async def test_a_handed_over_worker_outlives_its_run_and_serves_the_next():
+    """The run ends with the request still out; the next run's first pass gets its answer."""
+    gate = asyncio.Event()
+
+    class Held(_Summarizer):
+        async def get_response(self, messages, **kwargs):
+            await gate.wait()
+            return await super().get_response(messages, **kwargs)
+
+    model = Held()
+    strategy, work = bound(model, defer=True)
+    messages = _history(4)
+    await stored_pass(strategy, messages)
+
+    assert work.retain(), "kept for the next run, as the run middleware does at a run's end"
+    assert strategy._background is None
+    assert not model.merges
+    gate.set()
+    await running(work)
+    assert model.merges, "asked after the run ended"
+
+    work.bind(strategy, None)
+    await over_budget_pass(strategy, messages)
+    assert strategy.records_merged >= 1
+    await work.close()
+
+
+@pytest.mark.parametrize("defer", [False, True])
+async def test_the_bundle_passes_the_option_to_each_runs_work(defer):
+    registry = SessionCompactionRegistry(lambda: build_stack(budget=100_000))
+    session = AgentSession()
+    seen: list[bool] = []
+
+    @tool
+    async def lookup() -> str:
+        """Look up one fact."""
+        seen.append(registry._merge_work[session.session_id][1].defer_stored_chain)
+        return "found"
+
+    provider = SessionCompactionProvider(registry, tokenizer=TOKENIZER, before=False)
+    agent = create_harness_agent(
+        ToolModel(),
+        name="stored-chain",
+        disable_compaction=True,
+        disable_file_memory=True,
+        disable_web_search=True,
+        disable_tool_auto_approval=True,
+        context_providers=[provider],
+        middleware=[
+            make_session_record_merge_middleware(registry, defer_stored_chain=defer),
+            SessionToolResultRecallMiddleware(registry, compact_before=True),
+        ],
+        tools=[make_session_recall_tool(registry), lookup],
+    )
+    agent.context_providers.remove(provider)
+    agent.context_providers.insert(1, provider)
+
+    await agent.run(Message("user", ["Continue."], message_id="first"), session=session)
+
+    assert seen == [defer]
