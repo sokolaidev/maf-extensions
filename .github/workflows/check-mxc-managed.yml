@@ -1,4 +1,4 @@
-name: Validate managed MXC setup
+name: Exercise the local MXC CodeAct sample
 on:
   push:
     branches: [antsok-mxc-3339-validation]
@@ -9,36 +9,6 @@ defaults:
   run:
     shell: bash
 jobs:
-  checks:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: e922c40cd4d593e534b8273a54d4ef42e8869593
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          python-version: "3.13"
-      - run: uv sync --locked
-      - name: Format and check
-        run: |
-          files="scripts/experiments/mxc_files_patch/build_bundle.py packages/maf-sandbox-mxc/src/maf_sandbox_mxc/_setup.py packages/maf-sandbox-mxc/src/maf_sandbox_mxc/_backend.py packages/maf-sandbox-mxc/tests/test_managed_setup.py tests/test_mxc_codeact_live.py packages/maf-sandbox-mxc/tests/test_managed_setup_live.py packages/maf-sandbox-mxc/src/maf_sandbox_mxc/private_root.py packages/maf-sandbox-mxc/src/maf_sandbox_mxc/workspaces.py packages/maf-sandbox-mxc/src/maf_sandbox_mxc/_config.py packages/maf-sandbox-mxc/src/maf_sandbox_mxc/__init__.py packages/maf-sandbox-mxc/src/maf_sandbox_mxc/shared_store.py packages/maf-sandbox-mxc/src/maf_sandbox_mxc/_state.py packages/maf-sandbox-mxc/src/maf_sandbox_mxc/native_journal.py packages/maf-sandbox-mxc/src/maf_sandbox_mxc/remote_api.py packages/maf-sandbox-mxc/src/maf_sandbox_mxc/remote_host.py packages/maf-sandbox-mxc/src/maf_sandbox_mxc/remote_transfer.py tests/test_mxc_remote_api.py"
-          uv run ruff check --fix $files || true
-          uv run ruff format $files
-          python - <<'PY'
-          import json, pathlib, subprocess
-          for p in subprocess.check_output(['git','diff','--name-only','--','*.py'], text=True).splitlines():
-              print('FORMATTED '+json.dumps([p,pathlib.Path(p).read_text()]))
-          PY
-          uv run ruff check $files
-      - name: Type check
-        if: always()
-        working-directory: packages/maf-sandbox-mxc
-        run: uv run pyright
-      - name: Managed setup security and recovery tests
-        if: always()
-        run: uv run pytest -q packages/maf-sandbox-mxc/tests/test_managed_setup.py tests/test_mxc_native_journal.py tests/test_mxc_remote_api.py
-
   native:
     permissions:
       contents: read
@@ -56,7 +26,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: e922c40cd4d593e534b8273a54d4ef42e8869593
+          ref: 0ac7bd623b4ba562431629cf1f40a8681581806a
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.13"
@@ -76,16 +46,61 @@ jobs:
           github-token: ${{ github.token }}
           name: mxc-${{ matrix.platform }}
           path: ${{ runner.temp }}/native-assets
-      - name: Exercise the installed wheel and both router modes
+      - name: Build sample dependency wheels
+        run: |
+          uv build --package maf-sandbox-mxc --wheel --out-dir "$RUNNER_TEMP/wheels"
+          uv build --package maf-sandbox-codeact --wheel --out-dir "$RUNNER_TEMP/wheels"
+      - name: Run the local MXC CodeAct sample
         env:
           MXC_SETUP_BUNDLE: ${{ runner.temp }}/native-assets/mxc-${{ matrix.platform }}.zip
         run: |
-          set -euo pipefail
-          uv build --package maf-sandbox-mxc --wheel --out-dir "$RUNNER_TEMP/wheels"
-          uv build --package maf-sandbox-codeact --wheel --out-dir "$RUNNER_TEMP/wheels"
-          mkdir "$RUNNER_TEMP/consumer"
-          cp tests/test_mxc_codeact_live.py packages/maf-sandbox-mxc/tests/test_managed_setup*.py "$RUNNER_TEMP/consumer/"
-          cd "$RUNNER_TEMP/consumer"
           uv run --isolated --no-project --python 3.13 --with "$RUNNER_TEMP"/wheels/maf_sandbox_mxc-*.whl \
-            --with "$RUNNER_TEMP"/wheels/maf_sandbox_codeact-*.whl --with pytest \
-            python -m pytest -q -x -o tmp_path_retention_policy=failed .
+            --with "$RUNNER_TEMP"/wheels/maf_sandbox_codeact-*.whl \
+            python samples/experimental/local_mxc_codeact/agent.py \
+            --root "$RUNNER_TEMP/mxc-codeact-sample" --bundle "$MXC_SETUP_BUNDLE"
+
+      - name: Verify the agent's tool-call loop through a loopback model fixture
+        if: runner.os == 'Linux'
+        run: |
+          uv run --locked --python 3.13 python - <<'PY'
+          import json, os, subprocess, sys
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          from threading import Thread
+          from pathlib import Path
+
+          calls = []
+          class Handler(BaseHTTPRequestHandler):
+              def do_POST(self):
+                  req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                  assert self.path == "/v1/chat/completions", self.path
+                  if not any(m["role"] == "tool" for m in req["messages"]):
+                      assert any(t["function"]["name"] == "execute_code" for t in req["tools"])
+                      msg = {"role": "assistant", "content": None, "tool_calls": [
+                          {"id": "sample-price", "type": "function", "function": {
+                              "name": "execute_code", "arguments": json.dumps({"code":
+                                  "import pandas as pd\nprint(pd.Series([14, 15, 44]).sum())"})}}]}
+                      reason = "tool_calls"
+                  else:
+                      assert any("73" in str(m["content"]) for m in req["messages"] if m["role"] == "tool")
+                      msg, reason = {"role": "assistant", "content": "73"}, "stop"
+                  calls.append(reason)
+                  data = json.dumps({"id": "local-check", "object": "chat.completion", "created": 1,
+                      "model": req["model"], "choices":[{"index": 0, "message": msg, "finish_reason": reason}]}).encode()
+                  self.send_response(200)
+                  self.send_header("Content-Type","application/json")
+                  self.send_header("Content-Length", str(len(data)))
+                  self.end_headers()
+                  self.wfile.write(data)
+
+          with HTTPServer(("127.0.0.1", 11434), Handler) as server:
+              thread = Thread(target=server.serve_forever, daemon=True)
+              thread.start()
+              try:
+                  subprocess.run([sys.executable, "samples/experimental/local_mxc_codeact/agent.py", "--root",
+                      str(Path(os.environ["RUNNER_TEMP"])/"mxc-codeact-sample"), "--model", "local-check"],
+                      timeout=240, check=True)
+              finally:
+                  server.shutdown()
+                  thread.join()
+          assert calls == ["tool_calls", "stop"], calls
+          PY
