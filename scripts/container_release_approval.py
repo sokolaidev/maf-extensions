@@ -144,6 +144,12 @@ def artifact_link(run_id: str, name: str) -> str:
     return f"[Retained candidate/evidence artifact {artifact['id']}]({WEB}/actions/runs/{run_id}/artifacts/{artifact['id']})"
 
 
+def original_report(directory: Path, name: str) -> Path:
+    """Prefer the displayed report when publication refreshed the assessment."""
+    preserved = directory / f"approval-{name}"
+    return preserved if preserved.exists() else directory / name
+
+
 def bound_reports(directory: Path, candidate: dict[str, Any]) -> dict[str, Any]:
     """Display only original preparation reports whose bytes match the candidate's index."""
     index = directory / "preparation-index.json"
@@ -156,9 +162,7 @@ def bound_reports(directory: Path, candidate: dict[str, Any]) -> dict[str, Any]:
     for name in ("runtime.json", "assessment.json", "grype.json", "sbom.syft.json", "build.json"):
         if name not in files:
             continue
-        path = directory / f"approval-{name}"
-        if not path.exists():
-            path = directory / name
+        path = original_report(directory, name)
         if not path.is_file():
             continue
         if digest(path) != files[name]:
@@ -531,6 +535,8 @@ def main() -> None:
     )
     with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as stream:
         stream.write(summary)
+    if args.operation == "release":
+        outputs({"assessment_sha256": digest(original_report(args.directory, "assessment.json"))})
     outputs(
         {
             "approval_name": publication_name(candidate),

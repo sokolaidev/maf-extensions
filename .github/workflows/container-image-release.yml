@@ -130,6 +130,7 @@ jobs:
     timeout-minutes: ${{ contains(fromJSON('["terraform-avm","opentofu-avm"]'), inputs.profile) && 180 || 90 }}
     outputs:
       approval_name: ${{ steps.approval-summary.outputs.approval_name }}
+      assessment_sha256: ${{ steps.approval-summary.outputs.assessment_sha256 }}
       summary_url: ${{ steps.approval-summary.outputs.summary_url }}
       mode: ${{ steps.candidate.outputs.mode }}
       lost: ${{ steps.candidate.outputs.lost || steps.plan.outputs.lost }}
@@ -236,12 +237,34 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.mode != 'delivery'
     runs-on: ubuntu-latest-m
-    timeout-minutes: 5
+    timeout-minutes: 15
+    outputs:
+      artifact_id: ${{ steps.retain.outputs.artifact-id }}
     environment:
       name: container-release
       url: ${{ needs.prepare.outputs.summary_url }}
     steps:
-      - run: echo 'Approved publication of the retained candidate under the displayed same-bytes refresh policy.'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: selected-image
+          path: ${{ runner.temp }}/selection
+      - name: Record the protected review for the displayed candidate
+        env:
+          APPROVED_CANDIDATE_SHA256: ${{ needs.prepare.outputs.candidate_sha256 }}
+          DISPLAYED_ASSESSMENT_SHA256: ${{ needs.prepare.outputs.assessment_sha256 }}
+        run: uv run --locked python scripts/container_release_publish.py approve --directory "$RUNNER_TEMP/selection"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: retain
+        with:
+          name: protected-approval-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/selection/approval.json
+          if-no-files-found: error
+          retention-days: 30
 
   reserve:
     needs: [prepare, approve]
@@ -288,7 +311,7 @@ jobs:
         run: uv run --locked python scripts/container_release_publish.py reserve --directory "$RUNNER_TEMP/candidate"
 
   promote:
-    needs: [prepare, reserve]
+    needs: [prepare, approve, reserve]
     if: needs.reserve.outputs.completed == 'false'
     runs-on: ubuntu-latest-m
     timeout-minutes: 60
@@ -320,9 +343,17 @@ jobs:
         with:
           name: retained-image-${{ github.run_id }}
           path: ${{ runner.temp }}/candidate
+      - name: Retrieve the protected job's approval
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.approve.outputs.artifact_id || 'missing' }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/protected-approval
       - name: Promote the exact freshly assessed OCI bytes
         id: promotion
-        run: uv run --locked python scripts/container_release_publish.py promote --directory "$RUNNER_TEMP/candidate"
+        run: |
+          uv run --locked python scripts/container_release_publish.py promote --directory "$RUNNER_TEMP/candidate" \
+            --approval-record "$RUNNER_TEMP/protected-approval/approval.json"
       - name: Authenticate registry attestation uploads
         run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
       - name: Attest provenance for the promoted digest

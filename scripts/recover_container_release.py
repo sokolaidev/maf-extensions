@@ -7,10 +7,16 @@ import re
 from pathlib import Path
 from typing import Any
 
-from container_release import REPOSITORY, digest, key, read, timestamp, validate_identity, write
-from container_release_approval import publication_name
+from container_release import REPOSITORY, key, read, timestamp, validate_identity, write
+from container_release_approval import original_report, publication_name
 from container_release_history import GitHub, History, decode, positive_id
-from container_release_publish import complete_candidate, context, deliver_candidate, outputs
+from container_release_publish import (
+    complete_candidate,
+    context,
+    deliver_candidate,
+    outputs,
+    validate_approval,
+)
 
 WORKFLOW = "container-image-recover.yml"
 ARTIFACTS = {
@@ -113,24 +119,8 @@ def recover(planned: dict[str, Any], directory: Path) -> None:
     if candidate != planned["candidate"]:
         raise ValueError("Downloaded candidate differs from the durable reservation")
     approval = read(directory / "approval.json")
-    reviews = approval.get("reviews")
-    displayed = directory / "approval-assessment.json"
-    if not displayed.exists():
-        displayed = directory / "assessment.json"
-    if (
-        approval.get("candidate") != candidate
-        or approval.get("sameBytesRefreshAuthorized") is not True
-        or approval.get("displayedAssessmentSha256") != digest(displayed)
-        or not isinstance(reviews, list)
-        or not any(
-            review.get("state") == "approved"
-            and any(
-                env.get("name") == "container-release" for env in review.get("environments", [])
-            )
-            for review in reviews
-        )
-    ):
-        raise ValueError("Retained protected approval does not match the selected candidate")
+    displayed = original_report(directory, "assessment.json")
+    validate_approval(approval, candidate, displayed)
     writer = complete_candidate if planned["stage"] == "complete" else deliver_candidate
     writer(directory, candidate, source=source, run_id=run_id, attempt=attempt)
 

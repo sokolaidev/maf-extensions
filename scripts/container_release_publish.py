@@ -272,20 +272,25 @@ def predicate(directory: Path) -> None:
     outputs({"digest": candidate["registryDigest"], "image": f"{PREFIX}/{candidate['profile']}"})
 
 
-def approval(directory: Path) -> None:
-    """Retain the actual protected-environment approval alongside the displayed assessment."""
-    candidate = selected(directory)
-    reviews = decode(
-        GitHub().request(f"repos/{REPOSITORY}/actions/runs/{candidate['attemptId']}/approvals")
-    )
-    if not isinstance(reviews, list) or not any(
+def has_protected_review(reviews: Any) -> bool:
+    """Require an approved review for the publication environment."""
+    return isinstance(reviews, list) and any(
         review.get("state") == "approved"
         and any(
             environment.get("name") == "container-release"
             for environment in review.get("environments", [])
         )
         for review in reviews
-    ):
+    )
+
+
+def approval(directory: Path) -> None:
+    """Capture the protected environment review while its approval job is running."""
+    candidate = selected(directory)
+    reviews = decode(
+        GitHub().request(f"repos/{REPOSITORY}/actions/runs/{candidate['attemptId']}/approvals")
+    )
+    if not has_protected_review(reviews):
         raise ValueError("No protected container-release approval was recorded")
     write(
         directory / "approval.json",
@@ -293,9 +298,22 @@ def approval(directory: Path) -> None:
             "candidate": candidate,
             "reviews": reviews,
             "sameBytesRefreshAuthorized": True,
-            "displayedAssessmentSha256": digest(directory / "assessment.json"),
+            "displayedAssessmentSha256": require_digest(
+                os.environ.get("DISPLAYED_ASSESSMENT_SHA256")
+            ),
         },
     )
+
+
+def validate_approval(record: dict[str, Any], candidate: dict[str, Any], assessment: Path) -> None:
+    """Bind the retained review and refresh authority to the original assessment."""
+    if (
+        record.get("candidate") != candidate
+        or record.get("sameBytesRefreshAuthorized") is not True
+        or record.get("displayedAssessmentSha256") != digest(assessment)
+        or not has_protected_review(record.get("reviews"))
+    ):
+        raise ValueError("Retained protected approval does not match the selected candidate")
 
 
 def main() -> None:
@@ -303,11 +321,21 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "stage",
-        choices=("reserve", "promote", "qualify", "complete", "predicate", "deliver", "abandon"),
+        choices=(
+            "approve",
+            "reserve",
+            "promote",
+            "qualify",
+            "complete",
+            "predicate",
+            "deliver",
+            "abandon",
+        ),
     )
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--release")
     parser.add_argument("--reason")
+    parser.add_argument("--approval-record", type=Path)
     args = parser.parse_args()
     if args.stage == "abandon":
         source, run_id, attempt = context()
@@ -321,13 +349,18 @@ def main() -> None:
             at=at,
         )
     elif args.stage == "promote":
-        approval(args.directory)
+        if args.approval_record is None:
+            parser.error("promote requires --approval-record from the protected job")
+        record = read(args.approval_record)
+        validate_approval(record, selected(args.directory), args.directory / "assessment.json")
+        write(args.directory / "approval.json", record)
         candidate = promote(args.directory)
         outputs(
             {"digest": candidate["registryDigest"], "image": f"{PREFIX}/{candidate['profile']}"}
         )
     else:
         {
+            "approve": approval,
             "reserve": reserve_version,
             "qualify": qualify,
             "complete": retain_and_complete,

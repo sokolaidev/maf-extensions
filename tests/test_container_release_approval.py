@@ -245,6 +245,9 @@ def test_release_cli_writes_summary_and_metadata_without_changing_candidate(prep
     approval.main()
     assert digest(prepared.directory / "candidate.json") == before
     assert "approval_name=Publish bicep-avm:0.1.0 to public GHCR" in output.read_text()
+    assert (
+        f"assessment_sha256={digest(prepared.directory / 'assessment.json')}" in output.read_text()
+    )
     assert "/actions/runs/123/attempts/2#summary" in output.read_text()
     assert before in summary.read_text()
 
@@ -268,6 +271,25 @@ def test_workflow_summaries_precede_unchanged_protection_and_candidate_binding()
     }
     assert jobs["abandon"]["needs"] == "policy"
     assert jobs["approve"]["needs"] == "prepare"
+    capture = next(s for s in jobs["approve"]["steps"] if "approve --directory" in s.get("run", ""))
+    assert capture["env"] == {
+        "APPROVED_CANDIDATE_SHA256": "${{ needs.prepare.outputs.candidate_sha256 }}",
+        "DISPLAYED_ASSESSMENT_SHA256": "${{ needs.prepare.outputs.assessment_sha256 }}",
+    }
+    retained = jobs["approve"]["steps"][-1]
+    assert retained["with"]["path"].endswith("/selection/approval.json")
+    assert retained["id"] == "retain"
+    assert jobs["approve"]["outputs"]["artifact_id"] == "${{ steps.retain.outputs.artifact-id }}"
+    assert "approve" in jobs["promote"]["needs"]
+    steps = jobs["promote"]["steps"]
+    download = next(s for s in steps if "artifact-ids" in s.get("with", {}))
+    promotion = next(s for s in steps if s.get("id") == "promotion")
+    assert (
+        download["with"]["artifact-ids"] == "${{ needs.approve.outputs.artifact_id || 'missing' }}"
+    )
+    assert download["with"]["path"] == "${{ runner.temp }}/protected-approval"
+    assert '--approval-record "$RUNNER_TEMP/protected-approval/approval.json"' in promotion["run"]
+    assert steps.index(download) < steps.index(promotion)
     for job in ("reserve", "promote", "qualify", "complete", "sign-completion", "deliver"):
         assert (
             jobs[job]["env"]["APPROVED_CANDIDATE_SHA256"]
