@@ -44,6 +44,7 @@ from .files.request import Request, name
 from .files.transport import GuestProgramError
 from .host_store import Refused
 from .shared_store import Limits, ScratchLimits
+from .workspaces import MxcWorkspaces
 
 
 async def _finish[T](future: asyncio.Future[T]) -> T:
@@ -250,7 +251,8 @@ class MxcSandboxBackend:
     async def prepare(
         cls,
         *,
-        root: Path | None = None,
+        root: Path,
+        workspaces: MxcWorkspaces,
         bundle: Path | None = None,
         persistent: bool = False,
         limits: Limits = DEFAULT_LIMITS,
@@ -258,7 +260,7 @@ class MxcSandboxBackend:
     ) -> MxcSandboxBackend:
         """Prepare the local runtime and journal. Release ownership with aclose()."""
         setup = asyncio.create_task(
-            asyncio.to_thread(prepare_local, root, bundle, persistent, limits, scratch)
+            asyncio.to_thread(prepare_local, root, workspaces, bundle, persistent, limits, scratch)
         )
         try:
             config = await asyncio.shield(setup)

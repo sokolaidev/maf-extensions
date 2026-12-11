@@ -148,3 +148,38 @@ def check_file(path: Path) -> None:
             _windows_access(path)
         except OSError as error:
             raise Refused("store file access cannot be verified") from error
+
+
+def require_local_volume(path: Path) -> None:
+    """Refuse network and device paths before inspecting storage on Windows."""
+    if sys.platform == "win32":
+        drive = path.absolute().anchor
+        if drive.startswith("\\\\"):
+            raise Refused("managed MXC setup requires a local volume")
+        drive_type = ctypes.WinDLL("kernel32").GetDriveTypeW
+        drive_type.argtypes = (ctypes.c_wchar_p,)
+        drive_type.restype = ctypes.c_uint
+        if drive_type(drive) not in (2, 3, 6):  # removable, fixed or RAM disk
+            raise Refused("managed MXC setup requires a local volume")
+
+
+def ordinary_path(path: Path) -> None:
+    """Reject redirected paths and replaceable Linux ancestors."""
+    if ".." in path.parts:
+        raise Refused("managed MXC paths must not be redirected")
+    for part in (*reversed(path.parents), path):
+        try:
+            metadata = part.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(metadata.st_mode) or (
+            getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise Refused("managed MXC paths must not be redirected")
+        if sys.platform == "linux":
+            if metadata.st_uid not in (0, os.geteuid()):
+                raise Refused("managed MXC paths require trusted owners")
+            if metadata.st_mode & 0o022 and not (
+                metadata.st_uid == 0 and metadata.st_mode & stat.S_ISVTX
+            ):
+                raise Refused("managed MXC path can be replaced by another user")

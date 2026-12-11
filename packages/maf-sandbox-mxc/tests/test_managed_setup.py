@@ -10,6 +10,7 @@ import sys
 import threading
 import urllib.request
 import zipfile
+from contextlib import contextmanager
 from http.client import HTTPMessage
 from pathlib import Path
 from urllib.request import Request
@@ -17,7 +18,7 @@ from urllib.request import Request
 import pytest
 from maf_sandbox import Egress, SandboxRouter, SandboxSpec
 
-from maf_sandbox_mxc import MxcSandboxBackend, _setup
+from maf_sandbox_mxc import LocalMxcWorkspaces, MxcSandboxBackend, _setup, private_root
 from maf_sandbox_mxc._config import startup_identity
 from maf_sandbox_mxc.host_store import Refused
 
@@ -31,7 +32,7 @@ def prepared_assets(monkeypatch):
     )
     builds = []
 
-    def bootstrap(stage, platform_id, bundle):
+    def bootstrap(stage, platform_id, bundle, workspaces):
         builds.append(stage)
         (stage / ("helper.exe" if sys.platform == "win32" else "helper")).write_bytes(b"fixture")
         snapshot = stage / "agent/snapshot"
@@ -46,7 +47,9 @@ def prepared_assets(monkeypatch):
 def test_setup_reopens_and_preserves_router_contract(tmp_path, prepared_assets):
     async def verify():
         root = tmp_path / "host"
-        first = await MxcSandboxBackend.prepare(root=root, persistent=True)
+        first = await MxcSandboxBackend.prepare(
+            workspaces=LocalMxcWorkspaces(), root=root, persistent=True
+        )
         try:
             SandboxRouter([first])
             assert first.config.persistent
@@ -62,16 +65,22 @@ def test_setup_reopens_and_preserves_router_contract(tmp_path, prepared_assets):
                     )
                 )
             with pytest.raises(Refused):
-                await MxcSandboxBackend.prepare(root=root, persistent=True)
+                await MxcSandboxBackend.prepare(
+                    workspaces=LocalMxcWorkspaces(), root=root, persistent=True
+                )
         finally:
             await first.aclose()
-        again = await MxcSandboxBackend.prepare(root=root, persistent=True)
+        again = await MxcSandboxBackend.prepare(
+            workspaces=LocalMxcWorkspaces(), root=root, persistent=True
+        )
         await again.aclose()
         assert len(prepared_assets) == 1
         db = again.config.root / "shared.sqlite"
         db.unlink()
         with pytest.raises(Refused, match="journal is missing"):
-            await MxcSandboxBackend.prepare(root=root, persistent=True)
+            await MxcSandboxBackend.prepare(
+                workspaces=LocalMxcWorkspaces(), root=root, persistent=True
+            )
         assert not db.exists()
 
     asyncio.run(verify())
@@ -80,13 +89,13 @@ def test_setup_reopens_and_preserves_router_contract(tmp_path, prepared_assets):
 @pytest.mark.parametrize("file", ["helper", "snapshot"])
 def test_cache_tampering_refused(tmp_path, prepared_assets, file):
     async def verify():
-        backend = await MxcSandboxBackend.prepare(root=tmp_path)
+        backend = await MxcSandboxBackend.prepare(workspaces=LocalMxcWorkspaces(), root=tmp_path)
         await backend.aclose()
         config = backend.config
         target = config.helper if file == "helper" else config.startup / "index.json"
         target.write_bytes(b"changed")
         with pytest.raises(Refused, match="identity differs"):
-            await MxcSandboxBackend.prepare(root=tmp_path)
+            await MxcSandboxBackend.prepare(workspaces=LocalMxcWorkspaces(), root=tmp_path)
         assert len(prepared_assets) == 1
 
     asyncio.run(verify())
@@ -98,7 +107,9 @@ def test_untrusted_bundle_never_starts_helper_or_creates_journal(tmp_path, monke
     bundle.write_bytes(b"not the runtime")
     root = tmp_path / "root"
     with pytest.raises(Refused, match="checksum differs"):
-        asyncio.run(MxcSandboxBackend.prepare(root=root, bundle=bundle))
+        asyncio.run(
+            MxcSandboxBackend.prepare(workspaces=LocalMxcWorkspaces(), root=root, bundle=bundle)
+        )
     assert sorted(p.name for p in root.iterdir()) == ["setup.lock"]
 
 
@@ -111,7 +122,7 @@ def test_setup_refuses_redirected_installation(tmp_path, prepared_assets):
     except OSError:
         pytest.skip("directory links unavailable")
     with pytest.raises(Refused, match="redirected"):
-        asyncio.run(MxcSandboxBackend.prepare(root=tmp_path))
+        asyncio.run(MxcSandboxBackend.prepare(workspaces=LocalMxcWorkspaces(), root=tmp_path))
     assert not list(destination.iterdir())
 
 
@@ -144,7 +155,9 @@ def test_archive_inventory_prevents_path_escape(tmp_path, monkeypatch):
     )
     root = tmp_path / "root"
     with pytest.raises(Refused, match="inventory"):
-        asyncio.run(MxcSandboxBackend.prepare(root=root, bundle=bundle))
+        asyncio.run(
+            MxcSandboxBackend.prepare(workspaces=LocalMxcWorkspaces(), root=root, bundle=bundle)
+        )
     assert not (tmp_path / "escaped").exists()
     assert sorted(p.name for p in root.iterdir()) == ["setup.lock"]
 
@@ -161,11 +174,13 @@ def test_overlapping_first_use_has_one_installer(tmp_path, prepared_assets, monk
     monkeypatch.setattr(_setup, "_bootstrap", pause)
 
     async def verify():
-        first = asyncio.create_task(MxcSandboxBackend.prepare(root=tmp_path))
+        first = asyncio.create_task(
+            MxcSandboxBackend.prepare(workspaces=LocalMxcWorkspaces(), root=tmp_path)
+        )
         try:
             assert await asyncio.to_thread(entered.wait, 10)
             with pytest.raises((Refused, OSError)):
-                await MxcSandboxBackend.prepare(root=tmp_path)
+                await MxcSandboxBackend.prepare(workspaces=LocalMxcWorkspaces(), root=tmp_path)
         finally:
             finish.set()
             backend = await first
@@ -192,7 +207,17 @@ def test_first_download_and_native_bootstrap_do_not_forward_host_credentials(tmp
         _setup.PINS, platform_id, (pin(content.getvalue()), pin(b"fixture executable"))
     )
     monkeypatch.setattr(_setup, "INITRD", pin(b"pristine rootfs"))
-    fetched, seeded = [], []
+    fetched, seeded, leases = [], [], []
+    host_root = tmp_path / "host-leases"
+
+    class HostWorkspaces(LocalMxcWorkspaces):
+        @contextmanager
+        def temporary(self, near, purpose):
+            with super().temporary(near, purpose) as work:
+                leases.append((purpose, work))
+                yield work
+
+    storage = HostWorkspaces(host_root)
 
     class Anonymous:
         def open(self, url, *, timeout):
@@ -221,7 +246,8 @@ def test_first_download_and_native_bootstrap_do_not_forward_host_credentials(tmp
             "TMPDIR",
             "MXC_HYPERLIGHT_HOME",
         }
-        assert Path(cwd).is_relative_to(stage) and Path(env["HOME"]) == Path(cwd)
+        assert Path(cwd).parent == host_root and Path(env["HOME"]) == Path(cwd)
+        assert stage.parent.parent == host_root
         assert stdin == stdout == stderr == subprocess.DEVNULL
         assert timeout > 0 and check
         snapshot = stage / "agent/snapshot"
@@ -233,14 +259,16 @@ def test_first_download_and_native_bootstrap_do_not_forward_host_credentials(tmp
     monkeypatch.setattr(subprocess, "run", initialize)
 
     async def verify():
-        first = await MxcSandboxBackend.prepare(root=tmp_path)
+        first = await MxcSandboxBackend.prepare(workspaces=storage, root=tmp_path / "state")
         await first.aclose()
-        again = await MxcSandboxBackend.prepare(root=tmp_path)
+        again = await MxcSandboxBackend.prepare(workspaces=storage, root=tmp_path / "state")
         await again.aclose()
         assert not list(tmp_path.rglob("*.zip"))
         assert not list(tmp_path.rglob("*.cpio"))
         assert fetched == [f"{_setup.RELEASE}/mxc-{platform_id}.zip"]
         assert len(seeded) == 1
+        assert [purpose for purpose, _ in leases] == ["installation", "bootstrap"]
+        assert not list(host_root.iterdir())
 
     asyncio.run(verify())
 
@@ -248,7 +276,7 @@ def test_first_download_and_native_bootstrap_do_not_forward_host_credentials(tmp
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows network paths")
 def test_windows_rejects_unc_before_filesystem_access():
     with pytest.raises(Refused, match="local volume"):
-        _setup._require_local_volume(Path(r"\\mxc.invalid\share\bundle.zip"))
+        private_root.require_local_volume(Path(r"\\mxc.invalid\share\bundle.zip"))
 
 
 def test_cancelled_install_waits_for_failure_cleanup(tmp_path, prepared_assets, monkeypatch):
@@ -262,7 +290,9 @@ def test_cancelled_install_waits_for_failure_cleanup(tmp_path, prepared_assets, 
     monkeypatch.setattr(_setup, "_bootstrap", interrupt)
 
     async def verify():
-        task = asyncio.create_task(MxcSandboxBackend.prepare(root=tmp_path))
+        task = asyncio.create_task(
+            MxcSandboxBackend.prepare(workspaces=LocalMxcWorkspaces(), root=tmp_path)
+        )
         try:
             assert await asyncio.to_thread(entered.wait, 10)
             task.cancel()
@@ -275,3 +305,39 @@ def test_cancelled_install_waits_for_failure_cleanup(tmp_path, prepared_assets, 
         assert sorted(path.name for path in tmp_path.iterdir()) == ["setup.lock"]
 
     asyncio.run(verify())
+
+
+@pytest.mark.parametrize("invalid", ["missing", "occupied", "relative"])
+def test_backend_validates_provider_lease_before_writing(tmp_path, prepared_assets, invalid):
+    work = tmp_path / "lease"
+    if invalid == "occupied":
+        work.mkdir(mode=0o700)
+        (work / "keep").write_text("host data")
+
+    class HostWorkspaces(LocalMxcWorkspaces):
+        @contextmanager
+        def temporary(self, near, purpose):
+            yield Path("relative") if invalid == "relative" else work
+
+    root = tmp_path / "state"
+    with pytest.raises(Refused, match="workspace lease"):
+        asyncio.run(MxcSandboxBackend.prepare(root=root, workspaces=HostWorkspaces()))
+    assert not prepared_assets
+    assert not (root / "fresh").exists()
+    if invalid == "occupied":
+        assert (work / "keep").read_text() == "host data"
+
+
+def test_failed_install_returns_host_lease(tmp_path, monkeypatch):
+    platform_id = "windows-x86_64" if sys.platform == "win32" else "linux-x86_64"
+    monkeypatch.setattr(_setup, "_platform", lambda: platform_id)
+    host_root = tmp_path / "leases"
+    bundle = tmp_path / "invalid.zip"
+    bundle.write_bytes(b"bad")
+    with pytest.raises(Refused, match="checksum"):
+        asyncio.run(
+            MxcSandboxBackend.prepare(
+                root=tmp_path / "state", workspaces=LocalMxcWorkspaces(host_root), bundle=bundle
+            )
+        )
+    assert not list(host_root.iterdir())

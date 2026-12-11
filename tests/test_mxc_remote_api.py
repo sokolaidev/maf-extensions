@@ -595,9 +595,9 @@ def test_coordinator_startup_timeout_terminates_child(tmp_path, certificates, mo
     assert children[0].returncode is not None
 
 
-def client(certs, address, name="a", hostname="localhost"):
+def client(certs, address, name="a", hostname="localhost", **options):
     context = api.client_context(certs / f"{name}.pem", certs / f"{name}.key", certs / "ca.pem")
-    return api.Client(address, context, hostname)
+    return api.Client(address, context, hostname, **options)
 
 
 def test_profile_mismatch_leaves_session_available_to_compatible_host(tmp_path, certificates):
@@ -1205,15 +1205,18 @@ def test_stream_rejects_revocation_during_upload(tmp_path, certificates):
 
 
 def test_stream_download_limits_and_existing_destination(tmp_path, certificates):
+    from maf_sandbox_mxc import LocalMxcWorkspaces
+
+    leases = tmp_path / "host-temporary"
     with running(tmp_path / "runner", certificates) as (_, address):
-        a = client(certificates, address)
+        a = client(certificates, address, workspaces=LocalMxcWorkspaces(leases))
         owner = tls_start(a)
         a.call("publish", "session", **publication(owner))
         destination = tmp_path / "restored"
         with pytest.raises(api.Refused, match="byte limit"):
             a.restore("session", owner, destination, checkpoint_bytes=1)
         assert not destination.exists()
-        assert not list(tmp_path.glob("mxc-transfer-*"))
+        assert leases.is_dir() and not list(leases.iterdir())
         destination.mkdir()
         (destination / "preserve").write_bytes(b"keep")
         with pytest.raises(api.Refused, match="already exists"):

@@ -13,17 +13,22 @@ Durable MXC Python sessions, bounded helper transports and mutual-TLS coordinati
 - `files` and `streams` provide bounded transport for the separately qualified custom-kernel profiles.
 - `host_call` supervises the pinned native helper with bounded output. The legacy single-owner CLI and crash probes remain in repository tooling.
 
-The adapter depends on `maf-sandbox`; the underlying journal and transports use the Python standard library. Installing the Python wheel leaves the host runtime untouched. The first call to `prepare()` provisions the local runtime. Hosts can also supply explicit asset identities. Existing stores retain their original helper/profile bindings; packaging does not migrate checkpoints or change wire/store formats.
+The adapter depends on `maf-sandbox`; the underlying journal and transports use the Python standard library. Installing the Python wheel leaves the host runtime untouched. The first `prepare` call with host storage provisions the local runtime. Hosts can also supply explicit asset identities. Existing stores retain their original helper/profile bindings; packaging does not migrate checkpoints or change wire/store formats.
 
 ## Prepare a local backend
 
 On x86-64 Linux, the service account needs read/write access to `/dev/kvm`. On x64 Windows, enable Windows Hypervisor Platform. Use a private local filesystem with room for the archive, expanded rootfs, startup and checkpoint data. Use the same service account and root across restarts. A container running the host component also needs the hypervisor device and a persistent private volume to recover after container replacement.
 
 ```python
-from maf_sandbox import SandboxRouter
-from maf_sandbox_mxc import MxcSandboxBackend
+from pathlib import Path
 
-backend = await MxcSandboxBackend.prepare()
+from maf_sandbox import SandboxRouter
+from maf_sandbox_mxc import LocalMxcWorkspaces, MxcSandboxBackend
+
+# Paths come from the host application’s configuration.
+state = Path(host_config.mxc_state_directory)
+workspaces = LocalMxcWorkspaces(Path(host_config.mxc_temporary_directory))
+backend = await MxcSandboxBackend.prepare(root=state, workspaces=workspaces)
 try:
     router = SandboxRouter([backend])
     # Pass the router to the application's sandbox tools.
@@ -31,9 +36,9 @@ finally:
     await backend.aclose()
 ```
 
-The default root is `~/.maf-sandbox-mxc`. The backend selects the platform bundle, verifies the archive, helper and initrd, builds a pristine startup snapshot locally, and creates the SQLite journal before returning. Both fresh and persistent execution use SQLite for ownership, accounting and retry identities. No database server is required. Fresh mode starts guest Python from the baseline. For recoverable Python state, use `prepare(persistent=True)` with `SandboxRouter([backend], min_cleanup=Cleanup.RECLAIM)`. The modes have separate installation directories. A second owner is refused. Reopening verifies the assets and existing store without downloading or initializing again. Missing, corrupt or incompatible state needs explicit operator recovery.
+The host supplies an absolute durable root and an implementation of the `MxcWorkspaces` port. The backend selects the platform bundle, verifies the archive, helper and initrd, builds a pristine startup snapshot locally, and creates the SQLite journal before returning. Both fresh and persistent execution use SQLite for ownership, accounting and retry identities. No database server is required. Fresh mode starts guest Python from the baseline. For recoverable Python state, pass `persistent=True` to `prepare` with `SandboxRouter([backend], min_cleanup=Cleanup.RECLAIM)`. The modes have separate installation directories. A second owner is refused. Reopening verifies the assets and existing store without downloading or initializing again. Missing, corrupt or incompatible state needs explicit operator recovery.
 
-For offline setup pass `bundle=Path("/path/to/mxc-linux-x86_64.zip")` or the Windows equivalent. Both paths enforce the same pins. Use `root=Path(...)` for a service-owned location. The installation belongs to one host and one security principal. Remote coordination remains an explicit configuration. A hard interruption during initial preparation can leave a private `.setup-*` directory. After stopping setup processes, operators can remove that staging directory. Retained journals live in `fresh/journal` and `persistent/journal`.
+For offline setup pass `bundle=Path("/path/to/mxc-linux-x86_64.zip")` or the Windows equivalent. Both paths enforce the same pins. The host supplies the same dependencies for online and offline setup. The installation belongs to one host and one security principal. Remote coordination remains an explicit configuration. The provider leases private empty directories for installation, the bootstrap process home, and coordinator transfer staging. Installation and transfer staging must share a filesystem with their publication destination so a rename is atomic. The provider owns lease cleanup on success, failure and cancellation, and its host can collect abandoned leases after process loss. For native calls the provider reserves the journal-recorded `journal/scratch/<token>` address and releases its audited contents after the helper exits. This stable address lets a new process verify ownership and resume interrupted cleanup. A time-based temporary-directory sweep must exclude these reservations. Retained journals live in `fresh/journal` and `persistent/journal`.
 
 ### Sandbox protocol and data exposure
 
@@ -42,7 +47,7 @@ For offline setup pass `bundle=Path("/path/to/mxc-linux-x86_64.zip")` or the Win
 | Admission | The factory returns the existing `MxcSandboxBackend`. Its microVM, exclusive call admission, closed egress, program channel and bounded file declarations apply through the router. Requests for a shell, host tools, an arbitrary image or outbound guest networking are refused. |
 | Supply chain | First online setup makes an anonymous host HTTPS request to a fixed GitHub Release and permits redirects to specific GitHub asset hosts. GitHub sees the host IP and requested platform. Offline setup and cache reuse work without that request. The package pins the archive, executable with embedded kernel, and upstream initrd. These checks trust the wheel distributor, release build and native code. |
 | Host/guest boundary | The native bootstrap handles trusted runtime inputs only. It starts with a private temporary home, a restricted environment and no inherited application output streams. Distributed bundles contain only the helper and pristine rootfs. Guest programs, session checkpoints and SQLite data stay out of distribution artifacts. |
-| Storage and leakage | Checkpoints can contain Python variables, secrets and file contents. Retained results can contain stdout, stderr and collected files, including unremoved input files. Treat the entire root, scratch space, backups, logs of application results and any delivered artifacts as sensitive. SQLite and the checkpoint files use filesystem access controls and have no application-layer encryption. Use encrypted local storage where required. |
+| Storage and leakage | Checkpoints can contain Python variables, secrets and file contents. Retained results can contain stdout, stderr and collected files, including unremoved input files. The injected provider runs with the host’s filesystem privileges and can read these bytes. Treat its workspace root, the durable root, backups, application logs and delivered artifacts as sensitive. SQLite and the checkpoint files use filesystem access controls and have no application-layer encryption. Use encrypted local storage where required. |
 | Tenant and lifecycle boundaries | Use separate host accounts and private roots for mutually untrusted applications. Protect ancestor directories from replacement. A privileged administrator or code running as the same account can read or change the store. `aclose()` releases ownership. Disposal and scope purge follow the existing replay/retention policy. Intentional destruction requires stopping owners and removing retained roots and backups. |
 
 The default quotas are 32 GiB per session and 64 GiB per journal, with a 32 MiB retained result envelope. These are admission ceilings. Free disk space, host security, backup retention and recovery from machine loss remain deployment responsibilities.
