@@ -12,9 +12,7 @@ from typing import Any
 from _evidence import INVALID, TOOL, require
 from _provider import conversation_messages
 
-INITIAL_PROMPT = (
-    f"Use the Bicep validation tool to validate main.bicep. Pass the files entry with path main.bicep and content equal to this exact JSON string: {json.dumps(INVALID)}. Do not add a newline, whitespace, code fences or any other bytes. Do not repair or change the source on this turn. Report the compiler result."
-)
+INITIAL_PROMPT = f"Use the Bicep validation tool to validate main.bicep. Pass the files entry with path main.bicep and content equal to this exact JSON string: {json.dumps(INVALID)}. Do not add a newline, whitespace, code fences or any other bytes. Do not repair or change the source on this turn. Report the compiler result."
 RETRY_POLICY = (
     " If the Bicep validation tool fails without a compiler result, retry it once in this"
     " same turn with exactly the same arguments. If the retry fails, report the failure"

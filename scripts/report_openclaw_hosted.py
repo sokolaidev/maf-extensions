@@ -124,8 +124,11 @@ def observations(
             }
             if initial_retry_policy:
                 check = recovery.get("policy_check", {})
+                if not isinstance(check, dict):
+                    check = {}
                 public["recovery"]["policy_check"] = {
-                    key: check.get(key) for key in ("content_format", "turn", "prompt_sha256", "time_ns")
+                    key: check.get(key)
+                    for key in ("content_format", "turn", "prompt_sha256", "time_ns")
                 }
             if operator_resume:
                 check = recovery.get("resume_check", {})
@@ -216,7 +219,8 @@ def recovery_accepted(recovery: Any, *, initial_retry_policy: bool = False) -> b
             or policy.get("content_format")
             not in {"text", "text-block", "timestamped-text", "timestamped-text-block"}
             or policy.get("turn") != turns[0]
-            or policy.get("prompt_sha256") != "2754918c4213f03d550bc6bf4273ff3ad16f639ba48bb343bf7c35c2d1e45700"
+            or policy.get("prompt_sha256")
+            != "2754918c4213f03d550bc6bf4273ff3ad16f639ba48bb343bf7c35c2d1e45700"
             or type(policy.get("time_ns")) is not int
             or not 0 < policy["time_ns"] < stamps[0]
         ):
@@ -279,6 +283,7 @@ def operator_resume_accepted(recovery: Any) -> bool:
     hashes = [*calls, *turns, *sessions, events[1].get("message_sha256")]
     return (
         recovery.get("profile") == "pre-admission-operator-resume-v1"
+        and recovery.get("policy_check") is None
         and check.get("content_format")
         in {"text", "text-block", "timestamped-text", "timestamped-text-block"}
         and check.get("turn_matches") is True
@@ -326,7 +331,7 @@ def collect(
         mode,
         worker_restart=worker_restart,
         operator_resume=operator_resume,
-        initial_retry_policy=initial_retry_policy
+        initial_retry_policy=initial_retry_policy,
     )
     public["report_sha256"] = digest(report_path)
     try:

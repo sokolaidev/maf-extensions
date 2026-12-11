@@ -416,7 +416,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     operator_resume = getattr(args, "operator_resume", False)
     initial_retry_policy = getattr(args, "initial_retry_policy", False)
     require(not (operator_resume and initial_retry_policy), "Recovery profiles conflict")
-    worker_restart = getattr(args, "worker_restart", False) or operator_resume or initial_retry_policy
+    worker_restart = (
+        getattr(args, "worker_restart", False) or operator_resume or initial_retry_policy
+    )
     require(
         not worker_restart or (args.mode == "model" and sys.platform == "linux"),
         "Worker restart requires real-model mode on native Linux",
