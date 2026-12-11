@@ -34,6 +34,8 @@ For contributors, [adding a sample](../CONTRIBUTING.md#adding-a-sample) covers d
 
 Sample [24_openclaw_bicep](24_openclaw_bicep/) downloads and verifies the qualified published worker, installs an isolated OpenClaw Gateway, and checks invalid Bicep and its repair through Docker. Its deterministic smoke needs no model account; real-model mode is optional. It reuses the [experimental qualification harness](experimental/openclaw_bicep_e2e/) from the checkout, which retains the explicit-wheel interface for development.
 
+The [local MXC CodeAct sample](experimental/local_mxc_codeact/) asks a local LLM to write Python, executes the generated pandas program in an MXC microVM on Linux/KVM or Windows/WHP, and checks its stdout.
+
 The [experimental Hyperlight AKS CodeAct sample](experimental/hyperlight_aks_codeact/) runs a complete application inside a supervised AKS pod, with deterministic smoke mode, optional model inference, and a host launcher for confirmed cleanup and recovery.
 
 ## How these are meant to be read

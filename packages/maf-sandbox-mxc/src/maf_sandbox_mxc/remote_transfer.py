@@ -20,6 +20,7 @@ from .host_store import (  # pyright: ignore[reportPrivateUsage]
 )
 from .private_root import check_file
 from .shared_store import PATH_BYTES
+from .workspaces import LocalMxcWorkspaces, MxcWorkspaces
 
 MAX_DEPTH = 16
 MAX_ENTRIES = MAX_FILES * MAX_DEPTH
@@ -159,11 +160,8 @@ def receive(root: Path, entries: list[dict[str, Any]], read: Callable[[int], byt
             raise Refused("checkpoint digest differs")
 
 
-def clear(root: Path) -> None:
+def clear(root: Path, workspaces: MxcWorkspaces = LocalMxcWorkspaces()) -> None:
     """Remove only a fully validated bounded staging tree."""
     files, directories = tree(root, MAX_CHECKPOINT, MAX_FILES, staging=True)
-    for path in files:
-        path.unlink()
-    for path in sorted(directories, key=lambda p: len(p.parts), reverse=True):
-        path.rmdir()
-    root.rmdir()
+    ordered = [root, *sorted(directories, key=lambda path: len(path.parts))]
+    workspaces.release(root, files=files, directories=ordered)

@@ -4,7 +4,7 @@
 
 > **Experimental.** The API may change without notice. Importing the package emits `MafSandboxMxcExperimentalWarning`.
 
-Durable MXC Python sessions, bounded helper transports and mutual-TLS coordination. This package is unreleased and experimental. `MxcSandboxBackend` supplies a closed-network native Python program channel with bounded input and output files. The initial adapter/CodeAct workloads passed independently on Linux/KVM and Windows/WHP in [run 44001109808](https://github.com/sokolaidev/maf-extensions/actions/runs/44001109808); this records the initial retained file profile. Review changes to recovery and program errors require a new native run; MXC 1.1 console qualification and production acceptance remain separate.
+Durable MXC Python sessions, bounded helper transports and mutual-TLS coordination. `MxcSandboxBackend` supplies a closed-network native Python program channel with bounded input and output files. The initial adapter/CodeAct workloads passed independently on Linux/KVM and Windows/WHP in [run 44001109808](https://github.com/sokolaidev/maf-extensions/actions/runs/44001109808); this records the initial retained file profile. Review changes to recovery and program errors require a new native run; MXC 1.1 console qualification and production acceptance remain separate.
 
 ## Runtime surfaces
 
@@ -13,9 +13,54 @@ Durable MXC Python sessions, bounded helper transports and mutual-TLS coordinati
 - `files` and `streams` provide bounded transport for the separately qualified custom-kernel profiles.
 - `host_call` supervises the pinned native helper with bounded output. The legacy single-owner CLI and crash probes remain in repository tooling.
 
-The adapter depends on `maf-sandbox`; the underlying journal and transports use the Python standard library. Native helper binaries, kernels and rootfs images are provisioned separately, with exact identities supplied by the host. Installation does not download, compile or launch them. Existing stores retain their original helper/profile bindings; packaging does not migrate checkpoints or change wire/store formats.
+The adapter depends on `maf-sandbox`; the underlying journal and transports use the Python standard library. Installing the Python wheel leaves the host runtime untouched. The first `prepare` call with host storage provisions the local runtime. Hosts can also supply explicit asset identities. Existing stores retain their original helper/profile bindings; packaging does not migrate checkpoints or change wire/store formats.
 
-## Native adapter
+## Prepare a local backend
+
+The [local CodeAct sample](https://github.com/sokolaidev/maf-extensions/tree/3a3ebf1860bef1f100c574ee39d833811248e8ca/samples/experimental/local_mxc_codeact) asks an LLM to generate a pandas program, runs it on this backend and verifies its stdout. It includes first-run instructions for Linux and Windows.
+
+On x86-64 Linux, the service account needs read/write access to `/dev/kvm`. On x64 Windows, enable Windows Hypervisor Platform. Use a private local filesystem with room for the archive, expanded rootfs, startup and checkpoint data. Use the same service account and root across restarts. A container running the host component also needs the hypervisor device and a persistent private volume to recover after container replacement.
+
+```python
+from pathlib import Path
+
+from maf_sandbox import SandboxRouter
+from maf_sandbox_mxc import LocalMxcWorkspaces, MxcSandboxBackend
+
+# Paths come from the host application’s configuration.
+state = Path(host_config.mxc_state_directory)
+workspaces = LocalMxcWorkspaces(Path(host_config.mxc_temporary_directory))
+backend = await MxcSandboxBackend.prepare(root=state, workspaces=workspaces)
+try:
+    router = SandboxRouter([backend])
+    # Pass the router to the application's sandbox tools.
+finally:
+    await backend.aclose()
+```
+
+The host supplies an absolute durable root and an implementation of the `MxcWorkspaces` port. The backend selects the platform bundle, verifies the archive, helper and initrd, builds a pristine startup snapshot locally, and creates the SQLite journal before returning. Both fresh and persistent execution use SQLite for ownership, accounting and retry identities. No database server is required. Fresh mode starts guest Python from the baseline. For recoverable Python state, pass `persistent=True` to `prepare` with `SandboxRouter([backend], min_cleanup=Cleanup.RECLAIM)`. The modes have separate installation directories. A second owner is refused. Reopening verifies the assets and existing store without downloading or initializing again. Missing, corrupt or incompatible state needs explicit operator recovery.
+
+For offline setup pass `bundle=Path("/path/to/mxc-linux-x86_64.zip")` or the Windows equivalent. Both paths enforce the same pins. The host supplies the same dependencies for online and offline setup. The installation belongs to one host and one security principal. Remote coordination remains an explicit configuration. The provider leases private empty directories for installation, the bootstrap process home, and coordinator transfer staging. Installation and transfer staging must share a filesystem with their publication destination so a rename is atomic. The provider owns lease cleanup on success, failure and cancellation, and its host can collect abandoned leases after process loss. For native calls the provider reserves the journal-recorded `journal/scratch/<token>` address and releases its audited contents after the helper exits. This stable address lets a new process verify ownership and resume interrupted cleanup. A time-based temporary-directory sweep must exclude these reservations. Retained journals live in `fresh/journal` and `persistent/journal`.
+
+### Sandbox protocol and data exposure
+
+| Boundary | Behavior |
+| --- | --- |
+| Admission | The factory returns the existing `MxcSandboxBackend`. Its microVM, exclusive call admission, closed egress, program channel and bounded file declarations apply through the router. Requests for a shell, host tools, an arbitrary image or outbound guest networking are refused. |
+| Supply chain | First online setup makes an anonymous host HTTPS request to a fixed GitHub Release and permits redirects to specific GitHub asset hosts. GitHub sees the host IP and requested platform. Offline setup and cache reuse work without that request. The package pins the archive, executable with embedded kernel, and upstream initrd. These checks trust the wheel distributor, release build and native code. |
+| Host/guest boundary | The native bootstrap handles trusted runtime inputs only. It starts with a private temporary home, a restricted environment and no inherited application output streams. Distributed bundles contain only the helper and pristine rootfs. Guest programs, session checkpoints and SQLite data stay out of distribution artifacts. |
+| Storage and leakage | Checkpoints can contain Python variables, secrets and file contents. Retained results can contain stdout, stderr and collected files, including unremoved input files. The injected provider runs with the host’s filesystem privileges and can read these bytes. Treat its workspace root, the durable root, backups, application logs and delivered artifacts as sensitive. SQLite and the checkpoint files use filesystem access controls and have no application-layer encryption. Use encrypted local storage where required. |
+| Tenant and lifecycle boundaries | Use separate host accounts and private roots for mutually untrusted applications. Protect ancestor directories from replacement. A privileged administrator or code running as the same account can read or change the store. `aclose()` releases ownership. Disposal and scope purge follow the existing replay/retention policy. Intentional destruction requires stopping owners and removing retained roots and backups. |
+
+The default quotas are 32 GiB per session and 64 GiB per journal, with a 32 MiB retained result envelope. These are admission ceilings. Free disk space, host security, backup retention and recovery from machine loss remain deployment responsibilities.
+
+### Native bundle qualification and distribution
+
+Run **Build MXC native setup bundles** to build both platform archives from the pinned file-profile recipe. It uses the qualified upstream source, bounded-file kernel and verified rootfs. The exact candidates pinned here came from [build 48676789379](https://github.com/sokolaidev/maf-extensions/actions/runs/48676789379). Use the same workflow with the build run ID to test the installed wheel and both candidate archives on KVM and WHP. It verifies checksums through the consumer factory. Independently rebuilt executables or ZIP metadata may have different digests.
+
+For online distribution, release maintainers promote the **exact tested archives** as `mxc-linux-x86_64.zip` and `mxc-windows-x86_64.zip` under the `mxc-runtime-files-v1` release after reviewing provenance and third-party redistribution notices. A build artifact is available only for its GitHub Actions retention period. The public download path is usable once those assets are published. Future profile upgrades require new pins, a versioned release and a separate compatibility decision for existing journals.
+
+## Explicit native configuration
 
 Construct `MxcSandboxConfig` with the host-owned helper, startup directory, private journal root, a runtime profile name, expected helper SHA-256, `startup_identity(startup)`, `Limits` and `ScratchLimits`. Pin identities from qualification evidence rather than accepting assets from an untrusted request. Keep the configured assets immutable while the backend is open. Call `await backend.initialize()` once for a new root; subsequent backend instances reopen that journal on acquisition and refuse a missing or mismatched store. `await backend.aclose()` releases ownership while retaining checkpoints and completed results. Disposal retires the selected session and collects checkpoint payloads while preserving retained results and permanent retry identities. Key disposal and scope purge retry retired epochs that still own native resources, including epochs not acquired by this process. Acquisition visits a bounded batch of retired epochs for checkpoint collection and due result expiry; execution also maintains the active session.
 
