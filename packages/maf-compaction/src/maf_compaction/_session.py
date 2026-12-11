@@ -384,7 +384,7 @@ class SessionCompactionRegistry:
             return await strategy(messages)
         if state is None or state.bound is None:
             with strategy._timed_stored_pass():  # pyright: ignore[reportPrivateUsage]
-                return await strategy(messages)
+                return await strategy.stored_call(messages)
         changed, carried = await strategy.compact_stored(messages, bound=state.bound)
         if carried:
             turn = None if self.stored_view_covers_run else self._handed.get(session_id)
@@ -803,8 +803,11 @@ class SessionCompactionProvider(CompactionProvider):
 
 
 class _RecordMergeRunMiddleware(AgentMiddleware):
-    def __init__(self, registry: SessionCompactionRegistry) -> None:
+    def __init__(
+        self, registry: SessionCompactionRegistry, *, defer_stored_chain: bool = False
+    ) -> None:
         self.registry = registry
+        self.defer_stored_chain = defer_stored_chain
 
     async def process(
         self, context: AgentContext, call_next: Callable[[], Awaitable[None]]
@@ -817,6 +820,7 @@ class _RecordMergeRunMiddleware(AgentMiddleware):
             raise RuntimeError("Overlapping agent runs for one compaction session are unsupported.")
         retained = self.registry._retained  # pyright: ignore[reportPrivateUsage]
         work = retained.pop(session.session_id, None) or _RecordMergeWork()
+        work.defer_stored_chain = self.defer_stored_chain
         entry = session, work
         workers[session.session_id] = entry
         close_lock = asyncio.Lock()
@@ -1089,15 +1093,30 @@ class _RecordMergeChatMiddleware(ChatMiddleware):
             await observed(context.result)
 
 
-def make_session_record_merge_middleware(registry: SessionCompactionRegistry) -> MiddlewareBundle:
+def make_session_record_merge_middleware(
+    registry: SessionCompactionRegistry, *, defer_stored_chain: bool = False
+) -> MiddlewareBundle:
     """Prepare record writes and merges during tools and retain late answers on the cached session.
 
     Install on the agent alongside session compaction and recall middleware. The bundle
     requires explicit sessions and must not be installed on a chat client alone.
+
+    Keyword Args:
+        defer_stored_chain: Leave the summarizer work of an over-budget stored-history pass to
+            a worker that outlives the run, so the run ends without waiting for it. That pass
+            then asks nothing, sheds nothing and may leave the stored list over the budget; the
+            next pass that sends applies the worker's answers, waiting for it if it is still
+            running, and enforces the budget. The worker starts no request after
+            ``chain_seconds``, record writes included, and each request has its timeout.
+            Requires a host that runs a pass before every model call. Off by default, where
+            the stored pass fits the budget itself.
     """
 
     return MiddlewareBundle(
-        [_RecordMergeRunMiddleware(registry), _RecordMergeChatMiddleware(registry)]
+        [
+            _RecordMergeRunMiddleware(registry, defer_stored_chain=defer_stored_chain),
+            _RecordMergeChatMiddleware(registry),
+        ]
     )
 
 

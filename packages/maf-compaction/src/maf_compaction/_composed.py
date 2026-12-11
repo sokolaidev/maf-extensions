@@ -527,16 +527,24 @@ class _RetainedRequestExpired(_RunFinished):
 
 
 class _BackgroundRequests:
-    """Arm each outstanding request's timeout when its run finishes."""
+    """Arm each outstanding request's timeout when its run finishes.
 
-    def __init__(self, timeout_seconds: float | None) -> None:
+    ``admits_after_run`` keeps admission open past the run, for the worker a stored pass handed
+    its chain to: the chain deadline bounds what it starts, and each request it starts after
+    the run is timed from its start.
+    """
+
+    def __init__(self, timeout_seconds: float | None, *, admits_after_run: bool = False) -> None:
         self.closed = False
+        self.admits_after_run = admits_after_run
+        self._finished = False
         self._seconds = timeout_seconds
         self._deadlines: dict[asyncio.Timeout, float] = {}
 
     def finish_run(self) -> None:
-        if not self.closed:
-            self.closed = True
+        if not self._finished:
+            self._finished = True
+            self.closed = not self.admits_after_run
             for timeout, deadline in self._deadlines.items():
                 timeout.reschedule(deadline)
 
@@ -544,10 +552,11 @@ class _BackgroundRequests:
     async def request(self, *, fallback_seconds: float) -> AsyncGenerator[None]:
         if self.closed:
             raise _RunFinished
-        timeout = asyncio.timeout(None)
-        self._deadlines[timeout] = asyncio.get_running_loop().time() + (
+        deadline = asyncio.get_running_loop().time() + (
             fallback_seconds if self._seconds is None else self._seconds
         )
+        timeout = asyncio.timeout_at(deadline if self._finished else None)
+        self._deadlines[timeout] = deadline
         try:
             async with timeout:
                 yield
@@ -991,6 +1000,10 @@ class _RecordMergeWork:
         self.strategy: ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy | None = None
         self.expected_state: dict[str, Any] | None = None
         self.defer_merges = False
+        #: Leave an over-budget stored pass's summarizer work to a worker that outlives the run.
+        self.defer_stored_chain = False
+        # The running worker was handed a stored pass's chain; the next pass waits for it.
+        self._stored = False
         self._history: list[Message] | None = None
         self._budget = 0
         self._generation = 0
@@ -1054,6 +1067,7 @@ class _RecordMergeWork:
         self._history = None
         self._ready.clear()
         self.defer_merges = False
+        self._stored = False
 
     async def close(self) -> None:
         self.cancel()
@@ -1063,7 +1077,7 @@ class _RecordMergeWork:
             await asyncio.gather(*self._tasks, return_exceptions=True)
 
     def retain(self) -> bool:
-        """Detach this run's answers and close admission for its worker."""
+        """Detach this run's answers; a worker a stored pass did not start admits no more."""
         self._history = None
         if self.strategy is None or (self._task is None and not self._ready):
             return False
@@ -1086,6 +1100,25 @@ class _RecordMergeWork:
         self.defer_merges = True
         if self._task is not None:
             self._history = None
+            return
+        await self._start_worker(response)
+
+    def takes_stored_chain(self) -> bool:
+        """Whether a stored pass may leave its chain to a worker started when it returns."""
+        return self.defer_stored_chain and self._task is None
+
+    async def start_stored(self) -> None:
+        """Start the worker a stored pass handed its chain to, on the list that pass left."""
+        if self._history is None or self.strategy is None or self._task is not None:
+            return
+        self.defer_merges = True
+        await self._start_worker([], stored=True)
+        self._stored = self._task is not None
+        if not self._stored:
+            self.defer_merges = False
+
+    async def _start_worker(self, response: list[Message], *, stored: bool = False) -> None:
+        if self._history is None or self.strategy is None:
             return
         generation = self._generation
         history, self._history = self._history, None
@@ -1162,6 +1195,7 @@ class _RecordMergeWork:
             budget,
             partial(self._in_run_context, ready),
             lambda: generation == self._generation,
+            admits_after_run=stored,
         )
         worker._background_records = records  # pyright: ignore[reportPrivateUsage]
         self._worker = worker
@@ -1199,6 +1233,16 @@ class _RecordMergeWork:
         strategy = self.strategy
         if strategy is None:
             return False
+        if self._stored and self._task is not None and not self._task.done():
+            # The stored pass left its list over the budget for these answers, so a pass that
+            # sends waits for them as that pass would have. The worker's own deadlines bound it.
+            waited = monotonic()
+            await asyncio.wait({self._task})
+            logger.info(
+                "Compaction waited %.3f seconds for the record work the previous run's stored "
+                "pass handed over.",
+                monotonic() - waited,
+            )
         prepared, self._ready = self._ready, []
         changed = await strategy._apply_record_answers(  # pyright: ignore[reportPrivateUsage]
             messages, prepared
@@ -1219,8 +1263,11 @@ class _RecordMergeWork:
                 if self._ready:
                     tail, self._ready = self._ready, []
                     changed = await strategy._apply_record_answers(messages, tail) or changed  # pyright: ignore[reportPrivateUsage]
-                if worker._background_requests and worker._background_requests.closed:  # pyright: ignore[reportPrivateUsage]
+                if self._stored or (
+                    worker._background_requests and worker._background_requests.closed  # pyright: ignore[reportPrivateUsage]
+                ):
                     self.defer_merges = False
+                self._stored = False
                 changed = (
                     await strategy._apply_completed_merge_sweep(  # pyright: ignore[reportPrivateUsage]
                         messages, worker, captured_guarded=self._worker_captured_guarded
@@ -2303,6 +2350,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # ``_carryover``. Process-local, and never part of ``session_state``.
         self._carried: CarriedView | None = None
         self._pass_handed: Handed | None = None
+        # Set while compact_stored runs, and when that pass left its chain to a worker.
+        self._stored_pass = False
+        self._stored_chain_handed = False
         self._pass_seconds: PassSeconds | None = None
         self._saved_view: dict[str, Any] | None = None
         self._saved_view_source = PASS_MODE_SAVED
@@ -2339,6 +2389,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             None,
         ],
         current: Callable[[], bool],
+        *,
+        admits_after_run: bool = False,
     ) -> ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         worker = _worker_copy(
             self,
@@ -2384,7 +2436,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             )
         )
         worker._record_work_current = current
-        worker._background_requests = _BackgroundRequests(self.user_turns.summary_timeout_seconds)
+        worker._background_requests = _BackgroundRequests(
+            self.user_turns.summary_timeout_seconds, admits_after_run=admits_after_run
+        )
         return worker
 
     def _stage(self, stage: PassStage) -> AbstractContextManager[None]:
@@ -2470,7 +2524,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     ) -> None:
         self._completed_merge_sweep = None
         token = self._chain_deadline.set(None)
+        # A tool round's worker stops admitting when its run ends, so its writes need no chain
+        # deadline. One that admits after the run has only this to end what it starts.
+        requests = self._background_requests
+        outlives_run = requests is not None and requests.admits_after_run
         try:
+            if outlives_run and self.chain_seconds is not None:
+                self._chain_deadline.set(monotonic() + self.chain_seconds)
             if write_history is not None:
                 with _yielding_when(
                     over_budget=await off_loop(included_token_count, write_history) > self._budget,
@@ -2481,7 +2541,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                             BackgroundRecords.capture, write_history
                         )
                         messages = self._background_records.messages
-            if self.chain_seconds is not None:
+            if not outlives_run and self.chain_seconds is not None:
                 self._chain_deadline.set(monotonic() + self.chain_seconds)
             await off_loop(self._annotate_messages, messages)
             start = _ChainStart.take(messages) if await off_loop(self._over, messages) else None
@@ -3677,6 +3737,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         An item a host rewrote in place on a call of the run, noted with
         :func:`~._handed_form.handed_form`, is recorded in the form it was first handed, as the
         per-call passes record it and the next turn matches it.
+
+        With the record-merge bundle's ``defer_stored_chain``, a list over the budget is left
+        over it: the chain's summarizer work goes to a worker started as this pass returns, and
+        nothing is shed or refused here. The next pass that sends applies the answers and holds
+        the list to the budget.
         """
         with self._timed_stored_pass():
             with self._stage(PassStage.HANDED):
@@ -3687,7 +3752,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     bound = await off_loop(self.view_decisions_digest)
             self._pass_handed = handed
             try:
-                changed = await self(messages)
+                changed = await self.stored_call(messages)
             finally:
                 self._pass_handed = None
             with self._stage(PassStage.DECISIONS):
@@ -3698,6 +3763,25 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 self._carried = await off_loop(CarriedView, handed, messages)
             self._saved_view = None
             return changed, True
+
+    async def stored_call(self, messages: list[Message]) -> bool:
+        """Call the strategy on stored history, which nothing is sent from.
+
+        With the record-merge bundle's ``defer_stored_chain``, a list over the budget is left
+        over it and its chain goes to a worker started as this returns; see
+        :meth:`compact_stored`.
+        """
+        self._stored_pass = True
+        self._stored_chain_handed = False
+        try:
+            changed = await self(messages)
+        finally:
+            self._stored_pass = False
+        if self._stored_chain_handed:
+            self._stored_chain_handed = False
+            if self._background is not None:
+                await self._background.start_stored()
+        return changed
 
     def view_decisions_digest(self) -> str:
         """A digest of the decisions a persisted view written now is bound to, settings aside."""
@@ -4166,6 +4250,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         messages,
                         later_edits=changed or replay.changed or compacted or chained,
                         across_reasoning=across_reasoning,
+                        enforce=not (self._stored_pass and self._stored_chain_handed),
                     )
                 )
         finally:
@@ -4265,11 +4350,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         return replay, prompt_tokens, holding
 
     def _fit_resource_notices(
-        self, messages: list[Message], *, later_edits: bool, across_reasoning: bool
+        self,
+        messages: list[Message],
+        *,
+        later_edits: bool,
+        across_reasoning: bool,
+        enforce: bool = True,
     ) -> bool:
         stage = self._superseded
         if stage is None or not self._resources_latched or not stage.has_repeated_result_decisions:
-            return self._enforce_budget(messages)
+            return self._enforce_budget(messages, enforce=enforce)
         handed = self._pass_handed
         changed = False
         while True:
@@ -4283,13 +4373,19 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     handed.edited()
                 changed = changed or repaired
             # Shedding can remove a notice's target. A repaired notice must still fit.
-            if not self._enforce_budget(messages):
+            if not self._enforce_budget(messages, enforce=enforce):
                 return changed
             changed = later_edits = True
 
-    def _enforce_budget(self, messages: list[Message]) -> bool:
-        """Shed unrecorded groups as a last resort, or refuse an oversized prompt."""
+    def _enforce_budget(self, messages: list[Message], *, enforce: bool = True) -> bool:
+        """Shed unrecorded groups as a last resort, or refuse an oversized prompt.
+
+        Without ``enforce`` the list is left at its size: a stored pass that handed its chain
+        to a worker sends nothing, and the next pass that sends enforces the budget.
+        """
         changed = coalesce_shed_notes(messages)
+        if not enforce:
+            return changed
         if self._over(messages) and self.overflow_policy == "shed":
             included = [message for message in messages if not _is_excluded(message)]
             start = _ChainStart.take(messages)
@@ -4476,6 +4572,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._merge_event("under_budget")
             return changed
         start = _ChainStart.take(messages)
+        background = self._background
+        if self._stored_pass and background is not None and background.takes_stored_chain():
+            # Nothing is sent from this list, so nothing has to fit now: the worker asks the
+            # summarizer after the run, and the next pass that sends applies the answers and
+            # runs the chain on what is still over.
+            self._stored_chain_handed = True
+            self._merge_event("stored_deferred", prompt_tokens=start.tokens, budget=self._budget)
+            return changed
         self._merge_event("chain_started", prompt_tokens=start.tokens, budget=self._budget)
         # A run's later calls carry its loop's reasoning after every record; under "shed" the
         # shed below edits that prefix anyway, so the record steps are not barred from it here.
