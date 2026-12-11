@@ -132,7 +132,7 @@ def mock_download_client(monkeypatch, handler):
         assert options["trust_env"] is False
         return client_type(**options, transport=httpx.MockTransport(handler))
 
-    monkeypatch.setattr(_setup.httpx, "AsyncClient", anonymous_client)
+    monkeypatch.setattr(httpx, "AsyncClient", anonymous_client)
 
 
 @pytest.mark.parametrize(
@@ -263,6 +263,7 @@ def test_first_download_and_native_bootstrap_do_not_forward_host_credentials(tmp
 
     storage = HostWorkspaces(host_root)
 
+    redirect = f"{_setup.RELEASE}/redirect"
     asset = "https://release-assets.githubusercontent.com/pinned.zip"
 
     def serve(request):
@@ -270,7 +271,11 @@ def test_first_download_and_native_bootstrap_do_not_forward_host_credentials(tmp
         assert not {"authorization", "cookie", "proxy-authorization"}.intersection(request.headers)
         assert request.headers["accept-encoding"] == "identity"
         if len(fetched) == 1:
-            return httpx.Response(302, headers={"Location": asset, "Set-Cookie": "session=canary"})
+            return httpx.Response(
+                302, headers={"Location": redirect, "Set-Cookie": "session=canary"}
+            )
+        if len(fetched) == 2:
+            return httpx.Response(302, headers={"Location": asset})
         return httpx.Response(200, stream=httpx.ByteStream(content.getvalue()))
 
     def initialize(args, *, cwd, env, stdin, stdout, stderr, timeout, check):
@@ -308,7 +313,7 @@ def test_first_download_and_native_bootstrap_do_not_forward_host_credentials(tmp
         await again.aclose()
         assert not list(tmp_path.rglob("*.zip"))
         assert not list(tmp_path.rglob("*.cpio"))
-        assert fetched == [f"{_setup.RELEASE}/mxc-{platform_id}.zip", asset]
+        assert fetched == [f"{_setup.RELEASE}/mxc-{platform_id}.zip", redirect, asset]
         assert len(seeded) == 1
         assert [purpose for purpose, _ in leases] == ["installation", "bootstrap"]
         assert not list(host_root.iterdir())
