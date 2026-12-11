@@ -185,9 +185,10 @@ def test_anonymous_verification_uses_the_consumer_urls_and_pins(candidate, monke
 
 
 def test_workflow_requires_both_native_platforms_before_promotion():
-    workflow = yaml.load((ROOT / runtime.WORKFLOW).read_text("utf-8"), Loader=yaml.BaseLoader)
-    assert set(workflow["on"]) == {"workflow_dispatch"}
-    assert workflow["on"]["workflow_dispatch"]["inputs"]["promote"]["default"] == "false"
+    workflow = yaml.safe_load((ROOT / runtime.WORKFLOW).read_text("utf-8"))
+    triggers = workflow.get("on", workflow.get(True))
+    assert set(triggers) == {"workflow_dispatch"}
+    assert triggers["workflow_dispatch"]["inputs"]["promote"]["default"] is False
     jobs = workflow["jobs"]
     assert jobs["native"]["needs"] == "select"
     platforms = {row["platform"] for row in jobs["native"]["strategy"]["matrix"]["include"]}
