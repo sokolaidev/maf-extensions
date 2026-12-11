@@ -194,6 +194,16 @@ def test_a_mapping_argument_edit_counts_in_the_units_of_what_follows() -> None:
     assert messages[0].contents[0].arguments == call
 
 
+def test_the_arguments_an_edit_keeps_count_as_following() -> None:
+    """Dropping the content moves the long field kept beside it, which is then read again."""
+    call = {"file_name": "a.txt", "content": "c" * 400, "overwrite": True, "note": "n" * 5_000}
+    messages = [*_exchange("w1", WRITE, dict(call), "File 'a.txt' written."), *_write("w2")]
+    strategy = _strategy(max_reread_ratio=RATIO)
+
+    assert not strategy.apply(messages)
+    assert messages[0].contents[0].arguments == call
+
+
 def test_edits_are_judged_by_what_follows_them_whatever_order_they_are_planned_in() -> None:
     earlier_large, later_small = (1_000, 500), (900, 30)
 

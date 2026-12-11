@@ -749,15 +749,19 @@ class SupersededResourceCompactionStrategy:
     ) -> frozenset[int]:
         """The planned edits ``max_reread_ratio`` holds this pass, by their place in ``planned``.
 
-        An edit's cost is everything sent after its item: the rest of its own message, then
-        the included messages after it.
+        An edit's cost is everything sent from its item on: what the edit leaves of the item
+        (the stand-in, or the arguments kept, which a removed field moves), the rest of its
+        own message, then the included messages after it.
         """
         ratio = self.max_reread_ratio
         if ratio is None or not planned:
             return frozenset()
         after = _chars_after(messages)
-        following = [after[position] + _chars_behind(owner) for position, owner, _, _ in planned]
         savings = [self._reclaimable(owner, by) for _, owner, by, _ in planned]
+        following = [
+            _content_chars(owner.content) - saving + _chars_behind(owner) + after[position]
+            for (position, owner, _, _), saving in zip(planned, savings, strict=True)
+        ]
         reach = _paying_reach(list(zip(following, savings, strict=True)), ratio)
         return frozenset(index for index, chars in enumerate(following) if chars > reach)
 
