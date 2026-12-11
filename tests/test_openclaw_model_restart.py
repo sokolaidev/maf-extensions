@@ -1008,8 +1008,7 @@ def test_policy_runtime_line_uses_known_session_and_host_facts(
         f"\n\nRuntime: agent=main | session=agent:main:openai-user:{SESSION}"
         " | model=sample/sample | default_model=sample/sample"
         " | channel=webchat | channel_capabilities=markdowndetails"
-        " | host=fixture-host | os=Linux 6.0 (x64) | node=v26.8.1"
-        + shell_field
+        " | host=fixture-host | os=Linux 6.0 (x64) | node=v26.8.1" + shell_field
     )
 
 
