@@ -2069,11 +2069,15 @@ name = "maf-sandbox-mxc"
 version = "0.3.0"
 source = { editable = "packages/maf-sandbox-mxc" }
 dependencies = [
+    { name = "httpx" },
     { name = "maf-sandbox" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "maf-sandbox", editable = "packages/maf-sandbox" }]
+requires-dist = [
+    { name = "httpx", specifier = ">=0.28.1,<1" },
+    { name = "maf-sandbox", editable = "packages/maf-sandbox" },
+]
 
 [[package]]
 name = "maf-sandbox-otel"

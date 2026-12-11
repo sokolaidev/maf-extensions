@@ -2,20 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import ctypes
 import os
 import platform
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 import zipfile
 from dataclasses import replace
-from http.client import HTTPMessage
 from pathlib import Path
 from typing import IO
 from urllib.parse import urlsplit
+
+import httpx
 
 from . import private_root
 from ._config import MxcSandboxConfig, startup_identity
@@ -69,26 +69,42 @@ def _platform() -> str:
     raise Refused("MXC requires Linux/KVM or Windows/WHP")
 
 
-class _ReleaseRedirect(urllib.request.HTTPRedirectHandler):
-    """Keep anonymous release downloads on GitHub's HTTPS asset hosts."""
-
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: IO[bytes],
-        code: int,
-        msg: str,
-        headers: HTTPMessage,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        url = urlsplit(newurl)
-        if url.scheme != "https" or url.netloc not in {
-            "github.com",
-            "release-assets.githubusercontent.com",
-            "objects.githubusercontent.com",
-        }:
-            raise Refused("unexpected MXC runtime redirect")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+async def _download(url: str, dest: Path, deadline: float) -> None:
+    remaining = MAX_ARCHIVE
+    try:
+        # The outer timeout also interrupts a pending header or body read between chunks.
+        async with (
+            asyncio.timeout(deadline - time.monotonic()),
+            httpx.AsyncClient(
+                trust_env=False, timeout=30, headers={"Accept-Encoding": "identity"}
+            ) as client,
+        ):
+            for _ in range(11):  # Initial GET plus at most ten redirects.
+                target = urlsplit(url)
+                if target.scheme != "https" or target.netloc not in {
+                    "github.com",
+                    "release-assets.githubusercontent.com",
+                    "objects.githubusercontent.com",
+                }:
+                    raise Refused("unexpected MXC runtime redirect")
+                async with client.stream("GET", url) as response:
+                    if response.next_request is not None:
+                        url = str(response.next_request.url)
+                        client.cookies.clear()
+                        continue
+                    response.raise_for_status()
+                    with dest.open("xb") as out:
+                        async for chunk in response.aiter_raw():
+                            remaining -= len(chunk)
+                            if remaining < 0 or time.monotonic() >= deadline:
+                                raise Refused("MXC asset exceeds setup limits")
+                            out.write(chunk)
+                    return
+            raise Refused("too many MXC runtime redirects")
+    except TimeoutError:
+        raise Refused("MXC runtime download exceeded the setup deadline") from None
+    except (httpx.HTTPError, httpx.InvalidURL):
+        raise Refused("MXC runtime download failed; supply the pinned offline bundle") from None
 
 
 def _copy(source: IO[bytes], dest: Path, limit: int, deadline: float) -> None:
@@ -107,13 +123,7 @@ def _bootstrap(
     archive = stage / "download.zip"
     deadline = time.monotonic() + 600
     if bundle is None:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _ReleaseRedirect())
-        url = f"{RELEASE}/mxc-{platform_id}.zip"
-        try:
-            with opener.open(url, timeout=30) as response:
-                _copy(response, archive, MAX_ARCHIVE, deadline)
-        except urllib.error.URLError:
-            raise Refused("MXC runtime download failed; supply the pinned offline bundle") from None
+        asyncio.run(_download(f"{RELEASE}/mxc-{platform_id}.zip", archive, deadline))
     else:
         private_root.require_local_volume(bundle)
         if sys.platform == "win32":

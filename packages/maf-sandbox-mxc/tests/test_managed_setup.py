@@ -8,13 +8,12 @@ import io
 import subprocess
 import sys
 import threading
-import urllib.request
+import time
 import zipfile
 from contextlib import contextmanager
-from http.client import HTTPMessage
 from pathlib import Path
-from urllib.request import Request
 
+import httpx
 import pytest
 from maf_sandbox import Egress, SandboxRouter, SandboxSpec
 
@@ -126,6 +125,16 @@ def test_setup_refuses_redirected_installation(tmp_path, prepared_assets):
     assert not list(destination.iterdir())
 
 
+def mock_download_client(monkeypatch, handler):
+    client_type = httpx.AsyncClient
+
+    def anonymous_client(**options):
+        assert options["trust_env"] is False
+        return client_type(**options, transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(_setup.httpx, "AsyncClient", anonymous_client)
+
+
 @pytest.mark.parametrize(
     "target",
     [
@@ -136,12 +145,47 @@ def test_setup_refuses_redirected_installation(tmp_path, prepared_assets):
         "file:///etc/hosts",
     ],
 )
-def test_download_rejects_unexpected_redirect(target):
-    request = Request(f"{_setup.RELEASE}/mxc-linux-x86_64.zip")
+def test_download_rejects_unexpected_redirect(tmp_path, monkeypatch, target):
+    requested = []
+
+    def redirect(request):
+        requested.append(str(request.url))
+        return httpx.Response(302, headers={"Location": target})
+
+    mock_download_client(monkeypatch, redirect)
     with pytest.raises(Refused, match="unexpected MXC runtime redirect"):
-        _setup._ReleaseRedirect().redirect_request(
-            request, io.BytesIO(), 302, "", HTTPMessage(), target
-        )
+        asyncio.run(_setup._download(_setup.RELEASE, tmp_path / "asset", time.monotonic() + 10))
+    assert requested == [_setup.RELEASE]
+
+
+@pytest.mark.parametrize("stall", ["headers", "body"])
+def test_download_deadline_interrupts_pending_io(tmp_path, monkeypatch, stall):
+    entered = []
+
+    class PartialBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"partial"
+            entered.append("body")
+            await asyncio.Event().wait()
+
+    async def serve(request):
+        if stall == "headers":
+            entered.append("headers")
+            await asyncio.Event().wait()
+        return httpx.Response(200, stream=PartialBody())
+
+    mock_download_client(monkeypatch, serve)
+
+    async def verify():
+        dest = tmp_path / "asset"
+        with pytest.raises(Refused, match="deadline"):
+            download = _setup._download(_setup.RELEASE, dest, time.monotonic() + 0.3)
+            await asyncio.wait_for(download, 5)
+        assert entered == [stall]
+        if stall == "body":
+            assert dest.read_bytes() == b"partial"
+
+    asyncio.run(verify())
 
 
 def test_archive_inventory_prevents_path_escape(tmp_path, monkeypatch):
@@ -219,16 +263,15 @@ def test_first_download_and_native_bootstrap_do_not_forward_host_credentials(tmp
 
     storage = HostWorkspaces(host_root)
 
-    class Anonymous:
-        def open(self, url, *, timeout):
-            fetched.append(url)
-            assert timeout > 0
-            return io.BytesIO(content.getvalue())
+    asset = "https://release-assets.githubusercontent.com/pinned.zip"
 
-    def opener(proxy, redirect):
-        assert proxy.proxies == {}
-        assert isinstance(redirect, _setup._ReleaseRedirect)
-        return Anonymous()
+    def serve(request):
+        fetched.append(str(request.url))
+        assert not {"authorization", "cookie", "proxy-authorization"}.intersection(request.headers)
+        assert request.headers["accept-encoding"] == "identity"
+        if len(fetched) == 1:
+            return httpx.Response(302, headers={"Location": asset, "Set-Cookie": "session=canary"})
+        return httpx.Response(200, stream=httpx.ByteStream(content.getvalue()))
 
     def initialize(args, *, cwd, env, stdin, stdout, stderr, timeout, check):
         stage = Path(env["MXC_HYPERLIGHT_HOME"])
@@ -255,7 +298,7 @@ def test_first_download_and_native_bootstrap_do_not_forward_host_credentials(tmp
         (snapshot / "index").write_bytes(b"baseline")
         seeded.append(stage)
 
-    monkeypatch.setattr(urllib.request, "build_opener", opener)
+    mock_download_client(monkeypatch, serve)
     monkeypatch.setattr(subprocess, "run", initialize)
 
     async def verify():
@@ -265,7 +308,7 @@ def test_first_download_and_native_bootstrap_do_not_forward_host_credentials(tmp
         await again.aclose()
         assert not list(tmp_path.rglob("*.zip"))
         assert not list(tmp_path.rglob("*.cpio"))
-        assert fetched == [f"{_setup.RELEASE}/mxc-{platform_id}.zip"]
+        assert fetched == [f"{_setup.RELEASE}/mxc-{platform_id}.zip", asset]
         assert len(seeded) == 1
         assert [purpose for purpose, _ in leases] == ["installation", "bootstrap"]
         assert not list(host_root.iterdir())

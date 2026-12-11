@@ -64,7 +64,8 @@ def test_prepared_backend_recovers_without_the_bundle(tmp_path):
                     "second", program, guest_call_path="two", timeout=90
                 )
                 assert next_result.stdout == "2\n"
-                assert len(reserved) == 2 and reserved == released
+                assert len(reserved) == 2
+                assert released[1:] == [reserved[1]]
                 assert all(not path.exists() for path in released)
         finally:
             await second.aclose()

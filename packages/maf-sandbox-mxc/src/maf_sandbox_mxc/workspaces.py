@@ -20,15 +20,15 @@ class MxcWorkspaces(Protocol):
 
     def temporary(self, near: Path, purpose: Purpose) -> AbstractContextManager[Path]:
         """Lease an existing, empty private directory; clean it up on context exit."""
-        ...
+        raise NotImplementedError
 
     def reserve(self, path: Path) -> None:
         """Create a new private workspace at the journal's exclusive recovery address."""
-        ...
+        raise NotImplementedError
 
     def release(self, path: Path, *, files: Sequence[Path], directories: Sequence[Path]) -> None:
         """Remove the audited inventory, including the reserved directory, after helper exit."""
-        ...
+        raise NotImplementedError
 
 
 @dataclass(frozen=True)
