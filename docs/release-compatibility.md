@@ -27,6 +27,8 @@ A scheduled drift failure starts that work; it does not justify widening on its 
 
 Compaction attributes derived request summaries and recall prompts as context, keeping them out of new-input history. `CompactionMiddlewareProvider` installs recall and request observers after per-service-call history loading. A rejected recall reuses that loaded request and only the accepted response is persisted. Hosts must migrate agent-level recall middleware to this provider; see the [wiring examples](../packages/maf-compaction/README.md). The finalized snapshot and security validation remain enabled. Context attribution is not a trust label, and no automatic message labeler is installed.
 
+A background record survey can resume its persisted view when the next turn starts with the same messages in the same order. The harness to-do provider inserts its current list before each new user message. When that moves the list within the saved prefix, compaction rebuilds the view from the history supplied for this turn.
+
 The rebased adoption prepares sandbox 0.56 and compaction 0.32. Sandbox 0.55.2 and compaction 0.31.0 require MAF 1.25. All nineteen sandbox dependents therefore declare `maf-sandbox>=0.56.0,<0.57`, and Cachebench declares `maf-compaction>=0.32.0,<0.33`. Publish sandbox before its dependents, Bicep 0.29 and Docker 0.32 before MCP, and compaction before Cachebench. Move sample floors after their dependencies publish.
 
 ### Local qualification on 2026-11-21
