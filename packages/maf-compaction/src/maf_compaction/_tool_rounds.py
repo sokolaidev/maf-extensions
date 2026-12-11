@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any, cast
 
 from agent_framework import Content, Message, TokenizerProtocol
@@ -34,6 +35,53 @@ from ._toolsummary import (
     active_record_groups,
     find_record_index,
 )
+
+
+class SettledDecline(StrEnum):
+    """Why a carried pass could not reuse the settled prefix the pass before it left."""
+
+    #: The pass before did not settle: it ran over budget, failed, or was not a carried pass.
+    UNSETTLED = "the pass before did not settle its rounds"
+    #: The pass before rebuilt the list rather than continuing a view.
+    REBUILT = "the pass before rebuilt the list"
+    #: A stored-history pass took the settled rounds since the pass before.
+    STORED_PASS = "a stored-history pass ran since the pass before"
+    #: The view was restored from the store, so no pass in this process settled it.
+    RESTORED = "the view was restored, not carried"
+    #: The pass before edited the list, so its output was not yet a settled history.
+    CHANGED = "the pass before changed the list"
+    #: The pass before counted a different size than the list it left holds.
+    COUNT_DRIFT = "the pass before measured a different size than it left"
+    #: The pass before left a list other than the one this call took up.
+    VIEW_LENGTH = "the pass before left a list of another length"
+    #: The last round of the pass before, or a round added since, is not one plain tool call.
+    NOT_ONE_CALL = "a round is not one plain tool call and its result"
+    #: A record stands in the last round of the pass before.
+    RECORD_AT_TAIL = "a record stands in the last round"
+    #: The last round is not a group of its own, or the kept head is not yet full.
+    GROUPING = "the last round is not its own group or the kept head is not full"
+    #: One message object is listed twice, or a shed member is not in the list.
+    SHARED_MESSAGES = "a message object is listed twice or a shed member is missing"
+    #: A round reuses an id an earlier message holds.
+    REUSED_ID = "a round reuses an earlier id"
+    #: The list holds content other than text, reasoning, calls and results.
+    CONTENT = "the list holds content other than text, reasoning, calls and results"
+    #: The record journal, shed sets, decisions or settings moved since the pass before.
+    POLICY = "the decisions or settings moved"
+    #: The list is not the one the pass before left plus whole rounds.
+    NOT_APPENDED = "the list is not the last one plus whole rounds"
+    #: Messages share property or annotation objects.
+    SHARED_PROPERTIES = "messages share property objects"
+    #: A message the pass before left changed since.
+    PREFIX_CHANGED = "an earlier message changed"
+    #: A message the pass before left counts differently now.
+    COUNT_CHANGED = "an earlier message's count changed"
+    #: The list is now over the budget.
+    OVER_BUDGET = "the list is over the budget"
+    #: The list crossed the record trigger since the pass before.
+    TRIGGER = "the list crossed the record trigger"
+    #: The round the pass before ended on was shed.
+    SHED = "the last round was shed"
 
 
 def _freeze(value: Any) -> Any:
@@ -172,12 +220,12 @@ class SettledTools:
         triggered: bool,
         head: int,
         shed_sources: list[tuple[str, list[Message]]],
-    ) -> SettledTools | None:
+    ) -> SettledTools | SettledDecline:
         if len(messages) < 2 or not _ordinary_call_id(messages[-2], messages[-1]):
-            return None
+            return SettledDecline.NOT_ONE_CALL
         anchor = find_record_index(messages)
         if anchor is not None and anchor >= len(messages) - 2:
-            return None
+            return SettledDecline.RECORD_AT_TAIL
         groups = group_messages(messages)
         start = len(messages) - 2
         if (
@@ -187,13 +235,13 @@ class SettledTools:
             )
             < head
         ):
-            return None
+            return SettledDecline.GROUPING
         ids: set[str] = set()
         positions = {id(m): i for i, m in enumerate(messages)}
         if len(positions) != len(messages) or any(
             id(m) not in positions for _, members in shed_sources for m in members
         ):
-            return None
+            return SettledDecline.SHARED_MESSAGES
         for index, message in enumerate(messages):
             if index == start:
                 boundary = messages[start:]
@@ -204,7 +252,7 @@ class SettledTools:
                     for name in (part.call_id, part.id)
                     if name
                 ):
-                    return None
+                    return SettledDecline.REUSED_ID
             if message.message_id:
                 ids.add(message.message_id)
             for part in message.contents:
@@ -214,7 +262,7 @@ class SettledTools:
                     "function_call",
                     "function_result",
                 } or any(item.type != "text" or item.items for item in part.items or []):
-                    return None
+                    return SettledDecline.CONTENT
                 ids.update(value for value in (part.call_id, part.id) if value)
         return cls(
             states=[
@@ -245,40 +293,42 @@ class SettledTools:
         trigger: int,
         shed_ids: set[str],
         shed_groups: set[str],
-    ) -> int | None:
-        """Measure an independent continuation, or defer to the full pass."""
+    ) -> int | SettledDecline:
+        """Measure an independent continuation, or say why it defers to the full pass."""
         start = len(self.states)
-        if policy != self.policy or len(messages) < start or (len(messages) - start) % 2:
-            return None
+        if policy != self.policy:
+            return SettledDecline.POLICY
+        if len(messages) < start or (len(messages) - start) % 2:
+            return SettledDecline.NOT_APPENDED
         annotate_message_groups(messages)
         # Counting or excluding a tail member must leave the prefix's annotations intact.
         if len({id(m.additional_properties) for m in messages}) != len(messages) or len(
             {id(m.additional_properties[GROUP_ANNOTATION_KEY]) for m in messages}
         ) != len(messages):
-            return None
+            return SettledDecline.SHARED_PROPERTIES
         seen = set[str]()
         for index in range(start, len(messages), 2):
             call, result = messages[index : index + 2]
             identity = _ordinary_call_id(call, result)
             if not identity:
-                return None
+                return SettledDecline.NOT_ONE_CALL
             ids = {identity, call.message_id, result.message_id}
             ids.update(part.id for part in call.contents if part.id)
             names = {value for value in ids if value}
             if not self.ids.isdisjoint(names) or not seen.isdisjoint(names):
-                return None
+                return SettledDecline.REUSED_ID
             seen.update(names)
         count_from = start - 2
         for i, (state, count) in enumerate(self.states):
             if state != _state(messages[i], check_attribution=i < start - 2):
-                return None
+                return SettledDecline.PREFIX_CHANGED
             if i < count_from and _token_count(messages[i]) != count:
                 count_from = i
         annotate_token_counts(messages[count_from:], tokenizer=tokenizer)
         if any(
             _token_count(messages[i]) != self.states[i][1] for i in range(count_from, start - 2)
         ):
-            return None
+            return SettledDecline.COUNT_CHANGED
         boundary = messages[start - 2 :]
         tail = messages[start:]
         if any(m.message_id is None for m in tail):
@@ -288,13 +338,14 @@ class SettledTools:
                 reserved_ids=[m.message_id for m in messages[:start] if m.message_id],
             )
         tokens = self.prefix_tokens + included_token_count(boundary)
-        if (
-            tokens > budget
-            or self.triggered != (tokens > trigger)
-            or any(m.message_id in shed_ids for m in boundary)
-            or (shed_groups and any(key in shed_groups for key, _ in unique_shed_groups(boundary)))
+        if tokens > budget:
+            return SettledDecline.OVER_BUDGET
+        if self.triggered != (tokens > trigger):
+            return SettledDecline.TRIGGER
+        if any(m.message_id in shed_ids for m in boundary) or (
+            shed_groups and any(key in shed_groups for key, _ in unique_shed_groups(boundary))
         ):
-            return None
+            return SettledDecline.SHED
         return tokens
 
     def shed_sources(self, messages: list[Message]) -> list[tuple[str, list[Message]]]:

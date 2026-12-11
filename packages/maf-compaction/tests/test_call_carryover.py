@@ -534,6 +534,31 @@ def _half_excluded(messages: list[Message]) -> list[str]:
     return [call for call in calls.keys() & results.keys() if calls[call] != results[call]]
 
 
+async def test_each_carried_pass_says_why_it_did_not_reuse_its_settled_rounds(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    strategy, _, _, handed = await _applied(9, 4)
+    host = _Rebuilding(handed)
+    notes: list[str] = []
+    for call in range(1, 6):
+        if call == 4:
+            strategy.tool_results.keep_head_groups += 1
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+            await _compact(strategy, host.hand())
+        (line,) = [r.getMessage() for r in caplog.records if "Compaction pass:" in r.getMessage()]
+        notes.append(line.partition("incremental")[2].partition("; seconds:")[0])
+        host.answered(call)
+
+    assert notes == [
+        "",
+        "; settled rounds not reused: the pass before rebuilt the list",
+        "; settled rounds reused",
+        "; settled rounds not reused: the decisions or settings moved (keep_head_groups)",
+        "; settled rounds reused",
+    ]
+
+
 @pytest.mark.parametrize(("shape", "share"), _SHAPES)
 async def test_a_resumed_pass_writes_on_no_stored_message(
     shape: tuple[int, int, int], share: float

@@ -192,7 +192,7 @@ from ._superseded import (
     ResourceTool,
     SupersededResourceCompactionStrategy,
 )
-from ._tool_rounds import SettledTools
+from ._tool_rounds import SettledDecline, SettledTools
 from ._toolsummary import (
     CONSOLIDATE_EXCLUDE_REASON,
     PRESERVE_REASON_UNCOVERED,
@@ -307,6 +307,25 @@ VIEW_INPUT_DECISIONS: Final[str] = "decisions"
 #: The decision entries whose own entries are fingerprinted one by one: their keys are names
 #: this package chose, never a host's ids, so a refused view can name them.
 _NAMED_DECISION_ENTRIES: Final[frozenset[str]] = frozenset({"decisions"})
+#: What each entry of the composed strategy's round policy holds, in order, so a pass that
+#: cannot reuse its settled rounds names what moved.
+_ROUND_POLICY_NAMES: Final[tuple[str, ...]] = (
+    "record_journal",
+    "kept_records",
+    "reshaped_records",
+    "shed_ids",
+    "shed_groups",
+    "written_records",
+    "record_decisions",
+    "user_decisions",
+    "tokenizer",
+    "coverage_share",
+    "keep_head_groups",
+    "record_target_tokens",
+    "keep_head_user_turns",
+    "keep_tail_user_turns",
+    "summary_mode",
+)
 
 
 def log_view_release(
@@ -2363,6 +2382,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._merge_event_lock = threading.Lock()
         self._pass_mode = PASS_MODE_UNDECIDED
         self._pass_outcome = PASS_MODE_UNDECIDED
+        self._settled_note = ""
         self._rebuild_reason: str | None = None
         self._require_all_sources = False
         self._pass_continued = False
@@ -2551,11 +2571,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         else:
             timed = "" if seconds is None else f"; seconds: {seconds.summary()}"
             logger.info(
-                "%s: mode=%s; merge events: %s. %s%s",
+                "%s: mode=%s; merge events: %s. %s%s%s",
                 prefix,
                 mode,
                 events,
                 self._pass_outcome,
+                self._settled_note,
                 timed,
             )
 
@@ -3910,6 +3931,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """
         self._pass_mode = PASS_MODE_UNDECIDED
         self._pass_outcome = PASS_MODE_UNDECIDED
+        self._settled_note = ""
         self._pass_continued = False
         self._pass_resumed_saved = False
         results, arguments = self.resource_results_shortened, self.resource_arguments_shortened
@@ -3978,6 +4000,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._settled = False
         token = self._request_budget.set(budget)
         steady = carried.settled_tools if resumed is not None and carried is not None else None
+        declined = carried.settled_decline if carried is not None else SettledDecline.RESTORED
+        settled: SettledTools | SettledDecline | None = None
         self._pass_handed = handed
         try:
             if (
@@ -3988,10 +4012,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 and self.tool_results.tokenizer is self.tokenizer
                 and structural_counter(self.tokenizer) is None
             ):
-                changed, steady = await self._continued(messages, steady)
+                changed, settled = await self._continued(messages, steady, declined)
             else:
                 changed = await self(messages)
-                steady = None
+                settled = SettledDecline.REBUILT if resumed is None else None
         except CompactionBudgetExceeded:
             # The closing budget check refuses a list every phase has already worked on.
             if self._settled:
@@ -4011,8 +4035,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if changed or resumed is not None:
             carried = await self._carry(handed, messages, previous=carried, resumed=resumed)
             self._carried = carried
-            if len(carried.view) == len(messages):
-                carried.settled_tools = steady
+            if not isinstance(settled, SettledTools):
+                if settled is not None:
+                    carried.settled_decline = settled
+            elif len(carried.view) == len(messages):
+                carried.settled_tools = settled
+            else:
+                carried.settled_decline = SettledDecline.VIEW_LENGTH
         return changed or (resumed is not None and resumed.changed)
 
     async def _carry(
@@ -4071,10 +4100,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         )
 
     async def _continued(
-        self, messages: list[Message], steady: SettledTools | None
-    ) -> tuple[bool, SettledTools | None]:
-        """Reuse a settled prefix only across complete, independent tool exchanges."""
-        tokens = None
+        self, messages: list[Message], steady: SettledTools | None, declined: SettledDecline
+    ) -> tuple[bool, SettledTools | SettledDecline | None]:
+        """Reuse a settled prefix only across complete, independent tool exchanges.
+
+        ``declined`` is why the pass before left no settled prefix. Returns whether the pass
+        changed the list, and the settled prefix it leaves or why it leaves none.
+        """
+        tokens: int | SettledDecline = declined
         if steady is not None:
             with self._stage(PassStage.PREPARE):
                 tokens = await off_loop(
@@ -4087,13 +4120,29 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     shed_ids=self._shed_ids,
                     shed_groups=self._shed_groups,
                 )
-        if tokens is None:
+        if isinstance(tokens, SettledDecline):
+            moved = (
+                ""
+                if steady is None or tokens is not SettledDecline.POLICY
+                else " ({})".format(
+                    ", ".join(
+                        name
+                        for name, before, now in zip(
+                            _ROUND_POLICY_NAMES, steady.policy, self._round_policy(), strict=True
+                        )
+                        if before != now
+                    )
+                )
+            )
             steady = None
+            self._settled_note = f"; settled rounds not reused: {tokens}{moved}"
+        else:
+            self._settled_note = "; settled rounds reused"
         changed, sources, entry_tokens = await self._compact_annotated(
-            messages, steady=steady, tokens=tokens or 0
+            messages, steady=steady, tokens=0 if isinstance(tokens, SettledDecline) else tokens
         )
         if changed:
-            return True, None
+            return True, SettledDecline.CHANGED
         if steady is None:
             with self._stage(PassStage.CARRY):
                 return False, await off_loop(self._settled_tools, messages, sources, entry_tokens)
@@ -4102,9 +4151,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
 
     def _settled_tools(
         self, messages: list[Message], sources: list[tuple[str, list[Message]]], tokens: int
-    ) -> SettledTools | None:
+    ) -> SettledTools | SettledDecline:
         if included_token_count(messages) != tokens:
-            return None
+            return SettledDecline.COUNT_DRIFT
         return SettledTools.capture(
             messages,
             tokens=tokens,
@@ -4191,6 +4240,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 and self._stock_phases()
             ):
                 stored = copy(self._carried)
+            if self._carried.settled_tools is not None:
+                self._carried.settled_decline = SettledDecline.STORED_PASS
             self._carried.settled_tools = None
             # A separate stored-history pass can advance the decisions after the last model call.
             if self._carried.decisions_before_storage is None:
