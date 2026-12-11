@@ -191,8 +191,12 @@ def test_workflow_requires_both_native_platforms_before_promotion():
     assert triggers["workflow_dispatch"]["inputs"]["promote"]["default"] is False
     jobs = workflow["jobs"]
     assert jobs["native"]["needs"] == "select"
-    platforms = {row["platform"] for row in jobs["native"]["strategy"]["matrix"]["include"]}
-    assert platforms == _setup.PINS.keys()
+    matrix = jobs["native"]["strategy"]["matrix"]
+    assert set(matrix["platform"]) == _setup.PINS.keys()
+    assert set(matrix["check"]) == {"installed-wheel", "model-sample"}
+    assert {row["platform"] for row in matrix["include"]} == set(matrix["platform"])
+    conditions = {step["if"] for step in jobs["native"]["steps"] if "if" in step}
+    assert {"matrix.check == 'installed-wheel'", "matrix.check == 'model-sample'"} <= conditions
     promote = jobs["promote"]
     assert set(promote["needs"]) == {"select", "native"}
     assert "refs/heads/main" in promote["if"]
