@@ -2143,8 +2143,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         resource_max_reread_ratio: That stage's ``max_reread_ratio``: under the sending
             budget, a new resource edit that would leave more characters after it than this
             many per character reclaimed is held, since a provider's prompt cache reads
-            nothing after an edit. A pass that begins over its sending budget makes held
-            edits whatever the limit. Off by default.
+            nothing after an edit. A pass over its sending budget, measured with the edits
+            already accepted put back, makes held edits whatever the limit. Off by default.
 
     Raises:
         ValueError: If the two phases measure against different ceilings or with different
@@ -4452,20 +4452,30 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         yielding = entry_tokens > self._budget and self.overflow_policy == "shed"
         # Its edits follow the handing, and are told from a host's by the list as handed.
         handed = self._pass_handed
+        before_edit = None if handed is None else handed.editing
+        # Over budget the prompt must shrink whatever the cache holds.
+        hold = entry_tokens <= self._budget
+        replayed = False
+        if not hold and stage.max_reread_ratio is not None:
+            # Stored originals can be over by no more than the edits already accepted, and
+            # then the prompt as last sent fits and the limit still applies.
+            replayed = stage.apply(
+                messages, across_reasoning=yielding, before_edit=before_edit, replay_only=True
+            )
+            hold = replayed and self._remeasured(messages) <= self._budget
         edited = stage.apply(
-            messages,
-            across_reasoning=yielding,
-            before_edit=None if handed is None else handed.editing,
-            # Over budget the prompt must shrink whatever the cache holds.
-            hold_for_cache=entry_tokens <= self._budget,
+            messages, across_reasoning=yielding, before_edit=before_edit, hold_for_cache=hold
         )
         if handed is not None:
             handed.edited()
-        if not edited:
+        if not (edited or replayed):
             return False, entry_tokens
+        return True, self._remeasured(messages)
+
+    def _remeasured(self, messages: list[Message]) -> int:
         annotate_message_groups(messages)
         annotate_token_counts(messages, tokenizer=self.tokenizer, force_retokenize=True)
-        return True, included_token_count(messages)
+        return included_token_count(messages)
 
     def _after_record_phase(
         self,

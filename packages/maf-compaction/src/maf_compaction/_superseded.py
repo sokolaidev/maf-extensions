@@ -470,12 +470,12 @@ def _content_chars(content: Content) -> int:
         return len(_result_text(content))
     if content.type == "function_call":
         arguments = content.arguments
-        return len(
-            arguments
-            if isinstance(arguments, str)
-            else json.dumps(arguments or {}, ensure_ascii=False, separators=_COMPACT)
-        )
+        return len(arguments) if isinstance(arguments, str) else _arguments_chars(arguments)
     return len(getattr(content, "text", None) or "")
+
+
+def _arguments_chars(arguments: Mapping[str, Any] | None) -> int:
+    return len(json.dumps(arguments or {}, ensure_ascii=False, separators=_COMPACT))
 
 
 def _chars_after(messages: Sequence[Message]) -> list[int]:
@@ -658,6 +658,7 @@ class SupersededResourceCompactionStrategy:
         across_reasoning: bool = False,
         before_edit: Callable[[Message], None] | None = None,
         hold_for_cache: bool = True,
+        replay_only: bool = False,
     ) -> bool:
         """Replace what later calls superseded, in place, and report whether anything changed.
 
@@ -674,6 +675,8 @@ class SupersededResourceCompactionStrategy:
         more cached prompt than the limit allows is held, and stays planned for a later pass;
         ``hold_for_cache=False`` lifts that for the pass, for a caller whose prompt must
         shrink whatever the cache holds. Repeated-result notices are not held.
+        ``replay_only`` puts the accepted resource edits back and makes nothing new, for a
+        caller that measures the prompt as last sent before it decides to lift the limit.
         """
         barrier = -1 if across_reasoning else _last_reasoning_index(messages)
         positions = {id(message): index for index, message in enumerate(messages)}
@@ -708,6 +711,8 @@ class SupersededResourceCompactionStrategy:
                 changed = (
                     self._replace(owner, recorded, before_edit, legacy_arguments=legacy) or changed
                 )
+        if replay_only:
+            return changed
         # An accepted edit is final: editing its stand-in again would record a second step that
         # replay over the originals, blocked by later reasoning, could not take.
         edited = {_occurrence_of(key) for key in self._accepted}
@@ -766,14 +771,13 @@ class SupersededResourceCompactionStrategy:
         parsed = _arguments(owner.content)
         if parsed is None:
             return 0
-        arguments, as_string = parsed
-        omitted = [name for name in owner.content_args if name in arguments]
-        if not as_string:
-            return sum(len(_value_text(arguments[name])) for name in omitted)
-        # As the edit itself measures it: the whole string re-serialized, which can grow.
-        kept = {name: value for name, value in arguments.items() if name not in omitted}
-        shorter = json.dumps(kept, ensure_ascii=False, separators=_COMPACT)
-        return max(len(cast(str, owner.content.arguments)) - len(shorter), 0) if omitted else 0
+        arguments, _ = parsed
+        kept = {name: value for name, value in arguments.items() if name not in owner.content_args}
+        if len(kept) == len(arguments):
+            return 0
+        # In the units what follows an edit is counted in. A string is measured whole, as the
+        # edit itself measures it: re-serialized, it can grow.
+        return max(_content_chars(owner.content) - _arguments_chars(kept), 0)
 
     def _apply_repeats(
         self,

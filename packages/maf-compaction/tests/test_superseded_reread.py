@@ -11,7 +11,9 @@ from agent_framework._compaction import EXCLUDED_KEY
 from test_superseded import (
     CEILING,
     READ,
+    WRITE,
     _composed,
+    _exchange,
     _minified_write,
     _on,
     _read,
@@ -178,6 +180,20 @@ def test_an_argument_edit_that_would_not_shrink_its_string_pays_for_nothing() ->
     assert messages[4].contents[0].arguments == original
 
 
+def test_a_mapping_argument_edit_counts_in_the_units_of_what_follows() -> None:
+    """Spaced, the list reads 3,000 characters; sent compact, dropping it saves about 2,000."""
+    call = {"file_name": "a.txt", "content": [0] * 1_000, "overwrite": True}
+    messages = [
+        *_exchange("w1", WRITE, dict(call), "File 'a.txt' written."),
+        _filler(2_000),
+        *_write("w2"),
+    ]
+    strategy = _strategy(max_reread_ratio=1.0)
+
+    assert not strategy.apply(messages)
+    assert messages[0].contents[0].arguments == call
+
+
 def test_edits_are_judged_by_what_follows_them_whatever_order_they_are_planned_in() -> None:
     earlier_large, later_small = (1_000, 500), (900, 30)
 
@@ -250,6 +266,37 @@ async def test_the_composition_makes_it_once_the_pass_starts_over_budget() -> No
 
     assert _stale(messages, "r1", by="w1")
     assert _size(deepcopy(messages)) <= CEILING
+
+
+def _two_files(*, second_changed: bool) -> list[Message]:
+    return [
+        Message(role="user", contents=["Edit the files."], message_id="u0"),
+        *_read("r1", body="value=" + "v" * 6_000),
+        *_write("w1"),
+        *_read("r2", "b.txt"),
+        _filler(3_000),
+        *(_write("w2", "b.txt") if second_changed else []),
+    ]
+
+
+@pytest.mark.parametrize("stored_originals", [True, False])
+async def test_originals_over_budget_only_by_accepted_edits_keep_the_limit(
+    stored_originals: bool,
+) -> None:
+    """The prompt as last sent fits, whichever list the host hands the next pass."""
+    strategy = _on(resource_max_reread_ratio=0.1)
+    first = _two_files(second_changed=False)
+    await strategy(first)
+    assert _stale(first, "r1", by="w1")
+    assert _size(deepcopy(first)) <= CEILING
+
+    compacted = [*first, *_write("w2", "b.txt")]
+    later = _two_files(second_changed=True) if stored_originals else compacted
+    assert (_size(deepcopy(later)) > CEILING) is stored_originals
+    await strategy(later)
+
+    assert _stale(later, "r1", by="w1")
+    assert _whole(later, "r2")
 
 
 def test_the_limit_changes_the_fingerprint_only_when_given() -> None:
