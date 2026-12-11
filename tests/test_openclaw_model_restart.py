@@ -995,7 +995,7 @@ def test_policy_mismatch_diagnostics_do_not_retain_raw_prompt_text() -> None:
         ("/bin/bash", {}, "bash"),
         ("/usr/bin/nologin", {"BASH_VERSION": "5"}, "bash"),
         ("", {"POWERSHELL_DISTRIBUTION_CHANNEL": "test"}, "pwsh"),
-        ("", {}, "sh"),
+        ("", {}, ""),
     ],
 )
 def test_policy_runtime_line_uses_known_session_and_host_facts(
@@ -1006,9 +1006,9 @@ def test_policy_runtime_line_uses_known_session_and_host_facts(
     shell_field = f" | shell={expected}" if expected else ""
     assert suffix == (
         f"\n\nRuntime: agent=main | session=agent:main:openai-user:{SESSION}"
-        " | model=sample/sample | default_model=sample/sample"
-        " | channel=webchat | channel_capabilities=markdowndetails"
-        " | host=fixture-host | os=Linux 6.0 (x64) | node=v26.8.1" + shell_field
+        " | host=fixture-host | os=Linux 6.0 (x64) | node=v26.8.1"
+        " | active_node=unknown | active_node_identity=unknown"
+        " | model=sample/sample | default_model=sample/sample" + shell_field
     )
 
 

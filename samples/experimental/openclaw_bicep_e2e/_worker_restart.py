@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import shutil
 import time
 from collections.abc import Callable
 from typing import Any
@@ -125,24 +124,16 @@ def runtime_suffix(session: str, facts: dict[str, str], environment: dict[str, s
             if environment.get(variable):
                 shell = name
                 break
-    if not shell:
-        shell = (
-            "sh"
-            if shutil.which("sh", path=environment.get("PATH", ""))
-            else "bash"
-            if shutil.which("bash", path=environment.get("PATH", ""))
-            else "sh"
-        )
     fields = {
         "agent": "main",
         "session": "agent:main:openai-user:" + session,
-        "model": "sample/sample",
-        "default_model": "sample/sample",
-        "channel": "webchat",
-        "channel_capabilities": "markdowndetails",
         "host": facts["host"],
         "os": facts["os"],
         "node": facts["node"],
+        "active_node": "unknown",
+        "active_node_identity": "unknown",
+        "model": "sample/sample",
+        "default_model": "sample/sample",
         "shell": shell,
     }
     return "\n\nRuntime: " + " | ".join(f"{key}={value}" for key, value in fields.items() if value)
@@ -286,6 +277,7 @@ class WorkerRestart:
                 "sh",
                 "pwsh",
                 "off",
+                "unknown",
             }
             self.policy_diagnostic = {
                 "runtime_header": suffix.startswith("\n\nRuntime: "),
@@ -296,12 +288,17 @@ class WorkerRestart:
                     if key in runtime_fields
                 },
                 "unknown_runtime_fields": sum(key not in runtime_keys for key in runtime_fields),
+                "runtime_field_order": [
+                    key if key in runtime_keys else "other" for key in runtime_fields
+                ],
                 "runtime_known_values": {
                     key: value if value in known_values else "other"
                     for key, value in runtime_fields.items()
                     if key
                     in {
                         "agent",
+                        "active_node",
+                        "active_node_identity",
                         "model",
                         "default_model",
                         "channel",

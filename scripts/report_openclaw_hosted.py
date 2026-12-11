@@ -131,6 +131,7 @@ def observations(
                         "runtime_header",
                         "expected_runtime_length",
                         "runtime_field_matches",
+                        "runtime_field_order",
                         "runtime_known_values",
                         "unknown_runtime_fields",
                         "actual_sha256",
