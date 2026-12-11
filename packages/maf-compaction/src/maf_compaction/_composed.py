@@ -1293,15 +1293,22 @@ _DEFAULT_WORKER_RECORD_WRITE_SECONDS: Final[float] = 120.0
 
 @dataclass
 class _RecordWriteDeadlines:
-    """Batch size and warning history after a session's record writes time out."""
+    """Batch size and warning history after a session's record writes time out or are cut."""
 
     max_groups: int | None = None
     empty_stops: int = 0
     warned: bool = False
 
+    def halve(self, groups: int) -> bool:
+        """Make the next batch half of this one; False when one group cannot be split."""
+        if groups <= 1:
+            return False
+        self.max_groups = (groups + 1) // 2
+        return True
+
     def expired(self, groups: int, *, progress: bool, worker: bool) -> None:
-        if worker and groups > 1:
-            self.max_groups = (groups + 1) // 2
+        if worker:
+            self.halve(groups)
         if not progress:
             self.empty_stops += 1
         if self.empty_stops >= 2 and not self.warned:
@@ -4625,7 +4632,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         Kept when it covers at least one group of the batch by the record half's own rule and
         is smaller than what it covers. It then stands directly behind the newest group it
         covers. A group it leaves uncovered is not asked for again, unless the answer was cut
-        off at the output limit and covered others: that group goes into the next batch.
+        off at the output limit: that group goes into a later batch, which the caller makes
+        smaller. The caller passes ``remember_refusal`` for a cut answer to a single group.
 
         Returns:
             The groups it covers and the tokens that saves, both zero when it is refused.
@@ -4722,11 +4730,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         within ``max_summary_input_tokens``, sent with the guidance the recall tool gives the model.
         The answer is a written record, judged by the rule a model-made record is: each group
         whose values it quotes at the coverage share is dropped behind it, and the others stay
-        for the shed. A refusal or an expired write deadline ends this pass's requests.
+        for the shed. A refusal or an expired write deadline ends this pass's requests. An
+        answer cut off at the output limit halves the batch for the requests that follow, and
+        its uncovered groups are asked for again in those; cut for a single group, it is a refusal.
 
         **Remembered.** An accepted record is kept with the calls of the group it stands
         behind, so :meth:`_replay_written_records` puts it on every later list that lacks it.
-        A group an answer did not cover is not asked for twice.
+        A group a complete answer did not cover is not asked for twice.
 
         Returns:
             True if a record was written.
@@ -4785,14 +4795,27 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 if ready is not None
                 else None
             )
+            # A cut answer says the batch was too large for one answer, not what its groups hold.
+            retry = answer.incomplete and self._write_deadlines.halve(len(batch))
             covered, saved = await off_loop(
                 self._accept_written_record,
                 messages,
                 batch,
                 text.strip(),
                 incomplete=answer.incomplete,
+                remember_refusal=not retry,
             )
+            if retry:
+                logger.info(
+                    "Compaction's summarizer-written record for %d tool groups was cut off at "
+                    "the output limit, covering %d; the next request takes at most %d.",
+                    len(batch),
+                    covered,
+                    self._write_deadlines.max_groups,
+                )
             if not covered:
+                if retry:
+                    continue
                 logger.warning(
                     "Compaction refused a summarizer-written record for %d tool groups: it "
                     "covers none of them in fewer tokens; they stay for the overflow policy.",
