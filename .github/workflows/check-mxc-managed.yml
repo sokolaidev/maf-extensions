@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: b487b4efc7ac5b069171c6cf2d756309ffd192ac
+          ref: d6a17f9fd4fe3cbd7c3349bba04052bdf6f90433
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
@@ -31,12 +31,14 @@ jobs:
     permissions:
       contents: read
       actions: read
-    name: Installed wheel on ${{ matrix.platform }}
+    name: MXC ${{ matrix.check }} on ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
+        check: [installed-wheel, model-sample]
+        platform: [linux-x86_64, windows-x86_64]
         include:
           - os: ubuntu-24.04
             platform: linux-x86_64
@@ -49,7 +51,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: b487b4efc7ac5b069171c6cf2d756309ffd192ac
+          ref: d6a17f9fd4fe3cbd7c3349bba04052bdf6f90433
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
@@ -71,6 +73,7 @@ jobs:
           name: mxc-${{ matrix.platform }}
           path: ${{ runner.temp }}/native-assets
       - name: Exercise the installed wheel and both router modes
+        if: matrix.check == 'installed-wheel'
         env:
           MXC_SETUP_BUNDLE: ${{ runner.temp }}/native-assets/mxc-${{ matrix.platform }}.zip
         run: |
@@ -84,6 +87,7 @@ jobs:
             --with "$RUNNER_TEMP"/wheels/maf_sandbox_codeact-*.whl --with pytest \
             python -m pytest -q -x -o tmp_path_retention_policy=failed .
       - name: Run the CodeAct agent with local Qwen inference
+        if: matrix.check == 'model-sample'
         timeout-minutes: 12
         working-directory: ${{ runner.temp }}
         env:
@@ -123,3 +127,37 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           uv run --locked --python 3.13 python samples/experimental/local_mxc_codeact/agent.py \
             --root "$RUNNER_TEMP/mxc-codeact-sample" --bundle "$MXC_SETUP_BUNDLE"
+
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: d6a17f9fd4fe3cbd7c3349bba04052bdf6f90433
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+      - name: Select the original build through the read-only API
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: uv run --locked python scripts/promote_mxc_runtime.py select
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          run-id: ${{ steps.select.outputs.run_id }}
+          github-token: ${{ github.token }}
+          pattern: mxc-*-x86_64
+          path: ${{ runner.temp }}/bundles
+      - name: Verify the two original archives against the installed backend pins
+        run: |
+          PYTHONPATH=scripts uv run --locked python -c 'import os; from pathlib import Path; from promote_mxc_runtime import verify_archives; print(verify_archives(Path(os.environ["RUNNER_TEMP"]) / "bundles"))'
+      - name: Exercise draft recovery, publication, trusted workflow wiring and refusal paths offline
+        run: uv run --locked pytest -q tests/test_promote_mxc_runtime.py tests/test_container_release_assets.py tests/test_mxc_workflows.py tests/test_workflow_supply_chain.py
+      - name: Check changed files and types
+        run: |
+          uv run --locked ruff check scripts/promote_mxc_runtime.py tests/test_promote_mxc_runtime.py
+          uv run --locked ruff format --check --diff scripts/promote_mxc_runtime.py tests/test_promote_mxc_runtime.py
+          uv run --locked pyright scripts/promote_mxc_runtime.py tests/test_promote_mxc_runtime.py
+          uv run --locked python scripts/check_doc_paths.py
