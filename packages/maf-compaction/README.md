@@ -28,7 +28,7 @@ Suppose a deployment lookup returns hundreds of health checks with one rollback 
 import asyncio
 
 from agent_framework import CharacterEstimatorTokenizer, Content, Message
-from maf_compaction import AnchoredCompactionStrategy
+from maf_compaction import AnchoredCompactionStrategy, CompactionMiddlewareProvider
 
 tokenizer = CharacterEstimatorTokenizer()
 
@@ -101,13 +101,13 @@ output_tokens = 2_000
 budget = window - output_tokens
 
 
-def deployment_agent(strategy, *, extra_tools=(), middleware=()):
+def deployment_agent(strategy, *, extra_tools=(), request_middleware=()):
     return create_harness_agent(
         client,
         name="deployment-assistant",
         agent_instructions="Use the deployment log to answer. Quote build IDs exactly.",
         tools=[lookup_deployment, *extra_tools],
-        middleware=list(middleware),
+        context_providers=[CompactionMiddlewareProvider(list(request_middleware))],
         default_options={"store": False},
         max_context_window_tokens=window,
         max_output_tokens=output_tokens,
@@ -175,7 +175,7 @@ records, gate, recall = record_components(max_groups_before_record=1)
 agent = deployment_agent(
     records,
     extra_tools=[make_recall_tool(gate, target_tokens=record_target)],
-    middleware=[recall],
+    request_middleware=[recall],
 )
 ```
 
@@ -238,7 +238,7 @@ stack = build_compaction()
 agent = deployment_agent(
     stack.strategy,
     extra_tools=[make_recall_tool(stack.gate, target_tokens=record_target)],
-    middleware=[stack.middleware],
+    request_middleware=[stack.middleware],
 )
 ```
 
@@ -286,6 +286,7 @@ The direct wiring above gives one agent one conversation's decisions. To share t
 
 ```python
 from maf_compaction import (
+    CompactionMiddlewareProvider,
     SessionCompactionProvider,
     SessionCompactionRegistry,
     SessionToolResultRecallMiddleware,
@@ -300,10 +301,14 @@ def shared_deployment_agent(registry):
         name="shared-deployment-assistant",
         agent_instructions="Use the deployment log to answer. Quote build IDs exactly.",
         tools=[lookup_deployment, make_session_recall_tool(registry, target_tokens=record_target)],
-        middleware=[SessionToolResultRecallMiddleware(registry, compact_before=True)],
         default_options={"store": False},
         disable_compaction=True,
-        context_providers=[provider],
+        context_providers=[
+            provider,
+            CompactionMiddlewareProvider(
+                [SessionToolResultRecallMiddleware(registry, compact_before=True)]
+            ),
+        ],
         max_output_tokens=output_tokens,
         tokenizer=tokenizer,
     )
@@ -317,7 +322,9 @@ registry = SessionCompactionRegistry(build_compaction, max_cached_sessions=128)
 shared_agent = shared_deployment_agent(registry)
 ```
 
-The harness loads history for each model call. `compact_before=True` applies the session's strategy after that load. The provider handles stored history at turn end. A plain `Agent` using per-service-call history can use the same arrangement.
+MAF 1.26 prepares history before the first model call and reloads it on later calls. Register recall through `CompactionMiddlewareProvider` so a rejected attempt reuses the loaded history and only the accepted response is persisted. Put per-attempt request observers after recall in that provider’s list. It marks generated summaries and removal notes as context without changing their security labels. Hosts that enable `store_context_messages` must filter transient recall prompts themselves.
+
+`compact_before=True` applies the session’s strategy after history loads, including on deferred streams. `before=False` leaves stored-history compaction to the provider’s after-run hook. A plain `Agent` using per-service-call history can use the same arrangement. Hosts that load history in their own provider hooks can enable the before phase and leave `compact_before=False`.
 
 Create a session for each conversation and pass it explicitly on every run. The registry stores decisions in `session.state["maf_compaction"]`. Evicting a stack frees memory. Restoring the whole `AgentSession` restores its decisions. Use identical factory settings on every replica and serialize requests to the same session across all writers.
 
@@ -459,15 +466,12 @@ The limiter estimates concurrency from the request size and duration. Rate limit
 
 ### Merging records during tools
 
-For a composed stack, record merges can use the time the agent spends waiting for tools. In `shared_deployment_agent`, replace its middleware list with the following, in this order.
+For a composed stack, record merges can use the time the agent spends waiting for tools. In `shared_deployment_agent`, pass the following list as the agent’s `middleware` argument. Keep recall in `CompactionMiddlewareProvider`.
 
 ```python
 from maf_compaction import make_session_record_merge_middleware
 
-middleware = [
-    make_session_record_merge_middleware(registry),
-    SessionToolResultRecallMiddleware(registry, compact_before=True),
-]
+middleware = [make_session_record_merge_middleware(registry)]
 ```
 
 The background worker prepares merges of existing records and can write new records once recall has stopped. A foreground pass accepts an answer only while its sources still match. A successful turn can leave admitted work on a cached stack for the next turn. Cancellation, early stream closure, eviction, and `registry.release(session_id)` discard outstanding work. Use an explicit session and close streams when a consumer stops early.

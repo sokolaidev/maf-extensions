@@ -23,6 +23,7 @@ from agent_framework._compaction import EXCLUDED_KEY
 from maf_compaction import (
     DEFAULT_RECORD_INSTRUCTION,
     RECALL_TOOL_NAME,
+    CompactionMiddlewareProvider,
     CompactionStack,
     ForcedRecordRejected,
     RecallGate,
@@ -147,6 +148,9 @@ async def test_the_next_request_extends_the_forced_one(stream, mode):
         middleware, following, options, Message("assistant", ["Done."]), stream=stream
     )
     assert wire(ordinary[: len(forced)]) == wire(forced)
+    kept = ordinary[len(forced) - 1]
+    attribution = forced[-1].additional_properties["_attribution"]
+    assert kept.additional_properties["_attribution"] == attribution
     assert wire(ordinary[len(forced) :]) == wire(following[len(messages) :])
     assert not any(m.additional_properties.get(RECALL_PROMPT_KEY) for m in context.messages)
 
@@ -350,8 +354,12 @@ async def test_an_agent_sends_the_ask_on_every_later_call_and_never_stores_it(st
     agent = Agent(
         client=model,
         name="kept",
-        context_providers=[history],
-        middleware=[SessionToolResultRecallMiddleware(registry, compact_before=True)],
+        context_providers=[
+            history,
+            CompactionMiddlewareProvider(
+                [SessionToolResultRecallMiddleware(registry, compact_before=True)]
+            ),
+        ],
         tools=[make_session_recall_tool(registry)],
     )
     session = AgentSession()

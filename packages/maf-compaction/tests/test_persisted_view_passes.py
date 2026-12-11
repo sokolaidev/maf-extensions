@@ -19,6 +19,7 @@ from test_record_budget import TOKENIZER
 
 from maf_compaction import (
     CompactionBudgetExceeded,
+    CompactionMiddlewareProvider,
     InMemoryViewStore,
     SessionCompactionProvider,
     SessionToolResultRecallMiddleware,
@@ -1923,8 +1924,12 @@ async def test_an_interrupted_stream_does_not_absorb_the_next_run(
     registry = _registry(_budget(transcript, 0.6), built, view_store=InMemoryViewStore())
     agent = Agent(
         client=_Streaming(),
-        context_providers=[SessionCompactionProvider(registry, tokenizer=TOKENIZER, before=False)],
-        middleware=[SessionToolResultRecallMiddleware(registry, compact_before=True)],
+        context_providers=[
+            SessionCompactionProvider(registry, tokenizer=TOKENIZER, before=False),
+            CompactionMiddlewareProvider(
+                [SessionToolResultRecallMiddleware(registry, compact_before=True)]
+            ),
+        ],
     )
     session = AgentSession()
     with caplog.at_level(logging.INFO, logger=_LOGGER):

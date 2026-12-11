@@ -102,7 +102,12 @@ from ._record_replay import (
     RecordText,
     source_lineage,
 )
-from ._request import RECALL_PROMPT_KEY, request_tools
+from ._request import (
+    RECALL_PROMPT_KEY,
+    as_compaction_context,
+    attribute_compaction_context,
+    request_tools,
+)
 from ._summary_links import has_summary_links
 from ._tool_result import (
     ResultTextRewriter,
@@ -3809,6 +3814,12 @@ _MAX_ASK_LEAD: Final = 16
 _CALL_IDENTITY_PREFIXES: Final = ("occurrence:", "message:", "call:")
 
 
+def _recall_prompt(text: str) -> Message:
+    return as_compaction_context(
+        Message("user", [text], additional_properties={RECALL_PROMPT_KEY: True})
+    )
+
+
 def _without_recall_prompt(messages: Sequence[Message]) -> list[Message]:
     return [
         message for message in messages if not message.additional_properties.get(RECALL_PROMPT_KEY)
@@ -4177,10 +4188,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             anchors[start] = text
         self._kept_asks = kept
         for index in sorted(anchors, reverse=True):
-            messages.insert(
-                index,
-                Message("user", [anchors[index]], additional_properties={RECALL_PROMPT_KEY: True}),
-            )
+            messages.insert(index, _recall_prompt(anchors[index]))
         return bool(anchors)
 
     def forget_pending(self) -> None:
@@ -4550,6 +4558,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         async def compact_pass(messages: list[Message]) -> bool:
             nonlocal outgoing, unsent
             outgoing = messages
+            original_contents = {id(message.contents): message.contents for message in messages}
             if forced_this_call and self._capture_value_targets is not None:
                 self._capture_value_targets(messages)
             # History providers can load retained asks after middleware entry.
@@ -4580,6 +4589,8 @@ class ToolResultRecallMiddleware(ChatMiddleware):
                 if relief:
                     return True
                 raise
+            finally:
+                attribute_compaction_context(messages, original_contents)
             if asking:
                 # The ask was due before this pass; a prompt it leaves full fits no record, so
                 # the request is not sent at all.
@@ -4681,7 +4692,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             nonlocal prompt, sent_ask, answering_record, kept_sent
             instruction = self._ask_text()
             prompt = (
-                Message("user", [instruction], additional_properties={RECALL_PROMPT_KEY: True})
+                _recall_prompt(instruction)
                 if forced_this_call and instruction is not None
                 else None
             )
@@ -4689,7 +4700,6 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             answering_record = None
             kept_sent = False
             if prompt is not None:
-                # Pinned instructions enter after history captures inputs for persistence.
                 context.messages = list(context.messages)
                 if self._pin_disabled:
                     context.messages.append(prompt)

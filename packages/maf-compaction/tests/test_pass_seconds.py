@@ -24,6 +24,7 @@ from test_record_budget import TOKENIZER, _history, _strategy, _Summarizer
 
 from maf_compaction import (
     CompactionBudgetExceeded,
+    CompactionMiddlewareProvider,
     InMemoryViewStore,
     SessionCompactionProvider,
     SessionToolResultRecallMiddleware,
@@ -225,7 +226,11 @@ async def test_a_turn_line_says_what_the_view_store_cost_its_passes(
         disable_file_memory=True,
         disable_todo=True,
         disable_mode=True,
-        middleware=[SessionToolResultRecallMiddleware(registry, compact_before=True)],
+        context_providers=[
+            CompactionMiddlewareProvider(
+                [SessionToolResultRecallMiddleware(registry, compact_before=True)]
+            )
+        ],
     )
     session = agent.create_session()
 
