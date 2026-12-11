@@ -59,6 +59,7 @@ from maf_compaction._summarizer_records import (
     tool_group_key,
     tool_transcript,
     unique_tool_groups,
+    write_transcript,
 )
 from maf_compaction._summary_input import summary_input_tokens
 from maf_compaction._toolsummary import RECORD_TOOLS_KEY, _is_written_record
@@ -160,13 +161,14 @@ async def test_worker_refusals_survive_the_next_round_and_the_foreground_pass() 
         await tool_round()
         assert len(summarizer.requests) == 2
         assert set(_CODE.findall(first[0][1])).isdisjoint(_CODE.findall(summarizer.requests[1][1]))
-        outgoing = [*copy.deepcopy(messages), call, result]
-        changed = next(m.contents[0] for m in outgoing if m.message_id == "r0")
+        changed = next(m.contents[0] for m in messages if m.message_id == "r0")
         changed.result = str(changed.result).replace("CODE-0000", "CODE-0100")
+        await tool_round()
+        assert _CODE.findall(summarizer.requests[-1][1]) == ["CODE-0100"]
+        outgoing = [*copy.deepcopy(messages), call, result]
         assert _size(outgoing) > budget
         await strategy(outgoing)
         assert len(summarizer.requests) == 3
-        assert _CODE.findall(summarizer.requests[-1][1]) == ["CODE-0100"]
         assert not _written(outgoing)
     finally:
         await work.close()
@@ -378,19 +380,27 @@ async def test_prepared_write_requires_the_same_eligible_batch(change: str) -> N
         await work.close()
 
 
-async def test_foreground_writes_while_the_worker_request_is_pending() -> None:
+async def test_foreground_returns_while_one_worker_write_finishes_for_a_later_pass() -> None:
     entered, release = asyncio.Event(), asyncio.Event()
+    attempts = 0
 
     class Waiting(_Summarizer):
         async def get_response(self, *args: Any, **kwargs: Any) -> Any:
-            if not entered.is_set():
-                entered.set()
-                await release.wait()
+            nonlocal attempts
+            attempts += 1
+            entered.set()
+            await release.wait()
             return await super().get_response(*args, **kwargs)
 
     messages = _history(5)
     summarizer = Waiting(rewrite=_record_of)
-    strategy = _stopped(summarizer, budget=_size(messages) + 60, record_budget_share=None)
+    strategy = _stopped(
+        summarizer,
+        budget=_size(messages) + 60,
+        record_budget_share=None,
+        record_write_seconds=0.01,
+        chain_seconds=0.01,
+    )
     work = _RecordMergeWork()
     work.bind(strategy, None)
     try:
@@ -398,17 +408,60 @@ async def test_foreground_writes_while_the_worker_request_is_pending() -> None:
         call, result = _tool_group(_GROUPS)
         await work.start([call])
         await asyncio.wait_for(entered.wait(), 5)
-        outgoing = [*messages, call, result]
+        outgoing = copy.deepcopy([*messages, call, result])
         await asyncio.wait_for(strategy(outgoing), 5)
-        assert strategy.records_written
-        assert not release.is_set()
+        await asyncio.sleep(0.03)
+        assert strategy.records_written == 0
+        assert attempts == 1
+        assert not running(work).done()
         release.set()
-        assert work._task is not None
-        await work._task
-        assert not await work.apply_ready(outgoing)
+        await running(work)
+        finished = attempts
+        later = [*messages, call, result]
+        await strategy(later)
+        assert strategy.records_written == len(_written(later)) > 0
+        assert attempts == finished
     finally:
         release.set()
         await work.close()
+
+
+async def test_worker_deadlines_reduce_the_next_batch_and_warn_once_per_session(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    batches: list[int] = []
+
+    class Stalling(_Summarizer):
+        async def get_response(self, messages: list[Message], **kwargs: Any) -> Any:
+            batches.append(len(set(_CODE.findall(messages[-1].text))))
+            await asyncio.Event().wait()
+
+    history = _history()
+    state = None
+    for _ in range(3):
+        strategy = _stopped(Stalling(), budget=_size(history) * 2, worker_record_write_seconds=0.2)
+        if state is not None:
+            strategy.restore_session_state(state)
+        work = _RecordMergeWork()
+        work.bind(strategy, state)
+        try:
+            await strategy(history)
+            await work.start(_tool_group(_GROUPS)[:1])
+            await running(work)
+            await work.apply_ready(history)
+            assert strategy.records_written == 0
+            state = strategy.session_state()
+        finally:
+            await work.close()
+    assert len(batches) == 3
+    assert batches[0] > batches[1] > batches[2] >= 1
+    assert (
+        sum(
+            r.levelno == logging.WARNING and "record write deadline" in r.message
+            for r in caplog.records
+        )
+        == 1
+    )
 
 
 async def test_the_summarizer_writes_the_record_once_recall_has_stopped(
@@ -788,12 +841,15 @@ async def test_a_session_without_a_written_record_keeps_its_state_and_fingerprin
     assert "summarizer_records" not in vars(on), "the default adds no public setting"
     shorter = _stopped(summarizer, budget=10_000, record_write_seconds=1)
     assert shorter.configuration_fingerprint() != on.configuration_fingerprint()
+    worker = _stopped(summarizer, budget=10_000, worker_record_write_seconds=1)
+    assert worker.configuration_fingerprint() != on.configuration_fingerprint()
 
 
 @pytest.mark.parametrize("seconds", [0, -1, True, float("inf"), float("nan")])
-def test_record_write_seconds_must_be_positive_and_finite(seconds: float) -> None:
-    with pytest.raises(ValueError, match="record_write_seconds"):
-        _stopped(_Summarizer(), budget=10_000, record_write_seconds=seconds)
+@pytest.mark.parametrize("setting", ["record_write_seconds", "worker_record_write_seconds"])
+def test_record_write_seconds_must_be_positive_and_finite(seconds: float, setting: str) -> None:
+    with pytest.raises(ValueError, match=setting):
+        _stopped(_Summarizer(), budget=10_000, **{setting: seconds})
 
 
 def test_a_group_is_keyed_by_its_calls_and_a_reused_call_id_keys_none() -> None:
@@ -840,6 +896,11 @@ def test_parallel_calls_are_paired_with_their_results_by_call_id() -> None:
     assert straight != swapped
     assert "[call a]" in straight and "[result of call a]\nCODE-0001" in straight
     assert "[result of call b]\nCODE-0001" in swapped
+    hinted = write_transcript(group("a", "b"), [span], TOKENIZER, 10_000)
+    assert "CODE-0001\nValues to quote for this call: CODE-0001" in hinted
+    assert "CODE-0002\nValues to quote for this call: CODE-0002" in hinted
+    limit = summary_input_tokens(DEFAULT_SUMMARIZER_RECORD_PROMPT, straight, tokenizer=TOKENIZER)
+    assert write_transcript(group("a", "b"), [span], TOKENIZER, limit) == straight
     lone = _tool_group(7)
     assert "call7" not in tool_transcript(lone, [span]), "a lone call needs no id"
 

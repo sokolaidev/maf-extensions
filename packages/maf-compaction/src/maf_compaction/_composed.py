@@ -39,7 +39,7 @@ from collections.abc import AsyncGenerator, Callable, Collection, Generator, Map
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
 from copy import copy, deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from functools import WRAPPER_ASSIGNMENTS, partial
 from itertools import accumulate
@@ -175,6 +175,7 @@ from ._summarizer_records import (
     tool_group_key,
     tool_transcript,
     unique_tool_groups,
+    write_transcript,
 )
 from ._summary_input import (
     async_bounded_prefix_extent,
@@ -526,7 +527,7 @@ class _BackgroundRequests:
 
     def __init__(self, timeout_seconds: float | None) -> None:
         self.closed = False
-        self._seconds = timeout_seconds if timeout_seconds is not None else 120.0
+        self._seconds = timeout_seconds
         self._deadlines: dict[asyncio.Timeout, float] = {}
 
     def finish_run(self) -> None:
@@ -536,11 +537,13 @@ class _BackgroundRequests:
                 timeout.reschedule(deadline)
 
     @asynccontextmanager
-    async def request(self) -> AsyncGenerator[None]:
+    async def request(self, *, fallback_seconds: float) -> AsyncGenerator[None]:
         if self.closed:
             raise _RunFinished
         timeout = asyncio.timeout(None)
-        self._deadlines[timeout] = asyncio.get_running_loop().time() + self._seconds
+        self._deadlines[timeout] = asyncio.get_running_loop().time() + (
+            fallback_seconds if self._seconds is None else self._seconds
+        )
         try:
             async with timeout:
                 yield
@@ -637,6 +640,7 @@ def _view_decisions(state: dict[str, Any]) -> dict[str, Any]:
         "refused_merges",
         "split_merges",
         "record_role_verdicts",
+        "record_write_deadlines",
         UNWRITTEN_GROUPS_STATE,
     )
     if isinstance(coverage := state.get("merge_coverage"), dict):
@@ -1280,6 +1284,31 @@ _MergeStop = Literal["failed", "rate_limited"]
 DEFAULT_CHAIN_SECONDS: Final[float] = 30.0
 
 _DEFAULT_RECORD_WRITE_SECONDS: Final[float] = 5.0
+_DEFAULT_WORKER_RECORD_WRITE_SECONDS: Final[float] = 120.0
+
+
+@dataclass
+class _RecordWriteDeadlines:
+    """Batch size and warning history after a session's record writes time out."""
+
+    max_groups: int | None = None
+    empty_stops: int = 0
+    warned: bool = False
+
+    def expired(self, groups: int, *, progress: bool, worker: bool) -> None:
+        if worker and groups > 1:
+            self.max_groups = (groups + 1) // 2
+        if not progress:
+            self.empty_stops += 1
+        if self.empty_stops >= 2 and not self.warned:
+            self.warned = True
+            logger.warning(
+                "Compaction repeatedly reached the record write deadline without writing a "
+                "record; uncovered tool groups remain eligible for shedding."
+            )
+        else:
+            logger.info("Compaction stopped writing records at this pass's write deadline.")
+
 
 #: Rewrites of the record the chain may try on one pass, each asking for more compression.
 #:
@@ -1950,8 +1979,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             middleware has stopped asking the model for one, under ``overflow_policy="shed"``
             during tools above the record trigger or on an over-budget pass. Default on, since the
             alternative is the shed removing those tool groups with nothing in their place.
-        record_write_seconds: Time shared by all requests to write records on one pass, including
-            an in-flight request. Defaults to five seconds, capped by the remaining chain time.
+        record_write_seconds: Time shared by foreground writes without session record merge
+            middleware. Defaults to five seconds, capped by the remaining chain time.
+        worker_record_write_seconds: Time for each background record write, including batch
+            preparation. Defaults to 120 seconds, independently of the foreground chain.
         merge_answer_cache_bytes: Maximum serialized UTF-8 bytes of refused merge answers,
             default 1 MiB. Oldest answers are evicted first; zero disables retention.
         supersede_key: Names the state a preserved message holds
@@ -2019,6 +2050,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         state_record_budget: bool = True,
         summarizer_records: bool = True,
         record_write_seconds: float = _DEFAULT_RECORD_WRITE_SECONDS,
+        worker_record_write_seconds: float = _DEFAULT_WORKER_RECORD_WRITE_SECONDS,
         supersede_key: SupersedeKey | None = None,
         resource_tools: Sequence[ResourceTool] = (),
         resource_key: ResourceKey | None = None,
@@ -2075,6 +2107,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             or record_write_seconds <= 0
         ):
             raise ValueError("record_write_seconds must be positive and finite.")
+        if (
+            isinstance(worker_record_write_seconds, bool)
+            or not isfinite(worker_record_write_seconds)
+            or worker_record_write_seconds <= 0
+        ):
+            raise ValueError("worker_record_write_seconds must be positive and finite.")
         if type(record_merge_split_depth) is not int or record_merge_split_depth < 0:
             raise ValueError("record_merge_split_depth must be a non-negative integer.")
         if run_past_limit_factor is not None and (
@@ -2094,6 +2132,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self.record_merge_max_records = record_merge_max_records
         self.chain_seconds = chain_seconds
         self.record_write_seconds = record_write_seconds
+        self.worker_record_write_seconds = worker_record_write_seconds
+        self._write_deadlines = _RecordWriteDeadlines()
         self.record_merge_split_depth = record_merge_split_depth
         self.run_past_limit_factor = run_past_limit_factor
         self.record_request_input_tokens = record_request_input_tokens
@@ -2301,6 +2341,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # Every container it can write is its own, so its steps and the foreground's run on
         # worker threads side by side (_offload).
         worker._merge_event_lock = threading.Lock()
+        worker._write_deadlines = copy(self._write_deadlines)
         worker._partial_answers = {"merge": self._partial_answers["merge"].copy(), "rewrite": {}}
         worker._partition_searches = {
             "merge": self._partition_searches["merge"].copy(),
@@ -2417,8 +2458,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         written: Callable[[PreparedWrite], None],
     ) -> None:
         self._completed_merge_sweep = None
-        deadline = None if self.chain_seconds is None else monotonic() + self.chain_seconds
-        token = self._chain_deadline.set(deadline)
+        token = self._chain_deadline.set(None)
         try:
             if write_history is not None:
                 with _yielding_when(
@@ -2430,6 +2470,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                             BackgroundRecords.capture, write_history
                         )
                         messages = self._background_records.messages
+            if self.chain_seconds is not None:
+                self._chain_deadline.set(monotonic() + self.chain_seconds)
             await off_loop(self._annotate_messages, messages)
             start = _ChainStart.take(messages) if await off_loop(self._over, messages) else None
             if start is None and self.record_budget_share is None:
@@ -2558,6 +2600,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self, worker: ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
     ) -> None:
         self._unwritten_groups.update(worker._unwritten_groups)
+        self._write_deadlines = copy(worker._write_deadlines)
         if worker.merge_prompt != self.merge_prompt:
             return
         if worker.user_turns._summary_options_disabled:  # pyright: ignore[reportPrivateUsage]
@@ -2809,6 +2852,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             ]
         if self._unwritten_groups:
             written[UNWRITTEN_GROUPS_STATE] = sorted(self._unwritten_groups)
+        if self._write_deadlines != _RecordWriteDeadlines():
+            written["record_write_deadlines"] = asdict(self._write_deadlines)
         return {
             **written,
             "decisions": self.decision_state().to_dict(),
@@ -3003,6 +3048,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             for record in map(SummarizerRecord.from_dict, data.get(WRITTEN_RECORDS_STATE, []))
         }
         self._unwritten_groups = set(data.get(UNWRITTEN_GROUPS_STATE, []))
+        deadlines = data.get("record_write_deadlines", {})
+        self._write_deadlines = _RecordWriteDeadlines(
+            deadlines.get("max_groups"),
+            deadlines.get("empty_stops", 0),
+            deadlines.get("warned", False),
+        )
         self._refused_merges = _stored_refusals(data["refused_merges"])
         self._split_merges = (
             _stored_refusals(data["split_merges"]) & self._refused_merges
@@ -3537,6 +3588,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             composed = settings(self)
             if self.record_write_seconds == _DEFAULT_RECORD_WRITE_SECONDS:
                 del composed["record_write_seconds"]
+            if self.worker_record_write_seconds == _DEFAULT_WORKER_RECORD_WRITE_SECONDS:
+                del composed["worker_record_write_seconds"]
             if not self._summarizer_records:
                 composed[_SUMMARIZER_RECORDS_SETTING] = False
             if self._supersede_key is not None:
@@ -4421,7 +4474,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             deadline = None if self.chain_seconds is None else monotonic() + self.chain_seconds
             token = self._chain_deadline.set(deadline)
             try:
-                changed = await self._write_records(messages, start) or changed
+                if self._background is None:
+                    changed = await self._write_records(messages, start) or changed
                 if self._background is None or not self._background.defer_merges:
                     changed = await self._merge_records(messages, start) or changed
                 else:
@@ -4544,6 +4598,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     continue
             batch.append(group)
             room -= cost
+            if len(batch) == self._write_deadlines.max_groups:
+                break
         # Separators and numbering can make the complete request larger than the estimate.
         while len(batch) > 1 and not fits_summary_input(
             prompt, tool_transcript(messages, batch), tokenizer=self.tokenizer, limit=limit
@@ -4655,14 +4711,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         chain has none to merge, and the shed that closes the pass removes whole tool groups
         with nothing standing in for them, on every pass over the budget.
 
-        A worker with no chain target prepares eligible batches on its snapshot until the
-        deadline. Only the foreground accepts a prepared answer into session history.
+        A worker prepares eligible batches on its snapshot with a fresh deadline for each
+        request. Only the foreground accepts a prepared answer into session history.
 
         **What.** The oldest tool groups that shed would take, as many as one request holds
         within ``max_summary_input_tokens``, sent with the guidance the recall tool gives the model.
         The answer is a written record, judged by the rule a model-made record is: each group
         whose values it quotes at the coverage share is dropped behind it, and the others stay
-        for the shed. A refusal or the shared write deadline ends this pass's requests.
+        for the shed. A refusal or an expired write deadline ends this pass's requests.
 
         **Remembered.** An accepted record is kept with the calls of the group it stands
         behind, so :meth:`_replay_written_records` puts it on every later list that lacks it.
@@ -4684,12 +4740,21 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         )
         changed = False
         while start is None or self._short_of_target(messages, start):
+            batch = []
+            if ready is not None:
+                deadline = loop.time() + self.worker_record_write_seconds
             try:
                 async with asyncio.timeout_at(deadline):
                     batch = await off_loop(self._unrecorded_batch, messages, pending)
                     if not batch:
                         break
-                    transcript = await off_loop(tool_transcript, messages, batch)
+                    transcript = await off_loop(
+                        write_transcript,
+                        messages,
+                        batch,
+                        self.tokenizer,
+                        self.user_turns.max_summary_input_tokens,
+                    )
                     if loop.time() >= deadline:
                         raise TimeoutError
                     answer = await self._ask(
@@ -4698,7 +4763,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         operation=RECORD_WRITE,
                     )
             except TimeoutError:
-                logger.info("Compaction stopped writing records at this pass's write deadline.")
+                self._write_deadlines.expired(
+                    len(batch), progress=changed, worker=ready is not None
+                )
                 break
             except (_ChainTimeSpent, SummaryRateLimited):
                 # The chain's next step reads the deadline itself; what was written stands.
@@ -4729,6 +4796,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 )
                 break
             changed = True
+            self._write_deadlines.empty_stops = 0
             if ready is not None and prepared is not None:
                 ready(prepared)
             logger.info(
@@ -7484,7 +7552,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         try:
             requests = self._background_requests
             with prompt_observations() as rows:
-                async with requests.request() if requests is not None else nullcontext():
+                fallback = self.worker_record_write_seconds if operation == RECORD_WRITE else 120.0
+                async with (
+                    requests.request(fallback_seconds=fallback)
+                    if requests is not None
+                    else nullcontext()
+                ):
                     text = await self.user_turns._generate(  # pyright: ignore[reportPrivateUsage]
                         transcript,
                         prompt=prompt,

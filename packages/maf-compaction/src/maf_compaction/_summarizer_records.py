@@ -14,18 +14,23 @@ import hashlib
 import json
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from agent_framework import Message
 from agent_framework._compaction import group_messages
 
 from ._occurrences import function_result_candidates
 from ._record_replay import window_message_key
+from ._summary_input import fits_summary_input
 from ._toolsummary import (
     RECALL_VALUES_DESCRIPTION,
     RECORD_TOOLS_KEY,
+    _distinctive_tokens,  # pyright: ignore[reportPrivateUsage]
     merged_record_messages,
 )
+
+if TYPE_CHECKING:
+    from agent_framework import TokenizerProtocol
 
 #: Metadata naming who wrote a written record, when it was not the agent's model.
 RECORD_WRITER_KEY: Final[str] = "maf_compaction_record_writer"
@@ -150,7 +155,9 @@ def pending_tool_group_keys(messages: list[Message]) -> set[str]:
     }
 
 
-def _entry(messages: list[Message], group: dict[str, Any], number: int) -> str:
+def _entry(
+    messages: list[Message], group: dict[str, Any], number: int, *, show_values: bool
+) -> str:
     """Render one group: its calls, then its results.
 
     A group of several calls names each call's id on the call and again on its result, or
@@ -177,12 +184,31 @@ def _entry(messages: list[Message], group: dict[str, Any], number: int) -> str:
             results.append(
                 _RESULT_LABEL.format(call_id=content.call_id) + result if paired else result
             )
+            if paired and show_values and (values := _distinctive_tokens(result)):
+                results.append("Values to quote for this call: " + " ".join(sorted(values)))
     return f"{number}. {'; '.join(calls)}\n" + "\n".join(results)
 
 
-def tool_transcript(messages: list[Message], groups: list[dict[str, Any]]) -> str:
+def tool_transcript(
+    messages: list[Message], groups: list[dict[str, Any]], *, show_values: bool = False
+) -> str:
     """Return ``groups`` as the summarizer is sent them: each call, numbered, then its results."""
-    return "\n\n".join(_entry(messages, group, number) for number, group in enumerate(groups, 1))
+    return "\n\n".join(
+        _entry(messages, group, number, show_values=show_values)
+        for number, group in enumerate(groups, 1)
+    )
+
+
+def write_transcript(
+    messages: list[Message], groups: list[dict[str, Any]], tokenizer: TokenizerProtocol, limit: int
+) -> str:
+    """Highlight each parallel result's coverage values when the whole request still fits."""
+    transcript = tool_transcript(messages, groups, show_values=True)
+    if fits_summary_input(
+        DEFAULT_SUMMARIZER_RECORD_PROMPT, transcript, tokenizer=tokenizer, limit=limit
+    ):
+        return transcript
+    return tool_transcript(messages, groups)
 
 
 @dataclass(frozen=True)
