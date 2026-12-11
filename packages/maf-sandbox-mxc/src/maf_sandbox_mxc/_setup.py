@@ -5,10 +5,8 @@ from __future__ import annotations
 import ctypes
 import os
 import platform
-import stat
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -25,6 +23,7 @@ from ._state import Catalog
 from .host_call import digest
 from .host_store import Refused, _lock  # pyright: ignore[reportPrivateUsage]
 from .shared_store import Limits, ScratchLimits
+from .workspaces import MxcWorkspaces, temporary_workspace
 
 PROFILE = "mxc-1.0.1-directory-closed-v1"
 RELEASE = "https://github.com/sokolaidev/maf-extensions/releases/download/mxc-runtime-files-v1"
@@ -102,7 +101,9 @@ def _copy(source: IO[bytes], dest: Path, limit: int, deadline: float) -> None:
             out.write(chunk)
 
 
-def _bootstrap(stage: Path, platform_id: str, bundle: Path | None) -> None:
+def _bootstrap(
+    stage: Path, platform_id: str, bundle: Path | None, workspaces: MxcWorkspaces
+) -> None:
     archive = stage / "download.zip"
     deadline = time.monotonic() + 600
     if bundle is None:
@@ -114,9 +115,9 @@ def _bootstrap(stage: Path, platform_id: str, bundle: Path | None) -> None:
         except urllib.error.URLError:
             raise Refused("MXC runtime download failed; supply the pinned offline bundle") from None
     else:
-        _require_local_volume(bundle)
+        private_root.require_local_volume(bundle)
         if sys.platform == "win32":
-            _ordinary_path(bundle.absolute())
+            private_root.ordinary_path(bundle.absolute())
         if not bundle.is_file() or bundle.is_symlink() or bundle.is_junction():
             raise Refused("expected an offline MXC bundle file")
         with bundle.open("rb") as source:
@@ -146,10 +147,10 @@ def _bootstrap(stage: Path, platform_id: str, bundle: Path | None) -> None:
         encoding="utf-8",
     )
     env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR") if k in os.environ}
-    with tempfile.TemporaryDirectory(dir=stage) as scratch:
+    with temporary_workspace(workspaces, stage, "bootstrap") as scratch:
         env.update(
             dict.fromkeys(
-                ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TMP", "TEMP", "TMPDIR"), scratch
+                ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TMP", "TEMP", "TMPDIR"), str(scratch)
             )
         )
         env["MXC_HYPERLIGHT_HOME"] = str(stage)
@@ -167,46 +168,14 @@ def _bootstrap(stage: Path, platform_id: str, bundle: Path | None) -> None:
     (stage / "startup.sha256").write_text(startup_identity(agent / "snapshot"), encoding="ascii")
 
 
-def _require_local_volume(path: Path) -> None:
-    if sys.platform == "win32":
-        drive = path.absolute().anchor
-        if drive.startswith("\\\\"):
-            raise Refused("managed MXC setup requires a local volume")
-        drive_type = ctypes.WinDLL("kernel32").GetDriveTypeW
-        drive_type.argtypes = (ctypes.c_wchar_p,)
-        drive_type.restype = ctypes.c_uint
-        if drive_type(drive) not in (2, 3, 6):  # removable, fixed or RAM disk
-            raise Refused("managed MXC setup requires a local volume")
-
-
-def _ordinary_path(path: Path) -> None:
-    if ".." in path.parts:
-        raise Refused("managed MXC paths must not be redirected")
-    for part in (*reversed(path.parents), path):
-        try:
-            metadata = part.lstat()
-        except FileNotFoundError:
-            continue
-        if stat.S_ISLNK(metadata.st_mode) or (
-            getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-        ):
-            raise Refused("managed MXC paths must not be redirected")
-        if sys.platform == "linux":
-            if metadata.st_uid not in (0, os.geteuid()):
-                raise Refused("managed MXC paths require trusted owners")
-            if metadata.st_mode & 0o022 and not (
-                metadata.st_uid == 0 and metadata.st_mode & stat.S_ISVTX
-            ):
-                raise Refused("managed MXC path can be replaced by another user")
-
-
 def _config(
-    root: Path, platform_id: str, persistent: bool, limits: Limits, scratch: ScratchLimits
+    root: Path, platform_id: str, persistent: bool, limits: Limits, scratch: ScratchLimits,
+    workspaces: MxcWorkspaces,
 ) -> MxcSandboxConfig:
     private_root.prepare(root)
     executable = root / ("helper.exe" if sys.platform == "win32" else "helper")
     startup = root / "agent" / "snapshot"
-    _ordinary_path(startup)
+    private_root.ordinary_path(startup)
     receipt = root / "startup.sha256"
     private_root.check_file(executable)
     private_root.check_file(receipt)
@@ -222,19 +191,23 @@ def _config(
         limits,
         scratch,
         persistent=persistent,
+        workspaces=workspaces,
     )
 
 
 def prepare_local(
-    root: Path | None, bundle: Path | None, persistent: bool, limits: Limits, scratch: ScratchLimits
+    root: Path, workspaces: MxcWorkspaces, bundle: Path | None, persistent: bool,
+    limits: Limits, scratch: ScratchLimits,
 ) -> MxcSandboxConfig:
     """Atomically install pristine assets and a journal; existing installations are reopen-only."""
     if type(persistent) is not bool:
         raise ValueError("persistent must be a boolean")
     platform_id = _platform()
-    base = (root if root is not None else Path.home() / ".maf-sandbox-mxc").absolute()
-    _require_local_volume(base)
-    _ordinary_path(base)
+    if not root.is_absolute():
+        raise Refused("host installation root must be absolute")
+    base = root
+    private_root.require_local_volume(base)
+    private_root.ordinary_path(base)
     private_root.prepare(base)
     installed = base / ("persistent" if persistent else "fresh")
     lock_path = base / "setup.lock"
@@ -244,13 +217,15 @@ def prepare_local(
             lock.write(b"0")
             lock.flush()
         _lock(lock, True)
-        _ordinary_path(installed)
+        private_root.ordinary_path(installed)
         if not installed.exists():
-            with tempfile.TemporaryDirectory(dir=base, prefix=".setup-") as work:
-                stage = Path(work) / "installation"
+            with temporary_workspace(workspaces, base, "installation") as work:
+                if work == installed or work.is_relative_to(installed):
+                    raise Refused("workspace overlaps the installation destination")
+                stage = work / "installation"
                 stage.mkdir(mode=0o700)
-                _bootstrap(stage, platform_id, bundle)
-                config = _config(stage, platform_id, persistent, limits, scratch)
+                _bootstrap(stage, platform_id, bundle, workspaces)
+                config = _config(stage, platform_id, persistent, limits, scratch, workspaces)
                 catalog = Catalog(config, initialize=True)
                 catalog.close()
                 stage.rename(installed)
@@ -260,8 +235,8 @@ def prepare_local(
                     helper=installed / config.helper.name,
                     startup=installed / "agent/snapshot",
                 )
-        config = _config(installed, platform_id, persistent, limits, scratch)
-        _ordinary_path(config.root)
+        config = _config(installed, platform_id, persistent, limits, scratch, workspaces)
+        private_root.ordinary_path(config.root)
         if not (config.root / "shared.sqlite").is_file():
             raise Refused("managed MXC journal is missing")
         config.verify()

@@ -53,6 +53,7 @@ class Catalog:
             config.identity(),
             config.limits,
             existing_only=not initialize,
+            workspaces=self.config.workspaces,
         )
         self.stores: dict[str, SharedStore] = {}
         self.maintenance_cursor = ""
@@ -80,6 +81,7 @@ class Catalog:
                 profile,
                 self.config.limits,
                 existing_only=bool(rows),
+                workspaces=self.config.workspaces,
             )
             try:
                 journal = NativeJournal(store)
@@ -149,7 +151,8 @@ class Catalog:
         if session in self.stores:
             return read(self.stores[session])
         with SharedStore(
-            self.config.root, session, profile, self.config.limits, existing_only=True
+            self.config.root, session, profile, self.config.limits, existing_only=True,
+            workspaces=self.config.workspaces,
         ) as store:
             return read(store)
 
@@ -198,6 +201,7 @@ class Catalog:
                 profile,
                 self.config.limits,
                 existing_only=True,
+                workspaces=self.config.workspaces,
             )
             self.stores[session] = store
         NativeJournal(store).delete()
@@ -233,6 +237,7 @@ class Catalog:
                     json.loads(row["profile"])["profile"],
                     self.config.limits,
                     existing_only=True,
+                    workspaces=self.config.workspaces,
                 )
             ) as retired:
                 if retired.db.execute(

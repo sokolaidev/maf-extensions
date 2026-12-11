@@ -15,14 +15,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: c1a81f7cef7d74f62d3ab077227bb101793e2080
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.13"
       - run: uv sync --locked
       - name: Format and check
         run: |
-          files="scripts/experiments/mxc_files_patch/build_bundle.py packages/maf-sandbox-mxc/src/maf_sandbox_mxc/_setup.py packages/maf-sandbox-mxc/src/maf_sandbox_mxc/_backend.py packages/maf-sandbox-mxc/tests/test_managed_setup.py tests/test_mxc_codeact_live.py packages/maf-sandbox-mxc/tests/test_managed_setup_live.py"
+          files="scripts/experiments/mxc_files_patch/build_bundle.py packages/maf-sandbox-mxc/src/maf_sandbox_mxc/_setup.py packages/maf-sandbox-mxc/src/maf_sandbox_mxc/_backend.py packages/maf-sandbox-mxc/tests/test_managed_setup.py tests/test_mxc_codeact_live.py packages/maf-sandbox-mxc/tests/test_managed_setup_live.py packages/maf-sandbox-mxc/src/maf_sandbox_mxc/private_root.py packages/maf-sandbox-mxc/src/maf_sandbox_mxc/workspaces.py packages/maf-sandbox-mxc/src/maf_sandbox_mxc/_config.py packages/maf-sandbox-mxc/src/maf_sandbox_mxc/__init__.py packages/maf-sandbox-mxc/src/maf_sandbox_mxc/shared_store.py packages/maf-sandbox-mxc/src/maf_sandbox_mxc/_state.py packages/maf-sandbox-mxc/src/maf_sandbox_mxc/native_journal.py packages/maf-sandbox-mxc/src/maf_sandbox_mxc/remote_api.py packages/maf-sandbox-mxc/src/maf_sandbox_mxc/remote_host.py packages/maf-sandbox-mxc/src/maf_sandbox_mxc/remote_transfer.py tests/test_mxc_remote_api.py"
           uv run ruff check --fix $files || true
           uv run ruff format $files
           python - <<'PY'
@@ -37,7 +36,7 @@ jobs:
         run: uv run pyright
       - name: Managed setup security and recovery tests
         if: always()
-        run: uv run pytest -q packages/maf-sandbox-mxc/tests/test_managed_setup.py
+        run: uv run pytest -q packages/maf-sandbox-mxc/tests/test_managed_setup.py tests/test_mxc_native_journal.py tests/test_mxc_remote_api.py
 
   native:
     permissions:
@@ -56,7 +55,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: c1a81f7cef7d74f62d3ab077227bb101793e2080
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.13"

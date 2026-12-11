@@ -12,7 +12,6 @@ import socketserver
 import sqlite3
 import ssl
 import struct
-import tempfile
 import time
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
@@ -43,6 +42,7 @@ from .private_root import check_file, prepare
 from .remote_authority import Authority, Fence, Owner, Policy, Resource
 from .shared_store import MAX_SHARED_RESULT, SharedStore
 from .shared_store import Limits as Limits
+from .workspaces import LocalMxcWorkspaces, MxcWorkspaces, temporary_workspace
 
 MAX_FRAME = 8 * 1024**2
 MAX_PAYLOAD = 4 * 1024**2
@@ -168,6 +168,7 @@ class Coordinator:
         freshness_root: Path | None = None,
         scratch_policy: remote_scratch.Policy | None = None,
         fencing_policy: Policy = Policy(),
+        workspaces: MxcWorkspaces = LocalMxcWorkspaces(),
         boundary: Callable[[str], None] = lambda _: None,
     ):
         if enabled is not True:
@@ -189,6 +190,7 @@ class Coordinator:
             for k, v in grants.items()
         }
         self.sessions = {k: Session(dict(v.profile), v.limits) for k, v in sessions.items()}
+        self.workspaces = workspaces
         self.scratch_policy = scratch_policy
         self.fencing_policy = fencing_policy
         self.boundary = boundary
@@ -276,13 +278,18 @@ class Coordinator:
         if not path.exists() and not path.is_symlink():
             return
         prepare(path)
-        transfer.clear(path)
+        transfer.clear(path, self.workspaces)
+        if path.exists() or path.is_symlink():
+            raise Refused("transfer cleanup is incomplete")
 
     @contextmanager
     def _transfer(self) -> Generator[Path]:
         path = self.root / "transfer"
-        if path.exists():
+        if path.exists() or path.is_symlink():
             raise Refused("transfer cleanup is pending")
+        self.workspaces.reserve(path)
+        if not path.is_dir() or any(path.iterdir()):
+            raise Refused("invalid transfer workspace")
         prepare(path)
         try:
             yield path
@@ -806,7 +813,10 @@ class _Handler(socketserver.BaseRequestHandler):
 class Client:
     """No automatic retries: a transport failure may follow a committed publication."""
 
-    def __init__(self, address: tuple[str, int], context: ssl.SSLContext, hostname: str):
+    def __init__(
+        self, address: tuple[str, int], context: ssl.SSLContext, hostname: str,
+        *, workspaces: MxcWorkspaces = LocalMxcWorkspaces(),
+    ):
         if (
             not context.check_hostname
             or context.verify_mode != ssl.CERT_REQUIRED
@@ -816,6 +826,7 @@ class Client:
         self.address = address
         self.context = context
         self.hostname = hostname
+        self.workspaces = workspaces
 
     def call(self, operation: str, session: str, **arguments: object) -> dict[str, Any]:
         """Send one bounded request; resolve ambiguous writes with the original call identity."""
@@ -954,11 +965,7 @@ class Client:
             raise Refused("invalid download limits")
         if destination.exists() or destination.is_symlink():
             raise Refused("restore destination already exists")
-        with tempfile.TemporaryDirectory(
-            prefix="mxc-transfer-", dir=destination.parent
-        ) as temporary:
-            root = Path(temporary)
-            prepare(root)
+        with temporary_workspace(self.workspaces, destination.parent, "transfer") as root:
             staged = root / "checkpoint"
             with self._stream("restore", session, {"owner": owner}) as (connection, deadline):
                 response = _reply(connection, deadline)

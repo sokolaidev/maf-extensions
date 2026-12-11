@@ -35,6 +35,7 @@ from .host_store import (
     Refused as Refused,
 )
 from .private_root import check_file, prepare
+from .workspaces import LocalMxcWorkspaces, MxcWorkspaces
 
 MAX_SHARED_RESULT = 92 * CHUNK
 VERSION = 4
@@ -200,6 +201,7 @@ class SharedStore:
         prelaunch_recovery: bool = False,
         existing_only: bool = False,
         witness: freshness.Witness | None = None,
+        workspaces: MxcWorkspaces = LocalMxcWorkspaces(),
     ):
         if (
             limits.session_quota < SESSION_METADATA
@@ -209,6 +211,7 @@ class SharedStore:
         if type(prelaunch_recovery) is not bool or (prelaunch_recovery and physical_policy is None):
             raise Refused("pre-launch recovery requires an explicit physical policy")
         self.prelaunch_recovery = prelaunch_recovery
+        self.workspaces = workspaces
         self.witness = witness
         self.session = _name(session)
         self.limits = limits

@@ -19,7 +19,7 @@ from maf_sandbox import (
 )
 from maf_sandbox.testing import InMemoryStore
 from maf_sandbox_codeact import CodeactOutputs, make_codeact_tools
-from maf_sandbox_mxc._backend import MxcSandboxBackend
+from maf_sandbox_mxc import LocalMxcWorkspaces, MxcSandboxBackend
 from maf_sandbox_mxc._config import MxcSandboxConfig, startup_identity
 from maf_sandbox_mxc.host_call import digest
 from maf_sandbox_mxc.shared_store import Limits, ScratchLimits
@@ -40,7 +40,8 @@ def test_native_codeact_text_and_csv_chart(tmp_path, persistent):
         bundle = os.environ.get("MXC_SETUP_BUNDLE")
         if bundle:
             backend = await MxcSandboxBackend.prepare(
-                root=tmp_path / "store", bundle=Path(bundle), persistent=persistent
+                root=tmp_path / "store", workspaces=LocalMxcWorkspaces(tmp_path / "workspaces"),
+                bundle=Path(bundle), persistent=persistent
             )
         else:
             helper = Path(os.environ["MXC_ADAPTER_HELPER"])

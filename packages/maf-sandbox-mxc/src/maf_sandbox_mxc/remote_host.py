@@ -20,6 +20,7 @@ from .remote_api import Client, Session
 from .remote_authority import Authority, Fence, Owner
 from .shared_store import PATH_BYTES as PATH_BYTES
 from .shared_store import ScratchLimits, SharedStore
+from .workspaces import LocalMxcWorkspaces, MxcWorkspaces
 
 
 class Host:
@@ -36,10 +37,12 @@ class Host:
         storage: physical.Policy,
         *,
         owner: Owner | None = None,
+        workspaces: MxcWorkspaces = LocalMxcWorkspaces(),
     ):
         self.root = root
         self.host, self.boot, self.session = (_name(v) for v in (host, boot, session))
         self.config, self.scratch, self.storage = config, scratch, storage
+        self.workspaces = workspaces
         self.owner = owner
         if owner is not None:
             Authority._decode_owner(Authority._encode(owner))  # pyright: ignore[reportPrivateUsage]
@@ -65,6 +68,7 @@ class Host:
             },
             self.config.limits,
             physical_policy=self.storage,
+            workspaces=self.workspaces,
             prelaunch_recovery=True,
             existing_only=self.owner is not None and not provision,
         )

@@ -13,17 +13,22 @@ Durable MXC Python sessions, bounded helper transports and mutual-TLS coordinati
 - `files` and `streams` provide bounded transport for the separately qualified custom-kernel profiles.
 - `host_call` supervises the pinned native helper with bounded output. The legacy single-owner CLI and crash probes remain in repository tooling.
 
-The adapter depends on `maf-sandbox`; the underlying journal and transports use the Python standard library. Installing the Python wheel leaves the host runtime untouched. The first call to `prepare()` provisions the local runtime. Hosts can also supply explicit asset identities. Existing stores retain their original helper/profile bindings; packaging does not migrate checkpoints or change wire/store formats.
+The adapter depends on `maf-sandbox`; the underlying journal and transports use the Python standard library. Installing the Python wheel leaves the host runtime untouched. The first `prepare` call with host storage provisions the local runtime. Hosts can also supply explicit asset identities. Existing stores retain their original helper/profile bindings; packaging does not migrate checkpoints or change wire/store formats.
 
 ## Prepare a local backend
 
 On x86-64 Linux, the service account needs read/write access to `/dev/kvm`. On x64 Windows, enable Windows Hypervisor Platform. Use a private local filesystem with room for the archive, expanded rootfs, startup and checkpoint data. Use the same service account and root across restarts. A container running the host component also needs the hypervisor device and a persistent private volume to recover after container replacement.
 
 ```python
-from maf_sandbox import SandboxRouter
-from maf_sandbox_mxc import MxcSandboxBackend
+from pathlib import Path
 
-backend = await MxcSandboxBackend.prepare()
+from maf_sandbox import SandboxRouter
+from maf_sandbox_mxc import LocalMxcWorkspaces, MxcSandboxBackend
+
+# Paths come from the host application’s configuration.
+state = Path(host_config.mxc_state_directory)
+workspaces = LocalMxcWorkspaces(Path(host_config.mxc_temporary_directory))
+backend = await MxcSandboxBackend.prepare(root=state, workspaces=workspaces)
 try:
     router = SandboxRouter([backend])
     # Pass the router to the application's sandbox tools.
@@ -31,9 +36,9 @@ finally:
     await backend.aclose()
 ```
 
-The default root is `~/.maf-sandbox-mxc`. The backend selects the platform bundle, verifies the archive, helper and initrd, builds a pristine startup snapshot locally, and creates the SQLite journal before returning. Both fresh and persistent execution use SQLite for ownership, accounting and retry identities. No database server is required. Fresh mode starts guest Python from the baseline. For recoverable Python state, use `prepare(persistent=True)` with `SandboxRouter([backend], min_cleanup=Cleanup.RECLAIM)`. The modes have separate installation directories. A second owner is refused. Reopening verifies the assets and existing store without downloading or initializing again. Missing, corrupt or incompatible state needs explicit operator recovery.
+The host supplies an absolute durable root and an implementation of the `MxcWorkspaces` port. The backend selects the platform bundle, verifies the archive, helper and initrd, builds a pristine startup snapshot locally, and creates the SQLite journal before returning. Both fresh and persistent execution use SQLite for ownership, accounting and retry identities. No database server is required. Fresh mode starts guest Python from the baseline. For recoverable Python state, pass `persistent=True` to `prepare` with `SandboxRouter([backend], min_cleanup=Cleanup.RECLAIM)`. The modes have separate installation directories. A second owner is refused. Reopening verifies the assets and existing store without downloading or initializing again. Missing, corrupt or incompatible state needs explicit operator recovery.
 
-For offline setup pass `bundle=Path("/path/to/mxc-linux-x86_64.zip")` or the Windows equivalent. Both paths enforce the same pins. Use `root=Path(...)` for a service-owned location. The installation belongs to one host and one security principal. Remote coordination remains an explicit configuration. A hard interruption during initial preparation can leave a private `.setup-*` directory. After stopping setup processes, operators can remove that staging directory. Retained journals live in `fresh/journal` and `persistent/journal`.
+For offline setup pass `bundle=Path("/path/to/mxc-linux-x86_64.zip")` or the Windows equivalent. Both paths enforce the same pins. The host supplies the same dependencies for online and offline setup. The installation belongs to one host and one security principal. Remote coordination remains an explicit configuration. The provider leases private empty directories for installation, the bootstrap process home, and coordinator transfer staging. Installation and transfer staging must share a filesystem with their publication destination so a rename is atomic. The provider owns lease cleanup on success, failure and cancellation, and its host can collect abandoned leases after process loss. Native calls use a different lifetime: the provider reserves the journal-recorded `journal/scratch/<token>` address and releases its audited contents after the helper exits. This stable address lets a new process verify ownership and resume interrupted cleanup. A time-based temporary-directory sweep must exclude these reservations. Retained journals live in `fresh/journal` and `persistent/journal`.
 
 ### Sandbox protocol and data exposure
 
