@@ -135,7 +135,7 @@ class CompactionStack:
             version = SNAPSHOT_VERSION_WITH_WRITTEN_RECORDS
         else:
             version = SNAPSHOT_VERSION_WITHOUT_WRITTEN_RECORDS
-        stack = {
+        stack: dict[str, Any] = {
             "version": version,
             "kind": "composed" if composed else "record",
             "strategy": strategy,
