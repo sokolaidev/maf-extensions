@@ -137,12 +137,14 @@ jobs:
     permissions:
       contents: read
       actions: read
-    name: Installed wheel on ${{ matrix.platform }}
+    name: MXC ${{ matrix.check }} on ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
+        check: [installed-wheel, model-sample]
+        platform: [linux-x86_64, windows-x86_64]
         include:
           - os: ubuntu-24.04
             platform: linux-x86_64
@@ -176,6 +178,7 @@ jobs:
           name: mxc-${{ matrix.platform }}
           path: ${{ runner.temp }}/native-assets
       - name: Exercise the installed wheel and both router modes
+        if: matrix.check == 'installed-wheel'
         env:
           MXC_SETUP_BUNDLE: ${{ runner.temp }}/native-assets/mxc-${{ matrix.platform }}.zip
         run: |
@@ -189,6 +192,7 @@ jobs:
             --with "$RUNNER_TEMP"/wheels/maf_sandbox_codeact-*.whl --with pytest \
             python -m pytest -q -x -o tmp_path_retention_policy=failed .
       - name: Run the CodeAct agent with local Qwen inference
+        if: matrix.check == 'model-sample'
         timeout-minutes: 12
         working-directory: ${{ runner.temp }}
         env:
