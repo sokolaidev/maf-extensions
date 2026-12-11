@@ -324,4 +324,45 @@ The host application's on-call owns the decision to start a fresh session. The A
 
 In the [Standard AKS CodeAct handoff](https://github.com/sokolaidev/maf-extensions/issues/1238#issuecomment-7607172596), the first controller exited before acknowledging the first native call. A second host process was refused the same key until it recovered the old pod's exit-70 receipt. Its fresh session also excluded a competing launch, returned the expected result and confirmed disposal. Both hosts used the same namespace and credentials.
 
+#### Operator drill for permanent Azure Linux node loss
+
+**Pass condition.** An initialized guest loses its node. A second controller cannot acquire the same key while termination is uncertain. After an independently verified fence, exactly one fresh owner completes on a different node. Record the outcome under [#1238](https://github.com/sokolaidev/maf-extensions/issues/1238). The earlier Ubuntu controller handoff and this Azure Linux drill cover different failures.
+
+1. **Prepare the target.** Use a disposable Standard AKS Azure Linux user pool backed by a VM scale set, a dedicated application namespace, an approved digest of the **probe image** described above, and capacity for a replacement on a different eligible Azure Linux node. Verify the device-plugin rollout and a successful `positive` probe on a throwaway key. Record the original pool count, cluster power state, image digest and controller revision. Name the application operator who will admit a new request and the platform operator authorized to remove the test machine.
+2. **Start a guest and capture its identity.** Use the Bash setup below in both controller terminals. Give this drill a new thread ID and keep it for every subsequent command. On controller A, start `hold`. It initializes the guest, verifies that it can execute code, then holds a native call for up to 120 seconds. From the observer terminal, wait for the pod's `initialized` log entry. Capture the records below while the call is active. If the deadline expires before node loss, repeat with a fresh thread.
+
+   ```bash
+   key=(--scope fencing-drill --thread "${DRILL_THREAD:?}" --agent probe --kind codeact)
+   target=(--kubeconfig "${CONTROLLER_KUBECONFIG:?}" --context "${AKS_CONTEXT:?}" --namespace "${APP_NAMESPACE:?}")
+   ctl=(uv run --locked python scripts/hyperlight_aks.py)
+   k=(kubectl --kubeconfig "$CONTROLLER_KUBECONFIG" --context "$AKS_CONTEXT")
+   "${ctl[@]}" supervise "${target[@]}" "${key[@]}" --image "${IMAGE_DIGEST_REF:?}" --mode hold
+   ```
+
+   Use the dedicated namespace to identify the drill's single labelled owner. Set `OWNER` to its name and `NODE` to the bound node. Save the pod UID and generation, the same-name ConfigMap UID and its `data.generation`, `data.pod_uid` and `data.state`. Require the UIDs and generations to agree across the two objects where they refer to the pod, and the ledger to be `running`. Save the node UID, boot ID, OS image and provider ID. Map the provider ID to the subscription, node resource group, VM scale set and instance ID. Capture that instance's Azure VM ID before injecting loss. Keep raw identities in the private drill record.
+
+   ```bash
+   "${k[@]}" -n "$APP_NAMESPACE" get pods -l sandbox.sokol.ai/hyperlight-owner -o wide
+   "${k[@]}" -n "$APP_NAMESPACE" get pod "${OWNER:?}" -o 'custom-columns=UID:.metadata.uid,GEN:.metadata.annotations.sandbox\.sokol\.ai/generation,NODE:.spec.nodeName'
+   "${k[@]}" -n "$APP_NAMESPACE" get configmap "$OWNER" -o 'custom-columns=LEDGER:.metadata.uid,GEN:.data.generation,POD:.data.pod_uid,STATE:.data.state'
+   "${k[@]}" -n "$APP_NAMESPACE" logs "$OWNER" -c sandbox | grep initialized
+   "${k[@]}" get node "${NODE:?}" -o 'custom-columns=UID:.metadata.uid,BOOT:.status.nodeInfo.bootID,OS:.status.nodeInfo.osImage,PROVIDER:.spec.providerID'
+   "${k[@]}" get pods -A --field-selector "spec.nodeName=$NODE" -o wide
+   az vmss list-instances --subscription "${SUBSCRIPTION:?}" -g "${NODE_RG:?}" -n "${VMSS:?}" --query '[].{instance:instanceId,vm:vmId,id:id}' -o json
+   ```
+
+3. **Inject loss and challenge the reservation.** Confirm the observed node belongs to the disposable pool, runs Azure Linux, and carries only the drill pod and expected system DaemonSets. Cordon that exact node to prevent new scheduling. Leave the guest running. The platform operator removes that one machine through AKS. From terminal B, while the old reservation is still present, try `supervise` with the same key. Require the explicit `HyperlightPodReserved` error, the original ledger UID and generation, and no new pod UID. A timeout or authentication failure does not establish duplicate refusal. If A or B receives a valid termination receipt and releases ownership before the fence is needed, record ordinary recovery and mark the manual-fence case inconclusive. [AKS single-machine removal](https://learn.microsoft.com/azure/aks/delete-node-pool#remove-specific-vms-in-an-existing-node-pool)
+
+   ```bash
+   # Platform terminal, after matching NODE to the recorded VMSS instance.
+   "${k[@]}" cordon "$NODE"
+   az aks nodepool delete-machines --subscription "$SUBSCRIPTION" -g "${AKS_RG:?}" --cluster-name "${AKS_CLUSTER:?}" --name "${TEST_POOL:?}" --machine-names "$NODE"
+
+   # Controller B, after A loses contact and before anyone releases the old reservation.
+   "${ctl[@]}" supervise "${target[@]}" "${key[@]}" --image "$IMAGE_DIGEST_REF" --mode positive
+   ```
+
+4. **Prove the fence before releasing the key.** Save the successful AKS deletion operation, timestamp and correlation ID. From a separate read, repeat the VMSS inventory command against the recorded subscription and scale set. Require a successful response and absence of the old instance and VM ID. A failed lookup, an ambiguous or reused identity, or disappearance of the Kubernetes Node alone leaves ownership pending. Quiesce submissions from both controllers. Follow steps 3–4 of [Hand off a reserved scope](#hand-off-a-reserved-scope) using the saved UIDs and generation. If ordinary recovery already persisted an exact-pod receipt, use the controller's `recover` action. For manual release, record the platform operator and the infrastructure evidence in place of a guest exit code. Stop on any identity or resource-version mismatch.
+5. **Verify replacement and clean up.** Confirm the old pod and ledger are absent. On B repeat the `positive` command as one fresh request. Watch the pod and ledger from the other terminal so you capture their new UIDs, generation and node before automatic cleanup. Require a different node identity, a single fresh owner, exit 0, the probe's `complete` record and zero matching pods or ledgers afterwards. Restore the original pool and cluster state, remove drill-only resources, and retain the duplicate refusal, fence proof, replacement result and cleanup outcome. If a replacement was admitted before old-owner termination was proved, stop submissions and record a failed drill.
+
 See the [backend guide](../../docs/sandbox/backends/hyperlight.md#aks-deployment-design) and [research record](../../docs/sandbox/research/hyperlight-backend.md) for measured evidence and remaining deployment work.
