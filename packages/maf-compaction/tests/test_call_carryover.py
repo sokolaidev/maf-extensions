@@ -303,11 +303,10 @@ async def test_an_overridden_phase_still_runs_on_an_unchanged_prefix(
         await _run(_Rebuilding(handed), strategy, calls=5)
     assert strategy.calls_resumed == 4
     assert strategy.entries == 5
-    resumed = [
-        r.getMessage()
-        for r in caplog.records
-        if r.getMessage().startswith("Compaction pass:") and "incremental" in r.getMessage()
+    first, *resumed = [
+        r.getMessage() for r in caplog.records if r.getMessage().startswith("Compaction pass:")
     ]
+    assert "settled rounds" not in first
     assert len(resumed) == 4
     assert all(
         "; settled rounds not reused: a phase is overridden; seconds:" in line for line in resumed
@@ -559,7 +558,8 @@ async def test_each_carried_pass_says_why_it_did_not_reuse_its_settled_rounds(
         with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
             await _compact(strategy, host.hand())
         (line,) = [r.getMessage() for r in caplog.records if "Compaction pass:" in r.getMessage()]
-        notes.append(line.partition("incremental")[2].partition("; seconds:")[0])
+        _, note, rest = line.partition("; settled rounds")
+        notes.append(note + rest.partition("; seconds:")[0])
         host.answered(call)
 
     assert notes == [
