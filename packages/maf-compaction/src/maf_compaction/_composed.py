@@ -2140,6 +2140,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         resource_succeeded: That stage's ``succeeded`` hook for argument-based specs.
         resources_read: That stage's result hook for the resource slices a result carries.
         resources_changed: That stage's result hook for the resources a call actually changed.
+        resource_max_reread_ratio: That stage's ``max_reread_ratio``: under the sending
+            budget, a new resource edit that would leave more characters after it than this
+            many per character reclaimed is held, since a provider's prompt cache reads
+            nothing after an edit. A pass that begins over its sending budget makes held
+            edits whatever the limit. Off by default.
 
     Raises:
         ValueError: If the two phases measure against different ceilings or with different
@@ -2193,6 +2198,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         resource_succeeded: ResourceSucceeded | None = None,
         resources_read: ResourceResultKeys | None = None,
         resources_changed: ResourceResultKeys | None = None,
+        resource_max_reread_ratio: float | None = None,
     ) -> None:
         """Validate the pair and store it."""
         if tool_results.max_input_tokens != user_turns.max_input_tokens:
@@ -2455,10 +2461,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 succeeded=resource_succeeded,
                 resources_read=resources_read,
                 resources_changed=resources_changed,
+                max_reread_ratio=resource_max_reread_ratio,
             )
             if resource_tools or resources_read is not None or resources_changed is not None
             else None
         )
+        if self._superseded is None and resource_max_reread_ratio is not None:
+            raise ValueError("resource_max_reread_ratio needs resource tools or a result hook.")
         self._resources_latched = False
 
     def _record_worker(
@@ -4447,6 +4456,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             messages,
             across_reasoning=yielding,
             before_edit=None if handed is None else handed.editing,
+            # Over budget the prompt must shrink whatever the cache holds.
+            hold_for_cache=entry_tokens <= self._budget,
         )
         if handed is not None:
             handed.edited()
