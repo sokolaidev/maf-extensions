@@ -341,6 +341,8 @@ def test_timeout_drains_restart_before_process_teardown(
         assert ("wait for my next message." in prompt) is operator_resume
         provider = providers[0]
         body = {"messages": [{"role": "user", "content": prompt}]}
+        if initial_retry_policy:
+            body["messages"][0]["content"] += provider.before_request.__self__.initial_runtime_suffix
         provider.before_request(body)
         provider.before_response(body, stream("failed"))
         body["messages"].append(failure()["messages"][-1])
@@ -369,7 +371,11 @@ def test_timeout_drains_restart_before_process_teardown(
         agent,
         "execute",
         lambda command, *args, **kwargs: (
-            json.dumps([{"Id": IMAGE}]) if "inspect" in command else ""
+            json.dumps([{"Id": IMAGE}])
+            if "inspect" in command
+            else json.dumps({"host": "fixture-host", "os": "Linux 6.0 (x64)", "node": "v26.8.1"})
+            if "-p" in command
+            else ""
         ),
     )
     monkeypatch.setattr(agent, "request", timeout)
@@ -1033,7 +1039,7 @@ def test_policy_allows_only_the_exact_known_runtime_suffix(mutation: str) -> Non
     elif mutation == "duplicate":
         body["messages"][0]["content"] += suffix
     elif mutation == "missing":
-        body["messages"][0]["content"] = suffix
+        body["messages"][0]["content"] = suffix + " sample-turn=" + TURN
     original = copy.deepcopy(body)
     if mutation == "none":
         recovery.request(body)

@@ -147,7 +147,13 @@ def observations(
                     check = {}
                 public["recovery"]["policy_check"] = {
                     key: check.get(key)
-                    for key in ("content_format", "turn", "prompt_sha256", "runtime_sha256", "time_ns")
+                    for key in (
+                        "content_format",
+                        "turn",
+                        "prompt_sha256",
+                        "runtime_sha256",
+                        "time_ns",
+                    )
                 }
             if operator_resume:
                 check = recovery.get("resume_check", {})
