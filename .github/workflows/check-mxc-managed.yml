@@ -32,7 +32,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 2f4a5dfbee2d9386993b1581e8473caf3ea17220
+          ref: 3a3ebf1860bef1f100c574ee39d833811248e8ca
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.13"
@@ -67,7 +67,7 @@ jobs:
           printf '%s  %s\n' "$SERVER_SHA256" "$SERVER_ARCHIVE" | sha256sum --check
           mkdir inference-server
           if [[ "$RUNNER_OS" == Windows ]]; then
-            unzip -q "$SERVER_ARCHIVE" -d inference-server
+            python -m zipfile -e "$SERVER_ARCHIVE" inference-server
             executable=llama-server.exe
           else
             tar -xzf "$SERVER_ARCHIVE" -C inference-server
