@@ -502,14 +502,15 @@ def _paying_reach(costs: Sequence[tuple[int, int]], ratio: float) -> int:
     ``costs`` pairs each planned edit's following characters with the characters it reclaims,
     in any order. Everything after the earliest edit made is read again whichever later
     edits are made too, so the edits are taken from the least following to the most, each
-    judged with what it and the ones behind it reclaim together.
+    judged with what it and the ones behind it reclaim together. What those behind it
+    reclaim is no longer sent, so it comes off what the edit leaves to be read again.
     """
     reach = -1
-    reclaimed = 0
+    behind = 0
     for following, saving in sorted(costs):
-        reclaimed += saving
-        if reclaimed * ratio >= following:
+        if (behind + saving) * ratio >= following - behind:
             reach = following
+        behind += saving
     return reach
 
 

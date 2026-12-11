@@ -214,6 +214,12 @@ def test_edits_are_judged_by_what_follows_them_whatever_order_they_are_planned_i
     assert _paying_reach([(100, 100), (1_000, 10)], 1.0) == 100
 
 
+def test_what_later_edits_remove_is_not_counted_as_read_again() -> None:
+    """The 300 characters the later edit removes are not behind the earlier one any more."""
+    assert _paying_reach([(1_000, 500), (900, 300)], 1.0) == 1_000
+    assert _paying_reach([(1_000, 500), (900, 100)], 1.0) == -1
+
+
 @pytest.mark.parametrize("invalid", [-1.0, True, float("nan")])
 def test_the_limit_is_validated(invalid: Any) -> None:
     with pytest.raises(ValueError, match="max_reread_ratio"):
