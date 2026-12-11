@@ -44,7 +44,7 @@ from enum import StrEnum
 from functools import WRAPPER_ASSIGNMENTS, partial
 from itertools import accumulate
 from math import ceil, isfinite
-from time import monotonic
+from time import monotonic, time
 from types import CodeType, ModuleType
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from uuid import uuid4
@@ -1229,6 +1229,10 @@ class _RecordMergeWork:
             worker._record_answer_ready = None  # pyright: ignore[reportPrivateUsage]
             worker._record_work_current = None  # pyright: ignore[reportPrivateUsage]
 
+    def has_ready(self) -> bool:
+        """Whether :meth:`apply_ready` has an answer or a finished worker to take in."""
+        return bool(self._ready) or (self._task is not None and self._task.done())
+
     async def apply_ready(self, messages: list[Message]) -> bool:
         strategy = self.strategy
         if strategy is None:
@@ -2041,6 +2045,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             middleware. Defaults to five seconds, capped by the remaining chain time.
         worker_record_write_seconds: Time for each background record write, including batch
             preparation. Defaults to 120 seconds, independently of the foreground chain.
+        merge_cache_seconds: How long the provider keeps a prompt cached after a model call.
+            Set, a background record merge answer is applied only once that long has passed
+            since the session's last model call, when the re-read it causes is paid anyway, or
+            on a pass whose prompt is over the budget. Until then it stays ready and the pass
+            logs it as ``ready_deferred[warm_cache]``. None, the default, applies a ready answer
+            on the next pass, as before. Not part of the view fingerprint.
         merge_answer_cache_bytes: Maximum serialized UTF-8 bytes of refused merge answers,
             default 1 MiB. Oldest answers are evicted first; zero disables retention.
         supersede_key: Names the state a preserved message holds
@@ -2109,6 +2119,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         summarizer_records: bool = True,
         record_write_seconds: float = _DEFAULT_RECORD_WRITE_SECONDS,
         worker_record_write_seconds: float = _DEFAULT_WORKER_RECORD_WRITE_SECONDS,
+        merge_cache_seconds: float | None = None,
         supersede_key: SupersedeKey | None = None,
         resource_tools: Sequence[ResourceTool] = (),
         resource_key: ResourceKey | None = None,
@@ -2171,6 +2182,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             or worker_record_write_seconds <= 0
         ):
             raise ValueError("worker_record_write_seconds must be positive and finite.")
+        if merge_cache_seconds is not None and (
+            isinstance(merge_cache_seconds, bool)
+            or not isfinite(merge_cache_seconds)
+            or merge_cache_seconds <= 0
+        ):
+            raise ValueError("merge_cache_seconds must be positive and finite or None.")
         if type(record_merge_split_depth) is not int or record_merge_split_depth < 0:
             raise ValueError("record_merge_split_depth must be a non-negative integer.")
         if run_past_limit_factor is not None and (
@@ -2191,6 +2208,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self.chain_seconds = chain_seconds
         self.record_write_seconds = record_write_seconds
         self.worker_record_write_seconds = worker_record_write_seconds
+        self.merge_cache_seconds = merge_cache_seconds
+        # Wall-clock time of the session's last per-call pass, carried in the stack snapshot.
+        self.last_call_at: float | None = None
         self._write_deadlines = _RecordWriteDeadlines()
         self.record_merge_split_depth = record_merge_split_depth
         self.run_past_limit_factor = run_past_limit_factor
@@ -3661,6 +3681,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 del composed["record_write_seconds"]
             if self.worker_record_write_seconds == _DEFAULT_WORKER_RECORD_WRITE_SECONDS:
                 del composed["worker_record_write_seconds"]
+            # When a ready merge lands changes no view a pass writes, and the clock moves.
+            del composed["merge_cache_seconds"], composed["last_call_at"]
             if not self._summarizer_records:
                 composed[_SUMMARIZER_RECORDS_SETTING] = False
             if self._supersede_key is not None:
@@ -3843,7 +3865,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         try:
             # Bound before a view is resumed, which reads the marks of what it hides.
             with superseding(messages, self._supersede_key):
-                return await self._compact_before(messages, options=options)
+                changed = await self._compact_before(messages, options=options)
+            # The call this pass prepares is about to be sent: it is what warms the cache.
+            self.last_call_at = time()
+            return changed
         finally:
             self._pass_seconds = None
             self._log_merge_events(
@@ -4567,7 +4592,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         with _yielding_when(over_budget=over, policy=self.overflow_policy):
             await off_loop(self._refresh_merge_coverage, messages)
             if self._background is not None:
-                changed = await self._background.apply_ready(messages) or changed
+                changed = await self._apply_ready_merges(messages, over=over) or changed
         if (known_fit and not changed) or not await off_loop(self._over, messages):
             self._merge_event("under_budget")
             return changed
@@ -4626,6 +4651,29 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         else:
             self._chain_targets_reached += 1
         return changed
+
+    async def _apply_ready_merges(self, messages: list[Message], *, over: bool) -> bool:
+        """Take in the background worker's ready answers, unless the prompt cache is warm.
+
+        A merge rewrites earlier records, so the next request shares the provider's cache only
+        up to the first one it changed. With :attr:`merge_cache_seconds` set, a ready answer
+        waits while the session's last model call is more recent than that, and the prompt is
+        within the budget. It is applied on the first pass after the cache has lapsed, when the
+        re-read is paid anyway, or on a pass that needs the room.
+        """
+        background = self._background
+        if background is None:
+            return False
+        if self.merge_cache_seconds is not None and background.has_ready():
+            warm = (
+                self.last_call_at is not None
+                and time() - self.last_call_at < self.merge_cache_seconds
+            )
+            if warm and not over:
+                self._merge_event("ready_deferred", reason="warm_cache")
+                return False
+            self._merge_event("ready_applied", reason="over_budget" if warm else "cold_cache")
+        return await background.apply_ready(messages)
 
     def _replay_written_records(self, messages: list[Message]) -> bool:
         """Put back each summarizer-written record a list lacks, behind the group it follows.
