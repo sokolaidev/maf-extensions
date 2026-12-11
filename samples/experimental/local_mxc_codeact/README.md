@@ -1,6 +1,6 @@
 # Local MXC with CodeAct
 
-A one-turn Microsoft Agent Framework agent receives three sales rows and a request for total revenue. The LLM writes a pandas program and calls `execute_code`. CodeAct runs that program through a `SandboxRouter` backed by a local MXC microVM. The sample prints the Python from the model's tool call, the model's reply and the recorded tool result. Success requires generated code and a successful tool result with **73** on stdout.
+A one-turn Microsoft Agent Framework agent receives three sales rows and a request for total revenue. The LLM writes a pandas program and calls `execute_code`. CodeAct runs that program through a `SandboxRouter` backed by a local MXC microVM. The sample prints the Python from the model's tool call, the model's reply and the recorded tool result. Success requires generated code, a final successful tool result with **73** on stdout, and a matching agent reply.
 
 ## Prerequisites
 

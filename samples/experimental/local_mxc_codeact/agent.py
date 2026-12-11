@@ -22,8 +22,9 @@ AGENT_ID = "analyst"
 CODEACT_TOOL = "execute_code"
 DEFAULT_MODEL = "qwen3:4b-instruct-2507-q4_K_M"
 TASK = (
-    "Use execute_code to run Python with pandas. The sales rows (quantity, unit_price) "
-    "are (2, 7), (3, 5), (4, 11). Print just the integer total revenue, then report it."
+    "Use pandas to analyze three sales rows (quantity, unit_price): (2, 7), (3, 5), (4, 11). "
+    "Create a revenue column by multiplying the two values in each row. "
+    "Sum the revenue column across all rows and print that one integer on its own line."
 )
 
 
@@ -73,7 +74,8 @@ async def run(root: Path, bundle: Path | None, model: str | None) -> None:
             name=AGENT_ID,
             instructions=(
                 "Write a Python program for the user's calculation and call execute_code with it. "
-                "After a successful run, report the integer it printed."
+                "If stdout does not contain a single integer, fix the program and call the tool "
+                "again. Return only the integer from the successful tool result."
             ),
             tools=tools,
         ) as agent:
@@ -91,8 +93,10 @@ async def run(root: Path, bundle: Path | None, model: str | None) -> None:
         results = tool_results(response, CODEACT_TOOL)
         print(evidence("CodeAct tool results", results, "CodeAct results returned"))
         expected = f"{COMPLETED_TEXT}\nResult: ok\nstdout:\n73"
-        if not programs or not any(result.strip() == expected for result in results):
-            raise RuntimeError("Expected execute_code to complete with 73 on stdout.")
+        if not programs or not results or results[-1].strip() != expected:
+            raise RuntimeError("Expected the final execute_code call to print 73 on stdout.")
+        if response.text.strip() != "73":
+            raise RuntimeError("The agent's reply must match the integer printed by MXC.")
 
 
 if __name__ == "__main__":
