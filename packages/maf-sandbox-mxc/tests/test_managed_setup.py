@@ -5,9 +5,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import subprocess
+import sys
 import threading
+import urllib.request
 import zipfile
 from http.client import HTTPMessage
+from pathlib import Path
 from urllib.request import Request
 
 import pytest
@@ -20,7 +24,7 @@ from maf_sandbox_mxc.host_store import Refused
 
 @pytest.fixture
 def prepared_assets(monkeypatch):
-    platform_id = "windows-x86_64" if _setup.sys.platform == "win32" else "linux-x86_64"
+    platform_id = "windows-x86_64" if sys.platform == "win32" else "linux-x86_64"
     monkeypatch.setattr(_setup, "_platform", lambda: platform_id)
     monkeypatch.setitem(
         _setup.PINS, platform_id, ("0" * 64, hashlib.sha256(b"fixture").hexdigest())
@@ -29,9 +33,7 @@ def prepared_assets(monkeypatch):
 
     def bootstrap(stage, platform_id, bundle):
         builds.append(stage)
-        (stage / ("helper.exe" if _setup.sys.platform == "win32" else "helper")).write_bytes(
-            b"fixture"
-        )
+        (stage / ("helper.exe" if sys.platform == "win32" else "helper")).write_bytes(b"fixture")
         snapshot = stage / "agent/snapshot"
         snapshot.mkdir(parents=True)
         (snapshot / "index.json").write_bytes(b"{}")
@@ -169,5 +171,107 @@ def test_overlapping_first_use_has_one_installer(tmp_path, prepared_assets, monk
             backend = await first
             await backend.aclose()
         assert len(prepared_assets) == 1
+
+    asyncio.run(verify())
+
+
+def test_first_download_and_native_bootstrap_do_not_forward_host_credentials(tmp_path, monkeypatch):
+    platform_id = "windows-x86_64" if sys.platform == "win32" else "linux-x86_64"
+    monkeypatch.setattr(_setup, "_platform", lambda: platform_id)
+    monkeypatch.setenv("GITHUB_TOKEN", "test-only-canary")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:8080")
+    content = io.BytesIO()
+    with zipfile.ZipFile(content, "w") as archive:
+        archive.writestr("helper", b"fixture executable")
+        archive.writestr("initrd.cpio", b"pristine rootfs")
+
+    def pin(value):
+        return hashlib.sha256(value).hexdigest()
+
+    monkeypatch.setitem(
+        _setup.PINS, platform_id, (pin(content.getvalue()), pin(b"fixture executable"))
+    )
+    monkeypatch.setattr(_setup, "INITRD", pin(b"pristine rootfs"))
+    fetched, seeded = [], []
+
+    class Anonymous:
+        def open(self, url, *, timeout):
+            fetched.append(url)
+            assert timeout > 0
+            return io.BytesIO(content.getvalue())
+
+    def opener(proxy, redirect):
+        assert proxy.proxies == {}
+        assert isinstance(redirect, _setup._ReleaseRedirect)
+        return Anonymous()
+
+    def initialize(args, *, cwd, env, stdin, stdout, stderr, timeout, check):
+        stage = Path(env["MXC_HYPERLIGHT_HOME"])
+        assert Path(args[0]).parent == stage
+        assert args[1:] == ["prepare-startup"]
+        assert set(env) <= {
+            "SystemRoot",
+            "WINDIR",
+            "HOME",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "TMP",
+            "TEMP",
+            "TMPDIR",
+            "MXC_HYPERLIGHT_HOME",
+        }
+        assert Path(cwd).is_relative_to(stage) and Path(env["HOME"]) == Path(cwd)
+        assert stdin == stdout == stderr == subprocess.DEVNULL
+        assert timeout > 0 and check
+        snapshot = stage / "agent/snapshot"
+        snapshot.mkdir()
+        (snapshot / "index").write_bytes(b"baseline")
+        seeded.append(stage)
+
+    monkeypatch.setattr(urllib.request, "build_opener", opener)
+    monkeypatch.setattr(subprocess, "run", initialize)
+
+    async def verify():
+        first = await MxcSandboxBackend.prepare(root=tmp_path)
+        await first.aclose()
+        again = await MxcSandboxBackend.prepare(root=tmp_path)
+        await again.aclose()
+        assert not list(tmp_path.rglob("*.zip"))
+        assert not list(tmp_path.rglob("*.cpio"))
+        assert fetched == [f"{_setup.RELEASE}/mxc-{platform_id}.zip"]
+        assert len(seeded) == 1
+
+    asyncio.run(verify())
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows network paths")
+def test_windows_rejects_unc_before_filesystem_access():
+    with pytest.raises(Refused, match="local volume"):
+        _setup._require_local_volume(Path(r"\\mxc.invalid\share\bundle.zip"))
+
+
+def test_cancelled_install_waits_for_failure_cleanup(tmp_path, prepared_assets, monkeypatch):
+    entered, finish = threading.Event(), threading.Event()
+
+    def interrupt(*args):
+        entered.set()
+        assert finish.wait(15)
+        raise Refused("bootstrap interrupted")
+
+    monkeypatch.setattr(_setup, "_bootstrap", interrupt)
+
+    async def verify():
+        task = asyncio.create_task(MxcSandboxBackend.prepare(root=tmp_path))
+        try:
+            assert await asyncio.to_thread(entered.wait, 10)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert sorted(path.name for path in tmp_path.iterdir()) == ["setup.lock"]
 
     asyncio.run(verify())

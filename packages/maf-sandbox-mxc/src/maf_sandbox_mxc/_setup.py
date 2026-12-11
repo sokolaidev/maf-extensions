@@ -114,6 +114,9 @@ def _bootstrap(stage: Path, platform_id: str, bundle: Path | None) -> None:
         except urllib.error.URLError:
             raise Refused("MXC runtime download failed; supply the pinned offline bundle") from None
     else:
+        _require_local_volume(bundle)
+        if sys.platform == "win32":
+            _ordinary_path(bundle.absolute())
         if not bundle.is_file() or bundle.is_symlink() or bundle.is_junction():
             raise Refused("expected an offline MXC bundle file")
         with bundle.open("rb") as source:
@@ -164,10 +167,22 @@ def _bootstrap(stage: Path, platform_id: str, bundle: Path | None) -> None:
     (stage / "startup.sha256").write_text(startup_identity(agent / "snapshot"), encoding="ascii")
 
 
+def _require_local_volume(path: Path) -> None:
+    if sys.platform == "win32":
+        drive = path.absolute().anchor
+        if drive.startswith("\\\\"):
+            raise Refused("managed MXC setup requires a local volume")
+        drive_type = ctypes.WinDLL("kernel32").GetDriveTypeW
+        drive_type.argtypes = (ctypes.c_wchar_p,)
+        drive_type.restype = ctypes.c_uint
+        if drive_type(drive) not in (2, 3, 6):  # removable, fixed or RAM disk
+            raise Refused("managed MXC setup requires a local volume")
+
+
 def _ordinary_path(path: Path) -> None:
     if ".." in path.parts:
         raise Refused("managed MXC paths must not be redirected")
-    for part in (path, *path.parents):
+    for part in (*reversed(path.parents), path):
         try:
             metadata = part.lstat()
         except FileNotFoundError:
@@ -218,6 +233,7 @@ def prepare_local(
         raise ValueError("persistent must be a boolean")
     platform_id = _platform()
     base = (root if root is not None else Path.home() / ".maf-sandbox-mxc").absolute()
+    _require_local_volume(base)
     _ordinary_path(base)
     private_root.prepare(base)
     installed = base / ("persistent" if persistent else "fresh")

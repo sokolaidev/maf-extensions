@@ -263,10 +263,8 @@ class MxcSandboxBackend:
         try:
             config = await asyncio.shield(setup)
         except asyncio.CancelledError:
-            try:
-                await _finish(setup)
-            except Exception:
-                pass
+            # Release the installer lock before propagating the caller's cancellation.
+            await _finish(asyncio.gather(setup, return_exceptions=True))
             raise
         backend = cls(config)
         try:
