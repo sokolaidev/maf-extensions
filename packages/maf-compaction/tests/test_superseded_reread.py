@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import UserDict
 from copy import deepcopy
 from typing import Any
 
@@ -202,6 +203,33 @@ def test_the_arguments_an_edit_keeps_count_as_following() -> None:
 
     assert not strategy.apply(messages)
     assert messages[0].contents[0].arguments == call
+
+
+class _Opaque:
+    """A value JSON cannot write."""
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        UserDict({"file_name": "a.txt", "content": "c" * 400, "overwrite": True}),
+        {"file_name": "a.txt", "content": "c" * 400, "extra": _Opaque()},
+        {"file_name": "a.txt", "content": "c" * 400, 7: {"nested": UserDict({"k": b"bytes"})}},
+    ],
+)
+def test_arguments_json_cannot_write_are_still_measured(arguments: Any) -> None:
+    """Any mapping a call may carry, in the edited call and in one that only follows."""
+    messages = [
+        *_exchange("w1", WRITE, arguments, "File 'a.txt' written."),
+        *_exchange("other", "search", arguments, "nothing"),
+        *_write("w2"),
+        _filler(50_000),
+    ]
+    strategy = _strategy(max_reread_ratio=RATIO)
+
+    assert not strategy.apply(messages)
+    # Whether the stage can then make the edit is its own rule; measuring must not raise.
+    strategy.apply(messages, hold_for_cache=False)
 
 
 def test_edits_are_judged_by_what_follows_them_whatever_order_they_are_planned_in() -> None:

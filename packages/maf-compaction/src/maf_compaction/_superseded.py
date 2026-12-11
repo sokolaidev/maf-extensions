@@ -475,7 +475,12 @@ def _content_chars(content: Content) -> int:
 
 
 def _arguments_chars(arguments: Mapping[str, Any] | None) -> int:
-    return len(json.dumps(arguments or {}, ensure_ascii=False, separators=_COMPACT))
+    """A size for any mapping a call may carry: a measurement never fails a pass."""
+    plain = dict(arguments or {})
+    try:
+        return len(json.dumps(plain, ensure_ascii=False, separators=_COMPACT, default=str))
+    except (TypeError, ValueError, RecursionError):
+        return len(str(plain))
 
 
 def _chars_after(messages: Sequence[Message]) -> list[int]:
