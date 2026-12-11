@@ -1132,3 +1132,73 @@ def test_another_saved_record_does_not_vouch_for_a_reused_identity() -> None:
 
     assert not strategy._replay_written_records(trimmed)
     assert not any(_is_written_record(m) for m in trimmed)
+
+
+class _CutPast(_Summarizer):
+    """Answers a request for more than ``holds`` groups as cut off at the output limit."""
+
+    def __init__(self, holds: int, *, keeps: int) -> None:
+        super().__init__(rewrite=_record_of)
+        self.holds = holds
+        self.keeps = keeps
+
+    @property
+    def sizes(self) -> list[int]:
+        return [len(set(_CODE.findall(body))) for _, body in self.requests]
+
+    async def get_response(self, messages: list[Message], **kwargs: Any) -> Any:
+        response = await super().get_response(messages, **kwargs)
+        if self.sizes[-1] > self.holds:
+            lines = _RECORD_LINE.findall(response.messages[0].text)[: self.keeps]
+            response.messages[0] = Message(role="assistant", contents=[" ".join([*lines, "CO"])])
+            response.finish_reason = "length"
+        return response
+
+
+@pytest.mark.parametrize("keeps", [0, 1])
+async def test_a_cut_answer_halves_the_next_request_and_its_groups_are_asked_for_again(
+    keeps: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A batch too large for one answer is split, whether the cut answer covered a group or not."""
+    messages = _history()
+    summarizer = _CutPast(2, keeps=keeps)
+    strategy = _stopped(summarizer, budget=_budget())
+
+    with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+        await strategy(messages)
+
+    first, second = summarizer.sizes[:2]
+    assert first > 2 and second == (first + 1) // 2
+    assert all(later <= second for later in summarizer.sizes[1:])
+    assert summarizer.sizes[-1] <= 2, "the requests reach a size the answer holds"
+    assert "was cut off at the output limit" in caplog.text
+    assert "refused a summarizer-written record" not in caplog.text
+    assert len(_written(messages)) > keeps
+    state = strategy.session_state()
+    assert "unwritten_groups" not in state
+
+    restored = _stopped(_Summarizer(), budget=_budget())
+    restored.restore_session_state(state)
+    assert restored._write_deadlines.max_groups == strategy._write_deadlines.max_groups == 2
+
+
+async def test_an_answer_cut_for_a_single_group_is_a_refusal_and_ends_the_requests(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Halving stops at one group: cut again, that group is not asked for twice."""
+    original = _history()
+    summarizer = _CutPast(0, keeps=0)
+    strategy = _stopped(summarizer, budget=_budget())
+
+    with caplog.at_level(logging.WARNING, logger="maf_compaction._composed"):
+        await strategy(copy.deepcopy(original))
+
+    sizes = summarizer.sizes
+    assert sizes[-1] == 1 and sizes == sorted(sizes, reverse=True)
+    assert all(after == (before + 1) // 2 for before, after in zip(sizes, sizes[1:], strict=False))
+    assert "refused a summarizer-written record for 1 tool groups" in caplog.text
+    assert len(strategy.session_state()["unwritten_groups"]) == 1
+    first = summarizer.requests[-1][1]
+
+    await strategy(copy.deepcopy(original))
+    assert all(body != first for _, body in summarizer.requests[len(sizes) :])
