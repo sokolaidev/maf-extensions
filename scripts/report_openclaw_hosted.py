@@ -123,6 +123,22 @@ def observations(
                 for key in ("profile", "attempts", "failed_attempts", "same_turn_retry")
             }
             if initial_retry_policy:
+                diagnostic = recovery.get("policy_diagnostic", {})
+                public["recovery"]["policy_diagnostic"] = {
+                    key: diagnostic.get(key)
+                    for key in (
+                        "content_format",
+                        "actual_sha256",
+                        "actual_length",
+                        "expected_length",
+                        "initial_prompt_present",
+                        "policy_present",
+                        "prefix_length",
+                        "suffix_length",
+                        "first_mismatch",
+                        "mismatch_kind",
+                    )
+                }
                 check = recovery.get("policy_check", {})
                 if not isinstance(check, dict):
                     check = {}

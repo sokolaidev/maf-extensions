@@ -963,3 +963,19 @@ def test_operator_profile_refuses_conflicting_initial_policy_evidence() -> None:
         "prompt_sha256": "2754918c4213f03d550bc6bf4273ff3ad16f639ba48bb343bf7c35c2d1e45700"
     }
     assert not report.operator_resume_accepted(value)
+
+
+def test_policy_mismatch_diagnostics_do_not_retain_raw_prompt_text() -> None:
+    recovery = agent.WorkerRestart(lambda: None, lambda: None, initial_retry_policy=True)
+    body = policy_user()
+    expected = body["messages"][0]["content"]
+    body["messages"][0]["content"] = "PRIVATE_SENTINEL " + expected
+    with pytest.raises(RuntimeError, match="policy prompt changed"):
+        recovery.request(body)
+    diagnostic = recovery.policy_diagnostic
+    assert diagnostic["prefix_length"] == len("PRIVATE_SENTINEL ")
+    assert diagnostic["suffix_length"] == 0
+    assert diagnostic["initial_prompt_present"] and diagnostic["policy_present"]
+    assert diagnostic["first_mismatch"] == 0
+    assert "PRIVATE_SENTINEL" not in json.dumps(diagnostic)
+    assert not recovery.policy_check and not recovery.events

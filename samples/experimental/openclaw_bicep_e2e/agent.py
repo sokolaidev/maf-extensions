@@ -701,7 +701,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     "profile": recovery.profile,
                     "attempts": len(recovery.attempts),
                     **({"resume_check": recovery.resume_check} if operator_resume else {}),
-                    **({"policy_check": recovery.policy_check} if initial_retry_policy else {}),
+                    **(
+                        {
+                            "policy_check": recovery.policy_check,
+                            "policy_diagnostic": recovery.policy_diagnostic,
+                        }
+                        if initial_retry_policy
+                        else {}
+                    ),
                     "events": recovery.events,
                 },
             )

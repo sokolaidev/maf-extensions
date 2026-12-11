@@ -119,6 +119,7 @@ class WorkerRestart:
         require(not (operator_resume and initial_retry_policy), "Recovery profiles conflict")
         self.initial_retry_policy = initial_retry_policy
         self.policy_check: dict[str, Any] = {}
+        self.policy_diagnostic: dict[str, Any] = {}
         self.operator_resume = operator_resume
         self.resume_turn = ""
         self.resume_observed = False
@@ -189,10 +190,35 @@ class WorkerRestart:
         ):
             content, content_format = user_text(body)
             turn = self.turn_identity(body)
+            expected = INITIAL_RETRY_PROMPT + " sample-turn=" + turn
+            actual = content.strip() if isinstance(content, str) else ""
+            offset = actual.find(expected)
+            mismatch = 0
+            for left, right in zip(actual, expected, strict=False):
+                if left != right:
+                    break
+                mismatch += 1
+            self.policy_diagnostic = {
+                "content_format": content_format,
+                "actual_sha256": fingerprint(actual),
+                "actual_length": len(actual),
+                "expected_length": len(expected),
+                "initial_prompt_present": INITIAL_PROMPT in actual,
+                "policy_present": RETRY_POLICY.strip() in actual,
+                "prefix_length": offset if offset >= 0 else None,
+                "suffix_length": len(actual) - offset - len(expected) if offset >= 0 else None,
+                "first_mismatch": mismatch,
+                "mismatch_kind": {
+                    "\n": "newline",
+                    "\r": "carriage-return",
+                    "\t": "tab",
+                    " ": "space",
+                    '"': "double-quote",
+                    "'": "single-quote",
+                }.get(actual[mismatch : mismatch + 1], "other"),
+            }
             require(
-                isinstance(content, str)
-                and content.strip() == INITIAL_RETRY_PROMPT + " sample-turn=" + turn,
-                "Initial retry policy prompt changed",
+                isinstance(content, str) and actual == expected, "Initial retry policy prompt changed"
             )
             if not self.policy_check:
                 self.policy_check = {
@@ -340,7 +366,11 @@ class WorkerRestart:
             "failed_attempts": 1,
             "same_turn_retry": not self.operator_resume,
             **({"resume_check": self.resume_check} if self.operator_resume else {}),
-            **({"policy_check": self.policy_check} if self.initial_retry_policy else {}),
+            **(
+                {"policy_check": self.policy_check, "policy_diagnostic": self.policy_diagnostic}
+                if self.initial_retry_policy
+                else {}
+            ),
             "events": self.events,
         }
 
