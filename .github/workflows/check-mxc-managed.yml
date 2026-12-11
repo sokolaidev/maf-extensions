@@ -1,4 +1,4 @@
-name: Qualify real local inference with MXC CodeAct
+name: Qualify MXC review fixes
 on:
   push:
     branches: [antsok-mxc-3339-validation]
@@ -32,7 +32,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: 3a3ebf1860bef1f100c574ee39d833811248e8ca
+          ref: e72adb1195e1c0a5a2a8916bd84d31e8aa85556a
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.13"
@@ -52,6 +52,19 @@ jobs:
           github-token: ${{ github.token }}
           name: mxc-${{ matrix.platform }}
           path: ${{ runner.temp }}/native-assets
+      - name: Exercise the installed wheel and both router modes
+        env:
+          MXC_SETUP_BUNDLE: ${{ runner.temp }}/native-assets/mxc-${{ matrix.platform }}.zip
+        run: |
+          set -euo pipefail
+          uv build --package maf-sandbox-mxc --wheel --out-dir "$RUNNER_TEMP/wheels"
+          uv build --package maf-sandbox-codeact --wheel --out-dir "$RUNNER_TEMP/wheels"
+          mkdir "$RUNNER_TEMP/consumer"
+          cp tests/test_mxc_codeact_live.py packages/maf-sandbox-mxc/tests/test_managed_setup*.py "$RUNNER_TEMP/consumer/"
+          cd "$RUNNER_TEMP/consumer"
+          uv run --isolated --no-project --python 3.13 --with "$RUNNER_TEMP"/wheels/maf_sandbox_mxc-*.whl \
+            --with "$RUNNER_TEMP"/wheels/maf_sandbox_codeact-*.whl --with pytest \
+            python -m pytest -q -x -o tmp_path_retention_policy=failed .
       - name: Run the CodeAct agent with local Qwen inference
         timeout-minutes: 12
         working-directory: ${{ runner.temp }}
