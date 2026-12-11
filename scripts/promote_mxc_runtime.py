@@ -56,6 +56,13 @@ def verify_archives(directory: Path) -> dict[str, str]:
     return pins
 
 
+def check_inventory(github: GitHub, release_id: int, pins: dict[str, str]) -> None:
+    """Require exactly the two uploaded assets after read-back and after freezing a draft."""
+    assets = github.assets(release_id)
+    if len(assets) != len(pins) or {a["name"]: a["digest"] for a in assets} != pins:
+        raise ValueError("Incomplete runtime release inventory")
+
+
 def promote(github: GitHub, run_id: str, source: str, directory: Path) -> None:
     """Resume a matching partial draft or verify an existing immutable release."""
     if select_build(github, run_id) != source:
@@ -107,9 +114,7 @@ def promote(github: GitHub, run_id: str, source: str, directory: Path) -> None:
     evidence = Evidence(github)
     for name, expected in pins.items():
         evidence.retain(release, directory / name.removesuffix(".zip"), {name: expected})
-    assets = github.assets(rid)
-    if len(assets) != len(pins) or {a["name"]: a["digest"] for a in assets} != pins:
-        raise ValueError("Incomplete runtime release inventory")
+    check_inventory(github, rid, pins)
     if release["draft"]:
         github.request(
             f"{endpoint}/{rid}",
@@ -119,11 +124,15 @@ def promote(github: GitHub, run_id: str, source: str, directory: Path) -> None:
     published = decode(github.request(f"{endpoint}/{rid}"))
     if (
         published["draft"]
+        or published["prerelease"]
+        or published["target_commitish"] != source
         or published.get("immutable") is not True
         or published["tag_name"] != TAG
         or github.tag_commit(TAG) != source
     ):
         raise ValueError("Could not confirm immutable runtime publication")
+    if release["draft"]:
+        check_inventory(github, rid, pins)
 
 
 async def verify_public(directory: Path) -> None:
