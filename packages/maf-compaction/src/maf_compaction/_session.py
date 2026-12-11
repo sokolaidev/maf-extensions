@@ -13,6 +13,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import partial
+from math import isfinite
 from time import monotonic
 from typing import Any, Final, cast
 from uuid import uuid4
@@ -82,6 +83,9 @@ SNAPSHOT_VERSION: Final[int] = 14
 SNAPSHOT_VERSION_WITH_WRITTEN_RECORDS: Final[int] = 12
 SNAPSHOT_VERSION_WITHOUT_WRITTEN_RECORDS: Final[int] = 11
 
+#: The snapshot key of the session's last model call time, for ``merge_cache_seconds``.
+LAST_CALL_AT_STATE: Final[str] = "last_call_at"
+
 #: Set while a provider compacts stored history, in its after phase.
 _STORED_PASS: ContextVar[bool] = ContextVar("maf_compaction_stored_pass", default=False)
 
@@ -131,13 +135,22 @@ class CompactionStack:
             version = SNAPSHOT_VERSION_WITH_WRITTEN_RECORDS
         else:
             version = SNAPSHOT_VERSION_WITHOUT_WRITTEN_RECORDS
-        return {
+        stack: dict[str, Any] = {
             "version": version,
             "kind": "composed" if composed else "record",
             "strategy": strategy,
             "gate": self.gate.session_state(),
             "middleware": self.middleware.session_state(),
         }
+        # Outside the strategy's state, which views are bound to: the clock moves every call.
+        # Written only for a strategy that reads it, so other snapshots keep their shape.
+        if (
+            isinstance(self.strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy)
+            and self.strategy.merge_cache_seconds is not None
+            and self.strategy.last_call_at is not None
+        ):
+            stack[LAST_CALL_AT_STATE] = self.strategy.last_call_at
+        return stack
 
     def restore(self, data: dict[str, Any]) -> None:
         """Restore compatible state; legacy recall identities require an explicit rebuild."""
@@ -150,6 +163,14 @@ class CompactionStack:
             raise ValueError("Unsupported compaction state version or stack kind.")
         if isinstance(self.strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy):
             self.strategy.restore_session_state(data["strategy"])
+            last_call_at = data.get(LAST_CALL_AT_STATE)
+            self.strategy.last_call_at = (
+                float(last_call_at)
+                if isinstance(last_call_at, (int, float))
+                and not isinstance(last_call_at, bool)
+                and isfinite(last_call_at)
+                else None
+            )
         else:
             self.strategy.restore_decisions(RecordDecisions.from_dict(data["strategy"]))
         self.gate.restore_session_state(data["gate"])

@@ -44,7 +44,7 @@ from enum import StrEnum
 from functools import WRAPPER_ASSIGNMENTS, partial
 from itertools import accumulate
 from math import ceil, isfinite
-from time import monotonic
+from time import monotonic, time
 from types import CodeType, ModuleType
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from uuid import uuid4
@@ -1012,6 +1012,10 @@ class _RecordMergeWork:
         self._tasks: set[asyncio.Task[None]] = set()
         self._worker: ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy | None = None
         self._worker_captured_guarded: bool | None = None
+        # A retired worker whose completed merge sweep waits with the held merges.
+        self._held_sweep: (
+            tuple[ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy, bool | None] | None
+        ) = None
         # Held by each of the worker's steps on its thread (_offload.steps_locked).
         self._worker_steps = threading.Lock()
 
@@ -1064,6 +1068,7 @@ class _RecordMergeWork:
             task.cancel()
         self._task = None
         self._worker = None
+        self._held_sweep = None
         self._history = None
         self._ready.clear()
         self.defer_merges = False
@@ -1079,7 +1084,9 @@ class _RecordMergeWork:
     def retain(self) -> bool:
         """Detach this run's answers; a worker a stored pass did not start admits no more."""
         self._history = None
-        if self.strategy is None or (self._task is None and not self._ready):
+        if self.strategy is None or (
+            self._task is None and not self._ready and self._held_sweep is None
+        ):
             return False
         self.strategy._background = None  # pyright: ignore[reportPrivateUsage]
         self.defer_merges = self._task is not None and not self._task.done()
@@ -1124,9 +1131,11 @@ class _RecordMergeWork:
         history, self._history = self._history, None
         strategy = self.strategy
         budget = self._budget
+        # While merges are held, the worker only writes: a search would ask their batches again.
+        search = not self.merges_ready()
 
         def snapshot() -> tuple[BackgroundRecords, list[Message] | None, bool]:
-            merges = has_records(history) or has_records(response)
+            merges = search and (has_records(history) or has_records(response))
             writes = strategy._can_write_records()  # pyright: ignore[reportPrivateUsage]
             records = BackgroundRecords([], {}, 0, {})
             if not merges and not writes:
@@ -1203,7 +1212,13 @@ class _RecordMergeWork:
         self._worker_steps = threading.Lock()
         self._task = asyncio.create_task(
             self._run_worker(
-                strategy, worker, records.messages, self._worker_steps, write_history, written
+                strategy,
+                worker,
+                records.messages,
+                self._worker_steps,
+                write_history,
+                written,
+                search=search,
             ),
             context=self._run_context.copy(),
         )
@@ -1218,18 +1233,51 @@ class _RecordMergeWork:
         steps: threading.Lock,
         write_history: list[Message] | None,
         written: Callable[[PreparedWrite], None],
+        *,
+        search: bool = True,
     ) -> None:
         try:
             with steps_locked(steps), background_prompt_host(host, worker):
                 if prompt_host_current():
-                    await worker._prepare_record_merges(messages, write_history, written)  # pyright: ignore[reportPrivateUsage]
+                    await worker._prepare_record_merges(  # pyright: ignore[reportPrivateUsage]
+                        messages, write_history, written, search=search
+                    )
         finally:
             worker._log_merge_events("Compaction background worker finished")  # pyright: ignore[reportPrivateUsage]
             worker._background_records = None  # pyright: ignore[reportPrivateUsage]
             worker._record_answer_ready = None  # pyright: ignore[reportPrivateUsage]
             worker._record_work_current = None  # pyright: ignore[reportPrivateUsage]
 
-    async def apply_ready(self, messages: list[Message]) -> bool:
+    def _holds_merges(self) -> bool:
+        return any(isinstance(item, _PreparedMerge) for item in self._ready)
+
+    def _swept(self) -> bool:
+        worker = self._worker
+        return (
+            self._task is not None
+            and self._task.done()
+            and worker is not None
+            and worker._completed_merge_sweep is not None  # pyright: ignore[reportPrivateUsage]
+        )
+
+    def merges_ready(self) -> bool:
+        """Whether :meth:`apply_ready` has a merge answer or a finished merge sweep to take in."""
+        return self._holds_merges() or self._held_sweep is not None or self._swept()
+
+    async def _apply_prepared(
+        self,
+        strategy: ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
+        messages: list[Message],
+        hold_merges: bool,
+    ) -> bool:
+        prepared, self._ready = self._ready, []
+        if hold_merges:
+            self._ready = [item for item in prepared if isinstance(item, _PreparedMerge)]
+            prepared = [item for item in prepared if isinstance(item, PreparedWrite)]
+        return await strategy._apply_record_answers(messages, prepared)  # pyright: ignore[reportPrivateUsage]
+
+    async def apply_ready(self, messages: list[Message], *, hold_merges: bool = False) -> bool:
+        """Take in ready answers; ``hold_merges`` keeps merges and their worker for a later pass."""
         strategy = self.strategy
         if strategy is None:
             return False
@@ -1243,10 +1291,7 @@ class _RecordMergeWork:
                 "pass handed over.",
                 monotonic() - waited,
             )
-        prepared, self._ready = self._ready, []
-        changed = await strategy._apply_record_answers(  # pyright: ignore[reportPrivateUsage]
-            messages, prepared
-        )
+        changed = await self._apply_prepared(strategy, messages, hold_merges)
         # A worker step still writing what the search found is not read half way: the next
         # pass reads it instead. A finished worker holds no step, so its search is always read.
         if self._worker is not None and self._worker_steps.acquire(blocking=False):
@@ -1261,19 +1306,23 @@ class _RecordMergeWork:
             if worker is not None:
                 # The worker can publish its last answers while the foreground applies the first.
                 if self._ready:
-                    tail, self._ready = self._ready, []
-                    changed = await strategy._apply_record_answers(messages, tail) or changed  # pyright: ignore[reportPrivateUsage]
+                    changed = await self._apply_prepared(strategy, messages, hold_merges) or changed
                 if self._stored or (
                     worker._background_requests and worker._background_requests.closed  # pyright: ignore[reportPrivateUsage]
                 ):
                     self.defer_merges = False
                 self._stored = False
-                changed = (
-                    await strategy._apply_completed_merge_sweep(  # pyright: ignore[reportPrivateUsage]
-                        messages, worker, captured_guarded=self._worker_captured_guarded
-                    )
-                    or changed
+                if worker._completed_merge_sweep is not None:  # pyright: ignore[reportPrivateUsage]
+                    # A later worker writes only, so this stays the sweep to apply.
+                    self._held_sweep = (worker, self._worker_captured_guarded)
+        if not hold_merges and self._held_sweep is not None:
+            (worker, guarded), self._held_sweep = self._held_sweep, None
+            changed = (
+                await strategy._apply_completed_merge_sweep(  # pyright: ignore[reportPrivateUsage]
+                    messages, worker, captured_guarded=guarded
                 )
+                or changed
+            )
         return changed
 
 
@@ -2041,6 +2090,15 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             middleware. Defaults to five seconds, capped by the remaining chain time.
         worker_record_write_seconds: Time for each background record write, including batch
             preparation. Defaults to 120 seconds, independently of the foreground chain.
+        merge_cache_seconds: How long the provider keeps a prompt cached after a model call.
+            Set, a background record merge answer is applied only once that long has passed
+            since the session's last model call, when the re-read it causes is paid anyway, or
+            on a pass whose prompt is over the budget. Until then it stays ready and the pass
+            logs it as ``ready_deferred[warm_cache]``; prepared record writes are applied as
+            before. Only :meth:`compact_before` records the call time, so a wiring that compacts
+            only at run boundaries applies every answer, counted ``ready_applied[no_call]``.
+            None, the default, applies a ready answer on the next pass, as before. Not part of
+            the view fingerprint.
         merge_answer_cache_bytes: Maximum serialized UTF-8 bytes of refused merge answers,
             default 1 MiB. Oldest answers are evicted first; zero disables retention.
         supersede_key: Names the state a preserved message holds
@@ -2109,6 +2167,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         summarizer_records: bool = True,
         record_write_seconds: float = _DEFAULT_RECORD_WRITE_SECONDS,
         worker_record_write_seconds: float = _DEFAULT_WORKER_RECORD_WRITE_SECONDS,
+        merge_cache_seconds: float | None = None,
         supersede_key: SupersedeKey | None = None,
         resource_tools: Sequence[ResourceTool] = (),
         resource_key: ResourceKey | None = None,
@@ -2171,6 +2230,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             or worker_record_write_seconds <= 0
         ):
             raise ValueError("worker_record_write_seconds must be positive and finite.")
+        if merge_cache_seconds is not None and (
+            isinstance(merge_cache_seconds, bool)
+            or not isfinite(merge_cache_seconds)
+            or merge_cache_seconds <= 0
+        ):
+            raise ValueError("merge_cache_seconds must be positive and finite or None.")
         if type(record_merge_split_depth) is not int or record_merge_split_depth < 0:
             raise ValueError("record_merge_split_depth must be a non-negative integer.")
         if run_past_limit_factor is not None and (
@@ -2191,6 +2256,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self.chain_seconds = chain_seconds
         self.record_write_seconds = record_write_seconds
         self.worker_record_write_seconds = worker_record_write_seconds
+        self.merge_cache_seconds = merge_cache_seconds
+        # Wall-clock time of the session's last per-call pass, carried in the stack snapshot.
+        self.last_call_at: float | None = None
         self._write_deadlines = _RecordWriteDeadlines()
         self.record_merge_split_depth = record_merge_split_depth
         self.run_past_limit_factor = run_past_limit_factor
@@ -2521,6 +2589,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         messages: list[Message],
         write_history: list[Message] | None,
         written: Callable[[PreparedWrite], None],
+        *,
+        search: bool = True,
     ) -> None:
         self._completed_merge_sweep = None
         token = self._chain_deadline.set(None)
@@ -2541,6 +2611,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                             BackgroundRecords.capture, write_history
                         )
                         messages = self._background_records.messages
+            if not search:
+                return
             if not outlives_run and self.chain_seconds is not None:
                 self._chain_deadline.set(monotonic() + self.chain_seconds)
             await off_loop(self._annotate_messages, messages)
@@ -3661,6 +3733,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 del composed["record_write_seconds"]
             if self.worker_record_write_seconds == _DEFAULT_WORKER_RECORD_WRITE_SECONDS:
                 del composed["worker_record_write_seconds"]
+            # When a ready merge lands changes no view a pass writes, and the clock moves.
+            del composed["merge_cache_seconds"], composed["last_call_at"]
             if not self._summarizer_records:
                 composed[_SUMMARIZER_RECORDS_SETTING] = False
             if self._supersede_key is not None:
@@ -3843,7 +3917,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         try:
             # Bound before a view is resumed, which reads the marks of what it hides.
             with superseding(messages, self._supersede_key):
-                return await self._compact_before(messages, options=options)
+                changed = await self._compact_before(messages, options=options)
+            # The call this pass prepares is about to be sent: it is what warms the cache.
+            self.last_call_at = time()
+            return changed
         finally:
             self._pass_seconds = None
             self._log_merge_events(
@@ -4567,7 +4644,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         with _yielding_when(over_budget=over, policy=self.overflow_policy):
             await off_loop(self._refresh_merge_coverage, messages)
             if self._background is not None:
-                changed = await self._background.apply_ready(messages) or changed
+                changed = await self._apply_ready_merges(messages, over=over) or changed
         if (known_fit and not changed) or not await off_loop(self._over, messages):
             self._merge_event("under_budget")
             return changed
@@ -4625,6 +4702,36 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._chain_targets_missed += 1
         else:
             self._chain_targets_reached += 1
+        return changed
+
+    async def _apply_ready_merges(self, messages: list[Message], *, over: bool) -> bool:
+        """Take in the background worker's ready answers, unless the prompt cache is warm.
+
+        A merge rewrites earlier records, so the next request shares the provider's cache only
+        up to the first one it changed. With :attr:`merge_cache_seconds` set, a ready answer
+        waits while the session's last model call is more recent than that, and the prompt is
+        within the budget. It is applied on the first pass after the cache has lapsed, when the
+        re-read is paid anyway, or on a pass that needs the room. Prepared record writes are
+        applied as before.
+        """
+        background = self._background
+        if background is None:
+            return False
+        if self.merge_cache_seconds is None:
+            return await background.apply_ready(messages)
+        warm = (
+            self.last_call_at is not None and time() - self.last_call_at < self.merge_cache_seconds
+        )
+        # Decided before the writes apply: the worker can publish a merge while they do.
+        hold = warm and not over
+        if not hold and background.merges_ready():
+            reason = (
+                "over_budget" if warm else "no_call" if self.last_call_at is None else "cold_cache"
+            )
+            self._merge_event("ready_applied", reason=reason)
+        changed = await background.apply_ready(messages, hold_merges=hold)
+        if hold and background.merges_ready():
+            self._merge_event("ready_deferred", reason="warm_cache")
         return changed
 
     def _replay_written_records(self, messages: list[Message]) -> bool:
