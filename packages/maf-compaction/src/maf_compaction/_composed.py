@@ -4692,18 +4692,19 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         background = self._background
         if background is None:
             return False
-        hold = False
-        if self.merge_cache_seconds is not None and background.merges_ready():
-            warm = (
-                self.last_call_at is not None
-                and time() - self.last_call_at < self.merge_cache_seconds
-            )
-            hold = warm and not over
-            if hold:
-                self._merge_event("ready_deferred", reason="warm_cache")
-            else:
-                self._merge_event("ready_applied", reason="over_budget" if warm else "cold_cache")
-        return await background.apply_ready(messages, hold_merges=hold)
+        if self.merge_cache_seconds is None:
+            return await background.apply_ready(messages)
+        warm = (
+            self.last_call_at is not None and time() - self.last_call_at < self.merge_cache_seconds
+        )
+        # Decided before the writes apply: the worker can publish a merge while they do.
+        hold = warm and not over
+        if not hold and background.merges_ready():
+            self._merge_event("ready_applied", reason="over_budget" if warm else "cold_cache")
+        changed = await background.apply_ready(messages, hold_merges=hold)
+        if hold and background.merges_ready():
+            self._merge_event("ready_deferred", reason="warm_cache")
+        return changed
 
     def _replay_written_records(self, messages: list[Message]) -> bool:
         """Put back each summarizer-written record a list lacks, behind the group it follows.

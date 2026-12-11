@@ -183,6 +183,32 @@ async def test_a_warm_pass_holds_merges_and_applies_the_writes_beside_them(monke
         await work.close()
 
 
+async def test_a_merge_published_while_writes_apply_waits_on_a_warm_pass(monkeypatch):
+    _, other, _ = await _prepared_writes()
+    writes = [item for item in other._ready if isinstance(item, PreparedWrite)]
+    await other.close()
+    strategy, work, messages = await ready(monkeypatch, last_call_ago=1)
+    try:
+        merges, work._ready[:] = list(work._ready), writes
+        assert not work.merges_ready(), "the premise: only writes are ready when the pass starts"
+        applied: list[object] = []
+
+        async def record(_messages, prepared):
+            if not applied:
+                work._ready.extend(merges)
+            applied.extend(prepared)
+            return bool(prepared)
+
+        monkeypatch.setattr(strategy, "_apply_record_answers", record)
+        assert await strategy._apply_ready_merges(messages, over=False)
+        assert applied == writes
+        assert work._ready == merges, "a merge the worker publishes mid-pass waits too"
+        assert work._task is not None
+        assert strategy._merge_event_counts["ready_deferred[warm_cache]"] == 1
+    finally:
+        await work.close()
+
+
 async def test_a_per_call_pass_marks_the_call_time(monkeypatch):
     monkeypatch.setattr("maf_compaction._composed.time", lambda: NOW)
     stack = build_stack()
