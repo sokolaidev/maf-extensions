@@ -80,6 +80,9 @@ async def test_a_ready_merge_is_applied_when_no_call_was_made_yet(monkeypatch):
     try:
         await strategy(messages)
         assert strategy.records_merged == 1
+        assert strategy._merge_event_counts["ready_applied[no_call]"] == 1, (
+            "a wiring that never records a call is told apart from a lapsed cache"
+        )
     finally:
         await work.close()
 

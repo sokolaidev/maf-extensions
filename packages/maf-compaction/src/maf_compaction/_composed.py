@@ -2076,8 +2076,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             since the session's last model call, when the re-read it causes is paid anyway, or
             on a pass whose prompt is over the budget. Until then it stays ready and the pass
             logs it as ``ready_deferred[warm_cache]``; prepared record writes are applied as
-            before. None, the default, applies a ready answer on the next pass, as before. Not
-            part of the view fingerprint.
+            before. Only :meth:`compact_before` records the call time, so a wiring that compacts
+            only at run boundaries applies every answer, counted ``ready_applied[no_call]``.
+            None, the default, applies a ready answer on the next pass, as before. Not part of
+            the view fingerprint.
         merge_answer_cache_bytes: Maximum serialized UTF-8 bytes of refused merge answers,
             default 1 MiB. Oldest answers are evicted first; zero disables retention.
         supersede_key: Names the state a preserved message holds
@@ -4700,7 +4702,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # Decided before the writes apply: the worker can publish a merge while they do.
         hold = warm and not over
         if not hold and background.merges_ready():
-            self._merge_event("ready_applied", reason="over_budget" if warm else "cold_cache")
+            reason = (
+                "over_budget" if warm else "no_call" if self.last_call_at is None else "cold_cache"
+            )
+            self._merge_event("ready_applied", reason=reason)
         changed = await background.apply_ready(messages, hold_merges=hold)
         if hold and background.merges_ready():
             self._merge_event("ready_deferred", reason="warm_cache")
