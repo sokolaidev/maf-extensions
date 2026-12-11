@@ -477,13 +477,18 @@ jobs:
                   break
               source = path.read_text(errors="replace")
               for line in lines:
-                  token = line[:40]
-                  index = source.find(token)
-                  if len(token) >= 15 and index >= 0:
-                      print("Public package source match:", path.relative_to(package).as_posix(), repr(source[max(0,index-100):index+400]))
-                      found += 1
+                  tokens = [line[start:start + 30] for start in range(0, max(0, len(line) - 29), 10)]
+                  for token in tokens:
+                      index = source.find(token)
+                      if index >= 0:
+                          print("Public package source match:", path.relative_to(package).as_posix(), repr(source[max(0,index-100):index+400]))
+                          found += 1
+                          break
+                  if found >= 10:
                       break
           print("Public package matches:", found)
+          import re
+          print("Suffix character structure:", json.dumps({"words": len(suffix.split()), "letters": sum(c.isalpha() for c in suffix), "digits": sum(c.isdigit() for c in suffix), "spaces": suffix.count(" "), "punctuation": {c: suffix.count(c) for c in "[]{}():;.,!?_-/\\\\'\"*=" if c in suffix}}))
           PY
       - name: Record bounded evidence and independently check owner scope
         if: always()
