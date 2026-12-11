@@ -208,6 +208,9 @@ class WorkerRestart:
                 "prefix_length": offset if offset >= 0 else None,
                 "suffix_length": len(actual) - offset - len(expected) if offset >= 0 else None,
                 "first_mismatch": mismatch,
+                "timestamp_newline": bool(re.match(r"^\[[^\]\n]* UTC\]\n", actual)),
+                "timestamp_space": bool(re.match(r"^\[[^\]\n]* UTC\] ", actual)),
+                "whitespace_matches": " ".join(actual.split()) == " ".join(expected.split()),
                 "mismatch_kind": {
                     "\n": "newline",
                     "\r": "carriage-return",
@@ -218,7 +221,8 @@ class WorkerRestart:
                 }.get(actual[mismatch : mismatch + 1], "other"),
             }
             require(
-                isinstance(content, str) and actual == expected, "Initial retry policy prompt changed"
+                isinstance(content, str) and actual == expected,
+                "Initial retry policy prompt changed",
             )
             if not self.policy_check:
                 self.policy_check = {

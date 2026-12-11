@@ -136,6 +136,9 @@ def observations(
                         "prefix_length",
                         "suffix_length",
                         "first_mismatch",
+                        "timestamp_newline",
+                        "timestamp_space",
+                        "whitespace_matches",
                         "mismatch_kind",
                     )
                 }
