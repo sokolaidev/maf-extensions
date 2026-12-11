@@ -3814,6 +3814,12 @@ _MAX_ASK_LEAD: Final = 16
 _CALL_IDENTITY_PREFIXES: Final = ("occurrence:", "message:", "call:")
 
 
+def _recall_prompt(text: str) -> Message:
+    return as_compaction_context(
+        Message("user", [text], additional_properties={RECALL_PROMPT_KEY: True})
+    )
+
+
 def _without_recall_prompt(messages: Sequence[Message]) -> list[Message]:
     return [
         message for message in messages if not message.additional_properties.get(RECALL_PROMPT_KEY)
@@ -4182,10 +4188,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             anchors[start] = text
         self._kept_asks = kept
         for index in sorted(anchors, reverse=True):
-            messages.insert(
-                index,
-                Message("user", [anchors[index]], additional_properties={RECALL_PROMPT_KEY: True}),
-            )
+            messages.insert(index, _recall_prompt(anchors[index]))
         return bool(anchors)
 
     def forget_pending(self) -> None:
@@ -4689,9 +4692,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             nonlocal prompt, sent_ask, answering_record, kept_sent
             instruction = self._ask_text()
             prompt = (
-                as_compaction_context(
-                    Message("user", [instruction], additional_properties={RECALL_PROMPT_KEY: True})
-                )
+                _recall_prompt(instruction)
                 if forced_this_call and instruction is not None
                 else None
             )
