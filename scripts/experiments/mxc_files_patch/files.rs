@@ -47,6 +47,12 @@ fn state(w: &Workspace) -> Result<(Vec<u8>, Vec<u8>)> {
     if meta.len() > META { return Err("workspace metadata exceeds bound".into()); } Ok((meta, data))
 }
 pub fn run(args: &[String]) -> Result<bool> {
+    if args.len() == 2 && args[1] == "prepare-startup" {
+        if !crate::backend::fresh_control() {
+            return Err("could not initialize fresh agent startup".into());
+        }
+        return Ok(true);
+    }
     if !matches!(args.get(1).map(String::as_str), Some("call-files" | "execute-files" | "call-directory" | "execute-directory")) { return Ok(false); }
     if args.len() != 8 { return Err("invalid file arguments".into()); }
     owner::watch();

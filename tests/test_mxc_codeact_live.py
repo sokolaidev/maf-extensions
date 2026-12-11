@@ -25,7 +25,8 @@ from maf_sandbox_mxc.host_call import digest
 from maf_sandbox_mxc.shared_store import Limits, ScratchLimits
 
 pytestmark = pytest.mark.skipif(
-    not os.environ.get("MXC_ADAPTER_HELPER"), reason="native MXC opt-in"
+    not (os.environ.get("MXC_ADAPTER_HELPER") or os.environ.get("MXC_SETUP_BUNDLE")),
+    reason="native MXC opt-in",
 )
 
 
@@ -35,23 +36,28 @@ def text(answer):
 
 @pytest.mark.parametrize("persistent", [False, True])
 def test_native_codeact_text_and_csv_chart(tmp_path, persistent):
-    helper = Path(os.environ["MXC_ADAPTER_HELPER"])
-    startup = Path(os.environ["MXC_ADAPTER_STARTUP"])
-    config = MxcSandboxConfig(
-        helper,
-        startup,
-        tmp_path / "store",
-        "mxc-1.0.1-directory-closed-v1",
-        digest(helper),
-        startup_identity(startup),
-        Limits(32 * 1024**3, 64 * 1024**3, result_bytes=32 * 1024**2),
-        ScratchLimits(6 * 1024**3, 100_000, 12 * 1024**3),
-        persistent=persistent,
-    )
-
     async def check():
-        backend = MxcSandboxBackend(config)
-        await backend.initialize()
+        bundle = os.environ.get("MXC_SETUP_BUNDLE")
+        if bundle:
+            backend = await MxcSandboxBackend.prepare(
+                root=tmp_path / "store", bundle=Path(bundle), persistent=persistent
+            )
+        else:
+            helper = Path(os.environ["MXC_ADAPTER_HELPER"])
+            startup = Path(os.environ["MXC_ADAPTER_STARTUP"])
+            config = MxcSandboxConfig(
+                helper,
+                startup,
+                tmp_path / "store",
+                "mxc-1.0.1-directory-closed-v1",
+                digest(helper),
+                startup_identity(startup),
+                Limits(32 * 1024**3, 64 * 1024**3, result_bytes=32 * 1024**2),
+                ScratchLimits(6 * 1024**3, 100_000, 12 * 1024**3),
+                persistent=persistent,
+            )
+            backend = MxcSandboxBackend(config)
+            await backend.initialize()
         router = SandboxRouter(
             [backend], min_cleanup=Cleanup.RECLAIM if persistent else Cleanup.DISPOSE
         )

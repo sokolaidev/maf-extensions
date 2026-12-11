@@ -11,6 +11,7 @@ from collections.abc import AsyncGenerator, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, asynccontextmanager
 from dataclasses import dataclass, fields, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from maf_sandbox import (
@@ -36,11 +37,13 @@ from ._admission import Admission
 from ._channel import MxcProgramChannel
 from ._config import MxcSandboxConfig
 from ._files import GUEST_ROOT, Files
+from ._setup import DEFAULT_LIMITS, DEFAULT_SCRATCH, prepare_local
 from ._state import Catalog
 from .coordinator_binding import MxcCoordinatorBinding, RemoteCatalog
 from .files.request import Request, name
 from .files.transport import GuestProgramError
 from .host_store import Refused
+from .shared_store import Limits, ScratchLimits
 
 
 async def _finish[T](future: asyncio.Future[T]) -> T:
@@ -242,6 +245,36 @@ class MxcSandboxBackend:
         )
         if recovery_supported:
             self.declarations = replace(self.declarations, recovers_state=config.persistent)
+
+    @classmethod
+    async def prepare(
+        cls,
+        *,
+        root: Path | None = None,
+        bundle: Path | None = None,
+        persistent: bool = False,
+        limits: Limits = DEFAULT_LIMITS,
+        scratch: ScratchLimits = DEFAULT_SCRATCH,
+    ) -> MxcSandboxBackend:
+        """Prepare the local runtime and journal. Release ownership with aclose()."""
+        setup = asyncio.create_task(
+            asyncio.to_thread(prepare_local, root, bundle, persistent, limits, scratch)
+        )
+        try:
+            config = await asyncio.shield(setup)
+        except asyncio.CancelledError:
+            try:
+                await _finish(setup)
+            except Exception:
+                pass
+            raise
+        backend = cls(config)
+        try:
+            await backend.work(lambda _: None)
+        except BaseException:
+            await backend.aclose()
+            raise
+        return backend
 
     async def initialize(self) -> None:
         """Provision a new private journal explicitly; never overwrite an existing root."""
