@@ -1,41 +1,125 @@
-name: Rehearse MXC runtime promotion
+name: Qualify MXC promotion candidates on native hosts
 on:
   push:
     branches: [antsok-mxc-3339-validation]
 permissions:
   contents: read
   actions: read
+defaults:
+  run:
+    shell: bash
 jobs:
-  verify:
+  select:
     runs-on: ubuntu-24.04
-    timeout-minutes: 18
+    outputs:
+      run_id: ${{ steps.select.outputs.run_id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: bc9e1d85d23c7e19c16f99236b0b8cd72387e268
+          ref: b487b4efc7ac5b069171c6cf2d756309ffd192ac
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.13"
-      - name: Select the original build through the read-only API
+      - name: Choose the retained build
         id: select
         env:
           GH_TOKEN: ${{ github.token }}
         run: uv run --locked python scripts/promote_mxc_runtime.py select
+  native:
+    needs: select
+    permissions:
+      contents: read
+      actions: read
+    name: Installed wheel on ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+            server_archive: llama-b13146-bin-ubuntu-x64.tar.gz
+            server_sha256: 804a500dba2cd0096970128fa826a8ba9b60c614ec190407d6ca520183aa9dda
+          - os: windows-latest
+            platform: windows-x86_64
+            server_archive: llama-b13146-bin-win-cpu-x64.zip
+            server_sha256: 8664888616ebdfbccf2c0bc0f41506631c36eaff766e220deaf40a5d8a28cdc8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: b487b4efc7ac5b069171c6cf2d756309ffd192ac
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+      - name: Permit runner-owned KVM access
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          printf 'KERNEL=="kvm", OWNER="%s", MODE="0600"\n' "$(id -un)" | sudo tee /etc/udev/rules.d/99-mxc-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          test -r /dev/kvm && test -w /dev/kvm
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          run-id: ${{ steps.select.outputs.run_id }}
+          run-id: ${{ needs.select.outputs.run_id }}
           github-token: ${{ github.token }}
-          pattern: mxc-*-x86_64
-          path: ${{ runner.temp }}/bundles
-      - name: Verify the two original archives against the installed backend pins
+          name: mxc-${{ matrix.platform }}
+          path: ${{ runner.temp }}/native-assets
+      - name: Exercise the installed wheel and both router modes
+        env:
+          MXC_SETUP_BUNDLE: ${{ runner.temp }}/native-assets/mxc-${{ matrix.platform }}.zip
         run: |
-          PYTHONPATH=scripts uv run --locked python -c 'import os; from pathlib import Path; from promote_mxc_runtime import verify_archives; print(verify_archives(Path(os.environ["RUNNER_TEMP"]) / "bundles"))'
-      - name: Exercise draft recovery, publication, trusted workflow wiring and refusal paths offline
-        run: uv run --locked pytest -q tests/test_promote_mxc_runtime.py tests/test_container_release_assets.py tests/test_mxc_workflows.py tests/test_workflow_supply_chain.py
-      - name: Check changed files and types
+          set -euo pipefail
+          uv build --package maf-sandbox-mxc --wheel --out-dir "$RUNNER_TEMP/wheels"
+          uv build --package maf-sandbox-codeact --wheel --out-dir "$RUNNER_TEMP/wheels"
+          mkdir "$RUNNER_TEMP/consumer"
+          cp tests/test_mxc_codeact_live.py packages/maf-sandbox-mxc/tests/test_managed_setup*.py "$RUNNER_TEMP/consumer/"
+          cd "$RUNNER_TEMP/consumer"
+          uv run --isolated --no-project --python 3.13 --with "$RUNNER_TEMP"/wheels/maf_sandbox_mxc-*.whl \
+            --with "$RUNNER_TEMP"/wheels/maf_sandbox_codeact-*.whl --with pytest \
+            python -m pytest -q -x -o tmp_path_retention_policy=failed .
+      - name: Run the CodeAct agent with local Qwen inference
+        timeout-minutes: 12
+        working-directory: ${{ runner.temp }}
+        env:
+          SERVER_ARCHIVE: ${{ matrix.server_archive }}
+          SERVER_SHA256: ${{ matrix.server_sha256 }}
+          MXC_SETUP_BUNDLE: ${{ runner.temp }}/native-assets/mxc-${{ matrix.platform }}.zip
+          OPENAI_CHAT_MODEL: qwen3:4b-instruct-2507-q4_K_M
+          OPENAI_BASE_URL: http://127.0.0.1:11434/v1
         run: |
-          uv run --locked ruff check scripts/promote_mxc_runtime.py tests/test_promote_mxc_runtime.py
-          uv run --locked ruff format --check --diff scripts/promote_mxc_runtime.py tests/test_promote_mxc_runtime.py
-          uv run --locked pyright scripts/promote_mxc_runtime.py tests/test_promote_mxc_runtime.py
-          uv run --locked python scripts/check_doc_paths.py
+          set -euo pipefail
+          download=(curl -fsSL --connect-timeout 15 --speed-limit 32768 --speed-time 45 --max-time 240 --retry 2 --retry-max-time 240)
+          echo "Downloading the inference server archive"
+          "${download[@]}" "https://github.com/ggml-org/llama.cpp/releases/download/b13146/$SERVER_ARCHIVE" -o "$SERVER_ARCHIVE"
+          printf '%s  %s\n' "$SERVER_SHA256" "$SERVER_ARCHIVE" | sha256sum --check
+          mkdir inference-server
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python -m zipfile -e "$SERVER_ARCHIVE" inference-server
+            executable=llama-server.exe
+          else
+            tar -xzf "$SERVER_ARCHIVE" -C inference-server
+            executable=llama-server
+          fi
+          echo "Downloading the pinned Qwen model"
+          "${download[@]}" -o model.gguf 'https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/1e1094e82febb22ad75c2802fc1cbc94c74f8481/Qwen3-4B-Instruct-2507-Q4_K_M.gguf?download=true'
+          echo '3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597  model.gguf' | sha256sum --check
+          server="$(find inference-server -name "$executable" -print -quit)"
+          "$server" -m model.gguf --alias "$OPENAI_CHAT_MODEL" --host 127.0.0.1 --port 11434 \
+            --jinja --ctx-size 8192 --parallel 1 --temp 0 > model-server.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          for _ in {1..90}; do
+            if curl -fsS http://127.0.0.1:11434/health >/dev/null 2>&1; then break; fi
+            if ! kill -0 "$server_pid" 2>/dev/null; then tail -40 model-server.log; exit 1; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:11434/health
+          cd "$GITHUB_WORKSPACE"
+          uv run --locked --python 3.13 python samples/experimental/local_mxc_codeact/agent.py \
+            --root "$RUNNER_TEMP/mxc-codeact-sample" --bundle "$MXC_SETUP_BUNDLE"
