@@ -199,7 +199,9 @@ jobs:
           OPENAI_BASE_URL: http://127.0.0.1:11434/v1
         run: |
           set -euo pipefail
-          curl -fsSL --retry 3 "https://github.com/ggml-org/llama.cpp/releases/download/b13146/$SERVER_ARCHIVE" -o "$SERVER_ARCHIVE"
+          download=(curl -fsSL --connect-timeout 15 --speed-limit 32768 --speed-time 45 --max-time 240 --retry 2 --retry-max-time 240)
+          echo "Downloading the inference server archive"
+          "${download[@]}" "https://github.com/ggml-org/llama.cpp/releases/download/b13146/$SERVER_ARCHIVE" -o "$SERVER_ARCHIVE"
           printf '%s  %s\n' "$SERVER_SHA256" "$SERVER_ARCHIVE" | sha256sum --check
           mkdir inference-server
           if [[ "$RUNNER_OS" == Windows ]]; then
@@ -209,7 +211,8 @@ jobs:
             tar -xzf "$SERVER_ARCHIVE" -C inference-server
             executable=llama-server
           fi
-          curl -fsSL --retry 3 -o model.gguf 'https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/1e1094e82febb22ad75c2802fc1cbc94c74f8481/Qwen3-4B-Instruct-2507-Q4_K_M.gguf?download=true'
+          echo "Downloading the pinned Qwen model"
+          "${download[@]}" -o model.gguf 'https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/1e1094e82febb22ad75c2802fc1cbc94c74f8481/Qwen3-4B-Instruct-2507-Q4_K_M.gguf?download=true'
           echo '3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597  model.gguf' | sha256sum --check
           server="$(find inference-server -name "$executable" -print -quit)"
           "$server" -m model.gguf --alias "$OPENAI_CHAT_MODEL" --host 127.0.0.1 --port 11434 \
