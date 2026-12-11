@@ -202,5 +202,10 @@ def test_workflow_requires_both_native_platforms_before_promotion():
     assert "refs/heads/main" in promote["if"]
     assert "inputs.promote" in promote["if"]
     assert promote["environment"]["name"] == "container-release"
+    assert promote["concurrency"] == {
+        "group": "mxc-native-runtime-promotion",
+        "queue": "max",
+        "cancel-in-progress": False,
+    }
     for job in ("native", "select"):
         assert jobs[job]["permissions"]["contents"] == "read"

@@ -244,6 +244,7 @@ jobs:
       actions: read
     concurrency:
       group: mxc-native-runtime-promotion
+      queue: max
       cancel-in-progress: false
     environment:
       name: container-release
