@@ -74,11 +74,13 @@ jobs:
           name: mxc-file-kernel-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/mxc-file-kernel
       - name: Build runtime bundle
+        env:
+          BUNDLE_PLATFORM: ${{ matrix.platform }}
         run: |
           uv run --frozen --package maf-sandbox-mxc --no-default-groups --python 3.12 python -m scripts.experiments.mxc_files_patch.build_bundle \
-            --root "$RUNNER_TEMP/mxc-build" --kernel-dir "$RUNNER_TEMP/mxc-file-kernel" --output "$RUNNER_TEMP/mxc-${{ matrix.platform }}.zip"
-          sha256sum "$RUNNER_TEMP/mxc-${{ matrix.platform }}.zip"
-          unzip -p "$RUNNER_TEMP/mxc-${{ matrix.platform }}.zip" helper | sha256sum
+            --root "$RUNNER_TEMP/mxc-build" --kernel-dir "$RUNNER_TEMP/mxc-file-kernel" --output "$RUNNER_TEMP/mxc-${BUNDLE_PLATFORM}.zip"
+          sha256sum "$RUNNER_TEMP/mxc-${BUNDLE_PLATFORM}.zip"
+          unzip -p "$RUNNER_TEMP/mxc-${BUNDLE_PLATFORM}.zip" helper | sha256sum
       - name: Retain native bundle for qualification and release
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
