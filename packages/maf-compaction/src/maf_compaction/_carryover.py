@@ -47,6 +47,7 @@ from ._media import MESSAGE_COUNTED
 from ._preserve import _ATTRIBUTION_KEY, removal_blocks  # pyright: ignore[reportPrivateUsage]
 from ._request import RECALL_PROMPT_KEY
 from ._shed import durable_message_id
+from ._tool_rounds import SettledDecline
 from ._view_digest import content_digest
 
 if TYPE_CHECKING:
@@ -329,6 +330,8 @@ class CarriedView:
         """
         self.view = [message for message in view if not _is_transient(message)]
         self.settled_tools: SettledTools | None = None
+        #: Why :attr:`settled_tools` is empty, for the next pass's log line.
+        self.settled_decline = SettledDecline.UNSETTLED
         self.earlier_layout: EarlierLayout | None = None
         self.portable = (
             handed.portable

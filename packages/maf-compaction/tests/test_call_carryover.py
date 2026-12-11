@@ -286,7 +286,9 @@ async def test_settled_tool_rounds_match_full_passes(
     assert len(summarizer.requests) == asked
 
 
-async def test_an_overridden_phase_still_runs_on_an_unchanged_prefix() -> None:
+async def test_an_overridden_phase_still_runs_on_an_unchanged_prefix(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     class Host(_Composed):
         entries = 0
 
@@ -297,9 +299,18 @@ async def test_an_overridden_phase_still_runs_on_an_unchanged_prefix() -> None:
     strategy, _, _, handed = await _applied(9, 4)
     strategy.__class__ = Host
     assert isinstance(strategy, Host)
-    await _run(_Rebuilding(handed), strategy, calls=5)
+    with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+        await _run(_Rebuilding(handed), strategy, calls=5)
     assert strategy.calls_resumed == 4
     assert strategy.entries == 5
+    first, *resumed = [
+        r.getMessage() for r in caplog.records if r.getMessage().startswith("Compaction pass:")
+    ]
+    assert "settled rounds" not in first
+    assert len(resumed) == 4
+    assert all(
+        "; settled rounds not reused: a phase is overridden; seconds:" in line for line in resumed
+    )
 
 
 async def test_a_write_rechecks_the_settled_read_it_retires(
@@ -532,6 +543,32 @@ def _half_excluded(messages: list[Message]) -> list[str]:
             elif content.type == "function_result":
                 results[str(content.call_id)] = excluded
     return [call for call in calls.keys() & results.keys() if calls[call] != results[call]]
+
+
+async def test_each_carried_pass_says_why_it_did_not_reuse_its_settled_rounds(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    strategy, _, _, handed = await _applied(9, 4)
+    host = _Rebuilding(handed)
+    notes: list[str] = []
+    for call in range(1, 6):
+        if call == 4:
+            strategy.tool_results.keep_head_groups += 1
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+            await _compact(strategy, host.hand())
+        (line,) = [r.getMessage() for r in caplog.records if "Compaction pass:" in r.getMessage()]
+        _, note, rest = line.partition("; settled rounds")
+        notes.append(note + rest.partition("; seconds:")[0])
+        host.answered(call)
+
+    assert notes == [
+        "",
+        "; settled rounds not reused: the pass before rebuilt the list",
+        "; settled rounds reused",
+        "; settled rounds not reused: the decisions or settings moved (keep_head_groups)",
+        "; settled rounds reused",
+    ]
 
 
 @pytest.mark.parametrize(("shape", "share"), _SHAPES)

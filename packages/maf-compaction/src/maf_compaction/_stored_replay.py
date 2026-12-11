@@ -31,6 +31,7 @@ from ._carryover import (
     _removals_unfit,  # pyright: ignore[reportPrivateUsage]
 )
 from ._record_replay import RecordEdit, ReplayView, replacement_identity, source_key
+from ._tool_rounds import SettledDecline
 from ._toolsummary import RECALL_TOOL_NAME, reshapeable_record_groups
 
 if TYPE_CHECKING:
@@ -122,7 +123,7 @@ def prepare_stored_records(
         return None
 
     projected = [*carried.view, *messages[size:]]
-    if (
+    if isinstance(
         steady.measure(
             projected,
             policy,
@@ -131,8 +132,8 @@ def prepare_stored_records(
             trigger=int(budget * tool.trigger_fraction),
             shed_ids=shed_ids,
             shed_groups=set(),
-        )
-        is None
+        ),
+        SettledDecline,
     ):
         return None
     if _removals_unfit(

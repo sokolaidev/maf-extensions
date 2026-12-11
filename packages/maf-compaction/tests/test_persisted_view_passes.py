@@ -110,7 +110,7 @@ def _outcome(caplog: pytest.LogCaptureFixture) -> str:
     (line,) = [
         r.getMessage() for r in caplog.records if r.getMessage().startswith("Compaction pass:")
     ]
-    return line.rsplit(". ", 1)[-1].partition("; seconds:")[0]
+    return line.rsplit(". ", 1)[-1].partition("; seconds:")[0].partition("; settled rounds")[0]
 
 
 @pytest.mark.parametrize("event", ["branch", "rollback", "deletion", "relabel"])
