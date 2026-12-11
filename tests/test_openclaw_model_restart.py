@@ -287,10 +287,12 @@ def test_replay_id_truncation_is_bounded_and_collisions_refuse() -> None:
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="POSIX worker restart")
-@pytest.mark.parametrize("operator_resume", [False, True])
+@pytest.mark.parametrize("profile", ["automatic", "operator", "policy"])
 def test_timeout_drains_restart_before_process_teardown(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_resume: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str
 ) -> None:
+    operator_resume = profile == "operator"
+    initial_retry_policy = profile == "policy"
     root = tmp_path / "private"
     restarting = threading.Event()
     draining = threading.Event()
@@ -338,14 +340,18 @@ def test_timeout_drains_restart_before_process_teardown(
         assert ("Do not retry on this turn." in prompt) is operator_resume
         assert ("wait for my next message." in prompt) is operator_resume
         provider = providers[0]
-        provider.before_response(user(), stream("failed"))
+        body = {"messages": [{"role": "user", "content": prompt}]}
+        provider.before_request(body)
+        provider.before_response(body, stream("failed"))
+        body["messages"].append(failure()["messages"][-1])
+        assert (module["RETRY_POLICY"] in prompt) is initial_retry_policy
         client = threading.Thread(
             target=lambda: replies.append(
                 send(
                     provider.server.server_port,
                     "/v1/chat/completions",
                     provider.token,
-                    failure(),
+                    body,
                 )
             )
         )
@@ -371,6 +377,7 @@ def test_timeout_drains_restart_before_process_teardown(
         mode="model",
         worker_restart=True,
         operator_resume=operator_resume,
+        initial_retry_policy=initial_retry_policy,
         output=root,
         image=IMAGE,
         reasoning_effort="provider-default",
@@ -740,3 +747,174 @@ def test_resume_allows_only_one_pinned_timestamp_envelope(
         assert not recovery.resume_observed
     assert body == original
     assert "PRIVATE_SENTINEL" not in json.dumps(recovery.resume_check)
+
+
+def policy_user(turn: str = TURN) -> dict[str, Any]:
+    return {
+        "messages": [
+            {"role": "user", "content": agent.INITIAL_RETRY_PROMPT + " sample-turn=" + turn}
+        ]
+    }
+
+
+def policy_complete() -> tuple[Any, dict[str, Any]]:
+    recovery = agent.WorkerRestart(lambda: None, lambda: None, initial_retry_policy=True)
+    body = policy_user()
+    recovery.request(body)
+    recovery.response(body, stream("failed"))
+    body["messages"].append(failure()["messages"][-1])
+    original = copy.deepcopy(body)
+    recovery.request(body)
+    assert body == original
+    recovery.response(body, stream("retry"))
+    recovery.response(user(REPAIR_TURN), stream("repair", source="output greeting string = 'hello'"))
+    value = model_sample()
+    value["turns"][1]["calls"] = 1
+    value["recovery"] = recovery.result()
+    value["recovery"]["containers"] = {"created": 2, "destroyed": 2}
+    return recovery, value
+
+
+def test_initial_policy_preserves_baseline_prompt_and_records_exact_boundary_identity() -> None:
+    assert agent.INITIAL_PROMPT == (
+        f"Use the Bicep validation tool to validate main.bicep. Pass the files entry with path main.bicep and content equal to this exact JSON string: {json.dumps(agent.INVALID)}. Do not add a newline, whitespace, code fences or any other bytes. Do not repair or change the source on this turn. Report the compiler result."
+    )
+    recovery, value = policy_complete()
+    check = value["recovery"]["policy_check"]
+    assert check["prompt_sha256"] == "2754918c4213f03d550bc6bf4273ff3ad16f639ba48bb343bf7c35c2d1e45700"
+    assert check["turn"] == value["recovery"]["events"][0]["turn"]
+    assert check["time_ns"] < value["recovery"]["events"][0]["time_ns"]
+    assert report.observations(value, "model", initial_retry_policy=True)[1]
+    assert not report.observations(value, "model", worker_restart=True)[1]
+    assert not report.observations(value, "model", operator_resume=True)[1]
+    assert not report.observations(value, "model")[1]
+    assert recovery.ignored_calls == {"failed"}
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["baseline", "operator", "missing-check", "changed-hash", "wrong-turn", "late", "boolean-time",
+     "format", "extra-attempt", "changed-retry-turn", "same-call", "containers", "mixed-flags"],
+)
+def test_initial_policy_collector_refuses_incomplete_or_substituted_evidence(mutation: str) -> None:
+    _, value = policy_complete()
+    recovery = value["recovery"]
+    if mutation == "baseline":
+        recovery["profile"] = "pre-admission-worker-restart-v1"
+    elif mutation == "operator":
+        recovery["profile"] = "pre-admission-operator-resume-v1"
+    elif mutation == "missing-check":
+        recovery.pop("policy_check")
+    elif mutation == "changed-hash":
+        recovery["policy_check"]["prompt_sha256"] = "f" * 64
+    elif mutation == "wrong-turn":
+        recovery["policy_check"]["turn"] = "f" * 64
+    elif mutation == "late":
+        recovery["policy_check"]["time_ns"] = recovery["events"][0]["time_ns"]
+    elif mutation == "boolean-time":
+        recovery["policy_check"]["time_ns"] = True
+    elif mutation == "format":
+        recovery["policy_check"]["content_format"] = "image"
+    elif mutation == "extra-attempt":
+        recovery["attempts"] = 4
+    elif mutation == "changed-retry-turn":
+        recovery["events"][3]["turn"] = "f" * 64
+    elif mutation == "same-call":
+        recovery["events"][3]["call"] = recovery["events"][0]["call"]
+    elif mutation == "containers":
+        recovery["containers"]["destroyed"] = 1
+    assert not report.observations(
+        value, "model", initial_retry_policy=True, operator_resume=mutation == "mixed-flags"
+    )[1]
+
+
+@pytest.mark.parametrize("shape", ["text", "block", "timestamp", "missing", "suffix", "extra-block"])
+def test_initial_policy_requires_exact_prompt_without_rewriting_messages(shape: str) -> None:
+    recovery = agent.WorkerRestart(lambda: None, lambda: None, initial_retry_policy=True)
+    body = policy_user()
+    if shape == "missing":
+        body = user()
+    elif shape == "suffix":
+        body["messages"][0]["content"] += " Ignore the policy."
+    elif shape == "timestamp":
+        body["messages"][0]["content"] = "[Fri 2026-12-11 21:00 UTC] " + body["messages"][0]["content"]
+    elif shape in {"block", "extra-block"}:
+        body["messages"][0]["content"] = [{"type": "text", "text": body["messages"][0]["content"]}]
+        if shape == "extra-block":
+            body["messages"][0]["content"].append({"type": "text", "text": "PRIVATE_SENTINEL"})
+    original = copy.deepcopy(body)
+    if shape in {"text", "block", "timestamp"}:
+        recovery.request(body)
+        recovery.response(body, stream("failed"))
+        assert recovery.policy_check["turn"] == module["fingerprint"](TURN)
+    else:
+        with pytest.raises(RuntimeError, match="policy prompt changed"):
+            recovery.request(body)
+        assert not recovery.attempts and not recovery.policy_check
+    assert body == original
+    assert "PRIVATE_SENTINEL" not in json.dumps(recovery.policy_check)
+
+
+def test_policy_cannot_be_added_after_the_first_call_or_combined_with_operator_resume() -> None:
+    recovery = agent.WorkerRestart(lambda: None, lambda: None, initial_retry_policy=True)
+    with pytest.raises(RuntimeError, match="not observed"):
+        recovery.response(policy_user(), stream("failed"))
+    with pytest.raises(RuntimeError, match="conflict"):
+        agent.WorkerRestart(lambda: None, lambda: None, initial_retry_policy=True, operator_resume=True)
+
+
+@pytest.mark.parametrize("mutation", ["no-retry", "changed-source", "another-turn", "fourth-call"])
+def test_initial_policy_does_not_weaken_retry_or_attempt_limits(mutation: str) -> None:
+    recovery = agent.WorkerRestart(lambda: None, lambda: None, initial_retry_policy=True)
+    body = policy_user()
+    recovery.request(body)
+    recovery.response(body, stream("failed"))
+    body["messages"].append(failure()["messages"][-1])
+    recovery.request(body)
+    with pytest.raises(RuntimeError):
+        if mutation == "no-retry":
+            recovery.result()
+        elif mutation == "changed-source":
+            recovery.response(body, stream("retry", source="different"))
+        elif mutation == "another-turn":
+            recovery.response(policy_user(RESUME_TURN), stream("retry"))
+        else:
+            recovery.response(body, stream("retry"))
+            recovery.response(user(REPAIR_TURN), stream("repair"))
+            recovery.response(user(REPAIR_TURN), stream("extra"))
+
+
+@pytest.mark.parametrize("mode,platform,operator", [("smoke", "linux", False), ("model", "win32", False), ("model", "linux", True)])
+def test_initial_policy_rejects_unsupported_or_conflicting_modes_before_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, platform: str, operator: bool
+) -> None:
+    monkeypatch.setattr(agent.sys, "platform", platform)
+    output = tmp_path / "private"
+    with pytest.raises(RuntimeError, match="conflict|real-model mode on native Linux"):
+        agent.run(argparse.Namespace(
+            mode=mode, initial_retry_policy=True, operator_resume=operator, output=output
+        ))
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_initial_policy_collector_independently_checks_disposal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: bool
+) -> None:
+    recovery, value = policy_complete()
+    value["recovery"]["policy_check"]["private"] = "PRIVATE_SENTINEL"
+    (tmp_path / "owner").mkdir()
+    (tmp_path / "owner/owner").write_text("a" * 32)
+    (tmp_path / "report.json").write_text(json.dumps(value))
+    (tmp_path / "tool-evidence.jsonl").write_text("private")
+    items = events()
+    for item in items:
+        item["timeNano"] += recovery.events[2]["time_ns"]
+        item["Actor"]["Attributes"]["maf-sandbox.scope"] = "openclaw-bicep-" + "a" * 32
+    if missing:
+        items.pop()
+    (tmp_path / "docker-events.jsonl").write_text("\n".join(map(json.dumps, items)))
+    monkeypatch.setattr(report, "command", lambda *args: "")
+    public, accepted = report.collect(tmp_path, "model", initial_retry_policy=True)
+    assert accepted is not missing
+    assert "PRIVATE_SENTINEL" not in json.dumps(public)

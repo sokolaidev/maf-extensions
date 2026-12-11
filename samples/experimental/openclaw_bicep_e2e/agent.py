@@ -29,7 +29,14 @@ from urllib.parse import urlsplit
 from _evidence import INVALID, check_turn, require
 from _provider import Provider
 from _windows_job import Job
-from _worker_restart import RESUME_PROMPT, WorkerRestart, check_container_events, fingerprint
+from _worker_restart import (
+    INITIAL_PROMPT,
+    INITIAL_RETRY_PROMPT,
+    RESUME_PROMPT,
+    WorkerRestart,
+    check_container_events,
+    fingerprint,
+)
 
 OPENCLAW = "2026.11.10"
 WORKER_REQUIREMENTS = (
@@ -407,7 +414,9 @@ def model_settings(mode: str) -> tuple[str, str, str]:
 def run(args: argparse.Namespace) -> dict[str, Any]:
     """Execute the selected turns and retain a report even when acceptance fails."""
     operator_resume = getattr(args, "operator_resume", False)
-    worker_restart = getattr(args, "worker_restart", False) or operator_resume
+    initial_retry_policy = getattr(args, "initial_retry_policy", False)
+    require(not (operator_resume and initial_retry_policy), "Recovery profiles conflict")
+    worker_restart = getattr(args, "worker_restart", False) or operator_resume or initial_retry_policy
     require(
         not worker_restart or (args.mode == "model" and sys.platform == "linux"),
         "Worker restart requires real-model mode on native Linux",
@@ -549,7 +558,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 require(not containers(), "Restart allocated an unexpected container")
 
-            recovery = WorkerRestart(stop_worker, restart_worker, operator_resume=operator_resume)
+            recovery = WorkerRestart(
+                stop_worker,
+                restart_worker,
+                operator_resume=operator_resume,
+                initial_retry_policy=initial_retry_policy,
+            )
             provider.before_request = recovery.request
             provider.before_response = recovery.response
             provider.ignored_calls = recovery.ignored_calls
@@ -557,7 +571,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         source = (HERE / "main.bicep").read_text(encoding="utf-8").strip()
         require(source == INVALID, "The sample fixture must retain its deliberate type error")
         prompts = [
-            f"Use the Bicep validation tool to validate main.bicep. Pass the files entry with path main.bicep and content equal to this exact JSON string: {json.dumps(source)}. Do not add a newline, whitespace, code fences or any other bytes. Do not repair or change the source on this turn. Report the compiler result.",
+            INITIAL_RETRY_PROMPT if initial_retry_policy else INITIAL_PROMPT,
             "Repair the type error in the previous main.bicep, preserving the greeting hello. Keep the repair to a single output declaration, validate it with the Bicep tool, and report the compiler result.",
         ]
         if operator_resume:
@@ -685,6 +699,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     "profile": recovery.profile,
                     "attempts": len(recovery.attempts),
                     **({"resume_check": recovery.resume_check} if operator_resume else {}),
+                    **({"policy_check": recovery.policy_check} if initial_retry_policy else {}),
                     "events": recovery.events,
                 },
             )
@@ -749,6 +764,11 @@ def main() -> None:
         "--worker-restart",
         action="store_true",
         help="Qualify a real-model retry after a controlled pre-admission worker outage on Linux",
+    )
+    parser.add_argument(
+        "--initial-retry-policy",
+        action="store_true",
+        help="Add an initial one-retry instruction to the controlled worker-restart profile",
     )
     parser.add_argument(
         "--operator-resume",

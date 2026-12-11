@@ -12,6 +12,16 @@ from typing import Any
 from _evidence import INVALID, TOOL, require
 from _provider import conversation_messages
 
+INITIAL_PROMPT = (
+    f"Use the Bicep validation tool to validate main.bicep. Pass the files entry with path main.bicep and content equal to this exact JSON string: {json.dumps(INVALID)}. Do not add a newline, whitespace, code fences or any other bytes. Do not repair or change the source on this turn. Report the compiler result."
+)
+RETRY_POLICY = (
+    " If the Bicep validation tool fails without a compiler result, retry it once in this"
+    " same turn with exactly the same arguments. If the retry fails, report the failure"
+    " and stop. Do not retry a completed compiler result."
+)
+INITIAL_RETRY_PROMPT = INITIAL_PROMPT + RETRY_POLICY
+
 RESUME_PROMPT = (
     "The worker is ready again. Retry the interrupted Bicep validation now, using exactly "
     "the original main.bicep source. Do not repair or change it on this turn. "
@@ -68,6 +78,34 @@ def current_turn(body: dict[str, Any]) -> str:
     return marker[1]
 
 
+def user_text(body: dict[str, Any]) -> tuple[Any, str]:
+    """Read the pinned Gateway's user text without changing forwarded messages."""
+    messages = conversation_messages(body["messages"])
+    user = next(message for message in reversed(messages) if message["role"] == "user")
+    content = user["content"]
+    content_format = "text" if isinstance(content, str) else "other"
+    if (
+        isinstance(content, list)
+        and len(content) == 1
+        and isinstance(content[0], dict)
+        and content[0].get("type") == "text"
+        and isinstance(content[0].get("text"), str)
+    ):
+        content, content_format = content[0]["text"], "text-block"
+    if isinstance(content, str):
+        # The pinned Gateway stamps user text at its LLM boundary.
+        content, stamped = re.subn(
+            r"^\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) [0-9]{4}-[0-9]{2}-[0-9]{2} "
+            r"[0-9]{2}:[0-9]{2} UTC\] ",
+            "",
+            content,
+            count=1,
+        )
+        if stamped:
+            content_format = "timestamped-" + content_format
+    return content, content_format
+
+
 class WorkerRestart:
     """Restart only after the failed tool message reaches the real-model relay."""
 
@@ -78,7 +116,11 @@ class WorkerRestart:
         turn_identity: Callable[[dict[str, Any]], str] = current_turn,
         *,
         operator_resume: bool = False,
+        initial_retry_policy: bool = False,
     ) -> None:
+        require(not (operator_resume and initial_retry_policy), "Recovery profiles conflict")
+        self.initial_retry_policy = initial_retry_policy
+        self.policy_check: dict[str, Any] = {}
         self.operator_resume = operator_resume
         self.resume_turn = ""
         self.resume_observed = False
@@ -108,6 +150,11 @@ class WorkerRestart:
             turn = self.turn_identity(body)
             call["turn"] = turn
             if not self.attempts:
+                if self.initial_retry_policy:
+                    require(
+                        self.policy_check.get("turn") == fingerprint(turn),
+                        "Initial retry policy was not observed on this turn",
+                    )
                 require(
                     call["arguments"] == {"files": [{"path": "main.bicep", "content": INVALID}]},
                     "Fault requires the exact invalid source",
@@ -139,30 +186,26 @@ class WorkerRestart:
             self.attempts.append(call)
 
     def request(self, body: dict[str, Any]) -> None:
+        if self.initial_retry_policy and (
+            not self.failed_id or self.turn_identity(body) == self.failed_turn
+        ):
+            content, content_format = user_text(body)
+            turn = self.turn_identity(body)
+            require(
+                isinstance(content, str)
+                and content.strip() == INITIAL_RETRY_PROMPT + " sample-turn=" + turn,
+                "Initial retry policy prompt changed",
+            )
+            if not self.policy_check:
+                self.policy_check = {
+                    "content_format": content_format,
+                    "turn": fingerprint(turn),
+                    "prompt_sha256": fingerprint(INITIAL_RETRY_PROMPT),
+                    "time_ns": time.time_ns(),
+                }
+            require(self.policy_check["turn"] == fingerprint(turn), "Initial policy turn changed")
         if self.operator_resume and self.resume_turn and not self.resume_observed:
-            messages = conversation_messages(body["messages"])
-            user = next(message for message in reversed(messages) if message["role"] == "user")
-            content = user["content"]
-            content_format = "text" if isinstance(content, str) else "other"
-            if (
-                isinstance(content, list)
-                and len(content) == 1
-                and isinstance(content[0], dict)
-                and content[0].get("type") == "text"
-                and isinstance(content[0].get("text"), str)
-            ):
-                content, content_format = content[0]["text"], "text-block"
-            if isinstance(content, str):
-                # The pinned Gateway stamps user text at its LLM boundary.
-                content, stamped = re.subn(
-                    r"^\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) [0-9]{4}-[0-9]{2}-[0-9]{2} "
-                    r"[0-9]{2}:[0-9]{2} UTC\] ",
-                    "",
-                    content,
-                    count=1,
-                )
-                if stamped:
-                    content_format = "timestamped-" + content_format
+            content, content_format = user_text(body)
             self.resume_check = {
                 "content_format": content_format,
                 "turn_matches": self.turn_identity(body) == self.resume_turn,
@@ -208,6 +251,8 @@ class WorkerRestart:
 
     @property
     def profile(self) -> str:
+        if self.initial_retry_policy:
+            return "pre-admission-initial-retry-policy-v1"
         return (
             "pre-admission-operator-resume-v1"
             if self.operator_resume
@@ -297,6 +342,7 @@ class WorkerRestart:
             "failed_attempts": 1,
             "same_turn_retry": not self.operator_resume,
             **({"resume_check": self.resume_check} if self.operator_resume else {}),
+            **({"policy_check": self.policy_check} if self.initial_retry_policy else {}),
             "events": self.events,
         }
 
