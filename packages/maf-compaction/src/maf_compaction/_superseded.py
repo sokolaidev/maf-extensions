@@ -464,22 +464,18 @@ def _result_text(content: Content) -> str:
 _COMPACT: Final[tuple[str, str]] = (",", ":")
 
 
-def _message_chars(message: Message) -> int:
-    """The text a message sends: its results, its calls' arguments and its plain text."""
-    total = 0
-    for content in message.contents:
-        if content.type == "function_result":
-            total += len(_result_text(content))
-        elif content.type == "function_call":
-            arguments = content.arguments
-            total += len(
-                arguments
-                if isinstance(arguments, str)
-                else json.dumps(arguments or {}, ensure_ascii=False, separators=_COMPACT)
-            )
-        else:
-            total += len(getattr(content, "text", None) or "")
-    return total
+def _content_chars(content: Content) -> int:
+    """The text an item sends: a result, a call's arguments or plain text."""
+    if content.type == "function_result":
+        return len(_result_text(content))
+    if content.type == "function_call":
+        arguments = content.arguments
+        return len(
+            arguments
+            if isinstance(arguments, str)
+            else json.dumps(arguments or {}, ensure_ascii=False, separators=_COMPACT)
+        )
+    return len(getattr(content, "text", None) or "")
 
 
 def _chars_after(messages: Sequence[Message]) -> list[int]:
@@ -489,8 +485,32 @@ def _chars_after(messages: Sequence[Message]) -> list[int]:
     for index in range(len(messages) - 1, -1, -1):
         after[index] = total
         if not _is_excluded(messages[index]):
-            total += _message_chars(messages[index])
+            total += sum(_content_chars(content) for content in messages[index].contents)
     return after
+
+
+def _chars_behind(owner: _Owner) -> int:
+    """The characters the owner's message sends after the owner's own item."""
+    contents = owner.message.contents
+    index = next(i for i, content in enumerate(contents) if content is owner.content)
+    return sum(_content_chars(content) for content in contents[index + 1 :])
+
+
+def _paying_reach(costs: Sequence[tuple[int, int]], ratio: float) -> int:
+    """The most characters an edit made may leave after it, -1 when none pays.
+
+    ``costs`` pairs each planned edit's following characters with the characters it reclaims,
+    in any order. Everything after the earliest edit made is read again whichever later
+    edits are made too, so the edits are taken from the least following to the most, each
+    judged with what it and the ones behind it reclaim together.
+    """
+    reach = -1
+    reclaimed = 0
+    for following, saving in sorted(costs):
+        reclaimed += saving
+        if reclaimed * ratio >= following:
+            reach = following
+    return reach
 
 
 _ACCEPTED_EDITS_KEY: Final[str] = "accepted_edits"
@@ -705,9 +725,9 @@ class SupersededResourceCompactionStrategy:
             if (key is None or counts[key] != 1) and _reasoning_prefix_guard_on():
                 continue
             planned.append((position, owner, superseded_by, key))
-        floor = self._reread_floor(messages, planned) if hold_for_cache else -1
-        for position, owner, superseded_by, key in planned:
-            if position < floor or not self._replace(owner, superseded_by, before_edit):
+        held = self._held_for_cache(messages, planned) if hold_for_cache else frozenset[int]()
+        for index, (_, owner, superseded_by, key) in enumerate(planned):
+            if index in held or not self._replace(owner, superseded_by, before_edit):
                 continue
             changed = True
             if owner.is_result:
@@ -719,26 +739,22 @@ class SupersededResourceCompactionStrategy:
             changed = self._apply_repeats(messages, repeats, barrier, before_edit) or changed
         return changed
 
-    def _reread_floor(
+    def _held_for_cache(
         self, messages: list[Message], planned: list[tuple[int, _Owner, str, str | None]]
-    ) -> int:
-        """The earliest position a new edit may take under ``max_reread_ratio``.
+    ) -> frozenset[int]:
+        """The planned edits ``max_reread_ratio`` holds this pass, by their place in ``planned``.
 
-        ``planned`` is in message order. Everything after the earliest edit made is read again
-        whichever later edits are made too, so each position is judged with what the edits
-        from there on reclaim together, and the earliest one that pays is the floor.
+        An edit's cost is everything sent after its item: the rest of its own message, then
+        the included messages after it.
         """
         ratio = self.max_reread_ratio
         if ratio is None or not planned:
-            return -1
+            return frozenset()
         after = _chars_after(messages)
-        floor = len(messages)
-        reclaimed = 0
-        for position, owner, superseded_by, _ in reversed(planned):
-            reclaimed += self._reclaimable(owner, superseded_by)
-            if reclaimed * ratio >= after[position]:
-                floor = position
-        return floor
+        following = [after[position] + _chars_behind(owner) for position, owner, _, _ in planned]
+        savings = [self._reclaimable(owner, by) for _, owner, by, _ in planned]
+        reach = _paying_reach(list(zip(following, savings, strict=True)), ratio)
+        return frozenset(index for index, chars in enumerate(following) if chars > reach)
 
     def _reclaimable(self, owner: _Owner, superseded_by: str) -> int:
         """The characters a new edit of this piece would remove, zero for one not made."""
@@ -750,10 +766,14 @@ class SupersededResourceCompactionStrategy:
         parsed = _arguments(owner.content)
         if parsed is None:
             return 0
-        arguments, _ = parsed
-        return sum(
-            len(_value_text(arguments[name])) for name in owner.content_args if name in arguments
-        )
+        arguments, as_string = parsed
+        omitted = [name for name in owner.content_args if name in arguments]
+        if not as_string:
+            return sum(len(_value_text(arguments[name])) for name in omitted)
+        # As the edit itself measures it: the whole string re-serialized, which can grow.
+        kept = {name: value for name, value in arguments.items() if name not in omitted}
+        shorter = json.dumps(kept, ensure_ascii=False, separators=_COMPACT)
+        return max(len(cast(str, owner.content.arguments)) - len(shorter), 0) if omitted else 0
 
     def _apply_repeats(
         self,

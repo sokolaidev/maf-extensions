@@ -6,11 +6,13 @@ from copy import deepcopy
 from typing import Any
 
 import pytest
-from agent_framework import Message
+from agent_framework import Content, Message
 from agent_framework._compaction import EXCLUDED_KEY
 from test_superseded import (
     CEILING,
+    READ,
     _composed,
+    _minified_write,
     _on,
     _read,
     _result_of,
@@ -18,6 +20,10 @@ from test_superseded import (
     _stale,
     _strategy,
     _write,
+)
+
+from maf_compaction._superseded import (
+    _paying_reach,  # pyright: ignore[reportPrivateUsage]
 )
 
 pytestmark = pytest.mark.anyio
@@ -128,6 +134,58 @@ def test_excluded_messages_are_not_counted_as_following() -> None:
 
     assert strategy.apply(messages)
     assert _stale(messages, "r1", by="w1")
+
+
+def test_the_rest_of_the_edited_message_counts_as_following() -> None:
+    """A stale result that shares its tool message with a large current one."""
+    strategy = _strategy(max_reread_ratio=RATIO)
+    calls = Message(
+        role="assistant",
+        contents=[
+            Content.from_function_call(call_id="r1", name=READ, arguments={"file_name": "a.txt"}),
+            Content.from_function_call(call_id="x1", name=READ, arguments={"file_name": "b.txt"}),
+        ],
+        message_id="calls",
+    )
+    results = Message(
+        role="tool",
+        contents=[
+            Content.from_function_result(call_id="r1", result="value=" + "v" * 400),
+            Content.from_function_result(call_id="x1", result="value=" + "x" * 50_000),
+        ],
+        message_id="results",
+    )
+    messages = [calls, results, *_write("w1")]
+
+    assert not strategy.apply(messages)
+    assert _whole(messages, "r1")
+
+
+def test_an_argument_edit_that_would_not_shrink_its_string_pays_for_nothing() -> None:
+    """Dropping the content field saves less than re-serializing the numbers adds."""
+    numbers = ',"n":[' + ",".join(["1E5"] * 120) + "]"
+    messages = [
+        *_read("r-b", "b.txt"),
+        *_write("w-b", "b.txt"),
+        *_minified_write("w1", "c" * 400, numbers),
+        *_write("w2"),
+    ]
+    original = messages[4].contents[0].arguments
+    strategy = _strategy(max_reread_ratio=3.0)
+
+    assert not strategy.apply(messages)
+    assert _whole(messages, "r-b")
+    assert messages[4].contents[0].arguments == original
+
+
+def test_edits_are_judged_by_what_follows_them_whatever_order_they_are_planned_in() -> None:
+    earlier_large, later_small = (1_000, 500), (900, 30)
+
+    assert _paying_reach([earlier_large, later_small], 1.5) == -1
+    assert _paying_reach([later_small, earlier_large], 1.5) == -1
+    assert _paying_reach([earlier_large, later_small], 2.0) == 1_000
+    assert _paying_reach([(100, 10), (1_000, 990)], 1.0) == 1_000
+    assert _paying_reach([(100, 100), (1_000, 10)], 1.0) == 100
 
 
 @pytest.mark.parametrize("invalid", [-1.0, True, float("nan")])
