@@ -147,7 +147,7 @@ def observations(
                     check = {}
                 public["recovery"]["policy_check"] = {
                     key: check.get(key)
-                    for key in ("content_format", "turn", "prompt_sha256", "time_ns")
+                    for key in ("content_format", "turn", "prompt_sha256", "runtime_sha256", "time_ns")
                 }
             if operator_resume:
                 check = recovery.get("resume_check", {})
@@ -240,6 +240,13 @@ def recovery_accepted(recovery: Any, *, initial_retry_policy: bool = False) -> b
             or policy.get("turn") != turns[0]
             or policy.get("prompt_sha256")
             != "2754918c4213f03d550bc6bf4273ff3ad16f639ba48bb343bf7c35c2d1e45700"
+            or (
+                policy.get("runtime_sha256") is not None
+                and (
+                    not isinstance(policy["runtime_sha256"], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", policy["runtime_sha256"])
+                )
+            )
             or type(policy.get("time_ns")) is not int
             or not 0 < policy["time_ns"] < stamps[0]
         ):

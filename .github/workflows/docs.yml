@@ -88,6 +88,11 @@ jobs:
         run: |
           uv run ruff check .
           uv run ruff format --check . || { uv run ruff format --diff .; exit 1; }
+      - name: Check types and declared sample environments
+        run: |
+          uv run poe types
+          uv run poe sample-floors
+          uv run python scripts/check_doc_trackers.py
 
   policy-campaign:
     needs: policy-checks
@@ -100,11 +105,11 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Diagnose one refused initial-policy request
+      - name: Run three unchanged initial-policy attempts
         run: |
           set -euo pipefail
           previous=$(gh api 'repos/sokolaidev/maf-extensions/actions/runs?branch=test%2F3371-openclaw-initial-retry-policy&event=workflow_dispatch&per_page=1' --jq '.workflow_runs[0].id // 0')
-          for attempt in 1; do
+          for attempt in 1 2 3; do
             gh api --method POST repos/sokolaidev/maf-extensions/actions/workflows/docker-live.yml/dispatches \
               -f ref=test/3371-openclaw-initial-retry-policy -F 'inputs[openclaw_bicep]=true' -f 'inputs[openclaw_mode]=model-restart-policy'
             run_id=0
@@ -131,3 +136,31 @@ jobs:
             done
             test "$complete" = true
           done
+
+  repository-checks:
+    needs: policy-checks
+    if: github.event_name == 'push' && github.ref == 'refs/heads/test/3371-openclaw-initial-retry-policy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Check the repository
+        run: |
+          set -euo pipefail
+          uv sync --locked
+          git show 3e6f9cd82f486e6a72e890bd2c76450494bfa488:.github/workflows/docs.yml > .github/workflows/docs.yml
+          uv run pytest -q -n auto
+          for task in lint format security types-packages types doc-paths implicit-concat; do
+            uv run poe "$task"
+          done
+          uv run python scripts/check_doc_trackers.py

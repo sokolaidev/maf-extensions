@@ -36,6 +36,7 @@ from _worker_restart import (
     WorkerRestart,
     check_container_events,
     fingerprint,
+    runtime_suffix,
 )
 
 OPENCLAW = "2026.11.10"
@@ -531,6 +532,20 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         )
         processes.ready(gateway_port, "/health", gateway_token)
         gateway = processes.children[-1][0]
+        session = "sample-" + uuid.uuid4().hex
+        initial_runtime_suffix = ""
+        if initial_retry_policy:
+            facts = json.loads(
+                execute(
+                    [
+                        program("node"),
+                        "-p",
+                        "JSON.stringify({host:require('node:os').hostname().trim().replace(/\\.local$/i,'')||'openclaw',os:require('node:os').type()+' '+require('node:os').release()+' ('+process.arch+')',node:process.version})",
+                    ],
+                    root,
+                )
+            )
+            initial_runtime_suffix = runtime_suffix(session, facts, env)
         if worker_restart:
             original_worker, worker_log = processes.children[0]
 
@@ -565,11 +580,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 restart_worker,
                 operator_resume=operator_resume,
                 initial_retry_policy=initial_retry_policy,
+                initial_runtime_suffix=initial_runtime_suffix,
             )
             provider.before_request = recovery.request
             provider.before_response = recovery.response
             provider.ignored_calls = recovery.ignored_calls
-        session = "sample-" + uuid.uuid4().hex
         source = (HERE / "main.bicep").read_text(encoding="utf-8").strip()
         require(source == INVALID, "The sample fixture must retain its deliberate type error")
         prompts = [

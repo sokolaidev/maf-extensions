@@ -104,6 +104,41 @@ def user_text(body: dict[str, Any]) -> tuple[Any, str]:
     return content, content_format
 
 
+def runtime_suffix(session: str, facts: dict[str, str], environment: dict[str, str]) -> str:
+    """Reproduce the pinned Linux Runtime line from independently known host/session facts."""
+    shell = environment.get("SHELL", "").strip().rsplit("/", 1)[-1]
+    if shell in {"false", "nologin"}:
+        shell = ""
+    shell = re.sub(r"\.(exe|cmd|bat)$", "", shell, flags=re.IGNORECASE)
+    shell = re.sub(r"[^a-zA-Z0-9_-]", "", shell)
+    if not shell:
+        for variable, name in (
+            ("POWERSHELL_DISTRIBUTION_CHANNEL", "pwsh"),
+            ("BASH_VERSION", "bash"),
+            ("ZSH_VERSION", "zsh"),
+            ("FISH_VERSION", "fish"),
+            ("KSH_VERSION", "ksh"),
+            ("NU_VERSION", "nu"),
+            ("NUSHELL_VERSION", "nu"),
+        ):
+            if environment.get(variable):
+                shell = name
+                break
+    fields = {
+        "agent": "main",
+        "session": "agent:main:openai-user:" + session,
+        "host": facts["host"],
+        "os": facts["os"],
+        "node": facts["node"],
+        "model": "sample/sample",
+        "default_model": "sample/sample",
+        "shell": shell,
+        "channel": "webchat",
+        "channel_capabilities": "none",
+    }
+    return "\n\nRuntime: " + " | ".join(f"{key}={value}" for key, value in fields.items() if value)
+
+
 class WorkerRestart:
     """Restart only after the failed tool message reaches the real-model relay."""
 
@@ -115,9 +150,11 @@ class WorkerRestart:
         *,
         operator_resume: bool = False,
         initial_retry_policy: bool = False,
+        initial_runtime_suffix: str = "",
     ) -> None:
         require(not (operator_resume and initial_retry_policy), "Recovery profiles conflict")
         self.initial_retry_policy = initial_retry_policy
+        self.initial_runtime_suffix = initial_runtime_suffix
         self.policy_check: dict[str, Any] = {}
         self.policy_diagnostic: dict[str, Any] = {}
         self.operator_resume = operator_resume
@@ -221,7 +258,8 @@ class WorkerRestart:
                 }.get(actual[mismatch : mismatch + 1], "other"),
             }
             require(
-                isinstance(content, str) and actual == expected,
+                isinstance(content, str)
+                and actual in {expected, expected + self.initial_runtime_suffix},
                 "Initial retry policy prompt changed",
             )
             if not self.policy_check:
@@ -229,9 +267,17 @@ class WorkerRestart:
                     "content_format": content_format,
                     "turn": fingerprint(turn),
                     "prompt_sha256": fingerprint(INITIAL_RETRY_PROMPT),
+                    "runtime_sha256": fingerprint(self.initial_runtime_suffix)
+                    if actual != expected
+                    else None,
                     "time_ns": time.time_ns(),
                 }
             require(self.policy_check["turn"] == fingerprint(turn), "Initial policy turn changed")
+            require(
+                self.policy_check["runtime_sha256"]
+                == (fingerprint(self.initial_runtime_suffix) if actual != expected else None),
+                "Initial policy runtime changed",
+            )
         if self.operator_resume and self.resume_turn and not self.resume_observed:
             content, content_format = user_text(body)
             self.resume_check = {
