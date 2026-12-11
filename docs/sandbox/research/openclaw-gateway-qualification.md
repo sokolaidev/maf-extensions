@@ -4245,13 +4245,15 @@ The repository-check job in that same run passed 32,829 tests with 777 skips and
 
 ## Initial retry policy experiment, 2026-12-11 (UTC)
 
+**Outcome: same-turn retry selection 3/3; end-to-end recovery qualification 0/3.** All three actual-model attempts obeyed the one-retry instruction with identical arguments after worker readiness. None produced an accepted compiler result or reached the repair turn. The ten earlier guard-refused attempts never reached the model and are recorded separately. #3371 remains open for the failed result boundary; #3024 remains open for its unchanged baseline.
+
 [#3371](https://github.com/sokolaidev/maf-extensions/issues/3371) tests one explicit initial retry instruction after the unchanged baseline in #3024 ended without a retry in all three attempts. The separate `model-restart-policy` / `--initial-retry-policy` profile appends this instruction to the original validation prompt: “If the Bicep validation tool fails without a compiler result, retry it once in this same turn with exactly the same arguments. If the retry fails, report the failure and stop. Do not retry a completed compiler result.”
 
 The full initial prompt has fingerprint `2754918c4213f03d550bc6bf4273ff3ad16f639ba48bb343bf7c35c2d1e45700` (SHA-256 of its JSON-encoded string). Before the first selected Bicep call, the relay verifies that exact prompt at the model boundary and retains its hash, turn identity and observation timestamp. The collector requires the policy observation to precede the worker stop, match the interrupted turn and use the distinct `pre-admission-initial-retry-policy-v1` identity. Missing, changed, late or cross-profile evidence refuses qualification.
 
 The outage remains pre-admission: stop the worker after the model selects its first call, wait for Gateway's genuine tool error, restart the same worker owner/configuration, then forward that unchanged error. No additional user message or synthetic model response is added. Acceptance still requires the identical source on a same-turn retry, one authoritative invalid result, a valid repair in the second turn, exactly three Bicep attempts, exactly two independently observed Docker executions, and complete process/owner/container cleanup. The baseline and operator-assisted profiles remain separate.
 
-The campaign is fixed at three sequential attempts on one candidate after focused checks, using the existing published worker, principal dependency/compiler pins and model settings. Every outcome will be retained below. This tests instruction-assisted model behavior under a controlled outage; it does not establish a general retry policy for side-effecting tools, ambiguous execution, or an unattended supervisor. #3024 remains open for its original baseline regardless of this experiment's outcome.
+The actual-model campaign used three sequential attempts on candidate `ad1beb9ca65b704989c564d6fcd4bbd3fd55a0a2` after focused checks, using the existing published worker, principal dependency/compiler pins and model settings. Every outcome is retained below. This tests instruction-assisted model behavior under a controlled outage; it does not establish a general retry policy for side-effecting tools, ambiguous execution, or an unattended supervisor. #3024 remains open for its original baseline regardless of this experiment's outcome.
 
 
 ### Initial guard refusals and diagnostic probes
@@ -7123,3 +7125,285 @@ Private logs, tokens, sessions and assistant responses are not published.
 ```
 
 </details>
+
+### Compiler-result identity diagnostic
+
+A separate diagnostic attempt [48896285431](https://github.com/sokolaidev/maf-extensions/actions/runs/48896285431) on `bdfcc5ae66918b9747b2a6a129e8deaadffed126` added fixed public error codes and reproduced same-turn identical-argument retry selection. It failed with `tool-identity`: `check_turn` refused the projected tool identity before checking the result's error flag, compiler metadata or verdict. This diagnostic is not a fourth member of the three-attempt campaign. It again forwarded four model responses with zero provider errors, observed one Bicep projection, accepted no compiler result, and confirmed process/owner/container cleanup.
+
+The pinned [OpenClaw dispatcher](https://github.com/openclaw/openclaw/blob/v2026.11.10/src/agents/tool-search.ts) constructs successful dispatch envelopes as `{ tool: { id, name, source }, result }` and formats thrown errors through a separate path. The current bounded evidence does not distinguish a missing identity in an error envelope from a changed identity. It therefore does not establish a compiler failure, an MCP-session failure, or a harmless projection-format change. The next step in #3371 is to classify that retry projection using fixed shape and identity-match observations, retain independent execution events on failure, and then decide whether the harness or integration needs correction. Do not remove the identity check, add another retry, or accept assistant prose to make this campaign pass.
+
+<details>
+<summary>Result-identity diagnostic 48896285431: retry selected; tool identity refused</summary>
+
+#### OpenClaw native Linux Docker sample
+
+Requested profile: model; actual Gateway, installed worker and Bicep compiler.
+
+Private logs, tokens, sessions and assistant responses are not published.
+
+```json
+{
+  "BICEP_IMAGE": "ghcr.io/sokolaidev/maf-extensions/bicep-avm@sha256:b3f14b266052def3f7b5a7b6ca4fb38f06acdff0e99e7df2437dd4f0c6b0b82e",
+  "GITHUB_RUN_ATTEMPT": "1",
+  "GITHUB_RUN_ID": "48896285431",
+  "GITHUB_SHA": "bdfcc5ae66918b9747b2a6a129e8deaadffed126",
+  "ImageOS": "ubuntu24",
+  "ImageVersion": "20261129.29.1",
+  "RUNNER_ARCH": "X64",
+  "RUNNER_OS": "Linux",
+  "actual_model": true,
+  "artifact": {
+    "modules": {
+      "__init__.py": "6cd4609954365facc1edf656bfffc2366bf5da541f1fc699b88122dd007f2430",
+      "server.py": "c69866ad7b3d35d7dc4fd1373493ccd404a1153101af45f72d7a6dcc1a31a89b",
+      "workload_http.py": "6d0047e30349d80ef076f34eef7172bf0f0e8ad07a00e6fae4f7aab8a6d57f07",
+      "workload_service.py": "f9cd38791fac1ed5254aac7bbb170a4a395d289712dd8468ac8a70c538b8ca91"
+    },
+    "versions": {
+      "PyJWT": "2.15.1",
+      "PyYAML": "6.0.4",
+      "agent-framework-core": "1.24.0",
+      "annotated-types": "0.8.0",
+      "anyio": "4.16.0",
+      "attrs": "26.1.0",
+      "cffi": "2.1.1",
+      "click": "8.5.1",
+      "cryptography": "51.0.1",
+      "h11": "0.16.0",
+      "httpcore2": "2.18.1",
+      "httpx2": "2.18.1",
+      "idna": "3.22",
+      "jsonschema": "4.26.0",
+      "jsonschema-specifications": "2025.9.1",
+      "maf-sandbox": "0.53.1",
+      "maf-sandbox-bicep": "0.25.1",
+      "maf-sandbox-docker": "0.30.6",
+      "maf-sandbox-mcp": "0.3.1",
+      "mcp": "2.2.0",
+      "mcp-types": "2.2.0",
+      "msgspec": "0.22.0",
+      "opentelemetry-api": "1.46.1",
+      "pycparser": "3.12",
+      "pydantic": "2.14.4",
+      "pydantic_core": "2.50.5",
+      "python-dotenv": "1.2.4",
+      "python-multipart": "0.0.34",
+      "referencing": "0.37.0",
+      "regex": "2026.12.10",
+      "rpds-py": "2026.9.1",
+      "sse-starlette": "3.7.1",
+      "starlette": "1.7.0",
+      "truststore": "0.10.5",
+      "typing-inspection": "0.4.5",
+      "typing_extensions": "4.16.0",
+      "uvicorn": "0.54.0"
+    },
+    "wheel_sha256": "36d1af36ef6ed6fc174eeedc34a2c5f9a5e6a670134e0f6682d9c35955b079b1"
+  },
+  "cleanup_error_count": 0,
+  "collection_error_type": "FileNotFoundError",
+  "docker": {
+    "ApiVersion": "1.48",
+    "Arch": "amd64",
+    "BuildTime": "2025-03-25T15:07:16.000000000+00:00",
+    "Components": [
+      {
+        "Details": {
+          "ApiVersion": "1.48",
+          "Arch": "amd64",
+          "BuildTime": "Tue Mar 25 15:07:16 2025",
+          "Experimental": "false",
+          "GitCommit": "6430e49",
+          "GoVersion": "go1.23.7",
+          "KernelVersion": "7.0.0-1020-azure",
+          "MinAPIVersion": "1.24",
+          "Os": "linux"
+        },
+        "Name": "Engine",
+        "Version": "28.0.4"
+      },
+      {
+        "Details": {
+          "GitCommit": "b7a25261e029d68978bbf290df0a62fc819b3c51"
+        },
+        "Name": "containerd",
+        "Version": "v2.4.2"
+      },
+      {
+        "Details": {
+          "GitCommit": "v1.5.3-0-g46365c62"
+        },
+        "Name": "runc",
+        "Version": "1.5.3"
+      },
+      {
+        "Details": {
+          "GitCommit": "de40ad0"
+        },
+        "Name": "docker-init",
+        "Version": "0.19.0"
+      }
+    ],
+    "GitCommit": "6430e49",
+    "GoVersion": "go1.23.7",
+    "KernelVersion": "7.0.0-1020-azure",
+    "MinAPIVersion": "1.24",
+    "Os": "linux",
+    "Platform": {
+      "Name": "Docker Engine - Community"
+    },
+    "Version": "28.0.4"
+  },
+  "error_code": "tool-identity",
+  "error_type": "RuntimeError",
+  "harness_sha256": {
+    "_evidence.py": "c62290ec1f79a61c7e404d566dc8d38fcfc7b756e5346118049978007a28eb1f",
+    "_provider.py": "f58b5571980e8674a91e409b4833bac0aa3c122df14db6c9b8ab6bdcc63199e2",
+    "_windows_job.py": "92253337af3796e41b45e53a4b7221de973e6e6365b7bdef505f746487a30c3e",
+    "_worker_restart.py": "09f65665c02332bfaf558f9e884ba54c48cedbaa32f660c6e5d5bed719b6b0e6",
+    "agent.py": "34e99d95f983c3a684bfa8b41fb4d0fecbefadf4520071aa224f1fb146ca873c"
+  },
+  "image": "sha256:fb02b2f79c7428f7595f1fa664cc4f240ed54c349e059d8e4a0dccb0e435fab3",
+  "independent_owned_container_count": 0,
+  "mode": "model",
+  "node": "v26.8.1",
+  "openclaw": "2026.11.10",
+  "owned_empty": true,
+  "owner_lock_released": true,
+  "passed": false,
+  "phase": "invalid-turn",
+  "platform": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.39",
+  "processes_stopped": true,
+  "provider": {
+    "bicep_identifiers": {
+      "canonical": 2
+    },
+    "endpoint_sha256": "308241e7111832947f4614c87b2bb7f8a135c63fbac6cf5fce09ffa744c635de",
+    "error_codes": {},
+    "error_count": 0,
+    "forwarded_responses": 4,
+    "function_calls": {
+      "dispatch_action": 2,
+      "tool_describe": 1
+    },
+    "max_completion_tokens": 4096,
+    "max_requests": 32,
+    "observed_bicep_results": 1,
+    "reasoning_effort": "none",
+    "requested_model_sha256": "9a7e60cd1c7bb9d5493832103af02aca05272564b29e49852a9a0b5d8d96ec2c",
+    "requests": 4,
+    "response_model_sha256": [
+      "b8be814ffed8fd2f3fc7c660d5f2038c33c02a1d0ed3a6a31e542bb97c23813a"
+    ],
+    "upstream_failures": []
+  },
+  "qualified": false,
+  "recovery": {
+    "attempts": 2,
+    "containers": {
+      "created": null,
+      "destroyed": null
+    },
+    "events": [
+      {
+        "call": "a08434503a45e3cc943c3346a38ae5307dd9096d003c5fe2d0ede6881dcf8b5b",
+        "event": "worker_stopped",
+        "time_ns": 1797031010807742676,
+        "turn": "3469afed1ac1e2de78d05cb5496de4aee1c57a6864fc57de5b2031ae88f32421"
+      },
+      {
+        "call": "a08434503a45e3cc943c3346a38ae5307dd9096d003c5fe2d0ede6881dcf8b5b",
+        "event": "failure_observed",
+        "message_sha256": "02a8642af6845b5034c53213ccbb50e9219eb6c811a8fc106b2f431cf9693950",
+        "time_ns": 1797031010900196352,
+        "turn": "3469afed1ac1e2de78d05cb5496de4aee1c57a6864fc57de5b2031ae88f32421"
+      },
+      {
+        "event": "worker_ready",
+        "time_ns": 1797031011666094489
+      },
+      {
+        "call": "aefd4501107cbcf543cff0999b87fe8e1f8e781e1fa0c6fcc7f6b39009a5f101",
+        "event": "retry_selected",
+        "time_ns": 1797031013407203924,
+        "turn": "3469afed1ac1e2de78d05cb5496de4aee1c57a6864fc57de5b2031ae88f32421"
+      }
+    ],
+    "failed_attempts": null,
+    "policy_check": {
+      "content_format": "timestamped-text",
+      "prompt_sha256": "2754918c4213f03d550bc6bf4273ff3ad16f639ba48bb343bf7c35c2d1e45700",
+      "runtime_sha256": "e9529699c21df956ef90baa09b0cd281487d9c708ce0f0e1242f5c214d0c0698",
+      "time_ns": 1797031007061437811,
+      "turn": "3469afed1ac1e2de78d05cb5496de4aee1c57a6864fc57de5b2031ae88f32421"
+    },
+    "policy_diagnostic": {
+      "actual_length": 861,
+      "actual_sha256": "64b18c5ef19e2add1bb2d817cfc292a4df6dd227f97061151e080bef11b73f4a",
+      "content_format": "timestamped-text",
+      "expected_length": 579,
+      "expected_runtime_length": 282,
+      "first_mismatch": 579,
+      "initial_prompt_present": true,
+      "mismatch_kind": "newline",
+      "policy_present": true,
+      "prefix_length": 0,
+      "runtime_field_matches": {
+        "active_node": true,
+        "active_node_identity": true,
+        "agent": true,
+        "default_model": true,
+        "host": true,
+        "model": true,
+        "node": true,
+        "os": true,
+        "session": true,
+        "shell": true
+      },
+      "runtime_field_order": [
+        "agent",
+        "session",
+        "host",
+        "os",
+        "node",
+        "active_node",
+        "active_node_identity",
+        "model",
+        "default_model",
+        "shell"
+      ],
+      "runtime_header": true,
+      "runtime_known_values": {
+        "active_node": "unknown",
+        "active_node_identity": "unknown",
+        "agent": "main",
+        "default_model": "sample/sample",
+        "model": "sample/sample",
+        "shell": "bash"
+      },
+      "suffix_length": 282,
+      "timestamp_newline": false,
+      "timestamp_space": false,
+      "unknown_runtime_fields": 0,
+      "whitespace_matches": false
+    },
+    "profile": "pre-admission-initial-retry-policy-v1",
+    "same_turn_retry": null
+  },
+  "report_sha256": "49d4bdebfc86cd2bbed69311bc2671044c75034484b3bbab1fd6d43b4e5e29c9",
+  "sample_sha256": "34e99d95f983c3a684bfa8b41fb4d0fecbefadf4520071aa224f1fb146ca873c",
+  "setup_error_codes": [],
+  "tool_evidence_sha256": "ff2321899ccee8fe502d6eee2ad8fed5573e81b1b21db6195c9fac2798c13a4c",
+  "turns": [],
+  "uv": "uv 0.12.5 (x86_64-unknown-linux-gnu)",
+  "worker_python": "Python 3.13.15"
+}
+```
+
+</details>
+
+### Validation and retained boundaries
+
+Hosted validation passed 258 focused recovery/sample/collector/workflow tests (two skipped) on the final model-campaign candidate, plus lint, formatting, root type checking with zero errors and 798 existing warnings, all 23 declared-core sample checks, and 486 tracker references. The result-classification candidate repeated the same 258 focused tests and style checks successfully. [Repository validation 48893879123](https://github.com/sokolaidev/maf-extensions/actions/runs/48893879123) passed 32,944 tests, 779 skips and 106 subtests, plus package/root type checks, lint, formatting, Bandit (zero new findings), documentation paths, implicit concatenation and tracker checks. The final model-campaign candidate's independent repository run is [48894736036](https://github.com/sokolaidev/maf-extensions/actions/runs/48894736036).
+
+These are GitHub-hosted checks; the local Windows checkout had no usable workspace Python/uv environment. The full wheel-build, clean-install and merge-candidate CI gates are separate from these source checks. The temporary Docs validation/controller jobs are removed from the proposed change; only the additional opt-in mode in the existing Docker live workflow remains. No standalone workflow or JSON evidence file is added. No worker package, published artifact, baseline prompt, compiler acceptance rule or retry budget is changed.
