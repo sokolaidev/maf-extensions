@@ -1265,6 +1265,60 @@ def test_candidate_hash_is_checked_before_publication(monkeypatch, tmp_path):
         publisher.selected(tmp_path)
 
 
+@pytest.mark.parametrize("change", ["none", "candidate", "assessment", "missing"])
+def test_promotion_reuses_only_exact_protected_approval(tmp_path, monkeypatch, change):
+    protected = tmp_path / "protected"
+    retry = tmp_path / "retry"
+    for directory in (protected, retry):
+        write(directory / "candidate.json", CANDIDATE)
+    write(retry / "assessment.json", {"outcome": "clean"})
+    monkeypatch.setenv("DISPLAYED_ASSESSMENT_SHA256", digest(retry / "assessment.json"))
+    monkeypatch.setenv("APPROVED_CANDIDATE_SHA256", digest(protected / "candidate.json"))
+    monkeypatch.setattr(publisher, "context", lambda: (CANDIDATE["sourceCommit"], "123", "1"))
+    reviews = [{"state": "approved", "environments": [{"name": "container-release"}]}]
+    monkeypatch.setattr(GitHub, "request", lambda *a: encode(reviews))
+    publisher.approval(protected)
+
+    record = protected / "approval.json"
+    if change == "candidate":
+        write(retry / "candidate.json", {**CANDIDATE, "version": "0.1.1"})
+        monkeypatch.setenv("APPROVED_CANDIDATE_SHA256", digest(retry / "candidate.json"))
+    elif change == "assessment":
+        write(retry / "assessment.json", {"outcome": "vulnerable"})
+    elif change == "missing":
+        record.unlink()
+    monkeypatch.setattr(publisher, "context", lambda: (CANDIDATE["sourceCommit"], "123", "2"))
+    monkeypatch.setattr(GitHub, "request", lambda *a: pytest.fail("retry queried live approvals"))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["publish", "promote", "--directory", str(retry), "--approval-record", str(record)],
+    )
+    if change == "none":
+
+        def promote(directory):
+            assert read(directory / "approval.json") == read(record)
+            return CANDIDATE
+
+        monkeypatch.setattr(publisher, "promote", promote)
+        monkeypatch.setattr(publisher, "outputs", lambda values: None)
+        publisher.main()
+    else:
+        monkeypatch.setattr(
+            publisher, "promote", lambda *a: pytest.fail("unexpected registry write")
+        )
+        with pytest.raises((ValueError, FileNotFoundError)):
+            publisher.main()
+
+
+def test_capture_requires_a_live_protected_review(tmp_path, monkeypatch):
+    monkeypatch.setattr(publisher, "selected", lambda path: CANDIDATE)
+    monkeypatch.setattr(GitHub, "request", lambda *a: encode([]))
+    with pytest.raises(ValueError, match="No protected container-release approval"):
+        publisher.approval(tmp_path)
+    assert not (tmp_path / "approval.json").exists()
+
+
 class AssetGitHub(GitHub):
     def __init__(self):
         self.inventory = []
