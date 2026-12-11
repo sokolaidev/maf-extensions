@@ -429,6 +429,17 @@ jobs:
             'https://files.pythonhosted.org/packages/b9/2f/7958be1bb8a8bcfdca8b14817f6ea8bc74a0e4bd432a24eb591c1c7a0a53/maf_sandbox_mcp-0.3.1-py3-none-any.whl' --output "$wheel"
           printf '%s  %s\n' '36d1af36ef6ed6fc174eeedc34a2c5f9a5e6a670134e0f6682d9c35955b079b1' "$wheel" | sha256sum --check --status
           docker pull "$BICEP_IMAGE"
+      - name: Capture the refused suffix privately for source matching
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("samples/experimental/openclaw_bicep_e2e/_worker_restart.py")
+          source = path.read_text()
+          anchor = '            offset = actual.find(expected)\n'
+          replacement = '            from pathlib import Path\n            import os\n            Path(os.environ["RUNNER_TEMP"], "policy-suffix-private.txt").write_text(actual[len(expected):] if actual.startswith(expected) else "")\n' + anchor
+          assert source.count(anchor) == 1
+          path.write_text(source.replace(anchor, replacement))
+          PY
       - name: Run the installed sample with Azure OpenAI
         timeout-minutes: 18
         env:
@@ -449,6 +460,31 @@ jobs:
           uv run --no-project --python 3.13.15 samples/experimental/openclaw_bicep_e2e/agent.py \
             --mode model "${restart_args[@]}" --reasoning-effort none --wheel "$RUNNER_TEMP/openclaw-wheel/maf_sandbox_mcp-0.3.1-py3-none-any.whl" \
             --image "$BICEP_IMAGE" --output "$RUNNER_TEMP/openclaw-bicep-private"
+      - name: Identify the suffix in the public installed package
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"])
+          suffix = (root / "policy-suffix-private.txt").read_text()
+          lines = [line.strip() for line in suffix.splitlines() if line.strip()]
+          print("Suffix structure:", json.dumps({"length": len(suffix), "lines": [len(line) for line in lines], "keywords": [word for word in ("OpenClaw", "runtime", "context", "tool", "retry", "previous", "System", "Current", "message", "untrusted", "IMPORTANT", "Note", "Reminder", "Instruction") if word in suffix]}))
+          package = next((root / "openclaw-bicep-private").rglob("node_modules/openclaw/package.json")).parent
+          found = 0
+          for path in package.rglob("*.js"):
+              if found >= 10:
+                  break
+              source = path.read_text(errors="replace")
+              for line in lines:
+                  token = line[:40]
+                  index = source.find(token)
+                  if len(token) >= 15 and index >= 0:
+                      print("Public package source match:", path.relative_to(package).as_posix(), repr(source[max(0,index-100):index+400]))
+                      found += 1
+                      break
+          print("Public package matches:", found)
+          PY
       - name: Record bounded evidence and independently check owner scope
         if: always()
         run: |
