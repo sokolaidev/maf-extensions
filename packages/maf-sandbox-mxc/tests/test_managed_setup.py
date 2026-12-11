@@ -6,7 +6,9 @@ import asyncio
 import hashlib
 import io
 import subprocess
+import sys
 import threading
+import urllib.request
 import zipfile
 from http.client import HTTPMessage
 from pathlib import Path
@@ -22,7 +24,7 @@ from maf_sandbox_mxc.host_store import Refused
 
 @pytest.fixture
 def prepared_assets(monkeypatch):
-    platform_id = "windows-x86_64" if _setup.sys.platform == "win32" else "linux-x86_64"
+    platform_id = "windows-x86_64" if sys.platform == "win32" else "linux-x86_64"
     monkeypatch.setattr(_setup, "_platform", lambda: platform_id)
     monkeypatch.setitem(
         _setup.PINS, platform_id, ("0" * 64, hashlib.sha256(b"fixture").hexdigest())
@@ -31,7 +33,7 @@ def prepared_assets(monkeypatch):
 
     def bootstrap(stage, platform_id, bundle):
         builds.append(stage)
-        (stage / ("helper.exe" if _setup.sys.platform == "win32" else "helper")).write_bytes(
+        (stage / ("helper.exe" if sys.platform == "win32" else "helper")).write_bytes(
             b"fixture"
         )
         snapshot = stage / "agent/snapshot"
@@ -176,7 +178,7 @@ def test_overlapping_first_use_has_one_installer(tmp_path, prepared_assets, monk
 
 
 def test_first_download_and_native_bootstrap_do_not_forward_host_credentials(tmp_path, monkeypatch):
-    platform_id = "windows-x86_64" if _setup.sys.platform == "win32" else "linux-x86_64"
+    platform_id = "windows-x86_64" if sys.platform == "win32" else "linux-x86_64"
     monkeypatch.setattr(_setup, "_platform", lambda: platform_id)
     monkeypatch.setenv("GITHUB_TOKEN", "test-only-canary")
     monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:8080")
@@ -188,7 +190,9 @@ def test_first_download_and_native_bootstrap_do_not_forward_host_credentials(tmp
     def pin(value):
         return hashlib.sha256(value).hexdigest()
 
-    monkeypatch.setitem(_setup.PINS, platform_id, (pin(content.getvalue()), pin(b"fixture executable")))
+    monkeypatch.setitem(
+        _setup.PINS, platform_id, (pin(content.getvalue()), pin(b"fixture executable"))
+    )
     monkeypatch.setattr(_setup, "INITRD", pin(b"pristine rootfs"))
     fetched, seeded = [], []
 
@@ -208,8 +212,16 @@ def test_first_download_and_native_bootstrap_do_not_forward_host_credentials(tmp
         assert Path(args[0]).parent == stage
         assert args[1:] == ["prepare-startup"]
         assert set(env) <= {
-            "SystemRoot", "WINDIR", "HOME", "USERPROFILE", "APPDATA",
-            "LOCALAPPDATA", "TMP", "TEMP", "TMPDIR", "MXC_HYPERLIGHT_HOME",
+            "SystemRoot",
+            "WINDIR",
+            "HOME",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "TMP",
+            "TEMP",
+            "TMPDIR",
+            "MXC_HYPERLIGHT_HOME",
         }
         assert Path(cwd).is_relative_to(stage) and Path(env["HOME"]) == Path(cwd)
         assert stdin == stdout == stderr == subprocess.DEVNULL
@@ -219,8 +231,8 @@ def test_first_download_and_native_bootstrap_do_not_forward_host_credentials(tmp
         (snapshot / "index").write_bytes(b"baseline")
         seeded.append(stage)
 
-    monkeypatch.setattr(_setup.urllib.request, "build_opener", opener)
-    monkeypatch.setattr(_setup.subprocess, "run", initialize)
+    monkeypatch.setattr(urllib.request, "build_opener", opener)
+    monkeypatch.setattr(subprocess, "run", initialize)
 
     async def verify():
         first = await MxcSandboxBackend.prepare(root=tmp_path)
@@ -233,3 +245,9 @@ def test_first_download_and_native_bootstrap_do_not_forward_host_credentials(tmp
         assert len(seeded) == 1
 
     asyncio.run(verify())
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows network paths")
+def test_windows_rejects_unc_before_filesystem_access():
+    with pytest.raises(Refused, match="local volume"):
+        _setup._require_local_volume(Path(r"\\mxc.invalid\share\bundle.zip"))
