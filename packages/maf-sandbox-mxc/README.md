@@ -17,6 +17,8 @@ The adapter depends on `maf-sandbox`; the underlying journal and transports use 
 
 ## Prepare a local backend
 
+The [local CodeAct sample](../../samples/experimental/local_mxc_codeact/) runs a pandas calculation on this backend and verifies its stdout. It includes first-run instructions for Linux and Windows.
+
 On x86-64 Linux, the service account needs read/write access to `/dev/kvm`. On x64 Windows, enable Windows Hypervisor Platform. Use a private local filesystem with room for the archive, expanded rootfs, startup and checkpoint data. Use the same service account and root across restarts. A container running the host component also needs the hypervisor device and a persistent private volume to recover after container replacement.
 
 ```python

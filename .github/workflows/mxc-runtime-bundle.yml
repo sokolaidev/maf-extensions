@@ -139,3 +139,11 @@ jobs:
           uv run --isolated --no-project --python 3.13 --with "$RUNNER_TEMP"/wheels/maf_sandbox_mxc-*.whl \
             --with "$RUNNER_TEMP"/wheels/maf_sandbox_codeact-*.whl --with pytest \
             python -m pytest -q -x -o tmp_path_retention_policy=failed .
+      - name: Run the local MXC CodeAct sample
+        env:
+          MXC_SETUP_BUNDLE: ${{ runner.temp }}/native-assets/mxc-${{ matrix.platform }}.zip
+        run: |
+          uv run --isolated --no-project --python 3.13 --with "$RUNNER_TEMP"/wheels/maf_sandbox_mxc-*.whl \
+            --with "$RUNNER_TEMP"/wheels/maf_sandbox_codeact-*.whl \
+            python samples/experimental/local_mxc_codeact/agent.py \
+            --root "$RUNNER_TEMP/mxc-codeact-sample" --bundle "$MXC_SETUP_BUNDLE"
