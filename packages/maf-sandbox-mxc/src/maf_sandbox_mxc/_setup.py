@@ -15,7 +15,7 @@ import zipfile
 from dataclasses import replace
 from http.client import HTTPMessage
 from pathlib import Path
-from typing import BinaryIO
+from typing import IO
 from urllib.parse import urlsplit
 
 from . import private_root
@@ -29,8 +29,8 @@ PROFILE = "mxc-1.0.1-directory-closed-v1"
 RELEASE = "https://github.com/sokolaidev/maf-extensions/releases/download/mxc-runtime-files-v1"
 # Immutable archive and executable identities, in that order.
 PINS = {
-    "linux-x86_64": ("LINUX_ARCHIVE", "LINUX_HELPER"),
-    "windows-x86_64": ("WINDOWS_ARCHIVE", "WINDOWS_HELPER"),
+    "linux-x86_64": ("c6496f461e1db271bb23328e4b35d3ec19dc15227b823ba27756c1c9800ea7e7", "f63afaf85a7b3020c4555e053db5bda5c754370f4a83e8fa05cea34fc5b9df2f"),
+    "windows-x86_64": ("8340eaae6b0b4e0ae56d13ea9e951aa1a7188c077cf2b9dbe2358776b77f1636", "281cf35ef0273ac75e4e7cd6189e74e3881b5beda003039b6036934206159a32"),
 }
 INITRD = "0fe48a092e5d7810ad883c204786270ba49e15058451e0871d5d1075102a80cd"
 MAX_ARCHIVE = 512 * 1024**2
@@ -63,7 +63,7 @@ class _ReleaseRedirect(urllib.request.HTTPRedirectHandler):
     """Keep anonymous release downloads on GitHub's HTTPS asset hosts."""
 
     def redirect_request(
-        self, req: urllib.request.Request, fp: BinaryIO, code: int, msg: str, headers: HTTPMessage, newurl: str
+        self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str, headers: HTTPMessage, newurl: str
     ) -> urllib.request.Request | None:
         url = urlsplit(newurl)
         if url.scheme != "https" or url.netloc not in {
@@ -73,7 +73,7 @@ class _ReleaseRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _copy(source: BinaryIO, dest: Path, limit: int, deadline: float) -> None:
+def _copy(source: IO[bytes], dest: Path, limit: int, deadline: float) -> None:
     remaining = limit
     with dest.open("xb") as out:
         while chunk := source.read(min(remaining + 1, 1024 * 1024)):
@@ -157,6 +157,8 @@ def _config(root: Path, platform_id: str, persistent: bool, limits: Limits, scra
 
 def prepare_local(root: Path | None, bundle: Path | None, persistent: bool, limits: Limits, scratch: ScratchLimits) -> MxcSandboxConfig:
     """Atomically install pristine assets and a journal; existing installations are reopen-only."""
+    if type(persistent) is not bool:
+        raise ValueError("persistent must be a boolean")
     platform_id = _platform()
     base = (root if root is not None else Path.home() / ".maf-sandbox-mxc").absolute()
     _ordinary_path(base)
