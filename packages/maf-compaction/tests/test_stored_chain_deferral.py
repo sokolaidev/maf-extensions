@@ -13,8 +13,10 @@ from test_background_record_merges import (
     running,
     tool_reply,
 )
-from test_record_budget import _history, _strategy, _Summarizer
+from test_record_budget import _history, _size, _strategy, _Summarizer
 from test_session import TOKENIZER, build_stack
+from test_summarizer_records import _history as _tool_history
+from test_summarizer_records import _record_of, _stopped
 
 from maf_compaction import (
     CompactionBudgetExceeded,
@@ -246,3 +248,56 @@ async def test_the_bundle_passes_the_option_to_each_runs_work(defer):
     await agent.run(Message("user", ["Continue."], message_id="first"), session=session)
 
     assert seen == [defer]
+
+
+async def test_the_stored_pass_of_a_registry_without_a_view_store_hands_over_too():
+    """The registry's stored pass defers whether or not it keeps a persisted view."""
+    registry = SessionCompactionRegistry(lambda: build_stack(budget=100_000))
+    session = AgentSession()
+    work = _RecordMergeWork()
+    work.defer_stored_chain = True
+    events: list[str] = []
+
+    with registry.activate(session) as stack:
+        strategy = stack.strategy
+        work.bind(strategy, None)
+        token = strategy._request_budget.set(OVER_BUDGET)
+        try:
+            with observe_record_merges(lambda phase, event, details: events.append(event)):
+                await registry._compact_stored(_history(4))
+        finally:
+            strategy._request_budget.reset(token)
+
+    assert "stored_deferred" in events
+    assert "chain_started" not in events
+    await work.close()
+
+
+@pytest.mark.parametrize("stored", [False, True])
+async def test_a_handed_over_workers_record_writes_end_at_the_chain_deadline(stored):
+    """Past the run nothing else ends its writes, so the chain deadline does from the start."""
+
+    class Slow(_Summarizer):
+        async def get_response(self, messages, **kwargs):
+            await asyncio.sleep(0.1)
+            return await super().get_response(messages, **kwargs)
+
+    messages = _tool_history()
+    model = Slow(rewrite=_record_of)
+    strategy = _stopped(model, budget=_size(messages) + 60, chain_seconds=0.05)
+    strategy.user_turns.max_summary_input_tokens = 650
+    work = _RecordMergeWork()
+    work.bind(strategy, None)
+    await strategy(messages)
+
+    if stored:
+        await work.start_stored()
+    else:
+        await work.start(tool_reply())
+    await running(work)
+
+    if stored:
+        assert len(model.requests) == 1, "the deadline passed while the first write was out"
+    else:
+        assert len(model.requests) > 1, "a tool round's worker writes every batch, as before"
+    await work.close()

@@ -536,15 +536,15 @@ class _BackgroundRequests:
 
     def __init__(self, timeout_seconds: float | None, *, admits_after_run: bool = False) -> None:
         self.closed = False
+        self.admits_after_run = admits_after_run
         self._finished = False
-        self._admits_after_run = admits_after_run
         self._seconds = timeout_seconds
         self._deadlines: dict[asyncio.Timeout, float] = {}
 
     def finish_run(self) -> None:
         if not self._finished:
             self._finished = True
-            self.closed = not self._admits_after_run
+            self.closed = not self.admits_after_run
             for timeout, deadline in self._deadlines.items():
                 timeout.reschedule(deadline)
 
@@ -2524,7 +2524,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     ) -> None:
         self._completed_merge_sweep = None
         token = self._chain_deadline.set(None)
+        # A tool round's worker stops admitting when its run ends, so its writes need no chain
+        # deadline. One that admits after the run has only this to end what it starts.
+        requests = self._background_requests
+        outlives_run = requests is not None and requests.admits_after_run
         try:
+            if outlives_run and self.chain_seconds is not None:
+                self._chain_deadline.set(monotonic() + self.chain_seconds)
             if write_history is not None:
                 with _yielding_when(
                     over_budget=await off_loop(included_token_count, write_history) > self._budget,
@@ -2535,7 +2541,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                             BackgroundRecords.capture, write_history
                         )
                         messages = self._background_records.messages
-            if self.chain_seconds is not None:
+            if not outlives_run and self.chain_seconds is not None:
                 self._chain_deadline.set(monotonic() + self.chain_seconds)
             await off_loop(self._annotate_messages, messages)
             start = _ChainStart.take(messages) if await off_loop(self._over, messages) else None
@@ -3745,17 +3751,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 with self._stage(PassStage.DECISIONS):
                     bound = await off_loop(self.view_decisions_digest)
             self._pass_handed = handed
-            self._stored_pass = True
-            self._stored_chain_handed = False
             try:
-                changed = await self(messages)
+                changed = await self.stored_call(messages)
             finally:
                 self._pass_handed = None
-                self._stored_pass = False
-            if self._stored_chain_handed:
-                self._stored_chain_handed = False
-                if self._background is not None:
-                    await self._background.start_stored()
             with self._stage(PassStage.DECISIONS):
                 unmoved = await off_loop(self.view_decisions_digest) == bound
             if unmoved:
@@ -3764,6 +3763,25 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 self._carried = await off_loop(CarriedView, handed, messages)
             self._saved_view = None
             return changed, True
+
+    async def stored_call(self, messages: list[Message]) -> bool:
+        """Call the strategy on stored history, which nothing is sent from.
+
+        With the record-merge bundle's ``defer_stored_chain``, a list over the budget is left
+        over it and its chain goes to a worker started as this returns; see
+        :meth:`compact_stored`.
+        """
+        self._stored_pass = True
+        self._stored_chain_handed = False
+        try:
+            changed = await self(messages)
+        finally:
+            self._stored_pass = False
+        if self._stored_chain_handed:
+            self._stored_chain_handed = False
+            if self._background is not None:
+                await self._background.start_stored()
+        return changed
 
     def view_decisions_digest(self) -> str:
         """A digest of the decisions a persisted view written now is bound to, settings aside."""

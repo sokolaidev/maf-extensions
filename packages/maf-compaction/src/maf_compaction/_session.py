@@ -384,7 +384,7 @@ class SessionCompactionRegistry:
             return await strategy(messages)
         if state is None or state.bound is None:
             with strategy._timed_stored_pass():  # pyright: ignore[reportPrivateUsage]
-                return await strategy(messages)
+                return await strategy.stored_call(messages)
         changed, carried = await strategy.compact_stored(messages, bound=state.bound)
         if carried:
             turn = None if self.stored_view_covers_run else self._handed.get(session_id)
@@ -1106,9 +1106,10 @@ def make_session_record_merge_middleware(
             a worker that outlives the run, so the run ends without waiting for it. That pass
             then asks nothing, sheds nothing and may leave the stored list over the budget; the
             next pass that sends applies the worker's answers, waiting for it if it is still
-            running, and enforces the budget. The worker is bounded by ``chain_seconds`` and
-            each request's timeout. Requires a host that runs a pass before every model call.
-            Off by default, where the stored pass fits the budget itself.
+            running, and enforces the budget. The worker starts no request after
+            ``chain_seconds``, record writes included, and each request has its timeout.
+            Requires a host that runs a pass before every model call. Off by default, where
+            the stored pass fits the budget itself.
     """
 
     return MiddlewareBundle(
