@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.1](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.31.0...maf-compaction-v0.31.1) (2026-12-11)
+
+
+### Fixes
+
+* **compaction:** let background record writes finish across foreground passes ([#3353](https://github.com/sokolaidev/maf-extensions/issues/3353)) ([e52d06c](https://github.com/sokolaidev/maf-extensions/commit/e52d06c1a0793b75e5ba7351bc27adabe624eb63))
+
 ## [0.31.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.30.0...maf-compaction-v0.31.0) (2026-12-10)
 
 
