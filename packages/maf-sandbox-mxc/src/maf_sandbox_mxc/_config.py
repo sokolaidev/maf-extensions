@@ -12,6 +12,7 @@ from .files.transport import DIRECTORY_FORMAT
 from .host_call import digest
 from .host_store import Refused
 from .shared_store import Limits, ScratchLimits
+from .workspaces import LocalMxcWorkspaces, MxcWorkspaces
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,7 @@ class MxcSandboxConfig:
     files: FileLimits = FileLimits()
     workspace: WorkspaceLimits = WorkspaceLimits()
     persistent: bool = False
+    workspaces: MxcWorkspaces = LocalMxcWorkspaces()
 
     def __post_init__(self) -> None:
         if not self.profile or len(self.profile.encode()) > 256:

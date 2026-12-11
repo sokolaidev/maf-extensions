@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 from . import idle, physical
 from .host_store import Refused
+from .private_root import prepare as verify_private_directory
 from .process_identity import Identity, capture, stopped, terminate
 
 if TYPE_CHECKING:
@@ -75,9 +76,14 @@ class NativeJournal:
                 raise Refused("call is not prepared for this owner")
             root = audit_root(self.store)
             physical.check_headroom(self.store)
-            root.mkdir(exist_ok=True)
             path = root / row["token"]
-            path.mkdir()
+            if path.exists():
+                raise Refused("reserved workspace already exists")
+            self.store.workspaces.reserve(path)
+            audit_root(self.store)
+            if not path.is_dir() or any(path.iterdir()):
+                raise Refused("reserved workspace must be an empty private directory")
+            verify_private_directory(path)
             return path
 
     def start(self, call: str, boundary: Callable[[str], None] = lambda _: None) -> None:
@@ -159,10 +165,7 @@ class NativeJournal:
         boundary("after_cleanup_intent")
         # The session lock excludes another supervisor; this experiment assumes no external writer.
         files, directories = self._inventory(path, row["charge"], row["entries"])
-        for file in files:
-            file.unlink()
-        for directory in reversed(directories):
-            directory.rmdir()
+        self.store.workspaces.release(path, files=files, directories=directories)
         boundary("after_scratch_removal")
         with self.store._transaction():  # pyright: ignore[reportPrivateUsage]
             current = self._row(call)
