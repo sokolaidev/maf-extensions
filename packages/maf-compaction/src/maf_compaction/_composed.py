@@ -4003,19 +4003,15 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         declined = carried.settled_decline if carried is not None else SettledDecline.RESTORED
         settled: SettledTools | SettledDecline | None = None
         self._pass_handed = handed
+        ineligible = self._settled_ineligible() if messages and resumed is not None else None
+        if ineligible is not None:
+            self._settled_note = f"; settled rounds not reused: {ineligible}"
         try:
-            if (
-                messages
-                and resumed is not None
-                and self._stock_phases()
-                and self.tool_results.rewrite_result_text is None
-                and self.tool_results.tokenizer is self.tokenizer
-                and structural_counter(self.tokenizer) is None
-            ):
+            if messages and resumed is not None and ineligible is None:
                 changed, settled = await self._continued(messages, steady, declined)
             else:
                 changed = await self(messages)
-                settled = SettledDecline.REBUILT if resumed is None else None
+                settled = SettledDecline.REBUILT if resumed is None else ineligible
         except CompactionBudgetExceeded:
             # The closing budget check refuses a list every phase has already worked on.
             if self._settled:
@@ -4065,6 +4061,19 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if resumed is not None:
                 log_view_release(ViewReleaseReason.CAPTURE_FAILED)
             raise
+
+    def _settled_ineligible(self) -> SettledDecline | None:
+        """Why no carried pass of this strategy can reuse settled rounds, if it cannot."""
+        if not self._stock_phases():
+            return SettledDecline.OVERRIDDEN_PHASE
+        if self.tool_results.rewrite_result_text is not None:
+            return SettledDecline.RESULT_REWRITE
+        if (
+            self.tool_results.tokenizer is not self.tokenizer
+            or structural_counter(self.tokenizer) is not None
+        ):
+            return SettledDecline.TOKENIZER
+        return None
 
     def _stock_phases(self) -> bool:
         return (

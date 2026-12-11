@@ -42,6 +42,12 @@ class SettledDecline(StrEnum):
 
     #: The pass before did not settle: it ran over budget, failed, or was not a carried pass.
     UNSETTLED = "the pass before did not settle its rounds"
+    #: A phase of the strategy is overridden, so every pass runs the phases in full.
+    OVERRIDDEN_PHASE = "a phase is overridden"
+    #: A hook rewrites tool result text, so every pass runs the phases in full.
+    RESULT_REWRITE = "a hook rewrites tool result text"
+    #: The record phase counts with another tokenizer, or the tokenizer counts structure.
+    TOKENIZER = "the tokenizer cannot count a settled prefix"
     #: The pass before rebuilt the list rather than continuing a view.
     REBUILT = "the pass before rebuilt the list"
     #: A stored-history pass took the settled rounds since the pass before.
