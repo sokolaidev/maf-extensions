@@ -9,7 +9,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from maf_sandbox import SandboxKey
@@ -82,9 +82,16 @@ def stack(sample, monkeypatch, binding):
     monkeypatch.setattr(sample, "HyperlightSandboxBackend", backend)
     monkeypatch.setattr(sample, "SandboxRouter", lambda *args, **kwargs: router)
     monkeypatch.setattr(sample, "make_codeact_tools", attach)
-    monkeypatch.setattr(sample.Path, "read_text", lambda *args, **kwargs: "12345")
+    peak_file = Mock(spec=Path)
+    peak_file.read_text.return_value = "12345"
+    monkeypatch.setattr(sample, "Path", lambda path: peak_file)
     return SimpleNamespace(
-        events=events, configs=configs, router=router, tool=tool, captured=captured
+        events=events,
+        configs=configs,
+        router=router,
+        tool=tool,
+        captured=captured,
+        peak_file=peak_file,
     )
 
 
@@ -347,11 +354,8 @@ def test_real_pod_backend_attaches_codeact_without_acquiring(sample, binding):
 @pytest.mark.parametrize(
     "error", [FileNotFoundError("missing"), PermissionError("denied"), ValueError("invalid")]
 )
-def test_unavailable_memory_metric_preserves_success(sample, stack, monkeypatch, error, capsys):
-    def unreadable(*args, **kwargs):
-        raise error
-
-    monkeypatch.setattr(sample.Path, "read_text", unreadable)
+def test_unavailable_memory_metric_preserves_success(sample, stack, error, capsys):
+    stack.peak_file.read_text.side_effect = error
     assert asyncio.run(sample.run()) == 0
     assert stack.events == ["purge", "close"]
     assert '"memory_peak_bytes": null' in capsys.readouterr().out
