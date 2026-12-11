@@ -23,6 +23,7 @@ from maf_compaction import (
     SessionCompactionProvider,
     SessionCompactionRegistry,
     SessionToolResultRecallMiddleware,
+    ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     make_session_recall_tool,
     make_session_record_merge_middleware,
     observe_record_merges,
@@ -260,6 +261,7 @@ async def test_the_stored_pass_of_a_registry_without_a_view_store_hands_over_too
 
     with registry.activate(session) as stack:
         strategy = stack.strategy
+        assert isinstance(strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy)
         work.bind(strategy, None)
         token = strategy._request_budget.set(OVER_BUDGET)
         try:
