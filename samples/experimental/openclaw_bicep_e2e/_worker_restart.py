@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
 import time
 from collections.abc import Callable
 from typing import Any
@@ -124,17 +125,25 @@ def runtime_suffix(session: str, facts: dict[str, str], environment: dict[str, s
             if environment.get(variable):
                 shell = name
                 break
+    if not shell:
+        shell = (
+            "sh"
+            if shutil.which("sh", path=environment.get("PATH", ""))
+            else "bash"
+            if shutil.which("bash", path=environment.get("PATH", ""))
+            else "sh"
+        )
     fields = {
         "agent": "main",
         "session": "agent:main:openai-user:" + session,
+        "model": "sample/sample",
+        "default_model": "sample/sample",
+        "channel": "webchat",
+        "channel_capabilities": "markdowndetails",
         "host": facts["host"],
         "os": facts["os"],
         "node": facts["node"],
-        "model": "sample/sample",
-        "default_model": "sample/sample",
         "shell": shell,
-        "channel": "webchat",
-        "channel_capabilities": "none",
     }
     return "\n\nRuntime: " + " | ".join(f"{key}={value}" for key, value in fields.items() if value)
 
@@ -235,7 +244,72 @@ class WorkerRestart:
                 if left != right:
                     break
                 mismatch += 1
+            suffix = actual[len(expected) :] if actual.startswith(expected) else ""
+            runtime_keys = (
+                "name",
+                "agent",
+                "session",
+                "sessionUrl",
+                "host",
+                "repo",
+                "os",
+                "arch",
+                "node",
+                "active_node",
+                "active_node_identity",
+                "model",
+                "default_model",
+                "shell",
+                "channel",
+                "channel_capabilities",
+                "capabilities",
+                "thinking",
+            )
+            runtime_fields = dict(
+                field.split("=", 1)
+                for field in suffix.removeprefix("\n\nRuntime: ").split(" | ")
+                if "=" in field
+            )
+            expected_fields = dict(
+                field.split("=", 1)
+                for field in self.initial_runtime_suffix.removeprefix("\n\nRuntime: ").split(" | ")
+                if "=" in field
+            )
+            known_values = {
+                "main",
+                "sample/sample",
+                "sample",
+                "webchat",
+                "markdowndetails",
+                "none",
+                "bash",
+                "sh",
+                "pwsh",
+                "off",
+            }
             self.policy_diagnostic = {
+                "runtime_header": suffix.startswith("\n\nRuntime: "),
+                "expected_runtime_length": len(self.initial_runtime_suffix),
+                "runtime_field_matches": {
+                    key: runtime_fields[key] == expected_fields.get(key)
+                    for key in runtime_keys
+                    if key in runtime_fields
+                },
+                "unknown_runtime_fields": sum(key not in runtime_keys for key in runtime_fields),
+                "runtime_known_values": {
+                    key: value if value in known_values else "other"
+                    for key, value in runtime_fields.items()
+                    if key
+                    in {
+                        "agent",
+                        "model",
+                        "default_model",
+                        "channel",
+                        "channel_capabilities",
+                        "shell",
+                        "thinking",
+                    }
+                },
                 "content_format": content_format,
                 "actual_sha256": fingerprint(actual),
                 "actual_length": len(actual),

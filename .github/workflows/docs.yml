@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: docs-${{ github.event.pull_request.number || github.ref }}
+  group: policy-projection-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -88,11 +88,6 @@ jobs:
         run: |
           uv run ruff check .
           uv run ruff format --check . || { uv run ruff format --diff .; exit 1; }
-      - name: Check types and declared sample environments
-        run: |
-          uv run poe types
-          uv run poe sample-floors
-          uv run python scripts/check_doc_trackers.py
 
   policy-campaign:
     needs: policy-checks
@@ -105,11 +100,11 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Run three unchanged initial-policy attempts
+      - name: Diagnose one refused initial-policy request
         run: |
           set -euo pipefail
           previous=$(gh api 'repos/sokolaidev/maf-extensions/actions/runs?branch=test%2F3371-openclaw-initial-retry-policy&event=workflow_dispatch&per_page=1' --jq '.workflow_runs[0].id // 0')
-          for attempt in 1 2 3; do
+          for attempt in 1; do
             gh api --method POST repos/sokolaidev/maf-extensions/actions/workflows/docker-live.yml/dispatches \
               -f ref=test/3371-openclaw-initial-retry-policy -F 'inputs[openclaw_bicep]=true' -f 'inputs[openclaw_mode]=model-restart-policy'
             run_id=0

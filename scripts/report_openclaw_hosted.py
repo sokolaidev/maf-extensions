@@ -128,6 +128,11 @@ def observations(
                     key: diagnostic.get(key)
                     for key in (
                         "content_format",
+                        "runtime_header",
+                        "expected_runtime_length",
+                        "runtime_field_matches",
+                        "runtime_known_values",
+                        "unknown_runtime_fields",
                         "actual_sha256",
                         "actual_length",
                         "expected_length",
