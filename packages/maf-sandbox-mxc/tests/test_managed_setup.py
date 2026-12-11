@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import subprocess
 import threading
 import zipfile
 from http.client import HTTPMessage
+from pathlib import Path
 from urllib.request import Request
 
 import pytest
@@ -126,7 +128,9 @@ def test_setup_refuses_redirected_installation(tmp_path, prepared_assets):
 def test_download_rejects_unexpected_redirect(target):
     request = Request(f"{_setup.RELEASE}/mxc-linux-x86_64.zip")
     with pytest.raises(Refused, match="unexpected MXC runtime redirect"):
-        _setup._ReleaseRedirect().redirect_request(request, io.BytesIO(), 302, "", HTTPMessage(), target)
+        _setup._ReleaseRedirect().redirect_request(
+            request, io.BytesIO(), 302, "", HTTPMessage(), target
+        )
 
 
 def test_archive_inventory_prevents_path_escape(tmp_path, monkeypatch):
@@ -135,7 +139,9 @@ def test_archive_inventory_prevents_path_escape(tmp_path, monkeypatch):
     bundle = tmp_path / "hostile.zip"
     with zipfile.ZipFile(bundle, "x") as archive:
         archive.writestr("../../escaped", b"untrusted")
-    monkeypatch.setitem(_setup.PINS, platform_id, (hashlib.sha256(bundle.read_bytes()).hexdigest(), "0" * 64))
+    monkeypatch.setitem(
+        _setup.PINS, platform_id, (hashlib.sha256(bundle.read_bytes()).hexdigest(), "0" * 64)
+    )
     root = tmp_path / "root"
     with pytest.raises(Refused, match="inventory"):
         asyncio.run(MxcSandboxBackend.prepare(root=root, bundle=bundle))
@@ -165,5 +171,65 @@ def test_overlapping_first_use_has_one_installer(tmp_path, prepared_assets, monk
             backend = await first
             await backend.aclose()
         assert len(prepared_assets) == 1
+
+    asyncio.run(verify())
+
+
+def test_first_download_and_native_bootstrap_do_not_forward_host_credentials(tmp_path, monkeypatch):
+    platform_id = "windows-x86_64" if _setup.sys.platform == "win32" else "linux-x86_64"
+    monkeypatch.setattr(_setup, "_platform", lambda: platform_id)
+    monkeypatch.setenv("GITHUB_TOKEN", "test-only-canary")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:8080")
+    content = io.BytesIO()
+    with zipfile.ZipFile(content, "w") as archive:
+        archive.writestr("helper", b"fixture executable")
+        archive.writestr("initrd.cpio", b"pristine rootfs")
+
+    def pin(value):
+        return hashlib.sha256(value).hexdigest()
+
+    monkeypatch.setitem(_setup.PINS, platform_id, (pin(content.getvalue()), pin(b"fixture executable")))
+    monkeypatch.setattr(_setup, "INITRD", pin(b"pristine rootfs"))
+    fetched, seeded = [], []
+
+    class Anonymous:
+        def open(self, url, *, timeout):
+            fetched.append(url)
+            assert timeout > 0
+            return io.BytesIO(content.getvalue())
+
+    def opener(proxy, redirect):
+        assert proxy.proxies == {}
+        assert isinstance(redirect, _setup._ReleaseRedirect)
+        return Anonymous()
+
+    def initialize(args, *, cwd, env, stdin, stdout, stderr, timeout, check):
+        stage = Path(env["MXC_HYPERLIGHT_HOME"])
+        assert Path(args[0]).parent == stage
+        assert args[1:] == ["prepare-startup"]
+        assert set(env) <= {
+            "SystemRoot", "WINDIR", "HOME", "USERPROFILE", "APPDATA",
+            "LOCALAPPDATA", "TMP", "TEMP", "TMPDIR", "MXC_HYPERLIGHT_HOME",
+        }
+        assert Path(cwd).is_relative_to(stage) and Path(env["HOME"]) == Path(cwd)
+        assert stdin == stdout == stderr == subprocess.DEVNULL
+        assert timeout > 0 and check
+        snapshot = stage / "agent/snapshot"
+        snapshot.mkdir()
+        (snapshot / "index").write_bytes(b"baseline")
+        seeded.append(stage)
+
+    monkeypatch.setattr(_setup.urllib.request, "build_opener", opener)
+    monkeypatch.setattr(_setup.subprocess, "run", initialize)
+
+    async def verify():
+        first = await MxcSandboxBackend.prepare(root=tmp_path)
+        await first.aclose()
+        again = await MxcSandboxBackend.prepare(root=tmp_path)
+        await again.aclose()
+        assert not list(tmp_path.rglob("*.zip"))
+        assert not list(tmp_path.rglob("*.cpio"))
+        assert fetched == [f"{_setup.RELEASE}/mxc-{platform_id}.zip"]
+        assert len(seeded) == 1
 
     asyncio.run(verify())
