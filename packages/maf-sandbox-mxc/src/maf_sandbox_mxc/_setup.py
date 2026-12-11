@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import os
 import platform
+import stat
 import subprocess
 import sys
 import tempfile
@@ -29,8 +30,14 @@ PROFILE = "mxc-1.0.1-directory-closed-v1"
 RELEASE = "https://github.com/sokolaidev/maf-extensions/releases/download/mxc-runtime-files-v1"
 # Immutable archive and executable identities, in that order.
 PINS = {
-    "linux-x86_64": ("c6496f461e1db271bb23328e4b35d3ec19dc15227b823ba27756c1c9800ea7e7", "f63afaf85a7b3020c4555e053db5bda5c754370f4a83e8fa05cea34fc5b9df2f"),
-    "windows-x86_64": ("8340eaae6b0b4e0ae56d13ea9e951aa1a7188c077cf2b9dbe2358776b77f1636", "281cf35ef0273ac75e4e7cd6189e74e3881b5beda003039b6036934206159a32"),
+    "linux-x86_64": (
+        "c6496f461e1db271bb23328e4b35d3ec19dc15227b823ba27756c1c9800ea7e7",
+        "f63afaf85a7b3020c4555e053db5bda5c754370f4a83e8fa05cea34fc5b9df2f",
+    ),
+    "windows-x86_64": (
+        "8340eaae6b0b4e0ae56d13ea9e951aa1a7188c077cf2b9dbe2358776b77f1636",
+        "281cf35ef0273ac75e4e7cd6189e74e3881b5beda003039b6036934206159a32",
+    ),
 }
 INITRD = "0fe48a092e5d7810ad883c204786270ba49e15058451e0871d5d1075102a80cd"
 MAX_ARCHIVE = 512 * 1024**2
@@ -53,7 +60,11 @@ def _platform() -> str:
         query = ctypes.WinDLL("WinHvPlatform.dll").WHvGetCapability
         query.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p)
         query.restype = ctypes.c_long
-        if query(0, ctypes.byref(present), 4, ctypes.byref(size)) or size.value != 4 or not present.value:
+        if (
+            query(0, ctypes.byref(present), 4, ctypes.byref(size))
+            or size.value != 4
+            or not present.value
+        ):
             raise Refused("MXC requires Windows Hypervisor Platform")
         return "windows-x86_64"
     raise Refused("MXC requires Linux/KVM or Windows/WHP")
@@ -63,11 +74,19 @@ class _ReleaseRedirect(urllib.request.HTTPRedirectHandler):
     """Keep anonymous release downloads on GitHub's HTTPS asset hosts."""
 
     def redirect_request(
-        self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str, headers: HTTPMessage, newurl: str
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: HTTPMessage,
+        newurl: str,
     ) -> urllib.request.Request | None:
         url = urlsplit(newurl)
         if url.scheme != "https" or url.netloc not in {
-            "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"
+            "github.com",
+            "release-assets.githubusercontent.com",
+            "objects.githubusercontent.com",
         }:
             raise Refused("unexpected MXC runtime redirect")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
@@ -110,7 +129,8 @@ def _bootstrap(stage: Path, platform_id: str, bundle: Path | None) -> None:
         if sorted(zip_file.namelist()) != ["helper", "initrd.cpio"]:
             raise Refused("unexpected runtime bundle inventory")
         for member, target, maximum in (
-            ("helper", executable, 256 * 1024**2), ("initrd.cpio", initrd, 419319296)
+            ("helper", executable, 256 * 1024**2),
+            ("initrd.cpio", initrd, 419319296),
         ):
             with zip_file.open(member) as stream:
                 _copy(stream, target, maximum, deadline)
@@ -119,27 +139,55 @@ def _bootstrap(stage: Path, platform_id: str, bundle: Path | None) -> None:
         raise Refused("native helper or initrd checksum differs")
     executable.chmod(0o700)
     (agent / "VERSION").write_text(
-        "rootfs: ghcr.io/hyperlight-dev/hyperlight-unikraft/agent:initrd-v0.17.0\n", encoding="utf-8"
+        "rootfs: ghcr.io/hyperlight-dev/hyperlight-unikraft/agent:initrd-v0.17.0\n",
+        encoding="utf-8",
     )
     env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR") if k in os.environ}
     with tempfile.TemporaryDirectory(dir=stage) as scratch:
-        env.update(dict.fromkeys(("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TMP", "TEMP", "TMPDIR"), scratch))
+        env.update(
+            dict.fromkeys(
+                ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TMP", "TEMP", "TMPDIR"), scratch
+            )
+        )
         env["MXC_HYPERLIGHT_HOME"] = str(stage)
         subprocess.run(
-            [str(executable), "prepare-startup"], cwd=scratch, env=env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180, check=True
+            [str(executable), "prepare-startup"],
+            cwd=scratch,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=180,
+            check=True,
         )
     initrd.unlink()
     (stage / "startup.sha256").write_text(startup_identity(agent / "snapshot"), encoding="ascii")
 
 
 def _ordinary_path(path: Path) -> None:
+    if ".." in path.parts:
+        raise Refused("managed MXC paths must not be redirected")
     for part in (path, *path.parents):
-        if part.is_symlink() or part.is_junction() or ".." in part.parts:
+        try:
+            metadata = part.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(metadata.st_mode) or (
+            getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
             raise Refused("managed MXC paths must not be redirected")
+        if sys.platform == "linux":
+            if metadata.st_uid not in (0, os.geteuid()):
+                raise Refused("managed MXC paths require trusted owners")
+            if metadata.st_mode & 0o022 and not (
+                metadata.st_uid == 0 and metadata.st_mode & stat.S_ISVTX
+            ):
+                raise Refused("managed MXC path can be replaced by another user")
 
 
-def _config(root: Path, platform_id: str, persistent: bool, limits: Limits, scratch: ScratchLimits) -> MxcSandboxConfig:
+def _config(
+    root: Path, platform_id: str, persistent: bool, limits: Limits, scratch: ScratchLimits
+) -> MxcSandboxConfig:
     private_root.prepare(root)
     executable = root / ("helper.exe" if sys.platform == "win32" else "helper")
     startup = root / "agent" / "snapshot"
@@ -150,12 +198,21 @@ def _config(root: Path, platform_id: str, persistent: bool, limits: Limits, scra
     if receipt.stat().st_size != 64:
         raise Refused("invalid MXC startup identity")
     return MxcSandboxConfig(
-        executable, startup, root / "journal", PROFILE, PINS[platform_id][1],
-        receipt.read_text(encoding="ascii"), limits, scratch, persistent=persistent
+        executable,
+        startup,
+        root / "journal",
+        PROFILE,
+        PINS[platform_id][1],
+        receipt.read_text(encoding="ascii"),
+        limits,
+        scratch,
+        persistent=persistent,
     )
 
 
-def prepare_local(root: Path | None, bundle: Path | None, persistent: bool, limits: Limits, scratch: ScratchLimits) -> MxcSandboxConfig:
+def prepare_local(
+    root: Path | None, bundle: Path | None, persistent: bool, limits: Limits, scratch: ScratchLimits
+) -> MxcSandboxConfig:
     """Atomically install pristine assets and a journal; existing installations are reopen-only."""
     if type(persistent) is not bool:
         raise ValueError("persistent must be a boolean")
@@ -181,7 +238,12 @@ def prepare_local(root: Path | None, bundle: Path | None, persistent: bool, limi
                 catalog = Catalog(config, initialize=True)
                 catalog.close()
                 stage.rename(installed)
-                return replace(config, root=installed / "journal", helper=installed / config.helper.name, startup=installed / "agent/snapshot")
+                return replace(
+                    config,
+                    root=installed / "journal",
+                    helper=installed / config.helper.name,
+                    startup=installed / "agent/snapshot",
+                )
         config = _config(installed, platform_id, persistent, limits, scratch)
         _ordinary_path(config.root)
         if not (config.root / "shared.sqlite").is_file():

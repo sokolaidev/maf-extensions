@@ -39,6 +39,9 @@ jobs:
         run: uv run pytest -q packages/maf-sandbox-mxc/tests/test_managed_setup.py
 
   native:
+    permissions:
+      contents: read
+      actions: read
     name: Installed wheel on ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -77,7 +80,10 @@ jobs:
         run: |
           set -euo pipefail
           uv build --package maf-sandbox-mxc --wheel --out-dir "$RUNNER_TEMP/wheels"
+          uv build --package maf-sandbox-codeact --wheel --out-dir "$RUNNER_TEMP/wheels"
           mkdir "$RUNNER_TEMP/consumer"
           cp tests/test_mxc_codeact_live.py packages/maf-sandbox-mxc/tests/test_managed_setup_live.py "$RUNNER_TEMP/consumer/"
           cd "$RUNNER_TEMP/consumer"
-          uv run --isolated --no-project --python 3.13 --with "$RUNNER_TEMP"/wheels/*.whl --with pytest --with 'maf-sandbox-codeact==0.28.1' python -m pytest -q -x .
+          uv run --isolated --no-project --python 3.13 --with "$RUNNER_TEMP"/wheels/maf_sandbox_mxc-*.whl \
+            --with "$RUNNER_TEMP"/wheels/maf_sandbox_codeact-*.whl --with pytest \
+            python -m pytest -q -x -o tmp_path_retention_policy=failed .

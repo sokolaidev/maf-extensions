@@ -256,7 +256,7 @@ class MxcSandboxBackend:
         limits: Limits = DEFAULT_LIMITS,
         scratch: ScratchLimits = DEFAULT_SCRATCH,
     ) -> MxcSandboxBackend:
-        """Install the local runtime and open its journal. Close the returned backend with aclose()."""
+        """Prepare the local runtime and journal. Release ownership with aclose()."""
         setup = asyncio.create_task(
             asyncio.to_thread(prepare_local, root, bundle, persistent, limits, scratch)
         )

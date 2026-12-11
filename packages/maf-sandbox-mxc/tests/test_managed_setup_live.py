@@ -17,7 +17,12 @@ def test_prepared_backend_recovers_without_the_bundle(tmp_path):
     async def verify():
         root = tmp_path / "managed"
         key = SandboxKey("setup", "restart", "agent")
-        spec = SandboxSpec(kind="native", work_dir=None, requires=frozenset(), program=ProgramRequirements(max_program_bytes=65536))
+        spec = SandboxSpec(
+            kind="native",
+            work_dir=None,
+            requires=frozenset(),
+            program=ProgramRequirements(max_program_bytes=65536),
+        )
         program = "counter = globals().get('counter', 0) + 1\nprint(counter)"
         first = await MxcSandboxBackend.prepare(
             root=root, bundle=Path(os.environ["MXC_SETUP_BUNDLE"]), persistent=True
@@ -35,9 +40,13 @@ def test_prepared_backend_recovers_without_the_bundle(tmp_path):
             async with second.call_admission(key, spec, owner="second", timeout=90):
                 restored = await second.acquire(key, spec)
                 assert restored.instance_id == instance
-                replay = await restored.run_call("first", program, guest_call_path="one", timeout=90)
+                replay = await restored.run_call(
+                    "first", program, guest_call_path="one", timeout=90
+                )
                 assert replay == result
-                next_result = await restored.run_call("second", program, guest_call_path="two", timeout=90)
+                next_result = await restored.run_call(
+                    "second", program, guest_call_path="two", timeout=90
+                )
                 assert next_result.stdout == "2\n"
         finally:
             await second.aclose()

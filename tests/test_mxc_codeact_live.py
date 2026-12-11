@@ -25,7 +25,8 @@ from maf_sandbox_mxc.host_call import digest
 from maf_sandbox_mxc.shared_store import Limits, ScratchLimits
 
 pytestmark = pytest.mark.skipif(
-    not (os.environ.get("MXC_ADAPTER_HELPER") or os.environ.get("MXC_SETUP_BUNDLE")), reason="native MXC opt-in"
+    not (os.environ.get("MXC_ADAPTER_HELPER") or os.environ.get("MXC_SETUP_BUNDLE")),
+    reason="native MXC opt-in",
 )
 
 
