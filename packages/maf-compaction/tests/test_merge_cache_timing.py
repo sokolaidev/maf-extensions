@@ -180,8 +180,31 @@ async def test_a_warm_pass_holds_merges_and_applies_the_writes_beside_them(monke
         assert await strategy._apply_ready_merges(messages, over=False)
         assert applied == writes
         assert work._ready == merges, "the merges wait for the cache to lapse"
-        assert work._task is not None, "the finished worker that holds them is kept"
+        assert work._task is None, "the merges are held, not the worker"
         assert strategy._merge_event_counts["ready_deferred[warm_cache]"] == 1
+    finally:
+        await work.close()
+
+
+async def test_a_held_merge_does_not_hold_off_the_next_worker(monkeypatch):
+    strategy, work, messages = await ready(monkeypatch, last_call_ago=1)
+    summarizer = strategy.user_turns.client
+    assert isinstance(summarizer, _Summarizer)
+    try:
+        await strategy(messages)
+        assert strategy._merge_event_counts["ready_deferred[warm_cache]"] == 1
+        assert work._task is None, "the finished worker retires; its answer stays ready"
+        asked = len(summarizer.requests)
+        await work.start(tool_reply())
+        assert strategy._merge_event_counts["worker_started"] == 2, (
+            "record writes for the next tool round are not blocked by the hold"
+        )
+        await running(work)
+        assert len(summarizer.requests) == asked, "the held batches are not asked again"
+        strategy.last_call_at = NOW - CACHE_SECONDS
+        await strategy(messages)
+        assert strategy.records_merged == 1
+        assert not work.merges_ready()
     finally:
         await work.close()
 
@@ -206,7 +229,6 @@ async def test_a_merge_published_while_writes_apply_waits_on_a_warm_pass(monkeyp
         assert await strategy._apply_ready_merges(messages, over=False)
         assert applied == writes
         assert work._ready == merges, "a merge the worker publishes mid-pass waits too"
-        assert work._task is not None
         assert strategy._merge_event_counts["ready_deferred[warm_cache]"] == 1
     finally:
         await work.close()

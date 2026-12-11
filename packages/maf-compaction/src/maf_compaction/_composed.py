@@ -1012,6 +1012,10 @@ class _RecordMergeWork:
         self._tasks: set[asyncio.Task[None]] = set()
         self._worker: ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy | None = None
         self._worker_captured_guarded: bool | None = None
+        # A retired worker whose completed merge sweep waits with the held merges.
+        self._held_sweep: (
+            tuple[ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy, bool | None] | None
+        ) = None
         # Held by each of the worker's steps on its thread (_offload.steps_locked).
         self._worker_steps = threading.Lock()
 
@@ -1064,6 +1068,7 @@ class _RecordMergeWork:
             task.cancel()
         self._task = None
         self._worker = None
+        self._held_sweep = None
         self._history = None
         self._ready.clear()
         self.defer_merges = False
@@ -1079,7 +1084,9 @@ class _RecordMergeWork:
     def retain(self) -> bool:
         """Detach this run's answers; a worker a stored pass did not start admits no more."""
         self._history = None
-        if self.strategy is None or (self._task is None and not self._ready):
+        if self.strategy is None or (
+            self._task is None and not self._ready and self._held_sweep is None
+        ):
             return False
         self.strategy._background = None  # pyright: ignore[reportPrivateUsage]
         self.defer_merges = self._task is not None and not self._task.done()
@@ -1124,9 +1131,11 @@ class _RecordMergeWork:
         history, self._history = self._history, None
         strategy = self.strategy
         budget = self._budget
+        # While merges are held, the worker only writes: a search would ask their batches again.
+        search = not self.merges_ready()
 
         def snapshot() -> tuple[BackgroundRecords, list[Message] | None, bool]:
-            merges = has_records(history) or has_records(response)
+            merges = search and (has_records(history) or has_records(response))
             writes = strategy._can_write_records()  # pyright: ignore[reportPrivateUsage]
             records = BackgroundRecords([], {}, 0, {})
             if not merges and not writes:
@@ -1203,7 +1212,13 @@ class _RecordMergeWork:
         self._worker_steps = threading.Lock()
         self._task = asyncio.create_task(
             self._run_worker(
-                strategy, worker, records.messages, self._worker_steps, write_history, written
+                strategy,
+                worker,
+                records.messages,
+                self._worker_steps,
+                write_history,
+                written,
+                search=search,
             ),
             context=self._run_context.copy(),
         )
@@ -1218,11 +1233,15 @@ class _RecordMergeWork:
         steps: threading.Lock,
         write_history: list[Message] | None,
         written: Callable[[PreparedWrite], None],
+        *,
+        search: bool = True,
     ) -> None:
         try:
             with steps_locked(steps), background_prompt_host(host, worker):
                 if prompt_host_current():
-                    await worker._prepare_record_merges(messages, write_history, written)  # pyright: ignore[reportPrivateUsage]
+                    await worker._prepare_record_merges(  # pyright: ignore[reportPrivateUsage]
+                        messages, write_history, written, search=search
+                    )
         finally:
             worker._log_merge_events("Compaction background worker finished")  # pyright: ignore[reportPrivateUsage]
             worker._background_records = None  # pyright: ignore[reportPrivateUsage]
@@ -1243,7 +1262,7 @@ class _RecordMergeWork:
 
     def merges_ready(self) -> bool:
         """Whether :meth:`apply_ready` has a merge answer or a finished merge sweep to take in."""
-        return self._holds_merges() or self._swept()
+        return self._holds_merges() or self._held_sweep is not None or self._swept()
 
     async def _apply_prepared(
         self,
@@ -1281,11 +1300,6 @@ class _RecordMergeWork:
             finally:
                 self._worker_steps.release()
         if self._task is not None and self._task.done():
-            if hold_merges and self.merges_ready():
-                # Retiring the worker would let the next one ask the held batches again.
-                if any(isinstance(item, PreparedWrite) for item in self._ready):
-                    changed = await self._apply_prepared(strategy, messages, hold_merges) or changed
-                return changed
             worker = self._worker
             self._worker = None
             self._task = None
@@ -1298,12 +1312,17 @@ class _RecordMergeWork:
                 ):
                     self.defer_merges = False
                 self._stored = False
-                changed = (
-                    await strategy._apply_completed_merge_sweep(  # pyright: ignore[reportPrivateUsage]
-                        messages, worker, captured_guarded=self._worker_captured_guarded
-                    )
-                    or changed
+                if worker._completed_merge_sweep is not None:  # pyright: ignore[reportPrivateUsage]
+                    # A later worker writes only, so this stays the sweep to apply.
+                    self._held_sweep = (worker, self._worker_captured_guarded)
+        if not hold_merges and self._held_sweep is not None:
+            (worker, guarded), self._held_sweep = self._held_sweep, None
+            changed = (
+                await strategy._apply_completed_merge_sweep(  # pyright: ignore[reportPrivateUsage]
+                    messages, worker, captured_guarded=guarded
                 )
+                or changed
+            )
         return changed
 
 
@@ -2570,6 +2589,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         messages: list[Message],
         write_history: list[Message] | None,
         written: Callable[[PreparedWrite], None],
+        *,
+        search: bool = True,
     ) -> None:
         self._completed_merge_sweep = None
         token = self._chain_deadline.set(None)
@@ -2590,6 +2611,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                             BackgroundRecords.capture, write_history
                         )
                         messages = self._background_records.messages
+            if not search:
+                return
             if not outlives_run and self.chain_seconds is not None:
                 self._chain_deadline.set(monotonic() + self.chain_seconds)
             await off_loop(self._annotate_messages, messages)
