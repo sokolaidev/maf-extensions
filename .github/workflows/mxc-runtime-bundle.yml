@@ -101,8 +101,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-24.04, platform: linux-x86_64}
-          - {os: windows-latest, platform: windows-x86_64}
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+            server_archive: llama-b13146-bin-ubuntu-x64.tar.gz
+            server_sha256: 804a500dba2cd0096970128fa826a8ba9b60c614ec190407d6ca520183aa9dda
+          - os: windows-latest
+            platform: windows-x86_64
+            server_archive: llama-b13146-bin-win-cpu-x64.zip
+            server_sha256: 8664888616ebdfbccf2c0bc0f41506631c36eaff766e220deaf40a5d8a28cdc8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -139,11 +145,40 @@ jobs:
           uv run --isolated --no-project --python 3.13 --with "$RUNNER_TEMP"/wheels/maf_sandbox_mxc-*.whl \
             --with "$RUNNER_TEMP"/wheels/maf_sandbox_codeact-*.whl --with pytest \
             python -m pytest -q -x -o tmp_path_retention_policy=failed .
-      - name: Run the local MXC CodeAct sample
+      - name: Run the CodeAct agent with local Qwen inference
+        timeout-minutes: 12
+        working-directory: ${{ runner.temp }}
         env:
+          SERVER_ARCHIVE: ${{ matrix.server_archive }}
+          SERVER_SHA256: ${{ matrix.server_sha256 }}
           MXC_SETUP_BUNDLE: ${{ runner.temp }}/native-assets/mxc-${{ matrix.platform }}.zip
+          OPENAI_CHAT_MODEL: qwen3:4b-instruct-2507-q4_K_M
+          OPENAI_BASE_URL: http://127.0.0.1:11434/v1
         run: |
-          uv run --isolated --no-project --python 3.13 --with "$RUNNER_TEMP"/wheels/maf_sandbox_mxc-*.whl \
-            --with "$RUNNER_TEMP"/wheels/maf_sandbox_codeact-*.whl \
-            python samples/experimental/local_mxc_codeact/agent.py \
+          set -euo pipefail
+          curl -fsSL --retry 3 "https://github.com/ggml-org/llama.cpp/releases/download/b13146/$SERVER_ARCHIVE" -o "$SERVER_ARCHIVE"
+          printf '%s  %s\n' "$SERVER_SHA256" "$SERVER_ARCHIVE" | sha256sum --check
+          mkdir inference-server
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            unzip -q "$SERVER_ARCHIVE" -d inference-server
+            executable=llama-server.exe
+          else
+            tar -xzf "$SERVER_ARCHIVE" -C inference-server
+            executable=llama-server
+          fi
+          curl -fsSL --retry 3 -o model.gguf 'https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/1e1094e82febb22ad75c2802fc1cbc94c74f8481/Qwen3-4B-Instruct-2507-Q4_K_M.gguf?download=true'
+          echo '3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597  model.gguf' | sha256sum --check
+          server="$(find inference-server -name "$executable" -print -quit)"
+          "$server" -m model.gguf --alias "$OPENAI_CHAT_MODEL" --host 127.0.0.1 --port 11434 \
+            --jinja --ctx-size 8192 --parallel 1 --temp 0 > model-server.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          for _ in {1..90}; do
+            if curl -fsS http://127.0.0.1:11434/health >/dev/null 2>&1; then break; fi
+            if ! kill -0 "$server_pid" 2>/dev/null; then tail -40 model-server.log; exit 1; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:11434/health
+          cd "$GITHUB_WORKSPACE"
+          uv run --locked --python 3.13 python samples/experimental/local_mxc_codeact/agent.py \
             --root "$RUNNER_TEMP/mxc-codeact-sample" --bundle "$MXC_SETUP_BUNDLE"
