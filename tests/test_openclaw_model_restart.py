@@ -342,7 +342,9 @@ def test_timeout_drains_restart_before_process_teardown(
         provider = providers[0]
         body = {"messages": [{"role": "user", "content": prompt}]}
         if initial_retry_policy:
-            body["messages"][0]["content"] += provider.before_request.__self__.initial_runtime_suffix
+            body["messages"][0]["content"] += (
+                provider.before_request.__self__.initial_runtime_suffix
+            )
         provider.before_request(body)
         provider.before_response(body, stream("failed"))
         body["messages"].append(failure()["messages"][-1])
