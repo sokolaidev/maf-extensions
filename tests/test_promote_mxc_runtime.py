@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import sys
 from pathlib import Path
@@ -88,9 +89,11 @@ class Release(GitHub):
             content = payload.read_bytes()
             self.entries[payload.name] = (len(self.entries) + 1, content)
         elif method == "POST":
+            assert isinstance(payload, bytes)
             self.release = decode(payload) | {"id": 1, "prerelease": False}
         else:
             assert method == "PATCH" and self.release is not None
+            assert isinstance(payload, bytes)
             self.release.update(decode(payload), immutable=True)
             self.source = self.release["target_commitish"]
         return encode(self.release)
@@ -160,6 +163,25 @@ def test_refuses_unexpected_draft_inventory(candidate):
     with pytest.raises(ValueError, match="Unexpected runtime release asset"):
         publish(github, candidate)
     assert not github.writes
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_anonymous_verification_uses_the_consumer_urls_and_pins(candidate, monkeypatch, corrupt):
+    requested = []
+
+    async def download(url, target, deadline):
+        requested.append(url)
+        original = candidate / target.stem / target.name
+        target.write_bytes(b"changed" if corrupt else original.read_bytes())
+
+    monkeypatch.setattr(_setup, "_download", download)
+    verify = runtime.verify_public(candidate / "public")
+    if corrupt:
+        with pytest.raises(ValueError, match="Public runtime download differs"):
+            asyncio.run(verify)
+    else:
+        asyncio.run(verify)
+        assert requested == [f"{_setup.RELEASE}/{name}" for name in runtime.archive_pins()]
 
 
 def test_workflow_requires_both_native_platforms_before_promotion():
