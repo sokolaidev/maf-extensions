@@ -426,20 +426,30 @@ async def test_foreground_returns_while_one_worker_write_finishes_for_a_later_pa
         await work.close()
 
 
+@pytest.mark.parametrize("retained", [False, True])
 async def test_worker_deadlines_reduce_the_next_batch_and_warn_once_per_session(
+    retained: bool,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     batches: list[int] = []
+    entered = asyncio.Event()
 
     class Stalling(_Summarizer):
         async def get_response(self, messages: list[Message], **kwargs: Any) -> Any:
             batches.append(len(set(_CODE.findall(messages[-1].text))))
+            entered.set()
             await asyncio.Event().wait()
 
     history = _history()
     state = None
     for _ in range(3):
-        strategy = _stopped(Stalling(), budget=_size(history) * 2, worker_record_write_seconds=0.2)
+        entered.clear()
+        strategy = _stopped(
+            Stalling(),
+            budget=_size(history) * 2,
+            worker_record_write_seconds=60 if retained else 0.2,
+        )
+        strategy.user_turns.summary_timeout_seconds = 0.2
         if state is not None:
             strategy.restore_session_state(state)
         work = _RecordMergeWork()
@@ -447,7 +457,10 @@ async def test_worker_deadlines_reduce_the_next_batch_and_warn_once_per_session(
         try:
             await strategy(history)
             await work.start(_tool_group(_GROUPS)[:1])
-            await running(work)
+            if retained:
+                await asyncio.wait_for(entered.wait(), 5)
+                assert work.retain()
+            await asyncio.wait_for(running(work), 5)
             await work.apply_ready(history)
             assert strategy.records_written == 0
             state = strategy.session_state()

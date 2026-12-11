@@ -522,6 +522,10 @@ class _RunFinished(_ChainTimeSpent):
     """A retained worker may finish admitted requests only."""
 
 
+class _RetainedRequestExpired(_RunFinished):
+    """An admitted request reached its deadline after the run ended."""
+
+
 class _BackgroundRequests:
     """Arm each outstanding request's timeout when its run finishes."""
 
@@ -553,7 +557,7 @@ class _BackgroundRequests:
         finally:
             del self._deadlines[timeout]
         if timeout.expired():
-            raise _RunFinished
+            raise _RetainedRequestExpired
 
 
 #: The last whitespace of a text and the word after it, which a cut can end inside.
@@ -4762,7 +4766,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         transcript=transcript,
                         operation=RECORD_WRITE,
                     )
-            except TimeoutError:
+            except (TimeoutError, _RetainedRequestExpired):
                 self._write_deadlines.expired(
                     len(batch), progress=changed, worker=ready is not None
                 )
