@@ -47,6 +47,7 @@ from maf_compaction._pass_seconds import PassSeconds
 from maf_compaction._preserve import HOST_EXCLUSION
 from maf_compaction._record_replay import window_message_key
 from maf_compaction._request import RECALL_PROMPT_KEY
+from maf_compaction._tool_rounds import SettledTools
 from maf_compaction._toolsummary import _reasoning_prefix_guarded
 
 pytestmark = pytest.mark.anyio
@@ -260,7 +261,8 @@ async def test_host_snapshot_version_is_required_only_after_the_trigger() -> Non
     assert restored.to_dict() == snapshot
 
 
-async def test_later_trigger_excludes_the_original_resource_on_rebuild() -> None:
+@pytest.mark.parametrize("direct", [True, False])
+async def test_later_trigger_excludes_the_original_resource_on_rebuild(direct: bool) -> None:
     async def exclude(messages: list[Message]) -> bool:
         for message in messages[2:4]:
             set_excluded(message, excluded=True)
@@ -269,19 +271,25 @@ async def test_later_trigger_excludes_the_original_resource_on_rebuild() -> None
     def build() -> Any:
         return _on(host_strategies={"reads": AgentTriggeredCompactionStrategy(exclude)})
 
+    async def run(strategy: Any, history: list[Message]) -> None:
+        if direct:
+            await strategy(history)
+        else:
+            await strategy.compact_before(history, options={})
+
     strategy = build()
     raw = _file_conversation()
     carried = copy.deepcopy(raw)
-    await strategy.compact_before(carried, options={})
+    await run(strategy, carried)
     assert _stale(carried, "r1", by="w1")
     trigger = _exchange("c", "compact_context", {}, "done")
     carried.extend(copy.deepcopy(trigger))
-    await strategy.compact_before(carried, options={})
+    await run(strategy, carried)
     assert all(m.additional_properties[EXCLUDED_KEY] for m in carried[2:4])
     rebuilt = build()
     rebuilt.restore_session_state(strategy.session_state())
     raw.extend(trigger)
-    await rebuilt.compact_before(raw, options={})
+    await run(rebuilt, raw)
     assert all(m.additional_properties.get(EXCLUDED_KEY) for m in raw[2:4])
     assert not _stale(raw, "r1", by="w1")
 
@@ -480,3 +488,60 @@ async def test_host_targets_keep_values_shed_before_a_later_unload() -> None:
     restored.restore_session_state(first.session_state())
     await restored(_conversation(1, first_turn=1, payload_chars=0))
     assert restored.tool_results.decision_state().value_targets == frozenset({"CODE-0"})
+
+
+async def test_rewritten_group_cannot_claim_an_unrelated_original() -> None:
+    async def exclude(messages: list[Message]) -> bool:
+        set_excluded(messages[0], excluded=True)
+        return True
+
+    def build() -> Any:
+        return _composed(host_strategies={"hide": AgentTriggeredCompactionStrategy(exclude)})
+
+    raw = [
+        Message("user", ["A"]),
+        Message("assistant", ["ok"]),
+        Message("user", ["B"]),
+        *_exchange("trigger", "compact_context", {}, "done"),
+    ]
+    strategy = build()
+    rewritten = copy.deepcopy(raw)
+    async with handed_form(rewritten):
+        rewritten[0].contents[0].text = "B"
+        await strategy.compact_before(rewritten, options={})
+    rebuilt = build()
+    rebuilt.restore_session_state(strategy.session_state())
+    await rebuilt.compact_before(raw, options={})
+    assert raw[0].additional_properties.get(EXCLUDED_KEY)
+    assert not raw[2].additional_properties.get(EXCLUDED_KEY)
+
+
+async def test_mixed_exclusion_reasons_retire_recall_targets() -> None:
+    async def exclude(messages: list[Message]) -> bool:
+        set_excluded(messages[-1], excluded=True)
+        return True
+
+    strategy = _composed(host_strategies={"hide": exclude})
+    messages = _conversation(1, payload_chars=0)
+    strategy.tool_results._capture_value_targets(messages)
+    assert strategy.tool_results.decision_state().value_targets == frozenset({"CODE-0"})
+    set_excluded(messages[-2], excluded=True, reason="external")
+    await strategy(messages)
+    assert not strategy.tool_results.decision_state().value_targets
+
+
+def test_host_capture_keeps_settled_results_attributable() -> None:
+    async def keep(messages: list[Message]) -> bool:
+        return False
+
+    strategy = _composed(host_strategies={"keep": keep}).tool_results
+    steady = SettledTools([], set(), 0, (), None, "", 0, 0, 0, False, [])
+    history = _conversation(1, payload_chars=0)
+    strategy._capture_value_targets(history, steady=steady)
+    assert steady.target_end == 0
+    history.extend(_conversation(1, first_turn=1, payload_chars=0)[-2:])
+    strategy._capture_value_targets(history, steady=steady)
+    assert {v for _, values in strategy.decision_state().value_sources for v in values} == {
+        "CODE-0",
+        "CODE-1",
+    }

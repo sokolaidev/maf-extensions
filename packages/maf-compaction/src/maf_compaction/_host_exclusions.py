@@ -19,6 +19,7 @@ from agent_framework._compaction import (
 )
 
 from ._carryover import Handed
+from ._handed_form import handed_contents_digest
 from ._occurrences import function_result_candidates
 from ._offload import off_loop
 from ._preserve import HOST_EXCLUSION, PRESERVE_REASON_KEY, is_preserved, removal_blocks
@@ -29,7 +30,7 @@ from ._toolsummary import (
     PRESERVE_REASON_UNRECORDED,
     _last_reasoning_index,  # pyright: ignore[reportPrivateUsage]
 )
-from ._view_digest import content_digest, json_digest
+from ._view_digest import json_digest
 
 # MAF stores this on the completed function call. Only host strategies need to see it.
 _CONSUMED = "_agent_compaction_trigger_consumed"
@@ -58,7 +59,7 @@ def _source_key(members: list[Message], forms: Mapping[int, str | None]) -> str 
     identity: list[tuple[str, str | None, str]] = []
     for message in members:
         source = id(message.contents)
-        digest = forms[source] if source in forms else content_digest(message.contents)
+        digest = forms[source] if source in forms else handed_contents_digest(message.contents)
         if digest is None:
             return None
         mid = message.message_id if durable_message_id(message.message_id) else None
@@ -84,8 +85,7 @@ def host_source_keys(messages: list[Message], handed: Handed | None) -> dict[int
 @dataclass(frozen=True)
 class _Group:
     indices: range
-    keys: frozenset[str]
-    unique: bool
+    key: str | None
     removable: bool
 
 
@@ -96,22 +96,20 @@ def _groups(messages: list[Message], originals: dict[int, str | None]) -> list[_
     paired = {
         call for result, calls in matches.items() if len(calls) == 1 for call in (result, calls[0])
     }
-    aliases: list[frozenset[str]] = []
-    for span in spans:
-        members = messages[span["start_index"] : span["end_index"] + 1]
-        key = _source_key(members, {})
-        original = originals.get(id(members[0]), key)
-        aliases.append(
-            frozenset((key, original)) if key is not None and original is not None else frozenset()
-        )
     counts: Counter[str] = Counter()
     groups: list[_Group] = []
-    for span, names in zip(spans, aliases, strict=True):
+    for span in spans:
         start, end = int(span["start_index"]), int(span["end_index"])
         indices = range(start, end + 1)
-        occurrence_keys = frozenset(f"{key}.{counts[key]}" if counts[key] else key for key in names)
-        counts.update(names)
-        unique = bool(names)
+        member = id(messages[start])
+        source = (
+            originals[member] if member in originals else _source_key(messages[start : end + 1], {})
+        )
+        key = source
+        if source is not None:
+            if counts[source]:
+                key = f"{source}.{counts[source]}"
+            counts[source] += 1
         held = any(
             is_preserved(messages[i])
             and messages[i].additional_properties.get(PRESERVE_REASON_KEY)
@@ -127,9 +125,8 @@ def _groups(messages: list[Message], originals: dict[int, str | None]) -> list[_
         groups.append(
             _Group(
                 indices,
-                occurrence_keys,
-                unique,
-                unique and complete and not held and (start, end) not in blocked,
+                key,
+                key is not None and complete and not held and (start, end) not in blocked,
             )
         )
     return groups
@@ -146,7 +143,7 @@ def replay_exclusions(
     changed = False
     originals = host_source_keys(messages, handed) if handed is not None else {}
     for group in _groups(messages, originals):
-        hide = group.removable and not removed.isdisjoint(group.keys)
+        hide = group.removable and group.key in removed
         for i in group.indices:
             message = messages[i]
             if hide and not message.additional_properties.get(EXCLUDED_KEY):
@@ -184,18 +181,18 @@ class _Proposal:
         self.forms = [_form(m) for m in messages]
         self.excluded = set(decisions.excluded)
         self.consumed = set(decisions.consumed)
-        self.calls: dict[tuple[int, int], set[str]] = {}
+        self.calls: dict[tuple[int, int], str | None] = {}
         for group in self.groups:
             for i in group.indices:
                 for j, part in enumerate(self.messages[i].contents):
                     if part.type == "function_call":
-                        names: set[str] = (
-                            {f"{key}:{i - group.indices.start}:{j}" for key in group.keys}
-                            if group.unique
-                            else set()
+                        name = (
+                            f"{group.key}:{i - group.indices.start}:{j}"
+                            if group.key is not None
+                            else None
                         )
-                        self.calls[i, j] = names
-                        if not self.consumed.isdisjoint(names):
+                        self.calls[i, j] = name
+                        if name in self.consumed:
                             part.additional_properties[_CONSUMED] = True
         self.hidden = [bool(m.additional_properties.get(EXCLUDED_KEY)) for m in messages]
         self.new_groups: list[range] = []
@@ -211,20 +208,20 @@ class _Proposal:
             hidden = [bool(self.messages[i].additional_properties.get(EXCLUDED_KEY)) for i in span]
             if hidden == self.hidden[span.start : span.stop]:
                 continue
-            if not all(hidden) or not group.removable:
+            if not all(hidden) or not group.removable or group.key is None:
                 raise ValueError(
                     "Host compaction requires a complete, uniquely identified, removable group."
                 )
             self.hidden[span.start : span.stop] = hidden
-            self.excluded.update(group.keys)
+            self.excluded.add(group.key)
             self.new_groups.append(span)
-        for (i, j), occurrences in self.calls.items():
+        for (i, j), occurrence in self.calls.items():
             if self.messages[i].contents[j].additional_properties.get(_CONSUMED) is True:
-                if not occurrences:
+                if occurrence is None:
                     raise ValueError(
                         "Host compaction requires a uniquely identified trigger occurrence."
                     )
-                self.consumed.update(occurrences)
+                self.consumed.add(occurrence)
 
     def commit(self, messages: list[Message], keys: tuple[str, ...]) -> HostDecisions:
         for span in self.new_groups:
