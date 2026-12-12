@@ -4485,18 +4485,24 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     def _apply_refetchable(
         self, messages: list[Message], entry_tokens: int, trigger_tokens: int
     ) -> tuple[bool, int]:
-        band = self.tool_results.unrecorded_groups(messages, refetchable=True)
         handed = self._pass_handed
         before_edit = None if handed is None else handed.editing
-        resource_edits: set[tuple[str, int, str]] = (
-            self._superseded.edited_occurrences() if self._superseded is not None else set()
-        )
-        replay, fresh = notice_plan(
-            messages, self._refetch_notices, band, self._refetchable_edits, resource_edits
-        )
+        stage = self._superseded
+        resources_replayed = False
+        if stage is not None and stage.has_accepted_edits:
+            resources_replayed = stage.apply(messages, before_edit=before_edit, replay_only=True)
+            if stage.has_repeated_result_decisions:
+                resources_replayed = (
+                    stage.repair_repeated_results(
+                        messages, across_reasoning=False, before_edit=before_edit
+                    )
+                    or resources_replayed
+                )
+        band = self.tool_results.unrecorded_groups(messages, refetchable=True)
+        replay, fresh = notice_plan(messages, self._refetch_notices, band, self._refetchable_edits)
         # Measure the prompt as last sent before deciding to edit across retained reasoning.
         edits = sum(edit.apply(before_edit) for edit in replay)
-        if edits:
+        if edits or resources_replayed:
             entry_tokens = self._remeasured(messages)
         if fresh and entry_tokens > trigger_tokens:
             yielding = entry_tokens > self._budget and self.overflow_policy == "shed"
@@ -4514,7 +4520,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if handed is not None:
             handed.edited()
         self._refetchable_results += edits
-        return bool(edits), entry_tokens
+        return bool(edits) or resources_replayed, entry_tokens
 
     def _supersede(
         self, messages: list[Message], entry_tokens: int, trigger_tokens: int

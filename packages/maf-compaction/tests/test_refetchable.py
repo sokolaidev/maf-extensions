@@ -189,3 +189,45 @@ def test_resource_edits_keep_ownership_on_carried_and_raw_history(handed_back):
     view = messages if handed_back else original
     strategy._apply_refetchable(view, _size(view), 0)
     assert _result_of(view, "4").result != "Refetch."
+
+
+@pytest.mark.parametrize("change", ["raw_result", "raw_arguments", "carried_result"])
+def test_changed_resource_source_with_the_same_ids_is_eligible_for_a_notice(change):
+    strategy = _composed(
+        refetchable_tools={"search": "Refetch."},
+        resource_tools=[ResourceTool("search", repeated_results=True, repeated_result_min_chars=1)],
+    )
+    original = history()
+    carried = deepcopy(original)
+    stage = strategy._superseded
+    assert stage is not None and stage.apply(carried)
+    messages = carried if change == "carried_result" else original
+    if change == "raw_arguments":
+        messages[8].contents[0].arguments = {"query": "updated"}
+    else:
+        messages[9].contents = _exchange("4", "search", {}, "updated " * 120)[1].contents
+    strategy._apply_refetchable(messages, _size(messages), 0)
+    assert _result_of(messages, "4").result == "Refetch."
+
+
+@pytest.mark.parametrize("restore_argument", [False, True])
+def test_carried_resource_argument_reserves_only_the_omitted_form(restore_argument):
+    strategy = _composed(
+        refetchable_tools={"write": "Refetch."},
+        resource_succeeded=lambda _tool, _args, text: text.startswith("ok"),
+        resource_tools=[
+            ResourceTool("write", changes=("path",), content_args=("body",), omit_content_args=True)
+        ],
+    )
+    messages = [
+        m
+        for n in range(10)
+        for m in _exchange(str(n), "write", {"path": "file", "body": str(n) * 80}, "ok " * 120)
+    ]
+    stage = strategy._superseded
+    assert stage is not None and stage.apply(messages)
+    assert _arguments_of(messages, "4") == {"path": "file"}
+    if restore_argument:
+        messages[8].contents[0].arguments = {"path": "file", "body": "updated"}
+    strategy._apply_refetchable(messages, _size(messages), 0)
+    assert _result_of(messages, "4").result == ("Refetch." if restore_argument else "ok " * 120)

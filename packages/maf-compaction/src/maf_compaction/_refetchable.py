@@ -9,11 +9,11 @@ from typing import Any
 from agent_framework import Content, Message, TokenizerProtocol
 from agent_framework._compaction import EXCLUDED_KEY, group_messages
 
-from ._carryover import SUPERSEDED_ARGUMENTS_KEY, SUPERSEDED_RESULTS_KEY
 from ._media import MediaTokenEstimator
 from ._preserve import PRESERVE_REASON_KEY, removable_spans, set_preserved
 from ._preserve import _marked as _host_preserved  # pyright: ignore[reportPrivateUsage]
 from ._shed import durable_message_id
+from ._superseded import has_resource_edit
 from ._tool_result import can_replace_with_stand_in, refetchable_group
 from ._toolsummary import _OWN_HOLDS  # pyright: ignore[reportPrivateUsage]
 from ._view_digest import content_digest, json_digest
@@ -97,7 +97,6 @@ def notice_plan(
     notices: Mapping[str, str],
     band: list[dict[str, Any]],
     accepted: set[str],
-    resource_edits: set[tuple[str, int, str]],
 ) -> tuple[list[NoticeEdit], list[NoticeEdit]]:
     """Locate accepted edits anywhere and new ones only in the record band."""
     eligible = {group["start_index"] for group in band}
@@ -139,15 +138,7 @@ def notice_plan(
             continue
         ids = [m.message_id if durable_message_id(m.message_id) else None for m in members]
         key = json_digest([ids, digests, by_id])
-        if key not in accepted and any(
-            m.additional_properties.get(SUPERSEDED_RESULTS_KEY)
-            or m.additional_properties.get(SUPERSEDED_ARGUMENTS_KEY)
-            or any(
-                (m.message_id, slot, part.call_id) in resource_edits
-                for slot, part in enumerate(m.contents)
-            )
-            for m in members
-        ):
+        if key not in accepted and any(has_resource_edit(m) for m in members):
             eligible.discard(start)
         plans.append(
             NoticeEdit(key, start, members, [(m, c, by_id[c.call_id]) for m, c in results])

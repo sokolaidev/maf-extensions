@@ -70,7 +70,7 @@ from ._toolsummary import (  # pyright: ignore[reportPrivateUsage]
     _last_reasoning_index,  # pyright: ignore[reportPrivateUsage]
     _reasoning_prefix_guard_on,  # pyright: ignore[reportPrivateUsage]
 )
-from ._view_digest import json_digest
+from ._view_digest import content_digest, json_digest
 
 __all__ = [
     "MAF_FILE_ACCESS_TOOLS",
@@ -377,6 +377,31 @@ def _marked_occurrence(message: Message, result: Content) -> str | None:
     return None if slot is None else f"{slot}:{result.call_id}"
 
 
+def has_resource_edit(message: Message) -> bool:
+    """Whether the handed contents still carry a resource replacement."""
+    result_marks = message.additional_properties.get(SUPERSEDED_RESULTS_KEY, ())
+    argument_marks = message.additional_properties.get(SUPERSEDED_ARGUMENTS_KEY, {})
+    if not (result_marks or argument_marks):
+        return False
+    for slot, part in enumerate(message.contents):
+        occurrence = f"{slot}:{part.call_id}"
+        if (
+            part.type == "function_result"
+            and isinstance(result_marks, list)
+            and occurrence in result_marks
+        ):
+            if is_superseded_stand_in(part.result):
+                return True
+        if (
+            part.type == "function_call"
+            and isinstance(argument_marks, dict)
+            and occurrence in argument_marks
+        ):
+            if argument_marks[occurrence] == content_digest([part]):
+                return True
+    return False
+
+
 def _edit_key(owner: _Owner, accepted: Mapping[str, str] | None = None) -> str | None:
     """What binds a replacement to one occurrence and its source.
 
@@ -654,9 +679,9 @@ class SupersededResourceCompactionStrategy:
         """Every replacement made, by its source-bound key, with the call that superseded it."""
         return dict(self._accepted)
 
-    def edited_occurrences(self) -> set[tuple[str, int, str]]:
-        """Message, slot and call ID of each resource edit that can replay on stored history."""
-        return {tuple(json.loads(key)[1:4]) for key in self._accepted}
+    @property
+    def has_accepted_edits(self) -> bool:
+        return bool(self._accepted)
 
     def restore_accepted_edits(self, edits: Mapping[str, str]) -> None:
         """Put back replacements taken from :attr:`accepted_edits`."""
@@ -1220,7 +1245,13 @@ class SupersededResourceCompactionStrategy:
         if before_edit is not None:
             before_edit(owner.message)
         owner.content.arguments = candidate
-        owner.message.additional_properties[SUPERSEDED_ARGUMENTS_KEY] = True
+        occurrence = _marked_occurrence(owner.message, owner.content)
+        if occurrence is not None and (digest := content_digest([owner.content])) is not None:
+            marks = owner.message.additional_properties.get(SUPERSEDED_ARGUMENTS_KEY)
+            owner.message.additional_properties[SUPERSEDED_ARGUMENTS_KEY] = {
+                **(marks if isinstance(marks, dict) else {}),
+                occurrence: digest,
+            }
         self._arguments_shortened += replaced
         self._chars_reclaimed += reclaimed
         _drop_token_count(owner.message)
