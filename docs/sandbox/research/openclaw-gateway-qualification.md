@@ -8544,3 +8544,5 @@ Private logs, tokens, sessions and assistant responses are not published.
 ```
 
 </details>
+
+[Original workflow attempt 2](https://github.com/sokolaidev/maf-extensions/actions/runs/49030515308/attempts/2) subsequently passed, including the [published smoke job](https://github.com/sokolaidev/maf-extensions/actions/runs/49030515308/job/150834314216). This is observed recovery on unchanged source, not a demonstrated runtime fix; the original incomplete compiler result remains unexplained.
