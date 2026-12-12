@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.33.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.32.0...maf-compaction-v0.33.0) (2026-12-12)
+
+
+### Features
+
+* **compaction:** measure field and prose vetoes separately in shadow mode ([#3380](https://github.com/sokolaidev/maf-extensions/issues/3380)) ([be4fc8f](https://github.com/sokolaidev/maf-extensions/commit/be4fc8f624b1dc235cfabc9cf198b32b429a3c78))
+* **compaction:** replace older refetchable tool results with call-again notices ([#3382](https://github.com/sokolaidev/maf-extensions/issues/3382)) ([45a031a](https://github.com/sokolaidev/maf-extensions/commit/45a031abec8859aff1435d180efe59194e37eb0a))
+
+
+### Fixes
+
+* **compaction:** name the part of the pass before that changed the list when a carried pass cannot reuse its settled rounds ([#3385](https://github.com/sokolaidev/maf-extensions/issues/3385)) ([2459459](https://github.com/sokolaidev/maf-extensions/commit/2459459a9018433fc8fd9a8239848698cff3b9af))
+
 ## [0.32.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.31.1...maf-compaction-v0.32.0) (2026-12-12)
 
 
