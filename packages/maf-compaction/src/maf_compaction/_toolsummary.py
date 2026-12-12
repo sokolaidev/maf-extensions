@@ -977,13 +977,11 @@ def _argument_phrases(arguments: Any) -> tuple[tuple[str, ...], ...]:
     return tuple(sorted(phrases))
 
 
-def _call_citations(
-    messages: Sequence[Message], group: dict[str, Any]
-) -> tuple[_CallCitation, ...]:
-    """Return how a record would cite each call of ``group``; no phrases for one it cannot."""
+def _call_citations(messages: Iterable[Message]) -> tuple[_CallCitation, ...]:
+    """Return how a record would cite each call in ``messages``; no phrases for one it cannot."""
     return tuple(
         (str(content.name or ""), _argument_phrases(content.arguments) if content.name else ())
-        for message in messages[group["start_index"] : group["end_index"] + 1]
+        for message in messages
         for content in message.contents
         if content.type == "function_call"
     )
@@ -3600,40 +3598,42 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             them, and the start of each candidate holding no distinctive value whose every call
             it cites (:meth:`_cited_groups`).
         """
-        record = "\n".join(
+        texts = [
             text
             for message in messages[: anchor + 1]
             if (text := _record_text(message, recall_results))
-        )
+        ]
+        record = "\n".join(texts)
         quoted = set(_tokens(record, fold_case=False))
-        tokens = _tokens(record)
-        mentions = Counter(tokens)
+        records = [_tokens(text) for text in texts]
+        mentions = Counter(token for tokens in records for token in tokens)
         demand = Counter(name for _, names, _ in candidates for name in names)
         named = {name for name, needed in demand.items() if mentions[name.lower()] >= needed}
-        cited = self._cited_groups(messages, candidates, tokens)
+        cited = self._cited_groups(messages, anchor, candidates, records)
         return record, quoted, named, cited
 
     @staticmethod
     def _cited_groups(
-        messages: list[Message], candidates: list[_RecordCandidate], tokens: list[str]
+        messages: list[Message],
+        anchor: int,
+        candidates: list[_RecordCandidate],
+        records: list[list[str]],
     ) -> set[int]:
-        """Return the value-free candidates whose calls the record cites one by one.
+        """Return the value-free candidates whose calls the records cite one by one.
 
-        The record is read as accounts: each runs from one mention of a tool the
-        conversation calls to the next mention of any. An account cites the one call of its
-        tool whose string arguments it quotes, token for token (:func:`_account_call`), so a
-        phrase and a name
-        from two different accounts cite nothing between them. Candidates making the same
-        call need an account each, counted over every candidate that makes it, whatever else
-        its group holds.
+        Each record is read as accounts: an account runs from one mention of a tool the
+        conversation calls to the next mention of any, or to the record's end. An account
+        cites the one call of its tool whose string arguments it quotes, token for token
+        (:func:`_account_call`), so a phrase and a name from two accounts, or from two
+        records, cite nothing between them.
+
+        Every call in front of the anchor competes for an account and counts as a repeat,
+        a candidate's or not: an account of a call another strategy holds is not an account
+        of a candidate whose query it contains, and calls made twice need an account each.
         """
         if all(values for _, _, values in candidates):
             return set()
-        calls = {
-            int(group["start_index"]): (_call_citations(messages, group), bool(values))
-            for group, _, values in candidates
-        }
-        demand = Counter(call for citations, _ in calls.values() for call in citations if call[1])
+        demand = Counter(call for call in _call_citations(messages[:anchor]) if call[1])
         # Every tool the conversation calls opens an account, whether or not a call of it can
         # be cited: what the record says of that tool is not an account of another.
         by_tool: dict[str, list[_CallCitation]] = {
@@ -3644,22 +3644,26 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         }
         for call in demand:
             by_tool[call[0].lower()].append(call)
-        starts: dict[str, list[int]] = {}
-        for position, token in enumerate(tokens):
-            starts.setdefault(token, []).append(position)
-        marks = sorted(place for tool in by_tool for place in starts.get(tool, ()))
         accounts: Counter[_CallCitation] = Counter()
-        for mark, end in zip(marks, [*marks[1:], len(tokens)], strict=False):
-            call = _account_call(starts, tokens, mark + 1, end, by_tool[tokens[mark]])
-            if call is not None:
-                accounts[call] += 1
-        return {
-            start
-            for start, (citations, valued) in calls.items()
-            if citations
-            and not valued
-            and all(call[1] and accounts[call] >= demand[call] for call in citations)
-        }
+        for tokens in records:
+            starts: dict[str, list[int]] = {}
+            for position, token in enumerate(tokens):
+                starts.setdefault(token, []).append(position)
+            marks = sorted(place for tool in by_tool for place in starts.get(tool, ()))
+            for mark, end in zip(marks, [*marks[1:], len(tokens)], strict=False):
+                call = _account_call(starts, tokens, mark + 1, end, by_tool[tokens[mark]])
+                if call is not None:
+                    accounts[call] += 1
+        cited: set[int] = set()
+        for group, _, values in candidates:
+            citations = _call_citations(messages[group["start_index"] : group["end_index"] + 1])
+            if (
+                citations
+                and not values
+                and all(call[1] and accounts[call] >= demand[call] for call in citations)
+            ):
+                cited.add(int(group["start_index"]))
+        return cited
 
     def _drop_before(self, messages: list[Message], anchor: int) -> bool:
         """Exclude the tool groups the record demonstrably covers, and only those.

@@ -16,6 +16,7 @@ from agent_framework._compaction import EXCLUDED_KEY, annotate_message_groups
 from test_record_budget import _size, _Summarizer
 from test_summarizer_records import _stopped
 
+from maf_compaction._preserve import set_preserved
 from maf_compaction._toolsummary import (
     ToolResultAnchoredSummarizationCompactionStrategy,
     build_record_message,
@@ -208,3 +209,29 @@ def test_a_tool_called_after_the_record_still_ends_an_account() -> None:
     text = "search_a returned an overview. lookup returned 'scale rules'."
 
     assert _covered(messages, text, slice(0, 2)) == []
+
+
+def test_an_account_does_not_run_from_one_record_into_the_next() -> None:
+    messages = _history(_search(0, "scale rules"), _search(1, "storage mounts"))
+    messages.insert(2, build_record_message(f"{_TOOL} returned an overview."))
+    annotate_message_groups(messages)
+
+    assert _covered(messages, "The storage section says scale rules apply per revision.") == []
+
+
+def test_accounts_in_two_records_count_towards_a_call_made_twice() -> None:
+    messages = _history(_search(0, "scale rules"), _search(1, "scale rules"))
+    messages.insert(2, build_record_message(_cite("scale rules")))
+    annotate_message_groups(messages)
+
+    assert _covered(messages, _cite("scale rules")) == ["c0", "c1"]
+
+
+def test_an_account_of_a_call_held_elsewhere_is_not_one_of_a_candidate() -> None:
+    messages = _history(
+        _search(0, "scale rules examples"), _search(1, "scale rules"), _search(2, "health probes")
+    )
+    for message in messages[2:4]:
+        set_preserved(message, preserved=True, reason="test")
+
+    assert _covered(messages, _cite("scale rules examples")) == []
