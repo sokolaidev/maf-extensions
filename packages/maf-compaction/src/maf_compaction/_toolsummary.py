@@ -241,6 +241,8 @@ PRESERVE_REASON_UNRECORDED: Final[str] = "tool_summary_unrecorded"
 _OWN_HOLDS: Final[frozenset[str]] = frozenset(
     {PRESERVE_REASON_UNCOVERED, PRESERVE_REASON_UNRECORDED}
 )
+REFETCHABLE_HOLD: Final = "refetchable_tool_result"
+REFETCHABLE_HOLDS: Final = _OWN_HOLDS | {REFETCHABLE_HOLD}
 
 #: Compaction passes a re-forced record is given to reach the history before the ask is judged
 #: to have failed.
@@ -1774,7 +1776,9 @@ def reshape_replacements(
     return plans
 
 
-def _claimed_elsewhere(messages: Sequence[Message]) -> bool:
+def _claimed_elsewhere(
+    messages: Sequence[Message], *, own_holds: frozenset[str] = _OWN_HOLDS
+) -> bool:
     """Return whether something other than this strategy's own hold protects any of ``messages``.
 
     The hold this strategy puts on an uncovered group is the one preservation that must *not*
@@ -1789,11 +1793,11 @@ def _claimed_elsewhere(messages: Sequence[Message]) -> bool:
         messages: One group's span.
 
     Returns:
-        True when a member is preserved under any reason outside :data:`_OWN_HOLDS`.
+        True when a member is preserved under any reason outside the permitted holds.
     """
     return any(
         is_preserved(message)
-        and message.additional_properties.get(PRESERVE_REASON_KEY) not in _OWN_HOLDS
+        and message.additional_properties.get(PRESERVE_REASON_KEY) not in own_holds
         for message in messages
     )
 
@@ -3239,7 +3243,9 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 # not reported as uncovered either: the record may cover it perfectly well.
                 continue
             members = messages[group["start_index"] : group["end_index"] + 1]
-            if _claimed_elsewhere(members):
+            if _claimed_elsewhere(
+                members, own_holds=REFETCHABLE_HOLDS if refetchable else _OWN_HOLDS
+            ):
                 # Something else has already declared this group irreplaceable. Not counted as
                 # uncovered: it was never a candidate for deletion, so reporting it would put a
                 # protected message in a diagnostic that means "the record fell short". A hold

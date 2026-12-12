@@ -15,10 +15,8 @@ from ._preserve import _marked as _host_preserved  # pyright: ignore[reportPriva
 from ._shed import durable_message_id
 from ._superseded import has_resource_edit
 from ._tool_result import can_replace_with_stand_in, refetchable_group
-from ._toolsummary import _OWN_HOLDS  # pyright: ignore[reportPrivateUsage]
+from ._toolsummary import REFETCHABLE_HOLD, REFETCHABLE_HOLDS
 from ._view_digest import content_digest, json_digest
-
-REFETCHABLE_HOLD = "refetchable_tool_result"
 
 
 def _write_notice(result: Content, text: str) -> None:
@@ -114,7 +112,7 @@ def notice_plan(
                 m.additional_properties.get(EXCLUDED_KEY)
                 or (
                     _host_preserved(m)
-                    and m.additional_properties.get(PRESERVE_REASON_KEY) not in _OWN_HOLDS
+                    and m.additional_properties.get(PRESERVE_REASON_KEY) not in REFETCHABLE_HOLDS
                 )
                 for m in members
             )
@@ -133,10 +131,12 @@ def notice_plan(
             )
         ):
             continue
+        ids = [m.message_id if durable_message_id(m.message_id) else None for m in members]
+        if not any(ids):
+            continue
         digests = [content_digest(m.contents) for m in members]
         if None in digests:
             continue
-        ids = [m.message_id if durable_message_id(m.message_id) else None for m in members]
         key = json_digest([ids, digests, by_id])
         if key not in accepted and any(has_resource_edit(m) for m in members):
             eligible.discard(start)

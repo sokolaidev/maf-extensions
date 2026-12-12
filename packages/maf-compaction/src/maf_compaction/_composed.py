@@ -153,7 +153,7 @@ from ._record_replay import (
 )
 from ._record_role_cache import RecordRoleCache
 from ._record_roles import RecordRoleJudge, RecordRolePass, RecordRoleReport
-from ._refetchable import REFETCHABLE_HOLD, notice_plan, notice_settings
+from ._refetchable import notice_plan, notice_settings
 from ._request import RequestOverhead
 from ._saved_view import _VERSION as SAVED_VIEW_VERSION  # pyright: ignore[reportPrivateUsage]
 from ._saved_view import (
@@ -199,6 +199,7 @@ from ._toolsummary import (
     PRESERVE_REASON_UNCOVERED,
     PRESERVE_REASON_UNRECORDED,
     RECALL_TOOL_NAME,
+    REFETCHABLE_HOLD,
     RecordDecisions,
     ToolResultAnchoredSummarizationCompactionStrategy,
     _call_identity,  # pyright: ignore[reportPrivateUsage]

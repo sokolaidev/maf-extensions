@@ -37,13 +37,13 @@ from ._carryover import (
 from ._handed_form import handed_contents_digest
 from ._preserve import PRESERVE_REASON_KEY, PRESERVED_KEY, is_preserved
 from ._record_replay import RECORD_ANCHOR_EXCLUDE_REASON, with_whole_edits
-from ._refetchable import REFETCHABLE_HOLD
 from ._shed import durable_message_id
 from ._toolsummary import (
     CONSOLIDATE_EXCLUDE_REASON,
     PRESERVE_REASON,
     PRESERVE_REASON_UNCOVERED,
     PRESERVE_REASON_UNRECORDED,
+    REFETCHABLE_HOLD,
     _is_written_record,  # pyright: ignore[reportPrivateUsage]
 )
 from ._usersummary import EXCLUDE_REASON as USER_EXCLUDE_REASON

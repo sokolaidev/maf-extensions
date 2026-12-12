@@ -19,6 +19,8 @@ from maf_compaction import (
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     set_preserved,
 )
+from maf_compaction._refetchable import notice_plan
+from maf_compaction._view_digest import content_digest, json_digest
 
 NOTICE = "Search output removed. Repeat this search if needed."
 
@@ -231,3 +233,35 @@ def test_carried_resource_argument_reserves_only_the_omitted_form(restore_argume
         messages[8].contents[0].arguments = {"path": "file", "body": "updated"}
     strategy._apply_refetchable(messages, _size(messages), 0)
     assert _result_of(messages, "4").result == ("Refetch." if restore_argument else "ok " * 120)
+
+
+@pytest.mark.anyio
+async def test_updated_carried_notice_can_shorten_again_while_host_holds_still_apply():
+    messages = history()
+    strategy = _composed(refetchable_tools={"search": NOTICE})
+    await strategy(messages)
+    for n in (3, 4):
+        assert _result_of(messages, str(n)).result == NOTICE
+        messages[2 * n + 1].contents = _exchange(str(n), "search", {}, "updated " * 120)[1].contents
+    set_preserved(messages[7], preserved=True, reason="host")
+    await strategy(messages)
+    assert _result_of(messages, "3").result == "updated " * 120
+    assert _result_of(messages, "4").result == NOTICE
+
+
+@pytest.mark.parametrize("ids", [(None, None), ("msg_20", "msg_21")])
+def test_identical_positional_group_cannot_inherit_an_older_notice(ids):
+    group = _exchange("reused", "search", {"query": 1}, "long result " * 120)
+    for m, message_id in zip(group, ids, strict=True):
+        m.message_id = message_id
+    _size(group)
+    old_key = json_digest(
+        [[None, None], [content_digest(m.contents) for m in group], {"reused": NOTICE}]
+    )
+    replay, _ = notice_plan(group, {"search": NOTICE}, [], {old_key})
+    assert not replay
+    _, fresh = notice_plan(group, {"search": NOTICE}, [{"start_index": 0}], set())
+    assert not fresh
+    group[0].message_id = "durable-call"
+    _, fresh = notice_plan(group, {"search": NOTICE}, [{"start_index": 0}], set())
+    assert len(fresh) == 1
