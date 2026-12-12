@@ -42,6 +42,10 @@ class RecordRoleCache:
             self.entries.clear()
         self.identity = identity
         self.policy = signature if identity is not None else None
+        return self.advance()
+
+    def advance(self) -> int:
+        """Invalidate in-flight work while retaining completed verdicts."""
         self.generation += 1
         return self.generation
 

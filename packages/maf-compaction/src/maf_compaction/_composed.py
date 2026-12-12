@@ -163,6 +163,7 @@ from ._saved_view import (
     save_view,
 )
 from ._shed import durable_message_id, positional_shed_sources, unique_shed_groups
+from ._split_record_roles import DecisionTransport, SplitRoleScorer, split_role_policy
 from ._stored_replay import StoredRecords, prepare_stored_records
 from ._summarizer_records import (
     DEFAULT_SUMMARIZER_RECORD_PROMPT,
@@ -4275,17 +4276,60 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if use_final_user_witness and task_role and messages
             else None,
         )
+        changed = await self._measure_record_pass(messages, measurement, options)
+        return await measurement.finish(changed, judge, messages=messages)
+
+    async def measure_split_record_roles(
+        self,
+        messages: list[Message],
+        *,
+        task: str,
+        deployment: str,
+        send: DecisionTransport,
+        task_role: str | None = None,
+        max_requests: int = 3,
+        max_text_bytes: int = 32_768,
+        timeout_seconds: float = 5.0,
+        use_final_user_witness: bool = True,
+        options: Mapping[str, Any] | None = None,
+    ) -> RecordRoleReport:
+        """Measure field and prose vetoes after compaction with singleton Decision-1.1 requests.
+
+        The budget counts physical sends. A refusal in the report is observational.
+        """
+        measurement = RecordRolePass(
+            task,
+            task_role,
+            max_requests,
+            1,
+            max_text_bytes,
+            policy=split_role_policy(timeout_seconds),
+            cache=self._role_verdicts,
+            preserve_cached_verdicts=True,
+            closing_user=messages[-1]
+            if use_final_user_witness and task_role and messages
+            else None,
+        )
+        scorer = SplitRoleScorer(measurement, deployment, send)
+        changed = await self._measure_record_pass(messages, measurement, options)
+        return await measurement.finish_with(changed, scorer.score, messages)
+
+    async def _measure_record_pass(
+        self,
+        messages: list[Message],
+        measurement: RecordRolePass,
+        options: Mapping[str, Any] | None,
+    ) -> bool:
         # Tasks started during compaction may outlive the measured pass.
         token = self._role_measurement.set(ref(measurement))
         try:
-            changed = (
+            return (
                 await self(messages)
                 if options is None
                 else await self.compact_before(messages, options=options)
             )
         finally:
             self._role_measurement.reset(token)
-        return await measurement.finish(changed, judge, messages=messages)
 
     @prompt_pass
     async def __call__(self, messages: list[Message]) -> bool:
