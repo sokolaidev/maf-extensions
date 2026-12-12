@@ -40,6 +40,74 @@ def structured_result(result: dict[str, Any]) -> dict[str, Any]:
     return structured
 
 
+def projection_observation(projected: Any) -> dict[str, str]:
+    """Describe result shape and identity without retaining arbitrary values or error text."""
+
+    def shape(parent: dict[str, Any], key: str) -> str:
+        if key not in parent:
+            return "missing"
+        value = parent[key]
+        return (
+            "object"
+            if isinstance(value, dict)
+            else "array"
+            if isinstance(value, list)
+            else "string"
+            if isinstance(value, str)
+            else "null"
+            if value is None
+            else "other"
+        )
+
+    envelope = projected if isinstance(projected, dict) else {}
+    tool = envelope.get("tool")
+    identity = tool if isinstance(tool, dict) else {}
+    result = envelope.get("result")
+    result = result if isinstance(result, dict) else {}
+    observed = {
+        "envelope": "object" if isinstance(projected, dict) else "other",
+        "tool": shape(envelope, "tool"),
+        "result": shape(envelope, "result"),
+        "error": shape(envelope, "error"),
+        "identity": "match"
+        if tool == {"id": "mcp:bicep:" + TOOL, "name": TOOL, "source": "mcp"}
+        else "mismatch",
+        "result_error": (
+            "missing"
+            if "isError" not in result
+            else "true"
+            if result["isError"] is True
+            else "false"
+            if result["isError"] is False
+            else "invalid"
+        ),
+    }
+    for key, expected in (("id", "mcp:bicep:" + TOOL), ("name", TOOL), ("source", "mcp")):
+        observed["tool_" + key] = (
+            "missing"
+            if key not in identity
+            else "wrong-type"
+            if not isinstance(identity[key], str)
+            else "match"
+            if identity[key] == expected
+            else "mismatch"
+        )
+    error = envelope.get("error")
+    message = error.get("message") if isinstance(error, dict) else error
+    message = message.casefold() if isinstance(message, str) else ""
+    for name, fragments in (
+        (
+            "session",
+            ("session not found", "invalid session", "session expired", "session terminated"),
+        ),
+        ("http_404", ("404",)),
+        ("connection", ("econnrefused", "connection refused", "not connected", "fetch failed")),
+        ("catalog", ("unknown tool", "tool not found", "not in the catalog")),
+    ):
+        observed["error_" + name] = "present" if any(p in message for p in fragments) else "absent"
+    return observed
+
+
 def check_turn(
     records: list[dict[str, Any]], turn: str, *, repaired: bool, image: str, config_hash: str
 ) -> dict[str, Any]:

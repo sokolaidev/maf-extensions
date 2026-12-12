@@ -412,6 +412,28 @@ def model_settings(mode: str) -> tuple[str, str, str]:
     return base, model, key or "local"
 
 
+def capture_container_events(docker: str, root: Path, scope: str, start: float) -> list[Any]:
+    """Retain owner-scoped events independently of compiler-result acceptance."""
+    raw = execute(
+        [
+            docker,
+            "events",
+            "--since",
+            str(start),
+            "--until",
+            str(time.time()),
+            "--filter",
+            "label=maf-sandbox.scope=" + scope,
+            "--format",
+            "{{json .}}",
+        ],
+        root,
+        timeout=30,
+    )
+    (root / "docker-events.jsonl").write_text(raw, encoding="utf-8")
+    return [json.loads(line) for line in raw.splitlines()]
+
+
 def run(args: argparse.Namespace) -> dict[str, Any]:
     """Execute the selected turns and retain a report even when acceptance fails."""
     operator_resume = getattr(args, "operator_resume", False)
@@ -646,24 +668,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 [turn["calls"] for turn in report["turns"]] == [1, 1],
                 "Recovery requires exactly one successful execution per turn",
             )
-            raw_events = execute(
-                [
-                    docker,
-                    "events",
-                    "--since",
-                    str(event_start),
-                    "--until",
-                    str(time.time()),
-                    "--filter",
-                    "label=maf-sandbox.scope=" + scope,
-                    "--format",
-                    "{{json .}}",
-                ],
-                root,
-                timeout=30,
-            )
-            (root / "docker-events.jsonl").write_text(raw_events, encoding="utf-8")
-            events = [json.loads(line) for line in raw_events.splitlines()]
+            events = capture_container_events(docker, root, scope, event_start)
             report["recovery"]["containers"] = check_container_events(
                 events, scope, recovery.events[2]["time_ns"]
             )
@@ -770,6 +775,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 report["owner_lock_released"] = True
         except Exception as exc:
             report["cleanup_errors"].append(type(exc).__name__)
+        if recovery is not None and docker and scope:
+            try:
+                capture_container_events(docker, root, scope, event_start)
+            except Exception as exc:
+                report["event_capture_error_type"] = type(exc).__name__
+                report["passed"] = False
         report["processes_stopped"] = processes.stopped
         report["stop_method"] = (
             "Windows job termination with zero active processes"

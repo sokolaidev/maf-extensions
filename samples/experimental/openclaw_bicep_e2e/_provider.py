@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from _evidence import INVALID, TOOL, VALID, require
+from _evidence import INVALID, TOOL, VALID, projection_observation, require
 
 LIMIT = 4 * 1024 * 1024
 MAX_REQUESTS = 32
@@ -60,6 +60,7 @@ class Provider:
         self.function_calls: dict[str, str] = {}
         self.bicep_identifiers: dict[str, str] = {}
         self.requests = 0
+        self.initial_user_message_count: int | None = None
         self.forwarded = 0
         self.response_models: set[str] = set()
         self.upstream_failures: list[dict[str, Any]] = []
@@ -86,6 +87,10 @@ class Provider:
                     provider.requests += 1
                     require(provider.requests <= MAX_REQUESTS, "Model request budget exhausted")
                     body = json.loads(raw)
+                    if provider.requests == 1:
+                        provider.initial_user_message_count = min(
+                            33, sum(message.get("role") == "user" for message in body["messages"])
+                        )
                     if provider.before_request is not None:
                         provider.before_request(body)
                     turn, repair = provider.observe(body)
@@ -108,6 +113,7 @@ class Provider:
                             "Missing operator resume": "retry-before-operator-resume",
                             "Operator resume prompt changed": "resume-prompt-changed",
                             "Initial retry policy prompt changed": "initial-policy-prompt-changed",
+                            "Initial retry policy requires one user message": "initial-policy-user-count",
                             "Resume reached another turn": "resume-turn-mismatch",
                             "Model reused a tool-call identity": "reused-tool-call",
                             "Retry changed the interrupted source": "retry-source-changed",
@@ -335,6 +341,7 @@ class Provider:
         """Describe actual forwarding without disclosing the endpoint or deployment name."""
         return {
             "requests": self.requests,
+            "initial_user_message_count": self.initial_user_message_count,
             "forwarded_responses": self.forwarded,
             "error_count": len(self.errors),
             "error_codes": dict(Counter(self.error_codes)),
@@ -348,4 +355,7 @@ class Provider:
             "function_calls": dict(Counter(self.function_calls.values())),
             "bicep_identifiers": dict(Counter(self.bicep_identifiers.values())),
             "observed_bicep_results": len(self.records),
+            "tool_result_diagnostics": [
+                projection_observation(record["projected"]) for record in self.records[:32]
+            ],
         }

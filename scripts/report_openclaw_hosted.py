@@ -38,6 +38,8 @@ def observations(
     for key in ("phase", "error_type", "error_code", "setup_exit_code", "setup_error_codes"):
         if key in report:
             public[key] = report[key]
+    if "event_capture_error_type" in report:
+        public["event_capture_failed"] = True
     fields = (
         "calls",
         "completed",
@@ -55,6 +57,7 @@ def observations(
     public["artifact"] = {key: artifact.get(key) for key in ("wheel_sha256", "versions", "modules")}
     accepted = (
         all(report.get(key) is True for key in flags)
+        and "event_capture_error_type" not in report
         and mode in {"smoke", "model"}
         and report.get("mode") == mode
         and report.get("actual_model") is (mode == "model")
@@ -93,6 +96,38 @@ def observations(
                 "observed_bicep_results",
             )
         }
+        count = provider.get("initial_user_message_count")
+        public["provider"]["initial_user_message_count"] = (
+            count if type(count) is int and 0 <= count <= 33 else None
+        )
+        diagnostic_values = {
+            "envelope": {"object", "other"},
+            **{
+                key: {"missing", "object", "array", "string", "null", "other"}
+                for key in ("tool", "result", "error")
+            },
+            "identity": {"match", "mismatch"},
+            **{
+                key: {"missing", "wrong-type", "match", "mismatch"}
+                for key in ("tool_id", "tool_name", "tool_source")
+            },
+            "result_error": {"missing", "true", "false", "invalid"},
+            **{
+                key: {"present", "absent"}
+                for key in ("error_session", "error_http_404", "error_connection", "error_catalog")
+            },
+        }
+        diagnostics = provider.get("tool_result_diagnostics", [])
+        if isinstance(diagnostics, list):
+            public["provider"]["tool_result_diagnostics"] = [
+                {
+                    key: item[key]
+                    for key, allowed in diagnostic_values.items()
+                    if isinstance(item.get(key), str) and item[key] in allowed
+                }
+                for item in diagnostics[:32]
+                if isinstance(item, dict)
+            ]
         hashes = provider.get("response_model_sha256", [])
         accepted = (
             accepted
@@ -373,6 +408,15 @@ def collect(
         initial_retry_policy=initial_retry_policy,
     )
     public["report_sha256"] = digest(report_path)
+    evidence_paths = {"tool_evidence_sha256": root / "tool-evidence.jsonl"}
+    if worker_restart or operator_resume or initial_retry_policy:
+        evidence_paths["docker_events_sha256"] = root / "docker-events.jsonl"
+    for key, path in evidence_paths.items():
+        try:
+            public[key] = digest(path)
+        except Exception as exc:
+            public["collection_error_type"] = type(exc).__name__
+            accepted = False
     try:
         owner = (root / "owner/owner").read_text(encoding="utf-8").strip()
         if not re.fullmatch(r"[0-9a-f]{32}", owner):
@@ -381,16 +425,16 @@ def collect(
             "docker", "ps", "-aq", "--filter", "label=maf-sandbox.scope=openclaw-bicep-" + owner
         )
         public["independent_owned_container_count"] = len(containers.split())
-        public["tool_evidence_sha256"] = digest(root / "tool-evidence.jsonl")
         if worker_restart or operator_resume or initial_retry_policy:
             event_path = root / "docker-events.jsonl"
-            public["docker_events_sha256"] = digest(event_path)
             events = [json.loads(line) for line in event_path.read_text().splitlines()]
-            ready = report["recovery"]["events"][2]["time_ns"]
+            ready_event = report["recovery"]["events"][2]
+            ready = ready_event["time_ns"]
+            if ready_event["event"] != "worker_ready" or type(ready) is not int or ready <= 0:
+                raise ValueError("Invalid worker readiness event")
             created, destroyed = {}, {}
+            observed = []
             for event in events:
-                if event.get("Action") not in {"create", "destroy"}:
-                    continue
                 actor, stamp = event["Actor"], event["timeNano"]
                 if (
                     event["Type"] != "container"
@@ -400,16 +444,23 @@ def collect(
                     or not re.fullmatch(r"[0-9a-f]{64}", actor["ID"])
                 ):
                     raise ValueError("Invalid compiler event")
+                observed.append((actor["ID"], stamp))
+                if event.get("Action") not in {"create", "destroy"}:
+                    continue
                 selected = created if event["Action"] == "create" else destroyed
                 if actor["ID"] in selected:
                     raise ValueError("Duplicate compiler event")
                 selected[actor["ID"]] = stamp
-            accepted = (
-                accepted
-                and len(created) == 2
-                and created.keys() == destroyed.keys()
-                and all(created[key] < destroyed[key] for key in created)
-            )
+            if (
+                created.keys() != destroyed.keys()
+                or any(created[key] >= destroyed[key] for key in created)
+                or any(
+                    key not in created or not created[key] <= stamp <= destroyed[key]
+                    for key, stamp in observed
+                )
+            ):
+                raise ValueError("Incomplete compiler lifecycle")
+            accepted = accepted and len(created) == 2
             public["independent_compiler_executions"] = len(created)
         return public, accepted and not containers
     except Exception as exc:

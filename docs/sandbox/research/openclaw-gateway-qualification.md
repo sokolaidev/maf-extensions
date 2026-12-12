@@ -7409,3 +7409,795 @@ Private logs, tokens, sessions and assistant responses are not published.
 Hosted validation passed 258 focused recovery/sample/collector/workflow tests (two skipped) on the final model-campaign candidate, plus lint, formatting, root type checking with zero errors and 798 existing warnings, all 23 declared-core sample checks, and 486 tracker references. The result-classification candidate repeated the same 258 focused tests and style checks successfully. [Repository validation 48893879123](https://github.com/sokolaidev/maf-extensions/actions/runs/48893879123) passed 32,944 tests, 779 skips and 106 subtests, plus package/root type checks, lint, formatting, Bandit (zero new findings), documentation paths, implicit concatenation and tracker checks. The final model-campaign candidate's independent [repository run 48894736036](https://github.com/sokolaidev/maf-extensions/actions/runs/48894736036) also passed the same 32,944 tests, 779 skips and 106 subtests, and the same static, security, documentation and tracker checks. [PR #3377](https://github.com/sokolaidev/maf-extensions/pull/3377) delivers the experiment and retained outcomes; #3371 remains open for the result-projection boundary.
 
 These are GitHub-hosted checks; the local Windows checkout had no usable workspace Python/uv environment. The full wheel-build, clean-install and merge-candidate CI gates are separate from these source checks. The temporary Docs validation/controller jobs are removed from the proposed change; only the additional opt-in mode in the existing Docker live workflow remains. No standalone workflow or JSON evidence file is added. No worker package, published artifact, baseline prompt, compiler acceptance rule or retry budget is changed.
+
+
+## Retry-result boundary diagnostic, 2026-12-12 (UTC)
+
+**Outcome: two distinct blockers, with no new recovery qualification.** The current prompt guard rejects the Gateway's two user messages before forwarding to the model. A separate historical-guard control reproduced the original same-turn retry failure: an error envelope carried a connection-error indicator and no compiler result, while independent owner-scoped Docker events recorded zero compiler containers. The original three-attempt campaign remains 3/3 retry selection and 0/3 recovery qualification; the control is not another campaign member.
+
+### Problem and diagnostic scope
+
+The earlier `tool-identity` failure could not distinguish a changed tool identity from an error wrapper without identity metadata. Docker events were exported only after successful result checking, so the failed attempt also lacked independent execution evidence. The sample now reports fixed result-shape and identity-match values, a bounded initial user-message count, and fixed error-text indicators. It publishes neither arbitrary identity values nor error messages. Event export runs after teardown on failed recovery attempts, and collection examines those events before requiring the tool-evidence file. Missing or invalid event evidence remains unknown. These observations do not replace the identity, compiler-result, exact-source retry, repair, execution-count or cleanup checks.
+
+The first candidate `4f1ed86fb233d1254ea82dab5118c2771db8644a` used the merged strict guard unchanged. Its live attempt stopped before policy observation, with zero forwarded model responses and eight unclassified relay refusals. Candidate `800d16fad555fbdda119622e8ed9c44bddfe73c7` added a fixed `initial-policy-user-count` refusal code and the initial raw user-message count. Its strict-guard diagnostic confirmed two user messages and eight refusals on that exact check. Both attempts retained an empty Docker event file and complete cleanup. Neither injected a worker fault or observed worker readiness; the collector therefore left the qualified execution count unavailable rather than treating an incomplete recovery record as proof.
+
+### Historical control and findings
+
+To inspect the original retry boundary without relaxing the current guard, one separate control used candidate `800d16fad555fbdda119622e8ed9c44bddfe73c7` with only `_worker_restart.py` restored from the original campaign candidate `ad1beb9ca65b704989c564d6fcd4bbd3fd55a0a2`. The control's guard hash, `09f65665c02332bfaf558f9e884ba54c48cedbaa32f660c6e5d5bed719b6b0e6`, exactly matches the retained campaign. Its worker dependency versions, wheel identity, compiler image, OpenClaw version and returned model hash also match the earlier campaign. The current guard remains unchanged in the proposed source. The control explicitly records `qualified: false` and `diagnostic_control: original-campaign-guard-not-qualification`; its older whitespace normalization and message filtering cannot qualify the current exact prompt boundary.
+
+The control observed worker stop, the original tool error, worker readiness, then an identical-argument retry in the same turn. Four model responses were forwarded with zero provider errors. The one observed retry projection had an object envelope, a string `tool`, a string `error`, and no `result`; its structured tool ID, name and source were all missing. The fixed connection indicator matched at least one of `econnrefused`, `connection refused`, `not connected` or `fetch failed`. No retained indicator matched the configured session-expiry, HTTP-404 or catalog-error fragments. These are bounded text observations, not proof of a particular reconnect mechanism.
+
+The independent event file was empty and its collection completed successfully after recorded worker readiness, yielding zero owner-scoped compiler containers. Final inventory was empty, all owned process groups stopped, the owner lock was released and cleanup recorded no errors. The retry therefore failed before any observed compiler container, rather than producing a completed compiler result with a different identity. The pinned [dispatcher](https://github.com/openclaw/openclaw/blob/v2026.11.10/src/agents/tool-search.ts) returns the structured `{ tool, result }` wrapper only on its result path and handles thrown errors separately. The pinned [MCP runtime](https://github.com/openclaw/openclaw/blob/v2026.11.10/src/agents/agent-bundle-mcp-runtime.ts) also checks its own connected session and catalog before admitting a call. Worker HTTP readiness alone does not establish that Gateway-side connection state.
+
+The next work in [#3371](https://github.com/sokolaidev/maf-extensions/issues/3371) has two boundaries: establish and independently validate the Gateway's additional user-message envelope, and distinguish the Gateway's disconnected-session refusal from a transport fetch failure on the retry. Preserve the current refusal of unvalidated extra instructions, the one-retry budget and the compiler acceptance predicates. No extra retry, delayed retry, transport replay or worker configuration change was tested here. #3024 remains open for its original baseline; #2104 remains blocked upstream.
+
+### Retained attempts
+
+| Attempt | Checked source and controller | Outcome |
+| --- | --- | --- |
+| [Initial diagnostic](https://github.com/sokolaidev/maf-extensions/actions/runs/48993673153/job/150702447129) | Source `4f1ed86f`; controller `4489906a` | Guard refused before model forwarding; eight `other` relay errors; cleanup and failure-path event export completed |
+| [Strict-guard diagnostic](https://github.com/sokolaidev/maf-extensions/actions/runs/48997041027/job/150706057666) | Source `800d16fa`; controller `769cd549` | Initial user count 2; eight `initial-policy-user-count` refusals; zero model responses |
+| [Historical-control setup failure](https://github.com/sokolaidev/maf-extensions/actions/runs/48997041027/job/150706057818) | Source `800d16fa`; controller `769cd549` | The old commit was absent from the runner's fetched objects; setup stopped before model configuration or calls |
+| [Historical retry control](https://github.com/sokolaidev/maf-extensions/actions/runs/48997639743/job/150706649737) | Source `800d16fa` plus exact `ad1beb9c` guard; controller `702bec71` | Same-turn retry selected; connection-error wrapper; zero observed compiler containers; complete cleanup; non-qualifying control |
+
+The public evidence's `GITHUB_SHA` identifies the temporary controller, while the table names the checked-out source and the evidence's module hashes identify the executed harness. The setup failure was corrected by fetching the exact old commit before restoring its file. Temporary controller changes were removed from the branch before the live jobs; no controller workflow change or JSON evidence file remains in the proposed diff.
+
+### Verification
+
+[PR #3391](https://github.com/sokolaidev/maf-extensions/pull/3391) delivers these diagnostics and retained outcomes; #3371 remains open for both unresolved boundaries.
+
+[Hosted source validation](https://github.com/sokolaidev/maf-extensions/actions/runs/48993673153/job/150693760832) passed 336 focused tests (two skipped) and the full `poe gate`: 33,185 tests passed, 779 skipped and 106 subtests passed, followed by lint, formatting, Bandit, all package type checks, root type checking, documentation paths and implicit concatenation. Root type checking reported zero errors and 798 warnings. Declared-core sample checks, Markdown code blocks and 487 tracker references also passed. After adding the refusal code and initial count, [follow-up validation](https://github.com/sokolaidev/maf-extensions/actions/runs/48997041027/job/150704606247) passed 337 focused tests (two skipped), lint/format, root type checking, sample/documentation and tracker checks. The full source gate was not repeated for that small addition; normal PR CI covers the final submitted tree. These are GitHub-hosted checks; local Python/uv was unavailable. The live diagnostic jobs failed acceptance as recorded above.
+
+
+<details>
+<summary>Initial diagnostic: guard refusal before model forwarding</summary>
+
+#### OpenClaw native Linux Docker sample
+
+Requested profile: model; actual Gateway, installed worker and Bicep compiler.
+
+Private logs, tokens, sessions and assistant responses are not published.
+
+```json
+{
+  "BICEP_IMAGE": "ghcr.io/sokolaidev/maf-extensions/bicep-avm@sha256:b3f14b266052def3f7b5a7b6ca4fb38f06acdff0e99e7df2437dd4f0c6b0b82e",
+  "GITHUB_RUN_ATTEMPT": "1",
+  "GITHUB_RUN_ID": "48993673153",
+  "GITHUB_SHA": "4489906a9fb33d6137c5a5503f506b30d25d003c",
+  "ImageOS": "ubuntu24",
+  "ImageVersion": "20261129.29.1",
+  "RUNNER_ARCH": "X64",
+  "RUNNER_OS": "Linux",
+  "actual_model": true,
+  "artifact": {
+    "modules": {
+      "__init__.py": "6cd4609954365facc1edf656bfffc2366bf5da541f1fc699b88122dd007f2430",
+      "server.py": "c69866ad7b3d35d7dc4fd1373493ccd404a1153101af45f72d7a6dcc1a31a89b",
+      "workload_http.py": "6d0047e30349d80ef076f34eef7172bf0f0e8ad07a00e6fae4f7aab8a6d57f07",
+      "workload_service.py": "f9cd38791fac1ed5254aac7bbb170a4a395d289712dd8468ac8a70c538b8ca91"
+    },
+    "versions": {
+      "PyJWT": "2.15.1",
+      "PyYAML": "6.0.4",
+      "agent-framework-core": "1.24.0",
+      "annotated-types": "0.8.0",
+      "anyio": "4.16.0",
+      "attrs": "26.1.0",
+      "cffi": "2.1.1",
+      "click": "8.5.1",
+      "cryptography": "51.0.1",
+      "h11": "0.16.0",
+      "httpcore2": "2.18.1",
+      "httpx2": "2.18.1",
+      "idna": "3.22",
+      "jsonschema": "4.26.0",
+      "jsonschema-specifications": "2025.9.1",
+      "maf-sandbox": "0.53.1",
+      "maf-sandbox-bicep": "0.25.1",
+      "maf-sandbox-docker": "0.30.6",
+      "maf-sandbox-mcp": "0.3.1",
+      "mcp": "2.2.0",
+      "mcp-types": "2.2.0",
+      "msgspec": "0.22.0",
+      "opentelemetry-api": "1.46.1",
+      "pycparser": "3.12",
+      "pydantic": "2.14.4",
+      "pydantic_core": "2.50.5",
+      "python-dotenv": "1.2.4",
+      "python-multipart": "0.0.34",
+      "referencing": "0.37.0",
+      "regex": "2026.12.10",
+      "rpds-py": "2026.9.1",
+      "sse-starlette": "3.7.1",
+      "starlette": "1.7.0",
+      "truststore": "0.10.5",
+      "typing-inspection": "0.4.5",
+      "typing_extensions": "4.16.0",
+      "uvicorn": "0.54.0"
+    },
+    "wheel_sha256": "36d1af36ef6ed6fc174eeedc34a2c5f9a5e6a670134e0f6682d9c35955b079b1"
+  },
+  "cleanup_error_count": 0,
+  "collection_error_type": "IndexError",
+  "docker": {
+    "ApiVersion": "1.48",
+    "Arch": "amd64",
+    "BuildTime": "2025-03-25T15:07:16.000000000+00:00",
+    "Components": [
+      {
+        "Details": {
+          "ApiVersion": "1.48",
+          "Arch": "amd64",
+          "BuildTime": "Tue Mar 25 15:07:16 2025",
+          "Experimental": "false",
+          "GitCommit": "6430e49",
+          "GoVersion": "go1.23.7",
+          "KernelVersion": "7.0.0-1020-azure",
+          "MinAPIVersion": "1.24",
+          "Os": "linux"
+        },
+        "Name": "Engine",
+        "Version": "28.0.4"
+      },
+      {
+        "Details": {
+          "GitCommit": "b7a25261e029d68978bbf290df0a62fc819b3c51"
+        },
+        "Name": "containerd",
+        "Version": "v2.4.2"
+      },
+      {
+        "Details": {
+          "GitCommit": "v1.5.3-0-g46365c62"
+        },
+        "Name": "runc",
+        "Version": "1.5.3"
+      },
+      {
+        "Details": {
+          "GitCommit": "de40ad0"
+        },
+        "Name": "docker-init",
+        "Version": "0.19.0"
+      }
+    ],
+    "GitCommit": "6430e49",
+    "GoVersion": "go1.23.7",
+    "KernelVersion": "7.0.0-1020-azure",
+    "MinAPIVersion": "1.24",
+    "Os": "linux",
+    "Platform": {
+      "Name": "Docker Engine - Community"
+    },
+    "Version": "28.0.4"
+  },
+  "docker_events_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "error_code": "gateway-failed",
+  "error_type": "RuntimeError",
+  "harness_sha256": {
+    "_evidence.py": "4b80c1553d2db7390bac13a2341f1bf193fa7dac7517035d3843e55cb9429a26",
+    "_provider.py": "604f0a2f0c8da00eda722e957028d16078776c3dac5da1a5b79d67d89184d21e",
+    "_windows_job.py": "92253337af3796e41b45e53a4b7221de973e6e6365b7bdef505f746487a30c3e",
+    "_worker_restart.py": "75b3b75668b7c5bc97e993f4de6722a7ddd38c8d5b6b8d6608e65ab3967d2193",
+    "agent.py": "6bb10801c324565ee3c3bcb527fb5941481c75d82e2c4e8020612d5eeaa1cb65"
+  },
+  "image": "sha256:fb02b2f79c7428f7595f1fa664cc4f240ed54c349e059d8e4a0dccb0e435fab3",
+  "independent_owned_container_count": 0,
+  "mode": "model",
+  "node": "v26.8.1",
+  "openclaw": "2026.11.10",
+  "owned_empty": true,
+  "owner_lock_released": true,
+  "passed": false,
+  "phase": "invalid-turn",
+  "platform": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.39",
+  "processes_stopped": true,
+  "provider": {
+    "bicep_identifiers": {},
+    "endpoint_sha256": "308241e7111832947f4614c87b2bb7f8a135c63fbac6cf5fce09ffa744c635de",
+    "error_codes": {
+      "other": 8
+    },
+    "error_count": 8,
+    "forwarded_responses": 0,
+    "function_calls": {},
+    "max_completion_tokens": 4096,
+    "max_requests": 32,
+    "observed_bicep_results": 0,
+    "reasoning_effort": "none",
+    "requested_model_sha256": "9a7e60cd1c7bb9d5493832103af02aca05272564b29e49852a9a0b5d8d96ec2c",
+    "requests": 8,
+    "response_model_sha256": [],
+    "tool_result_diagnostics": [],
+    "upstream_failures": []
+  },
+  "qualified": false,
+  "recovery": {
+    "attempts": 0,
+    "containers": {
+      "created": null,
+      "destroyed": null
+    },
+    "events": [],
+    "failed_attempts": null,
+    "policy_check": {
+      "content_format": null,
+      "prompt_sha256": null,
+      "runtime_sha256": null,
+      "time_ns": null,
+      "turn": null
+    },
+    "policy_diagnostic": {
+      "actual_length": null,
+      "actual_sha256": null,
+      "content_format": null,
+      "expected_length": null,
+      "expected_runtime_length": null,
+      "first_mismatch": null,
+      "initial_prompt_present": null,
+      "mismatch_kind": null,
+      "policy_present": null,
+      "prefix_length": null,
+      "runtime_field_matches": null,
+      "runtime_field_order": null,
+      "runtime_header": null,
+      "runtime_known_values": null,
+      "suffix_length": null,
+      "timestamp_newline": null,
+      "timestamp_space": null,
+      "unknown_runtime_fields": null,
+      "whitespace_matches": null
+    },
+    "profile": "pre-admission-initial-retry-policy-v1",
+    "same_turn_retry": null
+  },
+  "report_sha256": "b4148355ce5b8c6b2d543f595f9bc17fe688b3f0527f4716a06e824e303bc5e3",
+  "sample_sha256": "6bb10801c324565ee3c3bcb527fb5941481c75d82e2c4e8020612d5eeaa1cb65",
+  "setup_error_codes": [],
+  "turns": [],
+  "uv": "uv 0.12.5 (x86_64-unknown-linux-gnu)",
+  "worker_python": "Python 3.13.15"
+}
+```
+
+</details>
+
+<details>
+<summary>Strict guard: two initial user messages refused</summary>
+
+#### OpenClaw native Linux Docker sample
+
+Requested profile: model; actual Gateway, installed worker and Bicep compiler.
+
+Private logs, tokens, sessions and assistant responses are not published.
+
+```json
+{
+  "BICEP_IMAGE": "ghcr.io/sokolaidev/maf-extensions/bicep-avm@sha256:b3f14b266052def3f7b5a7b6ca4fb38f06acdff0e99e7df2437dd4f0c6b0b82e",
+  "GITHUB_RUN_ATTEMPT": "1",
+  "GITHUB_RUN_ID": "48997041027",
+  "GITHUB_SHA": "769cd549957bb62a99181b08396cf8e67028e057",
+  "ImageOS": "ubuntu24",
+  "ImageVersion": "20261129.29.1",
+  "RUNNER_ARCH": "X64",
+  "RUNNER_OS": "Linux",
+  "actual_model": true,
+  "artifact": {
+    "modules": {
+      "__init__.py": "6cd4609954365facc1edf656bfffc2366bf5da541f1fc699b88122dd007f2430",
+      "server.py": "c69866ad7b3d35d7dc4fd1373493ccd404a1153101af45f72d7a6dcc1a31a89b",
+      "workload_http.py": "6d0047e30349d80ef076f34eef7172bf0f0e8ad07a00e6fae4f7aab8a6d57f07",
+      "workload_service.py": "f9cd38791fac1ed5254aac7bbb170a4a395d289712dd8468ac8a70c538b8ca91"
+    },
+    "versions": {
+      "PyJWT": "2.15.1",
+      "PyYAML": "6.0.4",
+      "agent-framework-core": "1.24.0",
+      "annotated-types": "0.8.0",
+      "anyio": "4.16.0",
+      "attrs": "26.1.0",
+      "cffi": "2.1.1",
+      "click": "8.5.1",
+      "cryptography": "51.0.1",
+      "h11": "0.16.0",
+      "httpcore2": "2.18.1",
+      "httpx2": "2.18.1",
+      "idna": "3.22",
+      "jsonschema": "4.26.0",
+      "jsonschema-specifications": "2025.9.1",
+      "maf-sandbox": "0.53.1",
+      "maf-sandbox-bicep": "0.25.1",
+      "maf-sandbox-docker": "0.30.6",
+      "maf-sandbox-mcp": "0.3.1",
+      "mcp": "2.2.0",
+      "mcp-types": "2.2.0",
+      "msgspec": "0.22.0",
+      "opentelemetry-api": "1.46.1",
+      "pycparser": "3.12",
+      "pydantic": "2.14.4",
+      "pydantic_core": "2.50.5",
+      "python-dotenv": "1.2.4",
+      "python-multipart": "0.0.34",
+      "referencing": "0.37.0",
+      "regex": "2026.12.10",
+      "rpds-py": "2026.9.1",
+      "sse-starlette": "3.7.1",
+      "starlette": "1.7.0",
+      "truststore": "0.10.5",
+      "typing-inspection": "0.4.5",
+      "typing_extensions": "4.16.0",
+      "uvicorn": "0.54.0"
+    },
+    "wheel_sha256": "36d1af36ef6ed6fc174eeedc34a2c5f9a5e6a670134e0f6682d9c35955b079b1"
+  },
+  "cleanup_error_count": 0,
+  "collection_error_type": "IndexError",
+  "docker": {
+    "ApiVersion": "1.48",
+    "Arch": "amd64",
+    "BuildTime": "2025-03-25T15:07:16.000000000+00:00",
+    "Components": [
+      {
+        "Details": {
+          "ApiVersion": "1.48",
+          "Arch": "amd64",
+          "BuildTime": "Tue Mar 25 15:07:16 2025",
+          "Experimental": "false",
+          "GitCommit": "6430e49",
+          "GoVersion": "go1.23.7",
+          "KernelVersion": "7.0.0-1020-azure",
+          "MinAPIVersion": "1.24",
+          "Os": "linux"
+        },
+        "Name": "Engine",
+        "Version": "28.0.4"
+      },
+      {
+        "Details": {
+          "GitCommit": "b7a25261e029d68978bbf290df0a62fc819b3c51"
+        },
+        "Name": "containerd",
+        "Version": "v2.4.2"
+      },
+      {
+        "Details": {
+          "GitCommit": "v1.5.3-0-g46365c62"
+        },
+        "Name": "runc",
+        "Version": "1.5.3"
+      },
+      {
+        "Details": {
+          "GitCommit": "de40ad0"
+        },
+        "Name": "docker-init",
+        "Version": "0.19.0"
+      }
+    ],
+    "GitCommit": "6430e49",
+    "GoVersion": "go1.23.7",
+    "KernelVersion": "7.0.0-1020-azure",
+    "MinAPIVersion": "1.24",
+    "Os": "linux",
+    "Platform": {
+      "Name": "Docker Engine - Community"
+    },
+    "Version": "28.0.4"
+  },
+  "docker_events_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "error_code": "gateway-failed",
+  "error_type": "RuntimeError",
+  "harness_sha256": {
+    "_evidence.py": "4b80c1553d2db7390bac13a2341f1bf193fa7dac7517035d3843e55cb9429a26",
+    "_provider.py": "461db3f8d92719d943128cbaa202163d0930122971a6cf07c9db33474b9e247d",
+    "_windows_job.py": "92253337af3796e41b45e53a4b7221de973e6e6365b7bdef505f746487a30c3e",
+    "_worker_restart.py": "75b3b75668b7c5bc97e993f4de6722a7ddd38c8d5b6b8d6608e65ab3967d2193",
+    "agent.py": "6bb10801c324565ee3c3bcb527fb5941481c75d82e2c4e8020612d5eeaa1cb65"
+  },
+  "image": "sha256:fb02b2f79c7428f7595f1fa664cc4f240ed54c349e059d8e4a0dccb0e435fab3",
+  "independent_owned_container_count": 0,
+  "mode": "model",
+  "node": "v26.8.1",
+  "openclaw": "2026.11.10",
+  "owned_empty": true,
+  "owner_lock_released": true,
+  "passed": false,
+  "phase": "invalid-turn",
+  "platform": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.39",
+  "processes_stopped": true,
+  "provider": {
+    "bicep_identifiers": {},
+    "endpoint_sha256": "308241e7111832947f4614c87b2bb7f8a135c63fbac6cf5fce09ffa744c635de",
+    "error_codes": {
+      "initial-policy-user-count": 8
+    },
+    "error_count": 8,
+    "forwarded_responses": 0,
+    "function_calls": {},
+    "initial_user_message_count": 2,
+    "max_completion_tokens": 4096,
+    "max_requests": 32,
+    "observed_bicep_results": 0,
+    "reasoning_effort": "none",
+    "requested_model_sha256": "9a7e60cd1c7bb9d5493832103af02aca05272564b29e49852a9a0b5d8d96ec2c",
+    "requests": 8,
+    "response_model_sha256": [],
+    "tool_result_diagnostics": [],
+    "upstream_failures": []
+  },
+  "qualified": false,
+  "recovery": {
+    "attempts": 0,
+    "containers": {
+      "created": null,
+      "destroyed": null
+    },
+    "events": [],
+    "failed_attempts": null,
+    "policy_check": {
+      "content_format": null,
+      "prompt_sha256": null,
+      "runtime_sha256": null,
+      "time_ns": null,
+      "turn": null
+    },
+    "policy_diagnostic": {
+      "actual_length": null,
+      "actual_sha256": null,
+      "content_format": null,
+      "expected_length": null,
+      "expected_runtime_length": null,
+      "first_mismatch": null,
+      "initial_prompt_present": null,
+      "mismatch_kind": null,
+      "policy_present": null,
+      "prefix_length": null,
+      "runtime_field_matches": null,
+      "runtime_field_order": null,
+      "runtime_header": null,
+      "runtime_known_values": null,
+      "suffix_length": null,
+      "timestamp_newline": null,
+      "timestamp_space": null,
+      "unknown_runtime_fields": null,
+      "whitespace_matches": null
+    },
+    "profile": "pre-admission-initial-retry-policy-v1",
+    "same_turn_retry": null
+  },
+  "report_sha256": "dd2b2c26df285fbacfff35cf223293304530ae22afc672cc744554d7adb090c8",
+  "sample_sha256": "6bb10801c324565ee3c3bcb527fb5941481c75d82e2c4e8020612d5eeaa1cb65",
+  "setup_error_codes": [],
+  "turns": [],
+  "uv": "uv 0.12.5 (x86_64-unknown-linux-gnu)",
+  "worker_python": "Python 3.13.15"
+}
+```
+
+</details>
+
+<details>
+<summary>Historical control: setup failure before model access</summary>
+
+#### OpenClaw native Linux Docker sample
+
+Requested profile: model; actual Gateway, installed worker and Bicep compiler.
+
+Private logs, tokens, sessions and assistant responses are not published.
+
+```json
+{
+  "BICEP_IMAGE": "ghcr.io/sokolaidev/maf-extensions/bicep-avm@sha256:b3f14b266052def3f7b5a7b6ca4fb38f06acdff0e99e7df2437dd4f0c6b0b82e",
+  "GITHUB_RUN_ATTEMPT": "1",
+  "GITHUB_RUN_ID": "48997041027",
+  "GITHUB_SHA": "769cd549957bb62a99181b08396cf8e67028e057",
+  "ImageOS": "ubuntu24",
+  "ImageVersion": "20261129.29.1",
+  "RUNNER_ARCH": "X64",
+  "RUNNER_OS": "Linux",
+  "collection_error_type": "FileNotFoundError",
+  "diagnostic_control": "original-campaign-guard-not-qualification",
+  "guard_source": "ad1beb9ca65b704989c564d6fcd4bbd3fd55a0a2",
+  "node": "v22.23.5",
+  "platform": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.39",
+  "qualified": false
+}
+```
+
+</details>
+
+<details>
+<summary>Historical control: connection-error envelope and zero compiler containers</summary>
+
+#### OpenClaw native Linux Docker sample
+
+Requested profile: model; actual Gateway, installed worker and Bicep compiler.
+
+Private logs, tokens, sessions and assistant responses are not published.
+
+```json
+{
+  "BICEP_IMAGE": "ghcr.io/sokolaidev/maf-extensions/bicep-avm@sha256:b3f14b266052def3f7b5a7b6ca4fb38f06acdff0e99e7df2437dd4f0c6b0b82e",
+  "GITHUB_RUN_ATTEMPT": "1",
+  "GITHUB_RUN_ID": "48997639743",
+  "GITHUB_SHA": "702bec71000b321b4828b2b8ccee07e72fc89d84",
+  "ImageOS": "ubuntu24",
+  "ImageVersion": "20261129.29.1",
+  "RUNNER_ARCH": "X64",
+  "RUNNER_OS": "Linux",
+  "actual_model": true,
+  "artifact": {
+    "modules": {
+      "__init__.py": "6cd4609954365facc1edf656bfffc2366bf5da541f1fc699b88122dd007f2430",
+      "server.py": "c69866ad7b3d35d7dc4fd1373493ccd404a1153101af45f72d7a6dcc1a31a89b",
+      "workload_http.py": "6d0047e30349d80ef076f34eef7172bf0f0e8ad07a00e6fae4f7aab8a6d57f07",
+      "workload_service.py": "f9cd38791fac1ed5254aac7bbb170a4a395d289712dd8468ac8a70c538b8ca91"
+    },
+    "versions": {
+      "PyJWT": "2.15.1",
+      "PyYAML": "6.0.4",
+      "agent-framework-core": "1.24.0",
+      "annotated-types": "0.8.0",
+      "anyio": "4.16.0",
+      "attrs": "26.1.0",
+      "cffi": "2.1.1",
+      "click": "8.5.1",
+      "cryptography": "51.0.1",
+      "h11": "0.16.0",
+      "httpcore2": "2.18.1",
+      "httpx2": "2.18.1",
+      "idna": "3.22",
+      "jsonschema": "4.26.0",
+      "jsonschema-specifications": "2025.9.1",
+      "maf-sandbox": "0.53.1",
+      "maf-sandbox-bicep": "0.25.1",
+      "maf-sandbox-docker": "0.30.6",
+      "maf-sandbox-mcp": "0.3.1",
+      "mcp": "2.2.0",
+      "mcp-types": "2.2.0",
+      "msgspec": "0.22.0",
+      "opentelemetry-api": "1.46.1",
+      "pycparser": "3.12",
+      "pydantic": "2.14.4",
+      "pydantic_core": "2.50.5",
+      "python-dotenv": "1.2.4",
+      "python-multipart": "0.0.34",
+      "referencing": "0.37.0",
+      "regex": "2026.12.10",
+      "rpds-py": "2026.9.1",
+      "sse-starlette": "3.7.1",
+      "starlette": "1.7.0",
+      "truststore": "0.10.5",
+      "typing-inspection": "0.4.5",
+      "typing_extensions": "4.16.0",
+      "uvicorn": "0.54.0"
+    },
+    "wheel_sha256": "36d1af36ef6ed6fc174eeedc34a2c5f9a5e6a670134e0f6682d9c35955b079b1"
+  },
+  "cleanup_error_count": 0,
+  "diagnostic_control": "original-campaign-guard-not-qualification",
+  "docker": {
+    "ApiVersion": "1.48",
+    "Arch": "amd64",
+    "BuildTime": "2025-03-25T15:07:16.000000000+00:00",
+    "Components": [
+      {
+        "Details": {
+          "ApiVersion": "1.48",
+          "Arch": "amd64",
+          "BuildTime": "Tue Mar 25 15:07:16 2025",
+          "Experimental": "false",
+          "GitCommit": "6430e49",
+          "GoVersion": "go1.23.7",
+          "KernelVersion": "7.0.0-1020-azure",
+          "MinAPIVersion": "1.24",
+          "Os": "linux"
+        },
+        "Name": "Engine",
+        "Version": "28.0.4"
+      },
+      {
+        "Details": {
+          "GitCommit": "b7a25261e029d68978bbf290df0a62fc819b3c51"
+        },
+        "Name": "containerd",
+        "Version": "v2.4.2"
+      },
+      {
+        "Details": {
+          "GitCommit": "v1.5.3-0-g46365c62"
+        },
+        "Name": "runc",
+        "Version": "1.5.3"
+      },
+      {
+        "Details": {
+          "GitCommit": "de40ad0"
+        },
+        "Name": "docker-init",
+        "Version": "0.19.0"
+      }
+    ],
+    "GitCommit": "6430e49",
+    "GoVersion": "go1.23.7",
+    "KernelVersion": "7.0.0-1020-azure",
+    "MinAPIVersion": "1.24",
+    "Os": "linux",
+    "Platform": {
+      "Name": "Docker Engine - Community"
+    },
+    "Version": "28.0.4"
+  },
+  "docker_events_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "error_code": "tool-identity",
+  "error_type": "RuntimeError",
+  "guard_source": "ad1beb9ca65b704989c564d6fcd4bbd3fd55a0a2",
+  "harness_sha256": {
+    "_evidence.py": "4b80c1553d2db7390bac13a2341f1bf193fa7dac7517035d3843e55cb9429a26",
+    "_provider.py": "461db3f8d92719d943128cbaa202163d0930122971a6cf07c9db33474b9e247d",
+    "_windows_job.py": "92253337af3796e41b45e53a4b7221de973e6e6365b7bdef505f746487a30c3e",
+    "_worker_restart.py": "09f65665c02332bfaf558f9e884ba54c48cedbaa32f660c6e5d5bed719b6b0e6",
+    "agent.py": "6bb10801c324565ee3c3bcb527fb5941481c75d82e2c4e8020612d5eeaa1cb65"
+  },
+  "image": "sha256:fb02b2f79c7428f7595f1fa664cc4f240ed54c349e059d8e4a0dccb0e435fab3",
+  "independent_compiler_executions": 0,
+  "independent_owned_container_count": 0,
+  "mode": "model",
+  "node": "v26.8.1",
+  "openclaw": "2026.11.10",
+  "owned_empty": true,
+  "owner_lock_released": true,
+  "passed": false,
+  "phase": "invalid-turn",
+  "platform": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.39",
+  "processes_stopped": true,
+  "provider": {
+    "bicep_identifiers": {
+      "canonical": 2
+    },
+    "endpoint_sha256": "308241e7111832947f4614c87b2bb7f8a135c63fbac6cf5fce09ffa744c635de",
+    "error_codes": {},
+    "error_count": 0,
+    "forwarded_responses": 4,
+    "function_calls": {
+      "dispatch_action": 2,
+      "tool_describe": 1
+    },
+    "initial_user_message_count": 2,
+    "max_completion_tokens": 4096,
+    "max_requests": 32,
+    "observed_bicep_results": 1,
+    "reasoning_effort": "none",
+    "requested_model_sha256": "9a7e60cd1c7bb9d5493832103af02aca05272564b29e49852a9a0b5d8d96ec2c",
+    "requests": 4,
+    "response_model_sha256": [
+      "b8be814ffed8fd2f3fc7c660d5f2038c33c02a1d0ed3a6a31e542bb97c23813a"
+    ],
+    "tool_result_diagnostics": [
+      {
+        "envelope": "object",
+        "error": "string",
+        "error_catalog": "absent",
+        "error_connection": "present",
+        "error_http_404": "absent",
+        "error_session": "absent",
+        "identity": "mismatch",
+        "result": "missing",
+        "result_error": "missing",
+        "tool": "string",
+        "tool_id": "missing",
+        "tool_name": "missing",
+        "tool_source": "missing"
+      }
+    ],
+    "upstream_failures": []
+  },
+  "qualified": false,
+  "recovery": {
+    "attempts": 2,
+    "containers": {
+      "created": null,
+      "destroyed": null
+    },
+    "events": [
+      {
+        "call": "faa5f5d06cfe061082d128d31d4d40aceb9353a86ed34e1345c255e1ddfa88d0",
+        "event": "worker_stopped",
+        "time_ns": 1797092953047183753,
+        "turn": "aeefd0b97384298c7835154fa829c24e65afff78ed8b48c1d6b80250049dd9c4"
+      },
+      {
+        "call": "faa5f5d06cfe061082d128d31d4d40aceb9353a86ed34e1345c255e1ddfa88d0",
+        "event": "failure_observed",
+        "message_sha256": "49644ae3f2a9e9c63e89c65596fb385ee7aba2cab023d159c6b97a3393d31825",
+        "time_ns": 1797092953155420407,
+        "turn": "aeefd0b97384298c7835154fa829c24e65afff78ed8b48c1d6b80250049dd9c4"
+      },
+      {
+        "event": "worker_ready",
+        "time_ns": 1797092954177224866
+      },
+      {
+        "call": "a515f28b4d4a63f94d6be62da43ede6c337ce16ff4e014ec5a23f523356dcaf3",
+        "event": "retry_selected",
+        "time_ns": 1797092956369086046,
+        "turn": "aeefd0b97384298c7835154fa829c24e65afff78ed8b48c1d6b80250049dd9c4"
+      }
+    ],
+    "failed_attempts": null,
+    "policy_check": {
+      "content_format": "timestamped-text",
+      "prompt_sha256": "2754918c4213f03d550bc6bf4273ff3ad16f639ba48bb343bf7c35c2d1e45700",
+      "runtime_sha256": "85a1e75dc72260e849e1e28eb95074e4f824d5d0a21bc20447e4b0818479e88a",
+      "time_ns": 1797092947877424899,
+      "turn": "aeefd0b97384298c7835154fa829c24e65afff78ed8b48c1d6b80250049dd9c4"
+    },
+    "policy_diagnostic": {
+      "actual_length": 861,
+      "actual_sha256": "c1d195f00c132bfb09c813ce08d2b7c8f24543aaee1372e6e73b1c11743b97d4",
+      "content_format": "timestamped-text",
+      "expected_length": 579,
+      "expected_runtime_length": 282,
+      "first_mismatch": 579,
+      "initial_prompt_present": true,
+      "mismatch_kind": "newline",
+      "policy_present": true,
+      "prefix_length": 0,
+      "runtime_field_matches": {
+        "active_node": true,
+        "active_node_identity": true,
+        "agent": true,
+        "default_model": true,
+        "host": true,
+        "model": true,
+        "node": true,
+        "os": true,
+        "session": true,
+        "shell": true
+      },
+      "runtime_field_order": [
+        "agent",
+        "session",
+        "host",
+        "os",
+        "node",
+        "active_node",
+        "active_node_identity",
+        "model",
+        "default_model",
+        "shell"
+      ],
+      "runtime_header": true,
+      "runtime_known_values": {
+        "active_node": "unknown",
+        "active_node_identity": "unknown",
+        "agent": "main",
+        "default_model": "sample/sample",
+        "model": "sample/sample",
+        "shell": "bash"
+      },
+      "suffix_length": 282,
+      "timestamp_newline": false,
+      "timestamp_space": false,
+      "unknown_runtime_fields": 0,
+      "whitespace_matches": false
+    },
+    "profile": "pre-admission-initial-retry-policy-v1",
+    "same_turn_retry": null
+  },
+  "report_sha256": "0f42e41674c371e12de6babcba6bab2080ead00f958c9e40fa767d0acf6332bd",
+  "sample_sha256": "6bb10801c324565ee3c3bcb527fb5941481c75d82e2c4e8020612d5eeaa1cb65",
+  "setup_error_codes": [],
+  "tool_evidence_sha256": "0c5152252c3ff99b536169a1f70fa00e7ea9ce6fc87a15aac78dc14bfe543f6f",
+  "turns": [],
+  "uv": "uv 0.12.5 (x86_64-unknown-linux-gnu)",
+  "worker_python": "Python 3.13.15"
+}
+```
+
+</details>
+
+
+### Review correction to independent evidence collection
+
+Review of [#3391](https://github.com/sokolaidev/maf-extensions/pull/3391) identified two diagnostic defects: event-collection errors could suppress the hash of an existing tool-evidence file, and a destroy-only lifecycle could publish a zero execution count even though qualification failed. Hashes are now collected independently, and an execution count requires paired creation/removal identities, strictly ordered lifecycle timestamps and all observed container events inside those lifecycles. Start-only and orphan events, invalid readiness observations and incomplete histories leave the count unknown. A complete empty event file can still report zero. The retained historical control's empty event file and valid readiness record satisfy that distinction; these corrections do not add a live recovery run or change its non-qualifying status.
