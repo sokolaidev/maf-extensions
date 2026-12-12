@@ -980,17 +980,54 @@ def _argument_phrases(arguments: Any) -> tuple[tuple[str, ...], ...]:
 def _call_citations(
     messages: Sequence[Message], group: dict[str, Any]
 ) -> tuple[_CallCitation, ...]:
-    """Return how a record would cite each call of ``group``; empty if any call has no phrase."""
-    citations: list[_CallCitation] = []
-    for message in messages[group["start_index"] : group["end_index"] + 1]:
-        for content in message.contents:
-            if content.type != "function_call":
-                continue
-            phrases = _argument_phrases(content.arguments)
-            if not content.name or not phrases:
-                return ()
-            citations.append((str(content.name), phrases))
-    return tuple(citations)
+    """Return how a record would cite each call of ``group``; no phrases for one it cannot."""
+    return tuple(
+        (str(content.name or ""), _argument_phrases(content.arguments) if content.name else ())
+        for message in messages[group["start_index"] : group["end_index"] + 1]
+        for content in message.contents
+        if content.type == "function_call"
+    )
+
+
+def _account_call(
+    starts: Mapping[str, list[int]],
+    tokens: Sequence[str],
+    begin: int,
+    end: int,
+    calls: Iterable[_CallCitation],
+) -> _CallCitation | None:
+    """Return the one call that ``tokens[begin:end]``, a record's account of a tool, is about.
+
+    The call whose argument phrases all stand in the account and have all begun soonest after
+    the tool's name; of calls begun at the same token, the one quoting more. An account is
+    about one call, so a phrase that is part of the cited call's own arguments, or that turns
+    up later in what the tool returned, credits no other call. None when two calls tie.
+    """
+    best: tuple[int, int] | None = None
+    found: _CallCitation | None = None
+    for call in calls:
+        reached = 0
+        for phrase in call[1]:
+            size = len(phrase)
+            places = starts.get(phrase[0], ())
+            at = next(
+                (
+                    place
+                    for place in places[bisect_left(places, begin) :]
+                    if place + size <= end and tuple(tokens[place : place + size]) == phrase
+                ),
+                None,
+            )
+            if at is None:
+                break
+            reached = max(reached, at)
+        else:
+            rank = (reached, -sum(map(len, call[1])))
+            if best is None or rank < best:
+                best, found = rank, call
+            elif rank == best:
+                found = None
+    return found
 
 
 DEFAULT_RESULT_TOKEN_CACHE_BYTES: Final = 64 * 1024 * 1024
@@ -3571,21 +3608,21 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         mentions = Counter(tokens)
         demand = Counter(name for _, names, _ in candidates for name in names)
         named = {name for name, needed in demand.items() if mentions[name.lower()] >= needed}
-        cited = self._cited_groups(messages, candidates, tokens, mentions)
+        cited = self._cited_groups(messages, candidates, tokens)
         return record, quoted, named, cited
 
     @staticmethod
     def _cited_groups(
-        messages: list[Message],
-        candidates: list[_RecordCandidate],
-        tokens: list[str],
-        mentions: Counter[str],
+        messages: list[Message], candidates: list[_RecordCandidate], tokens: list[str]
     ) -> set[int]:
         """Return the value-free candidates whose calls the record cites one by one.
 
-        A call is cited when the record names its tool and quotes every string among its
-        arguments, token for token. Candidates making the same call need as many quotes as
-        there are of them, so a repeated call is not covered by one account of it.
+        The record is read as accounts: each runs from one mention of a candidate's tool to
+        the next mention of any. An account cites the one call of its tool whose string
+        arguments it quotes, token for token (:func:`_account_call`), so a phrase and a name
+        from two different accounts cite nothing between them. Candidates making the same
+        call need an account each, counted over every candidate that makes it, whatever else
+        its group holds.
         """
         if all(values for _, _, values in candidates):
             return set()
@@ -3593,34 +3630,25 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             int(group["start_index"]): (_call_citations(messages, group), bool(values))
             for group, _, values in candidates
         }
-        demand = Counter(call for citations, _ in calls.values() for call in citations)
+        demand = Counter(call for citations, _ in calls.values() for call in citations if call[1])
+        by_tool: dict[str, list[_CallCitation]] = {}
+        for call in demand:
+            by_tool.setdefault(call[0].lower(), []).append(call)
         starts: dict[str, list[int]] = {}
         for position, token in enumerate(tokens):
             starts.setdefault(token, []).append(position)
-        quotes: dict[_CallCitation, int] = {}
-
-        def quoted_times(call: _CallCitation) -> int:
-            if call not in quotes:
-                name, phrases = call
-                quotes[call] = (
-                    min(
-                        sum(
-                            tuple(tokens[at : at + len(phrase)]) == phrase
-                            for at in starts.get(phrase[0], ())
-                        )
-                        for phrase in phrases
-                    )
-                    if mentions[name.lower()]
-                    else 0
-                )
-            return quotes[call]
-
+        marks = sorted(place for tool in by_tool for place in starts.get(tool, ()))
+        accounts: Counter[_CallCitation] = Counter()
+        for mark, end in zip(marks, [*marks[1:], len(tokens)], strict=False):
+            call = _account_call(starts, tokens, mark + 1, end, by_tool[tokens[mark]])
+            if call is not None:
+                accounts[call] += 1
         return {
             start
             for start, (citations, valued) in calls.items()
             if citations
             and not valued
-            and all(quoted_times(call) >= demand[call] for call in citations)
+            and all(call[1] and accounts[call] >= demand[call] for call in citations)
         }
 
     def _drop_before(self, messages: list[Message], anchor: int) -> bool:
@@ -3673,14 +3701,14 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         stronger one has nothing to read.
 
         **A call the record cites is told apart by its arguments.** A record that names a
-        tool and quotes a call's string arguments, *"lookup_eu for 'scale rules' returned..."*,
-        has said which call it accounts for, so a group whose every call is cited that way is
-        covered whatever else calls the same tool: an older group no record covered does not
-        raise the bar for it, and an answer cut off at the output limit covers the calls it
-        reached. This is evidence of which call, not of what the call returned, and no more
-        than the name test claims; :meth:`_cited_groups` holds the rule. A call with no string
-        argument, or with arguments a pass has shortened, has nothing to be cited by and is
-        left to the count below.
+        tool and then quotes a call's string arguments, *"lookup_eu for 'scale rules'
+        returned..."*, has said which call that account is of, so a group whose every call is
+        cited that way is covered whatever else calls the same tool: an older group no record
+        covered does not raise the bar for it, and an answer cut off at the output limit
+        covers the calls it reached. This is evidence of which call, not of what the call
+        returned, and no more than the name test claims; :meth:`_cited_groups` holds the rule.
+        A call with no string argument, or with arguments a pass has shortened, has nothing to
+        be cited by and is left to the count below.
 
         **Repeated calls to the same tool cannot be told apart by name.** Six calls to
         ``lookup_eu`` produce six groups and one name, and a record grouped by tool mentions

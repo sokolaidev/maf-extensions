@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from agent_framework import Message
+from agent_framework import Content, Message
 from agent_framework._compaction import EXCLUDED_KEY, annotate_message_groups
 from test_record_budget import _size, _Summarizer
 from test_summarizer_records import _stopped
@@ -144,3 +144,45 @@ def test_a_pass_drops_only_the_groups_whose_calls_the_record_cites() -> None:
         if message.additional_properties.get(EXCLUDED_KEY, False)
     }
     assert dropped == {"c0", "r0", "c2", "r2"}
+
+
+def test_an_account_of_one_call_does_not_cover_a_call_whose_query_it_contains() -> None:
+    messages = _history(_search(0, "scale rules"), _search(1, "scale rules examples"))
+
+    assert _covered(messages, _cite("scale rules examples")) == ["c1"]
+    assert _covered(messages, _cite("scale rules")) == ["c0"]
+
+
+def test_a_phrase_and_a_name_from_two_accounts_cite_nothing() -> None:
+    messages = _history(
+        _search(0, "scale rules", tool="search_a"),
+        _search(1, "scale rules", tool="search_b"),
+        _search(2, "storage mounts", tool="search_b"),
+    )
+    text = "search_a for 'scale rules' returned an overview. search_b for 'storage mounts' did."
+
+    assert _covered(messages, text) == ["c0", "c2"]
+
+
+def test_a_call_beside_one_that_cannot_be_cited_still_counts_as_a_repeat() -> None:
+    parallel = _search(0, "scale rules")
+    parallel[0].contents.append(
+        Content.from_function_call(call_id="status0", name="status", arguments='{"top": 5}')
+    )
+    parallel.append(
+        Message(
+            role="tool",
+            contents=[Content.from_function_result(call_id="status0", result=_PROSE)],
+            message_id="s0",
+        )
+    )
+    messages = _history(parallel, _search(1, "scale rules"))
+
+    assert _covered(messages, _cite("scale rules")) == []
+
+
+def test_a_query_met_again_in_what_another_call_returned_is_not_a_second_account() -> None:
+    messages = _history(_search(0, "scale rules"), _search(1, "scale rules"))
+    text = _cite("scale rules") + " It said scale rules apply per revision."
+
+    assert _covered(messages, text) == []
