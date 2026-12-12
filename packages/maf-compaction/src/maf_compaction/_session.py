@@ -1189,6 +1189,8 @@ class SessionToolResultRecallMiddleware(ChatMiddleware):
             context.kwargs = {**context.kwargs, "compaction_strategy": compact}
         with self.registry.activate(session) as stack:
             strategy = stack.strategy
+            if self.compact_before and getattr(strategy, "requires_client_managed_history", False):
+                context.kwargs["compaction_strategy"].requires_client_managed_history = True
             request_budget = None
             if self.compact_before and isinstance(
                 strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy

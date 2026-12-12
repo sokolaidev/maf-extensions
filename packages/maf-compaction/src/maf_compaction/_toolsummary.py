@@ -90,6 +90,7 @@ from ._preserve import (
     _ATTRIBUTION_KEY,  # pyright: ignore[reportPrivateUsage]
     PRESERVE_REASON_KEY,
     STANDS_IN_KEY,
+    is_host_excluded,
     is_preserved,
     removable_spans,
     set_preserved,
@@ -1788,11 +1789,14 @@ def _claimed_elsewhere(messages: Sequence[Message]) -> bool:
         messages: One group's span.
 
     Returns:
-        True when a member is preserved under any reason outside :data:`_OWN_HOLDS`.
+        True when a host excluded a member or a hold outside :data:`_OWN_HOLDS` protects it.
     """
     return any(
-        is_preserved(message)
-        and message.additional_properties.get(PRESERVE_REASON_KEY) not in _OWN_HOLDS
+        is_host_excluded(message)
+        or (
+            is_preserved(message)
+            and message.additional_properties.get(PRESERVE_REASON_KEY) not in _OWN_HOLDS
+        )
         for message in messages
     )
 
@@ -4588,6 +4592,8 @@ class ToolResultRecallMiddleware(ChatMiddleware):
                 unsent = False
             return changed
 
+        if getattr(strategy, "requires_client_managed_history", False):
+            compact.requires_client_managed_history = True  # pyright: ignore[reportFunctionMemberAccess]
         context.kwargs = {**context.kwargs, "compaction_strategy": compact}
         if isinstance(strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy):
             if request_budget is None:
