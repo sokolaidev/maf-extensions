@@ -1,6 +1,6 @@
 # Prompt strategy qualification
 
-Protocol `prompt-strategy-qualification-v1` is frozen in [prompt_qualification.py](../../../packages/maf-compaction/tests/prompt_qualification.py). It exercises configured input hooks through actual compaction strategies, independently of record-role qualification. No live prompt model/configuration is qualified by the offline suite.
+The [frozen strategy runner](../../../packages/maf-compaction/tests/prompt_qualification.py) exercises prompt judging through actual compaction strategies. The default revision, `prompt-strategy-qualification-v1`, reproduces the original development and held-out splits. Revision `prompt-strategy-qualification-v2` retains those 60 cases for comparison and scores two fresh source groups. The rubric, 0.8 threshold, request and time limits, and adoption criteria are the same in both revisions.
 
 ## Frozen protocol
 
@@ -21,6 +21,10 @@ uv run python packages/maf-compaction/tests/prompt_qualification.py --plan --out
 uv run python packages/maf-compaction/tests/prompt_qualification.py --output .pytest_cache/prompt-offline-v1.json
 ```
 
+Add `--revision prompt-strategy-qualification-v2` to both commands to select the second plan. Its 40 held-out cases cover the kiln and orchard work orders across all four operations, including both harder attempts. The original 40 observatory and archive cases have the split `regression` in v2. Each report records its revision, and the scorer uses that revision when checking fixtures and arm policies.
+
+The live runner sends one non-corpus choice through the configured judge before evaluating any cases. The native response must match the configured response-model identifier exactly and supply a valid selected-choice probability. The preflight verdict is retained separately from case scores. For the Decision-1.1 deployment tested here, the native response model is `microsoft-decision-1.1`; the request uses the host's deployment name.
+
 Offline mode uses an uncertain fake judge and a scripted summarizer. It verifies execution and accounting only. Its adoption result is always `enforcement-off`, including when supplied reviews claim perfect preservation.
 
 For live execution, supply `--runtime module:factory --model <deployment-or-model> --response-model <actual-model-id> --configuration-id <host-config-v1>`. The host factory returns an async context manager yielding an object with `send(payload)` and `summarizer.get_response(...)`. The host owns authentication, endpoint routing and cleanup. The same SystemOne adapter handles Decision-1.1 and Jev; run separate reports with explicit model/configuration identities. Use a new output path for each run, and retain the checkout Git SHA and provider model versions beside the report. Partial completed-case evidence is saved as work progresses.
@@ -37,12 +41,12 @@ Per operation, the frozen bar requires 100% decisive held-out coverage, zero fal
 
 | Operation | Offline integration | Decision-1.1 live prompt quality | Jev live prompt quality | Adoption |
 | --- | --- | --- | --- | --- |
-| User summary | Configured normal-path contracts | Blocked: inference access | Not evaluated: connection unavailable | Enforcement off |
-| Summary fold, including last-resort fold | Configured normal-path contracts | Blocked: inference access | Not evaluated: connection unavailable | Enforcement off |
-| Record merge, including background preparation/application | Configured normal-path contracts | Blocked: inference access | Not evaluated: connection unavailable | Enforcement off |
-| Every harder rewrite attempt | Configured normal-path contracts | Blocked: inference access | Not evaluated: connection unavailable | Enforcement off |
+| User summary | Configured normal-path contracts | 12/16 decisive, 2 false accepts | Awaiting connection | Enforcement off |
+| Summary fold, including last-resort fold | Configured normal-path contracts | 14/16 decisive, 2 false accepts | Awaiting connection | Enforcement off |
+| Record merge, including background preparation/application | Configured normal-path contracts | 14/16 decisive, 2 false accepts | Awaiting connection | Enforcement off |
+| Every harder rewrite attempt | Configured normal-path contracts | 8/16 decisive and 2 false accepts on each attempt | Awaiting connection | Enforcement off |
 
-The [10 December 2026 access report](prompt-qualification-access-2026-12-10.md) retains the partial Decision-1.1 attempt and independent preservation assessment. All 159 judge requests returned HTTP 401; no live prompt-quality result is available. The completed histories preserve requirements, but access failures and missing cases prevent qualification. Jev still needs an existing connection reference.
+The [Decision-1.1 live result](prompt-qualification-decision-2026-12-10.md) covers 100 cases and independent task readback across all 160 held-out histories. The [earlier access report](prompt-qualification-access-2026-12-10.md) retains the partial attempt with the GitHub identity and its independent preservation assessment.
 
 [#3314](https://github.com/sokolaidev/maf-extensions/issues/3314) remains open until retained live evidence and independent preservation assessment satisfy its acceptance criteria. [#2777](https://github.com/sokolaidev/maf-extensions/issues/2777) remains the integration parent. The earlier failed Decision-1.1 record-role adoption decision is unchanged; [#2821](https://github.com/sokolaidev/maf-extensions/issues/2821) owns the Jev record-candidate comparison, and [#2784](https://github.com/sokolaidev/maf-extensions/issues/2784) owns record-role enforcement and conditional Cachebench adoption.
 
