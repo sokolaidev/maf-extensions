@@ -17,13 +17,18 @@ from agent_framework._compaction import (
     set_excluded,
 )
 
+from ._carryover import Handed
 from ._occurrences import function_result_candidates
 from ._offload import off_loop
 from ._preserve import HOST_EXCLUSION, PRESERVE_REASON_KEY, is_preserved, removal_blocks
 from ._request import RECALL_PROMPT_KEY
 from ._shed import durable_message_id
-from ._toolsummary import PRESERVE_REASON_UNCOVERED, PRESERVE_REASON_UNRECORDED
-from ._view_digest import json_digest
+from ._toolsummary import (
+    PRESERVE_REASON_UNCOVERED,
+    PRESERVE_REASON_UNRECORDED,
+    _last_reasoning_index,  # pyright: ignore[reportPrivateUsage]
+)
+from ._view_digest import content_digest, json_digest
 
 # MAF stores this on the completed function call. Only host strategies need to see it.
 _CONSUMED = "_agent_compaction_trigger_consumed"
@@ -47,25 +52,29 @@ class HostDecisions:
         return cls(tuple(data["keys"]), tuple(data["excluded"]), tuple(data["consumed"]))
 
 
-def _source_key(members: list[Message]) -> str:
+def _source_key(members: list[Message], forms: Mapping[int, str | None]) -> str | None:
     # The harness sets author_name when it stores a completed turn.
-    return json_digest(
-        [
-            [
-                m.role,
-                m.message_id if durable_message_id(m.message_id) else None,
-                [part.to_dict(exclude={"raw_representation"}) for part in m.contents],
-            ]
-            for m in members
-        ]
-    )
+    identity: list[tuple[str, str | None, str]] = []
+    for message in members:
+        source = id(message.contents)
+        digest = forms[source] if source in forms else content_digest(message.contents)
+        if digest is None:
+            return None
+        mid = message.message_id if durable_message_id(message.message_id) else None
+        identity.append((message.role, mid, digest))
+    return json_digest(identity)
 
 
-def host_source_keys(messages: list[Message]) -> dict[int, str]:
+def host_source_keys(messages: list[Message], handed: Handed | None) -> dict[int, str | None]:
     """Bind each group to its source before a resource edit can rewrite its contents."""
+    forms = (
+        {}
+        if handed is None
+        else {id(message.contents): handed.form(i) for i, message in enumerate(handed.stood)}
+    )
     return {
         id(messages[int(span["start_index"])]): _source_key(
-            messages[span["start_index"] : span["end_index"] + 1]
+            messages[span["start_index"] : span["end_index"] + 1], forms
         )
         for span in group_messages(messages)
     }
@@ -79,7 +88,7 @@ class _Group:
     removable: bool
 
 
-def _groups(messages: list[Message], originals: dict[int, str]) -> list[_Group]:
+def _groups(messages: list[Message], originals: dict[int, str | None]) -> list[_Group]:
     spans = group_messages(messages)
     matches = function_result_candidates(messages)
     blocked = removal_blocks(messages, spans, matches=matches)
@@ -89,14 +98,17 @@ def _groups(messages: list[Message], originals: dict[int, str]) -> list[_Group]:
     aliases: list[frozenset[str]] = []
     for span in spans:
         members = messages[span["start_index"] : span["end_index"] + 1]
-        key = _source_key(members)
-        aliases.append(frozenset((key, originals.get(id(members[0]), key))))
+        key = _source_key(members, {})
+        original = originals.get(id(members[0]), key)
+        aliases.append(
+            frozenset((key, original)) if key is not None and original is not None else frozenset()
+        )
     counts = Counter(key for names in aliases for key in names)
     groups: list[_Group] = []
     for span, names in zip(spans, aliases, strict=True):
         start, end = int(span["start_index"]), int(span["end_index"])
         indices = range(start, end + 1)
-        unique = all(counts[key] == 1 for key in names)
+        unique = bool(names) and all(counts[key] == 1 for key in names)
         held = any(
             is_preserved(messages[i])
             and messages[i].additional_properties.get(PRESERVE_REASON_KEY)
@@ -158,7 +170,7 @@ def _form(message: Message) -> dict[str, Any]:
 
 class _Proposal:
     def __init__(
-        self, messages: list[Message], decisions: HostDecisions, originals: dict[int, str]
+        self, messages: list[Message], decisions: HostDecisions, originals: dict[int, str | None]
     ) -> None:
         self.groups = _groups(messages, originals)
         self.messages = deepcopy(messages)
@@ -222,12 +234,19 @@ async def host_exclusions(
     messages: list[Message],
     strategies: Mapping[str, CompactionStrategy],
     decisions: HostDecisions,
-    originals: dict[int, str],
+    originals: dict[int, str | None],
 ) -> tuple[HostDecisions, int]:
     # The middleware appends its transient recall instruction after the completed tool group.
     history = [m for m in messages if not m.additional_properties.get(RECALL_PROMPT_KEY)]
     proposal = await off_loop(_Proposal, history, decisions, originals)
+    protected = _last_reasoning_index(history)
     for strategy in strategies.values():
+        previous = await off_loop(deepcopy, proposal) if protected >= 0 else None
+        start = len(proposal.new_groups)
         await strategy(proposal.messages)
         await off_loop(proposal.accept)
+        if previous is not None and any(
+            span.start <= protected for span in proposal.new_groups[start:]
+        ):
+            proposal = previous
     return proposal.commit(history, tuple(strategies)), len(proposal.new_groups)

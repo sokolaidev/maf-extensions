@@ -174,6 +174,25 @@ async def test_worker_refusals_survive_the_next_round_and_the_foreground_pass() 
         await work.close()
 
 
+async def test_response_worker_waits_for_host_exclusions() -> None:
+    async def host(messages: list[Message]) -> bool:
+        return False
+
+    messages = _history()
+    summarizer = _Summarizer(rewrite=_record_of)
+    strategy = _stopped(summarizer, budget=_size(messages) + 60, host_strategies={"host": host})
+    work = _RecordMergeWork()
+    work.bind(strategy, None)
+    call, _ = _tool_group(_GROUPS)
+    try:
+        await strategy(messages)
+        await work.start([call])
+        assert work._task is None
+        assert not summarizer.requests
+    finally:
+        await work.close()
+
+
 async def test_worker_writes_before_budget_and_the_next_call_applies_every_batch() -> None:
     messages = _history()
     budget = _size(messages) + 60

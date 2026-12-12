@@ -38,6 +38,7 @@ from maf_compaction import (
     make_session_recall_tool,
 )
 from maf_compaction._pass_seconds import PassSeconds
+from maf_compaction._toolsummary import _reasoning_prefix_guarded
 
 pytestmark = pytest.mark.anyio
 _BODY = "The inventory skill body appears only while loaded."
@@ -68,7 +69,9 @@ class _Client(FunctionInvocationLayer, ChatMiddlewareLayer, BaseChatClient):
         return ChatResponse(messages=[Message("assistant", [response])])
 
 
+@pytest.mark.parametrize("large_skill", [False, True])
 async def test_harness_unloads_skill_before_next_request_and_restores_the_stored_view(
+    large_skill: bool,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -78,7 +81,7 @@ async def test_harness_unloads_skill_before_next_request_and_restores_the_stored
     client = _Client()
     skill = InlineSkill(
         frontmatter=SkillFrontmatter(name="inventory", description="Inventory lookup"),
-        instructions=_BODY,
+        instructions=_BODY * (14 if large_skill else 1),
     )
 
     def build() -> CompactionStack:
@@ -87,7 +90,7 @@ async def test_harness_unloads_skill_before_next_request_and_restores_the_stored
             _composed(host_strategies={"unload-v1": trigger}),
             gate,
             ToolResultRecallMiddleware(
-                trigger_fraction=1.0,
+                trigger_fraction=0.78 if large_skill else 1.0,
                 max_input_tokens=2000,
                 max_groups_before_record=3,
                 tokenizer=TOKENIZER,
@@ -129,7 +132,8 @@ async def test_harness_unloads_skill_before_next_request_and_restores_the_stored
     assert any(" host=" in r.getMessage() for r in caplog.records)
     assert _modes(caplog)[-1] == "persisted view restored"
     assert sum("host edits: groups=1" in r.getMessage() for r in caplog.records) == 1
-    assert all("recall" not in str(choice) for choice in client.choices), client.choices
+    assert all("recall" not in str(choice) for choice in client.choices[:4]), client.choices
+    assert ("recall" in str(client.choices[-1])) == large_skill
     with pytest.raises(ChatClientInvalidRequestException, match="requires client-managed history"):
         await agent.run("Continue.", session=session, options={"store": True})
 
@@ -170,13 +174,15 @@ async def test_consumed_trigger_with_no_exclusions_survives_session_restore() ->
     first = strategy("v1")
     assert await first.compact_before(copy.deepcopy(original), options={})
     same = strategy("v1")
-    assert first.configuration_fingerprint() == same.configuration_fingerprint() is not None
+    fingerprint = first.configuration_fingerprint()
+    assert fingerprint is not None
+    assert same.configuration_fingerprint() == fingerprint
     same.restore_session_state(first.session_state())
     assert not await same.compact_before(copy.deepcopy(original), options={})
     assert len(calls) == 1
 
     changed = strategy("v2")
-    assert changed.configuration_fingerprint() != first.configuration_fingerprint()
+    assert changed.configuration_fingerprint() != fingerprint
     changed.restore_session_state(first.session_state())
     assert await changed.compact_before(copy.deepcopy(original), options={})
     assert len(calls) == 2
@@ -220,3 +226,88 @@ async def test_replay_does_not_hide_a_different_result_reusing_the_same_call_id(
     changed = _exchange("r", "read", {}, "changed")
     await strategy(changed)
     assert not any(m.additional_properties.get(EXCLUDED_KEY) for m in changed)
+
+
+async def test_host_snapshot_version_is_required_only_after_the_trigger() -> None:
+    trigger = AgentTriggeredCompactionStrategy(UnloadSkillsCompactionStrategy())
+
+    def build() -> CompactionStack:
+        gate = RecallGate()
+        return CompactionStack(
+            _composed(host_strategies={"unload": trigger}),
+            gate,
+            ToolResultRecallMiddleware(
+                trigger_fraction=1, max_input_tokens=2000, tokenizer=TOKENIZER, arm=gate.arm
+            ),
+        )
+
+    stack = build()
+    assert stack.to_dict()["version"] == 11
+    await stack.strategy(_exchange("u", "unload_skill", {"skill_name": "inventory"}, "done"))
+    snapshot = stack.to_dict()
+    assert snapshot["version"] == 15
+    restored = build()
+    restored.restore(snapshot)
+    assert restored.to_dict() == snapshot
+
+
+async def test_later_trigger_excludes_the_original_resource_on_rebuild() -> None:
+    async def exclude(messages: list[Message]) -> bool:
+        for message in messages[2:4]:
+            set_excluded(message, excluded=True)
+        return True
+
+    def build() -> Any:
+        return _on(host_strategies={"reads": AgentTriggeredCompactionStrategy(exclude)})
+
+    strategy = build()
+    raw = _file_conversation()
+    carried = copy.deepcopy(raw)
+    await strategy.compact_before(carried, options={})
+    assert _stale(carried, "r1", by="w1")
+    trigger = _exchange("c", "compact_context", {}, "done")
+    carried.extend(copy.deepcopy(trigger))
+    await strategy.compact_before(carried, options={})
+    assert all(m.additional_properties[EXCLUDED_KEY] for m in carried[2:4])
+    rebuilt = build()
+    rebuilt.restore_session_state(strategy.session_state())
+    raw.extend(trigger)
+    await rebuilt.compact_before(raw, options={})
+    assert all(m.additional_properties.get(EXCLUDED_KEY) for m in raw[2:4])
+    assert not _stale(raw, "r1", by="w1")
+
+
+async def test_nonportable_group_can_stay_but_cannot_be_excluded() -> None:
+    async def stage(messages: list[Message]) -> bool:
+        if len(messages) == 2:
+            return False
+        for message in messages[:2]:
+            set_excluded(message, excluded=True)
+        return True
+
+    strategy = _composed(host_strategies={"test": stage})
+    messages = _exchange("r", "read", {}, "value")
+    messages[1].contents[0].result = float("nan")
+    await strategy(messages)
+    messages.append(Message("user", ["Continue"]))
+    with pytest.raises(ValueError, match="uniquely identified"):
+        await strategy(messages)
+
+
+async def test_signed_reasoning_defers_new_exclusion_and_trigger_consumption() -> None:
+    async def exclude(messages: list[Message]) -> bool:
+        for message in messages[:2]:
+            set_excluded(message, excluded=True)
+        return True
+
+    strategy = _composed(host_strategies={"test": AgentTriggeredCompactionStrategy(exclude)})
+    raw = [*_exchange("r", "read", {}, "value"), *_exchange("c", "compact_context", {}, "done")]
+    raw[2].contents.insert(0, Content.from_text_reasoning(text="thinking", protected_data="signed"))
+    guarded = copy.deepcopy(raw)
+    await strategy(guarded)
+    assert not guarded[0].additional_properties.get(EXCLUDED_KEY)
+    assert "host_exclusions" not in strategy.session_state()["decisions"]
+    with _reasoning_prefix_guarded(False):
+        await strategy(copy.deepcopy(raw))
+    await strategy(raw)
+    assert raw[0].additional_properties.get(EXCLUDED_KEY)

@@ -2553,6 +2553,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             self.recall_feedback if middleware.reforce is not None else None
         )
         middleware._defer_reforce = self._defer_reforce if middleware.reforce is not None else None  # pyright: ignore[reportPrivateUsage]
+        middleware._reset_value_targets = self._reset_value_targets  # pyright: ignore[reportPrivateUsage]
         middleware._capture_value_targets = self._capture_value_targets  # pyright: ignore[reportPrivateUsage]
         middleware.record_head_groups = self.keep_head_groups
 
@@ -3233,6 +3234,11 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             self._value_capture_due is not None and self._value_capture_due(messages, budget)
         )
 
+    def _reset_value_targets(self) -> None:
+        self._value_targets = None
+        self._value_target_anchor = ""
+        self._value_target_groups = 0
+
     def _capture_pending_value_targets(
         self, messages: list[Message], budget: int | None, *, steady: SettledTools | None = None
     ) -> None:
@@ -3329,9 +3335,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         if identity and self._value_targets is not None and identity != self._value_target_anchor:
             values = self._value_targets
             target_groups = self._value_target_groups
-            self._value_targets = None
-            self._value_target_anchor = ""
-            self._value_target_groups = 0
+            self._reset_value_targets()
         if not values:
             reason = "no_candidates" if not target_groups else "no_values"
             self._value_judgments[identity] = reason
@@ -3678,6 +3682,10 @@ class _RecallTruncated(Exception):
 
 class _RecallTooLarge(Exception):
     """A recall call and its result cannot fit the next request together."""
+
+
+class _RecallNoLongerDue(Exception):
+    """Host exclusions retired the work a threshold-based ask was queued for."""
 
 
 class _RecallPromptFull(Exception):
@@ -4043,6 +4051,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         self.reforce = reforce
         self.reforce_feedback: Callable[[list[Message]], str] | None = None
         self._defer_reforce: Callable[[bool], None] | None = None
+        self._reset_value_targets: Callable[[], None] | None = None
         self._capture_value_targets: Callable[[list[Message]], None] | None = None
         self._force_next = False
         self._reforce_next = False
@@ -4579,6 +4588,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
                 # groups a record would release: the ask goes out over the budget, since the
                 # record is what brings the prompt back (``pending_record_share``).
                 unsent = True
+                refresh_host_targets(messages)
                 relief = check_record_budget([])
                 unsent = False
                 if relief:
@@ -4588,6 +4598,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
                 # The ask was due before this pass; a prompt it leaves full fits no record, so
                 # the request is not sent at all.
                 unsent = True
+                refresh_host_targets(messages)
                 check_record_budget([])
                 unsent = False
             return changed
@@ -4603,21 +4614,44 @@ class ToolResultRecallMiddleware(ChatMiddleware):
 
                 request_budget = sending_budget
 
-        def check_record_budget(additions: list[Message]) -> int:
-            """Raise when the record would not fit; return the over-budget credit it applied."""
-            if request_budget is None or outgoing is None:
-                return 0
-            history = _without_recall_prompt(outgoing)
-            projected = history + additions
-            annotate_token_counts(projected, tokenizer=self.tokenizer)
+        def refresh_host_targets(messages: list[Message]) -> None:
+            if not any(is_host_excluded(m) for m in messages):
+                return
+            history = _without_recall_prompt(messages)
+            if self._reset_value_targets is not None:
+                self._reset_value_targets()
+            if not reforced_this_call and not self._feedback:
+                budget = ordinary_budget()
+                record = find_record_index(history)
+                if budget is not None and included_token_count(history) >= budget:
+                    due = bool(self._pending_relief(history, record, budget))
+                else:
+                    due = self._trigger_due(history, record, max_input_tokens=budget)
+                if not due:
+                    raise _RecallNoLongerDue
+            if self._capture_value_targets is not None:
+                self._capture_value_targets(history)
+
+        def ordinary_budget() -> int | None:
             forced_options = context.options
             try:
                 context.options = original_options
-                budget = request_budget()
+                return request_budget() if request_budget is not None else None
             except CompactionBudgetExceeded:
                 raise _RecallPromptFull from None
             finally:
                 context.options = forced_options
+
+        def check_record_budget(additions: list[Message]) -> int:
+            """Raise when the record would not fit; return the over-budget credit it applied."""
+            if outgoing is None or request_budget is None:
+                return 0
+            history = _without_recall_prompt(outgoing)
+            projected = history + additions
+            annotate_token_counts(projected, tokenizer=self.tokenizer)
+            budget = ordinary_budget()
+            if budget is None:
+                return 0
             # Over the budget, credit what the record lets the strategy drop: the ask was made
             # for exactly that (see ``pending_record_share``). Under it, nothing changes.
             relief = 0
@@ -4804,6 +4838,13 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             if forced_this_call:
                 self._requeue_forced(reforced=reforced_this_call)
             raise
+        except _RecallNoLongerDue:
+            self._forced -= 1
+            forced_this_call = False
+            if self.disarm is not None:
+                self.disarm()
+            restore_request()
+            await resend()
         except (_RecallTruncated, _RecallTooLarge) as exc:
             truncated_this_call = True
             self._force_next = True

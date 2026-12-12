@@ -1125,6 +1125,11 @@ class _RecordMergeWork:
         if self._history is None or self.strategy is None:
             # No worker can start, so the foreground keeps its merges.
             return
+        if self.strategy._host_strategies:  # pyright: ignore[reportPrivateUsage]
+            # The next host pass can exclude any group once this call has a result.
+            self._history = None
+            self.defer_merges = False
+            return
         self.defer_merges = True
         if self._task is not None:
             self._history = None
@@ -4369,11 +4374,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         trigger_tokens = int(self._budget * self.tool_results.trigger_fraction)
         across_reasoning = entry_tokens > self._budget and self.overflow_policy == "shed"
         superseded = False
-        original_groups: dict[int, str] = {}
+        original_groups: dict[int, str | None] = {}
         if steady is None or self._superseded is not None:
             with self._stage(PassStage.SUPERSEDED):
                 if self._host_strategies and self._superseded is not None:
-                    original_groups = await off_loop(host_source_keys, messages)
+                    original_groups = await off_loop(host_source_keys, messages, self._pass_handed)
                 superseded, entry_tokens = await off_loop(
                     self._supersede, messages, entry_tokens, trigger_tokens
                 )
@@ -4382,7 +4387,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 steady = None
         host_changed = False
         if self._host_strategies:
-            with self._stage(PassStage.HOST):
+            with (
+                self._stage(PassStage.HOST),
+                _yielding_when(
+                    over_budget=entry_tokens > self._budget, policy=self.overflow_policy
+                ),
+            ):
                 decisions, groups = await host_exclusions(
                     messages, self._host_strategies, self._host_decisions, original_groups
                 )
