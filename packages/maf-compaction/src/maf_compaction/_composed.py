@@ -80,6 +80,7 @@ from ._carryover import CarriedView, Handed, Resumed
 from ._carryover import logger as _carryover_logger
 from ._earlier_layout import EarlierLayout
 from ._handed_form import handed_form
+from ._host_exclusions import HostDecisions, host_exclusions, host_source_keys, replay_exclusions
 from ._judge_policy import RecordRoleIdentity, RecordRolePolicy
 from ._media import MediaTokenEstimator, annotate_token_counts, structural_counter
 from ._merge_coverage import LossyMerge, MergeCoverage
@@ -96,6 +97,7 @@ from ._preserve import (
     PRESERVE_REASON_KEY,
     STANDS_IN_KEY,
     SupersedeKey,
+    is_host_excluded,
     is_preserved,
     pending_result_messages,
     set_preserved,
@@ -242,7 +244,7 @@ from ._usersummary import (
 from ._view_digest import canonical_json, json_digest, layout_text_digest, streamed_layout_digest
 
 if TYPE_CHECKING:
-    from agent_framework import ChatResponse, TokenizerProtocol
+    from agent_framework import ChatResponse, CompactionStrategy, TokenizerProtocol
 
 __all__ = [
     "CompactionBudgetExceeded",
@@ -271,6 +273,7 @@ class ListEdit(StrEnum):
     PREPARE = "prepare"
     REPLAY = "replay"
     SUPERSEDED = "superseded"
+    HOST = "host"
     RECORDS = "records"
     #: An earlier pass's user-turn summary was put back.
     USER_SUMMARIES = "user_summaries"
@@ -1990,6 +1993,7 @@ class ChainDecisions:
     #: puts them back before reasoning generated on the shortened prefix.
     resource_edits: tuple[tuple[str, str], ...] = ()
     refetchable_edits: tuple[str, ...] = ()
+    host: HostDecisions = HostDecisions()
 
     def to_dict(self) -> dict[str, Any]:
         """Return the wait and record decisions as independent JSON-safe values."""
@@ -2006,6 +2010,8 @@ class ChainDecisions:
             data[_RESOURCES_LATCHED_KEY] = True
         if self.refetchable_edits:
             data[REFETCHABLE_EDITS_KEY] = list(self.refetchable_edits)
+        if self.host.keys:
+            data["host_exclusions"] = self.host.to_dict()
         if self.resource_edits:
             data[RESOURCE_EDITS_KEY] = [list(edit) for edit in self.resource_edits]
         return data
@@ -2034,6 +2040,9 @@ class ChainDecisions:
                 (str(key), str(by)) for key, by in cast(list[Any], data.get(RESOURCE_EDITS_KEY, []))
             ),
             tuple(data.get(REFETCHABLE_EDITS_KEY, ())),
+            HostDecisions.from_dict(data["host_exclusions"])
+            if "host_exclusions" in data
+            else HostDecisions(),
         )
 
 
@@ -2167,6 +2176,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         resource_succeeded: That stage's ``succeeded`` hook for argument-based specs.
         resources_read: That stage's result hook for the resource slices a result carries.
         resources_changed: That stage's result hook for the resources a call actually changed.
+        host_strategies: Ordered, host-versioned exclusion strategies to run after resource edits
+            and before judging records. Each may exclude complete groups.
         resource_max_reread_ratio: That stage's ``max_reread_ratio``: under the sending
             budget, a new resource edit that would leave more characters after it than this
             many per character reclaimed is held, since a provider's prompt cache reads
@@ -2227,6 +2238,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         resources_read: ResourceResultKeys | None = None,
         resources_changed: ResourceResultKeys | None = None,
         resource_max_reread_ratio: float | None = None,
+        host_strategies: Mapping[str, CompactionStrategy] | None = None,
     ) -> None:
         """Validate the pair and store it."""
         if tool_results.max_input_tokens != user_turns.max_input_tokens:
@@ -2482,6 +2494,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._calls_resumed = 0
         # Every phase of the pass in hand has run, and only the budget verdict is left.
         self._settled = False
+        self._host_strategies = dict(host_strategies or {})
+        if any(not key.strip() for key in self._host_strategies):
+            raise ValueError("Host strategy keys must be nonempty.")
+        self._host_decisions = HostDecisions()
+        self._host_groups = 0
         # Private, so the configuration fingerprint reads it only through its own settings.
         self._superseded = (
             SupersededResourceCompactionStrategy(
@@ -2613,6 +2630,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             events += "; resource edits: results={} arguments={}".format(*resource_edits)
         if refetchable:
             events += f"; refetchable={refetchable}"
+        if mode is not None and self._host_groups:
+            events += f"; host edits: groups={self._host_groups}"
         if mode is None:
             logger.info("%s: merge events: %s.", prefix, events)
         else:
@@ -3006,6 +3025,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             quiet_through=self._quiet_through,
             declined_behind=self._declined_behind,
             records=self.tool_results.decision_state(),
+            host=self._host_decisions,
             resources_latched=self._resources_latched,
             refetchable_edits=tuple(sorted(self._refetchable_edits)),
             resource_edits=()
@@ -3024,6 +3044,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._put_decisions(decisions)
 
     def _put_decisions(self, decisions: ChainDecisions) -> None:
+        self._host_decisions = (
+            decisions.host
+            if decisions.host.keys == tuple(self._host_strategies)
+            else HostDecisions()
+        )
         self._wait_since = decisions.wait_since
         self._anchor = decisions.anchor
         self._quiet_through = decisions.quiet_through
@@ -3806,6 +3831,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             composed = settings(self)
             if self._refetch_notices:
                 composed["refetchable_tools"] = self._refetch_notices
+            if self._host_strategies:
+                composed["host_strategies"] = list(self._host_strategies)
             if self.record_write_seconds == _DEFAULT_RECORD_WRITE_SECONDS:
                 del composed["record_write_seconds"]
             if self.worker_record_write_seconds == _DEFAULT_WORKER_RECORD_WRITE_SECONDS:
@@ -3992,6 +4019,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._pass_continued = False
         self._pass_resumed_saved = False
         refetchable = self.refetchable_results_shortened
+        self._host_groups = 0
         results, arguments = self.resource_results_shortened, self.resource_arguments_shortened
         seconds = self._pass_seconds = PassSeconds()
         try:
@@ -4378,6 +4406,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         return changed
 
     @property
+    def requires_client_managed_history(self) -> bool:
+        """Whether a host strategy requires local ownership of the conversation."""
+        return any(
+            getattr(stage, "requires_client_managed_history", False) is True
+            for stage in self._host_strategies.values()
+        )
+
+    @property
     def supersede_key(self) -> SupersedeKey | None:
         """The ``supersede_key`` this strategy was built with."""
         return self._supersede_key
@@ -4385,7 +4421,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     def _prepare_pass(self, messages: list[Message]) -> bool:
         changed = normalize_compaction_artifacts(messages)
         self._annotate_messages(messages)
-        return changed
+        return replay_exclusions(messages, self._host_decisions) or changed
 
     async def _compact_annotated(
         self,
@@ -4443,14 +4479,29 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 )
         across_reasoning = entry_tokens > self._budget and self.overflow_policy == "shed"
         superseded = False
+        original_groups: dict[int, str] = {}
         if steady is None or self._superseded is not None:
             with self._stage(PassStage.SUPERSEDED):
+                if self._host_strategies and self._superseded is not None:
+                    original_groups = await off_loop(host_source_keys, messages)
                 superseded, entry_tokens = await off_loop(
                     self._supersede, messages, entry_tokens, trigger_tokens
                 )
             if superseded:
                 # A new change can retire a read anywhere in the measured prefix.
                 steady = None
+        host_changed = False
+        if self._host_strategies:
+            with self._stage(PassStage.HOST):
+                decisions, groups = await host_exclusions(
+                    messages, self._host_strategies, self._host_decisions, original_groups
+                )
+                host_changed = decisions != self._host_decisions or groups > 0
+                self._host_decisions = decisions
+                self._host_groups += groups
+                if groups:
+                    steady = None
+                    entry_tokens = included_token_count(messages)
         if steady is None:
             with self._stage(PassStage.RECORDS):
                 changed = await self.tool_results.compact_against(
@@ -4497,6 +4548,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             )
         if replayed and self._decisions_kept == decisions_kept:
             self._decisions_kept += 1
+        later_edits = host_changed or changed or replay.changed or compacted or chained
         self._settled = True
         try:
             with self._stage(PassStage.BUDGET):
@@ -4506,7 +4558,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     else await off_loop(
                         self._fit_resource_notices,
                         messages,
-                        later_edits=changed or replay.changed or compacted or chained,
+                        later_edits=later_edits,
                         across_reasoning=across_reasoning,
                         enforce=not (self._stored_pass and self._stored_chain_handed),
                     )
@@ -4528,6 +4580,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         made = {
             ListEdit.REPLAY: replayed,
             ListEdit.SUPERSEDED: superseded,
+            ListEdit.HOST: host_changed,
             ListEdit.RECORDS: changed,
             ListEdit.USER_SUMMARIES: replay.changed,
             ListEdit.USER_TURNS: compacted,
@@ -4536,14 +4589,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         }
         self._list_edits = tuple(edit for edit in ListEdit if made.get(edit))
         return (
-            replayed
-            or refetched
-            or superseded
-            or replay.changed
-            or changed
-            or compacted
-            or chained
-            or fitted,
+            replayed or refetched or superseded or later_edits or fitted,
             shed_sources,
             entry_tokens,
         )
@@ -5015,11 +5061,15 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # accepted, is another occurrence, and gets no record.
         insertions = sorted(
             (
-                (int(groups[record.anchor]["end_index"]) + 1, record)
+                (int(group["end_index"]) + 1, record)
                 for record in missing
-                if record.anchor in groups
+                if (group := groups.get(record.anchor)) is not None
+                and not any(
+                    is_host_excluded(m)
+                    for m in messages[group["start_index"] : group["end_index"] + 1]
+                )
                 and self.tool_results.quotes_group(
-                    messages, groups[record.anchor], record.text, shared=record.shared
+                    messages, group, record.text, shared=record.shared
                 )
             ),
             key=lambda found: found[0],
@@ -5686,6 +5736,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if (
             self._pass_handed is None
             or not self._record_order
+            or self._host_strategies
             or self._supersede_key is not None
             or self._background is not None
             or self._written_records

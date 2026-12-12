@@ -60,7 +60,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final
 
 from agent_framework import Message
-from agent_framework._compaction import EXCLUDED_KEY
+from agent_framework._compaction import EXCLUDE_REASON_KEY, EXCLUDED_KEY
 
 from ._occurrences import ContentPosition, function_result_candidates
 
@@ -118,6 +118,8 @@ PRESERVED_KEY: Final[str] = "_preserved"
 #: claimed it. Mirrors ``EXCLUDE_REASON_KEY``.
 PRESERVE_REASON_KEY: Final[str] = "_preserve_reason"
 
+HOST_EXCLUSION: Final[str] = "maf_host_exclusion"
+
 #: On a written record that losslessly replaced one model-made record: that record's identity.
 #: Stored with the message, like the written-record mark, so the record keeps its identity, and
 #: positional rules count the excluded original in its place rather than both.
@@ -149,6 +151,12 @@ def set_preserved(message: Message, *, preserved: bool, reason: str | None = Non
     if reason is not None:
         message.additional_properties[PRESERVE_REASON_KEY] = reason
     return changed
+
+
+def is_host_excluded(message: Message) -> bool:
+    return bool(message.additional_properties.get(EXCLUDED_KEY)) and (
+        message.additional_properties.get(EXCLUDE_REASON_KEY) == HOST_EXCLUSION
+    )
 
 
 def is_preserved(message: Message) -> bool:
