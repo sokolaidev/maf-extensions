@@ -41,7 +41,9 @@ _TURN = "Compaction persisted view turn:"
 _SECONDS = re.compile(r"total=\d+\.\d( [a-z_]+=\d+\.\d)*")
 _STAGES = [stage.value for stage in PassStage]
 #: What a per-call pass goes through when it starts from the handed list and changes it.
-_FULL_PASS = [stage.value for stage in PassStage if stage is not PassStage.DECISIONS]
+_FULL_PASS = [
+    stage.value for stage in PassStage if stage not in (PassStage.DECISIONS, PassStage.HOST)
+]
 
 
 class _Clock:

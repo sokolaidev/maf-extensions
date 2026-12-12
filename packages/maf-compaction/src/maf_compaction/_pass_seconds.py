@@ -30,6 +30,7 @@ class PassStage(StrEnum):
     REPLAY = "replay"
     #: The superseded-resource stage.
     SUPERSEDED = "superseded"
+    HOST = "host"
     #: The record phase.
     RECORDS = "records"
     #: The user-turn phase, and measuring what the record phase left for it.

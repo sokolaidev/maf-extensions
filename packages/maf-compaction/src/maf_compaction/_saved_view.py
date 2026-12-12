@@ -21,8 +21,8 @@ from agent_framework._compaction import (
     group_messages,
 )
 
-from ._anchored import EXCLUDE_REASON, _is_marker  # pyright: ignore[reportPrivateUsage]
-from ._artifacts import ECHO_EXCLUDE_REASON, is_compaction_echo
+from ._anchored import EXCLUDE_REASON
+from ._artifacts import ECHO_EXCLUDE_REASON, is_compaction_echo, is_generated_message
 from ._carryover import (
     SUPERSEDED_ARGUMENTS_KEY,
     SUPERSEDED_RESULTS_KEY,
@@ -35,7 +35,13 @@ from ._carryover import (
     apply_view,
 )
 from ._handed_form import handed_contents_digest
-from ._preserve import PRESERVE_REASON_KEY, PRESERVED_KEY, is_preserved
+from ._preserve import (
+    HOST_CLAIM_KEY,
+    HOST_EXCLUSION,
+    PRESERVE_REASON_KEY,
+    PRESERVED_KEY,
+    is_preserved,
+)
 from ._record_replay import RECORD_ANCHOR_EXCLUDE_REASON, with_whole_edits
 from ._shed import durable_message_id
 from ._toolsummary import (
@@ -44,20 +50,19 @@ from ._toolsummary import (
     PRESERVE_REASON_UNCOVERED,
     PRESERVE_REASON_UNRECORDED,
     REFETCHABLE_HOLD,
-    _is_written_record,  # pyright: ignore[reportPrivateUsage]
 )
 from ._usersummary import EXCLUDE_REASON as USER_EXCLUDE_REASON
 from ._usersummary import (
     FOLD_EXCLUDE_REASON,
-    _is_summary,  # pyright: ignore[reportPrivateUsage]
 )
 from ._usersummary import PRESERVE_REASON as USER_PRESERVE_REASON
 from ._view_digest import canonical_json, content_digest, json_digest
 
-_EXCLUSIONS = (EXCLUDED_KEY, EXCLUDE_REASON_KEY)
+_EXCLUSIONS = (EXCLUDED_KEY, EXCLUDE_REASON_KEY, HOST_CLAIM_KEY)
 _VERSION = 6
 _LINKS = (SUMMARIZED_BY_SUMMARY_ID_KEY, SUMMARY_OF_GROUP_IDS_KEY, SUMMARY_OF_MESSAGE_IDS_KEY)
 _OWN_EXCLUSIONS = {
+    HOST_EXCLUSION,
     ECHO_EXCLUDE_REASON,
     EXCLUDE_REASON,
     CONSOLIDATE_EXCLUDE_REASON,
@@ -87,6 +92,7 @@ def _state(state: tuple[Any, ...]) -> str:
     props = dict(properties)
     # The stage that shortens a superseded result marks its message after the pass was handed
     # it, and a host that stores the list hands the mark back, or drops it.
+    props.pop(HOST_CLAIM_KEY, None)
     props.pop(SUPERSEDED_RESULTS_KEY, None)
     props.pop(SUPERSEDED_ARGUMENTS_KEY, None)
     # A fresh pass derives its own holds. Host holds and exclusions remain part of identity.
@@ -134,12 +140,12 @@ def _unlinked(links: Any) -> Any:
     return tuple(pair for pair in links if pair[0] not in _LINKS)
 
 
-def _generated(message: Message) -> bool:
-    return _is_written_record(message) or _is_marker(message) or _is_summary(message)
-
-
 def _insertable(message: Message) -> bool:
-    return len(message.contents) == 1 and message.contents[0].type == "text" and _generated(message)
+    return (
+        len(message.contents) == 1
+        and message.contents[0].type == "text"
+        and is_generated_message(message)
+    )
 
 
 def save_view(carried: CarriedView, decisions: dict[str, Any]) -> dict[str, Any] | None:
@@ -203,7 +209,7 @@ def _layout_data(
                     or known_links[0]
                     or member.additional_properties.get(EXCLUDED_KEY)
                     or member.additional_properties.get(PRESERVED_KEY)
-                    or _generated(member)
+                    or is_generated_message(member)
                 ):
                     required = max(required, i + 1)
             flags = {_flags(dict(state[3])) for state in accepted}
@@ -438,7 +444,7 @@ def _match(
         # Between sources it stands where a stored copy would, and is read as one.
         elif unmatched[digest] and not (position >= len(sources) and is_compaction_echo(message)):
             slot, behind = None, False
-            if _generated(message):
+            if is_generated_message(message):
                 # An id-less copy is numbered here, and fits an id-less note too.
                 ids = [numbered[index].message_id]
                 if not message.message_id:
@@ -502,7 +508,7 @@ def _match(
     for at in range(consumed, len(messages)):
         form = current.form(at)
         # After every source, an echo is new history here too.
-        if _generated(messages[at]) or (
+        if is_generated_message(messages[at]) or (
             form is not None
             and unmatched[form]
             and not (complete and is_compaction_echo(messages[at]))
