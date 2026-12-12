@@ -3284,7 +3284,12 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             self._value_capture_due is not None and self._value_capture_due(messages, budget)
         )
 
-    def _apply_host_targets(self, messages: list[Message]) -> bool:
+    async def _apply_host_targets(self, messages: list[Message]) -> bool:
+        await off_loop(self._retire_host_targets, messages)
+        refresh = _HOST_RECALL_PROMPT.get()
+        return refresh(messages) if refresh is not None else False
+
+    def _retire_host_targets(self, messages: list[Message]) -> None:
         hidden: set[str] = set()
         visible: set[str] = set()
         for group in group_messages(messages):
@@ -3297,7 +3302,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                     visible.add(key)
         hidden -= visible
         if not hidden:
-            return False
+            return
         for key in hidden.intersection(self._value_sources):
             self._value_sources.pop(key)
             self._value_target_groups = max(0, self._value_target_groups - 1)
@@ -3306,8 +3311,6 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         self._uncovered.difference_update(hidden)
         if self._reforce is not None:
             self._reforce.targets -= hidden
-        refresh = _HOST_RECALL_PROMPT.get()
-        return refresh(messages) if refresh is not None else False
 
     def _reset_value_targets(self) -> None:
         self._value_sources.clear()
@@ -4642,10 +4645,8 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         answering_record: tuple[str, int] | None = None
         kept_sent = False
 
-        withdrawn = False
-
         def refresh_feedback(messages: list[Message]) -> bool:
-            nonlocal withdrawn, sent_ask
+            nonlocal sent_ask
             if not (asking and reforced_this_call and self.reforce_feedback is not None):
                 return False
             if self._feedback and not (
@@ -4655,7 +4656,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
                 return False
             feedback = self.reforce_feedback(messages)
             if not feedback:
-                withdrawn = True
+                raise _RecallNoLongerDue
             if feedback == self._feedback:
                 return False
             self._feedback = feedback
@@ -4671,7 +4672,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
 
         async def compact(messages: list[Message]) -> bool:
             nonlocal kept_sent
-            token = _HOST_RECALL_PROMPT.set(refresh_feedback if asking else None)
+            token = _HOST_RECALL_PROMPT.set(refresh_host_targets if asking else None)
             try:
                 changed = await compact_pass(messages)
             finally:
@@ -4707,7 +4708,6 @@ class ToolResultRecallMiddleware(ChatMiddleware):
                 # groups a record would release: the ask goes out over the budget, since the
                 # record is what brings the prompt back (``pending_record_share``).
                 unsent = True
-                refresh_host_targets(messages)
                 relief = check_record_budget([])
                 unsent = False
                 if relief:
@@ -4717,7 +4717,6 @@ class ToolResultRecallMiddleware(ChatMiddleware):
                 # The ask was due before this pass; a prompt it leaves full fits no record, so
                 # the request is not sent at all.
                 unsent = True
-                refresh_host_targets(messages)
                 check_record_budget([])
                 unsent = False
             return changed
@@ -4733,12 +4732,13 @@ class ToolResultRecallMiddleware(ChatMiddleware):
 
                 request_budget = sending_budget
 
-        def refresh_host_targets(messages: list[Message]) -> None:
+        def refresh_host_targets(messages: list[Message]) -> bool:
+            nonlocal unsent
             if not any(is_host_excluded(m) for m in messages):
-                return
+                return False
+            unsent = True
+            changed = refresh_feedback(messages)
             history = _without_recall_prompt(messages)
-            if withdrawn:
-                raise _RecallNoLongerDue
             if not reforced_this_call and not self._feedback:
                 budget = ordinary_budget()
                 record = find_record_index(history)
@@ -4750,6 +4750,8 @@ class ToolResultRecallMiddleware(ChatMiddleware):
                     raise _RecallNoLongerDue
             if self._capture_value_targets is not None:
                 self._capture_value_targets(history)
+            unsent = False
+            return changed
 
         def ordinary_budget() -> int | None:
             forced_options = context.options
