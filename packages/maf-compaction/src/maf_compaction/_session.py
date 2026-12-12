@@ -35,7 +35,11 @@ from agent_framework import (
 )
 from agent_framework._sessions import _CURRENT_RUN_IDENTITY  # pyright: ignore[reportPrivateUsage]
 
-from ._carryover import LayoutGap, _is_transient  # pyright: ignore[reportPrivateUsage]
+from ._carryover import (
+    CarryDecline,
+    LayoutGap,
+    _is_transient,  # pyright: ignore[reportPrivateUsage]
+)
 from ._carryover import logger as _carryover_logger
 from ._composed import (
     PASS_MODE_PERSISTED,
@@ -587,6 +591,8 @@ class SessionCompactionRegistry:
             turn = self._handed[session_id] = _TurnSources(count)
         elif turn.carried and not strategy.pass_continued_view:
             # After a rebuild, even an earlier pass's inserts can count as sources.
+            if turn.mapped:
+                turn.declined = strategy.carry_decline
             turn.mapped = False
         turn.run_identity = _CURRENT_RUN_IDENTITY.get()
         turn.carried = strategy.carries_view
@@ -604,7 +610,7 @@ class SessionCompactionRegistry:
         strategy: ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     ) -> None:
         """Keep the last mapped view until the turn moves the decisions it is bound to."""
-        self.note_view_skip(session_id, ViewWriteSkip.TURN_UNMAPPED)
+        self.note_view_skip(session_id, ViewWriteSkip.TURN_UNMAPPED, turn.declined)
         etag = turn.current_etag
         state = self._views.get(session_id)
         if etag is None or self.view_store is None or state is None:
@@ -725,13 +731,17 @@ class SessionCompactionRegistry:
         return self._view_turns.setdefault(session_id, _ViewTurn())
 
     def note_view_skip(
-        self, session_id: str, reason: ViewWriteSkip, gap: LayoutGap | None = None
+        self,
+        session_id: str,
+        reason: ViewWriteSkip,
+        because: LayoutGap | CarryDecline | None = None,
     ) -> None:
         """Count and log at DEBUG a pass that left the stored view as it was (#3094).
 
-        ``gap`` says why the layout cannot be represented, when that is the reason.
+        ``because`` says why the layout cannot be represented, or why the carried view that
+        left the turn unmapped was declined, when that is the reason.
         """
-        why = reason.value if gap is None else f"{reason.value} because {gap.value}"
+        why = reason.value if because is None else f"{reason.value} because {because.value}"
         self._view_turn(session_id).skipped[why] += 1
         _carryover_logger.debug("Compaction persisted view not written: %s.", why)
 
@@ -1086,6 +1096,8 @@ class _TurnSources:
     carried: bool = False
     #: False once a pass rebuilt after the turn's carried view was lost or declined.
     mapped: bool = True
+    #: Why the carried view was declined when the turn stopped being mapped; None when lost.
+    declined: CarryDecline | None = None
     #: Current part restored or written while mapped. A later store read cannot replace it.
     current_etag: str | None = None
 

@@ -28,7 +28,7 @@ from maf_compaction import (
     _handed_form,
     handed_form,
 )
-from maf_compaction._carryover import LayoutGap
+from maf_compaction._carryover import CarryDecline, LayoutGap
 from maf_compaction._composed import ViewWriteSkip
 from maf_compaction._handed_form import handed_digest
 from maf_compaction._view_digest import content_digest
@@ -253,8 +253,16 @@ async def test_only_append_only_history_can_resume_the_covered_tail(
     expected = await _pass(_registry(budget, []), copy.deepcopy(session), copy.deepcopy(raw))
     with caplog.at_level(logging.INFO, logger=_LOGGER):
         sent = await _pass(reader, session, copy.deepcopy(raw))
+    declined = {
+        "edit": f"{CarryDecline.DEPARTS.value} (stored message 65 of 66)",
+        "delete": f"{CarryDecline.SHORT.value} (65 of 66 handed)",
+        "relabel": f"{CarryDecline.STORED_CHANGED.value} (stored message 65 of 66)",
+    }.get(change)
     assert _outcome(caplog) == (
-        "incremental" if change == "append" else "rebuild reason=history_mismatch"
+        "incremental"
+        if declined is None
+        else "rebuild reason=history_mismatch"
+        + (f"; carried view declined: {declined}" if warm else "")
     )
     assert sent == expected
 
@@ -1889,6 +1897,28 @@ async def test_the_turn_line_says_why_a_layout_cannot_be_represented(
     assert (
         f"skipped=1 ({ViewWriteSkip.UNREPRESENTABLE.value} because "
         f"{LayoutGap.KEPT_SOURCE_EDITED.value}: 1)"
+    ) in line, line
+
+
+async def test_the_turn_line_says_why_the_carried_view_that_unmapped_it_was_declined(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    transcript = _transcript(14, 10, 6)
+    registry = _registry(_budget(transcript, 0.6), [], view_store=InMemoryViewStore())
+    session = AgentSession(session_id="declined")
+    in_run = copy.deepcopy(transcript)
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _run_pass(registry, session, in_run)
+        # Read back from storage: no message is one the carried view kept.
+        reloaded = copy.deepcopy(in_run)
+        for extra in range(2):
+            reloaded.extend(_call_pair(f"calls_{extra}", "{}", f"af-call-{extra}", size=20_000))
+            await _run_pass(registry, session, reloaded)
+        await registry._end_turn("declined")
+
+    (line,) = _turn_lines(caplog)
+    assert (
+        f"skipped=2 ({ViewWriteSkip.TURN_UNMAPPED.value} because {CarryDecline.DEPARTS.value}: 2)"
     ) in line, line
 
 

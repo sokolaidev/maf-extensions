@@ -16,7 +16,7 @@ from test_persisted_view_passes import _run_pass
 from test_record_budget import _strategy, _Summarizer
 
 from maf_compaction import InMemoryViewStore, _composed
-from maf_compaction._carryover import CarriedView, Handed, LayoutGap
+from maf_compaction._carryover import CarriedView, CarryDecline, Handed, LayoutGap
 from maf_compaction._composed import ViewWriteSkip
 from maf_compaction._toolsummary import build_record_message
 
@@ -116,6 +116,9 @@ def test_a_declined_resume_keeps_the_gap_the_kept_view_already_had(change: str) 
 
     assert carried.resume(later, current) is None
     assert current.unportable is LayoutGap.SHARED_EDIT
+    assert current.declined is (
+        CarryDecline.KEPT_VIEW_CHANGED if change == "flag" else CarryDecline.KEPT_SOURCE_EDITED
+    )
 
 
 @pytest.mark.parametrize(
