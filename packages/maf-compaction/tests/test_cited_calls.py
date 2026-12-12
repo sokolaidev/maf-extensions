@@ -18,7 +18,11 @@ from test_summarizer_records import _stopped
 
 from maf_compaction._preserve import set_preserved
 from maf_compaction._toolsummary import (
+    CALL_ARGUMENTS_CHARS,
+    RECORD_MARKER,
     ToolResultAnchoredSummarizationCompactionStrategy,
+    _argument_phrases,
+    _record_texts,
     build_record_message,
     find_record_index,
 )
@@ -28,9 +32,15 @@ _PROSE = "The service scales on demand and bills for what runs. "
 
 
 def _search(
-    index: int, query: str | None, *, result: str = _PROSE * 8, tool: str = _TOOL
+    index: int,
+    query: str | None,
+    *,
+    result: str = _PROSE * 8,
+    tool: str = _TOOL,
+    **more: str,
 ) -> list[Message]:
     arguments: dict[str, Any] = {"top": 5} if query is None else {"query": query, "top": 5}
+    arguments.update(more)
     return [
         Message(
             role="assistant",
@@ -235,3 +245,68 @@ def test_an_account_of_a_call_held_elsewhere_is_not_one_of_a_candidate() -> None
         set_preserved(message, preserved=True, reason="test")
 
     assert _covered(messages, _cite("scale rules examples")) == []
+
+
+def test_a_call_with_two_arguments_is_not_passed_over_for_one_its_query_contains() -> None:
+    messages = _history(
+        _search(0, "scale rules"),
+        _search(1, "scale rules examples", filter="storage mounts"),
+    )
+    text = f"{_TOOL} for 'scale rules examples' with filter 'storage mounts' returned an overview."
+
+    assert _covered(messages, text) == ["c1"]
+
+
+def test_an_account_quoting_two_calls_cites_neither() -> None:
+    messages = _history(_search(0, "scale rules"), _search(1, "storage mounts"))
+
+    assert _covered(messages, f"{_TOOL} for 'scale rules' and 'storage mounts' did.") == []
+
+
+def test_records_returned_together_are_read_one_by_one() -> None:
+    first = f"{RECORD_MARKER} {_TOOL} returned an overview."
+    second = f"{RECORD_MARKER} The storage section says scale rules apply per revision."
+    batched = Message(
+        role="tool",
+        contents=[
+            Content.from_function_result(call_id="recall0", result=first),
+            Content.from_function_result(call_id="recall1", result=second),
+        ],
+    )
+
+    assert _record_texts(batched, None) == [first, second]
+
+
+def test_a_record_placed_before_a_longer_query_does_not_cover_the_shorter() -> None:
+    messages = _history(
+        _search(0, "scale rules"),
+        _search(1, "storage mounts"),
+        _search(2, "health probes"),
+        _search(3, "scale rules examples", result="Limit ACA-104857 applies. " + _PROSE * 8),
+    )
+    text = _cite("health probes") + " " + _cite("scale rules examples")
+    assert _covered(messages, text) == ["c2"]
+
+    messages.insert(8, build_record_message(text))
+    annotate_message_groups(messages)
+    anchor = find_record_index(messages)
+    assert anchor == 8
+    _half(messages)._drop_before(messages, anchor)
+
+    dropped = {
+        message.message_id
+        for message in messages
+        if message.additional_properties.get(EXCLUDED_KEY, False)
+    }
+    assert dropped == {"c2", "r2"}
+
+
+def test_a_call_made_again_behind_the_record_does_not_uncover_the_one_in_front() -> None:
+    messages = _history(_search(0, "scale rules"), _search(1, "scale rules"))
+
+    assert _covered(messages, _cite("scale rules"), slice(0, 1)) == ["c0"]
+
+
+def test_arguments_longer_than_a_record_request_shows_are_not_a_citation() -> None:
+    assert _argument_phrases({"query": "scale rules"}) == (("scale", "rules"),)
+    assert _argument_phrases({"path": "notes.md", "content": "word " * CALL_ARGUMENTS_CHARS}) == ()

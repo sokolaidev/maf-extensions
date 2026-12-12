@@ -663,12 +663,12 @@ def record_text(message: Message, *, history: Sequence[Message] | None = None) -
     return _record_text(message, _recall_results(history) if history is not None else None)
 
 
-def _record_text(message: Message, recall_results: dict[int, str] | None) -> str:
-    """Extract record text, optionally restricting it to matched local results."""
+def _record_texts(message: Message, recall_results: dict[int, str] | None) -> list[str]:
+    """Extract each record ``message`` holds, optionally restricted to matched local results."""
     if message.additional_properties.get(EXCLUDED_KEY, False):
-        return ""
+        return []
     if _is_written_record(message):
-        return message.text
+        return [message.text] if message.text else []
     parts: list[str] = []
     for content in message.contents:
         if content.type != "function_result":
@@ -678,7 +678,12 @@ def _record_text(message: Message, recall_results: dict[int, str] | None) -> str
         result = content.result if isinstance(content.result, str) else str(content.result)
         if RECORD_MARKER in result:
             parts.append(result)
-    return "\n".join(parts)
+    return parts
+
+
+def _record_text(message: Message, recall_results: dict[int, str] | None) -> str:
+    """Extract record text, optionally restricting it to matched local results."""
+    return "\n".join(_record_texts(message, recall_results))
 
 
 def _called_function_names(messages: Sequence[Message], group: dict[str, Any]) -> set[str]:
@@ -949,6 +954,9 @@ def _distinctive_tokens(text: str) -> set[str]:
 
 type _RecordCandidate = tuple[dict[str, Any], set[str], frozenset[str]]
 
+#: How much of a call's arguments a summarizer's record request shows, in characters.
+CALL_ARGUMENTS_CHARS: Final[int] = 400
+
 #: One call as a record can cite it: its tool's name and each string among its arguments.
 type _CallCitation = tuple[str, tuple[tuple[str, ...], ...]]
 
@@ -957,14 +965,17 @@ def _argument_phrases(arguments: Any) -> tuple[tuple[str, ...], ...]:
     """Return each string among a call's arguments as the tokens a record quotes it in.
 
     Strings only: a count or a flag is a token any record holds. Empty when the arguments
-    cannot be read, as after a pass shortened them.
+    cannot be read, as after a pass shortened them, and when their strings run past
+    :data:`CALL_ARGUMENTS_CHARS`: a record request does not show that much of them, and a
+    file's contents are not a phrase a record quotes.
     """
     if isinstance(arguments, str):
         try:
             arguments = json.loads(arguments)
         except ValueError:
             return ()
-    phrases: set[tuple[str, ...]] = set()
+    strings: list[str] = []
+    room = CALL_ARGUMENTS_CHARS
     pending: list[Any] = [arguments] if isinstance(arguments, Mapping) else []
     while pending:
         value = pending.pop()
@@ -972,9 +983,12 @@ def _argument_phrases(arguments: Any) -> tuple[tuple[str, ...], ...]:
             pending.extend(cast("Mapping[Any, Any]", value).values())
         elif isinstance(value, (list, tuple)):
             pending.extend(cast("Sequence[Any]", value))
-        elif isinstance(value, str) and (phrase := tuple(_tokens(value))):
-            phrases.add(phrase)
-    return tuple(sorted(phrases))
+        elif isinstance(value, str):
+            room -= len(value)
+            if room < 0:
+                return ()
+            strings.append(value)
+    return tuple(sorted({phrase for value in strings if (phrase := tuple(_tokens(value)))}))
 
 
 def _call_citations(messages: Iterable[Message]) -> tuple[_CallCitation, ...]:
@@ -996,38 +1010,45 @@ def _account_call(
 ) -> _CallCitation | None:
     """Return the one call that ``tokens[begin:end]``, a record's account of a tool, is about.
 
-    The call whose argument phrases all stand in the account and have all begun soonest after
-    the tool's name; of calls begun at the same token, the one quoting more. An account is
-    about one call, so a phrase that is part of the cited call's own arguments, or that turns
-    up later in what the tool returned, credits no other call. None when two calls tie.
+    A call is quoted when each of its argument phrases stands in the account somewhere other
+    than inside a longer phrase of another call quoted there: *"scale rules examples"* quotes
+    the call that asked for it and not the one that asked for *"scale rules"*. An account is
+    about one call, so None when it quotes two.
     """
-    best: tuple[int, int] | None = None
-    found: _CallCitation | None = None
+    quoted: dict[_CallCitation, list[list[tuple[int, int]]]] = {}
     for call in calls:
-        reached = 0
+        spans: list[list[tuple[int, int]]] = []
         for phrase in call[1]:
             size = len(phrase)
             places = starts.get(phrase[0], ())
             # Bounded to the account: a common first token recurs across the whole record.
             first = bisect_left(places, begin)
-            at = next(
-                (
-                    places[index]
-                    for index in range(first, bisect_right(places, end - size, first))
-                    if tuple(tokens[places[index] : places[index] + size]) == phrase
-                ),
-                None,
-            )
-            if at is None:
+            found = [
+                (places[index], places[index] + size)
+                for index in range(first, bisect_right(places, end - size, first))
+                if tuple(tokens[places[index] : places[index] + size]) == phrase
+            ]
+            if not found:
                 break
-            reached = max(reached, at)
+            spans.append(found)
         else:
-            rank = (reached, -sum(map(len, call[1])))
-            if best is None or rank < best:
-                best, found = rank, call
-            elif rank == best:
-                found = None
-    return found
+            quoted[call] = spans
+
+    def alone(call: _CallCitation, span: tuple[int, int]) -> bool:
+        return not any(
+            first <= span[0] and span[1] <= last and last - first > span[1] - span[0]
+            for other, spans in quoted.items()
+            if other != call
+            for places in spans
+            for first, last in places
+        )
+
+    cited = [
+        call
+        for call, spans in quoted.items()
+        if all(any(alone(call, span) for span in places) for places in spans)
+    ]
+    return cited[0] if len(cited) == 1 else None
 
 
 DEFAULT_RESULT_TOKEN_CACHE_BYTES: Final = 64 * 1024 * 1024
@@ -3601,7 +3622,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         texts = [
             text
             for message in messages[: anchor + 1]
-            if (text := _record_text(message, recall_results))
+            for text in _record_texts(message, recall_results)
         ]
         record = "\n".join(texts)
         quoted = set(_tokens(record, fold_case=False))
@@ -3627,13 +3648,16 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         (:func:`_account_call`), so a phrase and a name from two accounts, or from two
         records, cite nothing between them.
 
-        Every call in front of the anchor competes for an account and counts as a repeat,
-        a candidate's or not: an account of a call another strategy holds is not an account
-        of a candidate whose query it contains, and calls made twice need an account each.
+        Every call in the conversation competes for an account, a candidate's or not and
+        on either side of the anchor: an account of a call another strategy holds, or of one
+        a record now stands in front of, is not an account of a candidate whose query it
+        contains. Calls made twice in front of the anchor need an account each; one made
+        again behind it does not take away what a record in front already covers.
         """
         if all(values for _, _, values in candidates):
             return set()
         demand = Counter(call for call in _call_citations(messages[:anchor]) if call[1])
+        quotable = {call for call in _call_citations(messages[anchor:]) if call[1]} | set(demand)
         # Every tool the conversation calls opens an account, whether or not a call of it can
         # be cited: what the record says of that tool is not an account of another.
         by_tool: dict[str, list[_CallCitation]] = {
@@ -3642,7 +3666,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             for content in message.contents
             if content.type == "function_call" and content.name
         }
-        for call in demand:
+        for call in quotable:
             by_tool[call[0].lower()].append(call)
         accounts: Counter[_CallCitation] = Counter()
         for tokens in records:

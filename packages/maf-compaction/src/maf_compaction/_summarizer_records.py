@@ -23,6 +23,7 @@ from ._occurrences import function_result_candidates
 from ._record_replay import window_message_key
 from ._summary_input import fits_summary_input
 from ._toolsummary import (
+    CALL_ARGUMENTS_CHARS,
     RECALL_VALUES_DESCRIPTION,
     RECORD_TOOLS_KEY,
     _distinctive_tokens,  # pyright: ignore[reportPrivateUsage]
@@ -51,7 +52,7 @@ _SHARED_FIELD: Final[str] = "shared"
 
 #: Characters of a call's arguments the request shows. The model wrote them, so they only place
 #: the result; what the record must keep is in the result, which is sent whole.
-_CALL_ARGUMENTS_CHARS: Final[int] = 400
+_CALL_ARGUMENTS_CHARS: Final[int] = CALL_ARGUMENTS_CHARS
 
 _CUT: Final[str] = "..."
 
