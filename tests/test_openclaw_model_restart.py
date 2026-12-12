@@ -288,8 +288,9 @@ def test_replay_id_truncation_is_bounded_and_collisions_refuse() -> None:
 
 @pytest.mark.skipif(sys.platform != "linux", reason="POSIX worker restart")
 @pytest.mark.parametrize("profile", ["automatic", "operator", "policy"])
+@pytest.mark.parametrize("capture_fails", [False, True])
 def test_timeout_drains_restart_before_process_teardown(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str, capture_fails: bool
 ) -> None:
     operator_resume = profile == "operator"
     initial_retry_policy = profile == "policy"
@@ -369,17 +370,18 @@ def test_timeout_drains_restart_before_process_teardown(
     monkeypatch.setattr(agent, "model_settings", lambda mode: ("", "", ""))
     monkeypatch.setattr(agent, "program", lambda name: name)
     monkeypatch.setattr(agent, "install", lambda *args: (tmp_path / "python", tmp_path, {}))
-    monkeypatch.setattr(
-        agent,
-        "execute",
-        lambda command, *args, **kwargs: (
-            json.dumps([{"Id": IMAGE}])
-            if "inspect" in command
-            else json.dumps({"host": "fixture-host", "os": "Linux 6.0 (x64)", "node": "v26.8.1"})
-            if "-p" in command
-            else ""
-        ),
-    )
+    def execute(command: list[str], *args: Any, **kwargs: Any) -> str:
+        if "events" in command:
+            order.append("capture")
+            if capture_fails:
+                raise TimeoutError("PRIVATE_SENTINEL")
+        if "inspect" in command:
+            return json.dumps([{"Id": IMAGE}])
+        if "-p" in command:
+            return json.dumps({"host": "fixture-host", "os": "Linux 6.0 (x64)", "node": "v26.8.1"})
+        return ""
+
+    monkeypatch.setattr(agent, "execute", execute)
     monkeypatch.setattr(agent, "request", timeout)
     args = argparse.Namespace(
         mode="model",
@@ -392,7 +394,9 @@ def test_timeout_drains_restart_before_process_teardown(
     )
     try:
         result = agent.run(args)
-        assert order == ["drain", "replacement", "teardown"]
+        assert order == ["drain", "replacement", "teardown", "capture"]
+        assert (root / "docker-events.jsonl").exists() is not capture_fails
+        assert ("event_capture_error_type" in result) is capture_fails
         assert result["error_type"] == "TimeoutError"
         assert not result["passed"]
         assert result["processes_stopped"]
@@ -1170,3 +1174,107 @@ def test_policy_allows_only_the_exact_known_runtime_suffix(mutation: str) -> Non
             assert recovery.policy_diagnostic["unknown_runtime_fields"] == 1
     assert "PRIVATE_SENTINEL" not in json.dumps(recovery.policy_diagnostic)
     assert body == original
+
+
+@pytest.mark.parametrize(
+    "tool,expected",
+    [
+        (None, ("null", "missing", "missing", "missing")),
+        ("PRIVATE_SENTINEL", ("string", "missing", "missing", "missing")),
+        ({}, ("object", "missing", "missing", "missing")),
+        (
+            {"id": 7, "name": "PRIVATE_SENTINEL", "source": "mcp"},
+            ("object", "wrong-type", "mismatch", "match"),
+        ),
+    ],
+)
+def test_projection_diagnostics_distinguish_missing_and_changed_identity(
+    tool: Any, expected: tuple[str, ...]
+) -> None:
+    item = record()
+    item["projected"]["tool"] = tool
+    observe = agent.check_turn.__globals__["projection_observation"]
+    result = observe(item["projected"])
+    assert tuple(result[key] for key in ("tool", "tool_id", "tool_name", "tool_source")) == expected
+    assert result["identity"] == "mismatch"
+    assert "PRIVATE_SENTINEL" not in json.dumps(result)
+    with pytest.raises(RuntimeError, match="another tool"):
+        agent.check_turn([item], TURN, repaired=False, image=IMAGE, config_hash=CONFIG)
+
+
+@pytest.mark.parametrize(
+    "error,signal",
+    [
+        ("Session not found: PRIVATE_SENTINEL", "error_session"),
+        ({"message": "HTTP 404 PRIVATE_SENTINEL"}, "error_http_404"),
+        ("fetch failed PRIVATE_SENTINEL", "error_connection"),
+        ("Unknown tool PRIVATE_SENTINEL", "error_catalog"),
+        ({"message": ["PRIVATE_SENTINEL"]}, None),
+    ],
+)
+def test_error_envelope_diagnostics_never_publish_the_message(error: Any, signal: str | None) -> None:
+    observe = agent.check_turn.__globals__["projection_observation"]
+    result = observe({"error": error})
+    assert result["tool"] == result["result"] == "missing"
+    assert result["identity"] == "mismatch"
+    if signal:
+        assert result[signal] == "present"
+    assert "PRIVATE_SENTINEL" not in json.dumps(result)
+
+
+def test_matching_identity_diagnostic_does_not_accept_a_tool_error(tmp_path: Path) -> None:
+    item = record()
+    item["projected"]["result"]["isError"] = True
+    provider = agent.Provider(tmp_path / "private", "", "", "")
+    try:
+        provider.records.append(item)
+        result = provider.observations()["tool_result_diagnostics"]
+        assert result[0]["identity"] == "match"
+        assert result[0]["result_error"] == "true"
+        with pytest.raises(RuntimeError, match="Tool returned an error"):
+            agent.check_turn([item], TURN, repaired=False, image=IMAGE, config_hash=CONFIG)
+    finally:
+        provider.close()
+
+
+@pytest.mark.parametrize("event_state", ["missing", "empty", "one-execution"])
+def test_failed_result_retains_independent_events_without_tool_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, event_state: str
+) -> None:
+    recovery, _ = complete()
+    value = model_sample()
+    value.update(passed=False, turns=[], error_code="tool-identity")
+    value["recovery"] = recovery.result()
+    (tmp_path / "owner").mkdir()
+    (tmp_path / "owner/owner").write_text("a" * 32)
+    (tmp_path / "report.json").write_text(json.dumps(value))
+    if event_state != "missing":
+        items = events()[:2] if event_state == "one-execution" else []
+        for item in items:
+            item["timeNano"] += value["recovery"]["events"][2]["time_ns"]
+            item["Actor"]["Attributes"]["maf-sandbox.scope"] = "openclaw-bicep-" + "a" * 32
+        (tmp_path / "docker-events.jsonl").write_text("\n".join(map(json.dumps, items)))
+    monkeypatch.setattr(report, "command", lambda *args: "")
+    public, accepted = report.collect(tmp_path, "model", worker_restart=True)
+    assert not accepted
+    assert public["error_code"] == "tool-identity"
+    assert public["collection_error_type"] == "FileNotFoundError"
+    if event_state == "missing":
+        assert "independent_compiler_executions" not in public
+    else:
+        assert public["independent_compiler_executions"] == int(event_state == "one-execution")
+
+
+def test_collector_bounds_diagnostics_and_filters_untrusted_values() -> None:
+    value = model_sample()
+    value["passed"] = False
+    value["provider"]["tool_result_diagnostics"] = [
+        {"identity": "match", "error_session": "present", "tool_id": "PRIVATE_SENTINEL",
+         "private": "PRIVATE_SENTINEL", "result_error": {"secret": "PRIVATE_SENTINEL"}},
+    ] * 40
+    public, accepted = report.observations(value, "model")
+    assert not accepted
+    diagnostics = public["provider"]["tool_result_diagnostics"]
+    assert len(diagnostics) == 32
+    assert diagnostics[0] == {"identity": "match", "error_session": "present"}
+    assert "PRIVATE_SENTINEL" not in json.dumps(public)

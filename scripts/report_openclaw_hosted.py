@@ -38,6 +38,8 @@ def observations(
     for key in ("phase", "error_type", "error_code", "setup_exit_code", "setup_error_codes"):
         if key in report:
             public[key] = report[key]
+    if "event_capture_error_type" in report:
+        public["event_capture_failed"] = True
     fields = (
         "calls",
         "completed",
@@ -55,6 +57,7 @@ def observations(
     public["artifact"] = {key: artifact.get(key) for key in ("wheel_sha256", "versions", "modules")}
     accepted = (
         all(report.get(key) is True for key in flags)
+        and "event_capture_error_type" not in report
         and mode in {"smoke", "model"}
         and report.get("mode") == mode
         and report.get("actual_model") is (mode == "model")
@@ -93,6 +96,24 @@ def observations(
                 "observed_bicep_results",
             )
         }
+        diagnostic_values = {
+            "envelope": {"object", "other"},
+            **{key: {"missing", "object", "array", "string", "null", "other"}
+               for key in ("tool", "result", "error")},
+            "identity": {"match", "mismatch"},
+            **{key: {"missing", "wrong-type", "match", "mismatch"}
+               for key in ("tool_id", "tool_name", "tool_source")},
+            "result_error": {"missing", "true", "false", "invalid"},
+            **{key: {"present", "absent"}
+               for key in ("error_session", "error_http_404", "error_connection", "error_catalog")},
+        }
+        diagnostics = provider.get("tool_result_diagnostics", [])
+        if isinstance(diagnostics, list):
+            public["provider"]["tool_result_diagnostics"] = [
+                {key: item[key] for key, allowed in diagnostic_values.items()
+                 if isinstance(item.get(key), str) and item[key] in allowed}
+                for item in diagnostics[:32] if isinstance(item, dict)
+            ]
         hashes = provider.get("response_model_sha256", [])
         accepted = (
             accepted
@@ -381,7 +402,6 @@ def collect(
             "docker", "ps", "-aq", "--filter", "label=maf-sandbox.scope=openclaw-bicep-" + owner
         )
         public["independent_owned_container_count"] = len(containers.split())
-        public["tool_evidence_sha256"] = digest(root / "tool-evidence.jsonl")
         if worker_restart or operator_resume or initial_retry_policy:
             event_path = root / "docker-events.jsonl"
             public["docker_events_sha256"] = digest(event_path)
@@ -411,6 +431,7 @@ def collect(
                 and all(created[key] < destroyed[key] for key in created)
             )
             public["independent_compiler_executions"] = len(created)
+        public["tool_evidence_sha256"] = digest(root / "tool-evidence.jsonl")
         return public, accepted and not containers
     except Exception as exc:
         public["collection_error_type"] = type(exc).__name__

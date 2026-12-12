@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from _evidence import INVALID, TOOL, VALID, require
+from _evidence import INVALID, TOOL, VALID, projection_observation, require
 
 LIMIT = 4 * 1024 * 1024
 MAX_REQUESTS = 32
@@ -348,4 +348,7 @@ class Provider:
             "function_calls": dict(Counter(self.function_calls.values())),
             "bicep_identifiers": dict(Counter(self.bicep_identifiers.values())),
             "observed_bicep_results": len(self.records),
+            "tool_result_diagnostics": [
+                projection_observation(record["projected"]) for record in self.records[:32]
+            ],
         }
