@@ -1003,6 +1003,24 @@ def test_initial_policy_collector_independently_checks_disposal(
     assert "PRIVATE_SENTINEL" not in json.dumps(public)
 
 
+@pytest.mark.parametrize(
+    "resume_check",
+    [None, {}, [], False, {"content_format": "text", "turn_matches": True, "prompt_matches": True}],
+)
+def test_initial_policy_refuses_non_null_operator_resume_evidence(resume_check: Any) -> None:
+    _, value = policy_complete()
+    value["recovery"]["resume_check"] = resume_check
+    original = copy.deepcopy(value)
+    assert recovery_accepted(value["recovery"], initial_retry_policy=True) is (
+        resume_check is None
+    )
+    assert report.observations(value, "model", initial_retry_policy=True)[1] is (
+        resume_check is None
+    )
+    assert value == original
+
+
+
 def test_operator_profile_refuses_conflicting_initial_policy_evidence() -> None:
     recovery, _ = operator_complete()
     value = recovery.result()

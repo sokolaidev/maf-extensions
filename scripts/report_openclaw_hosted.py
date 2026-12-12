@@ -246,7 +246,8 @@ def recovery_accepted(recovery: Any, *, initial_retry_policy: bool = False) -> b
     policy = recovery.get("policy_check")
     if initial_retry_policy:
         if (
-            not isinstance(policy, dict)
+            recovery.get("resume_check") is not None
+            or not isinstance(policy, dict)
             or policy.get("content_format")
             not in {"text", "text-block", "timestamped-text", "timestamped-text-block"}
             or policy.get("turn") != turns[0]
