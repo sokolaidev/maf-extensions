@@ -4488,7 +4488,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         band = self.tool_results.unrecorded_groups(messages, refetchable=True)
         handed = self._pass_handed
         before_edit = None if handed is None else handed.editing
-        resource_edits = (
+        resource_edits: set[tuple[str, int, str]] = (
             self._superseded.edited_occurrences() if self._superseded is not None else set()
         )
         replay, fresh = notice_plan(

@@ -65,7 +65,7 @@ class NoticeEdit:
         for member in self.members:
             preview = copy(member)
             preview.additional_properties = dict(member.additional_properties)
-            preview.contents = []
+            preview.contents = list[Content]()
             for part in member.contents:
                 if (text := notices.get(id(part))) is not None:
                     part = copy(part)
