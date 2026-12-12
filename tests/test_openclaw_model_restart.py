@@ -1306,3 +1306,112 @@ def test_provider_reports_initial_user_count_refusal_without_forwarding(tmp_path
         assert "PRIVATE_SENTINEL" not in json.dumps(observed)
     finally:
         provider.close()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["missing-events", "malformed-events", "incomplete-restart", "missing-owner", "inventory"],
+)
+def test_tool_hash_survives_independent_collection_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    recovery, _ = complete()
+    value = model_sample()
+    value["recovery"] = recovery.result()
+    (tmp_path / "owner").mkdir()
+    if failure != "missing-owner":
+        (tmp_path / "owner/owner").write_text("a" * 32)
+    if failure == "incomplete-restart":
+        value["recovery"]["events"] = []
+    (tmp_path / "report.json").write_text(json.dumps(value))
+    tool_path = tmp_path / "tool-evidence.jsonl"
+    tool_path.write_text("PRIVATE_SENTINEL")
+    if failure != "missing-events":
+        (tmp_path / "docker-events.jsonl").write_text(
+            "malformed PRIVATE_SENTINEL" if failure == "malformed-events" else ""
+        )
+
+    def inventory(*args: str) -> str:
+        if failure == "inventory":
+            raise RuntimeError("PRIVATE_SENTINEL")
+        return ""
+
+    monkeypatch.setattr(report, "command", inventory)
+    public, accepted = report.collect(tmp_path, "model", worker_restart=True)
+    assert not accepted
+    assert public["tool_evidence_sha256"] == report.digest(tool_path)
+    assert "independent_compiler_executions" not in public
+    if failure != "missing-events":
+        assert public["docker_events_sha256"] == report.digest(tmp_path / "docker-events.jsonl")
+    assert "PRIVATE_SENTINEL" not in json.dumps(public)
+
+
+@pytest.mark.parametrize("with_tool_evidence", [False, True])
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "empty", "paired", "paired-start", "destroy-only", "create-only", "start-only",
+        "different-ids", "reversed", "equal", "orphan-start", "early-start", "late-start",
+        "duplicate-create", "duplicate-destroy", "foreign-start", "bad-ready", "boolean-ready",
+    ],
+)
+def test_execution_count_requires_complete_consistent_lifecycles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str, with_tool_evidence: bool
+) -> None:
+    recovery, _ = complete()
+    value = model_sample()
+    value.update(passed=False, turns=[])
+    value["recovery"] = recovery.result()
+    ready = value["recovery"]["events"][2]["time_ns"]
+    items = events()[:2]
+    items[1]["timeNano"] = 4
+    if mutation == "empty":
+        items = []
+    elif mutation == "destroy-only":
+        items = items[1:]
+    elif mutation == "create-only":
+        items = items[:1]
+    elif mutation == "start-only":
+        items = items[:1]
+        items[0]["Action"] = "start"
+    elif mutation == "different-ids":
+        items[1]["Actor"]["ID"] = "b" * 64
+    elif mutation == "reversed":
+        items[1]["timeNano"] = 1
+    elif mutation == "equal":
+        items[1]["timeNano"] = items[0]["timeNano"]
+    elif mutation in {"duplicate-create", "duplicate-destroy"}:
+        items.append(copy.deepcopy(items[1 if mutation == "duplicate-destroy" else 0]))
+    elif mutation == "bad-ready":
+        value["recovery"]["events"][2]["event"] = "worker_stopped"
+    elif mutation == "boolean-ready":
+        value["recovery"]["events"][2]["time_ns"] = True
+    elif mutation.endswith("start"):
+        extra = copy.deepcopy(items[0])
+        extra.update(Action="start", timeNano=3)
+        if mutation == "orphan-start":
+            extra["Actor"]["ID"] = "b" * 64
+        if mutation == "early-start":
+            extra["timeNano"] = 1
+        if mutation == "late-start":
+            extra["timeNano"] = 5
+        items.insert(1, extra)
+    for item in items:
+        item["timeNano"] += ready
+        item["Actor"]["Attributes"]["maf-sandbox.scope"] = "openclaw-bicep-" + "a" * 32
+    if mutation == "foreign-start":
+        items[1]["Actor"]["Attributes"]["maf-sandbox.scope"] = "foreign"
+    (tmp_path / "owner").mkdir()
+    (tmp_path / "owner/owner").write_text("a" * 32)
+    (tmp_path / "report.json").write_text(json.dumps(value))
+    if with_tool_evidence:
+        (tmp_path / "tool-evidence.jsonl").write_text("private")
+    (tmp_path / "docker-events.jsonl").write_text("\n".join(map(json.dumps, items)))
+    monkeypatch.setattr(report, "command", lambda *args: "")
+    public, accepted = report.collect(tmp_path, "model", worker_restart=True)
+    assert not accepted
+    if mutation in {"empty", "paired", "paired-start"}:
+        assert public["independent_compiler_executions"] == int(mutation != "empty")
+    else:
+        assert "independent_compiler_executions" not in public
+    assert ("tool_evidence_sha256" in public) is with_tool_evidence

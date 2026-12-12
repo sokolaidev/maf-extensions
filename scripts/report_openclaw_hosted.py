@@ -408,6 +408,15 @@ def collect(
         initial_retry_policy=initial_retry_policy,
     )
     public["report_sha256"] = digest(report_path)
+    evidence_paths = {"tool_evidence_sha256": root / "tool-evidence.jsonl"}
+    if worker_restart or operator_resume or initial_retry_policy:
+        evidence_paths["docker_events_sha256"] = root / "docker-events.jsonl"
+    for key, path in evidence_paths.items():
+        try:
+            public[key] = digest(path)
+        except Exception as exc:
+            public["collection_error_type"] = type(exc).__name__
+            accepted = False
     try:
         owner = (root / "owner/owner").read_text(encoding="utf-8").strip()
         if not re.fullmatch(r"[0-9a-f]{32}", owner):
@@ -418,13 +427,14 @@ def collect(
         public["independent_owned_container_count"] = len(containers.split())
         if worker_restart or operator_resume or initial_retry_policy:
             event_path = root / "docker-events.jsonl"
-            public["docker_events_sha256"] = digest(event_path)
             events = [json.loads(line) for line in event_path.read_text().splitlines()]
-            ready = report["recovery"]["events"][2]["time_ns"]
+            ready_event = report["recovery"]["events"][2]
+            ready = ready_event["time_ns"]
+            if ready_event["event"] != "worker_ready" or type(ready) is not int or ready <= 0:
+                raise ValueError("Invalid worker readiness event")
             created, destroyed = {}, {}
+            observed = []
             for event in events:
-                if event.get("Action") not in {"create", "destroy"}:
-                    continue
                 actor, stamp = event["Actor"], event["timeNano"]
                 if (
                     event["Type"] != "container"
@@ -434,18 +444,24 @@ def collect(
                     or not re.fullmatch(r"[0-9a-f]{64}", actor["ID"])
                 ):
                     raise ValueError("Invalid compiler event")
+                observed.append((actor["ID"], stamp))
+                if event.get("Action") not in {"create", "destroy"}:
+                    continue
                 selected = created if event["Action"] == "create" else destroyed
                 if actor["ID"] in selected:
                     raise ValueError("Duplicate compiler event")
                 selected[actor["ID"]] = stamp
-            accepted = (
-                accepted
-                and len(created) == 2
-                and created.keys() == destroyed.keys()
-                and all(created[key] < destroyed[key] for key in created)
-            )
+            if (
+                created.keys() != destroyed.keys()
+                or any(created[key] >= destroyed[key] for key in created)
+                or any(
+                    key not in created or not created[key] <= stamp <= destroyed[key]
+                    for key, stamp in observed
+                )
+            ):
+                raise ValueError("Incomplete compiler lifecycle")
+            accepted = accepted and len(created) == 2
             public["independent_compiler_executions"] = len(created)
-        public["tool_evidence_sha256"] = digest(root / "tool-evidence.jsonl")
         return public, accepted and not containers
     except Exception as exc:
         public["collection_error_type"] = type(exc).__name__

@@ -8196,3 +8196,8 @@ Private logs, tokens, sessions and assistant responses are not published.
 ```
 
 </details>
+
+
+### Review correction to independent evidence collection
+
+Review of [#3391](https://github.com/sokolaidev/maf-extensions/pull/3391) identified two diagnostic defects: event-collection errors could suppress the hash of an existing tool-evidence file, and a destroy-only lifecycle could publish a zero execution count even though qualification failed. Hashes are now collected independently, and an execution count requires paired creation/removal identities, strictly ordered lifecycle timestamps and all observed container events inside those lifecycles. Start-only and orphan events, invalid readiness observations and incomplete histories leave the count unknown. A complete empty event file can still report zero. The retained historical control's empty event file and valid readiness record satisfy that distinction; these corrections do not add a live recovery run or change its non-qualifying status.
