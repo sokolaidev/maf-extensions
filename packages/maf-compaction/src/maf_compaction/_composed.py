@@ -153,7 +153,7 @@ from ._record_replay import (
 )
 from ._record_role_cache import RecordRoleCache
 from ._record_roles import RecordRoleJudge, RecordRolePass, RecordRoleReport
-from ._refetchable import notice_plan, notice_settings
+from ._refetchable import REFETCHABLE_HOLD, notice_plan, notice_settings
 from ._request import RequestOverhead
 from ._saved_view import _VERSION as SAVED_VIEW_VERSION  # pyright: ignore[reportPrivateUsage]
 from ._saved_view import (
@@ -1370,14 +1370,14 @@ class CompactionPendingResultBudgetExceeded(CompactionBudgetExceeded):
 
 
 @contextmanager
-def _release_record_holds(messages: list[Message]) -> Generator[None]:
-    """Temporarily release only the record phase's unrecorded-result holds."""
+def _release_shed_holds(messages: list[Message]) -> Generator[None]:
+    """Temporarily release record and refetch notice holds for whole-group shedding."""
     held = [
         message
         for message in messages
         if is_preserved(message)
         and message.additional_properties.get(PRESERVE_REASON_KEY)
-        in {PRESERVE_REASON_UNCOVERED, PRESERVE_REASON_UNRECORDED}
+        in {PRESERVE_REASON_UNCOVERED, PRESERVE_REASON_UNRECORDED, REFETCHABLE_HOLD}
     ]
     for message in held:
         set_preserved(message, preserved=False)
@@ -4488,7 +4488,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         band = self.tool_results.unrecorded_groups(messages, refetchable=True)
         handed = self._pass_handed
         before_edit = None if handed is None else handed.editing
-        replay, fresh = notice_plan(messages, self._refetch_notices, band, self._refetchable_edits)
+        resource_edits = (
+            self._superseded.edited_occurrences() if self._superseded is not None else set()
+        )
+        replay, fresh = notice_plan(
+            messages, self._refetch_notices, band, self._refetchable_edits, resource_edits
+        )
         # Measure the prompt as last sent before deciding to edit across retained reasoning.
         edits = sum(edit.apply(before_edit) for edit in replay)
         if edits:
@@ -4498,7 +4503,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             barrier = -1 if yielding else _last_reasoning_index(messages)
             new = 0
             for edit in fresh:
-                if edit.start > barrier:
+                if edit.start > barrier and edit.shrinks(self.tokenizer):
                     written = edit.apply(before_edit)
                     if written:
                         self._refetchable_edits.add(edit.key)
@@ -4623,7 +4628,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             included = [message for message in messages if not _is_excluded(message)]
             start = _ChainStart.take(messages)
             ceiling = self._budget
-            with _release_record_holds(messages):
+            with _release_shed_holds(messages):
                 for _ in range(_MAX_FALLBACK_ROUNDS):
                     shed = self.tool_results.fallback.shed_to(messages, ceiling=ceiling)
                     changed = shed or changed
@@ -5288,7 +5293,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 group_lookup = ReplayView(messages).shed_lookup()
             for key in group_keys:
                 message_ids.update(group_lookup.get(key, set()))
-        with _release_record_holds(
+        with _release_shed_holds(
             [message for message in messages if message.message_id in message_ids]
         ):
             if view is None:

@@ -24,6 +24,7 @@ from agent_framework._compaction import (
 from ._anchored import EXCLUDE_REASON, _is_marker  # pyright: ignore[reportPrivateUsage]
 from ._artifacts import ECHO_EXCLUDE_REASON, is_compaction_echo
 from ._carryover import (
+    SUPERSEDED_ARGUMENTS_KEY,
     SUPERSEDED_RESULTS_KEY,
     CarriedView,
     Handed,
@@ -36,6 +37,7 @@ from ._carryover import (
 from ._handed_form import handed_contents_digest
 from ._preserve import PRESERVE_REASON_KEY, PRESERVED_KEY, is_preserved
 from ._record_replay import RECORD_ANCHOR_EXCLUDE_REASON, with_whole_edits
+from ._refetchable import REFETCHABLE_HOLD
 from ._shed import durable_message_id
 from ._toolsummary import (
     CONSOLIDATE_EXCLUDE_REASON,
@@ -68,6 +70,7 @@ _OWN_HOLDS = (
     PRESERVE_REASON_UNCOVERED,
     PRESERVE_REASON_UNRECORDED,
     USER_PRESERVE_REASON,
+    REFETCHABLE_HOLD,
     "user_media",
 )
 
@@ -85,6 +88,7 @@ def _state(state: tuple[Any, ...]) -> str:
     # The stage that shortens a superseded result marks its message after the pass was handed
     # it, and a host that stores the list hands the mark back, or drops it.
     props.pop(SUPERSEDED_RESULTS_KEY, None)
+    props.pop(SUPERSEDED_ARGUMENTS_KEY, None)
     # A fresh pass derives its own holds. Host holds and exclusions remain part of identity.
     if props.get(PRESERVE_REASON_KEY) in _OWN_HOLDS:
         props.pop(PRESERVED_KEY, None)

@@ -2,18 +2,30 @@
 
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from copy import copy
 from dataclasses import dataclass
 from typing import Any
 
-from agent_framework import Content, Message
+from agent_framework import Content, Message, TokenizerProtocol
 from agent_framework._compaction import EXCLUDED_KEY, group_messages
 
+from ._carryover import SUPERSEDED_ARGUMENTS_KEY, SUPERSEDED_RESULTS_KEY
+from ._media import MediaTokenEstimator
 from ._preserve import PRESERVE_REASON_KEY, removable_spans, set_preserved
 from ._preserve import _marked as _host_preserved  # pyright: ignore[reportPrivateUsage]
 from ._shed import durable_message_id
 from ._tool_result import can_replace_with_stand_in, refetchable_group
 from ._toolsummary import _OWN_HOLDS  # pyright: ignore[reportPrivateUsage]
 from ._view_digest import content_digest, json_digest
+
+REFETCHABLE_HOLD = "refetchable_tool_result"
+
+
+def _write_notice(result: Content, text: str) -> None:
+    result.result = text
+    if result.items is not None:
+        props = result.items[0].additional_properties if result.items else None
+        result.items = [Content.from_text(text, additional_properties=props)]
 
 
 def notice_settings(tools: Sequence[str] | Mapping[str, str]) -> dict[str, str]:
@@ -41,6 +53,29 @@ class NoticeEdit:
     members: list[Message]
     results: list[tuple[Message, Content, str]]
 
+    def shrinks(self, tokenizer: TokenizerProtocol) -> bool:
+        """Price the complete replacement with the same message counter as the sending budget."""
+        estimator = (
+            tokenizer
+            if isinstance(tokenizer, MediaTokenEstimator)
+            else MediaTokenEstimator(tokenizer)
+        )
+        notices = {id(result): text for _, result, text in self.results}
+        before = after = 0
+        for member in self.members:
+            preview = copy(member)
+            preview.additional_properties = dict(member.additional_properties)
+            preview.contents = []
+            for part in member.contents:
+                if (text := notices.get(id(part))) is not None:
+                    part = copy(part)
+                    _write_notice(part, text)
+                preview.contents.append(part)
+            set_preserved(preview, preserved=True, reason=REFETCHABLE_HOLD)
+            before += estimator.count_message_tokens(member)
+            after += estimator.count_message_tokens(preview)
+        return after < before
+
     def apply(self, before_edit: Callable[[Message], None] | None) -> int:
         written = 0
         for message, result, text in self.results:
@@ -50,13 +85,10 @@ class NoticeEdit:
                 continue
             if before_edit is not None:
                 before_edit(message)
-            result.result = text
-            if result.items is not None:
-                props = result.items[0].additional_properties if result.items else None
-                result.items = [Content.from_text(text, additional_properties=props)]
+            _write_notice(result, text)
             written += 1
         for message in self.members:
-            set_preserved(message, preserved=True, reason="refetchable_tool_result")
+            set_preserved(message, preserved=True, reason=REFETCHABLE_HOLD)
         return written
 
 
@@ -65,6 +97,7 @@ def notice_plan(
     notices: Mapping[str, str],
     band: list[dict[str, Any]],
     accepted: set[str],
+    resource_edits: set[tuple[str, int, str]],
 ) -> tuple[list[NoticeEdit], list[NoticeEdit]]:
     """Locate accepted edits anywhere and new ones only in the record band."""
     eligible = {group["start_index"] for group in band}
@@ -106,6 +139,16 @@ def notice_plan(
             continue
         ids = [m.message_id if durable_message_id(m.message_id) else None for m in members]
         key = json_digest([ids, digests, by_id])
+        if key not in accepted and any(
+            m.additional_properties.get(SUPERSEDED_RESULTS_KEY)
+            or m.additional_properties.get(SUPERSEDED_ARGUMENTS_KEY)
+            or any(
+                (m.message_id, slot, part.call_id) in resource_edits
+                for slot, part in enumerate(m.contents)
+            )
+            for m in members
+        ):
+            eligible.discard(start)
         plans.append(
             NoticeEdit(key, start, members, [(m, c, by_id[c.call_id]) for m, c in results])
         )

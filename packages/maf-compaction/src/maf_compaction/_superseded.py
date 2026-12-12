@@ -49,6 +49,7 @@ from agent_framework import Content, FileAccessProvider, Message
 from agent_framework._compaction import EXCLUDED_KEY
 
 from ._carryover import (
+    SUPERSEDED_ARGUMENTS_KEY,
     SUPERSEDED_RESULTS_KEY,
     _drop_token_count,  # pyright: ignore[reportPrivateUsage]
 )
@@ -653,6 +654,10 @@ class SupersededResourceCompactionStrategy:
         """Every replacement made, by its source-bound key, with the call that superseded it."""
         return dict(self._accepted)
 
+    def edited_occurrences(self) -> set[tuple[str, int, str]]:
+        """Message, slot and call ID of each resource edit that can replay on stored history."""
+        return {tuple(json.loads(key)[1:4]) for key in self._accepted}
+
     def restore_accepted_edits(self, edits: Mapping[str, str]) -> None:
         """Put back replacements taken from :attr:`accepted_edits`."""
         self._accepted = dict(edits)
@@ -1215,6 +1220,7 @@ class SupersededResourceCompactionStrategy:
         if before_edit is not None:
             before_edit(owner.message)
         owner.content.arguments = candidate
+        owner.message.additional_properties[SUPERSEDED_ARGUMENTS_KEY] = True
         self._arguments_shortened += replaced
         self._chars_reclaimed += reclaimed
         _drop_token_count(owner.message)

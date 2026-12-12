@@ -5,6 +5,7 @@ from copy import deepcopy
 
 import pytest
 from agent_framework import AgentSession, Content, Message
+from agent_framework._compaction import EXCLUDED_KEY
 from test_pending_record_relief import _middleware
 from test_persisted_view_passes import _modes, _pass
 from test_superseded import _arguments_of, _composed, _exchange, _reasoning, _result_of, _size
@@ -13,6 +14,7 @@ from maf_compaction import (
     CompactionStack,
     InMemoryViewStore,
     RecallGate,
+    ResourceTool,
     SessionCompactionRegistry,
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     set_preserved,
@@ -141,3 +143,49 @@ def test_refetchable_configuration_binds_persisted_views():
     named = _composed(refetchable_tools=("search",)).configuration_fingerprint()
     assert named and named != _composed().configuration_fingerprint()
     assert named != _composed(refetchable_tools={"search": NOTICE}).configuration_fingerprint()
+
+
+@pytest.mark.anyio
+async def test_short_result_keeps_its_text_when_a_notice_would_cost_more():
+    strategy = _composed(refetchable_tools={"search": NOTICE})
+    messages = history()
+    messages[6:8] = _exchange("3", "search", {"query": 3}, "ok")
+    await strategy(messages)
+    assert _result_of(messages, "3").result == "ok"
+    assert _result_of(messages, "4").result == NOTICE
+
+
+@pytest.mark.anyio
+async def test_final_shed_can_remove_notice_groups_with_large_arguments():
+    strategy = _composed(refetchable_tools={"search": NOTICE})
+    messages = history()
+    for n in (4, 5):
+        messages[2 * n : 2 * n + 2] = _exchange(
+            str(n), "search", {"query": "q" * 2500}, "body " * 120
+        )
+    set_preserved(messages[7], preserved=True, reason="host")
+    await strategy(messages)
+    assert strategy.refetchable_results_shortened >= 2
+    assert any(
+        m.additional_properties.get(EXCLUDED_KEY)
+        for m in messages
+        if m.message_id in {"call-4", "call-5"}
+    )
+    assert _result_of(messages, "3").result != NOTICE
+    assert not messages[7].additional_properties.get(EXCLUDED_KEY)
+
+
+@pytest.mark.parametrize("handed_back", [True, False])
+def test_resource_edits_keep_ownership_on_carried_and_raw_history(handed_back):
+    strategy = _composed(
+        refetchable_tools={"search": "Refetch."},
+        resource_tools=[ResourceTool("search", repeated_results=True, repeated_result_min_chars=1)],
+    )
+    original = history()
+    messages = deepcopy(original)
+    stage = strategy._superseded
+    assert stage is not None and stage.apply(messages)
+    assert _result_of(messages, "4").result != _result_of(original, "4").result
+    view = messages if handed_back else original
+    strategy._apply_refetchable(view, _size(view), 0)
+    assert _result_of(view, "4").result != "Refetch."
