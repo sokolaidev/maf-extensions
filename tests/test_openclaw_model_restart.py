@@ -1350,9 +1350,23 @@ def test_tool_hash_survives_independent_collection_failures(
 @pytest.mark.parametrize(
     "mutation",
     [
-        "empty", "paired", "paired-start", "destroy-only", "create-only", "start-only",
-        "different-ids", "reversed", "equal", "orphan-start", "early-start", "late-start",
-        "duplicate-create", "duplicate-destroy", "foreign-start", "bad-ready", "boolean-ready",
+        "empty",
+        "paired",
+        "paired-start",
+        "destroy-only",
+        "create-only",
+        "start-only",
+        "different-ids",
+        "reversed",
+        "equal",
+        "orphan-start",
+        "early-start",
+        "late-start",
+        "duplicate-create",
+        "duplicate-destroy",
+        "foreign-start",
+        "bad-ready",
+        "boolean-ready",
     ],
 )
 def test_execution_count_requires_complete_consistent_lifecycles(
