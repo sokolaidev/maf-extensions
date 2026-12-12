@@ -964,16 +964,14 @@ def _argument_phrases(arguments: Any) -> tuple[tuple[str, ...], ...]:
             arguments = json.loads(arguments)
         except ValueError:
             return ()
-    if not isinstance(arguments, Mapping):
-        return ()
     phrases: set[tuple[str, ...]] = set()
-    pending: list[Any] = list(arguments.values())
+    pending: list[Any] = [arguments] if isinstance(arguments, Mapping) else []
     while pending:
         value = pending.pop()
         if isinstance(value, Mapping):
-            pending.extend(value.values())
+            pending.extend(cast("Mapping[Any, Any]", value).values())
         elif isinstance(value, (list, tuple)):
-            pending.extend(value)
+            pending.extend(cast("Sequence[Any]", value))
         elif isinstance(value, str) and (phrase := tuple(_tokens(value))):
             phrases.add(phrase)
     return tuple(sorted(phrases))
