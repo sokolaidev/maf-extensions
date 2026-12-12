@@ -443,15 +443,17 @@ async def test_coverage_reask_names_only_remaining_host_targets(remaining: int) 
     )
     CompactionStack(strategy, gate, middleware)
     messages = _conversation(1 + remaining, payload_chars=0)
-    strategy.tool_results._uncovered = {
-        str(g["group_id"]) for g in group_messages(messages) if g["kind"] == "tool_call"
-    }
+
+    def targets() -> set[str]:
+        spans = group_messages(messages)
+        keys = strategy.tool_results._coverage_keys(messages, spans)
+        return {keys[g["start_index"]] for g in spans if g["kind"] == "tool_call"}
+
+    strategy.tool_results._uncovered = targets()
     strategy.tool_results._reforce_or_settle(0)
     if remaining == 0:
         messages.extend(_conversation(1, first_turn=1, payload_chars=0)[-3:])
-        strategy.tool_results._uncovered.update(
-            str(g["group_id"]) for g in group_messages(messages) if g["kind"] == "tool_call"
-        )
+        strategy.tool_results._uncovered.update(targets())
     middleware._force_next = middleware._reforce_next = True
     middleware._feedback = strategy.tool_results.recall_feedback(messages)
     assert "lookup_0" in middleware._feedback
@@ -613,7 +615,8 @@ async def test_obsolete_recall_never_enters_record_compaction(
     assert record_passes == [False]
 
 
-async def test_queued_recall_keeps_signed_prefix_on_the_ordinary_retry() -> None:
+@pytest.mark.parametrize("resource", [False, True])
+async def test_queued_recall_keeps_signed_prefix_on_the_ordinary_retry(resource: bool) -> None:
     async def exclude_first(history: list[Message]) -> bool:
         set_excluded(history[1], excluded=True)
         return True
@@ -626,6 +629,8 @@ async def test_queued_recall_keeps_signed_prefix_on_the_ordinary_retry() -> None
     strategy = _composed(
         host_strategies={"first": exclude_first, "last": unload_last}, overflow_policy="shed"
     )
+    if resource:
+        strategy = _on(host_strategies={"last": unload_last}, overflow_policy="shed")
     gate = RecallGate()
     middleware = ToolResultRecallMiddleware(
         max_input_tokens=2000,
@@ -641,6 +646,12 @@ async def test_queued_recall_keeps_signed_prefix_on_the_ordinary_retry() -> None
     messages[2].contents.insert(
         0, Content.from_text_reasoning(text="think", protected_data="signed")
     )
+    if resource:
+        messages = _file_conversation(large=False)
+        messages[-1].contents.append(
+            Content.from_text_reasoning(text="think", protected_data="signed")
+        )
+        messages.extend(_exchange("unload", "other", {}, "ok"))
     ctx = ChatContext(None, messages, {"tools": [make_recall_tool(gate)]}, stream=False)
     ctx.kwargs["compaction_strategy"] = strategy
 
@@ -648,6 +659,111 @@ async def test_queued_recall_keeps_signed_prefix_on_the_ordinary_retry() -> None
         await ctx.kwargs["compaction_strategy"](ctx.messages)
         assert "required" not in str(ctx.options.get("tool_choice"))
         assert not ctx.messages[1].additional_properties.get(EXCLUDED_KEY)
+        if resource:
+            assert not _stale(ctx.messages, "r1", by="w1")
         ctx.result = ChatResponse(messages=[Message("assistant", ["answer"])])
 
     await middleware.process(ctx, send)
+
+
+async def test_direct_record_edit_preserves_the_original_for_a_later_unload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def exclude(history: list[Message]) -> bool:
+        for message in history[:2]:
+            set_excluded(message, excluded=True)
+        return True
+
+    def build() -> Any:
+        return _composed(host_strategies={"unload": AgentTriggeredCompactionStrategy(exclude)})
+
+    original = _exchange("r", "read", {}, "raw result")
+    messages = copy.deepcopy(original)
+    first = build()
+
+    async def trim(history: list[Message], **kwargs: Any) -> bool:
+        history[1].contents[0].result = "retained rows"
+        return True
+
+    monkeypatch.setattr(first.tool_results, "compact_against", trim)
+    await first(messages)
+    trigger = _exchange("t", "compact_context", {}, "done")
+    messages.extend(copy.deepcopy(trigger))
+    await first(messages)
+    restored = build()
+    restored.restore_session_state(first.session_state())
+    original.extend(trigger)
+    await restored(original)
+    assert all(m.additional_properties.get(EXCLUDED_KEY) for m in original[:2])
+
+
+async def test_explicit_host_reason_survives_loss_of_record_exclusion() -> None:
+    async def select(history: list[Message]) -> bool:
+        for message in history[:2]:
+            set_excluded(message, excluded=True, reason="unload")
+        return True
+
+    def build() -> Any:
+        return _composed(host_strategies={"select": AgentTriggeredCompactionStrategy(select)})
+
+    raw = [*_exchange("r", "read", {}, "raw"), *_exchange("t", "compact_context", {}, "ok")]
+    recorded = copy.deepcopy(raw)
+    for message in recorded[:2]:
+        set_excluded(message, excluded=True, reason="record")
+    first = build()
+    await first(recorded)
+    restored = build()
+    restored.restore_session_state(first.session_state())
+    await restored(raw)
+    assert all(m.additional_properties.get(EXCLUDED_KEY) for m in raw[:2])
+
+
+async def test_shorter_duplicate_history_cannot_inherit_a_missing_exclusion() -> None:
+    async def select(history: list[Message]) -> bool:
+        set_excluded(history[0], excluded=True)
+        return True
+
+    def build() -> Any:
+        return _composed(host_strategies={"select": AgentTriggeredCompactionStrategy(select)})
+
+    raw = [
+        Message("user", ["same"]),
+        Message("user", ["same"]),
+        *_exchange("t", "compact_context", {}, "ok"),
+    ]
+    first = build()
+    await first(copy.deepcopy(raw))
+    restored = build()
+    restored.restore_session_state(first.session_state())
+    shorter = raw[1:]
+    await restored(shorter)
+    assert not shorter[0].additional_properties.get(EXCLUDED_KEY)
+
+
+async def test_restored_coverage_feedback_follows_renumbered_tool_results() -> None:
+    async def keep(history: list[Message]) -> bool:
+        return False
+
+    def build() -> Any:
+        strategy = _composed(host_strategies={"keep": keep})
+        strategy.tool_results.trigger_fraction = 0.001
+        return strategy
+
+    raw = _conversation(2, payload_chars=0, record="OTHER-999")
+    for message in raw:
+        message.message_id = None
+    strategy = build()
+    initial = copy.deepcopy(raw)
+    await strategy(initial)
+    assert "lookup_1" in strategy.tool_results.recall_feedback(initial)
+    restored = build()
+    restored.restore_session_state(strategy.session_state())
+    rebuilt = [Message("user", ["new prefix"]), *raw]
+    feedback = restored.tool_results.recall_feedback(rebuilt)
+    assert "lookup_0" in feedback and "lookup_1" in feedback
+    for message in rebuilt:
+        if any(c.call_id == "call_0" for c in message.contents):
+            set_excluded(message, excluded=True, reason=HOST_EXCLUSION)
+    await restored.tool_results._apply_host_targets(rebuilt)
+    feedback = restored.tool_results.recall_feedback(rebuilt)
+    assert "lookup_1" in feedback and "lookup_0" not in feedback

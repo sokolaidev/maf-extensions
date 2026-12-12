@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
@@ -38,17 +39,24 @@ class HostDecisions:
     keys: tuple[str, ...] = ()
     excluded: tuple[str, ...] = ()
     consumed: tuple[str, ...] = ()
+    duplicate_counts: tuple[tuple[str, int], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "keys": list(self.keys),
             "excluded": list(self.excluded),
             "consumed": list(self.consumed),
+            **({"duplicate_counts": dict(self.duplicate_counts)} if self.duplicate_counts else {}),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> HostDecisions:
-        return cls(tuple(data["keys"]), tuple(data["excluded"]), tuple(data["consumed"]))
+        return cls(
+            tuple(data["keys"]),
+            tuple(data["excluded"]),
+            tuple(data["consumed"]),
+            tuple(sorted(data.get("duplicate_counts", {}).items())),
+        )
 
 
 @dataclass(frozen=True)
@@ -93,6 +101,18 @@ def _groups(messages: list[Message], originals: dict[int, str | None]) -> list[_
     return groups
 
 
+def _source_family(key: str) -> str:
+    return key.partition(":")[0].partition(".")[0]
+
+
+def _occurrence_counts(groups: list[_Group]) -> Counter[str]:
+    return Counter(_source_family(g.key) for g in groups if g.key is not None)
+
+
+def _missing_occurrences(counts: Counter[str], decisions: HostDecisions) -> set[str]:
+    return {key for key, previous in decisions.duplicate_counts if 0 < counts[key] < previous}
+
+
 def replay_exclusions(
     messages: list[Message], decisions: HostDecisions, handed: Handed | None
 ) -> bool:
@@ -103,8 +123,15 @@ def replay_exclusions(
         return False
     changed = False
     originals = host_source_keys(messages, handed) if handed is not None else {}
-    for group in _groups(messages, originals):
-        hide = group.removable and group.key in removed
+    groups = _groups(messages, originals)
+    missing = _missing_occurrences(_occurrence_counts(groups), decisions)
+    for group in groups:
+        hide = (
+            group.removable
+            and group.key is not None
+            and group.key in removed
+            and _source_family(group.key) not in missing
+        )
         for i in group.indices:
             message = messages[i]
             if hide and not message.additional_properties.get(EXCLUDED_KEY):
@@ -140,8 +167,11 @@ class _Proposal:
         self.messages = deepcopy(messages)
         self.members = tuple(self.messages)
         self.forms = [_form(m) for m in messages]
-        self.excluded = set(decisions.excluded)
-        self.consumed = set(decisions.consumed)
+        self.counts = _occurrence_counts(self.groups)
+        missing = _missing_occurrences(self.counts, decisions)
+        self.excluded = {key for key in decisions.excluded if _source_family(key) not in missing}
+        self.consumed = {key for key in decisions.consumed if _source_family(key) not in missing}
+        self.previous_counts = dict(decisions.duplicate_counts)
         self.calls: dict[tuple[int, int], str | None] = {}
         for group in self.groups:
             for i in group.indices:
@@ -156,6 +186,7 @@ class _Proposal:
                         if name in self.consumed:
                             part.additional_properties[_CONSUMED] = True
         self.hidden = [bool(m.additional_properties.get(EXCLUDED_KEY)) for m in messages]
+        self.reasons = [m.additional_properties.get(EXCLUDE_REASON_KEY) for m in messages]
         self.new_groups: list[range] = []
 
     def accept(self) -> None:
@@ -167,15 +198,23 @@ class _Proposal:
         for group in self.groups:
             span = group.indices
             hidden = [bool(self.messages[i].additional_properties.get(EXCLUDED_KEY)) for i in span]
-            if hidden == self.hidden[span.start : span.stop]:
+            reasons = [self.messages[i].additional_properties.get(EXCLUDE_REASON_KEY) for i in span]
+            prior_reasons = self.reasons[span.start : span.stop]
+            explicit = all(hidden) and all(
+                new is not None and new != old
+                for new, old in zip(reasons, prior_reasons, strict=True)
+            )
+            if hidden == self.hidden[span.start : span.stop] and not explicit:
                 continue
             if not all(hidden) or not group.removable or group.key is None:
                 raise ValueError(
                     "Host compaction requires a complete, uniquely identified, removable group."
                 )
             self.hidden[span.start : span.stop] = hidden
+            self.reasons[span.start : span.stop] = reasons
+            if group.key not in self.excluded:
+                self.new_groups.append(span)
             self.excluded.add(group.key)
-            self.new_groups.append(span)
         for (i, j), occurrence in self.calls.items():
             if self.messages[i].contents[j].additional_properties.get(_CONSUMED) is True:
                 if occurrence is None:
@@ -191,7 +230,12 @@ class _Proposal:
                     set_excluded(messages[i], excluded=True, reason=HOST_EXCLUSION)
         if not self.excluded and not self.consumed:
             return HostDecisions()
-        return HostDecisions(keys, tuple(sorted(self.excluded)), tuple(sorted(self.consumed)))
+        families = {_source_family(key) for key in self.excluded | self.consumed}
+        counts = ((key, self.counts[key] or self.previous_counts.get(key, 0)) for key in families)
+        duplicates = tuple(sorted((key, count) for key, count in counts if count > 1))
+        return HostDecisions(
+            keys, tuple(sorted(self.excluded)), tuple(sorted(self.consumed)), duplicates
+        )
 
 
 async def host_exclusions(
