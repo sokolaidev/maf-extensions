@@ -115,6 +115,29 @@ async def test_mixed_replacements_compare_each_component_with_its_originals(
     assert right not in repr(asdict(report)) and wrong not in repr(asdict(report))
 
 
+@pytest.mark.parametrize("separator", [" ", "\t", "\n  "])
+async def test_dotted_hostnames_keep_their_ports_in_judge_requests(separator):
+    prose = "api.example.com: 80.\nbackup.example.com: 81."
+    field = "Active port: 80."
+    sources = (f"api.example.com: {' ' * 128}80", f"backup.example.com: {' ' * 128}81")
+    strategy, history, _ = _pair(prose + separator + field, sources)
+    evidence = []
+
+    async def send(payload):
+        state = payload["state"]
+        if "role_claim" in payload["questions"]:
+            evidence.append(state["prose"])
+            return _answer(payload, "yes", 0.99)
+        evidence.append(state["records"]["record_0"]["candidate"])
+        return _answer(payload, "faithful", 0.99)
+
+    report = await strategy.measure_split_record_roles(
+        history, task="Which port serves api.example.com?", deployment="judge", send=send
+    )
+    assert [r.stage for r in report.request_details] == ["relevance", "prose", "fields"]
+    assert evidence == [prose, prose, field]
+
+
 @pytest.mark.parametrize(
     ("gate", "prose", "fields", "budget", "stages", "reason"),
     [

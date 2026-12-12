@@ -28,8 +28,9 @@ type _Stage = Literal["fields", "prose", "relevance"]
 
 _LIMIT = 0.90
 _FIELD = re.compile(
-    r"(?:\A|(?<=\n)|(?<=\.))[\t ]*[A-Za-z][A-Za-z0-9 /_-]*:[ \t]*"
-    r"(?:[A-Z]+-\d+|\d+)[ \t]*(?:\.(?=\s|$)|(?=\r?\n|$))"
+    r"(?:^[\t ]*|(?<=\.)[\t ]+)[A-Za-z][A-Za-z0-9 /_-]*:[ \t]*"
+    r"(?:[A-Z]+-\d+|\d+)[ \t]*(?:\.(?=\s|$)|(?=\r?\n|$))",
+    re.MULTILINE,
 )
 _RUBRIC = RecordRoleRubric(
     version="record-role-split-v1",
