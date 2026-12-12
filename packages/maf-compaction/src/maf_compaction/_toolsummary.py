@@ -3841,17 +3841,29 @@ class _HostRecallPrompt:
     ordinary_budget: Callable[[], int | None]
 
 
-def host_over_budget(messages: list[Message], tokens: int, budget: int) -> bool:
+HostBudget = int | Literal["full"] | None
+
+
+def host_budget_limit(budget: int) -> HostBudget:
+    """Read the ordinary request limit on the task that owns the middleware options."""
     prompt = _HOST_RECALL_PROMPT.get()
     if prompt is None:
-        return tokens > budget
+        return None
     try:
         ordinary = prompt.ordinary_budget()
     except _RecallPromptFull:
+        return "full"
+    return budget if ordinary is None else ordinary
+
+
+def host_over_budget(
+    messages: list[Message], tokens: int, budget: int, ordinary: HostBudget
+) -> bool:
+    if ordinary is None:
+        return tokens > budget
+    if ordinary == "full":
         return True
-    return included_token_count(_without_recall_prompt(messages)) > (
-        budget if ordinary is None else ordinary
-    )
+    return included_token_count(_without_recall_prompt(messages)) > ordinary
 
 
 _HOST_RECALL_PROMPT: ContextVar[_HostRecallPrompt | None] = ContextVar(

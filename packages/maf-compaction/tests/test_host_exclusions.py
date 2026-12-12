@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import logging
 import threading
@@ -943,7 +944,16 @@ async def test_queued_recall_keeps_refetchable_prefix_on_the_ordinary_retry() ->
         assert strategy.refetchable_results_shortened == 0
         ctx.result = ChatResponse(messages=[Message("assistant", ["answer"])])
 
-    await middleware.process(ctx, send)
+    middleware_task = asyncio.current_task()
+    budget_calls = []
+
+    def request_budget() -> int:
+        budget_calls.append(asyncio.current_task() is middleware_task)
+        return 2000
+
+    await middleware.process(ctx, send, request_budget=request_budget)
+    assert budget_calls and all(budget_calls)
+    assert not middleware.recall_disabled
 
 
 @pytest.mark.parametrize("kind", ["record", "summary", "note"])

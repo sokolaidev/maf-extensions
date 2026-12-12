@@ -204,6 +204,7 @@ from ._toolsummary import (
     PRESERVE_REASON_UNRECORDED,
     RECALL_TOOL_NAME,
     REFETCHABLE_HOLD,
+    HostBudget,
     RecordDecisions,
     ToolResultAnchoredSummarizationCompactionStrategy,
     _call_identity,  # pyright: ignore[reportPrivateUsage]
@@ -221,6 +222,7 @@ from ._toolsummary import (
     consolidatable_record_groups,
     covered_tools,
     find_record_index,
+    host_budget_limit,
     host_over_budget,
     merged_record_messages,
     record_anchor_position,
@@ -4490,13 +4492,21 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 shed_sources = await off_loop(steady.shed_sources, messages)
         trigger_tokens = int(self._budget * self.tool_results.trigger_fraction)
         refetched = False
-        if self._refetch_notices and (entry_tokens > trigger_tokens or self._refetchable_edits):
+        refetch_due = bool(
+            self._refetch_notices and (entry_tokens > trigger_tokens or self._refetchable_edits)
+        )
+        ordinary = (
+            host_budget_limit(self._budget)
+            if self._host_strategies or self._superseded or refetch_due
+            else None
+        )
+        if refetch_due:
             with self._stage(PassStage.RECORDS):
                 refetched, entry_tokens = await off_loop(
-                    self._apply_refetchable, messages, entry_tokens, trigger_tokens
+                    self._apply_refetchable, messages, entry_tokens, trigger_tokens, ordinary
                 )
         over_budget = (
-            host_over_budget(messages, entry_tokens, self._budget)
+            host_over_budget(messages, entry_tokens, self._budget, ordinary)
             if self._superseded is not None
             else entry_tokens > self._budget
         )
@@ -4515,7 +4525,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             with (
                 self._stage(PassStage.HOST),
                 _yielding_when(
-                    over_budget=host_over_budget(messages, entry_tokens, self._budget),
+                    over_budget=host_over_budget(messages, entry_tokens, self._budget, ordinary),
                     policy=self.overflow_policy,
                 ),
             ):
@@ -4643,7 +4653,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         return replayed, positional_shed_sources(messages), included_token_count(messages)
 
     def _apply_refetchable(
-        self, messages: list[Message], entry_tokens: int, trigger_tokens: int
+        self,
+        messages: list[Message],
+        entry_tokens: int,
+        trigger_tokens: int,
+        ordinary: HostBudget = None,
     ) -> tuple[bool, int]:
         handed = self._pass_handed
         before_edit = None if handed is None else handed.editing
@@ -4666,7 +4680,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             entry_tokens = self._remeasured(messages)
         if fresh and entry_tokens > trigger_tokens:
             yielding = self.overflow_policy == "shed" and host_over_budget(
-                messages, entry_tokens, self._budget
+                messages, entry_tokens, self._budget, ordinary
             )
             barrier = -1 if yielding else _last_reasoning_index(messages)
             new = 0
