@@ -286,7 +286,11 @@ def test_failed_compiler_diagnostics_are_bounded_and_do_not_qualify(tmp_path, mo
     (tmp_path / "report.json").write_text(json.dumps(value))
     (tmp_path / "owner").mkdir()
     (tmp_path / "owner/owner").write_text("a" * 32)
-    result = {"completed": False, "status": "incomplete", "diagnostics": "exec failed PRIVATE_SENTINEL"}
+    result = {
+        "completed": False,
+        "status": "incomplete",
+        "diagnostics": "exec failed PRIVATE_SENTINEL",
+    }
     line = json.dumps({"projected": {"result": {"details": {"structuredContent": result}}}})
     path = tmp_path / "tool-evidence.jsonl"
     path.write_text((line + "\n") * 40)
@@ -296,5 +300,7 @@ def test_failed_compiler_diagnostics_are_bounded_and_do_not_qualify(tmp_path, mo
     assert public["error_code"] == "compiler-incomplete"
     assert public["tool_evidence_sha256"] == report.digest(path)
     assert len(public["compiler_diagnostics"]) == 32
-    assert all(item["failure_signals"] == ["exec-failed"] for item in public["compiler_diagnostics"])
+    assert all(
+        item["failure_signals"] == ["exec-failed"] for item in public["compiler_diagnostics"]
+    )
     assert "PRIVATE_SENTINEL" not in json.dumps(public)
