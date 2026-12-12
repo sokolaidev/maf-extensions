@@ -2519,7 +2519,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
     ) -> dict[int, str]:
         sources = host_occurrence_keys(messages, spans) if self._track_host_targets else {}
         return {
-            group["start_index"]: sources.get(id(messages[group["start_index"]]))
+            group["start_index"]: sources.get(id(messages[int(group["start_index"])]))
             or str(group["group_id"])
             for group in spans
         }
