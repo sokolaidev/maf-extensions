@@ -98,21 +98,31 @@ def observations(
         }
         diagnostic_values = {
             "envelope": {"object", "other"},
-            **{key: {"missing", "object", "array", "string", "null", "other"}
-               for key in ("tool", "result", "error")},
+            **{
+                key: {"missing", "object", "array", "string", "null", "other"}
+                for key in ("tool", "result", "error")
+            },
             "identity": {"match", "mismatch"},
-            **{key: {"missing", "wrong-type", "match", "mismatch"}
-               for key in ("tool_id", "tool_name", "tool_source")},
+            **{
+                key: {"missing", "wrong-type", "match", "mismatch"}
+                for key in ("tool_id", "tool_name", "tool_source")
+            },
             "result_error": {"missing", "true", "false", "invalid"},
-            **{key: {"present", "absent"}
-               for key in ("error_session", "error_http_404", "error_connection", "error_catalog")},
+            **{
+                key: {"present", "absent"}
+                for key in ("error_session", "error_http_404", "error_connection", "error_catalog")
+            },
         }
         diagnostics = provider.get("tool_result_diagnostics", [])
         if isinstance(diagnostics, list):
             public["provider"]["tool_result_diagnostics"] = [
-                {key: item[key] for key, allowed in diagnostic_values.items()
-                 if isinstance(item.get(key), str) and item[key] in allowed}
-                for item in diagnostics[:32] if isinstance(item, dict)
+                {
+                    key: item[key]
+                    for key, allowed in diagnostic_values.items()
+                    if isinstance(item.get(key), str) and item[key] in allowed
+                }
+                for item in diagnostics[:32]
+                if isinstance(item, dict)
             ]
         hashes = provider.get("response_model_sha256", [])
         accepted = (

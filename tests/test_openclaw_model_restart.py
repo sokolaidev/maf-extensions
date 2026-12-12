@@ -370,6 +370,7 @@ def test_timeout_drains_restart_before_process_teardown(
     monkeypatch.setattr(agent, "model_settings", lambda mode: ("", "", ""))
     monkeypatch.setattr(agent, "program", lambda name: name)
     monkeypatch.setattr(agent, "install", lambda *args: (tmp_path / "python", tmp_path, {}))
+
     def execute(command: list[str], *args: Any, **kwargs: Any) -> str:
         if "events" in command:
             order.append("capture")
@@ -1212,7 +1213,9 @@ def test_projection_diagnostics_distinguish_missing_and_changed_identity(
         ({"message": ["PRIVATE_SENTINEL"]}, None),
     ],
 )
-def test_error_envelope_diagnostics_never_publish_the_message(error: Any, signal: str | None) -> None:
+def test_error_envelope_diagnostics_never_publish_the_message(
+    error: Any, signal: str | None
+) -> None:
     observe = agent.check_turn.__globals__["projection_observation"]
     result = observe({"error": error})
     assert result["tool"] == result["result"] == "missing"
@@ -1269,8 +1272,13 @@ def test_collector_bounds_diagnostics_and_filters_untrusted_values() -> None:
     value = model_sample()
     value["passed"] = False
     value["provider"]["tool_result_diagnostics"] = [
-        {"identity": "match", "error_session": "present", "tool_id": "PRIVATE_SENTINEL",
-         "private": "PRIVATE_SENTINEL", "result_error": {"secret": "PRIVATE_SENTINEL"}},
+        {
+            "identity": "match",
+            "error_session": "present",
+            "tool_id": "PRIVATE_SENTINEL",
+            "private": "PRIVATE_SENTINEL",
+            "result_error": {"secret": "PRIVATE_SENTINEL"},
+        },
     ] * 40
     public, accepted = report.observations(value, "model")
     assert not accepted

@@ -416,8 +416,16 @@ def capture_container_events(docker: str, root: Path, scope: str, start: float) 
     """Retain owner-scoped events independently of compiler-result acceptance."""
     raw = execute(
         [
-            docker, "events", "--since", str(start), "--until", str(time.time()),
-            "--filter", "label=maf-sandbox.scope=" + scope, "--format", "{{json .}}",
+            docker,
+            "events",
+            "--since",
+            str(start),
+            "--until",
+            str(time.time()),
+            "--filter",
+            "label=maf-sandbox.scope=" + scope,
+            "--format",
+            "{{json .}}",
         ],
         root,
         timeout=30,
