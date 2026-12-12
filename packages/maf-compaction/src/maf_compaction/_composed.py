@@ -80,7 +80,8 @@ from ._carryover import CarriedView, Handed, Resumed
 from ._carryover import logger as _carryover_logger
 from ._earlier_layout import EarlierLayout
 from ._handed_form import handed_form
-from ._host_exclusions import HostDecisions, host_exclusions, host_source_keys, replay_exclusions
+from ._host_exclusions import HostDecisions, host_exclusions, replay_exclusions
+from ._host_sources import host_source_keys, pass_host_sources
 from ._judge_policy import RecordRoleIdentity, RecordRolePolicy
 from ._media import MediaTokenEstimator, annotate_token_counts, structural_counter
 from ._merge_coverage import LossyMerge, MergeCoverage
@@ -216,6 +217,7 @@ from ._toolsummary import (
     consolidatable_record_groups,
     covered_tools,
     find_record_index,
+    host_over_budget,
     merged_record_messages,
     record_anchor_position,
     record_bodies,
@@ -4348,13 +4350,20 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             records = None
             if stored is not None and not normalized and not refusals:
                 records = await off_loop(self._stored_records, messages, stored)
-        with self.user_turns.replay_scope(messages, refusals=frozenset(refusals)):
-            if records is None:
-                changed, sources, entry_tokens = await self._compact(
-                    messages, steady=steady, tokens=tokens
-                )
-            else:
-                changed, sources, entry_tokens = await self._compact(messages, stored=records)
+        originals = None
+        if self._host_strategies:
+            originals = await off_loop(host_source_keys, messages, self._pass_handed)
+        source_token = pass_host_sources.set(originals)
+        try:
+            with self.user_turns.replay_scope(messages, refusals=frozenset(refusals)):
+                if records is None:
+                    changed, sources, entry_tokens = await self._compact(
+                        messages, steady=steady, tokens=tokens
+                    )
+                else:
+                    changed, sources, entry_tokens = await self._compact(messages, stored=records)
+        finally:
+            pass_host_sources.reset(source_token)
         return changed or normalized, sources, entry_tokens
 
     async def _compact(
@@ -4381,11 +4390,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         trigger_tokens = int(self._budget * self.tool_results.trigger_fraction)
         across_reasoning = entry_tokens > self._budget and self.overflow_policy == "shed"
         superseded = False
-        original_groups: dict[int, str | None] = {}
-        if self._host_strategies and (
-            self._pass_handed is not None or self._superseded is not None
-        ):
-            original_groups = await off_loop(host_source_keys, messages, self._pass_handed)
         if steady is None or self._superseded is not None:
             with self._stage(PassStage.SUPERSEDED):
                 superseded, entry_tokens = await off_loop(
@@ -4399,11 +4403,15 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             with (
                 self._stage(PassStage.HOST),
                 _yielding_when(
-                    over_budget=entry_tokens > self._budget, policy=self.overflow_policy
+                    over_budget=host_over_budget(messages, entry_tokens, self._budget),
+                    policy=self.overflow_policy,
                 ),
             ):
                 decisions, groups = await host_exclusions(
-                    messages, self._host_strategies, self._host_decisions, original_groups
+                    messages,
+                    self._host_strategies,
+                    self._host_decisions,
+                    pass_host_sources.get() or {},
                 )
                 host_changed = decisions != self._host_decisions or groups > 0
                 self._host_decisions = decisions

@@ -83,6 +83,7 @@ from ._artifacts import (
     is_written_record,
     normalize_compaction_artifacts,
 )
+from ._host_sources import host_occurrence_keys
 from ._media import MEDIA_TYPES, annotate_token_counts
 from ._occurrences import ContentPosition, function_result_candidates
 from ._offload import off_loop
@@ -3251,27 +3252,33 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
     async def _apply_host_targets(self, messages: list[Message]) -> bool:
         await off_loop(self._retire_host_targets, messages)
         refresh = _HOST_RECALL_PROMPT.get()
-        return refresh(messages) if refresh is not None else False
+        try:
+            return refresh.refresh(messages) if refresh is not None else False
+        finally:
+            if self._reforce is not None and not self._reforce.targets:
+                self._reforce = None
 
     def _retire_host_targets(self, messages: list[Message]) -> None:
         hidden: set[str] = set()
         visible: set[str] = set()
-        for group in group_messages(messages):
+        spans = group_messages(messages)
+        sources = host_occurrence_keys(messages, spans)
+        for group in spans:
             if group["kind"] == "tool_call":
                 key = str(group["group_id"])
                 members = messages[int(group["start_index"]) : int(group["end_index"]) + 1]
                 if any(is_host_excluded(m) for m in members):
                     hidden.add(key)
+                    source = sources[id(members[0])]
+                    if source is not None and self._value_sources.pop(source, None) is not None:
+                        self._value_target_groups = max(0, self._value_target_groups - 1)
                 else:
                     visible.add(key)
-        hidden -= visible
         if not hidden:
             return
-        for key in hidden.intersection(self._value_sources):
-            self._value_sources.pop(key)
-            self._value_target_groups = max(0, self._value_target_groups - 1)
         if self._value_targets is not None:
             self._value_targets = {v for values in self._value_sources.values() for v in values}
+        hidden -= visible
         self._uncovered.difference_update(hidden)
         if self._reforce is not None:
             self._reforce.targets -= hidden
@@ -3337,8 +3344,10 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             return
         values = {value for _, _, group_values in candidates for value in group_values}
         if self._track_host_targets:
+            sources = host_occurrence_keys(messages, group_messages(messages))
             for group, _, group_values in candidates:
-                self._value_sources.setdefault(str(group["group_id"]), set()).update(group_values)
+                source = sources[id(messages[int(group["start_index"])])]
+                self._value_sources.setdefault(source or "", set()).update(group_values)
         if self._value_targets is None:
             self._value_targets = set()
             self._value_target_anchor = anchor
@@ -3732,7 +3741,26 @@ class _RecallTooLarge(Exception):
     """A recall call and its result cannot fit the next request together."""
 
 
-_HOST_RECALL_PROMPT: ContextVar[Callable[[list[Message]], bool] | None] = ContextVar(
+@dataclass(frozen=True)
+class _HostRecallPrompt:
+    refresh: Callable[[list[Message]], bool]
+    ordinary_budget: Callable[[], int | None]
+
+
+def host_over_budget(messages: list[Message], tokens: int, budget: int) -> bool:
+    prompt = _HOST_RECALL_PROMPT.get()
+    if prompt is None:
+        return tokens > budget
+    try:
+        ordinary = prompt.ordinary_budget()
+    except _RecallPromptFull:
+        return True
+    return included_token_count(_without_recall_prompt(messages)) > (
+        budget if ordinary is None else ordinary
+    )
+
+
+_HOST_RECALL_PROMPT: ContextVar[_HostRecallPrompt | None] = ContextVar(
     "host_recall_prompt", default=None
 )
 
@@ -4633,7 +4661,9 @@ class ToolResultRecallMiddleware(ChatMiddleware):
 
         async def compact(messages: list[Message]) -> bool:
             nonlocal kept_sent
-            token = _HOST_RECALL_PROMPT.set(refresh_host_targets if asking else None)
+            token = _HOST_RECALL_PROMPT.set(
+                _HostRecallPrompt(refresh_host_targets, ordinary_budget) if asking else None
+            )
             try:
                 changed = await compact_pass(messages)
             finally:
