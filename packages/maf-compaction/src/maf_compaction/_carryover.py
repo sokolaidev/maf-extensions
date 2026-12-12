@@ -333,6 +333,8 @@ class CarriedView:
         self.settled_tools: SettledTools | None = None
         #: Why :attr:`settled_tools` is empty, for the next pass's log line.
         self.settled_decline = SettledDecline.UNSETTLED
+        #: The parts of the pass that left this view that changed the list.
+        self.settled_edits: tuple[str, ...] = ()
         self.earlier_layout: EarlierLayout | None = None
         self.portable = (
             handed.portable

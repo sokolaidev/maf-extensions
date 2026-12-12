@@ -71,6 +71,8 @@ from maf_compaction import (
 )
 from maf_compaction._anchored import AnchoredCompactionStrategy, _is_marker
 from maf_compaction._carryover import CarriedView, Handed, _positions, _removals_unfit, apply_view
+from maf_compaction._composed import ListEdit
+from maf_compaction._pass_seconds import PassStage
 from maf_compaction._preserve import IN_LINKED_GROUP, MIXED_ATTRIBUTION
 from maf_compaction._request import RECALL_PROMPT_KEY
 from maf_compaction._summary_input import summary_input_tokens
@@ -569,6 +571,42 @@ async def test_each_carried_pass_says_why_it_did_not_reuse_its_settled_rounds(
         "; settled rounds not reused: the decisions or settings moved (keep_head_groups)",
         "; settled rounds reused",
     ]
+
+
+async def test_a_carried_pass_names_the_part_of_the_pass_before_that_changed_the_list(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    strategy, _, _, handed = await _applied(9, 4)
+    host = _Rebuilding(handed)
+    original = strategy._last_resort
+
+    async def chained(*args: Any, **kwargs: Any) -> bool:
+        await original(*args, **kwargs)
+        return True
+
+    notes: list[str] = []
+    for call in range(1, 6):
+        monkeypatch.setattr(strategy, "_last_resort", chained if call == 3 else original)
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+            await _compact(strategy, host.hand())
+        (line,) = [r.getMessage() for r in caplog.records if "Compaction pass:" in r.getMessage()]
+        _, note, rest = line.partition("; settled rounds")
+        notes.append(note + rest.partition("; seconds:")[0])
+        host.answered(call)
+
+    assert notes[3] == "; settled rounds not reused: the pass before changed the list (chain)"
+    assert notes[2] == notes[4] == "; settled rounds reused"
+
+
+def test_the_parts_that_changed_the_list_are_named_in_pass_order() -> None:
+    stages = [stage.value for stage in PassStage]
+    named = [edit.value for edit in ListEdit if edit is not ListEdit.USER_SUMMARIES]
+    assert named == [stage for stage in stages if stage in named]
+    # Summaries are put back after the record phase, at the start of the user-turn phase.
+    order = list(ListEdit)
+    assert order.index(ListEdit.RECORDS) < order.index(ListEdit.USER_SUMMARIES)
+    assert order.index(ListEdit.USER_SUMMARIES) < order.index(ListEdit.USER_TURNS)
 
 
 @pytest.mark.parametrize(("shape", "share"), _SHAPES)
