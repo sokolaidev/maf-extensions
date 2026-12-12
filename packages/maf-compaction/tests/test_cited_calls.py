@@ -1,0 +1,146 @@
+"""A record covers a tool group with no distinctive values by citing its calls.
+
+Prose results give the value rule nothing to check, and counting a tool's name over every
+group in front of the record cannot say which call a mention accounts for. A record that
+names the tool and quotes a call's string arguments has said which, so each such group is
+judged on its own calls.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from agent_framework import Message
+from agent_framework._compaction import EXCLUDED_KEY, annotate_message_groups
+from test_record_budget import _size, _Summarizer
+from test_summarizer_records import _stopped
+
+from maf_compaction._toolsummary import (
+    ToolResultAnchoredSummarizationCompactionStrategy,
+    build_record_message,
+    find_record_index,
+)
+
+_TOOL = "search_docs"
+_PROSE = "The service scales on demand and bills for what runs. "
+
+
+def _search(
+    index: int, query: str | None, *, result: str = _PROSE * 8, tool: str = _TOOL
+) -> list[Message]:
+    arguments: dict[str, Any] = {"top": 5} if query is None else {"query": query, "top": 5}
+    return [
+        Message(
+            role="assistant",
+            contents=[
+                {
+                    "type": "function_call",
+                    "call_id": f"call{index}",
+                    "name": tool,
+                    "arguments": json.dumps(arguments),
+                }
+            ],
+            message_id=f"c{index}",
+        ),
+        Message(
+            role="tool",
+            contents=[{"type": "function_result", "call_id": f"call{index}", "result": result}],
+            message_id=f"r{index}",
+        ),
+    ]
+
+
+def _history(*groups: list[Message]) -> list[Message]:
+    messages = [
+        Message(role="system", contents=["You are an assistant."], message_id="sys"),
+        Message(role="user", contents=["Look everything up."], message_id="task"),
+    ]
+    for group in groups:
+        messages += group
+    messages.append(Message(role="user", contents=["Now compare them."], message_id="last"))
+    annotate_message_groups(messages)
+    return messages
+
+
+def _half(messages: list[Message]) -> ToolResultAnchoredSummarizationCompactionStrategy:
+    return _stopped(_Summarizer(), budget=_size(messages)).tool_results
+
+
+def _covered(messages: list[Message], text: str, batch: slice = slice(None)) -> list[str]:
+    half = _half(messages)
+    groups = half.unrecorded_groups(messages)[batch]
+    return [
+        str(messages[group["start_index"]].message_id)
+        for group in half.groups_covered_by(messages, groups, text)
+    ]
+
+
+def _cite(query: str) -> str:
+    return f"{_TOOL} for '{query}' returned an overview of how the service scales."
+
+
+def test_a_record_cut_short_covers_the_calls_it_cites() -> None:
+    queries = ["scale rules", "storage mounts", "health probes"]
+    messages = _history(*(_search(i, query) for i, query in enumerate(queries)))
+
+    assert _covered(messages, " ".join(map(_cite, queries))) == ["c0", "c1", "c2"]
+    assert _covered(messages, " ".join(map(_cite, queries[:2]))) == ["c0", "c1"]
+
+
+def test_an_older_uncovered_group_does_not_refuse_a_record_of_a_later_call() -> None:
+    messages = _history(_search(0, "scale rules"), _search(1, "storage mounts"))
+
+    assert _covered(messages, _cite("storage mounts"), slice(1, None)) == ["c1"]
+
+
+def test_a_call_made_twice_needs_two_accounts() -> None:
+    messages = _history(_search(0, "scale rules"), _search(1, "scale rules"))
+
+    assert _covered(messages, _cite("scale rules")) == []
+    assert _covered(messages, _cite("scale rules") + " " + _cite("scale rules")) == ["c0", "c1"]
+
+
+def test_the_arguments_are_quoted_as_a_phrase_beside_the_tools_name() -> None:
+    messages = _history(_search(0, "scale rules"), _search(1, "storage mounts"))
+
+    assert _covered(messages, "A search for 'scale rules' returned an overview.") == []
+    assert _covered(messages, f"{_TOOL} returned rules about how to scale.") == []
+    assert _covered(messages, f"{_TOOL} returned the rules of scale.") == []
+
+
+def test_a_call_with_no_string_argument_is_left_to_the_name_count() -> None:
+    messages = _history(_search(0, None), _search(1, None))
+
+    assert _covered(messages, f"{_TOOL} returned an overview.") == []
+    assert _covered(messages, f"{_TOOL} returned an overview. {_TOOL} did again.") == ["c0", "c1"]
+
+
+def test_a_group_holding_values_is_still_judged_by_its_values() -> None:
+    messages = _history(
+        _search(0, "scale rules", result="Limit ACA-104857 applies. " + _PROSE * 8),
+        _search(1, "storage mounts"),
+    )
+    text = _cite("scale rules") + " " + _cite("storage mounts")
+
+    assert _covered(messages, text) == ["c1"]
+    assert _covered(messages, text + " Limit ACA-104857.") == ["c0", "c1"]
+
+
+def test_a_pass_drops_only_the_groups_whose_calls_the_record_cites() -> None:
+    messages = _history(
+        _search(0, "scale rules"), _search(1, "storage mounts"), _search(2, "health probes")
+    )
+    messages.insert(-1, build_record_message(_cite("scale rules") + " " + _cite("health probes")))
+    annotate_message_groups(messages)
+    anchor = find_record_index(messages)
+    assert anchor is not None
+
+    assert _half(messages)._drop_before(messages, anchor)
+
+    dropped = {
+        message.message_id
+        for message in messages
+        if message.additional_properties.get(EXCLUDED_KEY, False)
+    }
+    assert dropped == {"c0", "r0", "c2", "r2"}

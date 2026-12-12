@@ -949,6 +949,51 @@ def _distinctive_tokens(text: str) -> set[str]:
 
 type _RecordCandidate = tuple[dict[str, Any], set[str], frozenset[str]]
 
+#: One call as a record can cite it: its tool's name and each string among its arguments.
+type _CallCitation = tuple[str, tuple[tuple[str, ...], ...]]
+
+
+def _argument_phrases(arguments: Any) -> tuple[tuple[str, ...], ...]:
+    """Return each string among a call's arguments as the tokens a record quotes it in.
+
+    Strings only: a count or a flag is a token any record holds. Empty when the arguments
+    cannot be read, as after a pass shortened them.
+    """
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            return ()
+    if not isinstance(arguments, Mapping):
+        return ()
+    phrases: set[tuple[str, ...]] = set()
+    pending: list[Any] = list(arguments.values())
+    while pending:
+        value = pending.pop()
+        if isinstance(value, Mapping):
+            pending.extend(value.values())
+        elif isinstance(value, (list, tuple)):
+            pending.extend(value)
+        elif isinstance(value, str) and (phrase := tuple(_tokens(value))):
+            phrases.add(phrase)
+    return tuple(sorted(phrases))
+
+
+def _call_citations(
+    messages: Sequence[Message], group: dict[str, Any]
+) -> tuple[_CallCitation, ...]:
+    """Return how a record would cite each call of ``group``; empty if any call has no phrase."""
+    citations: list[_CallCitation] = []
+    for message in messages[group["start_index"] : group["end_index"] + 1]:
+        for content in message.contents:
+            if content.type != "function_call":
+                continue
+            phrases = _argument_phrases(content.arguments)
+            if not content.name or not phrases:
+                return ()
+            citations.append((str(content.name), phrases))
+    return tuple(citations)
+
 
 DEFAULT_RESULT_TOKEN_CACHE_BYTES: Final = 64 * 1024 * 1024
 # Bump when group text, distinctive tokens or table-row handling changes their meaning.
@@ -3175,12 +3220,20 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 return []
             recall_results = _recall_results(messages)
             candidates = self._record_candidates(messages, anchor, recall_results)
-            _, quoted, named = self._record_coverage(messages, anchor, candidates, recall_results)
+            _, quoted, named, cited = self._record_coverage(
+                messages, anchor, candidates, recall_results
+            )
             return [
                 group
                 for group, names, values in candidates
                 if (int(group["start_index"]), int(group["end_index"])) in wanted
-                and self._is_covered(quoted, names=names, values=values, named=named)
+                and self._is_covered(
+                    quoted,
+                    names=names,
+                    values=values,
+                    named=named,
+                    cited=int(group["start_index"]) in cited,
+                )
             ]
         finally:
             del messages[insertion]
@@ -3394,14 +3447,20 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         record_index = find_record_index(messages)
         if record_index is not None:
             preceding = [item for item in candidates if item[0]["end_index"] < record_index]
-            _, quoted, named = self._record_coverage(
+            _, quoted, named, cited = self._record_coverage(
                 messages, record_index, preceding, recall_results
             )
             candidates = [
                 (group, names, values)
                 for group, names, values in candidates
                 if group["end_index"] >= record_index
-                or not self._is_covered(quoted, names=names, values=values, named=named)
+                or not self._is_covered(
+                    quoted,
+                    names=names,
+                    values=values,
+                    named=named,
+                    cited=int(group["start_index"]) in cited,
+                )
             ]
         candidates = [
             candidate
@@ -3496,18 +3555,75 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         anchor: int,
         candidates: list[_RecordCandidate],
         recall_results: dict[int, str],
-    ) -> tuple[str, set[str], set[str]]:
-        """Read standing records against only the candidates that precede their anchor."""
+    ) -> tuple[str, set[str], set[str], set[int]]:
+        """Read standing records against only the candidates that precede their anchor.
+
+        Returns:
+            The records' text, its tokens, the tools it names as often as the candidates call
+            them, and the start of each candidate holding no distinctive value whose every call
+            it cites (:meth:`_cited_groups`).
+        """
         record = "\n".join(
             text
             for message in messages[: anchor + 1]
             if (text := _record_text(message, recall_results))
         )
         quoted = set(_tokens(record, fold_case=False))
-        mentions = Counter(_tokens(record))
+        tokens = _tokens(record)
+        mentions = Counter(tokens)
         demand = Counter(name for _, names, _ in candidates for name in names)
         named = {name for name, needed in demand.items() if mentions[name.lower()] >= needed}
-        return record, quoted, named
+        cited = self._cited_groups(messages, candidates, tokens, mentions)
+        return record, quoted, named, cited
+
+    @staticmethod
+    def _cited_groups(
+        messages: list[Message],
+        candidates: list[_RecordCandidate],
+        tokens: list[str],
+        mentions: Counter[str],
+    ) -> set[int]:
+        """Return the value-free candidates whose calls the record cites one by one.
+
+        A call is cited when the record names its tool and quotes every string among its
+        arguments, token for token. Candidates making the same call need as many quotes as
+        there are of them, so a repeated call is not covered by one account of it.
+        """
+        if all(values for _, _, values in candidates):
+            return set()
+        calls = {
+            int(group["start_index"]): (_call_citations(messages, group), bool(values))
+            for group, _, values in candidates
+        }
+        demand = Counter(call for citations, _ in calls.values() for call in citations)
+        starts: dict[str, list[int]] = {}
+        for position, token in enumerate(tokens):
+            starts.setdefault(token, []).append(position)
+        quotes: dict[_CallCitation, int] = {}
+
+        def quoted_times(call: _CallCitation) -> int:
+            if call not in quotes:
+                name, phrases = call
+                quotes[call] = (
+                    min(
+                        sum(
+                            tuple(tokens[at : at + len(phrase)]) == phrase
+                            for at in starts.get(phrase[0], ())
+                        )
+                        for phrase in phrases
+                    )
+                    if mentions[name.lower()]
+                    else 0
+                )
+            return quotes[call]
+
+        return {
+            start
+            for start, (citations, valued) in calls.items()
+            if citations
+            and not valued
+            and all(quoted_times(call) >= demand[call] for call in citations)
+        }
 
     def _drop_before(self, messages: list[Message], anchor: int) -> bool:
         """Exclude the tool groups the record demonstrably covers, and only those.
@@ -3558,6 +3674,16 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         rule is a weaker instrument, and a weaker instrument is the right answer where the
         stronger one has nothing to read.
 
+        **A call the record cites is told apart by its arguments.** A record that names a
+        tool and quotes a call's string arguments, *"lookup_eu for 'scale rules' returned..."*,
+        has said which call it accounts for, so a group whose every call is cited that way is
+        covered whatever else calls the same tool: an older group no record covered does not
+        raise the bar for it, and an answer cut off at the output limit covers the calls it
+        reached. This is evidence of which call, not of what the call returned, and no more
+        than the name test claims; :meth:`_cited_groups` holds the rule. A call with no string
+        argument, or with arguments a pass has shortened, has nothing to be cited by and is
+        left to the count below.
+
         **Repeated calls to the same tool cannot be told apart by name.** Six calls to
         ``lookup_eu`` produce six groups and one name, and a record grouped by tool mentions
         that name once, so the name alone cannot say which of the six it accounted for. The
@@ -3598,7 +3724,9 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         """
         recall_results = _recall_results(messages)
         candidates = self._record_candidates(messages, anchor, recall_results)
-        record, quoted, named = self._record_coverage(messages, anchor, candidates, recall_results)
+        record, quoted, named, cited = self._record_coverage(
+            messages, anchor, candidates, recall_results
+        )
         source_rows = Counter(
             row
             for message in messages
@@ -3625,7 +3753,13 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         )
         for group, names, values in candidates:
             members = messages[group["start_index"] : group["end_index"] + 1]
-            if not self._is_covered(quoted, names=names, values=values, named=named):
+            if not self._is_covered(
+                quoted,
+                names=names,
+                values=values,
+                named=named,
+                cited=int(group["start_index"]) in cited,
+            ):
                 group_id = keys.get(group["start_index"], str(group["group_id"]))
                 uncovered.add(group_id)
                 if self.record_target_tokens is not None:
@@ -3768,7 +3902,13 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         self._preserved = uncovered & self._settled
 
     def _is_covered(
-        self, quoted: set[str], *, names: set[str], values: frozenset[str], named: set[str]
+        self,
+        quoted: set[str],
+        *,
+        names: set[str],
+        values: frozenset[str],
+        named: set[str],
+        cited: bool = False,
     ) -> bool:
         """Return whether one group's contents demonstrably survive in the record.
 
@@ -3779,6 +3919,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             names: The functions called inside the group.
             values: The distinctive tokens its results contained, case kept.
             named: Function names the record mentions as often as they are called.
+            cited: Whether the record cites each of the group's calls by its arguments.
 
         Returns:
             True when the group may be deleted.
@@ -3792,7 +3933,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         # No names either means a span of results whose declaration sits outside it, so there
         # is nothing at all to check the record against. Kept, on the same principle as
         # everything else here.
-        return bool(names) and names.issubset(named)
+        return bool(names) and (cited or names.issubset(named))
 
     def _excluded(self, messages: list[Message]) -> int:
         """Return how many messages are currently excluded, for tests and diagnostics."""
