@@ -70,11 +70,33 @@ type RecordRoleJudge = Callable[
 type _Decision = Literal["accept", "refuse", "undecided"]
 
 
-async def _judge_response(
-    judge: RecordRoleJudge, batch: RecordRoleBatch
-) -> Mapping[int, RecordRoleVerdict] | RecordRoleResponse:
-    """Await a host callback in a task with its own cancellation state."""
-    return await judge(batch)
+async def timed_decision[T](call: Callable[[], Awaitable[T]], seconds: float) -> T:
+    """Apply a cooperative per-request deadline while preserving caller cancellation."""
+
+    async def invoke() -> T:
+        return await call()
+
+    owner = asyncio.current_task()
+    cancellations = owner.cancelling() if owner is not None else 0
+    request = None
+    deadline = asyncio.timeout(seconds)
+    try:
+        try:
+            async with deadline:
+                request = asyncio.create_task(invoke())
+                response = await request
+        finally:
+            if (owner is not None and owner.cancelling() > cancellations) or (
+                request is not None and request.cancelling() and not deadline.expired()
+            ):
+                raise asyncio.CancelledError
+    except Exception as exc:
+        if deadline.expired():
+            raise TimeoutError from exc
+        raise
+    if deadline.expired():
+        raise TimeoutError
+    return response
 
 
 @dataclass(frozen=True)
@@ -104,6 +126,10 @@ class RecordRoleRequest:
     input_tokens: int | None
     output_tokens: int | None
     model_id: str | None = None
+    stage: Literal["relevance", "prose", "fields"] | None = None
+    label: str | None = None
+    probability: float | None = None
+    error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -217,6 +243,7 @@ class RecordRolePass:
         identity: RecordRoleIdentity | None = None,
         cache: RecordRoleCache | None = None,
         closing_user: Message | None = None,
+        preserve_cached_verdicts: bool = False,
     ) -> None:
         if type(max_requests) is not int or max_requests < 0:
             raise ValueError("max_requests must be a non-negative integer")
@@ -228,7 +255,11 @@ class RecordRolePass:
         self.policy = policy if policy is not None else RecordRolePolicy()
         self.identity = identity
         self.cache = cache if cache is not None else RecordRoleCache()
-        self.generation = self.cache.begin(identity, self.policy)
+        self.generation = (
+            self.cache.advance()
+            if preserve_cached_verdicts
+            else self.cache.begin(identity, self.policy)
+        )
         self.bindings: dict[int, str] = {}
         self.sealed = False
         self.task_role = task_role
@@ -268,7 +299,11 @@ class RecordRolePass:
             )
             return
         position = len(self.rows)
-        binding = self.cache.binding(operation, self.task, self.task_role, item.sources, text)
+        binding = (
+            self.cache.binding(operation, self.task, self.task_role, item.sources, text)
+            if self.identity is not None
+            else None
+        )
         if (
             self.task.strip()
             and binding is not None
@@ -326,18 +361,33 @@ class RecordRolePass:
     async def finish(
         self, changed: bool, judge: RecordRoleJudge, *, messages: list[Message] | None = None
     ) -> RecordRoleReport:
+        return await self.finish_with(changed, lambda: self._score_batches(judge), messages)
+
+    async def finish_with(
+        self,
+        changed: bool,
+        score: Callable[[], Awaitable[list[RecordRoleRequest]]],
+        messages: list[Message] | None,
+    ) -> RecordRoleReport:
         self.sealed = True
         try:
-            return await self._finish(changed, judge, messages=messages)
+            await self._confirm_witness(messages)
+            requests = await score()
+            if not self.cache.current(self.generation):
+                self.rows = [
+                    replace(row, decision="undecided", reason="stale")
+                    if row.route in ("judge", "cache")
+                    else row
+                    for row in self.rows
+                ]
+            return RecordRoleReport(changed, tuple(self.rows), tuple(requests), self.policy)
         except BaseException:
             self.cache.cancel(self.generation)
             raise
         finally:
             self.sealed = False
 
-    async def _finish(
-        self, changed: bool, judge: RecordRoleJudge, *, messages: list[Message] | None
-    ) -> RecordRoleReport:
+    async def _confirm_witness(self, messages: list[Message] | None) -> None:
         if self.witness_positions and self.closing_user is not None and self.witness is not None:
             confirmed = messages is not None and await off_loop(
                 _witness_survives, messages, self.closing_user, self.role, self.witness
@@ -348,6 +398,8 @@ class RecordRolePass:
                     decision="accept" if confirmed else "undecided",
                     reason="surviving_user_field" if confirmed else "unconfirmed_user_field",
                 )
+
+    async def _score_batches(self, judge: RecordRoleJudge) -> list[RecordRoleRequest]:
         requests: list[RecordRoleRequest] = []
         for items in self.batches:
             if not self.cache.current(self.generation):
@@ -357,34 +409,11 @@ class RecordRolePass:
             input_tokens = output_tokens = None
             model_id = None
             reason = "malformed"
-            owner = asyncio.current_task()
-            cancellations = owner.cancelling() if owner is not None else 0
-            request = None
-            deadline = asyncio.timeout(self.policy.timeout_seconds)
+            batch = RecordRoleBatch(self.task, self.task_role, items.copy(), self.policy.rubric)
             try:
-                try:
-                    async with deadline:
-                        request = asyncio.create_task(
-                            _judge_response(
-                                judge,
-                                RecordRoleBatch(
-                                    self.task,
-                                    self.task_role,
-                                    items.copy(),
-                                    self.policy.rubric,
-                                ),
-                            )
-                        )
-                        response = await request
-                finally:
-                    # Ignore cancellation handled before this request. The fresh child also
-                    # detects queued cancellation that a host callback tries to suppress.
-                    if (owner is not None and owner.cancelling() > cancellations) or (
-                        request is not None and request.cancelling() and not deadline.expired()
-                    ):
-                        raise asyncio.CancelledError
-                if deadline.expired():
-                    raise TimeoutError
+                response = await timed_decision(
+                    lambda batch=batch: judge(batch), self.policy.timeout_seconds
+                )
                 if isinstance(response, RecordRoleResponse):
                     input_tokens, output_tokens = response.input_tokens, response.output_tokens
                     model_id = response.model_id
@@ -398,7 +427,7 @@ class RecordRolePass:
             except TimeoutError:
                 reason = "timeout"
             except Exception:
-                reason = "timeout" if deadline.expired() else "unavailable"
+                reason = "unavailable"
             requests.append(
                 RecordRoleRequest(
                     tuple(items), perf_counter() - start, input_tokens, output_tokens, model_id
@@ -446,11 +475,4 @@ class RecordRolePass:
                         candidate_id=key,
                         model_id=model_id,
                     )
-        if not self.cache.current(self.generation):
-            self.rows = [
-                replace(row, decision="undecided", reason="stale")
-                if row.route in ("judge", "cache")
-                else row
-                for row in self.rows
-            ]
-        return RecordRoleReport(changed, tuple(self.rows), tuple(requests), self.policy)
+        return requests
