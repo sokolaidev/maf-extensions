@@ -46,6 +46,7 @@ class SettledDecline(StrEnum):
     OVERRIDDEN_PHASE = "a phase is overridden"
     #: A hook rewrites tool result text, so every pass runs the phases in full.
     RESULT_REWRITE = "a hook rewrites tool result text"
+    REFETCHABLE = "the record phase checks refetchable tool groups"
     #: The record phase counts with another tokenizer, or the tokenizer counts structure.
     TOKENIZER = "the tokenizer cannot count a settled prefix"
     #: The pass before rebuilt the list rather than continuing a view.

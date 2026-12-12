@@ -39,6 +39,7 @@ from ._carryover import _is_transient  # pyright: ignore[reportPrivateUsage]
 from ._carryover import logger as _carryover_logger
 from ._composed import (
     PASS_MODE_PERSISTED,
+    REFETCHABLE_EDITS_KEY,
     RESOURCE_EDITS_KEY,
     VIEW_INPUT_DECISIONS,
     VIEW_INPUT_EARLIER,
@@ -79,7 +80,8 @@ from ._view_digest import layout_text_digest
 #: Sessions whose strategy may keep the list its last per-call pass left.
 DEFAULT_MAX_CARRIED_VIEWS: Final[int] = 16
 #: The newest snapshot schema a stack writes. A reader accepts this one and every one before it.
-SNAPSHOT_VERSION: Final[int] = 14
+SNAPSHOT_VERSION: Final[int] = 15
+SNAPSHOT_VERSION_WITH_REPEATS: Final[int] = 14
 SNAPSHOT_VERSION_WITH_WRITTEN_RECORDS: Final[int] = 12
 SNAPSHOT_VERSION_WITHOUT_WRITTEN_RECORDS: Final[int] = 11
 
@@ -129,8 +131,10 @@ class CompactionStack:
             else self.strategy.decision_state().to_dict()
         )
         resource_edits = strategy.get("decisions", {}).get(RESOURCE_EDITS_KEY, ())
-        if any(is_repeat_key(key) for key, _ in resource_edits):
+        if strategy.get("decisions", {}).get(REFETCHABLE_EDITS_KEY):
             version = SNAPSHOT_VERSION
+        elif any(is_repeat_key(key) for key, _ in resource_edits):
+            version = SNAPSHOT_VERSION_WITH_REPEATS
         elif WRITTEN_RECORDS_STATE in strategy:
             version = SNAPSHOT_VERSION_WITH_WRITTEN_RECORDS
         else:

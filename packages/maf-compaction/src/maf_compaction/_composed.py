@@ -153,6 +153,7 @@ from ._record_replay import (
 )
 from ._record_role_cache import RecordRoleCache
 from ._record_roles import RecordRoleJudge, RecordRolePass, RecordRoleReport
+from ._refetchable import notice_plan, notice_settings
 from ._request import RequestOverhead
 from ._saved_view import _VERSION as SAVED_VIEW_VERSION  # pyright: ignore[reportPrivateUsage]
 from ._saved_view import (
@@ -1942,6 +1943,7 @@ class _ChainStart:
 
 
 _RESOURCES_LATCHED_KEY: Final[str] = "resources_latched"
+REFETCHABLE_EDITS_KEY: Final[str] = "refetchable_edits"
 RESOURCE_EDITS_KEY: Final[str] = "resource_edits"
 
 
@@ -1968,6 +1970,7 @@ class ChainDecisions:
     #: The replacements that stage made, by source-bound key, so a pass over the stored history
     #: puts them back before reasoning generated on the shortened prefix.
     resource_edits: tuple[tuple[str, str], ...] = ()
+    refetchable_edits: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Return the wait and record decisions as independent JSON-safe values."""
@@ -1982,6 +1985,8 @@ class ChainDecisions:
         # Written only once set, so a conversation that never latched keeps its earlier shape.
         if self.resources_latched:
             data[_RESOURCES_LATCHED_KEY] = True
+        if self.refetchable_edits:
+            data[REFETCHABLE_EDITS_KEY] = list(self.refetchable_edits)
         if self.resource_edits:
             data[RESOURCE_EDITS_KEY] = [list(edit) for edit in self.resource_edits]
         return data
@@ -2009,6 +2014,7 @@ class ChainDecisions:
             tuple(
                 (str(key), str(by)) for key, by in cast(list[Any], data.get(RESOURCE_EDITS_KEY, []))
             ),
+            tuple(data.get(REFETCHABLE_EDITS_KEY, ())),
         )
 
 
@@ -2125,6 +2131,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             not preserved while a later preserved message in the same list has the same key, so
             an outdated copy of a host's per-run state can be summarized or shed like any other
             message; no message is changed. Default None: every mark holds.
+        refetchable_tools: Names of tools whose older results can be fetched again, or a
+            mapping from tool names to fixed notices. Mixed batches retain ordinary record behavior.
         resource_tools: Tool specs for a
             :class:`~._superseded.SupersededResourceCompactionStrategy` stage. Empty, the
             default, switches it off unless a result hook is supplied. When enabled it runs as
@@ -2193,6 +2201,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         worker_record_write_seconds: float = _DEFAULT_WORKER_RECORD_WRITE_SECONDS,
         merge_cache_seconds: float | None = None,
         supersede_key: SupersedeKey | None = None,
+        refetchable_tools: Sequence[str] | Mapping[str, str] = (),
         resource_tools: Sequence[ResourceTool] = (),
         resource_key: ResourceKey | None = None,
         resource_succeeded: ResourceSucceeded | None = None,
@@ -2468,6 +2477,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         )
         if self._superseded is None and resource_max_reread_ratio is not None:
             raise ValueError("resource_max_reread_ratio needs resource tools or a result hook.")
+        self._refetch_notices = notice_settings(refetchable_tools)
+        if RECALL_TOOL_NAME in self._refetch_notices:
+            raise ValueError("The recall tool cannot be refetchable.")
+        self.tool_results.refetchable_tools = frozenset(self._refetch_notices)
+        self._refetchable_edits: set[str] = set()
+        self._refetchable_results = 0
         self._resources_latched = False
 
     def _record_worker(
@@ -2559,6 +2574,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         *,
         mode: str | None = None,
         resource_edits: tuple[int, int] = (0, 0),
+        refetchable: int = 0,
         seconds: PassSeconds | None = None,
     ) -> None:
         """Log, at INFO, how many of each merge event this pass or worker sent, by reason code.
@@ -2575,6 +2591,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         events = " ".join(f"{name}={count}" for name, count in counts) or "none"
         if any(resource_edits):
             events += "; resource edits: results={} arguments={}".format(*resource_edits)
+        if refetchable:
+            events += f"; refetchable={refetchable}"
         if mode is None:
             logger.info("%s: merge events: %s.", prefix, events)
         else:
@@ -2925,6 +2943,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         return self._resources_latched
 
     @property
+    def refetchable_results_shortened(self) -> int:
+        """Result notices applied across passes, including replays over original history."""
+        return self._refetchable_results
+
+    @property
     def resource_results_shortened(self) -> int:
         """Results the superseded-resource stage replaced with a stand-in."""
         return 0 if self._superseded is None else self._superseded.resource_results_shortened
@@ -2964,6 +2987,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             declined_behind=self._declined_behind,
             records=self.tool_results.decision_state(),
             resources_latched=self._resources_latched,
+            refetchable_edits=tuple(sorted(self._refetchable_edits)),
             resource_edits=()
             if self._superseded is None
             else tuple(sorted(self._superseded.accepted_edits.items())),
@@ -2984,6 +3008,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._anchor = decisions.anchor
         self._quiet_through = decisions.quiet_through
         self._declined_behind = decisions.declined_behind
+        self._refetchable_edits = set(decisions.refetchable_edits)
         self._resources_latched = decisions.resources_latched
         if self._superseded is not None:
             self._superseded.restore_accepted_edits(dict(decisions.resource_edits))
@@ -3759,6 +3784,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # represented declines persisted views rather than failing the call.
         try:
             composed = settings(self)
+            if self._refetch_notices:
+                composed["refetchable_tools"] = self._refetch_notices
             if self.record_write_seconds == _DEFAULT_RECORD_WRITE_SECONDS:
                 del composed["record_write_seconds"]
             if self.worker_record_write_seconds == _DEFAULT_WORKER_RECORD_WRITE_SECONDS:
@@ -3943,6 +3970,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._settled_note = ""
         self._pass_continued = False
         self._pass_resumed_saved = False
+        refetchable = self.refetchable_results_shortened
         results, arguments = self.resource_results_shortened, self.resource_arguments_shortened
         seconds = self._pass_seconds = PassSeconds()
         try:
@@ -3957,6 +3985,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._log_merge_events(
                 "Compaction pass",
                 mode=self._pass_mode,
+                refetchable=self.refetchable_results_shortened - refetchable,
                 resource_edits=(
                     self.resource_results_shortened - results,
                     self.resource_arguments_shortened - arguments,
@@ -4075,6 +4104,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """Why no carried pass of this strategy can reuse settled rounds, if it cannot."""
         if not self._stock_phases():
             return SettledDecline.OVERRIDDEN_PHASE
+        if self._refetch_notices:
+            return SettledDecline.REFETCHABLE
         if self.tool_results.rewrite_result_text is not None:
             return SettledDecline.RESULT_REWRITE
         if (
@@ -4331,6 +4362,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             with self._stage(PassStage.RECORDS):
                 shed_sources = await off_loop(steady.shed_sources, messages)
         trigger_tokens = int(self._budget * self.tool_results.trigger_fraction)
+        refetched = False
+        if self._refetch_notices and (entry_tokens > trigger_tokens or self._refetchable_edits):
+            with self._stage(PassStage.RECORDS):
+                refetched, entry_tokens = await off_loop(
+                    self._apply_refetchable, messages, entry_tokens, trigger_tokens
+                )
         across_reasoning = entry_tokens > self._budget and self.overflow_policy == "shed"
         superseded = False
         if steady is None or self._superseded is not None:
@@ -4376,7 +4413,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     trigger_tokens=int(self._budget * self.user_trigger_fraction),
                 )
         known_fit = steady is not None and not (replay.changed or compacted)
-        if stored is not None and not (changed or replay.changed or compacted or superseded):
+        if stored is not None and not (
+            changed or replay.changed or compacted or superseded or refetched
+        ):
             with self._stage(PassStage.REPLAY):
                 known_fit = await off_loop(self._finish_stored_records, messages, stored)
         with self._stage(PassStage.CHAIN):
@@ -4414,7 +4453,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if self._background is not None:
                 self._background.remember(messages, self._budget)
         return (
-            replayed or superseded or replay.changed or changed or compacted or chained or fitted,
+            replayed
+            or refetched
+            or superseded
+            or replay.changed
+            or changed
+            or compacted
+            or chained
+            or fitted,
             shed_sources,
             entry_tokens,
         )
@@ -4435,6 +4481,35 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # never both counted.
         replayed = self._reshape_records(messages, replay=True) or replayed
         return replayed, positional_shed_sources(messages), included_token_count(messages)
+
+    def _apply_refetchable(
+        self, messages: list[Message], entry_tokens: int, trigger_tokens: int
+    ) -> tuple[bool, int]:
+        band = self.tool_results.unrecorded_groups(messages, refetchable=True)
+        handed = self._pass_handed
+        before_edit = None if handed is None else handed.editing
+        replay, fresh = notice_plan(messages, self._refetch_notices, band, self._refetchable_edits)
+        # Measure the prompt as last sent before deciding to edit across retained reasoning.
+        edits = sum(edit.apply(before_edit) for edit in replay)
+        if edits:
+            entry_tokens = self._remeasured(messages)
+        if fresh and entry_tokens > trigger_tokens:
+            yielding = entry_tokens > self._budget and self.overflow_policy == "shed"
+            barrier = -1 if yielding else _last_reasoning_index(messages)
+            new = 0
+            for edit in fresh:
+                if edit.start > barrier:
+                    written = edit.apply(before_edit)
+                    if written:
+                        self._refetchable_edits.add(edit.key)
+                        new += written
+            if new:
+                edits += new
+                entry_tokens = self._remeasured(messages)
+        if handed is not None:
+            handed.edited()
+        self._refetchable_results += edits
+        return bool(edits), entry_tokens
 
     def _supersede(
         self, messages: list[Message], entry_tokens: int, trigger_tokens: int

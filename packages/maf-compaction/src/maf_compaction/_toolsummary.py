@@ -108,6 +108,7 @@ from ._tool_result import (
     ResultTextRewriter,
     can_shorten_result,
     plan_result_items,
+    refetchable_group,
     repair_compacted_items,
 )
 
@@ -1938,19 +1939,24 @@ class RecordDecisions:
         )
 
 
-def _droppable_groups_after(messages: list[Message], record_index: int | None) -> int:
-    """Count the tool-call groups a record would be asked to cover.
+def _droppable_groups_after(
+    messages: list[Message], record_index: int | None, refetchable: Collection[str] = ()
+) -> int:
+    """Count included tool groups after the newest record that still need recording."""
+    return _pending_group_counts(messages, record_index, refetchable)[0]
 
-    Args:
-        messages: The conversation to measure.
-        record_index: Index of the newest record, or None when there is none, in which case
-            the count runs from the beginning of the conversation.
 
-    Returns:
-        How many non-recall tool-call groups still have included messages after the record.
-    """
-    if (counts := _counts_for(messages)) is not None and counts.anchor == record_index:
-        return counts.pending
+def _pending_group_counts(
+    messages: list[Message], record_index: int | None, refetchable: Collection[str]
+) -> tuple[int, int]:
+    """Count recordable and refetchable groups separately for the recall triggers."""
+    if (
+        not refetchable
+        and (counts := _counts_for(messages)) is not None
+        and counts.anchor == record_index
+    ):
+        return counts.pending, 0
+    skipped = 0
     boundary = -1 if record_index is None else record_index
     count = 0
     recalls = _recall_results(messages)
@@ -1964,12 +1970,19 @@ def _droppable_groups_after(messages: list[Message], record_index: int | None) -
         members = messages[group["start_index"] : group["end_index"] + 1]
         if all(message.additional_properties.get(EXCLUDED_KEY, False) for message in members):
             continue
-        count += 1
-    return count
+        if refetchable_group(members, refetchable):
+            skipped += 1
+        else:
+            count += 1
+    return count, skipped
 
 
 def _releasable_tokens(
-    messages: list[Message], record_index: int | None, *, keep_head_groups: int = 0
+    messages: list[Message],
+    record_index: int | None,
+    *,
+    keep_head_groups: int = 0,
+    refetchable: Collection[str] = (),
 ) -> int:
     """Count the included tokens a record covering every pending tool group would release.
 
@@ -2010,7 +2023,7 @@ def _releasable_tokens(
         if _is_recall_group(messages, group, recall_results=recalls):
             continue
         members = messages[group["start_index"] : group["end_index"] + 1]
-        if _claimed_elsewhere(members):
+        if refetchable_group(members, refetchable) or _claimed_elsewhere(members):
             continue
         total += included_token_count(members)
     return total
@@ -2024,8 +2037,11 @@ def _recall_triggered(
     min_groups_before_repeat: int = 4,
     max_groups_before_record: int | None = None,
     repeat_records: bool = True,
+    refetchable: Collection[str] = (),
 ) -> bool:
-    pending = _droppable_groups_after(messages, record_index)
+    pending, skipped = _pending_group_counts(messages, record_index, refetchable)
+    if skipped and not pending:
+        return False
     if max_groups_before_record is not None and pending >= max_groups_before_record:
         return True
     if record_index is not None and (not repeat_records or pending < min_groups_before_repeat):
@@ -2225,6 +2241,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             raise ValueError("coverage_share must be in [0.0, 1.0].")
         self.max_input_tokens = max_input_tokens
         self.tokenizer = tokenizer
+        self.refetchable_tools: frozenset[str] = frozenset()
         self._result_tokens = _ResultTokenCache(result_token_cache_bytes, result_token_store)
         self.keep_head_groups = keep_head_groups
         self.keep_tail_groups = keep_tail_groups
@@ -2550,6 +2567,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         )
         middleware._defer_reforce = self._defer_reforce if middleware.reforce is not None else None  # pyright: ignore[reportPrivateUsage]
         middleware._capture_value_targets = self._capture_value_targets  # pyright: ignore[reportPrivateUsage]
+        middleware.refetchable_tools = self.refetchable_tools
         middleware.record_head_groups = self.keep_head_groups
 
     def record_pending(
@@ -2565,13 +2583,14 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         if self._reforce is not None:
             return True
         record_index = find_record_index(messages)
-        if _droppable_groups_after(messages, record_index) == 0:
+        if _droppable_groups_after(messages, record_index, self.refetchable_tools) == 0:
             return False
         if self._recall_due is not None:
             return self._recall_due(messages, max_input_tokens)
         return _recall_triggered(
             messages,
             record_index,
+            refetchable=self.refetchable_tools,
             trigger_tokens=int(
                 (self.max_input_tokens if max_input_tokens is None else max_input_tokens)
                 * self.trigger_fraction
@@ -3040,7 +3059,9 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         """Whether the bound middleware has stopped asking the model for records this session."""
         return self._recall_disabled()
 
-    def unrecorded_groups(self, messages: list[Message]) -> list[dict[str, Any]]:
+    def unrecorded_groups(
+        self, messages: list[Message], *, refetchable: bool = False
+    ) -> list[dict[str, Any]]:
         """Return the tool groups a record could replace that the fallback's shed would take.
 
         Whole, unclaimed groups still being sent, between the fallback's head and tail, oldest
@@ -3055,10 +3076,12 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             (int(group["start_index"]), int(group["end_index"]))
             for group in self.fallback._middle_band(messages, spans)  # pyright: ignore[reportPrivateUsage]
         }
-        candidates = self._record_candidates(messages, len(messages), _recall_results(messages))
+        candidates = self._candidate_groups(
+            messages, len(messages), _recall_results(messages), refetchable=refetchable
+        )
         return [
             group
-            for group, _, _ in candidates
+            for group in candidates
             if (int(group["start_index"]), int(group["end_index"])) in band
             and not all(
                 message.additional_properties.get(EXCLUDED_KEY, False)
@@ -3185,7 +3208,12 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             yield _group_result_text(messages, group)
 
     def _candidate_groups(
-        self, messages: list[Message], anchor: int, recall_results: dict[int, str]
+        self,
+        messages: list[Message],
+        anchor: int,
+        recall_results: dict[int, str],
+        *,
+        refetchable: bool = False,
     ) -> Iterable[dict[str, Any]]:
         groups = group_messages(messages)
         removable = removable_spans(messages, groups)
@@ -3210,14 +3238,16 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 # :func:`~._preserve.removable_whole` -- so it is not a candidate on this pass, and
                 # not reported as uncovered either: the record may cover it perfectly well.
                 continue
-            if _claimed_elsewhere(messages[group["start_index"] : group["end_index"] + 1]):
+            members = messages[group["start_index"] : group["end_index"] + 1]
+            if _claimed_elsewhere(members):
                 # Something else has already declared this group irreplaceable. Not counted as
                 # uncovered: it was never a candidate for deletion, so reporting it would put a
                 # protected message in a diagnostic that means "the record fell short". A hold
                 # of this strategy's own is not that: the group is a candidate still, so the
                 # record it was held for can release it -- see ``PRESERVE_REASON_UNCOVERED``.
                 continue
-            yield group
+            if refetchable_group(members, self.refetchable_tools) == refetchable:
+                yield group
 
     @property
     def last_record_value_judgment(self) -> str | None:
@@ -4027,6 +4057,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         #: group there. Set by the strategy's ``bind_recall``, or from the strategy a call
         #: carries; 0 credits every position.
         self.record_head_groups = 0
+        self.refetchable_tools: frozenset[str] = frozenset()
         self._feedback = ""
         self.arm = arm
         self.disarm = disarm
@@ -4527,8 +4558,10 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             "compaction_strategy", getattr(context.client, "compaction_strategy", None)
         )
         if isinstance(strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy):
+            self.refetchable_tools = strategy.tool_results.refetchable_tools
             self.record_head_groups = strategy.tool_results.keep_head_groups
         elif isinstance(strategy, ToolResultAnchoredSummarizationCompactionStrategy):
+            self.refetchable_tools = strategy.refetchable_tools
             self.record_head_groups = strategy.keep_head_groups
         prompt: Message | None = None
         outgoing: list[Message] | None = None
@@ -5010,7 +5043,10 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         if self.pending_record_share is None or budget <= 0:
             return 0
         releasable = _releasable_tokens(
-            messages, record_index, keep_head_groups=self.record_head_groups
+            messages,
+            record_index,
+            keep_head_groups=self.record_head_groups,
+            refetchable=self.refetchable_tools,
         )
         if releasable < self.pending_record_share * budget:
             return 0
@@ -5027,6 +5063,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         return _recall_triggered(
             messages,
             record_index,
+            refetchable=self.refetchable_tools,
             trigger_tokens=int(
                 (self.max_input_tokens if max_input_tokens is None else max_input_tokens)
                 * self.trigger_fraction

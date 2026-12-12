@@ -1,0 +1,136 @@
+"""Refetchable tool results in composed passes, recall decisions and session replay."""
+
+import logging
+from copy import deepcopy
+
+import pytest
+from agent_framework import AgentSession, Content, Message
+from test_pending_record_relief import _middleware
+from test_persisted_view_passes import _modes, _pass
+from test_superseded import _arguments_of, _composed, _exchange, _reasoning, _result_of, _size
+
+from maf_compaction import (
+    CompactionStack,
+    InMemoryViewStore,
+    RecallGate,
+    SessionCompactionRegistry,
+    set_preserved,
+)
+
+NOTICE = "Search output removed. Repeat this search if needed."
+
+
+def history(body: str = "value " * 80) -> list[Message]:
+    return [
+        message for n in range(10) for message in _exchange(str(n), "search", {"query": n}, body)
+    ]
+
+
+def stack():
+    middleware = _middleware()
+    gate = RecallGate()
+    middleware.arm, middleware.disarm = gate.arm, gate.disarm
+    return CompactionStack(_composed(refetchable_tools={"search": NOTICE}), gate, middleware)
+
+
+@pytest.mark.anyio
+async def test_notices_keep_call_arguments_tail_labels_and_replay_across_reasoning(caplog):
+    original = history()
+    original[7].contents[0].items[0].additional_properties["integrity"] = "untrusted"
+    first = stack()
+    messages = deepcopy(original)
+    with caplog.at_level(logging.INFO):
+        await first.strategy.compact_before(messages, options={})
+    assert first.strategy.refetchable_results_shortened == 3
+    assert "refetchable=3" in caplog.text
+    for n in range(10):
+        result = _result_of(messages, str(n))
+        expected = NOTICE if 3 <= n <= 5 else _result_of(original, str(n)).result
+        assert result.result == expected
+        assert [item.text for item in result.items] == [expected]
+        assert _arguments_of(messages, str(n)) == {"query": n}
+    assert _result_of(messages, "3").items[0].additional_properties["integrity"] == "untrusted"
+    await first.strategy.compact_before(messages, options={})
+    assert first.strategy.refetchable_results_shortened == 3
+
+    snapshot = first.to_dict()
+    assert snapshot["version"] == 15
+    restored = stack()
+    restored.restore(snapshot)
+    rebuilt = [*deepcopy(original), _reasoning("signed")]
+    await restored.strategy(rebuilt)
+    assert _result_of(rebuilt, "3").to_dict() == _result_of(messages, "3").to_dict()
+    assert _result_of(rebuilt, "6").result == _result_of(original, "6").result
+
+
+@pytest.mark.anyio
+async def test_default_notice_and_mixed_batches_use_separate_record_paths():
+    strategy = _composed(refetchable_tools=("search", "fetch"))
+    messages = history()
+    for n, tool in [(3, "write"), (4, "fetch")]:
+        call, result = _exchange(f"extra{n}", tool, {}, "returned")
+        messages[n * 2].contents.extend(call.contents)
+        messages[n * 2 + 1].contents.extend(result.contents)
+    _size(messages)
+    worker = strategy._record_worker(2_000, lambda *_: None, lambda: True)
+    batch = worker._unrecorded_batch(messages, set())
+    assert [g["start_index"] for g in batch] == [6]
+    await strategy(messages)
+    assert _result_of(messages, "3").result == _result_of(history(), "3").result
+    assert _result_of(messages, "extra3").result == "returned"
+    for call_id, tool in [("4", "search"), ("extra4", "fetch")]:
+        assert f"Call {tool} again with the same arguments" in _result_of(messages, call_id).result
+
+
+@pytest.mark.anyio
+async def test_below_trigger_and_host_preserved_results_stay_intact():
+    strategy = _composed(refetchable_tools={"search": NOTICE})
+    messages = history("small")
+    await strategy(messages)
+    assert not strategy.refetchable_results_shortened
+    messages = history()
+    set_preserved(messages[7], preserved=True, reason="host")
+    await strategy(messages)
+    assert _result_of(messages, "3").result != NOTICE
+    assert _result_of(messages, "4").result == NOTICE
+
+
+def test_recall_ignores_refetchable_groups_for_size_count_and_overflow_relief():
+    messages = history()
+    size = _size(messages)
+    strategy = _composed(refetchable_tools=("search",))
+    middleware = _middleware(max_groups_before_record=2, pending_record_share=0.1)
+    strategy.tool_results.bind_recall(middleware)
+    assert not middleware.record_due(messages, max_input_tokens=size + 1)
+    assert not middleware._record_due(messages, None, max_input_tokens=size - 1)
+    assert not strategy.tool_results.record_pending(messages, max_input_tokens=size + 1)
+    messages[6].contents.append(Content.from_function_call(call_id="write", name="write"))
+    messages[7].contents.append(Content.from_function_result(call_id="write", result="saved"))
+    _size(messages)
+    assert not middleware.record_due(messages, max_input_tokens=size * 2)
+    assert middleware.record_due(messages, max_input_tokens=size + 1)
+
+
+@pytest.mark.anyio
+async def test_restored_view_reuses_notices_on_the_next_turn(caplog):
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="refetchable")
+    original = [Message("user", ["Search"], message_id="request"), *history()]
+    first = deepcopy(original)
+    await _pass(SessionCompactionRegistry(stack, view_store=store), session, first)
+    assert _result_of(first, "3").result == NOTICE
+    later = [*deepcopy(original), Message("user", ["Next"], message_id="next")]
+    with caplog.at_level(logging.INFO):
+        await _pass(SessionCompactionRegistry(stack, view_store=store), session, later)
+    assert _modes(caplog) == ["persisted view restored"]
+    assert _result_of(later, "3").to_dict() == _result_of(first, "3").to_dict()
+
+
+def test_refetchable_configuration_binds_persisted_views():
+    assert (
+        _composed().configuration_fingerprint()
+        == _composed(refetchable_tools=()).configuration_fingerprint()
+    )
+    named = _composed(refetchable_tools=("search",)).configuration_fingerprint()
+    assert named and named != _composed().configuration_fingerprint()
+    assert named != _composed(refetchable_tools={"search": NOTICE}).configuration_fingerprint()
