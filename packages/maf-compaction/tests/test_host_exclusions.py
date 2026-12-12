@@ -23,7 +23,14 @@ from agent_framework import (
     UnloadSkillsCompactionStrategy,
     create_harness_agent,
 )
-from agent_framework._compaction import EXCLUDED_KEY, group_messages, set_excluded
+from agent_framework._compaction import (
+    EXCLUDED_KEY,
+    GROUP_ANNOTATION_KEY,
+    SUMMARY_OF_GROUP_IDS_KEY,
+    SUMMARY_OF_MESSAGE_IDS_KEY,
+    group_messages,
+    set_excluded,
+)
 from agent_framework.exceptions import ChatClientInvalidRequestException
 from test_call_carryover import _read
 from test_pass_seconds import _ticking
@@ -40,6 +47,7 @@ from maf_compaction import (
     SessionCompactionRegistry,
     SessionToolResultRecallMiddleware,
     ToolResultRecallMiddleware,
+    _artifacts,
     _usersummary,
     make_recall_tool,
     make_session_recall_tool,
@@ -936,3 +944,47 @@ async def test_queued_recall_keeps_refetchable_prefix_on_the_ordinary_retry() ->
         ctx.result = ChatResponse(messages=[Message("assistant", ["answer"])])
 
     await middleware.process(ctx, send)
+
+
+@pytest.mark.parametrize("kind", ["record", "summary", "note"])
+async def test_generated_message_before_unidentified_exclusion_is_not_a_rebuild_anchor(
+    kind: str,
+) -> None:
+    async def claim(history: list[Message]) -> bool:
+        set_excluded(next(m for m in history if m.text == "selected"), excluded=True)
+        return True
+
+    if kind == "record":
+        inserted = Message(
+            "assistant",
+            [_artifacts.WRITTEN_RECORD_PREFIX],
+            message_id="rec_ab",
+            additional_properties={_artifacts.WRITTEN_RECORD_KEY: True},
+        )
+    else:
+        summary = kind == "summary"
+        inserted = Message(
+            "user" if summary else "assistant",
+            [_artifacts.USER_SUMMARY_MARKER if summary else _artifacts.ANSWERED_NOTE],
+            message_id="summary_1" if summary else "anchored_1",
+            additional_properties={
+                GROUP_ANNOTATION_KEY: {
+                    SUMMARY_OF_GROUP_IDS_KEY: ["group_earlier"],
+                    SUMMARY_OF_MESSAGE_IDS_KEY: ["earlier"],
+                }
+            },
+        )
+    original = [
+        Message("user", ["earlier"], message_id="earlier"),
+        Message("user", ["selected"]),
+        *_exchange("t", "compact_context", {}, "done"),
+    ]
+    annotated = copy.deepcopy(original)
+    annotated.insert(1, inserted)
+    stage = AgentTriggeredCompactionStrategy(claim)
+    strategy = _composed(host_strategies={"select": stage})
+    await strategy(annotated)
+    decisions = HostDecisions.from_dict(strategy.session_state()["decisions"]["host_exclusions"])
+    assert decisions.consumed and is_host_excluded(annotated[2])
+    replay_exclusions(original, HostDecisions.from_dict(decisions.to_dict()), None)
+    assert is_host_excluded(original[1])

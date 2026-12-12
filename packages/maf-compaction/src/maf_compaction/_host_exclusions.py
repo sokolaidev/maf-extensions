@@ -18,6 +18,7 @@ from agent_framework._compaction import (
     set_excluded,
 )
 
+from ._artifacts import is_generated_message
 from ._carryover import Handed
 from ._host_sources import host_occurrence_keys, host_source_keys
 from ._occurrences import function_result_candidates
@@ -94,7 +95,8 @@ def _groups(messages: list[Message], originals: dict[int, str | None]) -> list[_
             for i in indices
         )
         if anchored:
-            anchor = _source_family(key) if key else None
+            if not any(is_generated_message(messages[i]) for i in indices):
+                anchor = _source_family(key) if key else None
         elif anchor is not None and key is not None:
             key = json_digest((anchor, _source_family(key)))
         held = any(

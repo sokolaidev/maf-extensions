@@ -226,6 +226,10 @@ def is_written_record(message: Message) -> bool:
     )
 
 
+def is_generated_message(message: Message) -> bool:
+    return is_written_record(message) or is_marker(message) or is_user_summary(message)
+
+
 def is_compaction_echo(output: Message | str) -> bool:
     """Recognize a complete model reply that repeats a shed note or opens with the record marker.
 
