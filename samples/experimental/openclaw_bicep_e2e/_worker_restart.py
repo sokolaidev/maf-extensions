@@ -225,6 +225,11 @@ class WorkerRestart:
         if self.initial_retry_policy and (
             not self.failed_id or self.turn_identity(body) == self.failed_turn
         ):
+            messages = conversation_messages(body["messages"])
+            require(
+                sum(message.get("role") == "user" for message in messages) == 1,
+                "Initial retry policy requires one user message",
+            )
             content, content_format = user_text(body)
             turn = self.turn_identity(body)
             expected = INITIAL_RETRY_PROMPT + " sample-turn=" + turn

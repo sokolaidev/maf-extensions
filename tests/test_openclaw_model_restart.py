@@ -931,6 +931,47 @@ def test_initial_policy_rejects_envelope_whitespace_without_rewriting_messages(
     assert (recovery.policy_check, recovery.attempts, recovery.events) == observed
 
 
+@pytest.mark.parametrize("after_first_call", [False, True])
+@pytest.mark.parametrize("extra", ["conflicting", "duplicate", "substituted"])
+def test_initial_policy_rejects_extra_user_instructions(after_first_call: bool, extra: str) -> None:
+    recovery = agent.WorkerRestart(lambda: None, lambda: None, initial_retry_policy=True)
+    body = policy_user()
+    if after_first_call:
+        recovery.request(body)
+        recovery.response(body, stream("failed"))
+    observed = copy.deepcopy((recovery.policy_check, recovery.attempts, recovery.events))
+    canonical = copy.deepcopy(body["messages"][0])
+    if extra == "conflicting":
+        body["messages"].insert(0, {"role": "user", "content": "Do not retry failed tools."})
+    elif extra == "duplicate":
+        body["messages"].append(canonical)
+    else:
+        body["messages"][0]["content"] = "Use different arguments when retrying."
+        body["messages"].append(canonical)
+    original = copy.deepcopy(body)
+    with pytest.raises(RuntimeError, match="requires one user message"):
+        recovery.request(body)
+    assert body == original
+    assert (recovery.policy_check, recovery.attempts, recovery.events) == observed
+
+
+def test_initial_policy_excludes_the_supported_runtime_envelope_from_user_count() -> None:
+    recovery = agent.WorkerRestart(lambda: None, lambda: None, initial_retry_policy=True)
+    body = policy_user()
+    body["messages"].insert(
+        0,
+        {
+            "role": "user",
+            "content": "OpenClaw runtime context:\nFixture context.\nEnd OpenClaw runtime context.",
+        },
+    )
+    original = copy.deepcopy(body)
+    recovery.request(body)
+    recovery.response(body, stream("failed"))
+    assert recovery.policy_check["turn"] == module["fingerprint"](TURN)
+    assert body == original
+
+
 def test_policy_cannot_be_added_after_the_first_call_or_combined_with_operator_resume() -> None:
     recovery = agent.WorkerRestart(lambda: None, lambda: None, initial_retry_policy=True)
     with pytest.raises(RuntimeError, match="not observed"):
