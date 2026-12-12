@@ -3254,8 +3254,8 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         for group in group_messages(messages):
             if group["kind"] == "tool_call":
                 key = str(group["group_id"])
-                source = messages[int(group["start_index"])]
-                if is_host_excluded(source):
+                members = messages[int(group["start_index"]) : int(group["end_index"]) + 1]
+                if any(is_host_excluded(m) for m in members):
                     hidden.add(key)
                 else:
                     visible.add(key)
@@ -3325,7 +3325,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 for message in messages[candidate[0]["start_index"] : candidate[0]["end_index"] + 1]
             )
         ]
-        if steady is not None:
+        if steady is not None and not self._track_host_targets:
             steady.target_end = len(messages) - 2
             steady.target_count = sum(
                 group["end_index"] < steady.target_end for group, _, _ in candidates

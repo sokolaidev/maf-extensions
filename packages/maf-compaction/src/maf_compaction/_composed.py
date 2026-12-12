@@ -4302,11 +4302,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._merge_coverage.current = self._merge_coverage.start
             self._merge_coverage.answers = []
             return False
-        with superseding(messages, self._supersede_key):
-            if stored is None:
-                changed, _, _ = await self._compact_annotated(messages)
-            else:
-                changed, _, _ = await self._compact_annotated(messages, stored=stored)
+        source_scope = (
+            handed_form(messages)
+            if self._host_strategies and self._superseded is not None and self._pass_handed is None
+            else nullcontext()
+        )
+        async with source_scope:
+            with superseding(messages, self._supersede_key):
+                if stored is None:
+                    changed, _, _ = await self._compact_annotated(messages)
+                else:
+                    changed, _, _ = await self._compact_annotated(messages, stored=stored)
         return changed
 
     @property
