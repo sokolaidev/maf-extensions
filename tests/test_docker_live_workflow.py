@@ -144,16 +144,20 @@ def test_real_model_requires_explicit_dispatch_and_isolates_credentials():
         "smoke",
         "model",
         "model-restart",
+        "model-restart-policy",
         "model-operator-resume",
         "owner-loss",
     ]
     job = live["jobs"]["openclaw-bicep-model"]
     assert job["if"] == (
         "github.event_name == 'workflow_dispatch' && inputs.openclaw_bicep "
-        '&& contains(fromJSON(\'["model", "model-restart", "model-operator-resume"]\'), inputs.openclaw_mode)'
+        '&& contains(fromJSON(\'["model", "model-restart", "model-restart-policy", "model-operator-resume"]\'), inputs.openclaw_mode)'
     )
     assert job["env"]["WORKER_RESTART"] == (
         "${{ inputs.openclaw_mode == 'model-restart' && 'true' || 'false' }}"
+    )
+    assert job["env"]["INITIAL_RETRY_POLICY"] == (
+        "${{ inputs.openclaw_mode == 'model-restart-policy' && 'true' || 'false' }}"
     )
     assert job["env"]["OPERATOR_RESUME"] == (
         "${{ inputs.openclaw_mode == 'model-operator-resume' && 'true' || 'false' }}"
@@ -181,6 +185,10 @@ def test_real_model_requires_explicit_dispatch_and_isolates_credentials():
         )
         assert (
             'if [ "$OPERATOR_RESUME" = true ]; then restart_args+=(--operator-resume); fi'
+            in step["run"]
+        )
+        assert (
+            'if [ "$INITIAL_RETRY_POLICY" = true ]; then restart_args+=(--initial-retry-policy); fi'
             in step["run"]
         )
         assert '"${restart_args[@]}"' in step["run"]
