@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections import Counter
 from collections.abc import Mapping
 from copy import deepcopy
@@ -103,12 +104,14 @@ def _groups(messages: list[Message], originals: dict[int, str | None]) -> list[_
         aliases.append(
             frozenset((key, original)) if key is not None and original is not None else frozenset()
         )
-    counts = Counter(key for names in aliases for key in names)
+    counts: Counter[str] = Counter()
     groups: list[_Group] = []
     for span, names in zip(spans, aliases, strict=True):
         start, end = int(span["start_index"]), int(span["end_index"])
         indices = range(start, end + 1)
-        unique = bool(names) and all(counts[key] == 1 for key in names)
+        occurrence_keys = frozenset(f"{key}.{counts[key]}" if counts[key] else key for key in names)
+        counts.update(names)
+        unique = bool(names)
         held = any(
             is_preserved(messages[i])
             and messages[i].additional_properties.get(PRESERVE_REASON_KEY)
@@ -124,7 +127,7 @@ def _groups(messages: list[Message], originals: dict[int, str | None]) -> list[_
         groups.append(
             _Group(
                 indices,
-                names,
+                occurrence_keys,
                 unique,
                 unique and complete and not held and (start, end) not in blocked,
             )
@@ -132,14 +135,17 @@ def _groups(messages: list[Message], originals: dict[int, str | None]) -> list[_
     return groups
 
 
-def replay_exclusions(messages: list[Message], decisions: HostDecisions) -> bool:
+def replay_exclusions(
+    messages: list[Message], decisions: HostDecisions, handed: Handed | None
+) -> bool:
     removed = set(decisions.excluded)
     if not removed and not any(
         m.additional_properties.get(EXCLUDE_REASON_KEY) == HOST_EXCLUSION for m in messages
     ):
         return False
     changed = False
-    for group in _groups(messages, {}):
+    originals = host_source_keys(messages, handed) if handed is not None else {}
+    for group in _groups(messages, originals):
         hide = group.removable and not removed.isdisjoint(group.keys)
         for i in group.indices:
             message = messages[i]
@@ -153,7 +159,7 @@ def replay_exclusions(messages: list[Message], decisions: HostDecisions) -> bool
     return changed
 
 
-def _form(message: Message) -> dict[str, Any]:
+def _form(message: Message) -> str:
     """Serialized message except the fields the host is allowed to change."""
     form = message.to_dict()
     props = form.get("additional_properties", {})
@@ -165,7 +171,7 @@ def _form(message: Message) -> dict[str, Any]:
             extras.pop(_CONSUMED, None)
             if not extras:
                 part.pop("additional_properties", None)
-    return form
+    return json.dumps(form, sort_keys=True, separators=(",", ":"))
 
 
 class _Proposal:
@@ -238,15 +244,19 @@ async def host_exclusions(
 ) -> tuple[HostDecisions, int]:
     # The middleware appends its transient recall instruction after the completed tool group.
     history = [m for m in messages if not m.additional_properties.get(RECALL_PROMPT_KEY)]
-    proposal = await off_loop(_Proposal, history, decisions, originals)
+    try:
+        proposal = await off_loop(_Proposal, history, decisions, originals)
+    except (TypeError, ValueError, RecursionError):
+        # An opaque host value cannot be handed to a strategy in an isolated copy.
+        return decisions, 0
     protected = _last_reasoning_index(history)
     for strategy in strategies.values():
         previous = await off_loop(deepcopy, proposal) if protected >= 0 else None
         start = len(proposal.new_groups)
         await strategy(proposal.messages)
         await off_loop(proposal.accept)
-        if previous is not None and any(
-            span.start <= protected for span in proposal.new_groups[start:]
-        ):
-            proposal = previous
+        if previous is not None:
+            retained = _last_reasoning_index(proposal.messages)
+            if any(span.start <= retained for span in proposal.new_groups[start:]):
+                proposal = previous
     return proposal.commit(history, tuple(strategies)), len(proposal.new_groups)

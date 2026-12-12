@@ -23,7 +23,7 @@ from ._anchored import EXCLUDE_REASON as SHED_EXCLUDE_REASON
 from ._anchored import ShedLayout, split_combined_notes
 from ._artifacts import USER_FOLD_EXCLUDE_REASON, USER_SUMMARY_EXCLUDE_REASON, is_marker
 from ._media import TokenCounts, media_identity
-from ._preserve import STANDS_IN_KEY
+from ._preserve import HOST_EXCLUSION, STANDS_IN_KEY
 from ._shed import ShedGroupKeys, durable_message_id, unique_shed_groups
 
 if TYPE_CHECKING:
@@ -257,7 +257,9 @@ RECORD_ANCHOR_EXCLUDE_REASON: Final[str] = "tool_summary_anchored"
 #: Exclusions a pass makes of its own and redoes on every pass: a covered tool result and the
 #: over-budget shed. Between a batch's records they are fingerprinted as if included, since a
 #: record's answer does not depend on them and the next pass may mark them differently.
-PASS_EXCLUDE_REASONS: Final = frozenset({RECORD_ANCHOR_EXCLUDE_REASON, SHED_EXCLUDE_REASON})
+PASS_EXCLUDE_REASONS: Final = frozenset(
+    {RECORD_ANCHOR_EXCLUDE_REASON, SHED_EXCLUDE_REASON, HOST_EXCLUSION}
+)
 
 #: The user phase's own exclusions: a turn it summarised and a summary a fold superseded. Read
 #: as included only in a background snapshot's gaps (:func:`window_message_key` with ``users``).
