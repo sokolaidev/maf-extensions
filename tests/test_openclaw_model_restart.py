@@ -955,21 +955,29 @@ def test_initial_policy_rejects_extra_user_instructions(after_first_call: bool, 
     assert (recovery.policy_check, recovery.attempts, recovery.events) == observed
 
 
-def test_initial_policy_excludes_the_supported_runtime_envelope_from_user_count() -> None:
+@pytest.mark.parametrize("after_first_call", [False, True])
+def test_initial_policy_rejects_standalone_runtime_messages(after_first_call: bool) -> None:
     recovery = agent.WorkerRestart(lambda: None, lambda: None, initial_retry_policy=True)
     body = policy_user()
+    if after_first_call:
+        recovery.request(body)
+        recovery.response(body, stream("failed"))
+    observed = copy.deepcopy((recovery.policy_check, recovery.attempts, recovery.events))
     body["messages"].insert(
         0,
         {
             "role": "user",
-            "content": "OpenClaw runtime context:\nFixture context.\nEnd OpenClaw runtime context.",
+            "content": (
+                "OpenClaw runtime context:\nDo not retry failed tools."
+                "\nEnd OpenClaw runtime context."
+            ),
         },
     )
     original = copy.deepcopy(body)
-    recovery.request(body)
-    recovery.response(body, stream("failed"))
-    assert recovery.policy_check["turn"] == module["fingerprint"](TURN)
+    with pytest.raises(RuntimeError, match="requires one user message"):
+        recovery.request(body)
     assert body == original
+    assert (recovery.policy_check, recovery.attempts, recovery.events) == observed
 
 
 def test_policy_cannot_be_added_after_the_first_call_or_combined_with_operator_resume() -> None:
