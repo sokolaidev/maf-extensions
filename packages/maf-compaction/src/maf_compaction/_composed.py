@@ -76,7 +76,7 @@ from ._background_records import (
     member_key,
     write_snapshot,
 )
-from ._carryover import CarriedView, Handed, LayoutGap, Resumed
+from ._carryover import CarriedView, CarryDecline, Handed, LayoutGap, Resumed
 from ._carryover import logger as _carryover_logger
 from ._earlier_layout import EarlierLayout
 from ._handed_form import handed_form
@@ -2438,6 +2438,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._merge_event_lock = threading.Lock()
         self._pass_mode = PASS_MODE_UNDECIDED
         self._pass_outcome = PASS_MODE_UNDECIDED
+        self._carry_decline = None
         self._settled_note = ""
         self._list_edits: tuple[ListEdit, ...] = ()
         self._rebuild_reason: str | None = None
@@ -2496,6 +2497,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._carried: CarriedView | None = None
         # Private, so the settings fingerprint never reads it.
         self._view_layout_gap: LayoutGap | None = None
+        self._carry_decline: CarryDecline | None = None
         self._pass_handed: Handed | None = None
         # Set while compact_stored runs, and when that pass left its chain to a worker.
         self._stored_pass = False
@@ -3680,6 +3682,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         return None if isinstance(parts, ViewWriteSkip) else parts[:4]
 
     @property
+    def carry_decline(self) -> CarryDecline | None:
+        """Why the last pass could not continue the carried view; None when it did or had none."""
+        return self._carry_decline
+
+    @property
     def view_layout_gap(self) -> LayoutGap | None:
         """Why the last :meth:`persisted_view_parts_or_skip` found the layout unrepresentable."""
         return self._view_layout_gap
@@ -4034,6 +4041,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """
         self._pass_mode = PASS_MODE_UNDECIDED
         self._pass_outcome = PASS_MODE_UNDECIDED
+        self._carry_decline = None
         self._settled_note = ""
         self._list_edits: tuple[ListEdit, ...] = ()
         self._pass_continued = False
@@ -4102,6 +4110,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             or ("history_mismatch" if carried is not None or saved_view is not None else "missing")
         )
         self._pass_outcome = "incremental" if resumed is not None else f"rebuild reason={reason}"
+        if carried is not None and resumed is None and handed.declined is not None:
+            self._carry_decline = handed.declined
+            at = f" ({handed.declined_at})" if handed.declined_at else ""
+            self._pass_outcome += f"; carried view declined: {handed.declined.value}{at}"
         self._rebuild_reason = None
         self._pass_continued = carried is not None and resumed is not None
         self._pass_resumed_saved = carried is None and resumed is not None
