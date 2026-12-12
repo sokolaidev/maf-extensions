@@ -1,6 +1,6 @@
 """Eligibility for replacing tool-result text items."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Sequence
 from copy import copy, deepcopy
 
 from agent_framework import Content, Message
@@ -9,6 +9,14 @@ type ResultTextRewriter = Callable[[Content, str], bool]
 
 _STAND_IN_FIELDS = {"text", "additional_properties"}
 _PLAIN_TEXT_ITEM = Content.from_text("").to_dict(exclude=_STAND_IN_FIELDS)
+
+
+def refetchable_group(members: Sequence[Message], names: Collection[str]) -> bool:
+    """A mixed parallel batch stays on the ordinary record path as a whole."""
+    if not names:
+        return False
+    calls = [c.name for m in members for c in m.contents if c.type == "function_call"]
+    return bool(calls) and all(name in names for name in calls)
 
 
 def can_replace_with_stand_in(content: Content) -> bool:

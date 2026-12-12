@@ -64,6 +64,7 @@ _PER_CALL_PROPERTIES: Final[frozenset[str]] = frozenset(
 #: stand-in. Message-level, as the package's other markers are, and never part of what a provider
 #: is sent.
 SUPERSEDED_RESULTS_KEY: Final[str] = "maf_compaction_superseded_results"
+SUPERSEDED_ARGUMENTS_KEY: Final[str] = "maf_compaction_superseded_arguments"
 _PER_CALL_ANNOTATIONS: Final[frozenset[str]] = frozenset(
     {
         GROUP_ID_KEY,

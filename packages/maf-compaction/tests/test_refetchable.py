@@ -1,0 +1,267 @@
+"""Refetchable tool results in composed passes, recall decisions and session replay."""
+
+import logging
+from copy import deepcopy
+
+import pytest
+from agent_framework import AgentSession, Content, Message
+from agent_framework._compaction import EXCLUDED_KEY
+from test_pending_record_relief import _middleware
+from test_persisted_view_passes import _modes, _pass
+from test_superseded import _arguments_of, _composed, _exchange, _reasoning, _result_of, _size
+
+from maf_compaction import (
+    CompactionStack,
+    InMemoryViewStore,
+    RecallGate,
+    ResourceTool,
+    SessionCompactionRegistry,
+    ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
+    set_preserved,
+)
+from maf_compaction._refetchable import notice_plan
+from maf_compaction._view_digest import content_digest, json_digest
+
+NOTICE = "Search output removed. Repeat this search if needed."
+
+
+def history(body: str = "value " * 80) -> list[Message]:
+    return [
+        message for n in range(10) for message in _exchange(str(n), "search", {"query": n}, body)
+    ]
+
+
+def stack():
+    middleware = _middleware()
+    gate = RecallGate()
+    middleware.arm, middleware.disarm = gate.arm, gate.disarm
+    return CompactionStack(_composed(refetchable_tools={"search": NOTICE}), gate, middleware)
+
+
+@pytest.mark.anyio
+async def test_notices_keep_call_arguments_tail_labels_and_replay_across_reasoning(caplog):
+    original = history()
+    labelled = original[7].contents[0].items
+    assert labelled
+    labelled[0].additional_properties["integrity"] = "untrusted"
+    first = stack()
+    strategy = first.strategy
+    assert isinstance(strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy)
+    messages = deepcopy(original)
+    with caplog.at_level(logging.INFO):
+        await strategy.compact_before(messages, options={})
+    assert strategy.refetchable_results_shortened == 3
+    assert "refetchable=3" in caplog.text
+    for n in range(10):
+        result = _result_of(messages, str(n))
+        expected = NOTICE if 3 <= n <= 5 else _result_of(original, str(n)).result
+        assert result.result == expected
+        assert [item.text for item in result.items or []] == [expected]
+        assert _arguments_of(messages, str(n)) == {"query": n}
+    shortened = _result_of(messages, "3").items
+    assert shortened
+    assert shortened[0].additional_properties["integrity"] == "untrusted"
+    await strategy.compact_before(messages, options={})
+    assert strategy.refetchable_results_shortened == 3
+
+    snapshot = first.to_dict()
+    assert snapshot["version"] == 15
+    restored = stack()
+    restored.restore(snapshot)
+    rebuilt = [*deepcopy(original), _reasoning("signed")]
+    await restored.strategy(rebuilt)
+    assert _result_of(rebuilt, "3").to_dict() == _result_of(messages, "3").to_dict()
+    assert _result_of(rebuilt, "6").result == _result_of(original, "6").result
+
+
+@pytest.mark.anyio
+async def test_default_notice_and_mixed_batches_use_separate_record_paths():
+    strategy = _composed(refetchable_tools=("search", "fetch"))
+    messages = history()
+    for n, tool in [(3, "write"), (4, "fetch")]:
+        call, result = _exchange(f"extra{n}", tool, {}, "returned")
+        messages[n * 2].contents.extend(call.contents)
+        messages[n * 2 + 1].contents.extend(result.contents)
+    _size(messages)
+    worker = strategy._record_worker(2_000, lambda *_: None, lambda: True)
+    batch = worker._unrecorded_batch(messages, set())
+    assert [g["start_index"] for g in batch] == [6]
+    await strategy(messages)
+    assert _result_of(messages, "3").result == _result_of(history(), "3").result
+    assert _result_of(messages, "extra3").result == "returned"
+    for call_id, tool in [("4", "search"), ("extra4", "fetch")]:
+        assert f"Call {tool} again with the same arguments" in _result_of(messages, call_id).result
+
+
+@pytest.mark.anyio
+async def test_below_trigger_and_host_preserved_results_stay_intact():
+    strategy = _composed(refetchable_tools={"search": NOTICE})
+    messages = history("small")
+    await strategy(messages)
+    assert not strategy.refetchable_results_shortened
+    messages = history()
+    set_preserved(messages[7], preserved=True, reason="host")
+    await strategy(messages)
+    assert _result_of(messages, "3").result != NOTICE
+    assert _result_of(messages, "4").result == NOTICE
+
+
+def test_recall_ignores_refetchable_groups_for_size_count_and_overflow_relief():
+    messages = history()
+    size = _size(messages)
+    strategy = _composed(refetchable_tools=("search",))
+    middleware = _middleware(max_groups_before_record=2, pending_record_share=0.1)
+    strategy.tool_results.bind_recall(middleware)
+    assert not middleware.record_due(messages, max_input_tokens=size + 1)
+    assert not middleware._record_due(messages, None, max_input_tokens=size - 1)
+    assert not strategy.tool_results.record_pending(messages, max_input_tokens=size + 1)
+    messages[6].contents.append(Content.from_function_call(call_id="write", name="write"))
+    messages[7].contents.append(Content.from_function_result(call_id="write", result="saved"))
+    _size(messages)
+    assert not middleware.record_due(messages, max_input_tokens=size * 2)
+    assert middleware.record_due(messages, max_input_tokens=size + 1)
+
+
+@pytest.mark.anyio
+async def test_restored_view_reuses_notices_on_the_next_turn(caplog):
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="refetchable")
+    original = [Message("user", ["Search"], message_id="request"), *history()]
+    first = deepcopy(original)
+    await _pass(SessionCompactionRegistry(stack, view_store=store), session, first)
+    assert _result_of(first, "3").result == NOTICE
+    later = [*deepcopy(original), Message("user", ["Next"], message_id="next")]
+    with caplog.at_level(logging.INFO):
+        await _pass(SessionCompactionRegistry(stack, view_store=store), session, later)
+    assert _modes(caplog) == ["persisted view restored"]
+    assert _result_of(later, "3").to_dict() == _result_of(first, "3").to_dict()
+
+
+def test_refetchable_configuration_binds_persisted_views():
+    assert (
+        _composed().configuration_fingerprint()
+        == _composed(refetchable_tools=()).configuration_fingerprint()
+    )
+    named = _composed(refetchable_tools=("search",)).configuration_fingerprint()
+    assert named and named != _composed().configuration_fingerprint()
+    assert named != _composed(refetchable_tools={"search": NOTICE}).configuration_fingerprint()
+
+
+@pytest.mark.anyio
+async def test_short_result_keeps_its_text_when_a_notice_would_cost_more():
+    strategy = _composed(refetchable_tools={"search": NOTICE})
+    messages = history()
+    messages[6:8] = _exchange("3", "search", {"query": 3}, "ok")
+    await strategy(messages)
+    assert _result_of(messages, "3").result == "ok"
+    assert _result_of(messages, "4").result == NOTICE
+
+
+@pytest.mark.anyio
+async def test_final_shed_can_remove_notice_groups_with_large_arguments():
+    strategy = _composed(refetchable_tools={"search": NOTICE})
+    messages = history()
+    for n in (4, 5):
+        messages[2 * n : 2 * n + 2] = _exchange(
+            str(n), "search", {"query": "q" * 2500}, "body " * 120
+        )
+    set_preserved(messages[7], preserved=True, reason="host")
+    await strategy(messages)
+    assert strategy.refetchable_results_shortened >= 2
+    assert any(
+        m.additional_properties.get(EXCLUDED_KEY)
+        for m in messages
+        if m.message_id in {"call-4", "call-5"}
+    )
+    assert _result_of(messages, "3").result != NOTICE
+    assert not messages[7].additional_properties.get(EXCLUDED_KEY)
+
+
+@pytest.mark.parametrize("handed_back", [True, False])
+def test_resource_edits_keep_ownership_on_carried_and_raw_history(handed_back):
+    strategy = _composed(
+        refetchable_tools={"search": "Refetch."},
+        resource_tools=[ResourceTool("search", repeated_results=True, repeated_result_min_chars=1)],
+    )
+    original = history()
+    messages = deepcopy(original)
+    stage = strategy._superseded
+    assert stage is not None and stage.apply(messages)
+    assert _result_of(messages, "4").result != _result_of(original, "4").result
+    view = messages if handed_back else original
+    strategy._apply_refetchable(view, _size(view), 0)
+    assert _result_of(view, "4").result != "Refetch."
+
+
+@pytest.mark.parametrize("change", ["raw_result", "raw_arguments", "carried_result"])
+def test_changed_resource_source_with_the_same_ids_is_eligible_for_a_notice(change):
+    strategy = _composed(
+        refetchable_tools={"search": "Refetch."},
+        resource_tools=[ResourceTool("search", repeated_results=True, repeated_result_min_chars=1)],
+    )
+    original = history()
+    carried = deepcopy(original)
+    stage = strategy._superseded
+    assert stage is not None and stage.apply(carried)
+    messages = carried if change == "carried_result" else original
+    if change == "raw_arguments":
+        messages[8].contents[0].arguments = {"query": "updated"}
+    else:
+        messages[9].contents = _exchange("4", "search", {}, "updated " * 120)[1].contents
+    strategy._apply_refetchable(messages, _size(messages), 0)
+    assert _result_of(messages, "4").result == "Refetch."
+
+
+@pytest.mark.parametrize("restore_argument", [False, True])
+def test_carried_resource_argument_reserves_only_the_omitted_form(restore_argument):
+    strategy = _composed(
+        refetchable_tools={"write": "Refetch."},
+        resource_succeeded=lambda _tool, _args, text: text.startswith("ok"),
+        resource_tools=[
+            ResourceTool("write", changes=("path",), content_args=("body",), omit_content_args=True)
+        ],
+    )
+    messages = [
+        m
+        for n in range(10)
+        for m in _exchange(str(n), "write", {"path": "file", "body": str(n) * 80}, "ok " * 120)
+    ]
+    stage = strategy._superseded
+    assert stage is not None and stage.apply(messages)
+    assert _arguments_of(messages, "4") == {"path": "file"}
+    if restore_argument:
+        messages[8].contents[0].arguments = {"path": "file", "body": "updated"}
+    strategy._apply_refetchable(messages, _size(messages), 0)
+    assert _result_of(messages, "4").result == ("Refetch." if restore_argument else "ok " * 120)
+
+
+@pytest.mark.anyio
+async def test_updated_carried_notice_can_shorten_again_while_host_holds_still_apply():
+    messages = history()
+    strategy = _composed(refetchable_tools={"search": NOTICE})
+    await strategy(messages)
+    for n in (3, 4):
+        assert _result_of(messages, str(n)).result == NOTICE
+        messages[2 * n + 1].contents = _exchange(str(n), "search", {}, "updated " * 120)[1].contents
+    set_preserved(messages[7], preserved=True, reason="host")
+    await strategy(messages)
+    assert _result_of(messages, "3").result == "updated " * 120
+    assert _result_of(messages, "4").result == NOTICE
+
+
+@pytest.mark.parametrize("ids", [(None, None), ("msg_20", "msg_21")])
+def test_identical_positional_group_cannot_inherit_an_older_notice(ids):
+    group = _exchange("reused", "search", {"query": 1}, "long result " * 120)
+    for m, message_id in zip(group, ids, strict=True):
+        m.message_id = message_id
+    _size(group)
+    old_key = json_digest(
+        [[None, None], [content_digest(m.contents) for m in group], {"reused": NOTICE}]
+    )
+    replay, _ = notice_plan(group, {"search": NOTICE}, [], {old_key})
+    assert not replay
+    _, fresh = notice_plan(group, {"search": NOTICE}, [{"start_index": 0}], set())
+    assert not fresh
+    group[0].message_id = "durable-call"
+    _, fresh = notice_plan(group, {"search": NOTICE}, [{"start_index": 0}], set())
+    assert len(fresh) == 1
