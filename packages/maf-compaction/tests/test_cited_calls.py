@@ -186,3 +186,25 @@ def test_a_query_met_again_in_what_another_call_returned_is_not_a_second_account
     text = _cite("scale rules") + " It said scale rules apply per revision."
 
     assert _covered(messages, text) == []
+
+
+def test_a_tool_no_call_of_which_can_be_cited_still_ends_an_account() -> None:
+    messages = _history(
+        _search(0, "scale rules", tool="search_a"),
+        _search(1, "storage mounts", tool="search_a"),
+        _search(2, None, tool="status"),
+    )
+    text = "search_a returned an overview. status returned 'scale rules'."
+
+    assert _covered(messages, text) == ["c2"]
+
+
+def test_a_tool_called_after_the_record_still_ends_an_account() -> None:
+    messages = _history(
+        _search(0, "scale rules", tool="search_a"),
+        _search(1, "storage mounts", tool="search_a"),
+        _search(2, "health probes", tool="lookup"),
+    )
+    text = "search_a returned an overview. lookup returned 'scale rules'."
+
+    assert _covered(messages, text, slice(0, 2)) == []

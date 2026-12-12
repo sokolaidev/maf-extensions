@@ -3619,9 +3619,10 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
     ) -> set[int]:
         """Return the value-free candidates whose calls the record cites one by one.
 
-        The record is read as accounts: each runs from one mention of a candidate's tool to
-        the next mention of any. An account cites the one call of its tool whose string
-        arguments it quotes, token for token (:func:`_account_call`), so a phrase and a name
+        The record is read as accounts: each runs from one mention of a tool the
+        conversation calls to the next mention of any. An account cites the one call of its
+        tool whose string arguments it quotes, token for token (:func:`_account_call`), so a
+        phrase and a name
         from two different accounts cite nothing between them. Candidates making the same
         call need an account each, counted over every candidate that makes it, whatever else
         its group holds.
@@ -3633,9 +3634,16 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             for group, _, values in candidates
         }
         demand = Counter(call for citations, _ in calls.values() for call in citations if call[1])
-        by_tool: dict[str, list[_CallCitation]] = {}
+        # Every tool the conversation calls opens an account, whether or not a call of it can
+        # be cited: what the record says of that tool is not an account of another.
+        by_tool: dict[str, list[_CallCitation]] = {
+            str(content.name).lower(): []
+            for message in messages
+            for content in message.contents
+            if content.type == "function_call" and content.name
+        }
         for call in demand:
-            by_tool.setdefault(call[0].lower(), []).append(call)
+            by_tool[call[0].lower()].append(call)
         starts: dict[str, list[int]] = {}
         for position, token in enumerate(tokens):
             starts.setdefault(token, []).append(position)
