@@ -28,6 +28,7 @@ from maf_compaction import (
     _handed_form,
     handed_form,
 )
+from maf_compaction._carryover import LayoutGap
 from maf_compaction._composed import ViewWriteSkip
 from maf_compaction._handed_form import handed_digest
 from maf_compaction._view_digest import content_digest
@@ -1048,7 +1049,7 @@ async def test_a_cut_that_would_leave_out_a_record_of_handed_sources_moves_to_th
         # A merged record placed after the run's own messages, as a merge spanning handed and
         # produced records is; it names no summary sources, so the split puts it after them.
         data = layout_data(carried)
-        assert data is not None
+        assert not isinstance(data, LayoutGap)
         merged = Message("assistant", ["Merged record."], message_id="merge1").to_dict()
         return {**data, "order": [*data["order"], {"insert": merged}]}
 
@@ -1109,7 +1110,7 @@ async def test_a_stored_user_summary_ending_the_handed_list_is_no_turn_start(
 
     def with_merge_after_the_run(carried: Any) -> Any:
         data = layout_data(carried)
-        assert data is not None
+        assert not isinstance(data, LayoutGap)
         merged = Message("assistant", ["Merged record."], message_id="merge1").to_dict()
         return {**data, "order": [*data["order"], {"insert": merged}]}
 
@@ -1862,6 +1863,35 @@ async def test_a_pass_that_writes_or_skips_logs_it_at_debug_on_the_carryover_log
     )
 
 
+async def test_the_turn_line_says_why_a_layout_cannot_be_represented(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transcript = _transcript(14, 10, 6)
+    registry = _registry(_budget(transcript, 0.6), [], view_store=InMemoryViewStore())
+    session = AgentSession(session_id="gap")
+    in_run = copy.deepcopy(transcript)
+    await _run_pass(registry, session, in_run)
+    strategy = cast(_Composed, registry._cache["gap"].strategy)
+
+    def unrepresentable(self: _Composed, **_: Any) -> ViewWriteSkip:
+        self._view_layout_gap = LayoutGap.KEPT_SOURCE_EDITED
+        return ViewWriteSkip.UNREPRESENTABLE
+
+    # On the class: a callable instance attribute moves the settings fingerprint.
+    monkeypatch.setattr(type(strategy), "persisted_view_parts_or_skip", unrepresentable)
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _run_pass(
+            registry, session, [*in_run, *_call_pair("calls_gap", "{}", "af-call-1", size=20_000)]
+        )
+        await registry._end_turn("gap")
+
+    (line,) = _turn_lines(caplog)
+    assert (
+        f"skipped=1 ({ViewWriteSkip.UNREPRESENTABLE.value} because "
+        f"{LayoutGap.KEPT_SOURCE_EDITED.value}: 1)"
+    ) in line, line
+
+
 async def test_release_drops_the_turns_view_outcomes() -> None:
     transcript = _transcript(14, 10, 6)
     registry = _registry(_budget(transcript, 0.6), [], view_store=InMemoryViewStore())
@@ -2419,7 +2449,7 @@ async def test_a_users_message_that_starts_with_the_summary_marker_still_starts_
 
     def with_record_after_the_run(carried: Any) -> Any:
         data = layout_data(carried)
-        assert data is not None
+        assert not isinstance(data, LayoutGap)
         merged = Message("assistant", ["Merged record."], message_id="merge1").to_dict()
         return {**data, "order": [*data["order"], {"insert": merged}]}
 
