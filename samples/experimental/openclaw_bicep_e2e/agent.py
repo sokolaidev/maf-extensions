@@ -29,7 +29,15 @@ from urllib.parse import urlsplit
 from _evidence import INVALID, check_turn, require
 from _provider import Provider
 from _windows_job import Job
-from _worker_restart import RESUME_PROMPT, WorkerRestart, check_container_events, fingerprint
+from _worker_restart import (
+    INITIAL_PROMPT,
+    INITIAL_RETRY_PROMPT,
+    RESUME_PROMPT,
+    WorkerRestart,
+    check_container_events,
+    fingerprint,
+    runtime_suffix,
+)
 
 OPENCLAW = "2026.11.10"
 WORKER_REQUIREMENTS = (
@@ -407,7 +415,11 @@ def model_settings(mode: str) -> tuple[str, str, str]:
 def run(args: argparse.Namespace) -> dict[str, Any]:
     """Execute the selected turns and retain a report even when acceptance fails."""
     operator_resume = getattr(args, "operator_resume", False)
-    worker_restart = getattr(args, "worker_restart", False) or operator_resume
+    initial_retry_policy = getattr(args, "initial_retry_policy", False)
+    require(not (operator_resume and initial_retry_policy), "Recovery profiles conflict")
+    worker_restart = (
+        getattr(args, "worker_restart", False) or operator_resume or initial_retry_policy
+    )
     require(
         not worker_restart or (args.mode == "model" and sys.platform == "linux"),
         "Worker restart requires real-model mode on native Linux",
@@ -520,6 +532,20 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         )
         processes.ready(gateway_port, "/health", gateway_token)
         gateway = processes.children[-1][0]
+        session = "sample-" + uuid.uuid4().hex
+        initial_runtime_suffix = ""
+        if initial_retry_policy:
+            facts = json.loads(
+                execute(
+                    [
+                        program("node"),
+                        "-p",
+                        "JSON.stringify({host:require('node:os').hostname().trim().replace(/\\.local$/i,'')||'openclaw',os:require('node:os').type()+' '+require('node:os').release()+' ('+process.arch+')',node:process.version})",
+                    ],
+                    root,
+                )
+            )
+            initial_runtime_suffix = runtime_suffix(session, facts, env)
         if worker_restart:
             original_worker, worker_log = processes.children[0]
 
@@ -549,15 +575,20 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 require(not containers(), "Restart allocated an unexpected container")
 
-            recovery = WorkerRestart(stop_worker, restart_worker, operator_resume=operator_resume)
+            recovery = WorkerRestart(
+                stop_worker,
+                restart_worker,
+                operator_resume=operator_resume,
+                initial_retry_policy=initial_retry_policy,
+                initial_runtime_suffix=initial_runtime_suffix,
+            )
             provider.before_request = recovery.request
             provider.before_response = recovery.response
             provider.ignored_calls = recovery.ignored_calls
-        session = "sample-" + uuid.uuid4().hex
         source = (HERE / "main.bicep").read_text(encoding="utf-8").strip()
         require(source == INVALID, "The sample fixture must retain its deliberate type error")
         prompts = [
-            f"Use the Bicep validation tool to validate main.bicep. Pass the files entry with path main.bicep and content equal to this exact JSON string: {json.dumps(source)}. Do not add a newline, whitespace, code fences or any other bytes. Do not repair or change the source on this turn. Report the compiler result.",
+            INITIAL_RETRY_PROMPT if initial_retry_policy else INITIAL_PROMPT,
             "Repair the type error in the previous main.bicep, preserving the greeting hello. Keep the repair to a single output declaration, validate it with the Bicep tool, and report the compiler result.",
         ]
         if operator_resume:
@@ -642,6 +673,19 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         report["error_type"] = type(exc).__name__
         report["error_code"] = {
             "No observed Bicep tool result for this turn": "missing-tool-result",
+            "Expected one inline source": "source-count",
+            "Unexpected source path": "source-path",
+            "Missing submitted source": "source-missing",
+            "Result belongs to another tool": "tool-identity",
+            "Tool returned an error": "tool-error",
+            "Expected one projected result item": "result-count",
+            "Cleanup was not confirmed": "compiler-cleanup",
+            "Wrong compiler image": "compiler-image",
+            "Wrong compiler configuration": "compiler-config",
+            "Result/source mismatch": "compiler-source",
+            "Compiler did not complete": "compiler-incomplete",
+            "Compiler result is not authoritative": "compiler-status",
+            "Expected an invalid first verdict": "compiler-verdict",
             "First turn changed the supplied source": "changed-invalid-source",
             "Provider failed during the turn": "provider-failed",
             "Gateway turn failed; inspect private logs": "gateway-failed",
@@ -685,6 +729,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     "profile": recovery.profile,
                     "attempts": len(recovery.attempts),
                     **({"resume_check": recovery.resume_check} if operator_resume else {}),
+                    **(
+                        {
+                            "policy_check": recovery.policy_check,
+                            "policy_diagnostic": recovery.policy_diagnostic,
+                        }
+                        if initial_retry_policy
+                        else {}
+                    ),
                     "events": recovery.events,
                 },
             )
@@ -749,6 +801,11 @@ def main() -> None:
         "--worker-restart",
         action="store_true",
         help="Qualify a real-model retry after a controlled pre-admission worker outage on Linux",
+    )
+    parser.add_argument(
+        "--initial-retry-policy",
+        action="store_true",
+        help="Add an initial one-retry instruction to the controlled worker-restart profile",
     )
     parser.add_argument(
         "--operator-resume",

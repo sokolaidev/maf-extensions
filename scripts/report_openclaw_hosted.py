@@ -29,6 +29,7 @@ def observations(
     *,
     worker_restart: bool = False,
     operator_resume: bool = False,
+    initial_retry_policy: bool = False,
 ) -> tuple[dict[str, Any], bool]:
     """Require the requested profile, observed compiler results and complete cleanup."""
     flags = ("passed", "owned_empty", "owner_lock_released", "processes_stopped")
@@ -115,12 +116,51 @@ def observations(
             )
         )
     recovery = report.get("recovery")
-    if worker_restart or operator_resume:
+    if worker_restart or operator_resume or initial_retry_policy:
         if isinstance(recovery, dict):
             public["recovery"] = {
                 key: recovery.get(key)
                 for key in ("profile", "attempts", "failed_attempts", "same_turn_retry")
             }
+            if initial_retry_policy:
+                diagnostic = recovery.get("policy_diagnostic", {})
+                public["recovery"]["policy_diagnostic"] = {
+                    key: diagnostic.get(key)
+                    for key in (
+                        "content_format",
+                        "runtime_header",
+                        "expected_runtime_length",
+                        "runtime_field_matches",
+                        "runtime_field_order",
+                        "runtime_known_values",
+                        "unknown_runtime_fields",
+                        "actual_sha256",
+                        "actual_length",
+                        "expected_length",
+                        "initial_prompt_present",
+                        "policy_present",
+                        "prefix_length",
+                        "suffix_length",
+                        "first_mismatch",
+                        "timestamp_newline",
+                        "timestamp_space",
+                        "whitespace_matches",
+                        "mismatch_kind",
+                    )
+                }
+                check = recovery.get("policy_check", {})
+                if not isinstance(check, dict):
+                    check = {}
+                public["recovery"]["policy_check"] = {
+                    key: check.get(key)
+                    for key in (
+                        "content_format",
+                        "turn",
+                        "prompt_sha256",
+                        "runtime_sha256",
+                        "time_ns",
+                    )
+                }
             if operator_resume:
                 check = recovery.get("resume_check", {})
                 public["recovery"]["resume_check"] = {
@@ -152,8 +192,17 @@ def observations(
                 for event in recovery.get("events", [])
                 if isinstance(event, dict)
             ]
-        predicate = operator_resume_accepted if operator_resume else recovery_accepted
-        accepted = accepted and mode == "model" and predicate(recovery)
+        profile_accepted = (
+            operator_resume_accepted(recovery)
+            if operator_resume
+            else recovery_accepted(recovery, initial_retry_policy=initial_retry_policy)
+        )
+        accepted = (
+            accepted
+            and mode == "model"
+            and not (operator_resume and initial_retry_policy)
+            and profile_accepted
+        )
         if operator_resume and accepted:
             assert isinstance(recovery, dict)
             completed = [
@@ -170,7 +219,7 @@ def observations(
     return public, accepted
 
 
-def recovery_accepted(recovery: Any) -> bool:
+def recovery_accepted(recovery: Any, *, initial_retry_policy: bool = False) -> bool:
     """Require the bounded fault sequence and two disposed compiler executions."""
     if not isinstance(recovery, dict):
         return False
@@ -194,8 +243,36 @@ def recovery_accepted(recovery: Any) -> bool:
     identities = [events[index].get("call") for index in (0, 1, 3, 4)]
     turns = [events[index].get("turn") for index in (0, 1, 3, 4)]
     hashes = [*identities, *turns, events[1].get("message_sha256")]
+    policy = recovery.get("policy_check")
+    if initial_retry_policy:
+        if (
+            recovery.get("resume_check") is not None
+            or not isinstance(policy, dict)
+            or policy.get("content_format")
+            not in {"text", "text-block", "timestamped-text", "timestamped-text-block"}
+            or policy.get("turn") != turns[0]
+            or policy.get("prompt_sha256")
+            != "2754918c4213f03d550bc6bf4273ff3ad16f639ba48bb343bf7c35c2d1e45700"
+            or (
+                policy.get("runtime_sha256") is not None
+                and (
+                    not isinstance(policy["runtime_sha256"], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", policy["runtime_sha256"])
+                )
+            )
+            or type(policy.get("time_ns")) is not int
+            or not 0 < policy["time_ns"] < stamps[0]
+        ):
+            return False
+    elif policy is not None:
+        return False
     return (
-        recovery.get("profile") == "pre-admission-worker-restart-v1"
+        recovery.get("profile")
+        == (
+            "pre-admission-initial-retry-policy-v1"
+            if initial_retry_policy
+            else "pre-admission-worker-restart-v1"
+        )
         and type(recovery.get("attempts")) is int
         and recovery["attempts"] == 3
         and type(recovery.get("failed_attempts")) is int
@@ -245,6 +322,7 @@ def operator_resume_accepted(recovery: Any) -> bool:
     hashes = [*calls, *turns, *sessions, events[1].get("message_sha256")]
     return (
         recovery.get("profile") == "pre-admission-operator-resume-v1"
+        and recovery.get("policy_check") is None
         and check.get("content_format")
         in {"text", "text-block", "timestamped-text", "timestamped-text-block"}
         and check.get("turn_matches") is True
@@ -277,13 +355,22 @@ def operator_resume_accepted(recovery: Any) -> bool:
 
 
 def collect(
-    root: Path, mode: str = "smoke", *, worker_restart: bool = False, operator_resume: bool = False
+    root: Path,
+    mode: str = "smoke",
+    *,
+    worker_restart: bool = False,
+    operator_resume: bool = False,
+    initial_retry_policy: bool = False,
 ) -> tuple[dict[str, Any], bool]:
     """Join sample results to an independent owner-scoped Docker inventory."""
     report_path = root / "report.json"
     report = json.loads(report_path.read_text(encoding="utf-8"))
     public, accepted = observations(
-        report, mode, worker_restart=worker_restart, operator_resume=operator_resume
+        report,
+        mode,
+        worker_restart=worker_restart,
+        operator_resume=operator_resume,
+        initial_retry_policy=initial_retry_policy,
     )
     public["report_sha256"] = digest(report_path)
     try:
@@ -295,7 +382,7 @@ def collect(
         )
         public["independent_owned_container_count"] = len(containers.split())
         public["tool_evidence_sha256"] = digest(root / "tool-evidence.jsonl")
-        if worker_restart or operator_resume:
+        if worker_restart or operator_resume or initial_retry_policy:
             event_path = root / "docker-events.jsonl"
             public["docker_events_sha256"] = digest(event_path)
             events = [json.loads(line) for line in event_path.read_text().splitlines()]
@@ -337,6 +424,7 @@ def main() -> int:
     parser.add_argument("--mode", choices=("smoke", "model"), default="smoke")
     parser.add_argument("--worker-restart", action="store_true")
     parser.add_argument("--operator-resume", action="store_true")
+    parser.add_argument("--initial-retry-policy", action="store_true")
     parser.add_argument(
         "--published", action="store_true", help="Collect the numbered published sample"
     )
@@ -380,6 +468,7 @@ def main() -> int:
             args.mode,
             worker_restart=args.worker_restart,
             operator_resume=args.operator_resume,
+            initial_retry_policy=args.initial_retry_policy,
         )
         evidence.update(observed)
         evidence["worker_python"] = command(str(root / "worker/bin/python"), "--version")

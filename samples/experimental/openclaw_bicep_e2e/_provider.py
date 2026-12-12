@@ -107,6 +107,7 @@ class Provider:
                         {
                             "Missing operator resume": "retry-before-operator-resume",
                             "Operator resume prompt changed": "resume-prompt-changed",
+                            "Initial retry policy prompt changed": "initial-policy-prompt-changed",
                             "Resume reached another turn": "resume-turn-mismatch",
                             "Model reused a tool-call identity": "reused-tool-call",
                             "Retry changed the interrupted source": "retry-source-changed",

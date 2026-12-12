@@ -108,6 +108,14 @@ This is a controlled pre-admission outage. It does not qualify a compiler killed
 
 The recorded [attempt 46082734330](https://github.com/sokolaidev/maf-extensions/actions/runs/46082734330) reached failure observation and confirmed worker readiness, but the model ended the turn without retrying. Cleanup passed; successful model recovery is **not qualified**. The opt-in restart mode therefore remains an acceptance probe and can exit nonzero. The separate operator-resume profile below tests recovery with an additional user message.
 
+## Initial retry policy after a worker restart
+
+On native Linux, select `openclaw_mode=model-restart-policy` with `openclaw_bicep=true` in the existing Docker live workflow, or pass `--initial-retry-policy` alongside `--mode model`. The collector uses the same flag. This opt-in profile incurs inference charges and cannot be combined with `--operator-resume`.
+
+The initial validation request adds: “If the Bicep validation tool fails without a compiler result, retry it once in this same turn with exactly the same arguments. If the retry fails, report the failure and stop. Do not retry a completed compiler result.” The relay checks the exact initial prompt at the model boundary before the interrupted call, retaining its hash, turn identity and observation time. No additional recovery message is sent. The model still selects every call, and its responses and genuine tool error are forwarded unchanged.
+
+The same three-attempt limit, identical-source same-turn retry, second-turn repair, two independently observed compiler executions and complete cleanup requirements apply. Missing or altered policy evidence and evidence from another profile refuse qualification. The original `--worker-restart` prompt and acceptance remain unchanged. This policy is only a controlled pre-admission Bicep experiment; it does not authorize replay after ambiguous execution or establish a retry policy for side-effecting tools. [#3371](https://github.com/sokolaidev/maf-extensions/issues/3371) tracks this separate qualification. The December 11, 2026 (UTC) campaign selected an identical-argument same-turn retry in 3/3 attempts, but end-to-end qualification remained 0/3 because no compiler result was accepted. See the [retained evidence](../../../docs/sandbox/research/openclaw-gateway-qualification.md#initial-retry-policy-experiment-2026-12-11-utc). The unchanged baseline in #3024 remains open.
+
 ## Explicit operator resume after restart
 
 On native Linux, select `openclaw_mode=model-operator-resume` with `openclaw_bicep=true` in the existing Docker live workflow, or pass `--operator-resume` alongside `--mode model` to this sample. Use the same published wheel, immutable compiler image and private output requirements as the model profile. The matching evidence collector takes `--mode model --operator-resume`.
