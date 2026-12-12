@@ -462,6 +462,63 @@ def _result_text(content: Content) -> str:
 
 
 _COMPACT: Final[tuple[str, str]] = (",", ":")
+
+
+def _content_chars(content: Content) -> int:
+    """The text an item sends: a result, a call's arguments or plain text."""
+    if content.type == "function_result":
+        return len(_result_text(content))
+    if content.type == "function_call":
+        arguments = content.arguments
+        return len(arguments) if isinstance(arguments, str) else _arguments_chars(arguments)
+    return len(getattr(content, "text", None) or "")
+
+
+def _arguments_chars(arguments: Mapping[str, Any] | None) -> int:
+    """A size for any mapping a call may carry: a measurement never fails a pass."""
+    plain = dict(arguments or {})
+    try:
+        return len(json.dumps(plain, ensure_ascii=False, separators=_COMPACT, default=str))
+    except (TypeError, ValueError, RecursionError):
+        return len(str(plain))
+
+
+def _chars_after(messages: Sequence[Message]) -> list[int]:
+    """For each position, the characters the included messages after it send."""
+    after = [0] * len(messages)
+    total = 0
+    for index in range(len(messages) - 1, -1, -1):
+        after[index] = total
+        if not _is_excluded(messages[index]):
+            total += sum(_content_chars(content) for content in messages[index].contents)
+    return after
+
+
+def _chars_behind(owner: _Owner) -> int:
+    """The characters the owner's message sends after the owner's own item."""
+    contents = owner.message.contents
+    index = next(i for i, content in enumerate(contents) if content is owner.content)
+    return sum(_content_chars(content) for content in contents[index + 1 :])
+
+
+def _paying_reach(costs: Sequence[tuple[int, int]], ratio: float) -> int:
+    """The most characters an edit made may leave after it, -1 when none pays.
+
+    ``costs`` pairs each planned edit's following characters with the characters it reclaims,
+    in any order. Everything after the earliest edit made is read again whichever later
+    edits are made too, so the edits are taken from the least following to the most, each
+    judged with what it and the ones behind it reclaim together. What those behind it
+    reclaim is no longer sent, so it comes off what the edit leaves to be read again.
+    """
+    reach = -1
+    behind = 0
+    for following, saving in sorted(costs):
+        if (behind + saving) * ratio >= following - behind:
+            reach = following
+        behind += saving
+    return reach
+
+
 _ACCEPTED_EDITS_KEY: Final[str] = "accepted_edits"
 
 
@@ -504,12 +561,32 @@ class SupersededResourceCompactionStrategy:
         succeeded: ResourceSucceeded | None = None,
         resources_read: ResourceResultKeys | None = None,
         resources_changed: ResourceResultKeys | None = None,
+        max_reread_ratio: float | None = None,
     ) -> None:
         """Index the specs by tool name.
 
+        Args:
+            tools: The host's resource tools.
+            resource_key: Normalises an argument value into a resource identity.
+            succeeded: Says whether a call took effect.
+            resources_read: Reports the resource slices a result carries.
+            resources_changed: Reports the resources a call actually changed.
+            max_reread_ratio: The most characters a new edit may leave after it, per character
+                the new edits from there on reclaim. An edit changes the prompt where it
+                stands, so a provider's prompt cache reads nothing after it on the next
+                request; an edit over the limit is held until later edits make up the
+                difference or the caller lifts the limit. ``None``, the default, never holds.
+
         Raises:
-            ValueError: If two specs share a tool name.
+            ValueError: If two specs share a tool name, or the limit is not a number of at
+                least zero.
         """
+        # A NaN compares false, so it is refused with the negatives.
+        if max_reread_ratio is not None and (
+            isinstance(max_reread_ratio, bool) or not max_reread_ratio >= 0
+        ):
+            raise ValueError("max_reread_ratio must be a number of at least zero, or None.")
+        self.max_reread_ratio = max_reread_ratio
         self.tools: tuple[ResourceTool, ...] = tuple(tools)
         self._by_name = {tool.name: tool for tool in self.tools}
         if len(self._by_name) != len(self.tools):
@@ -559,7 +636,9 @@ class SupersededResourceCompactionStrategy:
             if not spec["repeated_results"]:
                 # Preserve the configuration fingerprint of hosts using only resource identity.
                 del spec["repeated_results"], spec["repeated_result_min_chars"]
-        return {"tools": specs}
+        # Named only when given, so a configuration without it keeps its fingerprint.
+        limit = {} if self.max_reread_ratio is None else {"max_reread_ratio": self.max_reread_ratio}
+        return {"tools": specs, **limit}
 
     async def __call__(self, messages: list[Message]) -> bool:
         """Replace what later calls superseded, in place, on a worker thread.
@@ -584,6 +663,8 @@ class SupersededResourceCompactionStrategy:
         *,
         across_reasoning: bool = False,
         before_edit: Callable[[Message], None] | None = None,
+        hold_for_cache: bool = True,
+        replay_only: bool = False,
     ) -> bool:
         """Replace what later calls superseded, in place, and report whether anything changed.
 
@@ -596,7 +677,12 @@ class SupersededResourceCompactionStrategy:
         the pass, for a caller about to shed that prefix anyway; such an edit must still be
         recordable, so later passes put it back. ``before_edit`` is called with a message just
         before one of its items is rewritten, for a caller that tells this strategy's edits
-        from anyone else's.
+        from anyone else's. With ``max_reread_ratio`` set, a new resource edit that would cost
+        more cached prompt than the limit allows is held, and stays planned for a later pass;
+        ``hold_for_cache=False`` lifts that for the pass, for a caller whose prompt must
+        shrink whatever the cache holds. Repeated-result notices are not held.
+        ``replay_only`` puts the accepted resource edits back and makes nothing new, for a
+        caller that measures the prompt as last sent before it decides to lift the limit.
         """
         barrier = -1 if across_reasoning else _last_reasoning_index(messages)
         positions = {id(message): index for index, message in enumerate(messages)}
@@ -631,12 +717,16 @@ class SupersededResourceCompactionStrategy:
                 changed = (
                     self._replace(owner, recorded, before_edit, legacy_arguments=legacy) or changed
                 )
+        if replay_only:
+            return changed
         # An accepted edit is final: editing its stand-in again would record a second step that
         # replay over the originals, blocked by later reasoning, could not take.
         edited = {_occurrence_of(key) for key in self._accepted}
         repeats: list[RepeatCandidate] = []
+        planned: list[tuple[int, _Owner, str, str | None]] = []
         for owner, superseded_by in self._plan(messages, repeats):
-            if positions[id(owner.message)] <= barrier or id(owner.content) in pinned:
+            position = positions[id(owner.message)]
+            if position <= barrier or id(owner.content) in pinned:
                 continue
             key = _edit_key(owner)
             if key is not None and _occurrence_of(key) in edited:
@@ -645,7 +735,10 @@ class SupersededResourceCompactionStrategy:
             # produced on the shortened prefix.
             if (key is None or counts[key] != 1) and _reasoning_prefix_guard_on():
                 continue
-            if not self._replace(owner, superseded_by, before_edit):
+            planned.append((position, owner, superseded_by, key))
+        held = self._held_for_cache(messages, planned) if hold_for_cache else frozenset[int]()
+        for index, (_, owner, superseded_by, key) in enumerate(planned):
+            if index in held or not self._replace(owner, superseded_by, before_edit):
                 continue
             changed = True
             if owner.is_result:
@@ -656,6 +749,45 @@ class SupersededResourceCompactionStrategy:
         if repeats:
             changed = self._apply_repeats(messages, repeats, barrier, before_edit) or changed
         return changed
+
+    def _held_for_cache(
+        self, messages: list[Message], planned: list[tuple[int, _Owner, str, str | None]]
+    ) -> frozenset[int]:
+        """The planned edits ``max_reread_ratio`` holds this pass, by their place in ``planned``.
+
+        An edit's cost is everything sent from its item on: what the edit leaves of the item
+        (the stand-in, or the arguments kept, which a removed field moves), the rest of its
+        own message, then the included messages after it.
+        """
+        ratio = self.max_reread_ratio
+        if ratio is None or not planned:
+            return frozenset()
+        after = _chars_after(messages)
+        savings = [self._reclaimable(owner, by) for _, owner, by, _ in planned]
+        following = [
+            _content_chars(owner.content) - saving + _chars_behind(owner) + after[position]
+            for (position, owner, _, _), saving in zip(planned, savings, strict=True)
+        ]
+        reach = _paying_reach(list(zip(following, savings, strict=True)), ratio)
+        return frozenset(index for index, chars in enumerate(following) if chars > reach)
+
+    def _reclaimable(self, owner: _Owner, superseded_by: str) -> int:
+        """The characters a new edit of this piece would remove, zero for one not made."""
+        if owner.is_result:
+            if not can_replace_with_stand_in(owner.content):
+                return 0
+            stand_in = SUPERSEDED_RESULT_TEMPLATE.format(call_id=superseded_by)
+            return max(len(_result_text(owner.content)) - len(stand_in), 0)
+        parsed = _arguments(owner.content)
+        if parsed is None:
+            return 0
+        arguments, _ = parsed
+        kept = {name: value for name, value in arguments.items() if name not in owner.content_args}
+        if len(kept) == len(arguments):
+            return 0
+        # In the units what follows an edit is counted in. A string is measured whole, as the
+        # edit itself measures it: re-serialized, it can grow.
+        return max(_content_chars(owner.content) - _arguments_chars(kept), 0)
 
     def _apply_repeats(
         self,
