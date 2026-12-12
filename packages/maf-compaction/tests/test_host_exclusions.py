@@ -446,6 +446,12 @@ async def test_coverage_reask_names_only_remaining_host_targets(remaining: int) 
     strategy.tool_results._uncovered = {
         str(g["group_id"]) for g in group_messages(messages) if g["kind"] == "tool_call"
     }
+    strategy.tool_results._reforce_or_settle(0)
+    if remaining == 0:
+        messages.extend(_conversation(1, first_turn=1, payload_chars=0)[-3:])
+        strategy.tool_results._uncovered.update(
+            str(g["group_id"]) for g in group_messages(messages) if g["kind"] == "tool_call"
+        )
     middleware._force_next = middleware._reforce_next = True
     middleware._feedback = strategy.tool_results.recall_feedback(messages)
     assert "lookup_0" in middleware._feedback
@@ -465,13 +471,16 @@ async def test_coverage_reask_names_only_remaining_host_targets(remaining: int) 
         )
 
     await middleware.process(ctx, send)
+    if remaining == 0:
+        assert not strategy.tool_results.record_pending(messages)
     assert len(sent) == 1
     assert "lookup_0" not in sent[0]
     assert ("lookup_1" in sent[0]) == bool(remaining)
     assert (sent == ["ordinary"]) == (remaining == 0)
 
 
-async def test_host_targets_keep_values_shed_before_a_later_unload() -> None:
+@pytest.mark.parametrize("renumber", [False, True])
+async def test_host_targets_keep_values_shed_before_a_later_unload(renumber: bool) -> None:
     async def exclude(messages: list[Message]) -> bool:
         for msg in messages:
             if any(c.call_id == "call_1" for c in msg.contents):
@@ -482,11 +491,17 @@ async def test_host_targets_keep_values_shed_before_a_later_unload() -> None:
         return _composed(host_strategies={"hide": exclude})
 
     first = build()
-    first.tool_results._capture_value_targets(_conversation(2, payload_chars=0))
+    original = _conversation(2, payload_chars=0)
+    rebuilt = _conversation(1, first_turn=1, payload_chars=0)
+    if renumber:
+        for history in (original, rebuilt):
+            for message in history:
+                message.message_id = None
+    first.tool_results._capture_value_targets(original)
     assert first.tool_results.decision_state().value_targets == frozenset({"CODE-0", "CODE-1"})
     restored = build()
     restored.restore_session_state(first.session_state())
-    await restored(_conversation(1, first_turn=1, payload_chars=0))
+    await restored(rebuilt)
     assert restored.tool_results.decision_state().value_targets == frozenset({"CODE-0"})
 
 
@@ -596,3 +611,43 @@ async def test_obsolete_recall_never_enters_record_compaction(
 
     await middleware.process(ctx, send)
     assert record_passes == [False]
+
+
+async def test_queued_recall_keeps_signed_prefix_on_the_ordinary_retry() -> None:
+    async def exclude_first(history: list[Message]) -> bool:
+        set_excluded(history[1], excluded=True)
+        return True
+
+    async def unload_last(history: list[Message]) -> bool:
+        for message in history[-2:]:
+            set_excluded(message, excluded=True)
+        return True
+
+    strategy = _composed(
+        host_strategies={"first": exclude_first, "last": unload_last}, overflow_policy="shed"
+    )
+    gate = RecallGate()
+    middleware = ToolResultRecallMiddleware(
+        max_input_tokens=2000,
+        tokenizer=TOKENIZER,
+        trigger_fraction=1.0,
+        record_instruction="Write a record. " * 600,
+        arm=gate.arm,
+        disarm=gate.disarm,
+    )
+    CompactionStack(strategy, gate, middleware)
+    middleware._force_next = True
+    messages = _conversation(1, payload_chars=0)
+    messages[2].contents.insert(
+        0, Content.from_text_reasoning(text="think", protected_data="signed")
+    )
+    ctx = ChatContext(None, messages, {"tools": [make_recall_tool(gate)]}, stream=False)
+    ctx.kwargs["compaction_strategy"] = strategy
+
+    async def send() -> None:
+        await ctx.kwargs["compaction_strategy"](ctx.messages)
+        assert "required" not in str(ctx.options.get("tool_choice"))
+        assert not ctx.messages[1].additional_properties.get(EXCLUDED_KEY)
+        ctx.result = ChatResponse(messages=[Message("assistant", ["answer"])])
+
+    await middleware.process(ctx, send)

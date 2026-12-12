@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from collections import Counter
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
@@ -19,18 +18,16 @@ from agent_framework._compaction import (
 )
 
 from ._carryover import Handed
-from ._handed_form import handed_contents_digest
+from ._host_sources import host_occurrence_keys, host_source_keys
 from ._occurrences import function_result_candidates
 from ._offload import off_loop
 from ._preserve import HOST_EXCLUSION, PRESERVE_REASON_KEY, is_preserved, removal_blocks
 from ._request import RECALL_PROMPT_KEY
-from ._shed import durable_message_id
 from ._toolsummary import (
     PRESERVE_REASON_UNCOVERED,
     PRESERVE_REASON_UNRECORDED,
     _last_reasoning_index,  # pyright: ignore[reportPrivateUsage]
 )
-from ._view_digest import json_digest
 
 # MAF stores this on the completed function call. Only host strategies need to see it.
 _CONSUMED = "_agent_compaction_trigger_consumed"
@@ -54,34 +51,6 @@ class HostDecisions:
         return cls(tuple(data["keys"]), tuple(data["excluded"]), tuple(data["consumed"]))
 
 
-def _source_key(members: list[Message], forms: Mapping[int, str | None]) -> str | None:
-    # The harness sets author_name when it stores a completed turn.
-    identity: list[tuple[str, str | None, str]] = []
-    for message in members:
-        source = id(message.contents)
-        digest = forms[source] if source in forms else handed_contents_digest(message.contents)
-        if digest is None:
-            return None
-        mid = message.message_id if durable_message_id(message.message_id) else None
-        identity.append((message.role, mid, digest))
-    return json_digest(identity)
-
-
-def host_source_keys(messages: list[Message], handed: Handed | None) -> dict[int, str | None]:
-    """Bind each group to its source before a resource edit can rewrite its contents."""
-    forms = (
-        {}
-        if handed is None
-        else {id(message.contents): handed.form(i) for i, message in enumerate(handed.stood)}
-    )
-    return {
-        id(messages[int(span["start_index"])]): _source_key(
-            messages[span["start_index"] : span["end_index"] + 1], forms
-        )
-        for span in group_messages(messages)
-    }
-
-
 @dataclass(frozen=True)
 class _Group:
     indices: range
@@ -96,20 +65,12 @@ def _groups(messages: list[Message], originals: dict[int, str | None]) -> list[_
     paired = {
         call for result, calls in matches.items() if len(calls) == 1 for call in (result, calls[0])
     }
-    counts: Counter[str] = Counter()
+    keys = host_occurrence_keys(messages, spans, originals)
     groups: list[_Group] = []
     for span in spans:
         start, end = int(span["start_index"]), int(span["end_index"])
         indices = range(start, end + 1)
-        member = id(messages[start])
-        source = (
-            originals[member] if member in originals else _source_key(messages[start : end + 1], {})
-        )
-        key = source
-        if source is not None:
-            if counts[source]:
-                key = f"{source}.{counts[source]}"
-            counts[source] += 1
+        key = keys[id(messages[start])]
         held = any(
             is_preserved(messages[i])
             and messages[i].additional_properties.get(PRESERVE_REASON_KEY)
