@@ -261,6 +261,20 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 
+class ListEdit(StrEnum):
+    """A part of a pass that changed the list, named on the next pass's log line."""
+
+    PREPARE = "prepare"
+    REPLAY = "replay"
+    SUPERSEDED = "superseded"
+    #: An earlier pass's user-turn summary was put back.
+    USER_SUMMARIES = "user_summaries"
+    RECORDS = "records"
+    USER_TURNS = "user_turns"
+    CHAIN = "chain"
+    BUDGET = "budget"
+
+
 class ViewReleaseReason(StrEnum):
     """Why a carried view was let go outside the pass that would decline it."""
 
@@ -2399,6 +2413,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._pass_mode = PASS_MODE_UNDECIDED
         self._pass_outcome = PASS_MODE_UNDECIDED
         self._settled_note = ""
+        self._list_edits: tuple[ListEdit, ...] = ()
         self._rebuild_reason: str | None = None
         self._require_all_sources = False
         self._pass_continued = False
@@ -3969,6 +3984,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._pass_mode = PASS_MODE_UNDECIDED
         self._pass_outcome = PASS_MODE_UNDECIDED
         self._settled_note = ""
+        self._list_edits: tuple[ListEdit, ...] = ()
         self._pass_continued = False
         self._pass_resumed_saved = False
         refetchable = self.refetchable_results_shortened
@@ -4047,7 +4063,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._settled_note = f"; settled rounds not reused: {ineligible}"
         try:
             if messages and resumed is not None and ineligible is None:
-                changed, settled = await self._continued(messages, steady, declined)
+                edits = carried.settled_edits if carried is not None else ()
+                changed, settled = await self._continued(messages, steady, declined, edits)
             else:
                 changed = await self(messages)
                 settled = SettledDecline.REBUILT if resumed is None else ineligible
@@ -4073,6 +4090,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if not isinstance(settled, SettledTools):
                 if settled is not None:
                     carried.settled_decline = settled
+                if settled is SettledDecline.CHANGED:
+                    carried.settled_edits = self._list_edits
             elif len(carried.view) == len(messages):
                 carried.settled_tools = settled
             else:
@@ -4150,12 +4169,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         )
 
     async def _continued(
-        self, messages: list[Message], steady: SettledTools | None, declined: SettledDecline
+        self,
+        messages: list[Message],
+        steady: SettledTools | None,
+        declined: SettledDecline,
+        edits: tuple[str, ...] = (),
     ) -> tuple[bool, SettledTools | SettledDecline | None]:
         """Reuse a settled prefix only across complete, independent tool exchanges.
 
-        ``declined`` is why the pass before left no settled prefix. Returns whether the pass
-        changed the list, and the settled prefix it leaves or why it leaves none.
+        ``declined`` is why the pass before left no settled prefix, and ``edits`` the parts of
+        that pass that changed the list. Returns whether the pass changed the list, and the
+        settled prefix it leaves or why it leaves none.
         """
         tokens: int | SettledDecline = declined
         if steady is not None:
@@ -4171,19 +4195,18 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     shed_groups=self._shed_groups,
                 )
         if isinstance(tokens, SettledDecline):
-            moved = (
-                ""
-                if steady is None or tokens is not SettledDecline.POLICY
-                else " ({})".format(
-                    ", ".join(
-                        name
-                        for name, before, now in zip(
-                            _ROUND_POLICY_NAMES, steady.policy, self._round_policy(), strict=True
-                        )
-                        if before != now
+            named: tuple[str, ...] = ()
+            if steady is not None and tokens is SettledDecline.POLICY:
+                named = tuple(
+                    name
+                    for name, before, now in zip(
+                        _ROUND_POLICY_NAMES, steady.policy, self._round_policy(), strict=True
                     )
+                    if before != now
                 )
-            )
+            elif tokens is SettledDecline.CHANGED:
+                named = edits
+            moved = f" ({', '.join(named)})" if named else ""
             steady = None
             self._settled_note = f"; settled rounds not reused: {tokens}{moved}"
         else:
@@ -4339,6 +4362,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 )
             else:
                 changed, sources, entry_tokens = await self._compact(messages, stored=records)
+        if normalized:
+            self._list_edits = (ListEdit.PREPARE, *self._list_edits)
         return changed or normalized, sources, entry_tokens
 
     async def _compact(
@@ -4453,6 +4478,19 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             # next request carries, so the worker must start from it all the same.
             if self._background is not None:
                 self._background.remember(messages, self._budget)
+        self._list_edits = tuple(
+            edit
+            for edit, made in (
+                (ListEdit.REPLAY, replayed),
+                (ListEdit.SUPERSEDED, superseded),
+                (ListEdit.USER_SUMMARIES, replay.changed),
+                (ListEdit.RECORDS, changed),
+                (ListEdit.USER_TURNS, compacted),
+                (ListEdit.CHAIN, chained),
+                (ListEdit.BUDGET, fitted),
+            )
+            if made
+        )
         return (
             replayed
             or refetched

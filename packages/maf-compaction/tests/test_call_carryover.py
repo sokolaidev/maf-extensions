@@ -571,6 +571,32 @@ async def test_each_carried_pass_says_why_it_did_not_reuse_its_settled_rounds(
     ]
 
 
+async def test_a_carried_pass_names_the_part_of_the_pass_before_that_changed_the_list(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    strategy, _, _, handed = await _applied(9, 4)
+    host = _Rebuilding(handed)
+    original = strategy._last_resort
+
+    async def chained(*args: Any, **kwargs: Any) -> bool:
+        await original(*args, **kwargs)
+        return True
+
+    notes: list[str] = []
+    for call in range(1, 6):
+        monkeypatch.setattr(strategy, "_last_resort", chained if call == 3 else original)
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+            await _compact(strategy, host.hand())
+        (line,) = [r.getMessage() for r in caplog.records if "Compaction pass:" in r.getMessage()]
+        _, note, rest = line.partition("; settled rounds")
+        notes.append(note + rest.partition("; seconds:")[0])
+        host.answered(call)
+
+    assert notes[3] == "; settled rounds not reused: the pass before changed the list (chain)"
+    assert notes[2] == notes[4] == "; settled rounds reused"
+
+
 @pytest.mark.parametrize(("shape", "share"), _SHAPES)
 async def test_a_resumed_pass_writes_on_no_stored_message(
     shape: tuple[int, int, int], share: float
