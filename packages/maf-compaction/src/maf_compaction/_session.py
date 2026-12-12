@@ -35,7 +35,7 @@ from agent_framework import (
 )
 from agent_framework._sessions import _CURRENT_RUN_IDENTITY  # pyright: ignore[reportPrivateUsage]
 
-from ._carryover import _is_transient  # pyright: ignore[reportPrivateUsage]
+from ._carryover import LayoutGap, _is_transient  # pyright: ignore[reportPrivateUsage]
 from ._carryover import logger as _carryover_logger
 from ._composed import (
     PASS_MODE_PERSISTED,
@@ -663,7 +663,7 @@ class SessionCompactionRegistry:
             )
         )
         if isinstance(view, ViewWriteSkip):
-            self.note_view_skip(session_id, view)
+            self.note_view_skip(session_id, view, strategy.view_layout_gap)
             return
         earlier, earlier_digest, current, binding, inputs = view
         bound = await off_loop(strategy.view_decisions_digest)
@@ -724,10 +724,16 @@ class SessionCompactionRegistry:
     def _view_turn(self, session_id: str) -> _ViewTurn:
         return self._view_turns.setdefault(session_id, _ViewTurn())
 
-    def note_view_skip(self, session_id: str, reason: ViewWriteSkip) -> None:
-        """Count and log at DEBUG a pass that left the stored view as it was (#3094)."""
-        self._view_turn(session_id).skipped[reason] += 1
-        _carryover_logger.debug("Compaction persisted view not written: %s.", reason.value)
+    def note_view_skip(
+        self, session_id: str, reason: ViewWriteSkip, gap: LayoutGap | None = None
+    ) -> None:
+        """Count and log at DEBUG a pass that left the stored view as it was (#3094).
+
+        ``gap`` says why the layout cannot be represented, when that is the reason.
+        """
+        why = reason.value if gap is None else f"{reason.value} because {gap.value}"
+        self._view_turn(session_id).skipped[why] += 1
+        _carryover_logger.debug("Compaction persisted view not written: %s.", why)
 
     async def invalidate_view(self, session: AgentSession | str, *, reason: str = "host") -> None:
         """Remove a session's stored view, so its next pass starts from the stored history.
@@ -1037,7 +1043,8 @@ class _ViewTurn:
     #: A stored layout was offered and no pass has yet matched or declined it.
     offered: bool = False
     written: int = 0
-    skipped: Counter[ViewWriteSkip] = field(default_factory=lambda: Counter[ViewWriteSkip]())
+    #: By why: a :class:`ViewWriteSkip` value, with the layout gap behind it where there is one.
+    skipped: Counter[str] = field(default_factory=lambda: Counter[str]())
     conflicts: int = 0
     unobserved: int = 0
     #: What the turn's passes spent on each side of the view store.
@@ -1053,7 +1060,7 @@ class _ViewTurn:
         return _TurnStart.UNSETTLED if self.offered else _TurnStart.NOT_OFFERED
 
     def log(self) -> None:
-        skipped = "; ".join(f"{reason.value}: {count}" for reason, count in self.skipped.items())
+        skipped = "; ".join(f"{why}: {count}" for why, count in self.skipped.items())
         logger.info(
             "Compaction persisted view turn: start=%s, written=%d, skipped=%d%s, "
             "conflicts=%d, unobserved=%d. seconds: read=%s write=%s",

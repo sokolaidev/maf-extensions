@@ -28,6 +28,7 @@ from ._carryover import (
     SUPERSEDED_RESULTS_KEY,
     CarriedView,
     Handed,
+    LayoutGap,
     Resumed,
     _host_state,  # pyright: ignore[reportPrivateUsage]
     _links,  # pyright: ignore[reportPrivateUsage]
@@ -151,7 +152,7 @@ def _insertable(message: Message) -> bool:
 def save_view(carried: CarriedView, decisions: dict[str, Any]) -> dict[str, Any] | None:
     """Detach a cache from its messages and bind it to the decisions that produced it."""
     data = _layout_data(carried)
-    if data is None:
+    if isinstance(data, LayoutGap):
         return None
     try:
         # JSON detaches the layout from live annotations and lets a store carry it opaquely.
@@ -165,18 +166,22 @@ def save_view(carried: CarriedView, decisions: dict[str, Any]) -> dict[str, Any]
 
 def _layout_data(
     carried: CarriedView, *, start: int = 0, first_member: int = 0
-) -> dict[str, Any] | None:
+) -> dict[str, Any] | LayoutGap:
     """Build the whole layout or its suffix, numbering sources from zero in either case.
+
+    Returns why it cannot be represented instead, for the view-store turn line.
 
     ``first_member`` is the view position corresponding to source ``start`` after inserts and
     omissions. The caller must have checked the prefix and the cut before skipping them.
     """
-    if not carried.portable or not carried.matches_completed_view(first_member):
-        return None
+    if carried.unportable is not None:
+        return carried.unportable
+    if not carried.matches_completed_view(first_member):
+        return LayoutGap.LAYOUT_CHANGED
     standing = carried.standing[start:]
     positions = {id(m): i for i, m in enumerate(standing) if m is not None}
     if len(positions) != sum(m is not None for m in standing):
-        return None
+        return LayoutGap.SHARED_MEMBER
     sources: list[Any] = []
     order: list[dict[str, Any]] = []
     required = max(start, max(carried.replaced, default=-1) + 1)
@@ -186,11 +191,13 @@ def _layout_data(
             digest = carried.digests[i]
             # Unchanged since it was recorded, or since this pass was handed it: a host rewrite
             # inside this pass of what an earlier pass recorded is no edit after handing.
-            if digest is None or (
+            if digest is None:
+                return LayoutGap.UNRECORDED
+            if (
                 content_digest(items) != digest
                 and handed_contents_digest(items) != carried.forms[i]
             ):
-                return None
+                return LayoutGap.REWRITTEN
             member = carried.standing[i]
             accepted = [carried.states[i]]
             known_links = [carried.links[i]]
@@ -200,7 +207,7 @@ def _layout_data(
                 required = max(required, i + 1)
             else:
                 if not _same_contents(items, member.contents):
-                    return None
+                    return LayoutGap.MEMBER_CONTENTS
                 accepted.append(_host_state(member))
                 known_links.append(_links(member))
                 if (
@@ -237,17 +244,17 @@ def _layout_data(
             position = positions.get(id(message))
             if position is None:
                 if not _insertable(message):
-                    return None
+                    return LayoutGap.FOREIGN
                 order.append({"insert": message.to_dict()})
                 required = max(required, previous + 1)
             else:
                 if position <= previous:
-                    return None
+                    return LayoutGap.ORDER
                 previous = position
                 order.append({"source": position, "overlay": _overlay(message)})
         return {"sources": sources, "order": order, "required": required}
     except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
-        return None
+        return LayoutGap.UNREADABLE
 
 
 logger = logging.getLogger(__name__)

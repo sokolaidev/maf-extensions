@@ -22,6 +22,7 @@ import logging
 from collections.abc import Collection, Iterable, Sequence
 from copy import copy
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from agent_framework import Content, Message
@@ -182,6 +183,24 @@ def _sent(messages: list[Message], handed: dict[int, Message] | None = None) -> 
     ]
 
 
+class LayoutGap(StrEnum):
+    """Why a carried view's layout cannot be represented, for the view-store turn line."""
+
+    UNDIGESTED = "a handed message has no portable digest"
+    EDITED_IN_PASS = "a source or its stand-in changed during the pass"
+    KEPT_VIEW_CHANGED = "the kept view changed after compaction"
+    KEPT_SOURCE_EDITED = "a source in the kept list was edited between calls"
+    SHARED_EDIT = "a stored source changed between calls while the view still shows its edit"
+    LAYOUT_CHANGED = "the kept messages no longer carry the layout the pass left"
+    SHARED_MEMBER = "one kept message stands for two sources"
+    UNRECORDED = "a source has no recorded digest"
+    REWRITTEN = "a source was rewritten after it was recorded"
+    MEMBER_CONTENTS = "a kept message's contents differ from its source"
+    FOREIGN = "the view holds a message the pass did not write"
+    ORDER = "the view holds its sources out of order"
+    UNREADABLE = "a source cannot be read"
+
+
 @dataclass
 class Handed:
     """A list as a call handed it, before its pass changed anything."""
@@ -194,7 +213,8 @@ class Handed:
     links: list[Any]
     #: The message put in the list for each one handed: itself, unless a kept one stood in.
     stood: list[Message]
-    portable: bool = True
+    #: Why a view built from this list cannot be represented; None while it can.
+    unportable: LayoutGap | None = None
     #: Each message's digest as the host was handed it (:func:`~._handed_form.handed_form`),
     #: which a persisted view records and matches; ``digests`` is the list this call handed.
     forms: list[str | None] | None = None
@@ -257,7 +277,7 @@ class Handed:
         """Take the edits made since :meth:`editing` as the package's own.
 
         Only for a message that stood as it was handed until the edit, so a change by anyone
-        else, before or after, still shows in :meth:`sources_still_match`. The source tells
+        else, before or after, still shows in :meth:`sources_gap`. The source tells
         whether the edit reached it: it does through a contents list or items the stand-in
         shares, and otherwise the stand-in is edited alone and the source stays as handed.
         """
@@ -292,7 +312,11 @@ class Handed:
             self.forms[index] = form
             self.staged[index] = digest
 
-    def sources_still_match(self) -> bool:
+    @property
+    def portable(self) -> bool:
+        return self.unportable is None
+
+    def sources_gap(self) -> LayoutGap | None:
         """Check the sources and their stand-ins before the completed pass releases either."""
         for index, (source, used, expected) in enumerate(
             zip(self.messages, self.stood, self.digests, strict=True)
@@ -300,12 +324,12 @@ class Handed:
             if _is_transient(source):
                 continue
             if expected is None:
-                return False
+                return LayoutGap.UNDIGESTED
             if content_digest(source.contents) != self._apart.get(index, expected):
-                return False
+                return LayoutGap.EDITED_IN_PASS
             if used.contents is not source.contents and content_digest(used.contents) != expected:
-                return False
-        return True
+                return LayoutGap.EDITED_IN_PASS
+        return None
 
 
 @dataclass(frozen=True)
@@ -340,10 +364,11 @@ class CarriedView:
         #: The parts of the pass that left this view that changed the list.
         self.settled_edits: tuple[str, ...] = ()
         self.earlier_layout: EarlierLayout | None = None
-        self.portable = (
-            handed.portable
-            and (continuing is None or continuing.portable)
-            and handed.sources_still_match()
+        #: Why this view's layout cannot be represented; None while it can.
+        self.unportable = (
+            handed.unportable
+            or (continuing.unportable if continuing is not None else None)
+            or handed.sources_gap()
         )
         self.decisions_before_storage: dict[str, Any] | None = None
         self._members = {id(message) for message in self.view}
@@ -406,6 +431,10 @@ class CarriedView:
         self._inserted = self._members.difference(id(m) for m in self.standing if m is not None)
         self.completed = [self._member_state(message) for message in self.view]
 
+    @property
+    def portable(self) -> bool:
+        return self.unportable is None
+
     def _member_state(self, message: Message) -> tuple[Any, ...]:
         inserted = content_digest(message.contents) if id(message) in self._inserted else None
         return message.message_id, _host_state(message), _links(message), inserted
@@ -461,7 +490,7 @@ class CarriedView:
         begins = self.begins(messages)
         if not self.matches_completed_view():
             if begins:
-                current.portable = False
+                current.unportable = LayoutGap.KEPT_VIEW_CHANGED
             return self._departed("the kept view changed after compaction")
         if begins:
             # As this call was handed them: a host rewrite inside the call is no edit between calls.
@@ -474,7 +503,7 @@ class CarriedView:
                 if self._left_staged(position, current.digests[index]):
                     adopted[index] = form
                 elif current.form(index) != form:
-                    current.portable = False
+                    current.unportable = LayoutGap.KEPT_SOURCE_EDITED
                     return self._departed("a source in the kept list was edited between calls")
             current.adopt(adopted)
             return Resumed(restored=False, changed=False)
@@ -485,7 +514,7 @@ class CarriedView:
         paired: list[tuple[Message, Message, int]] = []
         refresh: set[int] = set()
         adopted: dict[int, str | None] = {}
-        portable = self.portable
+        unportable = self.unportable
         for index, message in enumerate(messages):
             if position == stored:
                 tail_start = index
@@ -523,7 +552,7 @@ class CarriedView:
                     return self._departed(f"summary source {position} changed between calls")
                 # A shared edit can still be visible in this live view. A later turn
                 # must rebuild decisions whose sources no longer match the original pass.
-                portable = False
+                unportable = unportable or LayoutGap.SHARED_EDIT
             if standing is not None:
                 if same_form and message.contents is not standing.contents:
                     refresh.add(index)
@@ -537,7 +566,7 @@ class CarriedView:
             return self._departed(f"{position} of the last call's {stored} messages were handed")
         resumed = apply_view(self.view, messages, current, paired, tail_start, refresh=refresh)
         if resumed is not None:
-            current.portable = portable
+            current.unportable = unportable
             current.adopt(adopted)
         return resumed
 

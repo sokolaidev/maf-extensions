@@ -37,6 +37,7 @@ from maf_compaction import (
     ToolResultRecallMiddleware,
     handed_form,
 )
+from maf_compaction._carryover import LayoutGap
 from maf_compaction._composed import ViewWriteSkip
 
 pytestmark = pytest.mark.anyio
@@ -205,6 +206,7 @@ async def test_a_source_the_host_edits_during_a_pass_still_leaves_no_view_to_per
 
     assert _stale(messages, "r1", by="w1") is ((call_id == "r1") is before_the_stage)
     assert _parts(strategy) is ViewWriteSkip.UNREPRESENTABLE
+    assert strategy.view_layout_gap is LayoutGap.EDITED_IN_PASS
 
 
 async def test_a_stored_history_pass_whose_stage_edited_leaves_a_view_to_persist() -> None:
@@ -373,6 +375,7 @@ async def test_a_host_edit_beside_an_edited_stand_in_still_leaves_no_view_to_per
     assert strategy.pass_continued_view
     assert _result_of(handed, "r2").result != _LARGE
     assert _parts(strategy) is ViewWriteSkip.UNREPRESENTABLE
+    assert strategy.view_layout_gap is LayoutGap.EDITED_IN_PASS
 
 
 def _stored_edited(messages: list[Message], *, marked: bool) -> list[Message]:
