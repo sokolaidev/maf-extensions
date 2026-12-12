@@ -14,6 +14,7 @@ from maf_compaction import (
     InMemoryViewStore,
     RecallGate,
     SessionCompactionRegistry,
+    ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     set_preserved,
 )
 
@@ -36,22 +37,28 @@ def stack():
 @pytest.mark.anyio
 async def test_notices_keep_call_arguments_tail_labels_and_replay_across_reasoning(caplog):
     original = history()
-    original[7].contents[0].items[0].additional_properties["integrity"] = "untrusted"
+    labelled = original[7].contents[0].items
+    assert labelled
+    labelled[0].additional_properties["integrity"] = "untrusted"
     first = stack()
+    strategy = first.strategy
+    assert isinstance(strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy)
     messages = deepcopy(original)
     with caplog.at_level(logging.INFO):
-        await first.strategy.compact_before(messages, options={})
-    assert first.strategy.refetchable_results_shortened == 3
+        await strategy.compact_before(messages, options={})
+    assert strategy.refetchable_results_shortened == 3
     assert "refetchable=3" in caplog.text
     for n in range(10):
         result = _result_of(messages, str(n))
         expected = NOTICE if 3 <= n <= 5 else _result_of(original, str(n)).result
         assert result.result == expected
-        assert [item.text for item in result.items] == [expected]
+        assert [item.text for item in result.items or []] == [expected]
         assert _arguments_of(messages, str(n)) == {"query": n}
-    assert _result_of(messages, "3").items[0].additional_properties["integrity"] == "untrusted"
-    await first.strategy.compact_before(messages, options={})
-    assert first.strategy.refetchable_results_shortened == 3
+    shortened = _result_of(messages, "3").items
+    assert shortened
+    assert shortened[0].additional_properties["integrity"] == "untrusted"
+    await strategy.compact_before(messages, options={})
+    assert strategy.refetchable_results_shortened == 3
 
     snapshot = first.to_dict()
     assert snapshot["version"] == 15
