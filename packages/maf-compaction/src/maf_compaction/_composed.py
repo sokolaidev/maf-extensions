@@ -4033,8 +4033,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         seconds = self._pass_seconds = PassSeconds()
         try:
             # Bound before a view is resumed, which reads the marks of what it hides.
-            with superseding(messages, self._supersede_key):
-                changed = await self._compact_before(messages, options=options)
+            async with handed_form(messages) if self._host_strategies else nullcontext():
+                with superseding(messages, self._supersede_key):
+                    changed = await self._compact_before(messages, options=options)
             # The call this pass prepares is about to be sent: it is what warms the cache.
             self.last_call_at = time()
             return changed
@@ -4407,12 +4408,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._merge_coverage.current = self._merge_coverage.start
             self._merge_coverage.answers = []
             return False
-        source_scope = (
-            handed_form(messages)
-            if self._host_strategies and self._pass_handed is None
-            else nullcontext()
-        )
-        async with source_scope:
+        async with handed_form(messages) if self._host_strategies else nullcontext():
             with superseding(messages, self._supersede_key):
                 if stored is None:
                     changed, _, _ = await self._compact_annotated(messages)
@@ -4669,7 +4665,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if edits or resources_replayed:
             entry_tokens = self._remeasured(messages)
         if fresh and entry_tokens > trigger_tokens:
-            yielding = entry_tokens > self._budget and self.overflow_policy == "shed"
+            yielding = self.overflow_policy == "shed" and host_over_budget(
+                messages, entry_tokens, self._budget
+            )
             barrier = -1 if yielding else _last_reasoning_index(messages)
             new = 0
             for edit in fresh:

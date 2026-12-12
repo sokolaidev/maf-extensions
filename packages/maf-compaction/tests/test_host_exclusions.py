@@ -29,6 +29,7 @@ from test_call_carryover import _read
 from test_pass_seconds import _ticking
 from test_persisted_view_passes import _modes
 from test_record_instruction import record
+from test_refetchable import history as refetch_history
 from test_superseded import TOKENIZER, _composed, _exchange, _file_conversation, _on, _stale
 from test_toolsummary import _TABLE_HEADER, _conversation, _quota_rows
 
@@ -668,8 +669,10 @@ async def test_queued_recall_keeps_signed_prefix_on_the_ordinary_retry(resource:
     await middleware.process(ctx, send)
 
 
-async def test_direct_record_edit_preserves_the_original_for_a_later_unload(
+@pytest.mark.parametrize("before_send", [False, True])
+async def test_record_edit_preserves_the_original_for_a_later_unload(
     monkeypatch: pytest.MonkeyPatch,
+    before_send: bool,
 ) -> None:
     async def exclude(history: list[Message]) -> bool:
         for message in history[:2]:
@@ -678,6 +681,12 @@ async def test_direct_record_edit_preserves_the_original_for_a_later_unload(
 
     def build() -> Any:
         return _composed(host_strategies={"unload": AgentTriggeredCompactionStrategy(exclude)})
+
+    async def run(strategy: Any, history: list[Message]) -> None:
+        if before_send:
+            await strategy.compact_before(history, options={})
+        else:
+            await strategy(history)
 
     original = _exchange("r", "read", {}, "raw result")
     messages = copy.deepcopy(original)
@@ -688,14 +697,14 @@ async def test_direct_record_edit_preserves_the_original_for_a_later_unload(
         return True
 
     monkeypatch.setattr(first.tool_results, "compact_against", trim)
-    await first(messages)
+    await run(first, messages)
     trigger = _exchange("t", "compact_context", {}, "done")
     messages.extend(copy.deepcopy(trigger))
-    await first(messages)
+    await run(first, messages)
     restored = build()
     restored.restore_session_state(first.session_state())
     original.extend(trigger)
-    await restored(original)
+    await run(restored, original)
     assert all(m.additional_properties.get(EXCLUDED_KEY) for m in original[:2])
 
 
@@ -866,3 +875,64 @@ async def test_coverage_only_snapshot_requires_host_version() -> None:
     assert records["uncovered"] and records["source_coverage"]
     stack.restore(snapshot)
     assert stack.to_dict()["version"] == 16
+
+
+async def test_carried_capture_retires_original_value_target() -> None:
+    async def claim(history: list[Message]) -> bool:
+        for message in history:
+            if any(part.call_id == "call_0" for part in message.contents):
+                set_excluded(message, excluded=True)
+        return True
+
+    strategy = _composed(host_strategies={"claim": claim})
+    messages = _conversation(2, payload_chars=0)
+    async with handed_form(messages):
+        result = next(
+            part
+            for message in messages
+            for part in message.contents
+            if part.type == "function_result" and part.call_id == "call_0"
+        )
+        result.result = "VALUE-900"
+    tools = strategy.tool_results
+    tools._capture_value_targets(messages)
+    assert tools.decision_state().value_targets == frozenset({"VALUE-900", "CODE-1"})
+    await strategy(messages)
+    assert tools.decision_state().value_targets == frozenset({"CODE-1"})
+
+
+async def test_queued_recall_keeps_refetchable_prefix_on_the_ordinary_retry() -> None:
+    async def unload_last(history: list[Message]) -> bool:
+        for message in history[-2:]:
+            set_excluded(message, excluded=True)
+        return True
+
+    strategy = _composed(
+        host_strategies={"last": unload_last},
+        overflow_policy="shed",
+        refetchable_tools={"search": "Refetch."},
+    )
+    gate = RecallGate()
+    middleware = ToolResultRecallMiddleware(
+        max_input_tokens=2000,
+        tokenizer=TOKENIZER,
+        trigger_fraction=1.0,
+        record_instruction="Write a record. " * 600,
+        arm=gate.arm,
+        disarm=gate.disarm,
+    )
+    CompactionStack(strategy, gate, middleware)
+    middleware._force_next = True
+    messages = refetch_history(body="sample " * 22)
+    messages[-1].contents.append(Content.from_text_reasoning(text="think", protected_data="signed"))
+    messages.extend(_exchange("unload", "other", {}, "ok"))
+    ctx = ChatContext(None, messages, {"tools": [make_recall_tool(gate)]}, stream=False)
+    ctx.kwargs["compaction_strategy"] = strategy
+
+    async def send() -> None:
+        await ctx.kwargs["compaction_strategy"](ctx.messages)
+        assert "required" not in str(ctx.options.get("tool_choice"))
+        assert strategy.refetchable_results_shortened == 0
+        ctx.result = ChatResponse(messages=[Message("assistant", ["answer"])])
+
+    await middleware.process(ctx, send)

@@ -147,16 +147,20 @@ def noting() -> bool:
     return _current.get() is not None
 
 
-def handed_contents_digest(items: Sequence[Content]) -> str | None:
-    """``items``' digest as handed, each item as it stands when no host noted it."""
+def handed_contents_digest(items: Sequence[Content], *, carried: bool = False) -> str | None:
+    """Digest the active handed form, optionally recognizing items left by an earlier pass."""
     forms = _current.get()
-    if forms is None or not forms.items:
+    if not carried and (forms is None or not forms.items):
         return content_digest(items)
     try:
         handed: list[Any] = []
         for item in items:
-            entry = forms.items.get(id(item))
-            handed.append(entry[1] if entry is not None and entry[0] is item else item.to_dict())
+            entry = forms.items.get(id(item)) if forms is not None else None
+            if entry is not None and entry[0] is item:
+                handed.append(entry[1])
+            else:
+                current = item.to_dict()
+                handed.append(_carried.handed(item, current) if carried else current)
         return json_digest(handed)
     except _READ_ERRORS:
         return None

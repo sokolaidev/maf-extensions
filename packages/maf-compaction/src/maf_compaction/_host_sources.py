@@ -27,7 +27,11 @@ def _source_key(members: list[Message], forms: Mapping[int, str | None]) -> str 
     identity: list[tuple[str, str | None, str]] = []
     for message in members:
         source = id(message.contents)
-        digest = forms[source] if source in forms else handed_contents_digest(message.contents)
+        digest = (
+            forms[source]
+            if source in forms
+            else handed_contents_digest(message.contents, carried=True)
+        )
         if digest is None:
             return None
         mid = message.message_id if durable_message_id(message.message_id) else None
