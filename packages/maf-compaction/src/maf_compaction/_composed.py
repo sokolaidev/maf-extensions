@@ -262,14 +262,17 @@ logger = logging.getLogger(__name__)
 
 
 class ListEdit(StrEnum):
-    """A part of a pass that changed the list, named on the next pass's log line."""
+    """A part of a pass that changed the list, named on the next pass's log line.
+
+    In the order a pass reaches them, which is the order a line names them in.
+    """
 
     PREPARE = "prepare"
     REPLAY = "replay"
     SUPERSEDED = "superseded"
+    RECORDS = "records"
     #: An earlier pass's user-turn summary was put back.
     USER_SUMMARIES = "user_summaries"
-    RECORDS = "records"
     USER_TURNS = "user_turns"
     CHAIN = "chain"
     BUDGET = "budget"
@@ -4478,19 +4481,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             # next request carries, so the worker must start from it all the same.
             if self._background is not None:
                 self._background.remember(messages, self._budget)
-        self._list_edits = tuple(
-            edit
-            for edit, made in (
-                (ListEdit.REPLAY, replayed),
-                (ListEdit.SUPERSEDED, superseded),
-                (ListEdit.USER_SUMMARIES, replay.changed),
-                (ListEdit.RECORDS, changed),
-                (ListEdit.USER_TURNS, compacted),
-                (ListEdit.CHAIN, chained),
-                (ListEdit.BUDGET, fitted),
-            )
-            if made
-        )
+        made = {
+            ListEdit.REPLAY: replayed,
+            ListEdit.SUPERSEDED: superseded,
+            ListEdit.RECORDS: changed,
+            ListEdit.USER_SUMMARIES: replay.changed,
+            ListEdit.USER_TURNS: compacted,
+            ListEdit.CHAIN: chained,
+            ListEdit.BUDGET: fitted,
+        }
+        self._list_edits = tuple(edit for edit in ListEdit if made.get(edit))
         return (
             replayed
             or refetched

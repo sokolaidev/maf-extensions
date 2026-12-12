@@ -71,6 +71,8 @@ from maf_compaction import (
 )
 from maf_compaction._anchored import AnchoredCompactionStrategy, _is_marker
 from maf_compaction._carryover import CarriedView, Handed, _positions, _removals_unfit, apply_view
+from maf_compaction._composed import ListEdit
+from maf_compaction._pass_seconds import PassStage
 from maf_compaction._preserve import IN_LINKED_GROUP, MIXED_ATTRIBUTION
 from maf_compaction._request import RECALL_PROMPT_KEY
 from maf_compaction._summary_input import summary_input_tokens
@@ -595,6 +597,16 @@ async def test_a_carried_pass_names_the_part_of_the_pass_before_that_changed_the
 
     assert notes[3] == "; settled rounds not reused: the pass before changed the list (chain)"
     assert notes[2] == notes[4] == "; settled rounds reused"
+
+
+def test_the_parts_that_changed_the_list_are_named_in_pass_order() -> None:
+    stages = [stage.value for stage in PassStage]
+    named = [edit.value for edit in ListEdit if edit is not ListEdit.USER_SUMMARIES]
+    assert named == [stage for stage in stages if stage in named]
+    # Summaries are put back after the record phase, at the start of the user-turn phase.
+    order = list(ListEdit)
+    assert order.index(ListEdit.RECORDS) < order.index(ListEdit.USER_SUMMARIES)
+    assert order.index(ListEdit.USER_SUMMARIES) < order.index(ListEdit.USER_TURNS)
 
 
 @pytest.mark.parametrize(("shape", "share"), _SHAPES)
