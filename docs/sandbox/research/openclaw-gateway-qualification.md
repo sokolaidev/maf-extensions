@@ -7444,6 +7444,8 @@ The public evidence's `GITHUB_SHA` identifies the temporary controller, while th
 
 ### Verification
 
+[PR #3391](https://github.com/sokolaidev/maf-extensions/pull/3391) delivers these diagnostics and retained outcomes; #3371 remains open for both unresolved boundaries.
+
 [Hosted source validation](https://github.com/sokolaidev/maf-extensions/actions/runs/48993673153/job/150693760832) passed 336 focused tests (two skipped) and the full `poe gate`: 33,185 tests passed, 779 skipped and 106 subtests passed, followed by lint, formatting, Bandit, all package type checks, root type checking, documentation paths and implicit concatenation. Root type checking reported zero errors and 798 warnings. Declared-core sample checks, Markdown code blocks and 487 tracker references also passed. After adding the refusal code and initial count, [follow-up validation](https://github.com/sokolaidev/maf-extensions/actions/runs/48997041027/job/150704606247) passed 337 focused tests (two skipped), lint/format, root type checking, sample/documentation and tracker checks. The full source gate was not repeated for that small addition; normal PR CI covers the final submitted tree. These are GitHub-hosted checks; local Python/uv was unavailable. The live diagnostic jobs failed acceptance as recorded above.
 
 
