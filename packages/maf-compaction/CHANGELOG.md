@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.32.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.31.1...maf-compaction-v0.32.0) (2026-12-12)
+
+
+### Features
+
+* **compaction:** defer ready background record merges while the prompt cache is warm (merge_cache_seconds) ([#3364](https://github.com/sokolaidev/maf-extensions/issues/3364)) ([abbd502](https://github.com/sokolaidev/maf-extensions/commit/abbd502b7b42c0534ea11299353fb515b45af7ac))
+* **compaction:** defer_stored_chain hands an over-budget stored pass's summarizer work to a worker that outlives the run ([#3369](https://github.com/sokolaidev/maf-extensions/issues/3369)) ([0e72116](https://github.com/sokolaidev/maf-extensions/commit/0e72116e386a45680cb12335425b07601e52464c))
+* **compaction:** hold an under-budget resource edit that costs more cached prompt than it saves ([#3375](https://github.com/sokolaidev/maf-extensions/issues/3375)) ([49bff69](https://github.com/sokolaidev/maf-extensions/commit/49bff693656ff79b267bdaa1d20178e922453f22))
+
+
+### Fixes
+
+* **compaction:** say on each carried pass whether it reused its settled tool rounds, and why not ([#3372](https://github.com/sokolaidev/maf-extensions/issues/3372)) ([e2462c0](https://github.com/sokolaidev/maf-extensions/commit/e2462c0e81d5647fa803f10e4ff32916cf543a89))
+* **maf-compaction:** a cut-off answer to a summarizer record request halves the next request and its groups are asked for again ([#3368](https://github.com/sokolaidev/maf-extensions/issues/3368)) ([f0af69f](https://github.com/sokolaidev/maf-extensions/commit/f0af69f997ba278d4e49a844f2febc4cf523cd35))
+
 ## [0.31.1](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.31.0...maf-compaction-v0.31.1) (2026-12-11)
 
 
