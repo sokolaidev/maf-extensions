@@ -98,6 +98,7 @@ from ._preserve import (
     PRESERVE_REASON_KEY,
     STANDS_IN_KEY,
     SupersedeKey,
+    is_host_excluded,
     is_preserved,
     pending_result_messages,
     set_preserved,
@@ -4531,7 +4532,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 host_changed = decisions != self._host_decisions or groups > 0
                 self._host_decisions = decisions
                 self._host_groups += groups
-                if decisions.excluded:
+                if groups or decisions.excluded:
                     prompt_changed = await self.tool_results._apply_host_targets(messages)  # pyright: ignore[reportPrivateUsage]
                     if groups or prompt_changed:
                         steady = None
@@ -5872,6 +5873,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             for index, message in enumerate(messages)
             if _is_excluded(message)
             and message.additional_properties.get(EXCLUDE_REASON_KEY) == CONSOLIDATE_EXCLUDE_REASON
+            and not is_host_excluded(message)
             and not _record_has_external_hold(message)
         }
 
@@ -6139,6 +6141,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             index
             for index, message in enumerate(base.messages)
             if message.message_id in later_shed
+            and not is_host_excluded(message)
             and _is_excluded(message)
             and message.additional_properties.get(EXCLUDE_REASON_KEY) == EXCLUDE_REASON
         ]

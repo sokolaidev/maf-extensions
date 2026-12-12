@@ -22,13 +22,21 @@ from ._carryover import Handed
 from ._host_sources import host_occurrence_keys, host_source_keys
 from ._occurrences import function_result_candidates
 from ._offload import off_loop
-from ._preserve import HOST_EXCLUSION, PRESERVE_REASON_KEY, is_preserved, removal_blocks
+from ._preserve import (
+    HOST_CLAIM_KEY,
+    HOST_EXCLUSION,
+    PRESERVE_REASON_KEY,
+    is_preserved,
+    removal_blocks,
+)
 from ._request import RECALL_PROMPT_KEY
+from ._shed import durable_message_id
 from ._toolsummary import (
     PRESERVE_REASON_UNCOVERED,
     PRESERVE_REASON_UNRECORDED,
     _last_reasoning_index,  # pyright: ignore[reportPrivateUsage]
 )
+from ._view_digest import json_digest
 
 # MAF stores this on the completed function call. Only host strategies need to see it.
 _CONSUMED = "_agent_compaction_trigger_consumed"
@@ -75,10 +83,20 @@ def _groups(messages: list[Message], originals: dict[int, str | None]) -> list[_
     }
     keys = host_occurrence_keys(messages, spans, originals)
     groups: list[_Group] = []
+    anchor: str | None = None
     for span in spans:
         start, end = int(span["start_index"]), int(span["end_index"])
         indices = range(start, end + 1)
         key = keys[id(messages[start])]
+        anchored = any(
+            durable_message_id(messages[i].message_id)
+            or any(part.type == "function_call" and part.call_id for part in messages[i].contents)
+            for i in indices
+        )
+        if anchored:
+            anchor = _source_family(key) if key else None
+        elif anchor is not None and key is not None:
+            key = json_digest((anchor, _source_family(key)))
         held = any(
             is_preserved(messages[i])
             and messages[i].additional_properties.get(PRESERVE_REASON_KEY)
@@ -109,8 +127,10 @@ def _occurrence_counts(groups: list[_Group]) -> Counter[str]:
     return Counter(_source_family(g.key) for g in groups if g.key is not None)
 
 
-def _missing_occurrences(counts: Counter[str], decisions: HostDecisions) -> set[str]:
-    return {key for key, previous in decisions.duplicate_counts if 0 < counts[key] < previous}
+def _ambiguous_families(counts: Counter[str], decisions: HostDecisions) -> set[str]:
+    ambiguous = {key for key, count in counts.items() if count > 1}
+    ambiguous.update(key for key, _ in decisions.duplicate_counts)
+    return ambiguous
 
 
 def replay_exclusions(
@@ -118,13 +138,15 @@ def replay_exclusions(
 ) -> bool:
     removed = set(decisions.excluded)
     if not removed and not any(
-        m.additional_properties.get(EXCLUDE_REASON_KEY) == HOST_EXCLUSION for m in messages
+        m.additional_properties.get(HOST_CLAIM_KEY)
+        or m.additional_properties.get(EXCLUDE_REASON_KEY) == HOST_EXCLUSION
+        for m in messages
     ):
         return False
     changed = False
     originals = host_source_keys(messages, handed) if handed is not None else {}
     groups = _groups(messages, originals)
-    missing = _missing_occurrences(_occurrence_counts(groups), decisions)
+    missing = _ambiguous_families(_occurrence_counts(groups), decisions)
     for group in groups:
         hide = (
             group.removable
@@ -134,6 +156,10 @@ def replay_exclusions(
         )
         for i in group.indices:
             message = messages[i]
+            if hide:
+                message.additional_properties[HOST_CLAIM_KEY] = True
+            else:
+                message.additional_properties.pop(HOST_CLAIM_KEY, None)
             if hide and not message.additional_properties.get(EXCLUDED_KEY):
                 changed |= set_excluded(message, excluded=True, reason=HOST_EXCLUSION)
             elif (
@@ -167,11 +193,10 @@ class _Proposal:
         self.messages = deepcopy(messages)
         self.members = tuple(self.messages)
         self.forms = [_form(m) for m in messages]
-        self.counts = _occurrence_counts(self.groups)
-        missing = _missing_occurrences(self.counts, decisions)
+        missing = _ambiguous_families(_occurrence_counts(self.groups), decisions)
         self.excluded = {key for key in decisions.excluded if _source_family(key) not in missing}
         self.consumed = {key for key in decisions.consumed if _source_family(key) not in missing}
-        self.previous_counts = dict(decisions.duplicate_counts)
+        self.ambiguous = missing
         self.calls: dict[tuple[int, int], str | None] = {}
         for group in self.groups:
             for i in group.indices:
@@ -212,30 +237,28 @@ class _Proposal:
                 )
             self.hidden[span.start : span.stop] = hidden
             self.reasons[span.start : span.stop] = reasons
-            if group.key not in self.excluded:
+            if group.key not in self.excluded and span not in self.new_groups:
                 self.new_groups.append(span)
-            self.excluded.add(group.key)
+            if _source_family(group.key) not in self.ambiguous:
+                self.excluded.add(group.key)
         for (i, j), occurrence in self.calls.items():
             if self.messages[i].contents[j].additional_properties.get(_CONSUMED) is True:
                 if occurrence is None:
                     raise ValueError(
                         "Host compaction requires a uniquely identified trigger occurrence."
                     )
-                self.consumed.add(occurrence)
+                if _source_family(occurrence) not in self.ambiguous:
+                    self.consumed.add(occurrence)
 
     def commit(self, messages: list[Message], keys: tuple[str, ...]) -> HostDecisions:
         for span in self.new_groups:
             for i in span:
+                messages[i].additional_properties[HOST_CLAIM_KEY] = True
                 if not messages[i].additional_properties.get(EXCLUDED_KEY):
                     set_excluded(messages[i], excluded=True, reason=HOST_EXCLUSION)
         if not self.excluded and not self.consumed:
             return HostDecisions()
-        families = {_source_family(key) for key in self.excluded | self.consumed}
-        counts = ((key, self.counts[key] or self.previous_counts.get(key, 0)) for key in families)
-        duplicates = tuple(sorted((key, count) for key, count in counts if count > 1))
-        return HostDecisions(
-            keys, tuple(sorted(self.excluded)), tuple(sorted(self.consumed)), duplicates
-        )
+        return HostDecisions(keys, tuple(sorted(self.excluded)), tuple(sorted(self.consumed)))
 
 
 async def host_exclusions(
@@ -259,6 +282,11 @@ async def host_exclusions(
         await off_loop(proposal.accept)
         if previous is not None:
             retained = _last_reasoning_index(proposal.messages)
-            if any(span.start <= retained for span in proposal.new_groups[start:]):
+            if any(
+                not previous.hidden[i]
+                for span in proposal.new_groups[start:]
+                for i in span
+                if i <= retained
+            ):
                 proposal = previous
     return proposal.commit(history, tuple(strategies)), len(proposal.new_groups)

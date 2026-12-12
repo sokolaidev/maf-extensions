@@ -1921,10 +1921,26 @@ class RecordDecisions:
     value_judgments: tuple[tuple[str, bool | Literal["no_candidates", "no_values"]], ...] = ()
 
     value_sources: tuple[tuple[str, frozenset[str]], ...] = ()
+    coverage_aliases: tuple[tuple[str, str], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Return independent JSON-safe decisions, including any outstanding ask."""
         return {
+            **(
+                {"source_coverage": True}
+                if any(
+                    re.fullmatch(r"[a-f0-9]{64}(?:\.[0-9]+)?", key)
+                    for keys in (
+                        self.uncovered,
+                        self.settled,
+                        self.preserved,
+                        self.reforce.targets if self.reforce else (),
+                    )
+                    for key in keys
+                )
+                else {}
+            ),
+            **({"coverage_aliases": dict(self.coverage_aliases)} if self.coverage_aliases else {}),
             "uncovered": sorted(self.uncovered),
             "settled": sorted(self.settled),
             "preserved": sorted(self.preserved),
@@ -1953,6 +1969,7 @@ class RecordDecisions:
             data.get("value_target_groups", 0),
             tuple(sorted(data.get("value_judgments", {}).items())),
             tuple(sorted((k, frozenset(v)) for k, v in data.get("value_sources", {}).items())),
+            tuple(sorted(data.get("coverage_aliases", {}).items())),
         )
 
 
@@ -2294,6 +2311,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         self._observed_value_records: set[str] = set()
         self._records_without_values = 0
         self._track_host_targets = False
+        self._coverage_aliases: dict[str, str] = {}
         self._value_sources: dict[str, set[str]] = {}
         self._value_targets: set[str] | None = None
         self._value_target_anchor = ""
@@ -2318,6 +2336,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
     def decision_state(self) -> RecordDecisions:
         """Return the decisions carried on this instance, as a value independent of it."""
         return RecordDecisions(
+            coverage_aliases=tuple(sorted(self._coverage_aliases.items())),
             uncovered=frozenset(self._uncovered),
             settled=frozenset(self._settled),
             preserved=frozenset(self._preserved),
@@ -2331,6 +2350,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
 
     def restore_decisions(self, decisions: RecordDecisions) -> None:
         """Put back decisions taken with :meth:`decision_state`, discarding those made since."""
+        self._coverage_aliases = dict(decisions.coverage_aliases)
         self._uncovered = set(decisions.uncovered)
         self._settled = set(decisions.settled)
         self._preserved = set(decisions.preserved)
@@ -2535,10 +2555,18 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         """Distinct observed records quoting no distinctive value from eligible targets."""
         return self._records_without_values
 
+    def _target_sources(
+        self, messages: list[Message], spans: list[dict[str, Any]]
+    ) -> dict[int, str | None]:
+        return {
+            member: self._coverage_aliases.get(source, source) if source is not None else None
+            for member, source in host_occurrence_keys(messages, spans).items()
+        }
+
     def _coverage_keys(
         self, messages: list[Message], spans: list[dict[str, Any]]
     ) -> dict[int, str]:
-        sources = host_occurrence_keys(messages, spans) if self._track_host_targets else {}
+        sources = self._target_sources(messages, spans) if self._track_host_targets else {}
         return {
             group["start_index"]: sources.get(id(messages[int(group["start_index"])]))
             or str(group["group_id"])
@@ -3310,7 +3338,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         hidden: set[str] = set()
         visible: set[str] = set()
         spans = group_messages(messages)
-        sources = host_occurrence_keys(messages, spans)
+        sources = self._target_sources(messages, spans)
         for group in spans:
             if group["kind"] == "tool_call":
                 members = messages[int(group["start_index"]) : int(group["end_index"]) + 1]
@@ -3392,7 +3420,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             return
         values = {value for _, _, group_values in candidates for value in group_values}
         if self._track_host_targets:
-            sources = host_occurrence_keys(messages, group_messages(messages))
+            sources = self._target_sources(messages, group_messages(messages))
             for group, _, group_values in candidates:
                 source = sources[id(messages[int(group["start_index"])])]
                 self._value_sources.setdefault(source or "", set()).update(group_values)
@@ -3589,6 +3617,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         # See ``groups_kept_uncovered``.
         uncovered: set[str] = set()
         unreachable: set[str] = set()
+        trimmed: dict[int, str] = {}
         keys = (
             self._coverage_keys(messages, group_messages(messages))
             if self._track_host_targets
@@ -3608,7 +3637,10 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                         self.tokenizer.count_tokens(_group_result_text(messages, group))
                         > self.record_target_tokens
                     ):
-                        changed = self._release_recorded_rows(members, quoted_rows) or changed
+                        if self._release_recorded_rows(members, quoted_rows):
+                            changed = True
+                            if self._track_host_targets:
+                                trimmed[id(members[0])] = group_id
                 # Held from the pass that finds it uncovered, not from the pass that gives up
                 # on it: the ask for another record is made now and answered two passes later,
                 # and the fallback can run in between. A group shortened while its record is
@@ -3628,6 +3660,15 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                     set_excluded(message, excluded=True, reason=RECORD_ANCHOR_EXCLUDE_REASON)
                     or changed
                 )
+        if trimmed:
+            edited = host_occurrence_keys(messages, group_messages(messages), current=True)
+            for member, original in trimmed.items():
+                if (source := edited[member]) is not None and source != original:
+                    self._coverage_aliases[source] = original
+        if self._coverage_aliases:
+            self._coverage_aliases = {
+                k: v for k, v in self._coverage_aliases.items() if v in uncovered
+            }
         self._uncovered = uncovered
         self._unreachable = unreachable
         if changed:

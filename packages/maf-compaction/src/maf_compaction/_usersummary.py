@@ -52,7 +52,13 @@ from ._artifacts import (
 from ._artifacts import USER_SUMMARY_MARKER as _USER_SUMMARY_MARKER
 from ._media import MEDIA_TYPES, annotate_token_counts, media_identity
 from ._offload import off_loop
-from ._preserve import PRESERVE_REASON_KEY, any_preserved, set_preserved
+from ._preserve import (
+    HOST_EXCLUSION,
+    PRESERVE_REASON_KEY,
+    any_preserved,
+    is_host_excluded,
+    set_preserved,
+)
 from ._prompt_judging import (
     PromptJudging,
     PromptJudgmentRefused,
@@ -479,8 +485,11 @@ def _release_sources(messages: list[Message], summary_ids: set[str]) -> bool:
         annotation = dict(cast(dict[str, Any], message.additional_properties[GROUP_ANNOTATION_KEY]))
         del annotation[SUMMARIZED_BY_SUMMARY_ID_KEY]
         message.additional_properties[GROUP_ANNOTATION_KEY] = annotation
-        message.additional_properties.pop(EXCLUDE_REASON_KEY)
-        set_excluded(message, excluded=False)
+        if is_host_excluded(message):
+            set_excluded(message, excluded=True, reason=HOST_EXCLUSION)
+        else:
+            message.additional_properties.pop(EXCLUDE_REASON_KEY)
+            set_excluded(message, excluded=False)
         released = True
     return released
 

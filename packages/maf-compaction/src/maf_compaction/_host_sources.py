@@ -12,7 +12,7 @@ from agent_framework._compaction import group_messages
 
 from ._handed_form import handed_contents_digest
 from ._shed import durable_message_id
-from ._view_digest import json_digest
+from ._view_digest import content_digest, json_digest
 
 if TYPE_CHECKING:
     from ._carryover import Handed
@@ -54,16 +54,25 @@ def host_occurrence_keys(
     messages: list[Message],
     spans: list[dict[str, Any]],
     originals: dict[int, str | None] | None = None,
+    *,
+    current: bool = False,
 ) -> dict[int, str | None]:
-    if originals is None:
-        originals = pass_host_sources.get() or {}
+    if current:
+        forms = {id(m.contents): content_digest(m.contents) for m in messages}
+        originals = {}
+    else:
+        forms = {}
+        if originals is None:
+            originals = pass_host_sources.get() or {}
     counts: Counter[str] = Counter()
     keys: dict[int, str | None] = {}
     for span in spans:
         start, end = int(span["start_index"]), int(span["end_index"])
         member = id(messages[start])
         source = (
-            originals[member] if member in originals else _source_key(messages[start : end + 1], {})
+            originals[member]
+            if member in originals
+            else _source_key(messages[start : end + 1], forms)
         )
         key = source
         if source is not None:

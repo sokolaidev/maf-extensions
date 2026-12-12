@@ -118,6 +118,7 @@ PRESERVED_KEY: Final[str] = "_preserved"
 #: claimed it. Mirrors ``EXCLUDE_REASON_KEY``.
 PRESERVE_REASON_KEY: Final[str] = "_preserve_reason"
 
+HOST_CLAIM_KEY: Final[str] = "maf_host_claim"
 HOST_EXCLUSION: Final[str] = "maf_host_exclusion"
 
 #: On a written record that losslessly replaced one model-made record: that record's identity.
@@ -155,7 +156,8 @@ def set_preserved(message: Message, *, preserved: bool, reason: str | None = Non
 
 def is_host_excluded(message: Message) -> bool:
     return bool(message.additional_properties.get(EXCLUDED_KEY)) and (
-        message.additional_properties.get(EXCLUDE_REASON_KEY) == HOST_EXCLUSION
+        message.additional_properties.get(HOST_CLAIM_KEY) is True
+        or message.additional_properties.get(EXCLUDE_REASON_KEY) == HOST_EXCLUSION
     )
 
 

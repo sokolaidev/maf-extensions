@@ -30,7 +30,7 @@ from test_pass_seconds import _ticking
 from test_persisted_view_passes import _modes
 from test_record_instruction import record
 from test_superseded import TOKENIZER, _composed, _exchange, _file_conversation, _on, _stale
-from test_toolsummary import _conversation
+from test_toolsummary import _TABLE_HEADER, _conversation, _quota_rows
 
 from maf_compaction import (
     CompactionStack,
@@ -39,12 +39,14 @@ from maf_compaction import (
     SessionCompactionRegistry,
     SessionToolResultRecallMiddleware,
     ToolResultRecallMiddleware,
+    _usersummary,
     make_recall_tool,
     make_session_recall_tool,
 )
 from maf_compaction._handed_form import handed_form
+from maf_compaction._host_exclusions import HostDecisions, host_exclusions, replay_exclusions
 from maf_compaction._pass_seconds import PassSeconds
-from maf_compaction._preserve import HOST_EXCLUSION
+from maf_compaction._preserve import HOST_EXCLUSION, is_host_excluded
 from maf_compaction._record_replay import window_message_key
 from maf_compaction._request import RECALL_PROMPT_KEY
 from maf_compaction._tool_rounds import SettledTools
@@ -718,7 +720,8 @@ async def test_explicit_host_reason_survives_loss_of_record_exclusion() -> None:
     assert all(m.additional_properties.get(EXCLUDED_KEY) for m in raw[:2])
 
 
-async def test_shorter_duplicate_history_cannot_inherit_a_missing_exclusion() -> None:
+@pytest.mark.parametrize("replace_copy", [False, True])
+async def test_rebuilt_duplicates_cannot_inherit_a_missing_exclusion(replace_copy: bool) -> None:
     async def select(history: list[Message]) -> bool:
         set_excluded(history[0], excluded=True)
         return True
@@ -736,6 +739,8 @@ async def test_shorter_duplicate_history_cannot_inherit_a_missing_exclusion() ->
     restored = build()
     restored.restore_session_state(first.session_state())
     shorter = raw[1:]
+    if replace_copy:
+        shorter.append(Message("user", ["same"]))
     await restored(shorter)
     assert not shorter[0].additional_properties.get(EXCLUDED_KEY)
 
@@ -767,3 +772,97 @@ async def test_restored_coverage_feedback_follows_renumbered_tool_results() -> N
     await restored.tool_results._apply_host_targets(rebuilt)
     feedback = restored.tool_results.recall_feedback(rebuilt)
     assert "lookup_1" in feedback and "lookup_0" not in feedback
+
+
+async def test_hidden_claim_before_signed_reasoning_commits_and_retires_feedback() -> None:
+    async def claim(messages: list[Message]) -> bool:
+        for message in messages[:2]:
+            set_excluded(message, excluded=True, reason="host unload")
+        return True
+
+    strategy = _composed(host_strategies={"claim": AgentTriggeredCompactionStrategy(claim)})
+    raw = [*_exchange("r", "read", {}, "value"), *_exchange("c", "compact_context", {}, "done")]
+    raw[2].contents.insert(0, Content.from_text_reasoning(text="think", protected_data="signed"))
+    for message in raw[:2]:
+        set_excluded(message, excluded=True, reason="prior owner")
+    tools = strategy.tool_results
+    tools._uncovered = {tools._coverage_keys(raw, group_messages(raw))[0]}
+    await strategy(raw)
+    decisions = strategy.session_state()["decisions"]["host_exclusions"]
+    assert decisions["excluded"] and decisions["consumed"]
+    assert all(is_host_excluded(m) for m in raw[:2])
+    assert not tools.recall_feedback(raw)
+
+
+async def test_restored_feedback_for_shortened_and_raw_table() -> None:
+    async def keep(messages: list[Message]) -> bool:
+        return False
+
+    strategy = _composed(host_strategies={"keep": keep})
+    tools = strategy.tool_results
+    tools.trigger_fraction = 0.001
+    tools.record_target_tokens = 2000
+    rows = _quota_rows()
+    result = _TABLE_HEADER + "".join(rows)
+    raw = _conversation(
+        1,
+        payload_chars=0,
+        result_values=lambda _: result,
+        record="\n" + _TABLE_HEADER + "".join(rows[:90]),
+    )
+    messages = copy.deepcopy(raw)
+    await tools(messages)
+    assert len(messages[5].contents[0].result) < len(result)
+    gate = RecallGate()
+    stack = CompactionStack(
+        strategy,
+        gate,
+        ToolResultRecallMiddleware(max_input_tokens=2000, tokenizer=TOKENIZER, arm=gate.arm),
+    )
+    snapshot = stack.to_dict()
+    assert snapshot["version"] == 16
+    stack.restore(snapshot)
+    assert stack.to_dict() == snapshot
+    for history in (messages, raw):
+        assert "lookup_0" in tools.recall_feedback(history)
+
+
+async def test_user_summary_release_keeps_replayed_host_claim() -> None:
+    async def claim(messages: list[Message]) -> bool:
+        set_excluded(messages[0], excluded=True, reason="independent claim")
+        return True
+
+    raw = [Message("user", ["summarized"]), *_exchange("c", "compact_context", {}, "done")]
+    set_excluded(raw[0], excluded=True, reason=_usersummary.EXCLUDE_REASON)
+    _usersummary._mark_summarized_by(raw[0], "summary")
+    first = copy.deepcopy(raw)
+    decisions, _ = await host_exclusions(first, {"claim": claim}, HostDecisions(), {})
+    replay_exclusions(raw, decisions, None)
+    for messages in (first, raw):
+        assert _usersummary._release_sources(messages, {"summary"})
+        assert is_host_excluded(messages[0])
+        assert _usersummary._excluded_for(messages[0]) is None
+
+
+async def test_coverage_only_snapshot_requires_host_version() -> None:
+    async def keep(messages: list[Message]) -> bool:
+        return False
+
+    strategy = _composed(host_strategies={"keep": keep})
+    gate = RecallGate()
+    stack = CompactionStack(
+        strategy,
+        gate,
+        ToolResultRecallMiddleware(max_input_tokens=2000, tokenizer=TOKENIZER, arm=gate.arm),
+    )
+    strategy.tool_results.trigger_fraction = 0.001
+    await strategy(_conversation(2, payload_chars=0, record="OTHER-999"))
+    snapshot = stack.to_dict()
+    decisions = snapshot["strategy"]["decisions"]
+    assert "host_exclusions" not in decisions
+    records = decisions["records"]
+    records.pop("value_sources", None)
+    records["value_targets"] = None
+    assert records["uncovered"] and records["source_coverage"]
+    stack.restore(snapshot)
+    assert stack.to_dict()["version"] == 16

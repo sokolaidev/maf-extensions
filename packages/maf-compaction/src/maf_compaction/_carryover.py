@@ -44,7 +44,11 @@ from ._anchored import AnchoredCompactionStrategy, _is_marker  # pyright: ignore
 from ._artifacts import shed_note_text
 from ._handed_form import handed_digest, noting
 from ._media import MESSAGE_COUNTED
-from ._preserve import _ATTRIBUTION_KEY, removal_blocks  # pyright: ignore[reportPrivateUsage]
+from ._preserve import (
+    _ATTRIBUTION_KEY,  # pyright: ignore[reportPrivateUsage]
+    HOST_CLAIM_KEY,
+    removal_blocks,
+)
 from ._request import RECALL_PROMPT_KEY
 from ._shed import durable_message_id
 from ._tool_rounds import SettledDecline
@@ -58,7 +62,7 @@ logger = logging.getLogger(__name__)
 
 #: Written anew on every list a call is handed, so no evidence that a stored message changed.
 _PER_CALL_PROPERTIES: Final[frozenset[str]] = frozenset(
-    {GROUP_ANNOTATION_KEY, _ATTRIBUTION_KEY, MESSAGE_COUNTED}
+    {GROUP_ANNOTATION_KEY, _ATTRIBUTION_KEY, HOST_CLAIM_KEY, MESSAGE_COUNTED}
 )
 #: On a tool message: the call ids whose results the superseded-resource stage replaced with a
 #: stand-in. Message-level, as the package's other markers are, and never part of what a provider

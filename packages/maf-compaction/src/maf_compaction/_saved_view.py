@@ -35,7 +35,13 @@ from ._carryover import (
     apply_view,
 )
 from ._handed_form import handed_contents_digest
-from ._preserve import HOST_EXCLUSION, PRESERVE_REASON_KEY, PRESERVED_KEY, is_preserved
+from ._preserve import (
+    HOST_CLAIM_KEY,
+    HOST_EXCLUSION,
+    PRESERVE_REASON_KEY,
+    PRESERVED_KEY,
+    is_preserved,
+)
 from ._record_replay import RECORD_ANCHOR_EXCLUDE_REASON, with_whole_edits
 from ._shed import durable_message_id
 from ._toolsummary import (
@@ -54,7 +60,7 @@ from ._usersummary import (
 from ._usersummary import PRESERVE_REASON as USER_PRESERVE_REASON
 from ._view_digest import canonical_json, content_digest, json_digest
 
-_EXCLUSIONS = (EXCLUDED_KEY, EXCLUDE_REASON_KEY)
+_EXCLUSIONS = (EXCLUDED_KEY, EXCLUDE_REASON_KEY, HOST_CLAIM_KEY)
 _VERSION = 6
 _LINKS = (SUMMARIZED_BY_SUMMARY_ID_KEY, SUMMARY_OF_GROUP_IDS_KEY, SUMMARY_OF_MESSAGE_IDS_KEY)
 _OWN_EXCLUSIONS = {
@@ -88,6 +94,7 @@ def _state(state: tuple[Any, ...]) -> str:
     props = dict(properties)
     # The stage that shortens a superseded result marks its message after the pass was handed
     # it, and a host that stores the list hands the mark back, or drops it.
+    props.pop(HOST_CLAIM_KEY, None)
     props.pop(SUPERSEDED_RESULTS_KEY, None)
     props.pop(SUPERSEDED_ARGUMENTS_KEY, None)
     # A fresh pass derives its own holds. Host holds and exclusions remain part of identity.
