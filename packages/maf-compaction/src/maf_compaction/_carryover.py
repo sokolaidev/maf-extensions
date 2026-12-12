@@ -509,7 +509,8 @@ class CarriedView:
         if not self.matches_completed_view():
             if begins:
                 current.unportable = self.unportable or LayoutGap.KEPT_VIEW_CHANGED
-            return _departed(current, CarryDecline.KEPT_VIEW_CHANGED)
+            _departed(current, CarryDecline.KEPT_VIEW_CHANGED)
+            return None
         if begins:
             # As this call was handed them: a host rewrite inside the call is no edit between calls.
             handed_at = {id(message): index for index, message in enumerate(self.view)}
@@ -522,9 +523,8 @@ class CarriedView:
                     adopted[index] = form
                 elif current.form(index) != form:
                     current.unportable = self.unportable or LayoutGap.KEPT_SOURCE_EDITED
-                    return _departed(
-                        current, CarryDecline.KEPT_SOURCE_EDITED, f"kept source {position}"
-                    )
+                    _departed(current, CarryDecline.KEPT_SOURCE_EDITED, f"kept source {position}")
+                    return None
             current.adopt(adopted)
             return Resumed(restored=False, changed=False)
         members = self._members
@@ -550,34 +550,37 @@ class CarriedView:
                 if id(message) in members:
                     # The host kept something the pass inserted, and the view already holds it.
                     continue
-                return _departed(
-                    current, CarryDecline.DEPARTS, f"stored message {position} of {stored}"
-                )
+                _departed(current, CarryDecline.DEPARTS, f"stored message {position} of {stored}")
+                return None
             if not self._unchanged(position, current.states[index]):
-                return _departed(
+                _departed(
                     current, CarryDecline.STORED_CHANGED, f"stored message {position} of {stored}"
                 )
+                return None
             standing = self.standing[position]
             if self._left_staged(position, current.digests[index]):
                 adopted[index] = self.forms[position]
             elif self.forms[position] != current.form(index):
                 if current.require_all_sources:
-                    return _departed(
+                    _departed(
                         current, CarryDecline.STORED_SOURCE_CHANGED, f"stored source {position}"
                     )
+                    return None
                 if current.forms is not None and any(
                     new is not old
                     for new, old in zip(message.contents, self.contents[position], strict=True)
                 ):
-                    return _departed(
+                    _departed(
                         current, CarryDecline.REBUILT_SOURCE_CHANGED, f"rebuilt source {position}"
                     )
+                    return None
                 if standing is None or (_annotation(standing) or {}).get(
                     SUMMARIZED_BY_SUMMARY_ID_KEY
                 ):
-                    return _departed(
+                    _departed(
                         current, CarryDecline.SUMMARY_SOURCE_CHANGED, f"summary source {position}"
                     )
+                    return None
                 # A shared edit can still be visible in this live view. A later turn
                 # must rebuild decisions whose sources no longer match the original pass.
                 unportable = unportable or LayoutGap.SHARED_EDIT
@@ -585,16 +588,19 @@ class CarriedView:
                 if same_form and message.contents is not standing.contents:
                     refresh.add(index)
                 elif not _same_contents(message.contents, standing.contents):
-                    return _departed(
+                    _departed(
                         current, CarryDecline.REWRITTEN, f"stored message {position} of {stored}"
                     )
+                    return None
                 paired.append((standing, message, index))
             position += 1
         if position < stored:
-            return _departed(current, CarryDecline.SHORT, f"{position} of {stored} handed")
+            _departed(current, CarryDecline.SHORT, f"{position} of {stored} handed")
+            return None
         resumed = apply_view(self.view, messages, current, paired, tail_start, refresh=refresh)
         if resumed is None:
-            return _departed(current, CarryDecline.UNFIT)
+            _departed(current, CarryDecline.UNFIT)
+            return None
         current.unportable = unportable
         current.adopt(adopted)
         return resumed
