@@ -2514,13 +2514,25 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         """Distinct observed records quoting no distinctive value from eligible targets."""
         return self._records_without_values
 
+    def _coverage_keys(
+        self, messages: list[Message], spans: list[dict[str, Any]]
+    ) -> dict[int, str]:
+        sources = host_occurrence_keys(messages, spans) if self._track_host_targets else {}
+        return {
+            group["start_index"]: sources.get(id(messages[group["start_index"]]))
+            or str(group["group_id"])
+            for group in spans
+        }
+
     def recall_feedback(self, messages: list[Message]) -> str:
         """Name the uncovered results the outstanding re-ask targets."""
         targets = self._reforce.targets if self._reforce is not None else self._uncovered
+        spans = group_messages(messages)
+        keys = self._coverage_keys(messages, spans)
         results = (
             {"tool": content.name, "call_id": content.call_id, "message_id": message.message_id}
-            for group in group_messages(messages)
-            if str(group["group_id"]) in targets
+            for group in spans
+            if keys[group["start_index"]] in targets
             for message in messages[group["start_index"] : group["end_index"] + 1]
             for content in message.contents
             if content.type == "function_call"
@@ -3265,11 +3277,11 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         sources = host_occurrence_keys(messages, spans)
         for group in spans:
             if group["kind"] == "tool_call":
-                key = str(group["group_id"])
                 members = messages[int(group["start_index"]) : int(group["end_index"]) + 1]
+                source = sources[id(members[0])]
+                key = source or str(group["group_id"])
                 if any(is_host_excluded(m) for m in members):
                     hidden.add(key)
-                    source = sources[id(members[0])]
                     if source is not None and self._value_sources.pop(source, None) is not None:
                         self._value_target_groups = max(0, self._value_target_groups - 1)
                 else:
@@ -3541,10 +3553,15 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         # See ``groups_kept_uncovered``.
         uncovered: set[str] = set()
         unreachable: set[str] = set()
+        keys = (
+            self._coverage_keys(messages, group_messages(messages))
+            if self._track_host_targets
+            else {}
+        )
         for group, names, values in candidates:
             members = messages[group["start_index"] : group["end_index"] + 1]
             if not self._is_covered(quoted, names=names, values=values, named=named):
-                group_id = str(group["group_id"])
+                group_id = keys.get(group["start_index"], str(group["group_id"]))
                 uncovered.add(group_id)
                 if self.record_target_tokens is not None:
                     costs = sorted(self.tokenizer.count_tokens(value) for value in values)

@@ -4306,7 +4306,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             return False
         source_scope = (
             handed_form(messages)
-            if self._host_strategies and self._superseded is not None and self._pass_handed is None
+            if self._host_strategies and self._pass_handed is None
             else nullcontext()
         )
         async with source_scope:
@@ -4388,12 +4388,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             with self._stage(PassStage.RECORDS):
                 shed_sources = await off_loop(steady.shed_sources, messages)
         trigger_tokens = int(self._budget * self.tool_results.trigger_fraction)
-        across_reasoning = entry_tokens > self._budget and self.overflow_policy == "shed"
+        over_budget = (
+            host_over_budget(messages, entry_tokens, self._budget)
+            if self._superseded is not None
+            else entry_tokens > self._budget
+        )
+        across_reasoning = over_budget and self.overflow_policy == "shed"
         superseded = False
         if steady is None or self._superseded is not None:
             with self._stage(PassStage.SUPERSEDED):
                 superseded, entry_tokens = await off_loop(
-                    self._supersede, messages, entry_tokens, trigger_tokens
+                    self._supersede, messages, entry_tokens, trigger_tokens, across_reasoning
                 )
             if superseded:
                 # A new change can retire a read anywhere in the measured prefix.
@@ -4518,7 +4523,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         return replayed, positional_shed_sources(messages), included_token_count(messages)
 
     def _supersede(
-        self, messages: list[Message], entry_tokens: int, trigger_tokens: int
+        self, messages: list[Message], entry_tokens: int, trigger_tokens: int, yielding: bool
     ) -> tuple[bool, int]:
         """Run the superseded-resource stage once over the trigger, and from then on.
 
@@ -4528,9 +4533,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if stage is None or not (self._resources_latched or entry_tokens > trigger_tokens):
             return False, entry_tokens
         self._resources_latched = True
-        # Over budget under "shed", the overflow policy is about to edit this prefix anyway, so
-        # the stale copies go first and losslessly, as the record edits' guard yields there.
-        yielding = entry_tokens > self._budget and self.overflow_policy == "shed"
         # Its edits follow the handing, and are told from a host's by the list as handed.
         handed = self._pass_handed
         before_edit = None if handed is None else handed.editing
