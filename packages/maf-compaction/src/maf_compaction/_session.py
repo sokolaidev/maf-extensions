@@ -79,7 +79,8 @@ from ._view_digest import layout_text_digest
 #: Sessions whose strategy may keep the list its last per-call pass left.
 DEFAULT_MAX_CARRIED_VIEWS: Final[int] = 16
 #: The newest snapshot schema a stack writes. A reader accepts this one and every one before it.
-SNAPSHOT_VERSION: Final[int] = 14
+SNAPSHOT_VERSION: Final[int] = 15
+SNAPSHOT_VERSION_WITH_REPEAT_EDITS: Final[int] = 14
 SNAPSHOT_VERSION_WITH_WRITTEN_RECORDS: Final[int] = 12
 SNAPSHOT_VERSION_WITHOUT_WRITTEN_RECORDS: Final[int] = 11
 
@@ -128,9 +129,11 @@ class CompactionStack:
             )
             else self.strategy.decision_state().to_dict()
         )
-        resource_edits = strategy.get("decisions", {}).get(RESOURCE_EDITS_KEY, ())
-        if any(is_repeat_key(key) for key, _ in resource_edits):
+        decisions = strategy.get("decisions", {})
+        if "host_exclusions" in decisions or decisions.get("records", {}).get("value_sources"):
             version = SNAPSHOT_VERSION
+        elif any(is_repeat_key(key) for key, _ in decisions.get(RESOURCE_EDITS_KEY, ())):
+            version = SNAPSHOT_VERSION_WITH_REPEAT_EDITS
         elif WRITTEN_RECORDS_STATE in strategy:
             version = SNAPSHOT_VERSION_WITH_WRITTEN_RECORDS
         else:
@@ -1189,6 +1192,8 @@ class SessionToolResultRecallMiddleware(ChatMiddleware):
             context.kwargs = {**context.kwargs, "compaction_strategy": compact}
         with self.registry.activate(session) as stack:
             strategy = stack.strategy
+            if self.compact_before and getattr(strategy, "requires_client_managed_history", False):
+                context.kwargs["compaction_strategy"].requires_client_managed_history = True
             request_budget = None
             if self.compact_before and isinstance(
                 strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy

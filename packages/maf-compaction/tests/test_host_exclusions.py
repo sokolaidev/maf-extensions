@@ -1,0 +1,653 @@
+"""Host exclusion strategies in the composed pass and the harness tool loop."""
+
+from __future__ import annotations
+
+import copy
+import logging
+import threading
+from typing import Any
+
+import pytest
+from agent_framework import (
+    AgentTriggeredCompactionStrategy,
+    BaseChatClient,
+    ChatContext,
+    ChatMiddlewareLayer,
+    ChatResponse,
+    Content,
+    FunctionInvocationLayer,
+    InlineSkill,
+    Message,
+    SkillFrontmatter,
+    SkillsProvider,
+    UnloadSkillsCompactionStrategy,
+    create_harness_agent,
+)
+from agent_framework._compaction import EXCLUDED_KEY, group_messages, set_excluded
+from agent_framework.exceptions import ChatClientInvalidRequestException
+from test_call_carryover import _read
+from test_pass_seconds import _ticking
+from test_persisted_view_passes import _modes
+from test_record_instruction import record
+from test_superseded import TOKENIZER, _composed, _exchange, _file_conversation, _on, _stale
+from test_toolsummary import _conversation
+
+from maf_compaction import (
+    CompactionStack,
+    InMemoryViewStore,
+    RecallGate,
+    SessionCompactionRegistry,
+    SessionToolResultRecallMiddleware,
+    ToolResultRecallMiddleware,
+    make_recall_tool,
+    make_session_recall_tool,
+)
+from maf_compaction._handed_form import handed_form
+from maf_compaction._pass_seconds import PassSeconds
+from maf_compaction._preserve import HOST_EXCLUSION
+from maf_compaction._record_replay import window_message_key
+from maf_compaction._request import RECALL_PROMPT_KEY
+from maf_compaction._tool_rounds import SettledTools
+from maf_compaction._toolsummary import _reasoning_prefix_guarded
+
+pytestmark = pytest.mark.anyio
+_BODY = "The inventory skill body appears only while loaded."
+
+
+class _Client(FunctionInvocationLayer, ChatMiddlewareLayer, BaseChatClient):
+    def __init__(self) -> None:
+        super().__init__()
+        self.sent: list[list[Message]] = []
+        self.choices: list[Any] = []
+
+    async def _inner_get_response(
+        self, *, messages: Any, stream: bool, options: Any, **kwargs: Any
+    ) -> Any:
+        self.sent.append(copy.deepcopy(messages))
+        self.choices.append(options.get("tool_choice"))
+        script = [
+            ("load_skill", {"skill_name": "inventory"}),
+            ("unload_skill", {"skill_name": "inventory"}),
+            ("read", {}),
+        ]
+        call = len(self.sent)
+        if call <= len(script):
+            name, args = script[call - 1]
+            response = Content.from_function_call(call_id=f"call-{call}", name=name, arguments=args)
+        else:
+            response = Content.from_text("Done.")
+        return ChatResponse(messages=[Message("assistant", [response])])
+
+
+@pytest.mark.parametrize("large_skill", [False, True])
+async def test_harness_unloads_skill_before_next_request_and_restores_the_stored_view(
+    large_skill: bool,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("maf_compaction._composed.PassSeconds", lambda: PassSeconds(_ticking()))
+    trigger = AgentTriggeredCompactionStrategy(UnloadSkillsCompactionStrategy())
+    store = InMemoryViewStore()
+    client = _Client()
+    skill = InlineSkill(
+        frontmatter=SkillFrontmatter(name="inventory", description="Inventory lookup"),
+        instructions=_BODY * (14 if large_skill else 1),
+    )
+
+    def build() -> CompactionStack:
+        gate = RecallGate()
+        return CompactionStack(
+            _composed(host_strategies={"unload-v1": trigger}),
+            gate,
+            ToolResultRecallMiddleware(
+                trigger_fraction=0.78 if large_skill else 1.0,
+                max_input_tokens=2000,
+                max_groups_before_record=3,
+                tokenizer=TOKENIZER,
+                arm=gate.arm,
+                disarm=gate.disarm,
+            ),
+        )
+
+    def harness() -> Any:
+        registry = SessionCompactionRegistry(build, view_store=store)
+        return create_harness_agent(
+            client,
+            name="unloader",
+            disable_compaction=True,
+            disable_todo=True,
+            disable_web_search=True,
+            disable_mode=True,
+            disable_file_memory=True,
+            skills_provider=SkillsProvider(skill, disable_load_skill_approval=True),
+            tools=[trigger.tool, _read, make_session_recall_tool(registry)],
+            middleware=[SessionToolResultRecallMiddleware(registry, compact_before=True)],
+        )
+
+    agent = harness()
+    session = agent.create_session()
+    with caplog.at_level(logging.INFO, logger="maf_compaction"):
+        await agent.run("Inspect inventory.", session=session)
+        await harness().run("Continue.", session=session)
+    assert len(client.sent) == 5
+
+    def skill_text(messages: list[Message]) -> bool:
+        return any(_BODY in str(m.to_dict()) for m in messages)
+
+    assert [skill_text(sent) for sent in client.sent] == [False, True, False, False, False]
+    assert all(c.call_id != "call-1" for sent in client.sent[2:] for m in sent for c in m.contents)
+    prefix = [[c.to_dict() for c in m.contents] for m in client.sent[2]]
+    for later in client.sent[3:]:
+        assert [[c.to_dict() for c in m.contents] for m in later[: len(prefix)]] == prefix
+    assert any(" host=" in r.getMessage() for r in caplog.records)
+    assert _modes(caplog)[-1] == "persisted view restored"
+    assert sum("host edits: groups=1" in r.getMessage() for r in caplog.records) == 1
+    assert all("recall" not in str(choice) for choice in client.choices[:4]), client.choices
+    assert ("recall" in str(client.choices[-1])) == large_skill
+    with pytest.raises(ChatClientInvalidRequestException, match="requires client-managed history"):
+        await agent.run("Continue.", session=session, options={"store": True})
+
+
+@pytest.mark.parametrize("bad", ["partial", "content", "insert", "reinclude"])
+async def test_invalid_host_edit_cannot_leak_into_the_prompt(bad: str) -> None:
+    async def stage(messages: list[Message]) -> bool:
+        if bad == "partial":
+            set_excluded(messages[1], excluded=True)
+        elif bad == "content":
+            messages[1].contents[0].arguments = {"changed": True}
+        elif bad == "insert":
+            messages.append(Message("user", ["other"]))
+        else:
+            set_excluded(messages[0], excluded=False)
+        return True
+
+    messages = [Message("user", ["hello"]), *_exchange("r", "read", {}, "result")]
+    set_excluded(messages[0], excluded=True, reason="external")
+    with pytest.raises(ValueError, match="Host compaction"):
+        await _composed(host_strategies={"test": stage})(messages)
+    assert len(messages) == 3 and messages[0].additional_properties[EXCLUDED_KEY]
+    assert not messages[1].additional_properties.get(EXCLUDED_KEY)
+    assert messages[1].contents[0].arguments == {}
+
+
+async def test_consumed_trigger_with_no_exclusions_survives_session_restore() -> None:
+    calls: list[int] = []
+
+    async def observe(messages: list[Message]) -> bool:
+        calls.append(len(messages))
+        return False
+
+    def strategy(key: str) -> Any:
+        return _composed(host_strategies={key: AgentTriggeredCompactionStrategy(observe)})
+
+    original = [Message("user", ["hello"]), *_exchange("trigger", "compact_context", {}, "done")]
+    first = strategy("v1")
+    assert await first.compact_before(copy.deepcopy(original), options={})
+    same = strategy("v1")
+    fingerprint = first.configuration_fingerprint()
+    assert fingerprint is not None
+    assert same.configuration_fingerprint() == fingerprint
+    same.restore_session_state(first.session_state())
+    assert not await same.compact_before(copy.deepcopy(original), options={})
+    assert len(calls) == 1
+
+    changed = strategy("v2")
+    assert changed.configuration_fingerprint() != fingerprint
+    changed.restore_session_state(first.session_state())
+    assert await changed.compact_before(copy.deepcopy(original), options={})
+    assert len(calls) == 2
+
+
+async def test_resource_edit_precedes_host_exclusion_and_replay_skips_the_original() -> None:
+    observed: list[bool] = []
+
+    async def exclude_shortened(messages: list[Message]) -> bool:
+        if messages[2].additional_properties.get(EXCLUDED_KEY):
+            return False
+        observed.append(_stale(messages, "r1", by="w1"))
+        for message in messages[2:4]:
+            set_excluded(message, excluded=True)
+        return True
+
+    strategy = _on(host_strategies={"reads": exclude_shortened})
+    raw = _file_conversation()
+    first = copy.deepcopy(raw)
+    await strategy.compact_before(first, options={})
+    assert observed == [True]
+    restored = _on(host_strategies={"reads": exclude_shortened})
+    restored.restore_session_state(strategy.session_state())
+    await restored.compact_before(raw, options={})
+    assert observed == [True]
+    assert all(m.additional_properties[EXCLUDED_KEY] for m in raw[2:4])
+    assert not _stale(raw, "r1", by="w1")
+
+
+async def test_replay_does_not_hide_a_different_result_reusing_the_same_call_id() -> None:
+    async def exclude_original(messages: list[Message]) -> bool:
+        if messages[-1].contents[0].result == "original":
+            for message in messages[-2:]:
+                set_excluded(message, excluded=True)
+            return True
+        return False
+
+    strategy = _composed(host_strategies={"original": exclude_original})
+    original = _exchange("r", "read", {}, "original")
+    await strategy(original)
+    changed = _exchange("r", "read", {}, "changed")
+    await strategy(changed)
+    assert not any(m.additional_properties.get(EXCLUDED_KEY) for m in changed)
+
+
+async def test_host_snapshot_version_is_required_only_after_the_trigger() -> None:
+    trigger = AgentTriggeredCompactionStrategy(UnloadSkillsCompactionStrategy())
+
+    def build() -> CompactionStack:
+        gate = RecallGate()
+        return CompactionStack(
+            _composed(host_strategies={"unload": trigger}),
+            gate,
+            ToolResultRecallMiddleware(
+                trigger_fraction=1, max_input_tokens=2000, tokenizer=TOKENIZER, arm=gate.arm
+            ),
+        )
+
+    stack = build()
+    assert stack.to_dict()["version"] == 11
+    await stack.strategy(_exchange("u", "unload_skill", {"skill_name": "inventory"}, "done"))
+    snapshot = stack.to_dict()
+    assert snapshot["version"] == 15
+    restored = build()
+    restored.restore(snapshot)
+    assert restored.to_dict() == snapshot
+
+
+@pytest.mark.parametrize("direct", [True, False])
+async def test_later_trigger_excludes_the_original_resource_on_rebuild(direct: bool) -> None:
+    async def exclude(messages: list[Message]) -> bool:
+        for message in messages[2:4]:
+            set_excluded(message, excluded=True)
+        return True
+
+    def build() -> Any:
+        return _on(host_strategies={"reads": AgentTriggeredCompactionStrategy(exclude)})
+
+    async def run(strategy: Any, history: list[Message]) -> None:
+        if direct:
+            await strategy(history)
+        else:
+            await strategy.compact_before(history, options={})
+
+    strategy = build()
+    raw = _file_conversation()
+    carried = copy.deepcopy(raw)
+    await run(strategy, carried)
+    assert _stale(carried, "r1", by="w1")
+    trigger = _exchange("c", "compact_context", {}, "done")
+    carried.extend(copy.deepcopy(trigger))
+    await run(strategy, carried)
+    assert all(m.additional_properties[EXCLUDED_KEY] for m in carried[2:4])
+    rebuilt = build()
+    rebuilt.restore_session_state(strategy.session_state())
+    raw.extend(trigger)
+    await run(rebuilt, raw)
+    assert all(m.additional_properties.get(EXCLUDED_KEY) for m in raw[2:4])
+    assert not _stale(raw, "r1", by="w1")
+
+
+async def test_nonportable_group_can_stay_but_cannot_be_excluded() -> None:
+    async def stage(messages: list[Message]) -> bool:
+        if len(messages) == 2:
+            return False
+        for message in messages[:2]:
+            set_excluded(message, excluded=True)
+        return True
+
+    strategy = _composed(host_strategies={"test": stage})
+    messages = _exchange("r", "read", {}, "value")
+    messages[1].contents[0].result = float("nan")
+    await strategy(messages)
+    messages.append(Message("user", ["Continue"]))
+    with pytest.raises(ValueError, match="uniquely identified"):
+        await strategy(messages)
+
+
+async def test_signed_reasoning_defers_new_exclusion_and_trigger_consumption() -> None:
+    async def exclude(messages: list[Message]) -> bool:
+        for message in messages[:2]:
+            set_excluded(message, excluded=True)
+        return True
+
+    strategy = _composed(host_strategies={"test": AgentTriggeredCompactionStrategy(exclude)})
+    raw = [*_exchange("r", "read", {}, "value"), *_exchange("c", "compact_context", {}, "done")]
+    raw[2].contents.insert(0, Content.from_text_reasoning(text="thinking", protected_data="signed"))
+    guarded = copy.deepcopy(raw)
+    await strategy(guarded)
+    assert not guarded[0].additional_properties.get(EXCLUDED_KEY)
+    assert "host_exclusions" not in strategy.session_state()["decisions"]
+    with _reasoning_prefix_guarded(False):
+        await strategy(copy.deepcopy(raw))
+    await strategy(raw)
+    assert raw[0].additional_properties.get(EXCLUDED_KEY)
+
+
+def test_record_gap_key_survives_host_exclusion_only_without_reasoning() -> None:
+    message = _exchange("c", "read", {}, "value")[0]
+    before = window_message_key(message)
+    set_excluded(message, excluded=True, reason=HOST_EXCLUSION)
+    assert window_message_key(message) == before
+    assert window_message_key(message, users=True) == before
+    message.contents.append(Content.from_text_reasoning(text="thinking", protected_data="signed"))
+    hidden = window_message_key(message)
+    set_excluded(message, excluded=False)
+    assert window_message_key(message) != hidden
+
+
+async def test_handed_rewrite_without_resources_matches_original_and_later_rewrite() -> None:
+    async def exclude(messages: list[Message]) -> bool:
+        for message in messages[:2]:
+            set_excluded(message, excluded=True)
+        return True
+
+    def build() -> Any:
+        return _composed(host_strategies={"unload": AgentTriggeredCompactionStrategy(exclude)})
+
+    original = [*_exchange("r", "read", {}, "raw"), *_exchange("t", "compact_context", {}, "ok")]
+    strategy = build()
+    rewritten = copy.deepcopy(original)
+    async with handed_form(rewritten):
+        rewritten[1].contents[0].result = "first rewrite"
+        await strategy.compact_before(rewritten, options={})
+    for new_form in ("raw", "different rewrite"):
+        later = copy.deepcopy(original)
+        restored = build()
+        restored.restore_session_state(strategy.session_state())
+        async with handed_form(later):
+            later[1].contents[0].result = new_form
+            await restored.compact_before(later, options={})
+        assert all(m.additional_properties.get(EXCLUDED_KEY) for m in later[:2])
+
+
+async def test_appended_duplicate_keeps_first_exclusion_and_second_visible() -> None:
+    async def exclude(messages: list[Message]) -> bool:
+        set_excluded(messages[0], excluded=True)
+        return True
+
+    strategy = _composed(host_strategies={"remove": AgentTriggeredCompactionStrategy(exclude)})
+    raw = [Message("user", ["same"]), *_exchange("c", "compact_context", {}, "done")]
+    await strategy(copy.deepcopy(raw))
+    raw.append(Message("user", ["same"]))
+    await strategy(raw)
+    assert raw[0].additional_properties.get(EXCLUDED_KEY)
+    assert not raw[-1].additional_properties.get(EXCLUDED_KEY)
+
+
+async def test_opaque_history_defers_host_without_consuming_trigger() -> None:
+    seen: list[bool] = []
+
+    async def stage(messages: list[Message]) -> bool:
+        seen.append(True)
+        return False
+
+    strategy = _composed(host_strategies={"stage": AgentTriggeredCompactionStrategy(stage)})
+    messages = [*_exchange("r", "read", {}, "raw"), *_exchange("c", "compact_context", {}, "done")]
+    messages[1].contents[0].result = threading.Lock()
+    await strategy(messages)
+    assert not seen
+    messages[1].contents[0].result = "portable"
+    await strategy(messages)
+    assert seen == [True]
+
+
+@pytest.mark.parametrize("replacement", [True, 1.0])
+async def test_host_argument_types_cannot_change(replacement: object) -> None:
+    async def stage(messages: list[Message]) -> bool:
+        messages[0].contents[0].arguments = {"count": replacement}
+        return False
+
+    messages = _exchange("r", "read", {"count": 1}, "raw")
+    messages[1].contents[0].result = float("nan")
+    with pytest.raises(ValueError, match="only exclude"):
+        await _composed(host_strategies={"stage": stage})(messages)
+
+
+async def test_excluding_last_reasoning_group_preserves_the_remaining_prefix() -> None:
+    async def stage(messages: list[Message]) -> bool:
+        for m in messages[:2]:
+            set_excluded(m, excluded=True)
+        return True
+
+    messages = _exchange("r", "read", {}, "raw")
+    messages[0].contents.insert(
+        0, Content.from_text_reasoning(text="thinking", protected_data="signed")
+    )
+    await _composed(host_strategies={"stage": stage})(messages)
+    assert all(m.additional_properties.get(EXCLUDED_KEY) for m in messages)
+
+
+@pytest.mark.parametrize("remaining", [0, 1])
+async def test_coverage_reask_names_only_remaining_host_targets(remaining: int) -> None:
+    async def exclude(messages: list[Message]) -> bool:
+        for msg in messages:
+            if any(c.call_id == "call_0" for c in msg.contents):
+                set_excluded(msg, excluded=True)
+        return True
+
+    strategy = _composed(host_strategies={"hide": exclude})
+    gate = RecallGate()
+    middleware = ToolResultRecallMiddleware(
+        max_input_tokens=2000,
+        tokenizer=TOKENIZER,
+        arm=gate.arm,
+        disarm=gate.disarm,
+        reforce=strategy.tool_results.take_reforce,
+    )
+    CompactionStack(strategy, gate, middleware)
+    messages = _conversation(1 + remaining, payload_chars=0)
+    strategy.tool_results._uncovered = {
+        str(g["group_id"]) for g in group_messages(messages) if g["kind"] == "tool_call"
+    }
+    strategy.tool_results._reforce_or_settle(0)
+    if remaining == 0:
+        messages.extend(_conversation(1, first_turn=1, payload_chars=0)[-3:])
+        strategy.tool_results._uncovered.update(
+            str(g["group_id"]) for g in group_messages(messages) if g["kind"] == "tool_call"
+        )
+    middleware._force_next = middleware._reforce_next = True
+    middleware._feedback = strategy.tool_results.recall_feedback(messages)
+    assert "lookup_0" in middleware._feedback
+    ctx = ChatContext(None, messages, {"tools": [make_recall_tool(gate)]}, stream=False)
+    ctx.kwargs["compaction_strategy"] = strategy
+    sent: list[str] = []
+
+    async def send() -> None:
+        await ctx.kwargs["compaction_strategy"](ctx.messages)
+        instructions = [
+            m.text for m in ctx.messages if m.additional_properties.get(RECALL_PROMPT_KEY)
+        ]
+        pinned = "required" in str(ctx.options.get("tool_choice"))
+        sent.append(str(instructions) if pinned else "ordinary")
+        ctx.result = ChatResponse(
+            messages=[Message("assistant", [record() if pinned else "answer"])]
+        )
+
+    await middleware.process(ctx, send)
+    if remaining == 0:
+        assert not strategy.tool_results.record_pending(messages)
+    assert len(sent) == 1
+    assert "lookup_0" not in sent[0]
+    assert ("lookup_1" in sent[0]) == bool(remaining)
+    assert (sent == ["ordinary"]) == (remaining == 0)
+
+
+@pytest.mark.parametrize("renumber", [False, True])
+async def test_host_targets_keep_values_shed_before_a_later_unload(renumber: bool) -> None:
+    async def exclude(messages: list[Message]) -> bool:
+        for msg in messages:
+            if any(c.call_id == "call_1" for c in msg.contents):
+                set_excluded(msg, excluded=True)
+        return True
+
+    def build() -> Any:
+        return _composed(host_strategies={"hide": exclude})
+
+    first = build()
+    original = _conversation(2, payload_chars=0)
+    rebuilt = _conversation(1, first_turn=1, payload_chars=0)
+    if renumber:
+        for history in (original, rebuilt):
+            for message in history:
+                message.message_id = None
+    first.tool_results._capture_value_targets(original)
+    assert first.tool_results.decision_state().value_targets == frozenset({"CODE-0", "CODE-1"})
+    restored = build()
+    restored.restore_session_state(first.session_state())
+    await restored(rebuilt)
+    assert restored.tool_results.decision_state().value_targets == frozenset({"CODE-0"})
+
+
+async def test_rewritten_group_cannot_claim_an_unrelated_original() -> None:
+    async def exclude(messages: list[Message]) -> bool:
+        set_excluded(messages[0], excluded=True)
+        return True
+
+    def build() -> Any:
+        return _composed(host_strategies={"hide": AgentTriggeredCompactionStrategy(exclude)})
+
+    raw = [
+        Message("user", ["A"]),
+        Message("assistant", ["ok"]),
+        Message("user", ["B"]),
+        *_exchange("trigger", "compact_context", {}, "done"),
+    ]
+    strategy = build()
+    rewritten = copy.deepcopy(raw)
+    async with handed_form(rewritten):
+        rewritten[0].contents[0].text = "B"
+        await strategy.compact_before(rewritten, options={})
+    rebuilt = build()
+    rebuilt.restore_session_state(strategy.session_state())
+    await rebuilt.compact_before(raw, options={})
+    assert raw[0].additional_properties.get(EXCLUDED_KEY)
+    assert not raw[2].additional_properties.get(EXCLUDED_KEY)
+
+
+async def test_mixed_exclusion_reasons_retire_recall_targets() -> None:
+    async def exclude(messages: list[Message]) -> bool:
+        set_excluded(messages[-1], excluded=True)
+        return True
+
+    strategy = _composed(host_strategies={"hide": exclude})
+    messages = _conversation(1, payload_chars=0)
+    strategy.tool_results._capture_value_targets(messages)
+    assert strategy.tool_results.decision_state().value_targets == frozenset({"CODE-0"})
+    set_excluded(messages[-2], excluded=True, reason="external")
+    await strategy(messages)
+    assert not strategy.tool_results.decision_state().value_targets
+
+
+def test_host_capture_keeps_settled_results_attributable() -> None:
+    async def keep(messages: list[Message]) -> bool:
+        return False
+
+    strategy = _composed(host_strategies={"keep": keep}).tool_results
+    steady = SettledTools([], set(), 0, (), None, "", 0, 0, 0, False, [])
+    history = _conversation(1, payload_chars=0)
+    strategy._capture_value_targets(history, steady=steady)
+    assert steady.target_end == 0
+    history.extend(_conversation(1, first_turn=1, payload_chars=0)[-2:])
+    strategy._capture_value_targets(history, steady=steady)
+    assert {v for _, values in strategy.decision_state().value_sources for v in values} == {
+        "CODE-0",
+        "CODE-1",
+    }
+
+
+@pytest.mark.parametrize("exclude_tool", [True, False])
+async def test_obsolete_recall_never_enters_record_compaction(
+    monkeypatch: pytest.MonkeyPatch, exclude_tool: bool
+) -> None:
+    async def exclude(messages: list[Message]) -> bool:
+        for msg in messages:
+            if (exclude_tool and any(c.call_id == "call_0" for c in msg.contents)) or (
+                not exclude_tool and msg.message_id == "u_0"
+            ):
+                set_excluded(msg, excluded=True)
+        return True
+
+    strategy = _composed(host_strategies={"hide": exclude}, overflow_policy="shed")
+    gate = RecallGate()
+    middleware = ToolResultRecallMiddleware(
+        max_input_tokens=2000,
+        tokenizer=TOKENIZER,
+        trigger_fraction=1.0,
+        record_instruction="Write a record. " * 600,
+        arm=gate.arm,
+        disarm=gate.disarm,
+    )
+    CompactionStack(strategy, gate, middleware)
+    middleware._force_next = True
+    messages = _conversation(2, payload_chars=0)
+    ctx = ChatContext(None, messages, {"tools": [make_recall_tool(gate)]}, stream=False)
+    ctx.kwargs["compaction_strategy"] = strategy
+    record_passes: list[bool] = []
+    original = strategy.tool_results.compact_against
+
+    async def observe(history: list[Message], **kwargs: Any) -> bool:
+        record_passes.append(any(m.additional_properties.get(RECALL_PROMPT_KEY) for m in history))
+        return await original(history, **kwargs)
+
+    monkeypatch.setattr(strategy.tool_results, "compact_against", observe)
+
+    async def send() -> None:
+        await ctx.kwargs["compaction_strategy"](ctx.messages)
+        assert "required" not in str(ctx.options.get("tool_choice"))
+        assert any(
+            c.call_id == "call_1"
+            for m in ctx.messages
+            if not m.additional_properties.get(EXCLUDED_KEY)
+            for c in m.contents
+        )
+        ctx.result = ChatResponse(messages=[Message("assistant", ["answer"])])
+
+    await middleware.process(ctx, send)
+    assert record_passes == [False]
+
+
+async def test_queued_recall_keeps_signed_prefix_on_the_ordinary_retry() -> None:
+    async def exclude_first(history: list[Message]) -> bool:
+        set_excluded(history[1], excluded=True)
+        return True
+
+    async def unload_last(history: list[Message]) -> bool:
+        for message in history[-2:]:
+            set_excluded(message, excluded=True)
+        return True
+
+    strategy = _composed(
+        host_strategies={"first": exclude_first, "last": unload_last}, overflow_policy="shed"
+    )
+    gate = RecallGate()
+    middleware = ToolResultRecallMiddleware(
+        max_input_tokens=2000,
+        tokenizer=TOKENIZER,
+        trigger_fraction=1.0,
+        record_instruction="Write a record. " * 600,
+        arm=gate.arm,
+        disarm=gate.disarm,
+    )
+    CompactionStack(strategy, gate, middleware)
+    middleware._force_next = True
+    messages = _conversation(1, payload_chars=0)
+    messages[2].contents.insert(
+        0, Content.from_text_reasoning(text="think", protected_data="signed")
+    )
+    ctx = ChatContext(None, messages, {"tools": [make_recall_tool(gate)]}, stream=False)
+    ctx.kwargs["compaction_strategy"] = strategy
+
+    async def send() -> None:
+        await ctx.kwargs["compaction_strategy"](ctx.messages)
+        assert "required" not in str(ctx.options.get("tool_choice"))
+        assert not ctx.messages[1].additional_properties.get(EXCLUDED_KEY)
+        ctx.result = ChatResponse(messages=[Message("assistant", ["answer"])])
+
+    await middleware.process(ctx, send)

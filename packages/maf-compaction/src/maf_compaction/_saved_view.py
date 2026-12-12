@@ -34,7 +34,7 @@ from ._carryover import (
     apply_view,
 )
 from ._handed_form import handed_contents_digest
-from ._preserve import PRESERVE_REASON_KEY, PRESERVED_KEY, is_preserved
+from ._preserve import HOST_EXCLUSION, PRESERVE_REASON_KEY, PRESERVED_KEY, is_preserved
 from ._record_replay import RECORD_ANCHOR_EXCLUDE_REASON, with_whole_edits
 from ._shed import durable_message_id
 from ._toolsummary import (
@@ -56,6 +56,7 @@ _EXCLUSIONS = (EXCLUDED_KEY, EXCLUDE_REASON_KEY)
 _VERSION = 6
 _LINKS = (SUMMARIZED_BY_SUMMARY_ID_KEY, SUMMARY_OF_GROUP_IDS_KEY, SUMMARY_OF_MESSAGE_IDS_KEY)
 _OWN_EXCLUSIONS = {
+    HOST_EXCLUSION,
     ECHO_EXCLUDE_REASON,
     EXCLUDE_REASON,
     CONSOLIDATE_EXCLUDE_REASON,

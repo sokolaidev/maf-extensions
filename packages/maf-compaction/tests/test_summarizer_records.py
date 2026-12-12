@@ -22,6 +22,7 @@ from agent_framework._compaction import (
     EXCLUDE_REASON_KEY,
     EXCLUDED_KEY,
     project_included_messages,
+    set_excluded,
 )
 from test_background_record_merges import ToolModel, background_harness, running
 from test_call_carryover import _Keeping, _Rebuilding
@@ -48,6 +49,7 @@ from maf_compaction._composed import (
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     _RecordMergeWork,
 )
+from maf_compaction._preserve import HOST_EXCLUSION
 from maf_compaction._record_replay import LINEAGE_KEY, RECORD_ANCHOR_EXCLUDE_REASON
 from maf_compaction._session import SNAPSHOT_VERSION_WITHOUT_WRITTEN_RECORDS
 from maf_compaction._summarizer_records import (
@@ -170,6 +172,28 @@ async def test_worker_refusals_survive_the_next_round_and_the_foreground_pass() 
         await strategy(outgoing)
         assert len(summarizer.requests) == 3
         assert not _written(outgoing)
+    finally:
+        await work.close()
+
+
+async def test_response_worker_waits_for_host_exclusions() -> None:
+    async def host(messages: list[Message]) -> bool:
+        return False
+
+    messages = _history()
+    summarizer = _Summarizer(rewrite=_record_of)
+    strategy = _stopped(summarizer, budget=_size(messages) + 60, host_strategies={"host": host})
+    work = _RecordMergeWork()
+    work.bind(strategy, None)
+    call, _ = _tool_group(_GROUPS)
+    try:
+        await strategy(messages)
+        await work.start([call])
+        assert work._task is None
+        assert not summarizer.requests
+        _, result = _tool_group(_GROUPS)
+        await strategy([*messages, call, result])
+        assert strategy.records_written > 0
     finally:
         await work.close()
 
@@ -1202,3 +1226,16 @@ async def test_an_answer_cut_for_a_single_group_is_a_refusal_and_ends_the_reques
 
     await strategy(copy.deepcopy(original))
     assert all(body != first for _, body in summarizer.requests[len(sizes) :])
+
+
+def test_written_record_replays_behind_a_host_excluded_anchor() -> None:
+    strategy = _stopped(_Summarizer(), budget=10_000)
+    messages = _history(6)
+    _size(messages)
+    key, span = list(unique_tool_groups(messages).items())[3]
+    accepted = SummarizerRecord(key, "lookup_1 returned CODE-0001. lookup_3 returned CODE-0003.")
+    strategy._written_records = {key: accepted}
+    for message in messages[span["start_index"] : span["end_index"] + 1]:
+        set_excluded(message, excluded=True, reason=HOST_EXCLUSION)
+    assert strategy._replay_written_records(messages)
+    assert _written(messages)[0].message_id == accepted.record_id
