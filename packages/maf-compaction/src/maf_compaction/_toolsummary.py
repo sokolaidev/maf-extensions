@@ -30,7 +30,7 @@ import json
 import logging
 import re
 import string
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter, OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
@@ -1010,11 +1010,13 @@ def _account_call(
         for phrase in call[1]:
             size = len(phrase)
             places = starts.get(phrase[0], ())
+            # Bounded to the account: a common first token recurs across the whole record.
+            first = bisect_left(places, begin)
             at = next(
                 (
-                    place
-                    for place in places[bisect_left(places, begin) :]
-                    if place + size <= end and tuple(tokens[place : place + size]) == phrase
+                    places[index]
+                    for index in range(first, bisect_right(places, end - size, first))
+                    if tuple(tokens[places[index] : places[index] + size]) == phrase
                 ),
                 None,
             )
