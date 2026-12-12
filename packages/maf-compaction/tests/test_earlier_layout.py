@@ -92,6 +92,32 @@ def test_a_view_continued_from_an_unrepresentable_one_keeps_its_gap() -> None:
     assert strategy.view_layout_gap is LayoutGap.SHARED_EDIT
 
 
+def test_recording_a_layout_gap_leaves_the_settings_fingerprint_as_it_was() -> None:
+    strategy, messages, _, _ = _view(rich=False)
+    before = strategy.configuration_fingerprint()
+    messages[0].contents[0].text = "Changed"
+    assert strategy.persisted_view_parts_or_skip() is ViewWriteSkip.UNREPRESENTABLE
+    assert strategy.view_layout_gap is not None
+    assert strategy.configuration_fingerprint() == before
+
+
+@pytest.mark.parametrize("change", ["flag", "contents"])
+def test_a_declined_resume_keeps_the_gap_the_kept_view_already_had(change: str) -> None:
+    strategy, messages, record, _ = _view(rich=False)
+    carried = strategy._carried
+    assert carried is not None
+    carried.unportable = LayoutGap.SHARED_EDIT
+    if change == "flag":
+        messages[0].additional_properties[EXCLUDED_KEY] = True
+    else:
+        messages[0].contents[0].text = "Changed"
+    later = [*messages[:2], record, messages[2], Message("user", ["Next."], message_id="u-next")]
+    current = Handed.take(later)
+
+    assert carried.resume(later, current) is None
+    assert current.unportable is LayoutGap.SHARED_EDIT
+
+
 @pytest.mark.parametrize(
     ("change", "gap"),
     [

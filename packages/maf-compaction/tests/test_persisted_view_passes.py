@@ -1874,10 +1874,10 @@ async def test_the_turn_line_says_why_a_layout_cannot_be_represented(
     strategy = cast(_Composed, registry._cache["gap"].strategy)
 
     def unrepresentable(self: _Composed, **_: Any) -> ViewWriteSkip:
-        self.view_layout_gap = LayoutGap.KEPT_SOURCE_EDITED
+        self._view_layout_gap = LayoutGap.KEPT_SOURCE_EDITED
         return ViewWriteSkip.UNREPRESENTABLE
 
-    # On the class: an instance attribute moves the settings fingerprint.
+    # On the class: a callable instance attribute moves the settings fingerprint.
     monkeypatch.setattr(type(strategy), "persisted_view_parts_or_skip", unrepresentable)
     with caplog.at_level(logging.INFO, logger=_LOGGER):
         await _run_pass(

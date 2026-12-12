@@ -490,7 +490,7 @@ class CarriedView:
         begins = self.begins(messages)
         if not self.matches_completed_view():
             if begins:
-                current.unportable = LayoutGap.KEPT_VIEW_CHANGED
+                current.unportable = self.unportable or LayoutGap.KEPT_VIEW_CHANGED
             return self._departed("the kept view changed after compaction")
         if begins:
             # As this call was handed them: a host rewrite inside the call is no edit between calls.
@@ -503,7 +503,7 @@ class CarriedView:
                 if self._left_staged(position, current.digests[index]):
                     adopted[index] = form
                 elif current.form(index) != form:
-                    current.unportable = LayoutGap.KEPT_SOURCE_EDITED
+                    current.unportable = self.unportable or LayoutGap.KEPT_SOURCE_EDITED
                     return self._departed("a source in the kept list was edited between calls")
             current.adopt(adopted)
             return Resumed(restored=False, changed=False)

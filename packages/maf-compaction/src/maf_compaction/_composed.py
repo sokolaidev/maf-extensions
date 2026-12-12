@@ -2494,8 +2494,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # The list the last per-call pass left, for the next call to start from; see
         # ``_carryover``. Process-local, and never part of ``session_state``.
         self._carried: CarriedView | None = None
-        #: Why the last :meth:`persisted_view_parts_or_skip` found the layout unrepresentable.
-        self.view_layout_gap: LayoutGap | None = None
+        # Private, so the settings fingerprint never reads it.
+        self._view_layout_gap: LayoutGap | None = None
         self._pass_handed: Handed | None = None
         # Set while compact_stored runs, and when that pass left its chain to a worker.
         self._stored_pass = False
@@ -3679,6 +3679,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         )
         return None if isinstance(parts, ViewWriteSkip) else parts[:4]
 
+    @property
+    def view_layout_gap(self) -> LayoutGap | None:
+        """Why the last :meth:`persisted_view_parts_or_skip` found the layout unrepresentable."""
+        return self._view_layout_gap
+
     def persisted_view_parts_or_skip(
         self, *, unchanged_earlier: str | None = None, handed_sources: int | None = None
     ) -> tuple[str | None, str, str, str, dict[str, Any]] | ViewWriteSkip:
@@ -3687,7 +3692,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         The inputs (:meth:`view_binding_inputs`) are stored with the current part, so a later
         process that refuses the view can say which of them moved (#3094).
         """
-        self.view_layout_gap = None
+        self._view_layout_gap = None
         carried = self._carried
         if carried is None:
             return ViewWriteSkip.NO_CARRIED_VIEW
@@ -3709,7 +3714,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
 
         data = _layout_data(carried)
         if isinstance(data, LayoutGap):
-            self.view_layout_gap = data
+            self._view_layout_gap = data
             return ViewWriteSkip.UNREPRESENTABLE
         required = data["required"]
         if handed_sources is not None and handed_sources < len(data["sources"]):
