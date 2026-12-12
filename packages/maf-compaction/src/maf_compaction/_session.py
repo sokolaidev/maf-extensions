@@ -130,7 +130,7 @@ class CompactionStack:
             else self.strategy.decision_state().to_dict()
         )
         decisions = strategy.get("decisions", {})
-        if "host_exclusions" in decisions:
+        if "host_exclusions" in decisions or decisions.get("records", {}).get("value_sources"):
             version = SNAPSHOT_VERSION
         elif any(is_repeat_key(key) for key, _ in decisions.get(RESOURCE_EDITS_KEY, ())):
             version = SNAPSHOT_VERSION_WITH_REPEAT_EDITS

@@ -1914,6 +1914,8 @@ class RecordDecisions:
     value_target_groups: int = 0
     value_judgments: tuple[tuple[str, bool | Literal["no_candidates", "no_values"]], ...] = ()
 
+    value_sources: tuple[tuple[str, frozenset[str]], ...] = ()
+
     def to_dict(self) -> dict[str, Any]:
         """Return independent JSON-safe decisions, including any outstanding ask."""
         return {
@@ -1925,6 +1927,11 @@ class RecordDecisions:
             "value_target_anchor": self.value_target_anchor,
             "value_target_groups": self.value_target_groups,
             "value_judgments": dict(self.value_judgments),
+            **(
+                {"value_sources": {k: sorted(v) for k, v in self.value_sources}}
+                if self.value_sources
+                else {}
+            ),
         }
 
     @classmethod
@@ -1939,6 +1946,7 @@ class RecordDecisions:
             data.get("value_target_anchor", ""),
             data.get("value_target_groups", 0),
             tuple(sorted(data.get("value_judgments", {}).items())),
+            tuple(sorted((k, frozenset(v)) for k, v in data.get("value_sources", {}).items())),
         )
 
 
@@ -2263,6 +2271,8 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         self._uncovered: set[str] = set()
         self._observed_value_records: set[str] = set()
         self._records_without_values = 0
+        self._track_host_targets = False
+        self._value_sources: dict[str, set[str]] = {}
         self._value_targets: set[str] | None = None
         self._value_target_anchor = ""
         self._value_target_groups = 0
@@ -2294,6 +2304,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             value_target_anchor=self._value_target_anchor,
             value_target_groups=self._value_target_groups,
             value_judgments=tuple(sorted(self._value_judgments.items())),
+            value_sources=tuple(sorted((k, frozenset(v)) for k, v in self._value_sources.items())),
         )
 
     def restore_decisions(self, decisions: RecordDecisions) -> None:
@@ -2308,6 +2319,10 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         self._value_target_anchor = decisions.value_target_anchor
         self._value_target_groups = decisions.value_target_groups
         self._value_judgments = dict(decisions.value_judgments)
+        self._value_sources = {k: set(v) for k, v in decisions.value_sources}
+        if self._track_host_targets and not self._value_sources and self._value_targets:
+            # Older snapshots carry a union with no attributable sources.
+            self._value_sources[""] = set(self._value_targets)
 
     @property
     def fallbacks_used(self) -> int:
@@ -2553,7 +2568,6 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             self.recall_feedback if middleware.reforce is not None else None
         )
         middleware._defer_reforce = self._defer_reforce if middleware.reforce is not None else None  # pyright: ignore[reportPrivateUsage]
-        middleware._reset_value_targets = self._reset_value_targets  # pyright: ignore[reportPrivateUsage]
         middleware._capture_value_targets = self._capture_value_targets  # pyright: ignore[reportPrivateUsage]
         middleware.record_head_groups = self.keep_head_groups
 
@@ -3234,7 +3248,33 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             self._value_capture_due is not None and self._value_capture_due(messages, budget)
         )
 
+    def _apply_host_targets(self, messages: list[Message]) -> bool:
+        hidden: set[str] = set()
+        visible: set[str] = set()
+        for group in group_messages(messages):
+            if group["kind"] == "tool_call":
+                key = str(group["group_id"])
+                source = messages[int(group["start_index"])]
+                if is_host_excluded(source):
+                    hidden.add(key)
+                else:
+                    visible.add(key)
+        hidden -= visible
+        if not hidden:
+            return False
+        for key in hidden.intersection(self._value_sources):
+            self._value_sources.pop(key)
+            self._value_target_groups = max(0, self._value_target_groups - 1)
+        if self._value_targets is not None:
+            self._value_targets = {v for values in self._value_sources.values() for v in values}
+        self._uncovered.difference_update(hidden)
+        if self._reforce is not None:
+            self._reforce.targets -= hidden
+        refresh = _HOST_RECALL_PROMPT.get()
+        return refresh(messages) if refresh is not None else False
+
     def _reset_value_targets(self) -> None:
+        self._value_sources.clear()
         self._value_targets = None
         self._value_target_anchor = ""
         self._value_target_groups = 0
@@ -3293,11 +3333,16 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         if not candidates:
             return
         values = {value for _, _, group_values in candidates for value in group_values}
+        if self._track_host_targets:
+            for group, _, group_values in candidates:
+                self._value_sources.setdefault(str(group["group_id"]), set()).update(group_values)
         if self._value_targets is None:
             self._value_targets = set()
             self._value_target_anchor = anchor
         self._value_targets.update(values)
-        self._value_target_groups = max(self._value_target_groups, len(candidates))
+        self._value_target_groups = max(
+            self._value_target_groups, len(candidates), len(self._value_sources)
+        )
 
     def _observe_values(
         self,
@@ -3684,6 +3729,11 @@ class _RecallTooLarge(Exception):
     """A recall call and its result cannot fit the next request together."""
 
 
+_HOST_RECALL_PROMPT: ContextVar[Callable[[list[Message]], bool] | None] = ContextVar(
+    "host_recall_prompt", default=None
+)
+
+
 class _RecallNoLongerDue(Exception):
     """Host exclusions retired the work a threshold-based ask was queued for."""
 
@@ -4051,7 +4101,6 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         self.reforce = reforce
         self.reforce_feedback: Callable[[list[Message]], str] | None = None
         self._defer_reforce: Callable[[bool], None] | None = None
-        self._reset_value_targets: Callable[[], None] | None = None
         self._capture_value_targets: Callable[[list[Message]], None] | None = None
         self._force_next = False
         self._reforce_next = False
@@ -4554,9 +4603,40 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         answering_record: tuple[str, int] | None = None
         kept_sent = False
 
+        withdrawn = False
+
+        def refresh_feedback(messages: list[Message]) -> bool:
+            nonlocal withdrawn, sent_ask
+            if not (asking and reforced_this_call and self.reforce_feedback is not None):
+                return False
+            if self._feedback and not (
+                self._feedback.startswith(_TARGET_FEEDBACK_PREFIX)
+                or self._feedback == _GENERAL_TARGET_FEEDBACK
+            ):
+                return False
+            feedback = self.reforce_feedback(messages)
+            if not feedback:
+                withdrawn = True
+            if feedback == self._feedback:
+                return False
+            self._feedback = feedback
+            sent_ask = self._ask_text()
+            for message in messages:
+                if message.additional_properties.get(RECALL_PROMPT_KEY):
+                    message.contents = [Content.from_text(sent_ask or "")]
+                    annotate_token_counts(
+                        [message], tokenizer=self.tokenizer, force_retokenize=True
+                    )
+                    return True
+            return False
+
         async def compact(messages: list[Message]) -> bool:
             nonlocal kept_sent
-            changed = await compact_pass(messages)
+            token = _HOST_RECALL_PROMPT.set(refresh_feedback if asking else None)
+            try:
+                changed = await compact_pass(messages)
+            finally:
+                _HOST_RECALL_PROMPT.reset(token)
             kept_sent = self._insert_kept_asks(messages)
             return kept_sent or changed
 
@@ -4618,8 +4698,8 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             if not any(is_host_excluded(m) for m in messages):
                 return
             history = _without_recall_prompt(messages)
-            if self._reset_value_targets is not None:
-                self._reset_value_targets()
+            if withdrawn:
+                raise _RecallNoLongerDue
             if not reforced_this_call and not self._feedback:
                 budget = ordinary_budget()
                 record = find_record_index(history)
@@ -4840,6 +4920,8 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             raise
         except _RecallNoLongerDue:
             self._forced -= 1
+            if reforced_this_call:
+                self._reforced -= 1
             forced_this_call = False
             if self.disarm is not None:
                 self.disarm()

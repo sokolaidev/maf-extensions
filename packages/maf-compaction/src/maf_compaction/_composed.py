@@ -97,7 +97,6 @@ from ._preserve import (
     PRESERVE_REASON_KEY,
     STANDS_IN_KEY,
     SupersedeKey,
-    is_host_excluded,
     is_preserved,
     pending_result_messages,
     set_preserved,
@@ -691,6 +690,7 @@ def _view_decisions(state: dict[str, Any]) -> dict[str, Any]:
             chain["records"] = _without(
                 cast(dict[str, Any], records),
                 "value_targets",
+                "value_sources",
                 "value_target_anchor",
                 "value_target_groups",
             )
@@ -2471,6 +2471,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # Every phase of the pass in hand has run, and only the budget verdict is left.
         self._settled = False
         self._host_strategies = dict(host_strategies or {})
+        self.tool_results._track_host_targets = bool(self._host_strategies)  # pyright: ignore[reportPrivateUsage]
         if any(not key.strip() for key in self._host_strategies):
             raise ValueError("Host strategy keys must be nonempty.")
         self._host_decisions = HostDecisions()
@@ -4324,7 +4325,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     def _prepare_pass(self, messages: list[Message]) -> bool:
         changed = normalize_compaction_artifacts(messages)
         self._annotate_messages(messages)
-        return replay_exclusions(messages, self._host_decisions) or changed
+        return replay_exclusions(messages, self._host_decisions, self._pass_handed) or changed
 
     async def _compact_annotated(
         self,
@@ -4375,10 +4376,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         across_reasoning = entry_tokens > self._budget and self.overflow_policy == "shed"
         superseded = False
         original_groups: dict[int, str | None] = {}
+        if self._host_strategies and (
+            self._pass_handed is not None or self._superseded is not None
+        ):
+            original_groups = await off_loop(host_source_keys, messages, self._pass_handed)
         if steady is None or self._superseded is not None:
             with self._stage(PassStage.SUPERSEDED):
-                if self._host_strategies and self._superseded is not None:
-                    original_groups = await off_loop(host_source_keys, messages, self._pass_handed)
                 superseded, entry_tokens = await off_loop(
                     self._supersede, messages, entry_tokens, trigger_tokens
                 )
@@ -4399,7 +4402,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 host_changed = decisions != self._host_decisions or groups > 0
                 self._host_decisions = decisions
                 self._host_groups += groups
-                if groups:
+                prompt_changed = bool(decisions.excluded) and await off_loop(
+                    self.tool_results._apply_host_targets,  # pyright: ignore[reportPrivateUsage]
+                    messages,
+                )
+                if groups or prompt_changed:
                     steady = None
                     entry_tokens = included_token_count(messages)
         if steady is None:
@@ -4809,7 +4816,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             deadline = None if self.chain_seconds is None else monotonic() + self.chain_seconds
             token = self._chain_deadline.set(deadline)
             try:
-                if self._background is None:
+                if self._background is None or self._host_strategies:
                     changed = await self._write_records(messages, start) or changed
                 if self._background is None or not self._background.defer_merges:
                     changed = await self._merge_records(messages, start) or changed
@@ -4911,10 +4918,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 (int(group["end_index"]) + 1, record)
                 for record in missing
                 if (group := groups.get(record.anchor)) is not None
-                and not any(
-                    is_host_excluded(m)
-                    for m in messages[group["start_index"] : group["end_index"] + 1]
-                )
                 and self.tool_results.quotes_group(
                     messages, group, record.text, shared=record.shared
                 )
