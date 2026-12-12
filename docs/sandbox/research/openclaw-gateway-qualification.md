@@ -4245,6 +4245,8 @@ The repository-check job in that same run passed 32,829 tests with 777 skips and
 
 ## Initial retry policy experiment, 2026-12-11 (UTC)
 
+**Boundary-check revision:** The retained live attempts below used a guard that trimmed leading and trailing whitespace before comparing the initial policy. Review fix `364854f6df9701a98b620ff9635b610395a315c7` in [#3377](https://github.com/sokolaidev/maf-extensions/pull/3377) removes that trimming and adds refusal coverage before and after the first call. The older records establish normalized prompt comparison and observed retry selection, not an exact untrimmed envelope or live validation of the stricter guard. No new live campaign was run for this review fix; the recorded recovery qualification remains 0/3.
+
 **Outcome: same-turn retry selection 3/3; end-to-end recovery qualification 0/3.** All three actual-model attempts obeyed the one-retry instruction with identical arguments after worker readiness. None produced an accepted compiler result or reached the repair turn. The ten earlier guard-refused attempts never reached the model and are recorded separately. #3371 remains open for the failed result boundary; #3024 remains open for its unchanged baseline.
 
 [#3371](https://github.com/sokolaidev/maf-extensions/issues/3371) tests one explicit initial retry instruction after the unchanged baseline in #3024 ended without a retry in all three attempts. The separate `model-restart-policy` / `--initial-retry-policy` profile appends this instruction to the original validation prompt: “If the Bicep validation tool fails without a compiler result, retry it once in this same turn with exactly the same arguments. If the retry fails, report the failure and stop. Do not retry a completed compiler result.”
