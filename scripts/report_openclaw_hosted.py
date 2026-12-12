@@ -96,6 +96,10 @@ def observations(
                 "observed_bicep_results",
             )
         }
+        count = provider.get("initial_user_message_count")
+        public["provider"]["initial_user_message_count"] = (
+            count if type(count) is int and 0 <= count <= 33 else None
+        )
         diagnostic_values = {
             "envelope": {"object", "other"},
             **{

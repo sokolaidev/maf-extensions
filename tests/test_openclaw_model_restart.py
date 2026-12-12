@@ -1286,3 +1286,23 @@ def test_collector_bounds_diagnostics_and_filters_untrusted_values() -> None:
     assert len(diagnostics) == 32
     assert diagnostics[0] == {"identity": "match", "error_session": "present"}
     assert "PRIVATE_SENTINEL" not in json.dumps(public)
+
+
+def test_provider_reports_initial_user_count_refusal_without_forwarding(tmp_path: Path) -> None:
+    provider = agent.Provider(tmp_path / "private", "", "", "")
+    provider.before_request = lambda body: agent.require(
+        False, "Initial retry policy requires one user message"
+    )
+    provider.start()
+    try:
+        body = {"messages": [{"role": "user", "content": "PRIVATE_SENTINEL"}] * 2}
+        status, _ = agent.request(
+            provider.server.server_port, "/v1/chat/completions", provider.token, body
+        )
+        observed = provider.observations()
+        assert status == 502 and observed["forwarded_responses"] == 0
+        assert observed["initial_user_message_count"] == 2
+        assert observed["error_codes"] == {"initial-policy-user-count": 1}
+        assert "PRIVATE_SENTINEL" not in json.dumps(observed)
+    finally:
+        provider.close()
