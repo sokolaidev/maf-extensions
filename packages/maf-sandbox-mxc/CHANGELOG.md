@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-mxc-v0.3.0...maf-sandbox-mxc-v0.4.0) (2026-12-12)
+
+
+### Features
+
+* **mxc:** prepare the native runtime and SQLite journal in one call ([#3341](https://github.com/sokolaidev/maf-extensions/issues/3341)) ([b34a094](https://github.com/sokolaidev/maf-extensions/commit/b34a094f13ad80a151943f08420b84affcf6b496))
+
 ## [0.3.0](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-mxc-v0.2.0...maf-sandbox-mxc-v0.3.0) (2026-11-29)
 
 
