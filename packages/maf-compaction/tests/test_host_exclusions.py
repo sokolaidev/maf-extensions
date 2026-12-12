@@ -545,3 +545,54 @@ def test_host_capture_keeps_settled_results_attributable() -> None:
         "CODE-0",
         "CODE-1",
     }
+
+
+@pytest.mark.parametrize("exclude_tool", [True, False])
+async def test_obsolete_recall_never_enters_record_compaction(
+    monkeypatch: pytest.MonkeyPatch, exclude_tool: bool
+) -> None:
+    async def exclude(messages: list[Message]) -> bool:
+        for msg in messages:
+            if (exclude_tool and any(c.call_id == "call_0" for c in msg.contents)) or (
+                not exclude_tool and msg.message_id == "u_0"
+            ):
+                set_excluded(msg, excluded=True)
+        return True
+
+    strategy = _composed(host_strategies={"hide": exclude}, overflow_policy="shed")
+    gate = RecallGate()
+    middleware = ToolResultRecallMiddleware(
+        max_input_tokens=2000,
+        tokenizer=TOKENIZER,
+        trigger_fraction=1.0,
+        record_instruction="Write a record. " * 600,
+        arm=gate.arm,
+        disarm=gate.disarm,
+    )
+    CompactionStack(strategy, gate, middleware)
+    middleware._force_next = True
+    messages = _conversation(2, payload_chars=0)
+    ctx = ChatContext(None, messages, {"tools": [make_recall_tool(gate)]}, stream=False)
+    ctx.kwargs["compaction_strategy"] = strategy
+    record_passes: list[bool] = []
+    original = strategy.tool_results.compact_against
+
+    async def observe(history: list[Message], **kwargs: Any) -> bool:
+        record_passes.append(any(m.additional_properties.get(RECALL_PROMPT_KEY) for m in history))
+        return await original(history, **kwargs)
+
+    monkeypatch.setattr(strategy.tool_results, "compact_against", observe)
+
+    async def send() -> None:
+        await ctx.kwargs["compaction_strategy"](ctx.messages)
+        assert "required" not in str(ctx.options.get("tool_choice"))
+        assert any(
+            c.call_id == "call_1"
+            for m in ctx.messages
+            if not m.additional_properties.get(EXCLUDED_KEY)
+            for c in m.contents
+        )
+        ctx.result = ChatResponse(messages=[Message("assistant", ["answer"])])
+
+    await middleware.process(ctx, send)
+    assert record_passes == [False]

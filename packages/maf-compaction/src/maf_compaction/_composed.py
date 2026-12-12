@@ -4408,13 +4408,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 host_changed = decisions != self._host_decisions or groups > 0
                 self._host_decisions = decisions
                 self._host_groups += groups
-                prompt_changed = bool(decisions.excluded) and await off_loop(
-                    self.tool_results._apply_host_targets,  # pyright: ignore[reportPrivateUsage]
-                    messages,
-                )
-                if groups or prompt_changed:
-                    steady = None
-                    entry_tokens = included_token_count(messages)
+                if decisions.excluded:
+                    prompt_changed = await self.tool_results._apply_host_targets(messages)  # pyright: ignore[reportPrivateUsage]
+                    if groups or prompt_changed:
+                        steady = None
+                        entry_tokens = included_token_count(messages)
         if steady is None:
             with self._stage(PassStage.RECORDS):
                 changed = await self.tool_results.compact_against(
