@@ -6,6 +6,10 @@ on:
         description: "Test a specific build run against the wheel, or leave empty to build candidate bundles"
         required: false
         type: string
+      promote:
+        description: "Promote verified ZIPs after reviewing provenance and redistribution notices (blank run uses the pinned v1 build)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,7 +20,7 @@ defaults:
 
 jobs:
   mxc-file-kernel:
-    if: inputs.bundle_run == ''
+    if: inputs.bundle_run == '' && !inputs.promote
     name: MXC bounded-file kernel build (Linux)
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -94,17 +98,53 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-  native:
-    if: inputs.bundle_run != ''
+  select:
+    if: inputs.promote || inputs.bundle_run != ''
+    name: Select candidate bundles
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       actions: read
-    name: Installed wheel on ${{ matrix.platform }}
+    outputs:
+      run_id: ${{ steps.select.outputs.run_id }}
+      source: ${{ steps.select.outputs.source }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: inputs.promote
+        with:
+          python-version: "3.13"
+      - name: Select the original build and record its identity
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: ${{ inputs.bundle_run }}
+          PROMOTE: ${{ inputs.promote }}
+        run: |
+          set -euo pipefail
+          if [[ "$PROMOTE" == true ]]; then
+            [[ "$GITHUB_REPOSITORY" == sokolaidev/maf-extensions && "$GITHUB_REF" == refs/heads/main ]] || { echo "Promote from main in sokolaidev/maf-extensions"; exit 1; }
+            uv run --locked python scripts/promote_mxc_runtime.py select --run-id "$BUILD_RUN"
+          else
+            [[ "$BUILD_RUN" =~ ^[1-9][0-9]*$ ]] || { echo "Expected a numeric build run ID"; exit 1; }
+            echo "run_id=$BUILD_RUN" >> "$GITHUB_OUTPUT"
+          fi
+
+  native:
+    needs: select
+    permissions:
+      contents: read
+      actions: read
+    name: MXC ${{ matrix.check }} on ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
+        check: [installed-wheel, model-sample]
+        platform: [linux-x86_64, windows-x86_64]
         include:
           - os: ubuntu-24.04
             platform: linux-x86_64
@@ -133,11 +173,12 @@ jobs:
           test -r /dev/kvm && test -w /dev/kvm
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          run-id: ${{ inputs.bundle_run }}
+          run-id: ${{ needs.select.outputs.run_id }}
           github-token: ${{ github.token }}
           name: mxc-${{ matrix.platform }}
           path: ${{ runner.temp }}/native-assets
       - name: Exercise the installed wheel and both router modes
+        if: matrix.check == 'installed-wheel'
         env:
           MXC_SETUP_BUNDLE: ${{ runner.temp }}/native-assets/mxc-${{ matrix.platform }}.zip
         run: |
@@ -151,6 +192,7 @@ jobs:
             --with "$RUNNER_TEMP"/wheels/maf_sandbox_codeact-*.whl --with pytest \
             python -m pytest -q -x -o tmp_path_retention_policy=failed .
       - name: Run the CodeAct agent with local Qwen inference
+        if: matrix.check == 'model-sample'
         timeout-minutes: 12
         working-directory: ${{ runner.temp }}
         env:
@@ -161,7 +203,9 @@ jobs:
           OPENAI_BASE_URL: http://127.0.0.1:11434/v1
         run: |
           set -euo pipefail
-          curl -fsSL --retry 3 "https://github.com/ggml-org/llama.cpp/releases/download/b13146/$SERVER_ARCHIVE" -o "$SERVER_ARCHIVE"
+          download=(curl -fsSL --connect-timeout 15 --speed-limit 32768 --speed-time 45 --max-time 240 --retry 2 --retry-max-time 240)
+          echo "Downloading the inference server archive"
+          "${download[@]}" "https://github.com/ggml-org/llama.cpp/releases/download/b13146/$SERVER_ARCHIVE" -o "$SERVER_ARCHIVE"
           printf '%s  %s\n' "$SERVER_SHA256" "$SERVER_ARCHIVE" | sha256sum --check
           mkdir inference-server
           if [[ "$RUNNER_OS" == Windows ]]; then
@@ -171,7 +215,8 @@ jobs:
             tar -xzf "$SERVER_ARCHIVE" -C inference-server
             executable=llama-server
           fi
-          curl -fsSL --retry 3 -o model.gguf 'https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/1e1094e82febb22ad75c2802fc1cbc94c74f8481/Qwen3-4B-Instruct-2507-Q4_K_M.gguf?download=true'
+          echo "Downloading the pinned Qwen model"
+          "${download[@]}" -o model.gguf 'https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/1e1094e82febb22ad75c2802fc1cbc94c74f8481/Qwen3-4B-Instruct-2507-Q4_K_M.gguf?download=true'
           echo '3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597  model.gguf' | sha256sum --check
           server="$(find inference-server -name "$executable" -print -quit)"
           "$server" -m model.gguf --alias "$OPENAI_CHAT_MODEL" --host 127.0.0.1 --port 11434 \
@@ -187,3 +232,56 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           uv run --locked --python 3.13 python samples/experimental/local_mxc_codeact/agent.py \
             --root "$RUNNER_TEMP/mxc-codeact-sample" --bundle "$MXC_SETUP_BUNDLE"
+
+  promote:
+    name: Promote MXC bundles from build ${{ needs.select.outputs.run_id }}
+    if: inputs.promote && github.ref == 'refs/heads/main' && github.repository == 'sokolaidev/maf-extensions'
+    needs: [select, native]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: mxc-native-runtime-promotion
+      queue: max
+      cancel-in-progress: false
+    environment:
+      name: container-release
+      url: https://github.com/${{ github.repository }}/actions/runs/${{ needs.select.outputs.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          run-id: ${{ needs.select.outputs.run_id }}
+          github-token: ${{ github.token }}
+          pattern: mxc-*-x86_64
+          path: ${{ runner.temp }}/bundles
+      - run: uv sync --locked
+      - name: Create the repository-scoped historical release writer
+        id: release-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.CONTAINER_RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CONTAINER_RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: maf-extensions
+          permission-contents: write
+          permission-workflows: write
+      - name: Verify the original archives and publish the complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONTAINER_RELEASE_TOKEN: ${{ steps.release-token.outputs.token }}
+          BUILD_RUN: ${{ needs.select.outputs.run_id }}
+          BUILD_SOURCE: ${{ needs.select.outputs.source }}
+        run: |
+          uv run --locked python scripts/promote_mxc_runtime.py promote \
+            --run-id "$BUILD_RUN" --source "$BUILD_SOURCE" --directory "$RUNNER_TEMP/bundles"
+      - name: Verify both public downloads with the backend's anonymous client
+        run: uv run --locked python scripts/promote_mxc_runtime.py verify-public --directory "$RUNNER_TEMP/public"
