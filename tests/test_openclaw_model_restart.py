@@ -890,6 +890,47 @@ def test_initial_policy_requires_exact_prompt_without_rewriting_messages(shape: 
     assert "PRIVATE_SENTINEL" not in json.dumps(recovery.policy_check)
 
 
+@pytest.mark.parametrize("padding", [(" ", ""), ("\t", "\n"), ("", "\n"), ("\u00a0", "")])
+@pytest.mark.parametrize("shape", ["text", "timestamp", "block"])
+@pytest.mark.parametrize("after_first_call", [False, True])
+@pytest.mark.parametrize("with_runtime", [False, True])
+def test_initial_policy_rejects_envelope_whitespace_without_rewriting_messages(
+    padding: tuple[str, str], shape: str, after_first_call: bool, with_runtime: bool
+) -> None:
+    suffix = (
+        module["runtime_suffix"](
+            SESSION,
+            {"host": "fixture-host", "os": "Linux 6.0 (x64)", "node": "v26.8.1"},
+            {"SHELL": "/bin/bash"},
+        )
+        if with_runtime
+        else ""
+    )
+    recovery = agent.WorkerRestart(
+        lambda: None,
+        lambda: None,
+        initial_retry_policy=True,
+        initial_runtime_suffix=suffix,
+    )
+    body = policy_user()
+    body["messages"][0]["content"] += suffix
+    if after_first_call:
+        recovery.request(body)
+        recovery.response(body, stream("failed"))
+    observed = copy.deepcopy((recovery.policy_check, recovery.attempts, recovery.events))
+    content = padding[0] + body["messages"][0]["content"] + padding[1]
+    if shape == "timestamp":
+        content = "[Fri 2026-12-11 21:00 UTC] " + content
+    body["messages"][0]["content"] = (
+        [{"type": "text", "text": content}] if shape == "block" else content
+    )
+    original = copy.deepcopy(body)
+    with pytest.raises(RuntimeError, match="policy prompt changed"):
+        recovery.request(body)
+    assert body == original
+    assert (recovery.policy_check, recovery.attempts, recovery.events) == observed
+
+
 def test_policy_cannot_be_added_after_the_first_call_or_combined_with_operator_resume() -> None:
     recovery = agent.WorkerRestart(lambda: None, lambda: None, initial_retry_policy=True)
     with pytest.raises(RuntimeError, match="not observed"):

@@ -228,7 +228,7 @@ class WorkerRestart:
             content, content_format = user_text(body)
             turn = self.turn_identity(body)
             expected = INITIAL_RETRY_PROMPT + " sample-turn=" + turn
-            actual = content.strip() if isinstance(content, str) else ""
+            actual = content if isinstance(content, str) else ""
             offset = actual.find(expected)
             mismatch = 0
             for left, right in zip(actual, expected, strict=False):
