@@ -215,3 +215,86 @@ def test_model_profile_refuses_incomplete_turns(field, value):
     result = model_sample()
     result["turns"][1][field] = value
     assert not report.observations(result, "model")[1]
+
+
+@pytest.mark.parametrize("projection", ["details", "text"])
+@pytest.mark.parametrize(
+    "diagnostic,signals",
+    [
+        ("PRIVATE_SENTINEL", []),
+        ("Error: timed out after 120s PRIVATE_SENTINEL", ["timeout"]),
+        ("Request deadline exceeded. PRIVATE_SENTINEL", ["timeout"]),
+        ("Error: exec failed PRIVATE_SENTINEL", ["exec-failed"]),
+        ("Error: could not parse SARIF output PRIVATE_SENTINEL", ["sarif-unparseable"]),
+        ("Validation failed. PRIVATE_SENTINEL", ["validation-failed"]),
+    ],
+)
+def test_incomplete_compiler_observations_keep_only_fixed_signals(projection, diagnostic, signals):
+    value = {"completed": False, "status": "incomplete", "diagnostics": diagnostic}
+    result = (
+        {"details": {"structuredContent": value}}
+        if projection == "details"
+        else {"content": [{"text": "structuredContent:\n" + json.dumps(value)}]}
+    )
+    public = report.compiler_observation(json.dumps({"projected": {"result": result}}))
+    assert public == {
+        "projection": "structured",
+        "completed": "false",
+        "status": "incomplete",
+        "diagnostics_format": "text",
+        "failure_signals": signals,
+    }
+    assert "PRIVATE_SENTINEL" not in json.dumps(public)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "PRIVATE_SENTINEL",
+        "null",
+        "[]",
+        '{"projected": {"result": null}}',
+        '{"projected": {"result": {"content": []}}}',
+        '{"projected": {"result": {"content": [{"text": "PRIVATE_SENTINEL"}]}}}',
+        '{"projected": {"result": {"details": {"structuredContent": "PRIVATE_SENTINEL"}}}}',
+    ],
+)
+def test_malformed_compiler_projection_remains_unknown(line):
+    assert report.compiler_observation(line) == {"projection": "unavailable"}
+
+
+def test_compiler_observation_does_not_copy_untrusted_fields():
+    value = {
+        "completed": 1,
+        "status": "PRIVATE_SENTINEL",
+        "diagnostics": {"secret": "PRIVATE_SENTINEL"},
+        "private": "PRIVATE_SENTINEL",
+    }
+    public = report.compiler_observation(
+        json.dumps({"projected": {"result": {"details": {"structuredContent": value}}}})
+    )
+    assert public["completed"] == public["status"] == "unknown"
+    assert public["diagnostics_format"] == "unavailable"
+    assert public["failure_signals"] == []
+    assert "PRIVATE_SENTINEL" not in json.dumps(public)
+
+
+@pytest.mark.parametrize("mode", ["smoke", "model"])
+def test_failed_compiler_diagnostics_are_bounded_and_do_not_qualify(tmp_path, monkeypatch, mode):
+    value = sample() if mode == "smoke" else model_sample()
+    value.update(passed=False, turns=[], error_code="compiler-incomplete")
+    (tmp_path / "report.json").write_text(json.dumps(value))
+    (tmp_path / "owner").mkdir()
+    (tmp_path / "owner/owner").write_text("a" * 32)
+    result = {"completed": False, "status": "incomplete", "diagnostics": "exec failed PRIVATE_SENTINEL"}
+    line = json.dumps({"projected": {"result": {"details": {"structuredContent": result}}}})
+    path = tmp_path / "tool-evidence.jsonl"
+    path.write_text((line + "\n") * 40)
+    monkeypatch.setattr(report, "command", lambda *args: "")
+    public, accepted = report.collect(tmp_path, mode)
+    assert not accepted
+    assert public["error_code"] == "compiler-incomplete"
+    assert public["tool_evidence_sha256"] == report.digest(path)
+    assert len(public["compiler_diagnostics"]) == 32
+    assert all(item["failure_signals"] == ["exec-failed"] for item in public["compiler_diagnostics"])
+    assert "PRIVATE_SENTINEL" not in json.dumps(public)

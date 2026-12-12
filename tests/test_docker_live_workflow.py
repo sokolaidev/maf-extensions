@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -196,3 +199,35 @@ def test_real_model_requires_explicit_dispatch_and_isolates_credentials():
     assert upload["if"] == "always()"
     assert upload["with"]["path"] == "${{ runner.temp }}/openclaw-bicep-evidence.md"
     assert all("continue-on-error" not in step for step in job["steps"])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Hosted evidence step uses Bash")
+@pytest.mark.parametrize("collector_status", [0, 7])
+def test_smoke_collector_publishes_evidence_before_preserving_exit_status(
+    tmp_path, collector_status
+):
+    scripts = tmp_path / "bin"
+    scripts.mkdir()
+    python = scripts / "python3"
+    python.write_text(
+        '#!/bin/sh\nprintf "bounded evidence\\n" > "$RUNNER_TEMP/openclaw-bicep-evidence.md"\n'
+        f"exit {collector_status}\n"
+    )
+    python.chmod(0o755)
+    summary = tmp_path / "summary.md"
+    steps = workflow("docker-live.yml")["jobs"]["openclaw-bicep"]["steps"]
+    step = next(s for s in steps if s.get("name", "").startswith("Record bounded evidence"))
+    result = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", step["run"]],
+        env={
+            **os.environ,
+            "PATH": str(scripts) + os.pathsep + os.environ["PATH"],
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_STEP_SUMMARY": str(summary),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == collector_status
+    assert result.stdout == summary.read_text() == "bounded evidence\n"
