@@ -3581,29 +3581,28 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             them, and the start of each candidate a record carries as marked call by call
             (:data:`RECORD_CITES_KEY`). Only a record whose text is read is asked for its marks, so
             one a pass has excluded marks nothing. A key two tool groups of the list share marks
-            neither, whether or not both are candidates.
+            neither, whether or not both are candidates, and a mark is for a group in front of the
+            record that carries it.
         """
         standing = [
-            (message, text)
-            for message in messages[: anchor + 1]
+            (index, message, text)
+            for index, message in enumerate(messages[: anchor + 1])
             if (text := _record_text(message, recall_results))
         ]
-        record = "\n".join(text for _, text in standing)
+        record = "\n".join(text for _, _, text in standing)
         quoted = set(_tokens(record, fold_case=False))
         mentions = Counter(_tokens(record))
         demand = Counter(name for _, names, _ in candidates for name in names)
         named = {name for name, needed in demand.items() if mentions[name.lower()] >= needed}
-        cites = {
-            str(key)
-            for message, _ in standing
-            for key in message.additional_properties.get(RECORD_CITES_KEY, ())
-        }
+        # Each key under the newest record that carries it: a mark is for a group in front
+        # of its record, so a later call that reuses the key is not the one it was made for.
+        cites: dict[str, int] = {}
+        for index, message, _ in standing:
+            for key in message.additional_properties.get(RECORD_CITES_KEY, ()):
+                cites[str(key)] = index
         cited: set[int] = set()
         if cites:
-            keyed = [
-                (tool_group_key(messages, group), int(group["start_index"]))
-                for group, _, _ in candidates
-            ]
+            keyed = [(tool_group_key(messages, group), group) for group, _, _ in candidates]
             # Counted over every tool group in the list, held ones and later ones included:
             # a key another group shares cannot say which of them the mark was for.
             shared = Counter(
@@ -3611,7 +3610,13 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 for group in group_messages(messages)
                 if group.get("kind") == "tool_call"
             )
-            cited = {start for key, start in keyed if key in cites and shared[key] == 1}
+            cited = {
+                int(group["start_index"])
+                for key, group in keyed
+                if key is not None
+                and shared[key] == 1
+                and int(group["end_index"]) < cites.get(key, -1)
+            }
         return record, quoted, named, cited
 
     def _drop_before(self, messages: list[Message], anchor: int) -> bool:

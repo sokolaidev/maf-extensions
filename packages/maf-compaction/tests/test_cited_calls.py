@@ -386,3 +386,20 @@ def test_a_merge_that_comes_out_in_parts_passes_no_marks_on(
         assert "dropped the marks" not in caplog.text
         assert carried(["part one", "part two"]) == [None, None]
         assert "into 2 parts and dropped the marks of 1 tool groups" in caplog.text
+
+
+def test_a_mark_is_for_a_group_in_front_of_the_record_that_carries_it() -> None:
+    def covered(place: int) -> list[str]:
+        messages = _searches(2)
+        groups = _half(messages).unrecorded_groups(messages)
+        record = build_record_message(f"{_TOOL} returned an overview.")
+        record.additional_properties[RECORD_CITES_KEY] = [tool_group_key(messages, groups[1])]
+        messages.insert(place, record)
+        annotate_message_groups(messages, force_reannotate=True)
+        half = _half(messages)
+        groups = [group for group in group_messages(messages) if group["kind"] == "tool_call"]
+        text = "A later record that marks nothing."
+        return _ids(messages, half.groups_covered_by(messages, groups, text))
+
+    assert covered(6) == ["c1"], "the premise: a record behind the group it marks covers it"
+    assert covered(4) == [], "a record in front of a call was not written about that call"
