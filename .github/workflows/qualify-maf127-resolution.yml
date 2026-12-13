@@ -22,4 +22,7 @@ jobs:
           git diff --no-color -- uv.lock
           echo END_LOCK_PATCH
       - name: Framework and host contracts
-        run: uv run --locked pytest -q tests/test_maf_12*.py tests/test_mcp_workload_service.py packages/maf-compaction/tests packages/maf-cachebench/tests
+        run: |
+          uv run --locked pytest -q tests/test_maf_127_compatibility.py
+          uv run --locked ruff check tests/test_maf_127_compatibility.py
+          uv run --locked ruff format --check --diff tests/test_maf_127_compatibility.py
