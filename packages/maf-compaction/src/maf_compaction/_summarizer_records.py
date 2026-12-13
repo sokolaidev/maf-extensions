@@ -97,20 +97,29 @@ def passed_over_key(messages: list[Message], group: dict[str, Any]) -> str | Non
     What a decision not to ask for a group again is kept under. A later call that reuses the
     group's call ids and returns something else is another occurrence, and is asked for; so
     is a group whose result a pass has since rewritten, once. Each result is read with the
-    call id it answers. None where the group has no key.
+    call id it answers, and with its own id where calls of the group share that call id.
+    None where the group has no key.
     """
     key = tool_group_key(messages, group)
     if key is None:
         return None
     # Each result with the call it answers, and apart from the next: two groups whose
     # parallel calls returned the same texts the other way round are different occurrences.
+    contents = [
+        content
+        for message in messages[group["start_index"] : group["end_index"] + 1]
+        for content in message.contents
+    ]
+    calls = Counter(str(content.call_id) for content in contents if content.type == "function_call")
+    # Calls that share a call id are answered by the id the provider gave each, so that id
+    # is part of what such a result is: the same texts on the other call are another occurrence.
     results = [
         [
             str(content.call_id),
             content.result if isinstance(content.result, str) else str(content.result),
+            *([str(content.id or "")] if calls[str(content.call_id)] > 1 else []),
         ]
-        for message in messages[group["start_index"] : group["end_index"] + 1]
-        for content in message.contents
+        for content in contents
         if content.type == "function_result"
     ]
     return hashlib.sha256(json.dumps([key, results]).encode()).hexdigest()

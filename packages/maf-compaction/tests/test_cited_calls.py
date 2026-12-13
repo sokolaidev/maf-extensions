@@ -29,6 +29,7 @@ from maf_compaction._record_replay import RECORD_ANCHOR_EXCLUDE_REASON
 from maf_compaction._summarizer_records import (
     DEFAULT_SUMMARIZER_RECORD_PROMPT,
     SummarizerRecord,
+    passed_over_key,
     read_citations,
     tool_transcript,
 )
@@ -349,6 +350,39 @@ def test_calls_sharing_a_call_id_are_told_apart_by_their_own_ids() -> None:
 
     assert "[result of call 2]\nof limits" in transcript
     assert "[result of call 1]\nof scale" in transcript
+
+
+def test_results_answering_the_other_call_of_a_shared_call_id_are_another_occurrence() -> None:
+    calls = [{**_call(0, "scale rules"), "id": "x"}, {**_call(0, "limits"), "id": "y"}]
+
+    def group(first: str, second: str) -> list[Message]:
+        results = [{**_result(0, _PROSE), "id": first}, {**_result(0, _PROSE * 2), "id": second}]
+        return _history(
+            [Message(role="assistant", contents=calls), Message(role="tool", contents=results)]
+        )
+
+    made, swapped = group("x", "y"), group("y", "x")
+    span = next(group for group in group_messages(made) if group["kind"] == "tool_call")
+    key = str(tool_group_key(made, span))
+    record = SummarizerRecord(
+        anchor=key, text="Both searches.", cites=((key, str(passed_over_key(made, span))),)
+    )
+
+    assert tool_group_key(swapped, span) == key
+    assert record.marks_on(made) == [key]
+    assert record.marks_on(swapped) == []
+
+
+def test_a_lone_calls_occurrence_does_not_read_its_results_id() -> None:
+    plain = _history(_search(0, "scale rules"))
+    span = next(group for group in group_messages(plain) if group["kind"] == "tool_call")
+    named = copy.deepcopy(plain)
+    for message in named:
+        for content in message.contents:
+            if content.type == "function_result":
+                content.id = "another"
+
+    assert passed_over_key(named, span) == passed_over_key(plain, span)
 
 
 def test_an_account_that_does_not_name_its_calls_tool_marks_nothing() -> None:
