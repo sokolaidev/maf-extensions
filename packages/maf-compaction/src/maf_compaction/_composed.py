@@ -5138,7 +5138,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             reverse=True,
         )
         for index, record in insertions:
-            messages.insert(index, record.message())
+            messages.insert(index, record.message(record.marks_on(messages)))
         if insertions:
             annotate_message_groups(messages)
             annotate_token_counts(messages, tokenizer=self.tokenizer)
@@ -5248,13 +5248,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if self.tool_results.quotes_group(messages, anchor, text)
             else self.tool_results.shared_quotes(messages, anchor, text)
         )
-        kept = {str(keys[span(group)]) for group in covered}
         record = SummarizerRecord(
             str(keys[span(anchor)]),
             text,
             tuple(sorted(names)),
             shared,
-            tuple(key for key in cites if key in kept),
+            tuple(
+                (key, passed[span(group)])
+                for group in covered
+                if (key := str(keys[span(group)])) in cites
+            ),
         )
         message = record.message()
         annotate_token_counts([message], tokenizer=self.tokenizer, force_retokenize=True)

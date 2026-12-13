@@ -33,6 +33,8 @@ from ._toolsummary import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from agent_framework import TokenizerProtocol
 
 #: Metadata naming who wrote a written record, when it was not the agent's model.
@@ -317,8 +319,9 @@ class SummarizerRecord:
         text: The record's own text.
         tools: The tools whose results it covers, as a merged record carries them.
         shared: The anchor's values other records quoted for it when this one was accepted.
-        cites: The :func:`tool_group_key` of each group it covers that its answer marked
-            call by call.
+        cites: Each group it covers that its answer marked call by call: the group's
+            :func:`tool_group_key`, and its :func:`passed_over_key` when the record was
+            accepted, which tells that occurrence from a later call reusing its ids.
         record_id: The id of the message it is inserted as.
         lineage: That message's lineage, which no other record's anchor gives.
     """
@@ -327,7 +330,7 @@ class SummarizerRecord:
     text: str
     tools: tuple[str, ...] = ()
     shared: tuple[str, ...] = ()
-    cites: tuple[str, ...] = ()
+    cites: tuple[tuple[str, str], ...] = ()
     record_id: str = field(init=False, compare=False)
     lineage: str = field(init=False, compare=False)
 
@@ -335,14 +338,32 @@ class SummarizerRecord:
         self.lineage = f"{_LINEAGE_PREFIX}{self.anchor}"
         self.record_id = str(self.message().message_id)
 
-    def message(self) -> Message:
-        """Build the record's message: a written record with a lineage, an id and its writer."""
+    def marks_on(self, messages: list[Message]) -> list[str]:
+        """Return the marked groups ``messages`` still holds as the occurrences that were marked.
+
+        A list restored without a marked group can hold a later call that reuses its ids; that
+        call returned something else, and the mark was not made for it.
+        """
+        groups = unique_tool_groups(messages)
+        return [
+            key
+            for key, occurrence in self.cites
+            if (group := groups.get(key)) is not None
+            and passed_over_key(messages, group) == occurrence
+        ]
+
+    def message(self, cites: Iterable[str] | None = None) -> Message:
+        """Build the record's message: a written record with a lineage, an id and its writer.
+
+        Args:
+            cites: The marked groups the message carries, every one the record has by default.
+        """
         record = merged_record_messages(self.text, self.lineage)[0]
         record.additional_properties[RECORD_WRITER_KEY] = RECORD_WRITER_SUMMARIZER
         if self.tools:
             record.additional_properties[RECORD_TOOLS_KEY] = list(self.tools)
-        if self.cites:
-            record.additional_properties[RECORD_CITES_KEY] = list(self.cites)
+        if marked := [key for key, _ in self.cites] if cites is None else list(cites):
+            record.additional_properties[RECORD_CITES_KEY] = marked
         return record
 
     def to_dict(self) -> dict[str, Any]:
@@ -355,7 +376,7 @@ class SummarizerRecord:
         if self.shared:
             data[_SHARED_FIELD] = list(self.shared)
         if self.cites:
-            data[_CITES_FIELD] = list(self.cites)
+            data[_CITES_FIELD] = [list(cite) for cite in self.cites]
         return data
 
     @classmethod
@@ -366,5 +387,5 @@ class SummarizerRecord:
             str(data["text"]),
             tuple(str(name) for name in data["tools"]),
             tuple(str(value) for value in data.get(_SHARED_FIELD, ())),
-            tuple(str(key) for key in data.get(_CITES_FIELD, ())),
+            tuple((str(key), str(occurrence)) for key, occurrence in data.get(_CITES_FIELD, ())),
         )

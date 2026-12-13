@@ -206,7 +206,7 @@ def test_a_group_holding_values_is_still_judged_by_its_values() -> None:
 
 
 def test_a_written_record_keeps_its_marked_groups() -> None:
-    record = SummarizerRecord("anchor", "text", ("search_docs",), (), ("k1", "k2"))
+    record = SummarizerRecord("anchor", "text", (_TOOL,), (), (("k1", "o1"), ("k2", "o2")))
 
     assert record.message().additional_properties[RECORD_CITES_KEY] == ["k1", "k2"]
     assert SummarizerRecord.from_dict(record.to_dict()) == record
@@ -421,3 +421,46 @@ def test_a_merge_passes_a_mark_on_only_from_behind_the_group_it_was_made_for() -
 
     assert carried(4), "the premise: a record behind the group it marks passes the mark on"
     assert carried(2) is None, "in front of the only group with that key, the mark is not its"
+
+
+async def test_a_restored_record_does_not_mark_a_later_call_that_reuses_its_ids() -> None:
+    """The ids of a marked group, met again on calls that returned something else."""
+    original = _searches()
+    budget = _size(original) * 2 // 3
+    # The first call of each request gets no account, so the tool is named less often than
+    # it is called and only a mark covers a group.
+    first = _stopped(
+        _Summarizer(
+            rewrite=lambda body: " ".join(
+                _account(int(n)) for n in _MARKED.findall(body) if int(n) != 1
+            )
+        ),
+        budget=budget,
+    )
+    await first(copy.deepcopy(original))
+    state = copy.deepcopy(first.session_state())
+    assert all(record["cites"] for record in state["written_records"])
+
+    def dropped(history: list[Message]) -> set[str]:
+        return {
+            str(message.message_id)
+            for message in history
+            if message.role == "tool"
+            and message.additional_properties.get(EXCLUDE_REASON_KEY)
+            == RECORD_ANCHOR_EXCLUDE_REASON
+        }
+
+    async def restored(history: list[Message]) -> list[Message]:
+        strategy = _stopped(_Summarizer(rewrite=lambda body: "Nothing to add."), budget=budget)
+        strategy.restore_session_state(copy.deepcopy(state))
+        await strategy(history)
+        return history
+
+    assert dropped(await restored(copy.deepcopy(original))), "the premise: the marks replay"
+    reused = _history(
+        *(
+            _search(index, query, result="Another answer altogether, about something else. " * 9)
+            for index, query in enumerate(_QUERIES)
+        )
+    )
+    assert dropped(await restored(reused)) == set()
