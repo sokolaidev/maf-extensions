@@ -35,6 +35,7 @@ from maf_compaction._toolsummary import (
     RECORD_CITES_KEY,
     ToolResultAnchoredSummarizationCompactionStrategy,
     build_record_message,
+    merged_record_messages,
     tool_group_key,
 )
 
@@ -359,3 +360,22 @@ def test_an_account_that_does_not_name_its_calls_tool_marks_nothing() -> None:
     )
 
     assert read_citations(messages, groups, answer)[0] == (keys[1],)
+
+
+def test_a_merge_that_comes_out_in_parts_passes_no_marks_on() -> None:
+    def carried(parts: list[str]) -> list[object]:
+        messages = _searches(1)
+        key = tool_group_key(messages, _half(messages).unrecorded_groups(messages)[0])
+        record = build_record_message(f"{_TOOL} returned an overview.")
+        record.additional_properties[RECORD_CITES_KEY] = [key]
+        messages.insert(4, record)
+        annotate_message_groups(messages, force_reannotate=True)
+        groups = group_messages(messages)
+        source = next(group for group in groups if group["start_index"] == 4)
+        replacements = merged_record_messages(parts, "lineage")
+        _half(messages)._apply_merges(messages, [([source], replacements)], groups, {}, None)
+        return [part.additional_properties.get(RECORD_CITES_KEY) for part in replacements]
+
+    (whole,) = carried(["one record"])
+    assert whole, "the premise: a merge into one record carries its sources' marks"
+    assert carried(["part one", "part two"]) == [None, None]

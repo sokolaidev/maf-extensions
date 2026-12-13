@@ -3070,9 +3070,10 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                     for key in message.additional_properties.get(RECORD_CITES_KEY, ())
                 }
             )
-            if cites:
-                for replacement in replacements:
-                    replacement.additional_properties[RECORD_CITES_KEY] = cites
+            # Only onto a merge that comes out as one record. Of several parts none can be
+            # said to hold a marked call's account, and each outlives the others.
+            if cites and len(replacements) == 1:
+                replacements[0].additional_properties[RECORD_CITES_KEY] = cites
             for group in groups:
                 _exclude_record(messages, group)
         # Insert newest first so the spans still index the unshifted sources.
