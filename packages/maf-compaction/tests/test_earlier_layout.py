@@ -16,7 +16,7 @@ from test_persisted_view_passes import _run_pass
 from test_record_budget import _strategy, _Summarizer
 
 from maf_compaction import InMemoryViewStore, _composed
-from maf_compaction._carryover import CarriedView, Handed
+from maf_compaction._carryover import CarriedView, CarryDecline, Handed, LayoutGap
 from maf_compaction._composed import ViewWriteSkip
 from maf_compaction._toolsummary import build_record_message
 
@@ -78,10 +78,61 @@ def _view(*, rich: bool = False) -> tuple[_Composed, list[Message], Message, str
     return strategy, messages, record, full[1]
 
 
+def test_a_view_continued_from_an_unrepresentable_one_keeps_its_gap() -> None:
+    """The turn line then names the edit that cost the view, not whatever a later pass sees."""
+    strategy, messages, record, _ = _view(rich=False)
+    first = strategy._carried
+    assert first is not None
+    first.unportable = LayoutGap.SHARED_EDIT
+    view = [*messages[:2], record, messages[2]]
+    later = [*view, Message("user", ["Next."], message_id="u-next")]
+    strategy._carried = CarriedView(Handed.take(later), later, continuing=first)
+
+    assert strategy.persisted_view_parts_or_skip() is ViewWriteSkip.UNREPRESENTABLE
+    assert strategy.view_layout_gap is LayoutGap.SHARED_EDIT
+
+
+def test_recording_a_layout_gap_leaves_the_settings_fingerprint_as_it_was() -> None:
+    strategy, messages, _, _ = _view(rich=False)
+    before = strategy.configuration_fingerprint()
+    messages[0].contents[0].text = "Changed"
+    assert strategy.persisted_view_parts_or_skip() is ViewWriteSkip.UNREPRESENTABLE
+    assert strategy.view_layout_gap is not None
+    assert strategy.configuration_fingerprint() == before
+
+
+@pytest.mark.parametrize("change", ["flag", "contents"])
+def test_a_declined_resume_keeps_the_gap_the_kept_view_already_had(change: str) -> None:
+    strategy, messages, record, _ = _view(rich=False)
+    carried = strategy._carried
+    assert carried is not None
+    carried.unportable = LayoutGap.SHARED_EDIT
+    if change == "flag":
+        messages[0].additional_properties[EXCLUDED_KEY] = True
+    else:
+        messages[0].contents[0].text = "Changed"
+    later = [*messages[:2], record, messages[2], Message("user", ["Next."], message_id="u-next")]
+    current = Handed.take(later)
+
+    assert carried.resume(later, current) is None
+    assert current.unportable is LayoutGap.SHARED_EDIT
+    assert current.declined is (
+        CarryDecline.KEPT_VIEW_CHANGED if change == "flag" else CarryDecline.KEPT_SOURCE_EDITED
+    )
+
+
 @pytest.mark.parametrize(
-    "change", ["contents", "result", "flag", "links", "insert", "insert properties"]
+    ("change", "gap"),
+    [
+        ("contents", LayoutGap.REWRITTEN),
+        ("result", LayoutGap.REWRITTEN),
+        ("flag", LayoutGap.LAYOUT_CHANGED),
+        ("links", LayoutGap.LAYOUT_CHANGED),
+        ("insert", LayoutGap.LAYOUT_CHANGED),
+        ("insert properties", LayoutGap.LAYOUT_CHANGED),
+    ],
 )
-def test_a_warm_save_still_refuses_edits_after_the_pass(change: str) -> None:
+def test_a_warm_save_still_refuses_edits_after_the_pass(change: str, gap: LayoutGap) -> None:
     strategy, messages, record, digest = _view(rich=change == "result")
     if change == "result":
         messages[1].contents[0].additional_properties["value"] = True
@@ -101,6 +152,7 @@ def test_a_warm_save_still_refuses_edits_after_the_pass(change: str) -> None:
         strategy.persisted_view_parts_or_skip(unchanged_earlier=digest)
         is ViewWriteSkip.UNREPRESENTABLE
     )
+    assert strategy.view_layout_gap is gap
 
 
 @pytest.mark.parametrize(

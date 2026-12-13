@@ -9,6 +9,7 @@ import os
 import platform
 import re
 import subprocess
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -389,6 +390,47 @@ def operator_resume_accepted(recovery: Any) -> bool:
     )
 
 
+def compiler_observation(line: str) -> dict[str, Any]:
+    """Describe compiler failures without publishing diagnostic text or accepting a verdict."""
+    try:
+        result = json.loads(line)["projected"]["result"]
+        if "details" in result:
+            value = result["details"]["structuredContent"]
+        else:
+            text = result["content"][0]["text"]
+            prefix = "structuredContent:\n"
+            if not isinstance(text, str) or not text.startswith(prefix):
+                raise ValueError("Missing structured projection")
+            value = json.loads(text[len(prefix) :])
+        if not isinstance(value, dict):
+            raise TypeError("Invalid structured projection")
+    except (KeyError, IndexError, TypeError, ValueError):
+        return {"projection": "unavailable"}
+    completed = value.get("completed")
+    status = value.get("status")
+    diagnostic = value.get("diagnostics")
+    message = diagnostic.casefold() if isinstance(diagnostic, str) else ""
+    return {
+        "projection": "structured",
+        "completed": "true" if completed is True else "false" if completed is False else "unknown",
+        "status": status
+        if isinstance(status, str)
+        and status in {"ok", "incomplete", "timeout", "error", "cleanup_failed"}
+        else "unknown",
+        "diagnostics_format": "text" if isinstance(diagnostic, str) else "unavailable",
+        "failure_signals": [
+            name
+            for name, fragments in (
+                ("timeout", ("timed out", "deadline exceeded")),
+                ("exec-failed", ("exec failed",)),
+                ("sarif-unparseable", ("could not parse sarif",)),
+                ("validation-failed", ("validation failed",)),
+            )
+            if any(fragment in message for fragment in fragments)
+        ],
+    }
+
+
 def collect(
     root: Path,
     mode: str = "smoke",
@@ -414,6 +456,11 @@ def collect(
     for key, path in evidence_paths.items():
         try:
             public[key] = digest(path)
+            if key == "tool_evidence_sha256":
+                with path.open(encoding="utf-8") as evidence:
+                    public["compiler_diagnostics"] = [
+                        compiler_observation(line) for line in islice(evidence, 32)
+                    ]
         except Exception as exc:
             public["collection_error_type"] = type(exc).__name__
             accepted = False

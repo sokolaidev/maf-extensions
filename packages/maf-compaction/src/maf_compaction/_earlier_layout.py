@@ -15,6 +15,7 @@ from ._carryover import (
     _PER_CALL_ANNOTATIONS,  # pyright: ignore[reportPrivateUsage]
     _PER_CALL_PROPERTIES,  # pyright: ignore[reportPrivateUsage]
     CarriedView,
+    LayoutGap,
 )
 from ._handed_form import noting
 from ._persisted_view import split_layout_data
@@ -66,7 +67,7 @@ class EarlierLayout:
             return None
         data = _layout_data(carried, start=self.count, first_member=self.members)
         # A required source in the suffix makes the entire prefix required.
-        if data is None or bool(data["required"]) != self.required_after:
+        if isinstance(data, LayoutGap) or bool(data["required"]) != self.required_after:
             return None
         cut = len(tail) if handed_sources is None else min(len(tail), handed_sources - self.count)
         parts = split_layout_data(data, cut)
