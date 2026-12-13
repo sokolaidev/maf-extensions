@@ -3562,20 +3562,22 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         Returns:
             The records' text, its tokens, the tools it names as often as the candidates call
             them, and the start of each candidate a record carries as marked call by call
-            (:data:`RECORD_CITES_KEY`). A key two candidates share marks neither.
+            (:data:`RECORD_CITES_KEY`). Only a record whose text is read is asked for its marks, so
+            one a pass has excluded marks nothing. A key two candidates share marks neither.
         """
-        record = "\n".join(
-            text
+        standing = [
+            (message, text)
             for message in messages[: anchor + 1]
             if (text := _record_text(message, recall_results))
-        )
+        ]
+        record = "\n".join(text for _, text in standing)
         quoted = set(_tokens(record, fold_case=False))
         mentions = Counter(_tokens(record))
         demand = Counter(name for _, names, _ in candidates for name in names)
         named = {name for name, needed in demand.items() if mentions[name.lower()] >= needed}
         cites = {
             str(key)
-            for message in messages[: anchor + 1]
+            for message, _ in standing
             for key in message.additional_properties.get(RECORD_CITES_KEY, ())
         }
         cited: set[int] = set()

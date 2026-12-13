@@ -67,6 +67,9 @@ _RESULT_LABEL: Final[str] = "[result of call {number}]\n"
 #: A call's marker as an answer carries it, with the space that follows.
 _MARKER: Final[re.Pattern[str]] = re.compile(r"\[call (\d+)\]\s*")
 
+#: What an account must hold to be one: a letter or a digit, not punctuation alone.
+_WORD: Final[re.Pattern[str]] = re.compile(r"\w")
+
 #: What the summarizer is asked when it writes the record the agent's model never wrote.
 #:
 #: The same guidance the recall tool gives that model for its ``values`` argument, so both
@@ -204,9 +207,9 @@ def read_citations(
 
     ``groups`` are the ones :func:`tool_transcript` rendered for the request this answers, in
     that order, so a marker's number is the call the request gave it to. A marker counts when
-    words follow it before the next marker or the answer's end; the last one in an answer cut
-    off at the output limit does not, since its account may be cut with it. A group is marked
-    when every one of its calls is.
+    words, not punctuation alone, follow it before the next marker or the answer's end; the
+    last one in an answer cut off at the output limit does not, since its account may be cut
+    with it. A group is marked when every one of its calls is.
 
     Returns:
         The :func:`tool_group_key` of each marked group, and the answer's text as a record
@@ -216,7 +219,7 @@ def read_citations(
     marked = {
         int(marker.group(1))
         for marker, after in zip(found, [*found[1:], None], strict=False)
-        if text[marker.end() : len(text) if after is None else after.start()].strip()
+        if _WORD.search(text, marker.end(), len(text) if after is None else after.start())
         and not (incomplete and after is None)
     }
     keys: list[str] = []

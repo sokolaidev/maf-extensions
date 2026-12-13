@@ -19,6 +19,7 @@ from agent_framework._compaction import (
     EXCLUDE_REASON_KEY,
     annotate_message_groups,
     group_messages,
+    set_excluded,
 )
 from test_record_budget import _sent_text, _size, _strategy, _Summarizer
 from test_summarizer_records import _stopped, _written
@@ -155,10 +156,10 @@ def test_a_marker_with_no_account_behind_it_marks_nothing() -> None:
     groups = _half(messages).unrecorded_groups(messages)
     keys = [tool_group_key(messages, group) for group in groups]
 
-    cites, text = read_citations(messages, groups, f"[call 1] [call 2] {_account(3)} [call 3]")
+    cites, text = read_citations(messages, groups, f"[call 1] [call 2] ... {_account(3)} [call 3]")
 
     assert cites == (keys[2],)
-    assert text == f"{_TOOL} returned an overview of how the service scales."
+    assert text == f"... {_TOOL} returned an overview of how the service scales."
 
 
 def test_the_last_account_of_a_cut_answer_is_not_counted() -> None:
@@ -296,3 +297,23 @@ async def test_a_merge_of_records_passes_their_marked_groups_on() -> None:
         == RECORD_ANCHOR_EXCLUDE_REASON
     }
     assert dropped and dropped <= carried
+
+
+def test_a_record_a_pass_excluded_marks_nothing() -> None:
+    def covered(excluded: bool) -> list[str]:
+        messages = _searches(3)
+        first = _half(messages).unrecorded_groups(messages)[0]
+        record = build_record_message(f"{_TOOL} returned an overview.")
+        record.additional_properties[RECORD_CITES_KEY] = [tool_group_key(messages, first)]
+        if excluded:
+            set_excluded(record, excluded=True, reason="test")
+        messages.insert(int(first["end_index"]) + 1, record)
+        annotate_message_groups(messages, force_reannotate=True)
+        half = _half(messages)
+        groups = [group for group in group_messages(messages) if group["kind"] == "tool_call"]
+        cites = [str(tool_group_key(messages, groups[2]))]
+        text = f"{_TOOL} returned an overview of how the service scales."
+        return _ids(messages, half.groups_covered_by(messages, groups, text, cites))
+
+    assert covered(excluded=False) == ["c0", "c2"], "the premise: a standing record's mark counts"
+    assert covered(excluded=True) == ["c2"]
