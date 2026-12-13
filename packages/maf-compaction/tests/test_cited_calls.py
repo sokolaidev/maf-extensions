@@ -317,3 +317,18 @@ def test_a_record_a_pass_excluded_marks_nothing() -> None:
 
     assert covered(excluded=False) == ["c0", "c2"], "the premise: a standing record's mark counts"
     assert covered(excluded=True) == ["c2"]
+
+
+def test_calls_sharing_a_call_id_are_answered_in_the_order_they_were_made() -> None:
+    messages = _history(
+        [
+            Message(role="assistant", contents=[_call(0, "scale rules"), _call(0, "limits")]),
+            Message(role="tool", contents=[_result(0, "first"), _result(0, "second")]),
+        ]
+    )
+    span = next(group for group in group_messages(messages) if group["kind"] == "tool_call")
+
+    transcript = tool_transcript(messages, [span])
+
+    assert "[result of call 1]\nfirst" in transcript
+    assert "[result of call 2]\nsecond" in transcript

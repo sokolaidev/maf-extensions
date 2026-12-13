@@ -164,7 +164,8 @@ def _entry(
         for content in message.contents
     ]
     paired = sum(content.type == "function_call" for content in contents) > 1
-    numbers: dict[str, int] = {}
+    # Calls that share a call id are answered in the order they were made.
+    numbers: dict[str, list[int]] = {}
     calls: list[str] = []
     results: list[str] = []
     number = first
@@ -175,11 +176,12 @@ def _entry(
             if len(shown) > _CALL_ARGUMENTS_CHARS:
                 shown = shown[:_CALL_ARGUMENTS_CHARS] + _CUT
             calls.append(f"{_CALL_MARKER.format(number=number)} {content.name}({shown})")
-            numbers[str(content.call_id)] = number
+            numbers.setdefault(str(content.call_id), []).append(number)
             number += 1
         elif content.type == "function_result":
             result = content.result if isinstance(content.result, str) else str(content.result)
-            answered = numbers.get(str(content.call_id))
+            waiting = numbers.get(str(content.call_id))
+            answered = None if not waiting else waiting.pop(0) if len(waiting) > 1 else waiting[0]
             results.append(
                 result if answered is None else _RESULT_LABEL.format(number=answered) + result
             )
