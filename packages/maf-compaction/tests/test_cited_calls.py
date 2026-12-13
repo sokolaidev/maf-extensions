@@ -24,12 +24,12 @@ from maf_compaction._summarizer_records import (
     DEFAULT_SUMMARIZER_RECORD_PROMPT,
     SummarizerRecord,
     read_citations,
-    tool_group_key,
     tool_transcript,
 )
 from maf_compaction._toolsummary import (
     RECORD_CITES_KEY,
     ToolResultAnchoredSummarizationCompactionStrategy,
+    tool_group_key,
 )
 
 pytestmark = pytest.mark.anyio

@@ -58,13 +58,12 @@ from maf_compaction._summarizer_records import (
     RECORD_WRITER_SUMMARIZER,
     SummarizerRecord,
     passed_over_key,
-    tool_group_key,
     tool_transcript,
     unique_tool_groups,
     write_transcript,
 )
 from maf_compaction._summary_input import summary_input_tokens
-from maf_compaction._toolsummary import RECORD_TOOLS_KEY, _is_written_record
+from maf_compaction._toolsummary import RECORD_TOOLS_KEY, _is_written_record, tool_group_key
 
 pytestmark = pytest.mark.anyio
 
