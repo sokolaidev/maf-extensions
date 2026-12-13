@@ -328,6 +328,8 @@ shared_agent = shared_deployment_agent(registry)
 
 In MAF 1.26 and 1.27, the framework prepares history before the first model call and reloads it on later calls. Register recall through `CompactionMiddlewareProvider` so a rejected attempt reuses the loaded history and only the accepted response is persisted. Put per-attempt request observers after recall in that provider’s list. It marks generated summaries and removal notes as context without changing their security labels. Hosts that enable `store_context_messages` must filter transient recall prompts themselves.
 
+When a host defers local history writes until the end of a run, register `CompactionMiddlewareProvider([])` even if you have no recall middleware. With `require_per_service_call_history_persistence=True`, it keeps each accepted tool call visible alongside its result on the next model request. The enclosing gate still decides whether to save the exchange. A gate that releases writes after each model call needs no extra replay.
+
 `compact_before=True` applies the session’s strategy after history loads, including on deferred streams. `before=False` leaves stored-history compaction to the provider’s after-run hook. A plain `Agent` using per-service-call history can use the same arrangement. Hosts that load history in their own provider hooks can enable the before phase and leave `compact_before=False`.
 
 Create a session for each conversation and pass it explicitly on every run. The registry stores decisions in `session.state["maf_compaction"]`. Evicting a stack frees memory. Restoring the whole `AgentSession` restores its decisions. Use identical factory settings on every replica and serialize requests to the same session across all writers.

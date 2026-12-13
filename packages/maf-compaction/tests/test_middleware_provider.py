@@ -5,6 +5,7 @@ from copy import deepcopy
 import pytest
 from agent_framework import (
     Agent,
+    AgentMiddleware,
     AgentSession,
     BaseChatClient,
     CharacterEstimatorTokenizer,
@@ -13,6 +14,7 @@ from agent_framework import (
     ChatResponse,
     ChatResponseUpdate,
     Content,
+    FunctionInvocationLayer,
     InMemoryHistoryProvider,
     Message,
     ResponseStream,
@@ -25,15 +27,17 @@ from agent_framework._compaction import (
     included_token_count,
     set_excluded,
 )
+from agent_framework._sessions import _CURRENT_RUN_IDENTITY, _RunPersistenceGate
 from agent_framework.exceptions import ChatClientException
 
 from maf_compaction import (
     CompactionMiddlewareProvider,
+    ForcedRecordRejected,
     RecallGate,
     ToolResultRecallMiddleware,
     make_recall_tool,
 )
-from maf_compaction._request import recall_checkpoint
+from maf_compaction._request import RECALL_PROMPT_KEY, recall_checkpoint
 from maf_compaction._toolsummary import RECALL_TOOL_NAME
 
 
@@ -301,3 +305,153 @@ def test_discarded_attempt_restores_shared_annotations_trigger_and_result():
     assert result.contents is original_contents and result.contents[0] is part
     assert part.result == "SKU 73" and part.items is original_items
     assert part.raw_representation is provider
+
+
+class Enclose(AgentMiddleware):
+    def __init__(self, gate):
+        self.gate = gate
+
+    async def process(self, context, call_next):
+        context._run_persistence_gate = self.gate
+        await call_next()
+
+
+class LookupClient(FunctionInvocationLayer, ChatMiddlewareLayer, BaseChatClient):
+    def __init__(self, *, reject=False):
+        super().__init__()
+        self.reject = reject
+        self.requests = []
+
+    def _inner_get_response(self, *, messages, stream, options, **kwargs):
+        self.requests.append(
+            [
+                (m.role, c.type, c.call_id if c.type != "text" else c.text)
+                for m in messages
+                if not m.additional_properties.get(RECALL_PROMPT_KEY)
+                for c in m.contents
+            ]
+        )
+        index = len(self.requests) - int(self.reject)
+        if index == 0:
+            content = Content.from_function_call(
+                call_id="discard", name=RECALL_TOOL_NAME, arguments='{"values":"discard"}'
+            )
+        elif index <= 2:
+            content = Content.from_function_call(
+                call_id=f"call-{index}", name="lookup", arguments="{}"
+            )
+        else:
+            content = Content.from_text("done")
+
+        async def answer():
+            return ChatResponse(messages=Message("assistant", [content]))
+
+        async def updates():
+            yield ChatResponseUpdate(role="assistant", contents=[content])
+
+        return (
+            ResponseStream(updates(), finalizer=ChatResponse.from_updates) if stream else answer()
+        )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("release", [False, True])
+@pytest.mark.parametrize("reject", [False, True])
+async def test_gated_tool_loop_sees_only_accepted_history_before_commit(stream, release, reject):
+    def lookup() -> str:
+        return "value"
+
+    def refuse(update):
+        if any(c.type == "function_call" and c.name == RECALL_TOOL_NAME for c in update.contents):
+            raise ForcedRecordRejected("discard")
+
+    session = AgentSession()
+    session.state["in_memory"] = {"messages": [Message("user", "prior")]}
+    writes = []
+
+    class History(InMemoryHistoryProvider):
+        async def save_messages(self, session_id, messages, *, state=None, **kwargs):
+            writes.append([m.role for m in messages])
+            await super().save_messages(session_id, messages, state=state, **kwargs)
+
+    client = LookupClient(reject=reject)
+    outer = _RunPersistenceGate()
+    gate = RecallGate()
+    recall = ToolResultRecallMiddleware(
+        max_input_tokens=100_000,
+        tokenizer=CharacterEstimatorTokenizer(),
+        arm=gate.arm,
+        disarm=gate.disarm,
+        forced_call_check=refuse,
+    )
+    recall._force_next = reject
+    agent = Agent(
+        client=client,
+        tools=[lookup, make_recall_tool(gate)],
+        middleware=[Enclose(outer)],
+        context_providers=[
+            History(store_context_messages=True),
+            CompactionMiddlewareProvider([recall]),
+            CompactionMiddlewareProvider([], source_id="observers"),
+        ],
+        require_per_service_call_history_persistence=True,
+    )
+    with outer:
+        if stream:
+            final = await agent.run("query", session=session, stream=True).get_final_response()
+        else:
+            final = await agent.run("query", session=session)
+        assert final.text == "done"
+        assert [m.text for m in session.state["in_memory"]["messages"]] == ["prior"]
+    assert not writes
+    assert recall.rejected_forced_calls == int(reject)
+    expected = [("user", "text", "prior"), ("user", "text", "query")]
+    assert client.requests[int(reject)] == expected
+    for index in (1, 2):
+        expected.extend(
+            [
+                ("assistant", "function_call", f"call-{index}"),
+                ("tool", "function_result", f"call-{index}"),
+            ]
+        )
+        assert client.requests[int(reject) + index] == expected
+    if release:
+        await outer.flush()
+    else:
+        outer.drop()
+    assert writes == (
+        [["user", "assistant"], ["tool", "assistant"], ["tool", "assistant"]] if release else []
+    )
+    expected.append(("assistant", "text", "done"))
+    assert [
+        (m.role, c.type, c.call_id if c.type != "text" else c.text)
+        for m in session.state["in_memory"]["messages"]
+        for c in m.contents
+    ] == (expected if release else expected[:1])
+
+
+class PerCallGate(ChatMiddleware):
+    async def process(self, context, call_next):
+        gate = _RunPersistenceGate()
+        gate.bind_owner(_CURRENT_RUN_IDENTITY.get())
+        with gate:
+            await call_next()
+        await gate.flush()
+
+
+@pytest.mark.anyio
+async def test_per_call_gate_already_persisted_the_exchange():
+    def lookup() -> str:
+        return "value"
+
+    client = LookupClient()
+    agent = Agent(
+        client=client,
+        tools=[lookup],
+        middleware=[PerCallGate()],
+        context_providers=[InMemoryHistoryProvider(), CompactionMiddlewareProvider([])],
+        require_per_service_call_history_persistence=True,
+    )
+    await agent.run("query", session=AgentSession())
+    assert [len(request) for request in client.requests] == [1, 3, 5]
