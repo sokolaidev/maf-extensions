@@ -19,7 +19,7 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "maf-sandbox>=0.55.0,<0.56",
+    "maf-sandbox>=0.56.0,<0.57",
     "agent-framework-core>=1.26.0,<1.27",
     "opentelemetry-api<1.46",
 ]
