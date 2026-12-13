@@ -332,3 +332,17 @@ def test_calls_sharing_a_call_id_are_answered_in_the_order_they_were_made() -> N
 
     assert "[result of call 1]\nfirst" in transcript
     assert "[result of call 2]\nsecond" in transcript
+
+
+def test_calls_sharing_a_call_id_are_told_apart_by_their_own_ids() -> None:
+    calls = [{**_call(0, "scale rules"), "id": "x"}, {**_call(0, "limits"), "id": "y"}]
+    results = [{**_result(0, "of limits"), "id": "y"}, {**_result(0, "of scale"), "id": "x"}]
+    messages = _history(
+        [Message(role="assistant", contents=calls), Message(role="tool", contents=results)]
+    )
+    span = next(group for group in group_messages(messages) if group["kind"] == "tool_call")
+
+    transcript = tool_transcript(messages, [span])
+
+    assert "[result of call 2]\nof limits" in transcript
+    assert "[result of call 1]\nof scale" in transcript
