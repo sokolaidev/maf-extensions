@@ -208,6 +208,8 @@ from ._toolsummary import (
     REFETCHABLE_HOLD,
     HostBudget,
     RecordDecisions,
+    RecordGap,
+    RecordVerdict,
     ToolResultAnchoredSummarizationCompactionStrategy,
     _call_identity,  # pyright: ignore[reportPrivateUsage]
     _consolidatable_record_groups,  # pyright: ignore[reportPrivateUsage]
@@ -268,6 +270,50 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+
+
+#: Logged at INFO when a summarizer's record leaves groups of its batch uncovered: how many
+#: for each reason, and for a group judged by its values, how many it quotes of how many,
+#: against how many it needed. Counts only, never a value.
+RECORD_GAPS_LOG: Final[str] = (
+    "Compaction's summarizer-written record left %d of %d tool groups uncovered: "
+    "values=%d (%s) account=%d unchecked=%d; the answer marked %d."
+)
+#: Logged at INFO in place of it when the answer was empty.
+RECORD_EMPTY_LOG: Final[str] = (
+    "Compaction's summarizer-written record for %d tool groups was empty once read."
+)
+#: Logged at INFO when a record covers groups and is refused for being no smaller than them.
+RECORD_NO_SMALLER_LOG: Final[str] = (
+    "Compaction's summarizer-written record covers %d tool groups and is no smaller than "
+    "them: saved_tokens=%d."
+)
+#: How :data:`RECORD_GAPS_LOG` shows one group's values: quoted, held, needed.
+_VALUES_GAP: Final[str] = "{quoted}/{values}<{needed}"
+
+
+def _log_record_gaps(asked: int, marked: int, verdicts: list[RecordVerdict]) -> None:
+    """Say why a summarizer's record leaves groups of its batch uncovered, if it does."""
+    if not verdicts:
+        logger.info(RECORD_EMPTY_LOG, asked)
+        return
+    gaps = Counter(verdict.gap for verdict in verdicts if verdict.gap is not None)
+    if not gaps:
+        return
+    logger.info(
+        RECORD_GAPS_LOG,
+        sum(gaps.values()),
+        asked,
+        gaps[RecordGap.VALUES],
+        " ".join(
+            _VALUES_GAP.format(quoted=verdict.quoted, values=verdict.values, needed=verdict.needed)
+            for verdict in verdicts
+            if verdict.gap is RecordGap.VALUES
+        ),
+        gaps[RecordGap.ACCOUNT],
+        gaps[RecordGap.UNCHECKED],
+        marked,
+    )
 
 
 class ListEdit(StrEnum):
@@ -5230,7 +5276,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             return 0, 0
 
         cites, text = read_citations(messages, batch, text, incomplete=incomplete)
-        covered = self.tool_results.groups_covered_by(messages, batch, text, cites) if text else []
+        verdicts = self.tool_results.judge_record(messages, batch, text, cites) if text else []
+        covered = [verdict.group for verdict in verdicts if verdict.covered]
+        _log_record_gaps(len(batch), len(cites), verdicts)
         if not covered:
             return refused()
         anchor = covered[-1]
@@ -5265,6 +5313,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         annotate_token_counts([message], tokenizer=self.tokenizer, force_retokenize=True)
         saved = included_token_count(members) - included_token_count([message])
         if saved <= 0:
+            logger.info(RECORD_NO_SMALLER_LOG, len(covered), saved)
             return refused()
         if not incomplete:
             recorded = {span(group) for group in covered}
