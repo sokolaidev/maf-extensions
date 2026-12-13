@@ -43,6 +43,7 @@ from maf_compaction import (
     DEFAULT_RECORD_INSTRUCTION,
     ChainDecisions,
     CompactionBudgetExceeded,
+    CompactionMiddlewareProvider,
     CompactionPendingResultBudgetExceeded,
     CompactionStack,
     RecallGate,
@@ -912,8 +913,12 @@ def harness(registry, model, **kwargs):
         disable_file_memory=True,
         disable_web_search=True,
         disable_tool_auto_approval=True,
-        context_providers=[provider],
-        middleware=[SessionToolResultRecallMiddleware(registry, compact_before=True)],
+        context_providers=[
+            provider,
+            CompactionMiddlewareProvider(
+                [SessionToolResultRecallMiddleware(registry, compact_before=True)]
+            ),
+        ],
         tools=[make_session_recall_tool(registry)],
         **kwargs,
     )
@@ -1295,7 +1300,7 @@ async def test_interleaved_sessions_on_one_harness_match_isolated_runs(stream, c
         for turn in range(3):
             for name in names:
                 start = len(model.prompts)
-                text = f"{name} request {turn} " * (450 if turn == 0 and name == "a" else 1)
+                text = f"{name} request {turn} " * (400 if turn == 0 and name == "a" else 1)
                 result = agent.run(
                     Message("user", [text], message_id=f"u{turn}"),
                     session=sessions[name],
