@@ -312,6 +312,9 @@ def test_arguments_longer_than_a_record_request_shows_are_not_read_as_phrases() 
     assert _argument_phrases({"query": "scale rules"}) == (("scale", "rules"),)
     assert _argument_phrases({"top": 5}) == ()
     assert _argument_phrases({"path": "a.md", "content": "word " * CALL_ARGUMENTS_CHARS}) is None
+    fits = "a" * (CALL_ARGUMENTS_CHARS - 2)
+    assert _argument_phrases({"query": fits}) is None
+    assert _argument_phrases(json.dumps({"query": fits})) is None
     assert _argument_phrases('{"query": "scale') is None
 
 

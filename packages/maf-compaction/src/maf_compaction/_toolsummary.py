@@ -969,10 +969,13 @@ def _argument_phrases(arguments: Any) -> tuple[tuple[str, ...], ...] | None:
     """Return each string among a call's arguments as the tokens a record quotes it in.
 
     Strings only: a count or a flag is a token any record holds. None when the arguments
-    cannot be read, and when their strings run past :data:`CALL_ARGUMENTS_CHARS`: a record
-    request does not show that much of them, and a file's contents are not a phrase a
-    record quotes.
+    cannot be read, and when they run past :data:`CALL_ARGUMENTS_CHARS` as a record request
+    shows them: the request cuts them there, so a record quotes at most a part, and a file's
+    contents are not a phrase a record quotes.
     """
+    shown = arguments if isinstance(arguments, str) else str(arguments or "")
+    if len(shown) > CALL_ARGUMENTS_CHARS:
+        return None
     if isinstance(arguments, str):
         try:
             arguments = json.loads(arguments)
@@ -983,7 +986,6 @@ def _argument_phrases(arguments: Any) -> tuple[tuple[str, ...], ...] | None:
     if not isinstance(arguments, Mapping):
         return None
     strings: list[str] = []
-    room = CALL_ARGUMENTS_CHARS
     pending: list[Any] = [arguments]
     while pending:
         value = pending.pop()
@@ -992,9 +994,6 @@ def _argument_phrases(arguments: Any) -> tuple[tuple[str, ...], ...] | None:
         elif isinstance(value, (list, tuple)):
             pending.extend(cast("Sequence[Any]", value))
         elif isinstance(value, str):
-            room -= len(value)
-            if room < 0:
-                return None
             strings.append(value)
     return tuple(
         sorted({phrase for value in strings if (phrase := tuple(_tokens(value, assignments=True)))})
