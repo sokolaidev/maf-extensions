@@ -177,6 +177,7 @@ from ._summarizer_records import (
     SummarizerRecord,
     passed_over_key,
     pending_tool_group_keys,
+    read_citations,
     tool_group_key,
     tool_transcript,
     unique_tool_groups,
@@ -5226,7 +5227,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 self._unwritten_groups.update(passed.values())
             return 0, 0
 
-        covered = self.tool_results.groups_covered_by(messages, batch, text) if text else []
+        cites, text = read_citations(messages, batch, text, incomplete=incomplete)
+        covered = self.tool_results.groups_covered_by(messages, batch, text, cites) if text else []
         if not covered:
             return refused()
         anchor = covered[-1]
@@ -5246,7 +5248,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if self.tool_results.quotes_group(messages, anchor, text)
             else self.tool_results.shared_quotes(messages, anchor, text)
         )
-        record = SummarizerRecord(str(keys[span(anchor)]), text, tuple(sorted(names)), shared)
+        kept = {str(keys[span(group)]) for group in covered}
+        record = SummarizerRecord(
+            str(keys[span(anchor)]),
+            text,
+            tuple(sorted(names)),
+            shared,
+            tuple(key for key in cites if key in kept),
+        )
         message = record.message()
         annotate_token_counts([message], tokenizer=self.tokenizer, force_retokenize=True)
         saved = included_token_count(members) - included_token_count([message])

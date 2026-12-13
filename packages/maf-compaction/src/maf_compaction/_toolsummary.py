@@ -78,7 +78,6 @@ from ._artifacts import (
     RECORD_ID_PREFIX,
     RECORD_MARKER,
     RECORD_PREAMBLE,
-    SUPERSEDED_ARGUMENTS_KEY,
     WRITTEN_RECORD_KEY,
     WRITTEN_RECORD_PREFIX,
     is_written_record,
@@ -198,6 +197,11 @@ CONSOLIDATE_EXCLUDE_REASON: Final[str] = "tool_summary_consolidated"
 
 #: Metadata on a consolidated record: the tools whose results its sources covered, sorted.
 RECORD_TOOLS_KEY: Final[str] = "maf_compaction_record_tools"
+
+#: Metadata on a record: the :func:`tool_group_key` of each tool group its writer marked,
+#: call by call, as accounted for. Set by this package when it accepts the record, never
+#: read out of a record's text.
+RECORD_CITES_KEY: Final[str] = "maf_compaction_record_cites"
 
 #: Hard ceiling put on the forced call's response, so a runaway record cannot cost more than
 #: intended.
@@ -664,12 +668,12 @@ def record_text(message: Message, *, history: Sequence[Message] | None = None) -
     return _record_text(message, _recall_results(history) if history is not None else None)
 
 
-def _record_texts(message: Message, recall_results: dict[int, str] | None) -> list[str]:
-    """Extract each record ``message`` holds, optionally restricted to matched local results."""
+def _record_text(message: Message, recall_results: dict[int, str] | None) -> str:
+    """Extract record text, optionally restricting it to matched local results."""
     if message.additional_properties.get(EXCLUDED_KEY, False):
-        return []
+        return ""
     if _is_written_record(message):
-        return [message.text] if message.text else []
+        return message.text
     parts: list[str] = []
     for content in message.contents:
         if content.type != "function_result":
@@ -679,12 +683,7 @@ def _record_texts(message: Message, recall_results: dict[int, str] | None) -> li
         result = content.result if isinstance(content.result, str) else str(content.result)
         if RECORD_MARKER in result:
             parts.append(result)
-    return parts
-
-
-def _record_text(message: Message, recall_results: dict[int, str] | None) -> str:
-    """Extract record text, optionally restricting it to matched local results."""
-    return "\n".join(_record_texts(message, recall_results))
+    return "\n".join(parts)
 
 
 def _called_function_names(messages: Sequence[Message], group: dict[str, Any]) -> set[str]:
@@ -955,257 +954,26 @@ def _distinctive_tokens(text: str) -> set[str]:
 
 type _RecordCandidate = tuple[dict[str, Any], set[str], frozenset[str]]
 
-#: How much of a call's arguments a summarizer's record request shows, in characters.
-CALL_ARGUMENTS_CHARS: Final[int] = 400
 
-#: Starts a word of a phrase reading that does not run straight on from the word before:
-#: a bracket, a separator or other punctuation stood between them.
-_BREAK: Final[str] = "\x00"
+def tool_group_key(messages: list[Message], group: dict[str, Any]) -> str | None:
+    """Identify a tool group by its calls, the same in every list that holds the group.
 
-#: Starts a word of a phrase reading that a quotation mark stood directly before.
-_QUOTE: Final[str] = "\x01"
-
-_MARKS: Final[str] = _BREAK + _QUOTE
-
-#: The characters a record opens and closes a quotation with, typographic ones included.
-_QUOTATION_MARKS: Final[str] = "\"'`\u2018\u2019\u201c\u201d"
-
-#: :data:`RECORD_VALUE_SEPARATORS` as a table that leaves a mark where each one stood.
-_BREAK_TABLE: Final[dict[int, str]] = str.maketrans(
-    {
-        **dict.fromkeys(_MARKS, " "),
-        **dict.fromkeys(RECORD_VALUE_SEPARATORS, f" {_BREAK} "),
-        **dict.fromkeys(_QUOTATION_MARKS, f" {_QUOTE} "),
-    }
-)
-
-#: The words of one quoted string, each after the first marked where
-#: punctuation stood before it.
-type _Phrase = tuple[str, ...]
-
-#: One call as a record can cite it: its tool's name and each string among its arguments,
-#: None where those cannot be read as phrases.
-type _CallCitation = tuple[str, tuple[_Phrase, ...] | None]
-
-
-def _phrase_words(text: str) -> list[str]:
-    """Split ``text`` into words that remember where a quotation could have ended.
-
-    The words :func:`_tokens` finds, lowercased, with ``key=value`` kept whole, since
-    ``tenant=alpha`` is not quoted by ``alpha``. A word is marked when punctuation stood
-    between it and the word before, so ``'scale rules', 'examples'`` is not read as the one
-    phrase ``scale rules examples``: with :data:`_QUOTE` when that was a quotation mark
-    directly before the word, with :data:`_BREAK` otherwise.
+    Each call by the id the provider gave that occurrence of it, where it gave one, and by
+    its call id otherwise, with the tool's name: a provider that reuses call ids still tells
+    two occurrences apart by the first. Nothing a pass rewrites in place is read, so a result
+    shortened or an argument replaced since leaves the key as it was. None for a span with no
+    identified call.
     """
-    if "\\" in text:
-        text = _read_coverage_text(text)
-    words: list[str] = []
-    mark = ""
-    for piece in text.translate(_BREAK_TABLE).split():
-        if piece in _MARKS:
-            mark = piece
-            continue
-        word = piece.strip(string.punctuation)
-        if not word:
-            mark = _BREAK
-            continue
-        if piece[0] != word[0]:
-            mark = _BREAK
-        words.append(mark + word.lower())
-        mark = _BREAK if piece[-1] != word[-1] else ""
-    return words
-
-
-def _phrase(words: Sequence[str]) -> _Phrase:
-    """Return ``words`` as a phrase: what stood before its first word is not part of it."""
-    return (words[0].lstrip(_MARKS), *words[1:])
-
-
-def _argument_strings(arguments: Any) -> list[str] | None:
-    """Return each string among a call's arguments, None when they cannot be read."""
-    if isinstance(arguments, str):
-        try:
-            arguments = json.loads(arguments)
-        except ValueError:
-            return None
-    if arguments is None:
-        return []
-    if not isinstance(arguments, Mapping):
-        return None
-    strings: list[str] = []
-    pending: list[Any] = [arguments]
-    while pending:
-        value = pending.pop()
-        if isinstance(value, Mapping):
-            pending.extend(cast("Mapping[Any, Any]", value).values())
-        elif isinstance(value, (list, tuple)):
-            pending.extend(cast("Sequence[Any]", value))
-        elif isinstance(value, str):
-            strings.append(value)
-    return strings
-
-
-def _string_phrase(value: str) -> _Phrase | None:
-    """Return an argument string as the phrase a record quotes it in, None when it has no word.
-
-    The string is already decoded, and the reader decodes escapes: written back as JSON
-    first, a backslash the call sent is still one after the reading.
-    """
-    words = _phrase_words(json.dumps(value, ensure_ascii=False) if "\\" in value else value)
-    return _phrase(words) if words else None
-
-
-def _argument_phrases(arguments: Any) -> tuple[_Phrase, ...] | None:
-    """Return each string among a call's arguments as the phrase a record quotes it in.
-
-    Strings only: a count or a flag is a token any record holds. None when the arguments
-    cannot be read, and when they run past :data:`CALL_ARGUMENTS_CHARS` as a record request
-    shows them: the request cuts them there, so a record quotes at most a part, and a file's
-    contents are not a phrase a record quotes.
-    """
-    shown = arguments if isinstance(arguments, str) else str(arguments or "")
-    if len(shown) > CALL_ARGUMENTS_CHARS:
-        return None
-    strings = _argument_strings(arguments)
-    if strings is None:
-        return None
-    return tuple(sorted({phrase for value in strings if (phrase := _string_phrase(value))}))
-
-
-def _quotations(messages: Iterable[Message]) -> _ToolCalls:
-    """Return every argument a record could quote, whoever made the call.
-
-    Read apart from whether a call can be cited: a call whose arguments run too long to
-    cite still has a query a record quotes, and a tool's name inside it is no mention.
-    """
-    return _ToolCalls(
-        [
-            (
-                "",
-                tuple(
-                    {
-                        phrase
-                        for message in messages
-                        for content in message.contents
-                        if content.type == "function_call"
-                        for value in _argument_strings(content.arguments) or ()
-                        if len(value) <= CALL_ARGUMENTS_CHARS and (phrase := _string_phrase(value))
-                    }
-                ),
-            )
-        ]
-    )
-
-
-def _call_citations(messages: Iterable[Message]) -> tuple[_CallCitation, ...]:
-    """Return how a record would cite each call in ``messages``; no phrases for one it cannot.
-
-    None for the calls of a message whose arguments a pass has shortened: what the call was
-    made with is no longer all there to be quoted.
-    """
-    return tuple(
-        (
-            str(content.name or ""),
-            None
-            if message.additional_properties.get(SUPERSEDED_ARGUMENTS_KEY)
-            else _argument_phrases(content.arguments)
-            if content.name
-            else (),
-        )
-        for message in messages
+    calls = sorted(
+        (str(content.id or content.call_id), str(content.name or ""))
+        for message in messages[group["start_index"] : group["end_index"] + 1]
         for content in message.contents
-        if content.type == "function_call"
+        if content.type == "function_call" and (content.id or content.call_id)
     )
-
-
-class _ToolCalls:
-    """The calls of one tool as a record's accounts can quote them.
-
-    Built once for a reading of the records, so an account costs what it holds: which calls
-    own each phrase, and where each phrase sits inside a longer one, are not worked out again
-    for every account.
-    """
-
-    def __init__(self, calls: Iterable[_CallCitation]) -> None:
-        self.calls = list(calls)
-        self.owners: dict[_Phrase, set[_CallCitation]] = {}
-        for call in self.calls:
-            for phrase in call[1] or ():
-                self.owners.setdefault(phrase, set()).add(call)
-        holding: dict[str, list[_Phrase]] = {}
-        for phrase in self.owners:
-            for word in {word.lstrip(_MARKS) for word in phrase}:
-                holding.setdefault(word, []).append(phrase)
-        #: For each phrase, the longer phrases that hold it and where.
-        self.inside: dict[_Phrase, list[tuple[_Phrase, int]]] = {
-            phrase: [
-                (longer, at)
-                for longer in holding[phrase[0]]
-                if len(longer) > len(phrase)
-                for at in range(len(longer) - len(phrase) + 1)
-                if _phrase(longer[at : at + len(phrase)]) == phrase
-            ]
-            for phrase in self.owners
-        }
-        #: Each call under the phrase of its that fewest calls share: a phrase every call
-        #: carries, a repository's name beside each query, then names no call to look at.
-        self.keyed: dict[_Phrase, list[_CallCitation]] = {}
-        for call in self.calls:
-            if call[1]:
-                rarest = min(call[1], key=lambda phrase: len(self.owners[phrase]))
-                self.keyed.setdefault(rarest, []).append(call)
-        #: The lengths of the phrases that begin with each word.
-        self.sizes: dict[str, set[int]] = {}
-        for phrase in self.owners:
-            self.sizes.setdefault(phrase[0], set()).add(len(phrase))
-
-    def quoted_at(self, words: Sequence[str], place: int, end: int) -> Iterable[_Phrase]:
-        """Yield each phrase of these calls that stands at ``place``, ending by ``end``."""
-        for size in self.sizes.get(words[place].lstrip(_MARKS), ()):
-            if place + size <= end and (phrase := _phrase(words[place : place + size])) in (
-                self.inside
-            ):
-                yield phrase
-
-    def cited(self, words: Sequence[str], begin: int, end: int) -> _CallCitation | None:
-        """Return the one call that ``words[begin:end]``, a record's account, is about.
-
-        A call is quoted when each of its argument phrases stands in the account somewhere
-        the record does not run on into a longer phrase of another call: *"scale rules
-        examples"* quotes the call that asked for it and not the one that asked for *"scale
-        rules"*, whether or not the rest of the longer call's arguments are there. An account
-        is about one call, so None when it quotes two.
-        """
-        # Per phrase found here: for each place it stands, the calls the record runs on into.
-        found: dict[_Phrase, list[set[_CallCitation]]] = {}
-        for place in range(begin, end):
-            for phrase in self.quoted_at(words, place, end):
-                size = len(phrase)
-                into: set[_CallCitation] = set()
-                for longer, at in self.inside[phrase]:
-                    # The words on either side are the longer phrase's, joined as it joins them.
-                    before = (
-                        at > 0
-                        and place > begin
-                        and words[place - 1].lstrip(_MARKS) == longer[at - 1].lstrip(_MARKS)
-                        and words[place] == longer[at]
-                    )
-                    after = (
-                        at + size < len(longer)
-                        and place + size < end
-                        and words[place + size] == longer[at + size]
-                    )
-                    if before or after:
-                        into |= self.owners[longer]
-                found.setdefault(phrase, []).append(into)
-        quoted = [
-            call
-            for call in {keyed for phrase in found for keyed in self.keyed.get(phrase, ())}
-            if all(
-                any(into <= {call} for into in found.get(phrase, ())) for phrase in call[1] or ()
-            )
-        ]
-        return quoted[0] if len(quoted) == 1 else None
+    if not calls:
+        return None
+    text = "\n".join(f"{call_id}\t{name}" for call_id, name in calls)
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 DEFAULT_RESULT_TOKEN_CACHE_BYTES: Final = 64 * 1024 * 1024
@@ -3294,6 +3062,17 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             if tools:
                 for replacement in replacements:
                     replacement.additional_properties[RECORD_TOOLS_KEY] = list(tools)
+            cites = sorted(
+                {
+                    str(key)
+                    for group in groups
+                    for message in messages[group["start_index"] : group["end_index"] + 1]
+                    for key in message.additional_properties.get(RECORD_CITES_KEY, ())
+                }
+            )
+            if cites:
+                for replacement in replacements:
+                    replacement.additional_properties[RECORD_CITES_KEY] = cites
             for group in groups:
                 _exclude_record(messages, group)
         # Insert newest first so the spans still index the unshifted sources.
@@ -3412,7 +3191,11 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         ]
 
     def groups_covered_by(
-        self, messages: list[Message], groups: list[dict[str, Any]], text: str
+        self,
+        messages: list[Message],
+        groups: list[dict[str, Any]],
+        text: str,
+        cites: Iterable[str] = (),
     ) -> list[dict[str, Any]]:
         """Return which of ``groups`` a record reading ``text`` behind them would cover.
 
@@ -3423,10 +3206,15 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             messages: The conversation, left as it was.
             groups: Tool groups from :meth:`unrecorded_groups`, oldest first.
             text: The record's own text.
+            cites: The :func:`tool_group_key` of each group the record's writer marked call
+                by call, as the record would carry them under :data:`RECORD_CITES_KEY`.
         """
         insertion = int(groups[-1]["end_index"]) + 1
         wanted = {(int(group["start_index"]), int(group["end_index"])) for group in groups}
-        messages.insert(insertion, build_record_message(text))
+        record = build_record_message(text)
+        if marked := sorted(set(cites)):
+            record.additional_properties[RECORD_CITES_KEY] = marked
+        messages.insert(insertion, record)
         try:
             anchor = find_record_index(messages)
             if anchor is None:
@@ -3773,115 +3561,32 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
 
         Returns:
             The records' text, its tokens, the tools it names as often as the candidates call
-            them, and the start of each candidate holding no distinctive value whose every call
-            it cites (:meth:`_cited_groups`).
+            them, and the start of each candidate a record carries as marked call by call
+            (:data:`RECORD_CITES_KEY`). A key two candidates share marks neither.
         """
-        texts = [
+        record = "\n".join(
             text
             for message in messages[: anchor + 1]
-            for text in _record_texts(message, recall_results)
-        ]
-        record = "\n".join(texts)
+            if (text := _record_text(message, recall_results))
+        )
         quoted = set(_tokens(record, fold_case=False))
         mentions = Counter(_tokens(record))
         demand = Counter(name for _, names, _ in candidates for name in names)
         named = {name for name, needed in demand.items() if mentions[name.lower()] >= needed}
-        cited = self._cited_groups(messages, anchor, candidates, texts)
-        return record, quoted, named, cited
-
-    @staticmethod
-    def _cited_groups(
-        messages: list[Message],
-        anchor: int,
-        candidates: list[_RecordCandidate],
-        records: list[str],
-    ) -> set[int]:
-        """Return the value-free candidates whose calls the records cite one by one.
-
-        Each record is read as accounts: an account runs from one mention of a tool the
-        conversation calls to the next mention of any, or to the record's end. An account
-        cites the one call of its tool whose string arguments it quotes, token for token
-        (:meth:`_ToolCalls.cited`), so a phrase and a name from two accounts, or from two
-        records, cite nothing between them.
-
-        Every call in the conversation competes for an account, a candidate's or not and
-        on either side of the anchor: an account of a call another strategy holds, or of one
-        a record now stands in front of, is not an account of a candidate whose query it
-        contains. Calls made twice in front of the anchor need an account each; one made
-        again behind it does not take away what a record in front already covers.
-
-        A tool one of whose calls has no phrase to be cited by, its arguments holding no
-        string or not readable as phrases, is left out: an account of that call may quote
-        anything, another call's query included, so none of the tool's calls is cited and
-        its groups stay with the name count.
-        """
-        if all(values for _, _, values in candidates):
-            return set()
-        demand = Counter(call for call in _call_citations(messages[:anchor]) if call[1])
-        behind = _call_citations(messages[anchor:])
-        quotable = {call for call in behind if call[1]} | set(demand)
-        # Every tool the conversation calls opens an account, whether or not a call of it can
-        # be cited: what the record says of that tool is not an account of another.
-        named: dict[str, list[_CallCitation]] = {
-            str(content.name).lower(): []
-            for message in messages
-            for content in message.contents
-            if content.type == "function_call" and content.name
+        cites = {
+            str(key)
+            for message in messages[: anchor + 1]
+            for key in message.additional_properties.get(RECORD_CITES_KEY, ())
         }
-        unread = {
-            name.lower()
-            for name, phrases in (*_call_citations(messages[:anchor]), *behind)
-            if not phrases
-        }
-        for call in quotable:
-            if call[0].lower() not in unread:
-                named[call[0].lower()].append(call)
-        by_tool = {tool: _ToolCalls(calls) for tool, calls in named.items()}
-        quotations = _quotations(messages)
-        accounts: Counter[_CallCitation] = Counter()
-        for record in records:
-            words = _phrase_words(record)
-            # A tool's name inside a quoted argument is part of that argument, not a mention:
-            # a phrase of several words that opens at a quotation mark and ends at
-            # punctuation. A name that is a whole argument by itself could be either, and
-            # stays a mention.
-            quoted: set[int] = set()
-            for place in range(len(words)):
-                if not words[place].startswith(_QUOTE):
-                    continue
-                for phrase in quotations.quoted_at(words, place, len(words)):
-                    after = place + len(phrase)
-                    if len(phrase) > 1 and (after == len(words) or words[after][:1] in _MARKS):
-                        quoted.update(range(place, after))
-            marks = [
-                place
-                for place, word in enumerate(words)
-                if place not in quoted and word.lstrip(_MARKS) in by_tool
-            ]
-            for mark, end in zip(marks, [*marks[1:], len(words)], strict=False):
-                name = words[mark].lstrip(_MARKS)
-                # A name a quotation opens with still ends the account before it, and earns
-                # none of its own when it may be an argument: where the quotation runs on
-                # past it, or where some call was made with that word alone.
-                if words[mark].startswith(_QUOTE) and (
-                    (mark + 1 < len(words) and words[mark + 1][:1] not in _MARKS)
-                    or (name,) in quotations.inside
-                ):
-                    continue
-                tool = by_tool[name]
-                call = tool.cited(words, mark + 1, end)
-                if call is not None:
-                    accounts[call] += 1
         cited: set[int] = set()
-        for group, _, values in candidates:
-            citations = _call_citations(messages[group["start_index"] : group["end_index"] + 1])
-            if (
-                citations
-                and not values
-                and all(call[1] and accounts[call] >= demand[call] for call in citations)
-            ):
-                cited.add(int(group["start_index"]))
-        return cited
+        if cites:
+            keyed = [
+                (tool_group_key(messages, group), int(group["start_index"]))
+                for group, _, _ in candidates
+            ]
+            shared = Counter(key for key, _ in keyed)
+            cited = {start for key, start in keyed if key in cites and shared[key] == 1}
+        return record, quoted, named, cited
 
     def _drop_before(self, messages: list[Message], anchor: int) -> bool:
         """Exclude the tool groups the record demonstrably covers, and only those.
@@ -3932,15 +3637,13 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         rule is a weaker instrument, and a weaker instrument is the right answer where the
         stronger one has nothing to read.
 
-        **A call the record cites is told apart by its arguments.** A record that names a
-        tool and then quotes a call's string arguments, *"lookup_eu for 'scale rules'
-        returned..."*, has said which call that account is of, so a group whose every call is
-        cited that way is covered whatever else calls the same tool: an older group no record
-        covered does not raise the bar for it, and an answer cut off at the output limit
-        covers the calls it reached. This is evidence of which call, not of what the call
-        returned, and no more than the name test claims; :meth:`_cited_groups` holds the rule.
-        A call with no string argument, or with arguments a pass has shortened, has nothing to
-        be cited by and is left to the count below.
+        **A group a record carries as marked needs no count.** A record the summarizer wrote
+        starts each call's account with the number its request gave that call, and the groups
+        so marked travel with the record as metadata (:data:`RECORD_CITES_KEY`). Such a group
+        is covered whatever else calls its tool: an older group no record covered does not
+        raise the bar for it, and an answer cut off at the output limit covers the calls it
+        finished. The mark says which call an account is of, not what the call returned, and
+        claims no more than the name test does. It is never read out of a record's text.
 
         **Repeated calls to the same tool cannot be told apart by name.** Six calls to
         ``lookup_eu`` produce six groups and one name, and a record grouped by tool mentions
@@ -4177,7 +3880,8 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             names: The functions called inside the group.
             values: The distinctive tokens its results contained, case kept.
             named: Function names the record mentions as often as they are called.
-            cited: Whether the record cites each of the group's calls by its arguments.
+            cited: Whether a record carries the group as marked call by call. Read only for
+                a group with no distinctive value, where the value check has nothing to read.
 
         Returns:
             True when the group may be deleted.
@@ -4191,7 +3895,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         # No names either means a span of results whose declaration sits outside it, so there
         # is nothing at all to check the record against. Kept, on the same principle as
         # everything else here.
-        return bool(names) and (cited or names.issubset(named))
+        return cited or (bool(names) and names.issubset(named))
 
     def _excluded(self, messages: list[Message]) -> int:
         """Return how many messages are currently excluded, for tests and diagnostics."""
