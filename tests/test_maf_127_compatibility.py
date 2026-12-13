@@ -4,10 +4,10 @@ import json
 from unittest.mock import AsyncMock
 
 import pytest
-from agent_framework import Content, MCPStreamableHTTPTool, Message
+from agent_framework import AgentSession, Content, MCPStreamableHTTPTool, Message
 from agent_framework._middleware import FunctionMiddlewarePipeline
 from agent_framework._tools import _auto_invoke_function, normalize_function_invocation_configuration
-from agent_framework.security import IntegrityLabel, apply_mcp_security_labels
+from agent_framework.security import ConfidentialityLabel, IntegrityLabel, apply_mcp_security_labels
 from maf_sandbox.maf import sandbox_label_tracking_middleware
 from mcp import types
 
@@ -62,13 +62,25 @@ async def test_mcp_result_restrictions_survive_parser_sandbox_tracking_and_histo
             content=[types.TextContent(type="text", text="restricted result")],
             _meta={"ifc": {"integrity": "untrusted", "confidentiality": "private"}},
         )
+        tracker = sandbox_label_tracking_middleware()
+        agent_session = AgentSession()
         result = await _auto_invoke_function(
             Content.from_function_call(call_id="inspect-1", name=function.name, arguments={}),
             config=normalize_function_invocation_configuration(None),
             tool_map={function.name: function},
-            middleware_pipeline=FunctionMiddlewarePipeline(sandbox_label_tracking_middleware()),
+            invocation_session=agent_session,
+            middleware_pipeline=FunctionMiddlewarePipeline(tracker),
         )
-        assert result.result == "restricted result"
+        reference = json.loads(result.result)
+        assert reference["type"] == "variable_reference"
+        assert "restricted result" not in result.result
+        restored_session = AgentSession.from_dict(json.loads(json.dumps(agent_session.to_dict())))
+        value, stored_label = tracker.get_variable_store(restored_session).retrieve(
+            reference["variable_id"]
+        )
+        assert value == "restricted result"
+        assert stored_label.integrity == IntegrityLabel.UNTRUSTED
+        assert stored_label.confidentiality == ConfidentialityLabel.PRIVATE
         message = Message("tool", [result])
         restored = Message.from_dict(json.loads(json.dumps(message.to_dict())))
         for item in (result, restored.contents[0]):
