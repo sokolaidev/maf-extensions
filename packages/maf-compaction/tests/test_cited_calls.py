@@ -414,3 +414,25 @@ def test_a_tools_name_that_is_also_a_whole_argument_is_still_a_mention() -> None
     text = "search_a returned an overview. status returned 'scale rules'."
 
     assert _covered(messages, text, slice(0, 2)) == []
+
+
+def test_a_name_quoted_in_an_argument_too_long_to_cite_is_not_a_mention() -> None:
+    messages = _history(
+        _search(0, "scale rules", tool="search_a"),
+        _search(1, "storage mounts", tool="search_a"),
+        _search(2, "search_a scale rules", tool="status", content="x " * CALL_ARGUMENTS_CHARS),
+    )
+    text = "status for 'search_a scale rules' returned an overview."
+
+    assert _covered(messages, text, slice(0, 2)) == []
+
+
+def test_a_mention_and_the_word_after_it_are_not_a_quoted_argument() -> None:
+    messages = _history(
+        _search(0, "scale rules", tool="search_a"),
+        _search(1, "storage mounts", tool="search_a"),
+        _search(2, "status returned", tool="status"),
+    )
+    text = "search_a returned an overview. status returned 'scale rules'."
+
+    assert _covered(messages, text, slice(0, 2)) == []

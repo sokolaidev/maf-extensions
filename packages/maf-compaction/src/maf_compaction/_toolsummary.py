@@ -959,15 +959,27 @@ type _RecordCandidate = tuple[dict[str, Any], set[str], frozenset[str]]
 CALL_ARGUMENTS_CHARS: Final[int] = 400
 
 #: Starts a word of a phrase reading that does not run straight on from the word before:
-#: a quote, a bracket, a separator or other punctuation stood between them.
+#: a bracket, a separator or other punctuation stood between them.
 _BREAK: Final[str] = "\x00"
 
-#: :data:`RECORD_VALUE_SEPARATORS` as a table that leaves a break where each one stood.
+#: Starts a word of a phrase reading that a quotation mark stood directly before.
+_QUOTE: Final[str] = "\x01"
+
+_MARKS: Final[str] = _BREAK + _QUOTE
+
+#: The characters a record opens and closes a quotation with.
+_QUOTATION_MARKS: Final[str] = "\"'`"
+
+#: :data:`RECORD_VALUE_SEPARATORS` as a table that leaves a mark where each one stood.
 _BREAK_TABLE: Final[dict[int, str]] = str.maketrans(
-    dict.fromkeys(RECORD_VALUE_SEPARATORS, f" {_BREAK} ")
+    {
+        **dict.fromkeys(_MARKS, " "),
+        **dict.fromkeys(RECORD_VALUE_SEPARATORS, f" {_BREAK} "),
+        **dict.fromkeys(_QUOTATION_MARKS, f" {_QUOTE} "),
+    }
 )
 
-#: The words of one quoted string, each after the first marked with :data:`_BREAK` where
+#: The words of one quoted string, each after the first marked where
 #: punctuation stood before it.
 type _Phrase = tuple[str, ...]
 
@@ -980,27 +992,67 @@ def _phrase_words(text: str) -> list[str]:
     """Split ``text`` into words that remember where a quotation could have ended.
 
     The words :func:`_tokens` finds, lowercased, with ``key=value`` kept whole, since
-    ``tenant=alpha`` is not quoted by ``alpha``. A word is marked with :data:`_BREAK` when
-    punctuation stood between it and the word before, so ``'scale rules', 'examples'`` is not
-    read as the one phrase ``scale rules examples``.
+    ``tenant=alpha`` is not quoted by ``alpha``. A word is marked when punctuation stood
+    between it and the word before, so ``'scale rules', 'examples'`` is not read as the one
+    phrase ``scale rules examples``: with :data:`_QUOTE` when that was a quotation mark
+    directly before the word, with :data:`_BREAK` otherwise.
     """
     if "\\" in text:
         text = _read_coverage_text(text)
     words: list[str] = []
-    broken = False
-    for piece in text.replace(_BREAK, " ").translate(_BREAK_TABLE).split():
-        word = piece.strip(string.punctuation)
-        if not word or piece == _BREAK:
-            broken = True
+    mark = ""
+    for piece in text.translate(_BREAK_TABLE).split():
+        if piece in _MARKS:
+            mark = piece
             continue
-        words.append((_BREAK if broken or piece[0] != word[0] else "") + word.lower())
-        broken = piece[-1] != word[-1]
+        word = piece.strip(string.punctuation)
+        if not word:
+            mark = _BREAK
+            continue
+        if piece[0] != word[0]:
+            mark = _BREAK
+        words.append(mark + word.lower())
+        mark = _BREAK if piece[-1] != word[-1] else ""
     return words
 
 
 def _phrase(words: Sequence[str]) -> _Phrase:
     """Return ``words`` as a phrase: what stood before its first word is not part of it."""
-    return (words[0].removeprefix(_BREAK), *words[1:])
+    return (words[0].lstrip(_MARKS), *words[1:])
+
+
+def _argument_strings(arguments: Any) -> list[str] | None:
+    """Return each string among a call's arguments, None when they cannot be read."""
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            return None
+    if arguments is None:
+        return []
+    if not isinstance(arguments, Mapping):
+        return None
+    strings: list[str] = []
+    pending: list[Any] = [arguments]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, Mapping):
+            pending.extend(cast("Mapping[Any, Any]", value).values())
+        elif isinstance(value, (list, tuple)):
+            pending.extend(cast("Sequence[Any]", value))
+        elif isinstance(value, str):
+            strings.append(value)
+    return strings
+
+
+def _string_phrase(value: str) -> _Phrase | None:
+    """Return an argument string as the phrase a record quotes it in, None when it has no word.
+
+    The string is already decoded, and the reader decodes escapes: written back as JSON
+    first, a backslash the call sent is still one after the reading.
+    """
+    words = _phrase_words(json.dumps(value, ensure_ascii=False) if "\\" in value else value)
+    return _phrase(words) if words else None
 
 
 def _argument_phrases(arguments: Any) -> tuple[_Phrase, ...] | None:
@@ -1014,30 +1066,37 @@ def _argument_phrases(arguments: Any) -> tuple[_Phrase, ...] | None:
     shown = arguments if isinstance(arguments, str) else str(arguments or "")
     if len(shown) > CALL_ARGUMENTS_CHARS:
         return None
-    if isinstance(arguments, str):
-        try:
-            arguments = json.loads(arguments)
-        except ValueError:
-            return None
-    if arguments is None:
-        return ()
-    if not isinstance(arguments, Mapping):
+    strings = _argument_strings(arguments)
+    if strings is None:
         return None
-    phrases: set[_Phrase] = set()
-    pending: list[Any] = [arguments]
-    while pending:
-        value = pending.pop()
-        if isinstance(value, Mapping):
-            pending.extend(cast("Mapping[Any, Any]", value).values())
-        elif isinstance(value, (list, tuple)):
-            pending.extend(cast("Sequence[Any]", value))
-        elif isinstance(value, str):
-            # The string is already decoded, and the reader decodes escapes: written back as
-            # JSON first, a backslash the call sent is still one after the reading.
-            written = json.dumps(value, ensure_ascii=False) if "\\" in value else value
-            if words := _phrase_words(written):
-                phrases.add(_phrase(words))
-    return tuple(sorted(phrases))
+    return tuple(sorted({phrase for value in strings if (phrase := _string_phrase(value))}))
+
+
+def _quotations(messages: Iterable[Message]) -> _ToolCalls:
+    """Return every argument of several words a record could quote, whoever made the call.
+
+    Read apart from whether a call can be cited: a call whose arguments run too long to
+    cite still has a query a record quotes, and a tool's name inside it is no mention.
+    """
+    return _ToolCalls(
+        [
+            (
+                "",
+                tuple(
+                    {
+                        phrase
+                        for message in messages
+                        for content in message.contents
+                        if content.type == "function_call"
+                        for value in _argument_strings(content.arguments) or ()
+                        if len(value) <= CALL_ARGUMENTS_CHARS
+                        and (phrase := _string_phrase(value))
+                        and len(phrase) > 1
+                    }
+                ),
+            )
+        ]
+    )
 
 
 def _call_citations(messages: Iterable[Message]) -> tuple[_CallCitation, ...]:
@@ -1077,7 +1136,7 @@ class _ToolCalls:
                 self.owners.setdefault(phrase, set()).add(call)
         holding: dict[str, list[_Phrase]] = {}
         for phrase in self.owners:
-            for word in {word.removeprefix(_BREAK) for word in phrase}:
+            for word in {word.lstrip(_MARKS) for word in phrase}:
                 holding.setdefault(word, []).append(phrase)
         #: For each phrase, the longer phrases that hold it and where.
         self.inside: dict[_Phrase, list[tuple[_Phrase, int]]] = {
@@ -1104,7 +1163,7 @@ class _ToolCalls:
 
     def quoted_at(self, words: Sequence[str], place: int, end: int) -> Iterable[_Phrase]:
         """Yield each phrase of these calls that stands at ``place``, ending by ``end``."""
-        for size in self.sizes.get(words[place].removeprefix(_BREAK), ()):
+        for size in self.sizes.get(words[place].lstrip(_MARKS), ()):
             if place + size <= end and (phrase := _phrase(words[place : place + size])) in (
                 self.inside
             ):
@@ -1130,9 +1189,8 @@ class _ToolCalls:
                     before = (
                         at > 0
                         and place > begin
-                        and words[place - 1].removeprefix(_BREAK)
-                        == longer[at - 1].removeprefix(_BREAK)
-                        and words[place].startswith(_BREAK) == longer[at].startswith(_BREAK)
+                        and words[place - 1].lstrip(_MARKS) == longer[at - 1].lstrip(_MARKS)
+                        and words[place] == longer[at]
                     )
                     after = (
                         at + size < len(longer)
@@ -3781,30 +3839,29 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             if call[0].lower() not in unread:
                 named[call[0].lower()].append(call)
         by_tool = {tool: _ToolCalls(calls) for tool, calls in named.items()}
+        quotations = _quotations(messages)
         accounts: Counter[_CallCitation] = Counter()
         for record in records:
             words = _phrase_words(record)
             # A tool's name inside a quoted argument is part of that argument, not a mention:
-            # a phrase of several words with punctuation on both sides. A name that is a
-            # whole argument by itself could be either, and stays a mention.
+            # a phrase of several words that opens at a quotation mark and ends at
+            # punctuation. A name that is a whole argument by itself could be either, and
+            # stays a mention.
             quoted: set[int] = set()
             for place in range(len(words)):
-                if place and not words[place].startswith(_BREAK):
+                if not words[place].startswith(_QUOTE):
                     continue
-                for calls in by_tool.values():
-                    for phrase in calls.quoted_at(words, place, len(words)):
-                        after = place + len(phrase)
-                        if len(phrase) > 1 and (
-                            after == len(words) or words[after].startswith(_BREAK)
-                        ):
-                            quoted.update(range(place, after))
+                for phrase in quotations.quoted_at(words, place, len(words)):
+                    after = place + len(phrase)
+                    if after == len(words) or words[after][:1] in _MARKS:
+                        quoted.update(range(place, after))
             marks = [
                 place
                 for place, word in enumerate(words)
-                if place not in quoted and word.removeprefix(_BREAK) in by_tool
+                if place not in quoted and word.lstrip(_MARKS) in by_tool
             ]
             for mark, end in zip(marks, [*marks[1:], len(words)], strict=False):
-                tool = by_tool[words[mark].removeprefix(_BREAK)]
+                tool = by_tool[words[mark].lstrip(_MARKS)]
                 call = tool.cited(words, mark + 1, end)
                 if call is not None:
                     accounts[call] += 1
