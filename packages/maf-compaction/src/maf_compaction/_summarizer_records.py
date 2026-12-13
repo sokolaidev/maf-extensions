@@ -134,6 +134,26 @@ def passed_over_key(messages: list[Message], group: dict[str, Any]) -> str | Non
     ).hexdigest()
 
 
+def marked_occurrence_key(messages: list[Message], group: dict[str, Any]) -> str | None:
+    """Identify the occurrence of a tool group a mark was made for.
+
+    Its :func:`passed_over_key`, and each call in the order made with its call id, its own id
+    and its tool: together they say which tool returned which result. The same results behind
+    calls that have traded call ids are another occurrence, which a mark was not made for.
+    None where the group has no key.
+    """
+    passed = passed_over_key(messages, group)
+    if passed is None:
+        return None
+    calls = [
+        [str(content.call_id), str(content.id or ""), str(content.name or "")]
+        for message in messages[group["start_index"] : group["end_index"] + 1]
+        for content in message.contents
+        if content.type == "function_call"
+    ]
+    return hashlib.sha256(json.dumps([passed, calls]).encode()).hexdigest()
+
+
 def unique_tool_groups(messages: list[Message]) -> dict[str, dict[str, Any]]:
     """Return each tool group whose :func:`tool_group_key` no other group shares, by that key.
 
@@ -338,8 +358,8 @@ class SummarizerRecord:
         tools: The tools whose results it covers, as a merged record carries them.
         shared: The anchor's values other records quoted for it when this one was accepted.
         cites: Each group it covers that its answer marked call by call: the group's
-            :func:`tool_group_key`, and its :func:`passed_over_key` when the record was
-            accepted, which tells that occurrence from a later call reusing its ids.
+            :func:`tool_group_key`, and its :func:`marked_occurrence_key` when the record
+            was accepted, which tells that occurrence from a later call reusing its ids.
         record_id: The id of the message it is inserted as.
         lineage: That message's lineage, which no other record's anchor gives.
     """
@@ -367,7 +387,7 @@ class SummarizerRecord:
             key
             for key, occurrence in self.cites
             if (group := groups.get(key)) is not None
-            and passed_over_key(messages, group) == occurrence
+            and marked_occurrence_key(messages, group) == occurrence
         ]
 
     def message(self, cites: Iterable[str] | None = None) -> Message:

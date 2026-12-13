@@ -29,6 +29,7 @@ from maf_compaction._record_replay import RECORD_ANCHOR_EXCLUDE_REASON
 from maf_compaction._summarizer_records import (
     DEFAULT_SUMMARIZER_RECORD_PROMPT,
     SummarizerRecord,
+    marked_occurrence_key,
     passed_over_key,
     read_citations,
     tool_transcript,
@@ -365,7 +366,7 @@ def test_results_answering_the_other_call_of_a_shared_call_id_are_another_occurr
     span = next(group for group in group_messages(made) if group["kind"] == "tool_call")
     key = str(tool_group_key(made, span))
     record = SummarizerRecord(
-        anchor=key, text="Both searches.", cites=((key, str(passed_over_key(made, span))),)
+        anchor=key, text="Both searches.", cites=((key, str(marked_occurrence_key(made, span))),)
     )
 
     assert tool_group_key(swapped, span) == key
@@ -386,12 +387,39 @@ def test_results_with_no_id_answer_another_occurrence_once_their_calls_change_pl
     span = next(group for group in group_messages(made) if group["kind"] == "tool_call")
     key = str(tool_group_key(made, span))
     record = SummarizerRecord(
-        anchor=key, text="Both searches.", cites=((key, str(passed_over_key(made, span))),)
+        anchor=key, text="Both searches.", cites=((key, str(marked_occurrence_key(made, span))),)
     )
 
     assert tool_group_key(moved, span) == key
     assert record.marks_on(made) == [key]
     assert record.marks_on(moved) == []
+
+
+def test_results_behind_calls_that_traded_call_ids_are_another_occurrence() -> None:
+    def call(own: str, call_id: str, tool: str) -> dict[str, str]:
+        return {"type": "function_call", "id": own, "call_id": call_id, "name": tool}
+
+    def group(first: str, second: str) -> list[Message]:
+        asked = [call("x", first, "search_alpha"), call("y", second, "search_beta")]
+        results = [
+            {"type": "function_result", "call_id": "a", "result": _PROSE},
+            {"type": "function_result", "call_id": "b", "result": _PROSE * 2},
+        ]
+        return _history(
+            [Message(role="assistant", contents=asked), Message(role="tool", contents=results)]
+        )
+
+    made, traded = group("a", "b"), group("b", "a")
+    span = next(group for group in group_messages(made) if group["kind"] == "tool_call")
+    key = str(tool_group_key(made, span))
+    record = SummarizerRecord(
+        anchor=key, text="Both searches.", cites=((key, str(marked_occurrence_key(made, span))),)
+    )
+
+    assert tool_group_key(traded, span) == key
+    assert passed_over_key(traded, span) == passed_over_key(made, span)
+    assert record.marks_on(made) == [key]
+    assert record.marks_on(traded) == []
 
 
 def test_a_lone_calls_occurrence_does_not_read_its_results_id() -> None:

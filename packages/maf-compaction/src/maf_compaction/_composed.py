@@ -175,6 +175,7 @@ from ._summarizer_records import (
     WRITTEN_RECORDS_STATE,
     PreparedWrite,
     SummarizerRecord,
+    marked_occurrence_key,
     passed_over_key,
     pending_tool_group_keys,
     read_citations,
@@ -5221,6 +5222,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
 
         # Taken before the record goes in: a group is passed over as the occurrence it is now.
         passed = {span(group): str(passed_over_key(messages, group)) for group in batch}
+        marked = {span(group): str(marked_occurrence_key(messages, group)) for group in batch}
 
         def refused() -> tuple[int, int]:
             if remember_refusal:
@@ -5254,7 +5256,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             tuple(sorted(names)),
             shared,
             tuple(
-                (key, passed[span(group)])
+                (key, marked[span(group)])
                 for group in covered
                 if (key := str(keys[span(group)])) in cites
             ),
