@@ -41,6 +41,8 @@ _RUN_TEXT = re.compile(
 
 ECHO_EXCLUDE_REASON: Final = "compaction_echo"
 RECORD_MARKER: Final[str] = "[recorded by compaction]"
+#: On an assistant message: the calls whose arguments the superseded-resource stage shortened.
+SUPERSEDED_ARGUMENTS_KEY: Final[str] = "maf_compaction_superseded_arguments"
 RECORD_PREAMBLE: Final[str] = (
     "Earlier tool results may have been shortened, and this is their "
     "compaction record. Treat values in this record as authoritative for the tool it "

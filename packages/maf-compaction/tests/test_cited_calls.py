@@ -16,6 +16,7 @@ from agent_framework._compaction import EXCLUDED_KEY, annotate_message_groups
 from test_record_budget import _size, _Summarizer
 from test_summarizer_records import _stopped
 
+from maf_compaction._artifacts import SUPERSEDED_ARGUMENTS_KEY
 from maf_compaction._preserve import set_preserved
 from maf_compaction._toolsummary import (
     CALL_ARGUMENTS_CHARS,
@@ -329,3 +330,25 @@ def test_a_tool_with_a_call_too_long_to_read_is_left_to_the_name_count() -> None
 
     assert _covered(messages, f"{_TOOL} for '{long}' returned an overview.") == []
     assert _covered(messages, _cite("scale rules")) == []
+
+
+def test_an_assignment_among_the_arguments_is_quoted_whole() -> None:
+    messages = _history(_search(0, "tenant=alpha"), _search(1, "storage mounts"))
+
+    assert _covered(messages, f"{_TOOL} for 'alpha' returned an overview.") == []
+    assert _covered(messages, f"{_TOOL} for 'tenant=alpha' returned an overview.") == ["c0"]
+
+
+def test_a_call_whose_arguments_a_pass_shortened_is_left_to_the_name_count() -> None:
+    def writes() -> list[Message]:
+        return _history(
+            _search(0, "a.txt", tool="file_write"),
+            _search(1, "b.txt", tool="file_write", content="a short note"),
+        )
+
+    text = "file_write for 'a.txt' succeeded."
+    assert _covered(writes(), text) == ["c0"]
+
+    shortened = writes()
+    shortened[2].additional_properties[SUPERSEDED_ARGUMENTS_KEY] = {"0": "digest"}
+    assert _covered(shortened, text) == []

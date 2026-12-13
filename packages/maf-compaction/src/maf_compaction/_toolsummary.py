@@ -78,6 +78,7 @@ from ._artifacts import (
     RECORD_ID_PREFIX,
     RECORD_MARKER,
     RECORD_PREAMBLE,
+    SUPERSEDED_ARGUMENTS_KEY,
     WRITTEN_RECORD_KEY,
     WRITTEN_RECORD_PREFIX,
     is_written_record,
@@ -850,7 +851,7 @@ def _read_coverage_text(text: str) -> str:
     return "".join(parts)
 
 
-def _tokens(text: str, *, fold_case: bool = True) -> list[str]:
+def _tokens(text: str, *, fold_case: bool = True, assignments: bool = False) -> list[str]:
     """Split ``text`` into the words a record and a tool result can be compared through.
 
     Split on whitespace and :data:`RECORD_VALUE_SEPARATORS`, stripping punctuation from both
@@ -895,6 +896,8 @@ def _tokens(text: str, *, fold_case: bool = True) -> list[str]:
 
     Keyword Args:
         fold_case: Lowercase each token.
+        assignments: Keep ``key=value`` whole. For reading a call's arguments as the phrases
+            a record quotes them in, where ``tenant=alpha`` is not quoted by ``alpha``.
 
     Returns:
         The tokens, in order, duplicates included.
@@ -905,7 +908,7 @@ def _tokens(text: str, *, fold_case: bool = True) -> list[str]:
     for piece in text.translate(_SEPARATOR_TABLE).split():
         token = piece.strip(string.punctuation)
         _, equals, value = token.rpartition("=")
-        if equals:
+        if equals and not assignments:
             token = value
         if token:
             found.append(token.lower() if fold_case else token)
@@ -993,13 +996,26 @@ def _argument_phrases(arguments: Any) -> tuple[tuple[str, ...], ...] | None:
             if room < 0:
                 return None
             strings.append(value)
-    return tuple(sorted({phrase for value in strings if (phrase := tuple(_tokens(value)))}))
+    return tuple(
+        sorted({phrase for value in strings if (phrase := tuple(_tokens(value, assignments=True)))})
+    )
 
 
 def _call_citations(messages: Iterable[Message]) -> tuple[_CallCitation, ...]:
-    """Return how a record would cite each call in ``messages``; no phrases for one it cannot."""
+    """Return how a record would cite each call in ``messages``; no phrases for one it cannot.
+
+    None for the calls of a message whose arguments a pass has shortened: what the call was
+    made with is no longer all there to be quoted.
+    """
     return tuple(
-        (str(content.name or ""), _argument_phrases(content.arguments) if content.name else ())
+        (
+            str(content.name or ""),
+            None
+            if message.additional_properties.get(SUPERSEDED_ARGUMENTS_KEY)
+            else _argument_phrases(content.arguments)
+            if content.name
+            else (),
+        )
         for message in messages
         for content in message.contents
         if content.type == "function_call"
@@ -3644,11 +3660,10 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         ]
         record = "\n".join(texts)
         quoted = set(_tokens(record, fold_case=False))
-        records = [_tokens(text) for text in texts]
-        mentions = Counter(token for tokens in records for token in tokens)
+        mentions = Counter(_tokens(record))
         demand = Counter(name for _, names, _ in candidates for name in names)
         named = {name for name, needed in demand.items() if mentions[name.lower()] >= needed}
-        cited = self._cited_groups(messages, anchor, candidates, records)
+        cited = self._cited_groups(messages, anchor, candidates, texts)
         return record, quoted, named, cited
 
     @staticmethod
@@ -3656,7 +3671,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         messages: list[Message],
         anchor: int,
         candidates: list[_RecordCandidate],
-        records: list[list[str]],
+        records: list[str],
     ) -> set[int]:
         """Return the value-free candidates whose calls the records cite one by one.
 
@@ -3698,7 +3713,8 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             if call[0].lower() not in unread:
                 by_tool[call[0].lower()].append(call)
         accounts: Counter[_CallCitation] = Counter()
-        for tokens in records:
+        for record in records:
+            tokens = _tokens(record, assignments=True)
             starts: dict[str, list[int]] = {}
             for position, token in enumerate(tokens):
                 starts.setdefault(token, []).append(position)

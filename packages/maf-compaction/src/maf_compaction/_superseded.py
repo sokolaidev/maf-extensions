@@ -48,8 +48,8 @@ from typing import Any, Final, cast
 from agent_framework import Content, FileAccessProvider, Message
 from agent_framework._compaction import EXCLUDED_KEY
 
+from ._artifacts import SUPERSEDED_ARGUMENTS_KEY
 from ._carryover import (
-    SUPERSEDED_ARGUMENTS_KEY,
     SUPERSEDED_RESULTS_KEY,
     _drop_token_count,  # pyright: ignore[reportPrivateUsage]
 )

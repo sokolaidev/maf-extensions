@@ -22,9 +22,13 @@ from agent_framework._compaction import (
 )
 
 from ._anchored import EXCLUDE_REASON
-from ._artifacts import ECHO_EXCLUDE_REASON, is_compaction_echo, is_generated_message
-from ._carryover import (
+from ._artifacts import (
+    ECHO_EXCLUDE_REASON,
     SUPERSEDED_ARGUMENTS_KEY,
+    is_compaction_echo,
+    is_generated_message,
+)
+from ._carryover import (
     SUPERSEDED_RESULTS_KEY,
     CarriedView,
     Handed,
