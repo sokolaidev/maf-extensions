@@ -8201,3 +8201,348 @@ Private logs, tokens, sessions and assistant responses are not published.
 ### Review correction to independent evidence collection
 
 Review of [#3391](https://github.com/sokolaidev/maf-extensions/pull/3391) identified two diagnostic defects: event-collection errors could suppress the hash of an existing tool-evidence file, and a destroy-only lifecycle could publish a zero execution count even though qualification failed. Hashes are now collected independently, and an execution count requires paired creation/removal identities, strictly ordered lifecycle timestamps and all observed container events inside those lifecycles. Start-only and orphan events, invalid readiness observations and incomplete histories leave the count unknown. A complete empty event file can still report zero. The retained historical control's empty event file and valid readiness record satisfy that distinction; these corrections do not add a live recovery run or change its non-qualifying status.
+
+
+### Published smoke compiler-incomplete failure on 12 December 2026
+
+[Docker live attempt 1](https://github.com/sokolaidev/maf-extensions/actions/runs/49030515308/attempts/1), source `ae795f557f314092990783eb33f8acb28abd7e99`, failed the published deterministic smoke profile during its first validation turn with `compiler-incomplete`. The checker had already accepted the projected tool identity, source/configuration/image hashes and confirmed compiler cleanup before rejecting completion. No accepted turn was recorded. Final inventory was empty, the owner lock was released and process cleanup reported no errors. The model-recovery profiles were not selected. [#3396](https://github.com/sokolaidev/maf-extensions/issues/3396) tracks this failure; it is separate from the unqualified retry-policy work in #3371.
+
+The retained artifact contains no compiler status or categorized diagnostic text, so it cannot distinguish an execution failure, timeout, malformed SARIF or another incomplete result. The failed collector also exited before the smoke workflow appended its existing Markdown to the step summary. The artifact survived; private tool/worker logs were not retained. The reporting correction prints that bounded Markdown before returning the original collector status and records at most 32 allowlisted compiler observations from the tool-evidence file. These observations contain completion/status categories and fixed text-match signals, never raw compiler text, and do not establish or relax qualification.
+
+A [fresh-runner reproduction](https://github.com/sokolaidev/maf-extensions/actions/runs/49036822851/job/150833549934) checked out the exact failing source and passed both turns with one compiler result each: invalid source, then valid repair, with complete cleanup. Published wheel, installed module hashes, harness hashes and all recorded Python dependency versions matched the failed attempt, including `sse-starlette 3.7.2`. The temporary workflow only exposed bounded post-run observations; it changed no sample source, dependency pins, deadlines or retry behavior. This establishes that the failure was not reproduced in that attempt; it does not identify its original cause or qualify worker-restart recovery.
+
+<details>
+<summary>Original failed smoke evidence</summary>
+
+# OpenClaw native Linux Docker sample
+
+Requested profile: smoke; actual Gateway, installed worker and Bicep compiler.
+
+Private logs, tokens, sessions and assistant responses are not published.
+
+```json
+{
+  "BICEP_IMAGE": "ghcr.io/sokolaidev/maf-extensions/bicep-avm@sha256:b3f14b266052def3f7b5a7b6ca4fb38f06acdff0e99e7df2437dd4f0c6b0b82e",
+  "GITHUB_RUN_ATTEMPT": "1",
+  "GITHUB_RUN_ID": "49030515308",
+  "GITHUB_SHA": "ae795f557f314092990783eb33f8acb28abd7e99",
+  "ImageOS": "ubuntu24",
+  "ImageVersion": "20261129.29.1",
+  "RUNNER_ARCH": "X64",
+  "RUNNER_OS": "Linux",
+  "actual_model": false,
+  "artifact": {
+    "modules": {
+      "__init__.py": "6cd4609954365facc1edf656bfffc2366bf5da541f1fc699b88122dd007f2430",
+      "server.py": "c69866ad7b3d35d7dc4fd1373493ccd404a1153101af45f72d7a6dcc1a31a89b",
+      "workload_http.py": "6d0047e30349d80ef076f34eef7172bf0f0e8ad07a00e6fae4f7aab8a6d57f07",
+      "workload_service.py": "f9cd38791fac1ed5254aac7bbb170a4a395d289712dd8468ac8a70c538b8ca91"
+    },
+    "versions": {
+      "PyJWT": "2.15.1",
+      "PyYAML": "6.0.4",
+      "agent-framework-core": "1.24.0",
+      "annotated-types": "0.8.0",
+      "anyio": "4.16.0",
+      "attrs": "26.1.0",
+      "cffi": "2.1.1",
+      "click": "8.5.1",
+      "cryptography": "51.0.1",
+      "h11": "0.16.0",
+      "httpcore2": "2.18.1",
+      "httpx2": "2.18.1",
+      "idna": "3.22",
+      "jsonschema": "4.26.0",
+      "jsonschema-specifications": "2025.9.1",
+      "maf-sandbox": "0.53.1",
+      "maf-sandbox-bicep": "0.25.1",
+      "maf-sandbox-docker": "0.30.6",
+      "maf-sandbox-mcp": "0.3.1",
+      "mcp": "2.2.0",
+      "mcp-types": "2.2.0",
+      "msgspec": "0.22.0",
+      "opentelemetry-api": "1.46.1",
+      "pycparser": "3.12",
+      "pydantic": "2.14.4",
+      "pydantic_core": "2.50.5",
+      "python-dotenv": "1.2.4",
+      "python-multipart": "0.0.34",
+      "referencing": "0.37.0",
+      "regex": "2026.12.10",
+      "rpds-py": "2026.9.1",
+      "sse-starlette": "3.7.2",
+      "starlette": "1.7.0",
+      "truststore": "0.10.5",
+      "typing-inspection": "0.4.5",
+      "typing_extensions": "4.16.0",
+      "uvicorn": "0.54.0"
+    },
+    "wheel_sha256": "36d1af36ef6ed6fc174eeedc34a2c5f9a5e6a670134e0f6682d9c35955b079b1"
+  },
+  "cleanup_error_count": 0,
+  "docker": {
+    "ApiVersion": "1.48",
+    "Arch": "amd64",
+    "BuildTime": "2025-03-25T15:07:16.000000000+00:00",
+    "Components": [
+      {
+        "Details": {
+          "ApiVersion": "1.48",
+          "Arch": "amd64",
+          "BuildTime": "Tue Mar 25 15:07:16 2025",
+          "Experimental": "false",
+          "GitCommit": "6430e49",
+          "GoVersion": "go1.23.7",
+          "KernelVersion": "7.0.0-1020-azure",
+          "MinAPIVersion": "1.24",
+          "Os": "linux"
+        },
+        "Name": "Engine",
+        "Version": "28.0.4"
+      },
+      {
+        "Details": {
+          "GitCommit": "b7a25261e029d68978bbf290df0a62fc819b3c51"
+        },
+        "Name": "containerd",
+        "Version": "v2.4.2"
+      },
+      {
+        "Details": {
+          "GitCommit": "v1.5.3-0-g46365c62"
+        },
+        "Name": "runc",
+        "Version": "1.5.3"
+      },
+      {
+        "Details": {
+          "GitCommit": "de40ad0"
+        },
+        "Name": "docker-init",
+        "Version": "0.19.0"
+      }
+    ],
+    "GitCommit": "6430e49",
+    "GoVersion": "go1.23.7",
+    "KernelVersion": "7.0.0-1020-azure",
+    "MinAPIVersion": "1.24",
+    "Os": "linux",
+    "Platform": {
+      "Name": "Docker Engine - Community"
+    },
+    "Version": "28.0.4"
+  },
+  "error_code": "compiler-incomplete",
+  "error_type": "RuntimeError",
+  "harness_sha256": {
+    "_evidence.py": "4b80c1553d2db7390bac13a2341f1bf193fa7dac7517035d3843e55cb9429a26",
+    "_provider.py": "461db3f8d92719d943128cbaa202163d0930122971a6cf07c9db33474b9e247d",
+    "_windows_job.py": "92253337af3796e41b45e53a4b7221de973e6e6365b7bdef505f746487a30c3e",
+    "_worker_restart.py": "75b3b75668b7c5bc97e993f4de6722a7ddd38c8d5b6b8d6608e65ab3967d2193",
+    "agent.py": "6bb10801c324565ee3c3bcb527fb5941481c75d82e2c4e8020612d5eeaa1cb65"
+  },
+  "image": "sha256:fb02b2f79c7428f7595f1fa664cc4f240ed54c349e059d8e4a0dccb0e435fab3",
+  "independent_owned_container_count": 0,
+  "launcher_sha256": "423ad7e07f012ccd38359104e1c6cf4acfeb01e3023d4b052f4c4c8c1d5b91ca",
+  "mode": "smoke",
+  "node": "v26.8.1",
+  "openclaw": "2026.11.10",
+  "owned_empty": true,
+  "owner_lock_released": true,
+  "passed": false,
+  "phase": "invalid-turn",
+  "platform": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.39",
+  "processes_stopped": true,
+  "profile": "published-smoke-v1",
+  "qualified": false,
+  "report_sha256": "3d8a53c6cdfafa1c050d0162ded53627e7d991b628f16c3b03c7cedf9a84da6a",
+  "sample_sha256": "6bb10801c324565ee3c3bcb527fb5941481c75d82e2c4e8020612d5eeaa1cb65",
+  "setup_error_codes": [],
+  "tool_evidence_sha256": "941d03c75e3a305b92a2d3cfc91bde25c9166bdc0a4433b6cf242f7bc8ffe9b5",
+  "turns": [],
+  "uv": "uv 0.12.5 (x86_64-unknown-linux-gnu)",
+  "worker_python": "Python 3.13.15"
+}
+```
+
+</details>
+
+<details>
+<summary>Unchanged-source reproduction evidence</summary>
+
+The report's `GITHUB_SHA` identifies the temporary workflow controller. Its checkout was explicitly pinned to `ae795f557f314092990783eb33f8acb28abd7e99`; the retained harness and installed-module hashes match the original failed run.
+
+# OpenClaw native Linux Docker sample
+
+Requested profile: smoke; actual Gateway, installed worker and Bicep compiler.
+
+Private logs, tokens, sessions and assistant responses are not published.
+
+```json
+{
+  "BICEP_IMAGE": "ghcr.io/sokolaidev/maf-extensions/bicep-avm@sha256:b3f14b266052def3f7b5a7b6ca4fb38f06acdff0e99e7df2437dd4f0c6b0b82e",
+  "GITHUB_RUN_ATTEMPT": "1",
+  "GITHUB_RUN_ID": "49036822851",
+  "GITHUB_SHA": "75073c634a391b9ce33b161c8e59a0f7972536f3",
+  "ImageOS": "ubuntu24",
+  "ImageVersion": "20261129.29.1",
+  "RUNNER_ARCH": "X64",
+  "RUNNER_OS": "Linux",
+  "actual_model": false,
+  "artifact": {
+    "modules": {
+      "__init__.py": "6cd4609954365facc1edf656bfffc2366bf5da541f1fc699b88122dd007f2430",
+      "server.py": "c69866ad7b3d35d7dc4fd1373493ccd404a1153101af45f72d7a6dcc1a31a89b",
+      "workload_http.py": "6d0047e30349d80ef076f34eef7172bf0f0e8ad07a00e6fae4f7aab8a6d57f07",
+      "workload_service.py": "f9cd38791fac1ed5254aac7bbb170a4a395d289712dd8468ac8a70c538b8ca91"
+    },
+    "versions": {
+      "PyJWT": "2.15.1",
+      "PyYAML": "6.0.4",
+      "agent-framework-core": "1.24.0",
+      "annotated-types": "0.8.0",
+      "anyio": "4.16.0",
+      "attrs": "26.1.0",
+      "cffi": "2.1.1",
+      "click": "8.5.1",
+      "cryptography": "51.0.1",
+      "h11": "0.16.0",
+      "httpcore2": "2.18.1",
+      "httpx2": "2.18.1",
+      "idna": "3.22",
+      "jsonschema": "4.26.0",
+      "jsonschema-specifications": "2025.9.1",
+      "maf-sandbox": "0.53.1",
+      "maf-sandbox-bicep": "0.25.1",
+      "maf-sandbox-docker": "0.30.6",
+      "maf-sandbox-mcp": "0.3.1",
+      "mcp": "2.2.0",
+      "mcp-types": "2.2.0",
+      "msgspec": "0.22.0",
+      "opentelemetry-api": "1.46.1",
+      "pycparser": "3.12",
+      "pydantic": "2.14.4",
+      "pydantic_core": "2.50.5",
+      "python-dotenv": "1.2.4",
+      "python-multipart": "0.0.34",
+      "referencing": "0.37.0",
+      "regex": "2026.12.10",
+      "rpds-py": "2026.9.1",
+      "sse-starlette": "3.7.2",
+      "starlette": "1.7.0",
+      "truststore": "0.10.5",
+      "typing-inspection": "0.4.5",
+      "typing_extensions": "4.16.0",
+      "uvicorn": "0.54.0"
+    },
+    "wheel_sha256": "36d1af36ef6ed6fc174eeedc34a2c5f9a5e6a670134e0f6682d9c35955b079b1"
+  },
+  "cleanup_error_count": 0,
+  "docker": {
+    "ApiVersion": "1.48",
+    "Arch": "amd64",
+    "BuildTime": "2025-03-25T15:07:16.000000000+00:00",
+    "Components": [
+      {
+        "Details": {
+          "ApiVersion": "1.48",
+          "Arch": "amd64",
+          "BuildTime": "Tue Mar 25 15:07:16 2025",
+          "Experimental": "false",
+          "GitCommit": "6430e49",
+          "GoVersion": "go1.23.7",
+          "KernelVersion": "7.0.0-1020-azure",
+          "MinAPIVersion": "1.24",
+          "Os": "linux"
+        },
+        "Name": "Engine",
+        "Version": "28.0.4"
+      },
+      {
+        "Details": {
+          "GitCommit": "b7a25261e029d68978bbf290df0a62fc819b3c51"
+        },
+        "Name": "containerd",
+        "Version": "v2.4.2"
+      },
+      {
+        "Details": {
+          "GitCommit": "v1.5.3-0-g46365c62"
+        },
+        "Name": "runc",
+        "Version": "1.5.3"
+      },
+      {
+        "Details": {
+          "GitCommit": "de40ad0"
+        },
+        "Name": "docker-init",
+        "Version": "0.19.0"
+      }
+    ],
+    "GitCommit": "6430e49",
+    "GoVersion": "go1.23.7",
+    "KernelVersion": "7.0.0-1020-azure",
+    "MinAPIVersion": "1.24",
+    "Os": "linux",
+    "Platform": {
+      "Name": "Docker Engine - Community"
+    },
+    "Version": "28.0.4"
+  },
+  "harness_sha256": {
+    "_evidence.py": "4b80c1553d2db7390bac13a2341f1bf193fa7dac7517035d3843e55cb9429a26",
+    "_provider.py": "461db3f8d92719d943128cbaa202163d0930122971a6cf07c9db33474b9e247d",
+    "_windows_job.py": "92253337af3796e41b45e53a4b7221de973e6e6365b7bdef505f746487a30c3e",
+    "_worker_restart.py": "75b3b75668b7c5bc97e993f4de6722a7ddd38c8d5b6b8d6608e65ab3967d2193",
+    "agent.py": "6bb10801c324565ee3c3bcb527fb5941481c75d82e2c4e8020612d5eeaa1cb65"
+  },
+  "image": "sha256:fb02b2f79c7428f7595f1fa664cc4f240ed54c349e059d8e4a0dccb0e435fab3",
+  "independent_owned_container_count": 0,
+  "launcher_sha256": "423ad7e07f012ccd38359104e1c6cf4acfeb01e3023d4b052f4c4c8c1d5b91ca",
+  "mode": "smoke",
+  "node": "v26.8.1",
+  "openclaw": "2026.11.10",
+  "owned_empty": true,
+  "owner_lock_released": true,
+  "passed": true,
+  "phase": "complete",
+  "platform": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.39",
+  "processes_stopped": true,
+  "profile": "published-smoke-v1",
+  "qualified": true,
+  "report_sha256": "e757bdee30aa3f7c74a8fd0b531e3d4da24eff58f2a40fa3c6dbfd60df2269db",
+  "sample_sha256": "6bb10801c324565ee3c3bcb527fb5941481c75d82e2c4e8020612d5eeaa1cb65",
+  "tool_evidence_sha256": "01f4bb95c2063217ea73b09caf89d47fc44cebaab9546f277931663030e146d5",
+  "turns": [
+    {
+      "calls": 1,
+      "cleanup": "confirmed",
+      "completed": true,
+      "config_sha256": "d3f160d081dcf48e41f0f0cdf006595b380402ac9730f3ee920738ba616d87e1",
+      "image": "sha256:fb02b2f79c7428f7595f1fa664cc4f240ed54c349e059d8e4a0dccb0e435fab3",
+      "session_sha256": null,
+      "source_sha256": "91285d8d03f8c76ee86fddeab9f039132ebc75ddcc0f5dbd3a0f5e4bd7b4b0cf",
+      "turn_sha256": null,
+      "verdict": "invalid"
+    },
+    {
+      "calls": 1,
+      "cleanup": "confirmed",
+      "completed": true,
+      "config_sha256": "d3f160d081dcf48e41f0f0cdf006595b380402ac9730f3ee920738ba616d87e1",
+      "image": "sha256:fb02b2f79c7428f7595f1fa664cc4f240ed54c349e059d8e4a0dccb0e435fab3",
+      "session_sha256": null,
+      "source_sha256": "25a645af6181b25dc4727c19663a910c8c45d8ca84bf4db34548c16c11c301c7",
+      "turn_sha256": null,
+      "verdict": "valid"
+    }
+  ],
+  "uv": "uv 0.12.5 (x86_64-unknown-linux-gnu)",
+  "worker_python": "Python 3.13.15"
+}
+```
+
+</details>
+
+[Original workflow attempt 2](https://github.com/sokolaidev/maf-extensions/actions/runs/49030515308/attempts/2) subsequently passed, including the [published smoke job](https://github.com/sokolaidev/maf-extensions/actions/runs/49030515308/job/150834314216). This is observed recovery on unchanged source, not a demonstrated runtime fix; the original incomplete compiler result remains unexplained.
