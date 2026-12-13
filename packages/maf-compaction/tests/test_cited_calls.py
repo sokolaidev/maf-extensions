@@ -436,3 +436,32 @@ def test_a_mention_and_the_word_after_it_are_not_a_quoted_argument() -> None:
     text = "search_a returned an overview. status returned 'scale rules'."
 
     assert _covered(messages, text, slice(0, 2)) == []
+
+
+def test_a_name_opening_a_quotation_too_long_to_know_earns_no_account() -> None:
+    query = "search_a scale rules " + "word " * 90
+    assert len(query) > CALL_ARGUMENTS_CHARS
+    messages = _history(
+        _search(0, "scale rules", tool="search_a"),
+        _search(1, "storage mounts", tool="search_a"),
+        _search(2, query, tool="status"),
+    )
+
+    assert _covered(messages, f"status for '{query}' returned a page.", slice(0, 2)) == []
+
+
+def test_a_quoted_name_that_some_call_was_made_with_earns_no_account() -> None:
+    messages = _history(
+        _search(0, "status", tool="search_a"),
+        _search(1, "scale rules", tool="status"),
+        _search(2, "storage mounts", tool="status"),
+    )
+    text = "search_a for 'status' returned an overview of 'scale rules'."
+
+    assert _covered(messages, text, slice(1, 3)) == []
+
+
+def test_a_tools_name_set_in_quotation_marks_is_still_a_mention() -> None:
+    messages = _history(_search(0, "scale rules"), _search(1, "storage mounts"))
+
+    assert _covered(messages, f"`{_TOOL}` for 'scale rules' returned a page.") == ["c0"]

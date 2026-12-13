@@ -1073,7 +1073,7 @@ def _argument_phrases(arguments: Any) -> tuple[_Phrase, ...] | None:
 
 
 def _quotations(messages: Iterable[Message]) -> _ToolCalls:
-    """Return every argument of several words a record could quote, whoever made the call.
+    """Return every argument a record could quote, whoever made the call.
 
     Read apart from whether a call can be cited: a call whose arguments run too long to
     cite still has a query a record quotes, and a tool's name inside it is no mention.
@@ -1089,9 +1089,7 @@ def _quotations(messages: Iterable[Message]) -> _ToolCalls:
                         for content in message.contents
                         if content.type == "function_call"
                         for value in _argument_strings(content.arguments) or ()
-                        if len(value) <= CALL_ARGUMENTS_CHARS
-                        and (phrase := _string_phrase(value))
-                        and len(phrase) > 1
+                        if len(value) <= CALL_ARGUMENTS_CHARS and (phrase := _string_phrase(value))
                     }
                 ),
             )
@@ -3853,7 +3851,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                     continue
                 for phrase in quotations.quoted_at(words, place, len(words)):
                     after = place + len(phrase)
-                    if after == len(words) or words[after][:1] in _MARKS:
+                    if len(phrase) > 1 and (after == len(words) or words[after][:1] in _MARKS):
                         quoted.update(range(place, after))
             marks = [
                 place
@@ -3861,7 +3859,16 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 if place not in quoted and word.lstrip(_MARKS) in by_tool
             ]
             for mark, end in zip(marks, [*marks[1:], len(words)], strict=False):
-                tool = by_tool[words[mark].lstrip(_MARKS)]
+                name = words[mark].lstrip(_MARKS)
+                # A name a quotation opens with still ends the account before it, and earns
+                # none of its own when it may be an argument: where the quotation runs on
+                # past it, or where some call was made with that word alone.
+                if words[mark].startswith(_QUOTE) and (
+                    (mark + 1 < len(words) and words[mark + 1][:1] not in _MARKS)
+                    or (name,) in quotations.inside
+                ):
+                    continue
+                tool = by_tool[name]
                 call = tool.cited(words, mark + 1, end)
                 if call is not None:
                     accounts[call] += 1
