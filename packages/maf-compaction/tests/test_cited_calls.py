@@ -15,8 +15,12 @@ import re
 
 import pytest
 from agent_framework import Message
-from agent_framework._compaction import EXCLUDE_REASON_KEY, annotate_message_groups
-from test_record_budget import _sent_text, _size, _Summarizer
+from agent_framework._compaction import (
+    EXCLUDE_REASON_KEY,
+    annotate_message_groups,
+    group_messages,
+)
+from test_record_budget import _sent_text, _size, _strategy, _Summarizer
 from test_summarizer_records import _stopped, _written
 
 from maf_compaction._record_replay import RECORD_ANCHOR_EXCLUDE_REASON
@@ -29,6 +33,7 @@ from maf_compaction._summarizer_records import (
 from maf_compaction._toolsummary import (
     RECORD_CITES_KEY,
     ToolResultAnchoredSummarizationCompactionStrategy,
+    build_record_message,
     tool_group_key,
 )
 
@@ -245,3 +250,49 @@ async def test_the_summarizer_record_drops_the_calls_it_marked_and_keeps_the_res
     await restored(stored)
     assert again.requests == [], "the record is put back, not asked for again"
     assert _sent_text(stored) == _sent_text(messages)
+
+
+def test_a_key_two_groups_share_marks_neither() -> None:
+    def marked(second: int) -> set[int]:
+        messages = _history(_search(0, "scale rules"), _search(second, "scale rules"))
+        groups = [group for group in group_messages(messages) if group["kind"] == "tool_call"]
+        record = build_record_message(f"{_TOOL} returned an overview.")
+        record.additional_properties[RECORD_CITES_KEY] = [tool_group_key(messages, groups[0])]
+        anchor = int(groups[-1]["end_index"]) + 1
+        messages.insert(anchor, record)
+        candidates = [(group, {_TOOL}, frozenset[str]()) for group in groups]
+        return _half(messages)._record_coverage(messages, anchor, candidates, {})[3]
+
+    assert marked(1) == {2}, "the premise: a key one group holds marks it"
+    assert marked(0) == set(), "two groups with one key cannot say which was meant"
+
+
+async def test_a_merge_of_records_passes_their_marked_groups_on() -> None:
+    """Records merged by the chain still cover the value-free groups their sources marked."""
+    original = _history(
+        *(_search(index, f"{_QUERIES[index % len(_QUERIES)]} {index}") for index in range(24))
+    )
+    budget = _size(copy.deepcopy(original)) // 3
+    summarizer = _Summarizer(
+        rewrite=lambda body: " ".join(_account(int(n)) for n in _MARKED.findall(body)),
+        merge=lambda body: f"{_TOOL} returned overviews of how the service scales.",
+    )
+    strategy = _strategy(summarizer, budget=budget, policy="shed", share=0.1)
+    strategy.tool_results._recall_disabled = lambda: True
+    messages = copy.deepcopy(original)
+
+    await strategy(messages)
+
+    assert strategy.records_written >= 2, "the premise: several records were written"
+    assert strategy.records_merged >= 1, "the premise: and then merged"
+    records = _written(messages)
+    assert len(records) < strategy.records_written
+    carried = {key for record in records for key in record.additional_properties[RECORD_CITES_KEY]}
+    dropped = {
+        tool_group_key(messages, group)
+        for group in group_messages(messages)
+        if group["kind"] == "tool_call"
+        and messages[int(group["end_index"])].additional_properties.get(EXCLUDE_REASON_KEY)
+        == RECORD_ANCHOR_EXCLUDE_REASON
+    }
+    assert dropped and dropped <= carried
