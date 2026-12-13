@@ -3563,7 +3563,8 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             The records' text, its tokens, the tools it names as often as the candidates call
             them, and the start of each candidate a record carries as marked call by call
             (:data:`RECORD_CITES_KEY`). Only a record whose text is read is asked for its marks, so
-            one a pass has excluded marks nothing. A key two candidates share marks neither.
+            one a pass has excluded marks nothing. A key two tool groups of the list share marks
+            neither, whether or not both are candidates.
         """
         standing = [
             (message, text)
@@ -3586,7 +3587,13 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 (tool_group_key(messages, group), int(group["start_index"]))
                 for group, _, _ in candidates
             ]
-            shared = Counter(key for key, _ in keyed)
+            # Counted over every tool group in the list, held ones and later ones included:
+            # a key another group shares cannot say which of them the mark was for.
+            shared = Counter(
+                tool_group_key(messages, group)
+                for group in group_messages(messages)
+                if group.get("kind") == "tool_call"
+            )
             cited = {start for key, start in keyed if key in cites and shared[key] == 1}
         return record, quoted, named, cited
 

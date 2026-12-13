@@ -254,18 +254,19 @@ async def test_the_summarizer_record_drops_the_calls_it_marked_and_keeps_the_res
 
 
 def test_a_key_two_groups_share_marks_neither() -> None:
-    def marked(second: int) -> set[int]:
+    def marked(second: int, held: int = 2) -> set[int]:
         messages = _history(_search(0, "scale rules"), _search(second, "scale rules"))
         groups = [group for group in group_messages(messages) if group["kind"] == "tool_call"]
         record = build_record_message(f"{_TOOL} returned an overview.")
         record.additional_properties[RECORD_CITES_KEY] = [tool_group_key(messages, groups[0])]
         anchor = int(groups[-1]["end_index"]) + 1
         messages.insert(anchor, record)
-        candidates = [(group, {_TOOL}, frozenset[str]()) for group in groups]
+        candidates = [(group, {_TOOL}, frozenset[str]()) for group in groups[:held]]
         return _half(messages)._record_coverage(messages, anchor, candidates, {})[3]
 
     assert marked(1) == {2}, "the premise: a key one group holds marks it"
     assert marked(0) == set(), "two groups with one key cannot say which was meant"
+    assert marked(0, held=1) == set(), "nor when the other is held and no candidate"
 
 
 async def test_a_merge_of_records_passes_their_marked_groups_on() -> None:
@@ -354,7 +355,7 @@ def test_an_account_that_does_not_name_its_calls_tool_marks_nothing() -> None:
     keys = [tool_group_key(messages, group) for group in groups]
     answer = (
         f"[call 1] An overview of how the service scales was returned. {_account(2)} "
-        f"[call 3] research_docs returned an overview."
+        f"[call 3] research_docs and {_TOOL}-extra returned an overview."
     )
 
     assert read_citations(messages, groups, answer)[0] == (keys[1],)

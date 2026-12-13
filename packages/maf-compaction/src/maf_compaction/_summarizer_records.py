@@ -239,7 +239,7 @@ def read_citations(
         name = tools.get(number)
         if not name or (incomplete and after is None):
             continue
-        named = re.compile(rf"(?<!\w){re.escape(name)}(?!\w)", re.IGNORECASE)
+        named = re.compile(rf"(?<![\w-]){re.escape(name)}(?![\w-])", re.IGNORECASE)
         if named.search(text, marker.end(), len(text) if after is None else after.start()):
             marked.add(number)
     keys: list[str] = []
