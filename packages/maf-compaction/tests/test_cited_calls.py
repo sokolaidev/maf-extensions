@@ -465,3 +465,10 @@ def test_a_tools_name_set_in_quotation_marks_is_still_a_mention() -> None:
     messages = _history(_search(0, "scale rules"), _search(1, "storage mounts"))
 
     assert _covered(messages, f"`{_TOOL}` for 'scale rules' returned a page.") == ["c0"]
+
+
+def test_typographic_quotation_marks_quote_an_argument_as_plain_ones_do() -> None:
+    messages = _history(_search(0, "scale rules"), _search(1, "storage mounts"))
+
+    assert _covered(messages, f"{_TOOL} for \u201cscale rules\u201d returned a page.") == ["c0"]
+    assert _covered(messages, f"{_TOOL} for \u2018scale rules\u2019 returned a page.") == ["c0"]

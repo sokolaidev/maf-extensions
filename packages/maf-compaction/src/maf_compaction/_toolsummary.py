@@ -967,8 +967,8 @@ _QUOTE: Final[str] = "\x01"
 
 _MARKS: Final[str] = _BREAK + _QUOTE
 
-#: The characters a record opens and closes a quotation with.
-_QUOTATION_MARKS: Final[str] = "\"'`"
+#: The characters a record opens and closes a quotation with, typographic ones included.
+_QUOTATION_MARKS: Final[str] = "\"'`\u2018\u2019\u201c\u201d"
 
 #: :data:`RECORD_VALUE_SEPARATORS` as a table that leaves a mark where each one stood.
 _BREAK_TABLE: Final[dict[int, str]] = str.maketrans(
