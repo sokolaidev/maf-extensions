@@ -31,6 +31,8 @@ class _CompactionContextMiddleware(ChatMiddleware):
                 finally:
                     attribute_compaction_context(messages, original_contents)
 
+            if getattr(strategy, "requires_client_managed_history", False) is True:
+                compact.requires_client_managed_history = True  # pyright: ignore[reportFunctionMemberAccess]
             context.kwargs = {**context.kwargs, "compaction_strategy": compact}
         await call_next()
 

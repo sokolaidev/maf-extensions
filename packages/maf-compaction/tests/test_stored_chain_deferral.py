@@ -20,6 +20,7 @@ from test_summarizer_records import _record_of, _stopped
 
 from maf_compaction import (
     CompactionBudgetExceeded,
+    CompactionMiddlewareProvider,
     SessionCompactionProvider,
     SessionCompactionRegistry,
     SessionToolResultRecallMiddleware,
@@ -236,11 +237,13 @@ async def test_the_bundle_passes_the_option_to_each_runs_work(defer):
         disable_file_memory=True,
         disable_web_search=True,
         disable_tool_auto_approval=True,
-        context_providers=[provider],
-        middleware=[
-            make_session_record_merge_middleware(registry, defer_stored_chain=defer),
-            SessionToolResultRecallMiddleware(registry, compact_before=True),
+        context_providers=[
+            provider,
+            CompactionMiddlewareProvider(
+                [SessionToolResultRecallMiddleware(registry, compact_before=True)]
+            ),
         ],
+        middleware=[make_session_record_merge_middleware(registry, defer_stored_chain=defer)],
         tools=[make_session_recall_tool(registry), lookup],
     )
     agent.context_providers.remove(provider)
