@@ -108,6 +108,8 @@ from ._request import (
     RECALL_PROMPT_KEY,
     as_compaction_context,
     attribute_compaction_context,
+    inherit_strategy_settings,
+    recall_checkpoint,
     request_tools,
 )
 from ._summary_links import has_summary_links
@@ -5075,8 +5077,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
                 unsent = False
             return changed
 
-        if getattr(strategy, "requires_client_managed_history", False):
-            compact.requires_client_managed_history = True  # pyright: ignore[reportFunctionMemberAccess]
+        inherit_strategy_settings(compact, strategy)
         context.kwargs = {**context.kwargs, "compaction_strategy": compact}
         if isinstance(strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy):
             if request_budget is None:
@@ -5203,9 +5204,9 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             sent_ask = instruction if prompt is not None else None
             answering_record = None
             kept_sent = False
-            if prompt is not None:
-                context.messages = list(context.messages)
-                if self._pin_disabled:
+            if prompt is not None or (forced_this_call and strategy is not None):
+                context.messages = list(original_messages)
+                if prompt is not None and self._pin_disabled:
                     context.messages.append(prompt)
             sent_messages = context.messages
             try:
@@ -5275,11 +5276,14 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             owner = _CURRENT_RUN_IDENTITY.get()
             persistence.bind_owner(owner)
             outer = _DEFERRED_RUN_PERSISTENCE.get()
+            restore = recall_checkpoint(original_messages) if strategy is not None else None
             try:
                 with persistence:
                     await attempt()
             except BaseException:
                 persistence.drop()
+                if restore is not None:
+                    restore()
                 raise
             if outer is not None and outer.accepts(owner):
                 outer.collect(persistence.flush)

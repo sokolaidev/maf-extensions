@@ -7,6 +7,7 @@ from agent_framework import (
     Agent,
     AgentSession,
     BaseChatClient,
+    CharacterEstimatorTokenizer,
     ChatMiddleware,
     ChatMiddlewareLayer,
     ChatResponse,
@@ -20,9 +21,20 @@ from agent_framework._compaction import (
     GROUP_ANNOTATION_KEY,
     SUMMARY_OF_GROUP_IDS_KEY,
     SUMMARY_OF_MESSAGE_IDS_KEY,
+    ToolResultCompactionStrategy,
+    included_token_count,
+    set_excluded,
 )
+from agent_framework.exceptions import ChatClientException
 
-from maf_compaction import CompactionMiddlewareProvider
+from maf_compaction import (
+    CompactionMiddlewareProvider,
+    RecallGate,
+    ToolResultRecallMiddleware,
+    make_recall_tool,
+)
+from maf_compaction._request import recall_checkpoint
+from maf_compaction._toolsummary import RECALL_TOOL_NAME
 
 
 @pytest.mark.anyio
@@ -106,3 +118,186 @@ async def test_retry_persists_one_input_and_accepted_response_with_no_summary_co
     assert [message.text for message in stored] == ["historical", "current", "accepted"]
     assert historical.contents[0].to_dict() == original["contents"][0]
     assert "_attribution" not in historical.additional_properties
+
+
+class RecordingClient(ChatMiddlewareLayer, BaseChatClient):
+    def __init__(self, *, refuse_first=False, reject_pin=False):
+        super().__init__()
+        self.refuse_first = refuse_first
+        self.reject_pin = reject_pin
+        self.requests = []
+        self.first_messages = []
+
+    def _inner_get_response(self, *, messages, stream, options, **kwargs):
+        self.requests.append([m.text for m in messages])
+        self.first_messages.append(messages[0])
+        if self.reject_pin and len(self.requests) == 1:
+            raise ChatClientException("unsupported tool_choice")
+        contents = [Content.from_text("accepted")]
+        if self.refuse_first and len(self.requests) == (2 if self.reject_pin else 1):
+            contents = [
+                Content.from_function_call(
+                    call_id="refused", name=RECALL_TOOL_NAME, arguments={"values": "SKU 73"}
+                ),
+                Content.from_text(
+                    "refusal", additional_properties={"core": {"model_output_kind": "refusal"}}
+                ),
+            ]
+
+        async def answer():
+            return ChatResponse(messages=Message("assistant", contents))
+
+        async def updates():
+            for content in contents:
+                yield ChatResponseUpdate(role="assistant", contents=[content])
+
+        return (
+            ResponseStream(updates(), finalizer=ChatResponse.from_updates) if stream else answer()
+        )
+
+
+def tool_session(*, origins=False):
+    call = Message(
+        "assistant",
+        [Content.from_function_call(call_id="lookup", name="get", arguments={})],
+        message_id="call",
+    )
+    if origins:
+        call.additional_properties["_attribution"] = {
+            "source_id": "in_memory",
+            "origin_session_ids": ["earlier"],
+        }
+    result = Message(
+        "tool",
+        [Content.from_function_result(call_id="lookup", result="SKU 73")],
+        message_id="result",
+    )
+    session = AgentSession()
+    session.state["in_memory"] = {"messages": [call, result]}
+    return session
+
+
+async def run_turn(agent, session, stream, text="current"):
+    response = agent.run(text, session=session, stream=stream)
+    final = await response.get_final_response() if stream else await response
+    assert final.text == "accepted"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("reject_pin", [False, True])
+async def test_refused_recall_retries_with_the_summary_and_no_excluded_source(stream, reject_pin):
+    session = tool_session()
+    client = RecordingClient(refuse_first=True, reject_pin=reject_pin)
+    gate = RecallGate()
+    recall = ToolResultRecallMiddleware(
+        max_input_tokens=100_000,
+        tokenizer=CharacterEstimatorTokenizer(),
+        arm=gate.arm,
+        disarm=gate.disarm,
+    )
+    recall._force_next = True
+    agent = Agent(
+        client=client,
+        tools=[make_recall_tool(gate)],
+        context_providers=[InMemoryHistoryProvider(), CompactionMiddlewareProvider([recall])],
+        require_per_service_call_history_persistence=True,
+        compaction_strategy=ToolResultCompactionStrategy(keep_last_tool_call_groups=0),
+    )
+    await run_turn(agent, session, stream)
+    assert recall.failed_forced_calls == 1
+    expected = ["[Tool results: get: SKU 73]", "current"]
+    assert client.requests[0] == client.requests[-1] == expected
+    assert len(client.requests) == (3 if reject_pin else 2)
+    if reject_pin:
+        assert client.requests[1][:-1] == expected
+    stored = session.state["in_memory"]["messages"]
+    assert [m.role for m in stored] == ["assistant", "tool", "user", "assistant"]
+    assert [m.text for m in stored[2:]] == ["current", "accepted"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_summary_with_origins_is_context_on_every_turn(stream):
+    session = tool_session(origins=True)
+    client = RecordingClient()
+    agent = Agent(
+        client=client,
+        context_providers=[InMemoryHistoryProvider(), CompactionMiddlewareProvider([])],
+        require_per_service_call_history_persistence=True,
+        compaction_strategy=ToolResultCompactionStrategy(keep_last_tool_call_groups=0),
+    )
+    await run_turn(agent, session, stream)
+    await run_turn(agent, session, stream, "next")
+    assert client.requests[1] == ["[Tool results: get: SKU 73]", "current", "accepted", "next"]
+    for summary in client.first_messages:
+        attribution = summary.additional_properties["_attribution"]
+        assert attribution["origin_session_ids"] == ["earlier"]
+        assert attribution["source_id"] == "maf_compaction_context"
+    assert [m.text for m in session.state["in_memory"]["messages"][2:]] == [
+        "current",
+        "accepted",
+        "next",
+        "accepted",
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("with_recall", [False, True])
+async def test_strategy_tokenizer_supplies_counts_through_middleware(stream, with_recall):
+    class Budget:
+        tokenizer = CharacterEstimatorTokenizer()
+
+        async def __call__(self, messages):
+            if included_token_count(messages) <= 1:
+                return False
+            for message in messages[:-1]:
+                set_excluded(message, excluded=True)
+            return True
+
+    client = RecordingClient()
+    middleware = []
+    if with_recall:
+        middleware.append(
+            ToolResultRecallMiddleware(
+                max_input_tokens=100_000, tokenizer=Budget.tokenizer, arm=RecallGate().arm
+            )
+        )
+    agent = Agent(
+        client=client,
+        context_providers=[InMemoryHistoryProvider(), CompactionMiddlewareProvider(middleware)],
+        require_per_service_call_history_persistence=True,
+        compaction_strategy=Budget(),
+    )
+    await run_turn(agent, tool_session(), stream)
+    assert client.requests == [["current"]]
+
+
+def test_discarded_attempt_restores_shared_annotations_trigger_and_result():
+    call, result = tool_session().state["in_memory"]["messages"]
+    trigger = call.contents[0]
+    part = result.contents[0]
+    original_contents = result.contents
+    original_items = part.items
+    provider = part.raw_representation = object()
+    annotation = {SUMMARY_OF_MESSAGE_IDS_KEY: ["source"]}
+    call.additional_properties[GROUP_ANNOTATION_KEY] = annotation
+    restore = recall_checkpoint([call, result, call])
+
+    set_excluded(call, excluded=True)
+    call.additional_properties[GROUP_ANNOTATION_KEY].clear()
+    trigger.additional_properties["consumed"] = True
+    trigger.arguments = {"path": "changed"}
+    part.result = "short"
+    part.items = [Content.from_text("short")]
+    result.contents.clear()
+    restore()
+
+    assert call.additional_properties == {GROUP_ANNOTATION_KEY: annotation}
+    assert annotation == {SUMMARY_OF_MESSAGE_IDS_KEY: ["source"]}
+    assert "consumed" not in trigger.additional_properties
+    assert trigger.arguments == {}
+    assert result.contents is original_contents and result.contents[0] is part
+    assert part.result == "SKU 73" and part.items is original_items
+    assert part.raw_representation is provider

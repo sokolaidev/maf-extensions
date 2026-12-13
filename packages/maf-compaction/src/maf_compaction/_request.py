@@ -3,23 +3,71 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from copy import copy
 from functools import lru_cache
 from typing import Any, Final, cast
 
-from agent_framework import FunctionTool, Message, SessionContext, TokenizerProtocol
+from agent_framework import Content, FunctionTool, Message, SessionContext, TokenizerProtocol
 from agent_framework import tool as function_tool
+from agent_framework._compaction import GROUP_ANNOTATION_KEY
 
 from ._summary_links import has_summary_links
 
 RECALL_PROMPT_KEY: Final[str] = "_maf_recall_prompt"
+_CONTEXT_SOURCE: Final = "maf_compaction_context"
+
+
+def inherit_strategy_settings(
+    wrapper: Callable[[list[Message]], Awaitable[bool]], strategy: object
+) -> None:
+    """Expose the settings MAF reads before calling a wrapped strategy."""
+    if getattr(strategy, "requires_client_managed_history", False) is True:
+        wrapper.requires_client_managed_history = True  # pyright: ignore[reportFunctionMemberAccess]
+    tokenizer = getattr(strategy, "tokenizer", None)
+    if tokenizer is not None:
+        wrapper.tokenizer = tokenizer  # pyright: ignore[reportFunctionMemberAccess]
+
+
+def recall_checkpoint(messages: Sequence[Message]) -> Callable[[], None]:
+    """Roll back in-place compaction edits without replacing caller-owned messages or SDK data."""
+    saved: list[tuple[Message, Message, list[Content]]] = []
+    rewrites: list[tuple[Content, Content]] = []
+    for message in messages:
+        properties = dict(message.additional_properties)
+        annotation = properties.get(GROUP_ANNOTATION_KEY)
+        if isinstance(annotation, dict):
+            properties[GROUP_ANNOTATION_KEY] = dict(cast(dict[str, Any], annotation))
+        saved.append((message, copy(message), list(message.contents)))
+        message.additional_properties = properties
+        for part in message.contents:
+            # Trigger consumption lives on the call, while result rewrites replace its fields.
+            rewrites.append((part, copy(part)))
+            if part.type == "function_call":
+                part.additional_properties = dict(part.additional_properties)
+
+    def restore() -> None:
+        # Aliased messages and parts must end at their first snapshot.
+        for message, before, contents in reversed(saved):
+            message.message_id = before.message_id
+            message.additional_properties = before.additional_properties
+            message.contents = before.contents
+            message.contents[:] = contents
+        for part, original in reversed(rewrites):
+            part.additional_properties = original.additional_properties
+            part.text = original.text
+            part.arguments = original.arguments
+            part.result = original.result
+            part.items = original.items
+
+    return restore
 
 
 def as_compaction_context(message: Message) -> Message:
     """Attribute derived request context so input-history sinks do not append it."""
     context = SessionContext(input_messages=[])
-    context.extend_messages("maf_compaction_context", [message])
-    return context.context_messages["maf_compaction_context"][0]
+    context.extend_messages(_CONTEXT_SOURCE, [message])
+    return context.context_messages[_CONTEXT_SOURCE][0]
 
 
 def attribute_compaction_context(
@@ -29,14 +77,18 @@ def attribute_compaction_context(
     from ._toolsummary import _is_written_record  # pyright: ignore[reportPrivateUsage]
 
     for message in messages:
-        if (
-            id(message.contents) not in original_contents
-            and "_attribution" not in message.additional_properties
-            and (has_summary_links(message) or _is_written_record(message))
+        if id(message.contents) not in original_contents and (
+            has_summary_links(message) or _is_written_record(message)
         ):
-            message.additional_properties.update(
-                as_compaction_context(message).additional_properties
+            # MAF can supply origins without the source id needed by history providers.
+            attribution = message.additional_properties.get("_attribution")
+            metadata: Mapping[str, Any] = (
+                cast(Mapping[str, Any], attribution) if isinstance(attribution, Mapping) else {}
             )
+            message.additional_properties["_attribution"] = {
+                **metadata,
+                "source_id": _CONTEXT_SOURCE,
+            }
 
 
 def request_tools(options: Mapping[str, Any]) -> list[Any]:

@@ -67,6 +67,7 @@ from ._persisted_view import (
     ViewWriteConflict,
 )
 from ._repeated_results import is_repeat_key
+from ._request import inherit_strategy_settings
 from ._summarizer_records import WRITTEN_RECORDS_STATE
 from ._toolsummary import (
     DEFAULT_RECORD_TARGET_TOKENS,
@@ -1218,8 +1219,8 @@ class SessionToolResultRecallMiddleware(ChatMiddleware):
             context.kwargs = {**context.kwargs, "compaction_strategy": compact}
         with self.registry.activate(session) as stack:
             strategy = stack.strategy
-            if self.compact_before and getattr(strategy, "requires_client_managed_history", False):
-                context.kwargs["compaction_strategy"].requires_client_managed_history = True
+            if self.compact_before:
+                inherit_strategy_settings(context.kwargs["compaction_strategy"], strategy)
             request_budget = None
             if self.compact_before and isinstance(
                 strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
