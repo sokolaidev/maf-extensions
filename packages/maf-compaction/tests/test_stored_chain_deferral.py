@@ -58,20 +58,21 @@ async def stored_pass(strategy, messages):
 async def test_a_stored_pass_hands_its_chain_to_a_worker_and_leaves_the_list_whole():
     """With the option, the pass asks nothing, sheds nothing and starts the worker."""
     model = _Summarizer()
-    strategy, work = bound(model, defer=True)
     messages = _history(4)
-    events: list[str] = []
+    events: list[tuple[str, str]] = []
 
-    with observe_record_merges(lambda phase, event, details: events.append(event)):
+    # Work captures its observer at creation. The worker can ask before compact_stored returns.
+    with observe_record_merges(lambda phase, event, details: events.append((phase, event))):
+        strategy, work = bound(model, defer=True)
         await stored_pass(strategy, messages)
-        asked_by_the_pass = len(model.requests)
         size = included_token_count(messages)
         await running(work)
 
-    assert not asked_by_the_pass
     assert size > OVER_BUDGET, "left over the budget, with nothing shed for it"
-    assert "stored_deferred" in events
-    assert "chain_started" not in events[: events.index("stored_deferred") + 1]
+    assert ("foreground", "stored_deferred") in events
+    assert ("foreground", "chain_started") not in events
+    assert ("foreground", "request_prepared") not in events
+    assert events.count(("background", "response_received")) == len(model.requests)
     assert model.merges, "the worker asked what the pass left it"
 
     await over_budget_pass(strategy, messages)
