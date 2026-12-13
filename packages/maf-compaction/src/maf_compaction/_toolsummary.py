@@ -198,6 +198,21 @@ CONSOLIDATE_EXCLUDE_REASON: Final[str] = "tool_summary_consolidated"
 #: Metadata on a consolidated record: the tools whose results its sources covered, sorted.
 RECORD_TOOLS_KEY: Final[str] = "maf_compaction_record_tools"
 
+#: Metadata on a record: the :func:`tool_group_key` of each tool group its writer marked,
+#: call by call, as accounted for. Set by this package when it accepts the record, never
+#: read out of a record's text.
+RECORD_CITES_KEY: Final[str] = "maf_compaction_record_cites"
+
+#: Logged at INFO when a merge of records keeps, or cannot keep, its sources' marks.
+MERGE_KEPT_MARKS_LOG: Final[str] = (
+    "Compaction merged %d records into record %s and kept the marks of %d tool groups; "
+    "the merged text was not read for their accounts"
+)
+MERGE_DROPPED_MARKS_LOG: Final[str] = (
+    "Compaction merged %d records into %d parts and dropped the marks of %d tool groups; "
+    "those groups are judged by tool name from here on"
+)
+
 #: Hard ceiling put on the forced call's response, so a runaway record cannot cost more than
 #: intended.
 #:
@@ -948,6 +963,47 @@ def _distinctive_tokens(text: str) -> set[str]:
 
 
 type _RecordCandidate = tuple[dict[str, Any], set[str], frozenset[str]]
+
+
+def tool_group_key(messages: list[Message], group: dict[str, Any]) -> str | None:
+    """Identify a tool group by its calls, the same in every list that holds the group.
+
+    Each call by the id the provider gave that occurrence of it, where it gave one, and by
+    its call id otherwise, with the tool's name: a provider that reuses call ids still tells
+    two occurrences apart by the first. Nothing a pass rewrites in place is read, so a result
+    shortened or an argument replaced since leaves the key as it was. None for a span with no
+    identified call.
+    """
+    calls = sorted(
+        (str(content.id or content.call_id), str(content.name or ""))
+        for message in messages[group["start_index"] : group["end_index"] + 1]
+        for content in message.contents
+        if content.type == "function_call" and (content.id or content.call_id)
+    )
+    if not calls:
+        return None
+    text = "\n".join(f"{call_id}\t{name}" for call_id, name in calls)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _markable_groups(messages: list[Message]) -> dict[str, int]:
+    """Return where each tool group a mark can name ends, by its :func:`tool_group_key`.
+
+    Every tool group in the list is read, held ones included. A key two groups share is left
+    out: it cannot say which of them a mark was for.
+    """
+    ends: dict[str, int] = {}
+    shared: set[str] = set()
+    for group in group_messages(messages):
+        if group.get("kind") != "tool_call":
+            continue
+        key = tool_group_key(messages, group)
+        if key is None:
+            continue
+        if key in ends:
+            shared.add(key)
+        ends[key] = int(group["end_index"])
+    return {key: end for key, end in ends.items() if key not in shared}
 
 
 DEFAULT_RESULT_TOKEN_CACHE_BYTES: Final = 64 * 1024 * 1024
@@ -3036,6 +3092,27 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             if tools:
                 for replacement in replacements:
                     replacement.additional_properties[RECORD_TOOLS_KEY] = list(tools)
+            # A mark moves with the merge only while the list still holds the one group it
+            # was made for, in front of the record that carries it. Moved behind a later call
+            # that reuses the key of a group since trimmed away, it would cover that call.
+            carried = {
+                (index, str(key))
+                for group in groups
+                for index in range(group["start_index"], group["end_index"] + 1)
+                for key in messages[index].additional_properties.get(RECORD_CITES_KEY, ())
+            }
+            markable = _markable_groups(messages) if carried else {}
+            cites = sorted({key for index, key in carried if markable.get(key, index) < index})
+            # Only onto a merge that comes out as one record. Of several parts none can be
+            # said to hold a marked call's account, and each outlives the others. The merged
+            # text is not read for the marks it keeps, so each such merge is logged.
+            if cites and len(replacements) == 1:
+                replacements[0].additional_properties[RECORD_CITES_KEY] = cites
+                logger.info(
+                    MERGE_KEPT_MARKS_LOG, len(groups), replacements[0].message_id, len(cites)
+                )
+            elif cites:
+                logger.info(MERGE_DROPPED_MARKS_LOG, len(groups), len(replacements), len(cites))
             for group in groups:
                 _exclude_record(messages, group)
         # Insert newest first so the spans still index the unshifted sources.
@@ -3154,7 +3231,11 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         ]
 
     def groups_covered_by(
-        self, messages: list[Message], groups: list[dict[str, Any]], text: str
+        self,
+        messages: list[Message],
+        groups: list[dict[str, Any]],
+        text: str,
+        cites: Iterable[str] = (),
     ) -> list[dict[str, Any]]:
         """Return which of ``groups`` a record reading ``text`` behind them would cover.
 
@@ -3165,22 +3246,35 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             messages: The conversation, left as it was.
             groups: Tool groups from :meth:`unrecorded_groups`, oldest first.
             text: The record's own text.
+            cites: The :func:`tool_group_key` of each group the record's writer marked call
+                by call, as the record would carry them under :data:`RECORD_CITES_KEY`.
         """
         insertion = int(groups[-1]["end_index"]) + 1
         wanted = {(int(group["start_index"]), int(group["end_index"])) for group in groups}
-        messages.insert(insertion, build_record_message(text))
+        record = build_record_message(text)
+        if marked := sorted(set(cites)):
+            record.additional_properties[RECORD_CITES_KEY] = marked
+        messages.insert(insertion, record)
         try:
             anchor = find_record_index(messages)
             if anchor is None:
                 return []
             recall_results = _recall_results(messages)
             candidates = self._record_candidates(messages, anchor, recall_results)
-            _, quoted, named = self._record_coverage(messages, anchor, candidates, recall_results)
+            _, quoted, named, cited = self._record_coverage(
+                messages, anchor, candidates, recall_results
+            )
             return [
                 group
                 for group, names, values in candidates
                 if (int(group["start_index"]), int(group["end_index"])) in wanted
-                and self._is_covered(quoted, names=names, values=values, named=named)
+                and self._is_covered(
+                    quoted,
+                    names=names,
+                    values=values,
+                    named=named,
+                    cited=int(group["start_index"]) in cited,
+                )
             ]
         finally:
             del messages[insertion]
@@ -3394,14 +3488,20 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         record_index = find_record_index(messages)
         if record_index is not None:
             preceding = [item for item in candidates if item[0]["end_index"] < record_index]
-            _, quoted, named = self._record_coverage(
+            _, quoted, named, cited = self._record_coverage(
                 messages, record_index, preceding, recall_results
             )
             candidates = [
                 (group, names, values)
                 for group, names, values in candidates
                 if group["end_index"] >= record_index
-                or not self._is_covered(quoted, names=names, values=values, named=named)
+                or not self._is_covered(
+                    quoted,
+                    names=names,
+                    values=values,
+                    named=named,
+                    cited=int(group["start_index"]) in cited,
+                )
             ]
         candidates = [
             candidate
@@ -3496,18 +3596,43 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         anchor: int,
         candidates: list[_RecordCandidate],
         recall_results: dict[int, str],
-    ) -> tuple[str, set[str], set[str]]:
-        """Read standing records against only the candidates that precede their anchor."""
-        record = "\n".join(
-            text
-            for message in messages[: anchor + 1]
+    ) -> tuple[str, set[str], set[str], set[int]]:
+        """Read standing records against only the candidates that precede their anchor.
+
+        Returns:
+            The records' text, its tokens, the tools it names as often as the candidates call
+            them, and the start of each candidate a record carries as marked call by call
+            (:data:`RECORD_CITES_KEY`). Only a record whose text is read is asked for its marks, so
+            one a pass has excluded marks nothing. A key two tool groups of the list share marks
+            neither, whether or not both are candidates, and a mark is for a group in front of the
+            record that carries it.
+        """
+        standing = [
+            (index, message, text)
+            for index, message in enumerate(messages[: anchor + 1])
             if (text := _record_text(message, recall_results))
-        )
+        ]
+        record = "\n".join(text for _, _, text in standing)
         quoted = set(_tokens(record, fold_case=False))
         mentions = Counter(_tokens(record))
         demand = Counter(name for _, names, _ in candidates for name in names)
         named = {name for name, needed in demand.items() if mentions[name.lower()] >= needed}
-        return record, quoted, named
+        # Each key under the newest record that carries it: a mark is for a group in front
+        # of its record, so a later call that reuses the key is not the one it was made for.
+        cites: dict[str, int] = {}
+        for index, message, _ in standing:
+            for key in message.additional_properties.get(RECORD_CITES_KEY, ()):
+                cites[str(key)] = index
+        cited: set[int] = set()
+        if cites:
+            keyed = [(tool_group_key(messages, group), group) for group, _, _ in candidates]
+            markable = _markable_groups(messages)
+            cited = {
+                int(group["start_index"])
+                for key, group in keyed
+                if key in markable and int(group["end_index"]) < cites.get(key, -1)
+            }
+        return record, quoted, named, cited
 
     def _drop_before(self, messages: list[Message], anchor: int) -> bool:
         """Exclude the tool groups the record demonstrably covers, and only those.
@@ -3558,6 +3683,14 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         rule is a weaker instrument, and a weaker instrument is the right answer where the
         stronger one has nothing to read.
 
+        **A group a record carries as marked needs no count.** A record the summarizer wrote
+        starts each call's account with the number its request gave that call, and the groups
+        so marked travel with the record as metadata (:data:`RECORD_CITES_KEY`). Such a group
+        is covered whatever else calls its tool: an older group no record covered does not
+        raise the bar for it, and an answer cut off at the output limit covers the calls it
+        finished. The mark says which call an account is of, not what the call returned, and
+        claims no more than the name test does. It is never read out of a record's text.
+
         **Repeated calls to the same tool cannot be told apart by name.** Six calls to
         ``lookup_eu`` produce six groups and one name, and a record grouped by tool mentions
         that name once, so the name alone cannot say which of the six it accounted for. The
@@ -3598,7 +3731,9 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         """
         recall_results = _recall_results(messages)
         candidates = self._record_candidates(messages, anchor, recall_results)
-        record, quoted, named = self._record_coverage(messages, anchor, candidates, recall_results)
+        record, quoted, named, cited = self._record_coverage(
+            messages, anchor, candidates, recall_results
+        )
         source_rows = Counter(
             row
             for message in messages
@@ -3625,7 +3760,13 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         )
         for group, names, values in candidates:
             members = messages[group["start_index"] : group["end_index"] + 1]
-            if not self._is_covered(quoted, names=names, values=values, named=named):
+            if not self._is_covered(
+                quoted,
+                names=names,
+                values=values,
+                named=named,
+                cited=int(group["start_index"]) in cited,
+            ):
                 group_id = keys.get(group["start_index"], str(group["group_id"]))
                 uncovered.add(group_id)
                 if self.record_target_tokens is not None:
@@ -3768,7 +3909,13 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         self._preserved = uncovered & self._settled
 
     def _is_covered(
-        self, quoted: set[str], *, names: set[str], values: frozenset[str], named: set[str]
+        self,
+        quoted: set[str],
+        *,
+        names: set[str],
+        values: frozenset[str],
+        named: set[str],
+        cited: bool = False,
     ) -> bool:
         """Return whether one group's contents demonstrably survive in the record.
 
@@ -3779,6 +3926,8 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             names: The functions called inside the group.
             values: The distinctive tokens its results contained, case kept.
             named: Function names the record mentions as often as they are called.
+            cited: Whether a record carries the group as marked call by call. Read only for
+                a group with no distinctive value, where the value check has nothing to read.
 
         Returns:
             True when the group may be deleted.
@@ -3792,7 +3941,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         # No names either means a span of results whose declaration sits outside it, so there
         # is nothing at all to check the record against. Kept, on the same principle as
         # everything else here.
-        return bool(names) and names.issubset(named)
+        return cited or (bool(names) and names.issubset(named))
 
     def _excluded(self, messages: list[Message]) -> int:
         """Return how many messages are currently excluded, for tests and diagnostics."""

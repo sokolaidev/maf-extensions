@@ -58,13 +58,12 @@ from maf_compaction._summarizer_records import (
     RECORD_WRITER_SUMMARIZER,
     SummarizerRecord,
     passed_over_key,
-    tool_group_key,
     tool_transcript,
     unique_tool_groups,
     write_transcript,
 )
 from maf_compaction._summary_input import summary_input_tokens
-from maf_compaction._toolsummary import RECORD_TOOLS_KEY, _is_written_record
+from maf_compaction._toolsummary import RECORD_TOOLS_KEY, _is_written_record, tool_group_key
 
 pytestmark = pytest.mark.anyio
 
@@ -563,7 +562,7 @@ async def test_the_request_holds_the_calls_and_their_whole_results() -> None:
     await _stopped(summarizer, budget=_budget())(messages)
 
     bodies = [body for _, body in summarizer.requests]
-    assert all(body.startswith("1. lookup_") for body in bodies)
+    assert all(body.startswith("[call 1] lookup_") for body in bodies)
     sent = [result for body in bodies for result in results if result in body]
     assert sent, "the premise: the requests hold tool results"
     first = results.index(sent[0])
@@ -579,7 +578,7 @@ async def test_parallel_group_uses_the_summary_input_limit(
     _size(messages)
     group = next(iter(unique_tool_groups(messages).values()))
     transcript = tool_transcript(messages, [group])
-    assert "[result of call call0]" in transcript and "[result of call call1]" in transcript
+    assert "[result of call 1]" in transcript and "[result of call 2]" in transcript
     tokens = summary_input_tokens(DEFAULT_SUMMARIZER_RECORD_PROMPT, transcript, tokenizer=TOKENIZER)
     limit = tokens if fits else tokens - 1
     summarizer = _Summarizer(rewrite=_record_of)
@@ -931,8 +930,8 @@ def test_parallel_calls_are_paired_with_their_results_by_call_id() -> None:
     straight = tool_transcript(group("a", "b"), [span])
     swapped = tool_transcript(group("b", "a"), [span])
     assert straight != swapped
-    assert "[call a]" in straight and "[result of call a]\nCODE-0001" in straight
-    assert "[result of call b]\nCODE-0001" in swapped
+    assert "[call 1] read" in straight and "[result of call 1]\nCODE-0001" in straight
+    assert "[result of call 2]\nCODE-0001" in swapped
     hinted = write_transcript(group("a", "b"), [span], TOKENIZER, 10_000)
     assert "CODE-0001\nValues to quote for this call: CODE-0001" in hinted
     assert "CODE-0002\nValues to quote for this call: CODE-0002" in hinted
