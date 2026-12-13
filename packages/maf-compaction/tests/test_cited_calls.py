@@ -373,6 +373,27 @@ def test_results_answering_the_other_call_of_a_shared_call_id_are_another_occurr
     assert record.marks_on(swapped) == []
 
 
+def test_results_with_no_id_answer_another_occurrence_once_their_calls_change_places() -> None:
+    calls = [{**_call(0, "scale rules"), "id": "x"}, {**_call(0, "limits"), "id": "y"}]
+
+    def group(asked: list[dict[str, str]]) -> list[Message]:
+        results = [_result(0, _PROSE), _result(0, _PROSE * 2)]
+        return _history(
+            [Message(role="assistant", contents=asked), Message(role="tool", contents=results)]
+        )
+
+    made, moved = group(calls), group(calls[::-1])
+    span = next(group for group in group_messages(made) if group["kind"] == "tool_call")
+    key = str(tool_group_key(made, span))
+    record = SummarizerRecord(
+        anchor=key, text="Both searches.", cites=((key, str(passed_over_key(made, span))),)
+    )
+
+    assert tool_group_key(moved, span) == key
+    assert record.marks_on(made) == [key]
+    assert record.marks_on(moved) == []
+
+
 def test_a_lone_calls_occurrence_does_not_read_its_results_id() -> None:
     plain = _history(_search(0, "scale rules"))
     span = next(group for group in group_messages(plain) if group["kind"] == "tool_call")

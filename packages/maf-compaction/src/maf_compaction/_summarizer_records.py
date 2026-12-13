@@ -97,7 +97,8 @@ def passed_over_key(messages: list[Message], group: dict[str, Any]) -> str | Non
     What a decision not to ask for a group again is kept under. A later call that reuses the
     group's call ids and returns something else is another occurrence, and is asked for; so
     is a group whose result a pass has since rewritten, once. Each result is read with the
-    call id it answers, and with its own id where calls of the group share that call id.
+    call id it answers. Where calls of the group share a call id, each such result is read
+    with its own id and those calls in the order they were made, which is what pairs them.
     None where the group has no key.
     """
     key = tool_group_key(messages, group)
@@ -111,8 +112,14 @@ def passed_over_key(messages: list[Message], group: dict[str, Any]) -> str | Non
         for content in message.contents
     ]
     calls = Counter(str(content.call_id) for content in contents if content.type == "function_call")
-    # Calls that share a call id are answered by the id the provider gave each, so that id
-    # is part of what such a result is: the same texts on the other call are another occurrence.
+    # Calls that share a call id are answered by the id the provider gave each, and in the
+    # order they were made where a result names none, so both are part of what such a result
+    # is: the same texts on the other call are another occurrence.
+    order = [
+        [str(content.call_id), str(content.id or ""), str(content.name or "")]
+        for content in contents
+        if content.type == "function_call" and calls[str(content.call_id)] > 1
+    ]
     results = [
         [
             str(content.call_id),
@@ -122,7 +129,9 @@ def passed_over_key(messages: list[Message], group: dict[str, Any]) -> str | Non
         for content in contents
         if content.type == "function_result"
     ]
-    return hashlib.sha256(json.dumps([key, results]).encode()).hexdigest()
+    return hashlib.sha256(
+        json.dumps([key, results, *([order] if order else [])]).encode()
+    ).hexdigest()
 
 
 def unique_tool_groups(messages: list[Message]) -> dict[str, dict[str, Any]]:
