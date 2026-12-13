@@ -307,6 +307,25 @@ def test_a_call_made_again_behind_the_record_does_not_uncover_the_one_in_front()
     assert _covered(messages, _cite("scale rules"), slice(0, 1)) == ["c0"]
 
 
-def test_arguments_longer_than_a_record_request_shows_are_not_a_citation() -> None:
+def test_arguments_longer_than_a_record_request_shows_are_not_read_as_phrases() -> None:
     assert _argument_phrases({"query": "scale rules"}) == (("scale", "rules"),)
-    assert _argument_phrases({"path": "notes.md", "content": "word " * CALL_ARGUMENTS_CHARS}) == ()
+    assert _argument_phrases({"top": 5}) == ()
+    assert _argument_phrases({"path": "a.md", "content": "word " * CALL_ARGUMENTS_CHARS}) is None
+    assert _argument_phrases('{"query": "scale') is None
+
+
+def test_a_longer_query_quoted_without_its_other_argument_does_not_cite_the_shorter() -> None:
+    messages = _history(
+        _search(0, "scale rules"),
+        _search(1, "scale rules examples", filter="storage mounts"),
+    )
+
+    assert _covered(messages, _cite("scale rules examples")) == []
+
+
+def test_a_tool_with_a_call_too_long_to_read_is_left_to_the_name_count() -> None:
+    long = "scale rules examples " + "word " * CALL_ARGUMENTS_CHARS
+    messages = _history(_search(0, "scale rules"), _search(1, "storage mounts"), _search(2, long))
+
+    assert _covered(messages, f"{_TOOL} for '{long}' returned an overview.") == []
+    assert _covered(messages, _cite("scale rules")) == []
