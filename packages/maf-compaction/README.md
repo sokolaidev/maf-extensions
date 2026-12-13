@@ -326,7 +326,7 @@ registry = SessionCompactionRegistry(build_compaction, max_cached_sessions=128)
 shared_agent = shared_deployment_agent(registry)
 ```
 
-MAF 1.26 prepares history before the first model call and reloads it on later calls. Register recall through `CompactionMiddlewareProvider` so a rejected attempt reuses the loaded history and only the accepted response is persisted. Put per-attempt request observers after recall in that provider’s list. It marks generated summaries and removal notes as context without changing their security labels. Hosts that enable `store_context_messages` must filter transient recall prompts themselves.
+In MAF 1.26 and 1.27, the framework prepares history before the first model call and reloads it on later calls. Register recall through `CompactionMiddlewareProvider` so a rejected attempt reuses the loaded history and only the accepted response is persisted. Put per-attempt request observers after recall in that provider’s list. It marks generated summaries and removal notes as context without changing their security labels. Hosts that enable `store_context_messages` must filter transient recall prompts themselves.
 
 `compact_before=True` applies the session’s strategy after history loads, including on deferred streams. `before=False` leaves stored-history compaction to the provider’s after-run hook. A plain `Agent` using per-service-call history can use the same arrangement. Hosts that load history in their own provider hooks can enable the before phase and leave `compact_before=False`.
 

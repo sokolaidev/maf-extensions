@@ -20,8 +20,7 @@ classifiers = [
 ]
 dependencies = [
     "maf-sandbox>=0.56.0,<0.57",
-    "agent-framework-core>=1.26.0,<1.27",
-    "opentelemetry-api<1.46",
+    "agent-framework-core>=1.27.0,<1.28",
 ]
 
 [project.urls]
