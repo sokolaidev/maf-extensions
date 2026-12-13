@@ -3784,12 +3784,20 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         accounts: Counter[_CallCitation] = Counter()
         for record in records:
             words = _phrase_words(record)
-            # A tool's name inside a quoted argument is part of that argument, not a mention.
+            # A tool's name inside a quoted argument is part of that argument, not a mention:
+            # a phrase of several words with punctuation on both sides. A name that is a
+            # whole argument by itself could be either, and stays a mention.
             quoted: set[int] = set()
             for place in range(len(words)):
+                if place and not words[place].startswith(_BREAK):
+                    continue
                 for calls in by_tool.values():
                     for phrase in calls.quoted_at(words, place, len(words)):
-                        quoted.update(range(place, place + len(phrase)))
+                        after = place + len(phrase)
+                        if len(phrase) > 1 and (
+                            after == len(words) or words[after].startswith(_BREAK)
+                        ):
+                            quoted.update(range(place, after))
             marks = [
                 place
                 for place, word in enumerate(words)

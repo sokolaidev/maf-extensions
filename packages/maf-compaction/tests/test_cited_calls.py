@@ -403,3 +403,14 @@ def test_a_tools_name_inside_a_quoted_argument_is_not_a_mention_of_it() -> None:
         )
 
         assert _covered(messages, _cite(query), slice(0, 2)) == ["c0"]
+
+
+def test_a_tools_name_that_is_also_a_whole_argument_is_still_a_mention() -> None:
+    messages = _history(
+        _search(0, "scale rules", tool="search_a"),
+        _search(1, "storage mounts", tool="search_a"),
+        _search(2, "status", tool="status"),
+    )
+    text = "search_a returned an overview. status returned 'scale rules'."
+
+    assert _covered(messages, text, slice(0, 2)) == []
