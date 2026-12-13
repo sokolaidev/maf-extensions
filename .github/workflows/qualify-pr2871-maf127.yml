@@ -116,7 +116,7 @@ jobs:
           py="$RUNNER_TEMP/modern/bin/python"
           uv pip install --python "$py" --overrides "$RUNNER_TEMP/cores.txt" \
             --constraints "$RUNNER_TEMP/framework.txt" dist/maf_sandbox-*.whl dist/maf_compaction-*.whl dist/maf_cachebench-*.whl \
-            'maf-cachebench[openai,foundry,mistral,ollama]' 'opentelemetry-api>=1.46,<2' 'mcp==2.2.0' pytest
+            'maf-cachebench[openai,foundry,mistral,ollama]' 'opentelemetry-api>=1.46,<2' 'mcp==2.2.0' 'tenacity>=9.1.4,<9.2.0' pytest
           "$py" -c 'from importlib.metadata import version; import agent_framework.observability; print("Modern OpenTelemetry API", version("opentelemetry-api")); assert version("agent-framework-core") == "1.27.0"'
           cd "$RUNNER_TEMP"
           "$py" -m pytest -q "$GITHUB_WORKSPACE/tests/test_maf_127_compatibility.py" "$GITHUB_WORKSPACE/tests/test_maf_126_compatibility.py" "$GITHUB_WORKSPACE/tests/test_maf_126_security.py" "$GITHUB_WORKSPACE/tests/test_maf_125_provider_replay.py"
