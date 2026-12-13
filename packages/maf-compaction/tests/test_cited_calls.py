@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import re
 
 import pytest
@@ -362,7 +363,9 @@ def test_an_account_that_does_not_name_its_calls_tool_marks_nothing() -> None:
     assert read_citations(messages, groups, answer)[0] == (keys[1],)
 
 
-def test_a_merge_that_comes_out_in_parts_passes_no_marks_on() -> None:
+def test_a_merge_that_comes_out_in_parts_passes_no_marks_on(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     def carried(parts: list[str]) -> list[object]:
         messages = _searches(1)
         key = tool_group_key(messages, _half(messages).unrecorded_groups(messages)[0])
@@ -376,6 +379,10 @@ def test_a_merge_that_comes_out_in_parts_passes_no_marks_on() -> None:
         _half(messages)._apply_merges(messages, [([source], replacements)], groups, {}, None)
         return [part.additional_properties.get(RECORD_CITES_KEY) for part in replacements]
 
-    (whole,) = carried(["one record"])
-    assert whole, "the premise: a merge into one record carries its sources' marks"
-    assert carried(["part one", "part two"]) == [None, None]
+    with caplog.at_level(logging.INFO, logger="maf_compaction._toolsummary"):
+        (whole,) = carried(["one record"])
+        assert whole, "the premise: a merge into one record carries its sources' marks"
+        assert "kept the marks of 1 tool groups" in caplog.text
+        assert "dropped the marks" not in caplog.text
+        assert carried(["part one", "part two"]) == [None, None]
+        assert "into 2 parts and dropped the marks of 1 tool groups" in caplog.text

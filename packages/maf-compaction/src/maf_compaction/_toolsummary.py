@@ -203,6 +203,16 @@ RECORD_TOOLS_KEY: Final[str] = "maf_compaction_record_tools"
 #: read out of a record's text.
 RECORD_CITES_KEY: Final[str] = "maf_compaction_record_cites"
 
+#: Logged at INFO when a merge of records keeps, or cannot keep, its sources' marks.
+MERGE_KEPT_MARKS_LOG: Final[str] = (
+    "Compaction merged %d records into record %s and kept the marks of %d tool groups; "
+    "the merged text was not read for their accounts"
+)
+MERGE_DROPPED_MARKS_LOG: Final[str] = (
+    "Compaction merged %d records into %d parts and dropped the marks of %d tool groups; "
+    "those groups are judged by tool name from here on"
+)
+
 #: Hard ceiling put on the forced call's response, so a runaway record cannot cost more than
 #: intended.
 #:
@@ -3071,9 +3081,15 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 }
             )
             # Only onto a merge that comes out as one record. Of several parts none can be
-            # said to hold a marked call's account, and each outlives the others.
+            # said to hold a marked call's account, and each outlives the others. The merged
+            # text is not read for the marks it keeps, so each such merge is logged.
             if cites and len(replacements) == 1:
                 replacements[0].additional_properties[RECORD_CITES_KEY] = cites
+                logger.info(
+                    MERGE_KEPT_MARKS_LOG, len(groups), replacements[0].message_id, len(cites)
+                )
+            elif cites:
+                logger.info(MERGE_DROPPED_MARKS_LOG, len(groups), len(replacements), len(cites))
             for group in groups:
                 _exclude_record(messages, group)
         # Insert newest first so the spans still index the unshifted sources.
