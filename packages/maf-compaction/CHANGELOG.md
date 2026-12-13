@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.34.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.33.0...maf-compaction-v0.34.0) (2026-12-13)
+
+
+### Features
+
+* **compaction:** let hosts unload skills across model calls and turns ([#3383](https://github.com/sokolaidev/maf-extensions/issues/3383)) ([d698120](https://github.com/sokolaidev/maf-extensions/commit/d69812036798ea5290e10bf7b3f900c8077dbaca))
+* **compaction:** say at INFO why a carried view was declined ([#3399](https://github.com/sokolaidev/maf-extensions/issues/3399)) ([9938efa](https://github.com/sokolaidev/maf-extensions/commit/9938efadfde8ab56e2606bec67ba903a7ec75b5b))
+* **compaction:** say why a carried view's layout cannot be represented ([#3395](https://github.com/sokolaidev/maf-extensions/issues/3395)) ([768033f](https://github.com/sokolaidev/maf-extensions/commit/768033f9c502b09a3830f999643523117c9bf343))
+
+
+### Fixes
+
+* **maf-compaction:** a summarizer record marks each call it accounts for ([#3398](https://github.com/sokolaidev/maf-extensions/issues/3398)) ([68f9cfb](https://github.com/sokolaidev/maf-extensions/commit/68f9cfb2eb12663a162f973a68b8b0ee2b907f9a))
+
 ## [0.33.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.32.0...maf-compaction-v0.33.0) (2026-12-12)
 
 
