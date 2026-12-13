@@ -362,3 +362,16 @@ def test_a_tool_with_a_call_that_has_no_phrase_is_left_to_the_name_count() -> No
     text = f"{_TOOL}(top=5, no query) returned an overview mentioning 'scale rules'."
 
     assert _covered(messages, text) == []
+
+
+def test_calls_sharing_an_argument_are_told_apart_by_the_one_they_do_not_share() -> None:
+    queries = [f"topic {name}" for name in ("scale", "storage", "probes", "ingress")]
+    messages = _history(
+        *(_search(i, query, repo="contoso widgets") for i, query in enumerate(queries))
+    )
+
+    def account(query: str) -> str:
+        return f"{_TOOL} in 'contoso widgets' for '{query}' returned an overview."
+
+    assert _covered(messages, " ".join(map(account, queries[1:3]))) == ["c1", "c2"]
+    assert _covered(messages, f"{_TOOL} in 'contoso widgets' returned an overview.") == []

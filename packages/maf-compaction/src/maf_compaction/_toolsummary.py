@@ -30,7 +30,7 @@ import json
 import logging
 import re
 import string
-from bisect import bisect_left, bisect_right
+from bisect import bisect_left
 from collections import Counter, OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
@@ -1021,67 +1021,85 @@ def _call_citations(messages: Iterable[Message]) -> tuple[_CallCitation, ...]:
     )
 
 
-def _runs_on(
-    tokens: Sequence[str],
-    begin: int,
-    end: int,
-    span: tuple[int, int],
-    phrase: tuple[str, ...],
-    longer: tuple[str, ...],
-) -> bool:
-    """Return whether ``phrase`` at ``span`` is the start or middle of ``longer`` being quoted.
+type _Phrase = tuple[str, ...]
 
-    True when ``longer`` holds ``phrase`` and the account's next token on either side is the
-    one ``longer`` has there: the record went on quoting the other call, however far.
+
+class _ToolCalls:
+    """The calls of one tool as a record's accounts can quote them.
+
+    Built once for a reading of the records, so an account costs what it holds: which calls
+    own each phrase, and where each phrase sits inside a longer one, are not worked out again
+    for every account.
     """
-    size = len(phrase)
-    for at in range(len(longer) - size + 1):
-        if longer[at : at + size] != phrase:
-            continue
-        before = at > 0 and span[0] > begin and tokens[span[0] - 1] == longer[at - 1]
-        after = at + size < len(longer) and span[1] < end and tokens[span[1]] == longer[at + size]
-        if before or after:
-            return True
-    return False
 
+    def __init__(self, calls: Iterable[_CallCitation]) -> None:
+        self.calls = list(calls)
+        self.owners: dict[_Phrase, set[_CallCitation]] = {}
+        for call in self.calls:
+            for phrase in call[1] or ():
+                self.owners.setdefault(phrase, set()).add(call)
+        holding: dict[str, list[_Phrase]] = {}
+        for phrase in self.owners:
+            for token in set(phrase):
+                holding.setdefault(token, []).append(phrase)
+        #: For each phrase, the longer phrases that hold it and where.
+        self.inside: dict[_Phrase, list[tuple[_Phrase, int]]] = {
+            phrase: [
+                (longer, at)
+                for longer in holding[phrase[0]]
+                if len(longer) > len(phrase)
+                for at in range(len(longer) - len(phrase) + 1)
+                if longer[at : at + len(phrase)] == phrase
+            ]
+            for phrase in self.owners
+        }
+        #: Each call under the phrase of its that fewest calls share: a phrase every call
+        #: carries, a repository's name beside each query, then names no call to look at.
+        self.keyed: dict[_Phrase, list[_CallCitation]] = {}
+        for call in self.calls:
+            if call[1]:
+                rarest = min(call[1], key=lambda phrase: len(self.owners[phrase]))
+                self.keyed.setdefault(rarest, []).append(call)
+        #: The lengths of the phrases that begin with each token.
+        self.sizes: dict[str, set[int]] = {}
+        for phrase in self.owners:
+            self.sizes.setdefault(phrase[0], set()).add(len(phrase))
 
-def _account_call(
-    starts: Mapping[str, list[int]],
-    tokens: Sequence[str],
-    begin: int,
-    end: int,
-    calls: Sequence[_CallCitation],
-) -> _CallCitation | None:
-    """Return the one call that ``tokens[begin:end]``, a record's account of a tool, is about.
+    def cited(self, tokens: Sequence[str], begin: int, end: int) -> _CallCitation | None:
+        """Return the one call that ``tokens[begin:end]``, a record's account, is about.
 
-    A call is quoted when each of its argument phrases stands in the account somewhere the
-    record does not run on into a longer phrase of another call: *"scale rules examples"*
-    quotes the call that asked for it and not the one that asked for *"scale rules"*, whether
-    or not the rest of the longer call's arguments are there. An account is about one call,
-    so None when it quotes two.
-    """
-    cited: list[_CallCitation] = []
-    for call in calls:
-        for phrase in call[1] or ():
-            size = len(phrase)
-            places = starts.get(phrase[0], ())
-            # Bounded to the account: a common first token recurs across the whole record.
-            first = bisect_left(places, begin)
-            if not any(
-                tuple(tokens[place : place + size]) == phrase
-                and not any(
-                    _runs_on(tokens, begin, end, (place, place + size), phrase, longer)
-                    for other in calls
-                    if other != call
-                    for longer in other[1] or ()
-                    if len(longer) > size
-                )
-                for place in places[first : bisect_right(places, end - size, first)]
-            ):
-                break
-        else:
-            cited.append(call)
-    return cited[0] if len(cited) == 1 else None
+        A call is quoted when each of its argument phrases stands in the account somewhere
+        the record does not run on into a longer phrase of another call: *"scale rules
+        examples"* quotes the call that asked for it and not the one that asked for *"scale
+        rules"*, whether or not the rest of the longer call's arguments are there. An account
+        is about one call, so None when it quotes two.
+        """
+        # Per phrase found here: for each place it stands, the calls the record runs on into.
+        found: dict[_Phrase, list[set[_CallCitation]]] = {}
+        for place in range(begin, end):
+            for size in self.sizes.get(tokens[place], ()):
+                phrase = tuple(tokens[place : place + size])
+                if place + size > end or phrase not in self.inside:
+                    continue
+                into: set[_CallCitation] = set()
+                for longer, at in self.inside[phrase]:
+                    before = at > 0 and place > begin and tokens[place - 1] == longer[at - 1]
+                    after = (
+                        at + size < len(longer)
+                        and place + size < end
+                        and tokens[place + size] == longer[at + size]
+                    )
+                    if before or after:
+                        into |= self.owners[longer]
+                found.setdefault(phrase, []).append(into)
+        quoted = [
+            call
+            for call in {keyed for phrase in found for keyed in self.keyed.get(phrase, ())}
+            if all(
+                any(into <= {call} for into in found.get(phrase, ())) for phrase in call[1] or ()
+            )
+        ]
+        return quoted[0] if len(quoted) == 1 else None
 
 
 DEFAULT_RESULT_TOKEN_CACHE_BYTES: Final = 64 * 1024 * 1024
@@ -3677,7 +3695,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         Each record is read as accounts: an account runs from one mention of a tool the
         conversation calls to the next mention of any, or to the record's end. An account
         cites the one call of its tool whose string arguments it quotes, token for token
-        (:func:`_account_call`), so a phrase and a name from two accounts, or from two
+        (:meth:`_ToolCalls.cited`), so a phrase and a name from two accounts, or from two
         records, cite nothing between them.
 
         Every call in the conversation competes for an account, a candidate's or not and
@@ -3698,7 +3716,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         quotable = {call for call in behind if call[1]} | set(demand)
         # Every tool the conversation calls opens an account, whether or not a call of it can
         # be cited: what the record says of that tool is not an account of another.
-        by_tool: dict[str, list[_CallCitation]] = {
+        named: dict[str, list[_CallCitation]] = {
             str(content.name).lower(): []
             for message in messages
             for content in message.contents
@@ -3711,7 +3729,8 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         }
         for call in quotable:
             if call[0].lower() not in unread:
-                by_tool[call[0].lower()].append(call)
+                named[call[0].lower()].append(call)
+        by_tool = {tool: _ToolCalls(calls) for tool, calls in named.items()}
         accounts: Counter[_CallCitation] = Counter()
         for record in records:
             tokens = _tokens(record, assignments=True)
@@ -3720,7 +3739,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 starts.setdefault(token, []).append(position)
             marks = sorted(place for tool in by_tool for place in starts.get(tool, ()))
             for mark, end in zip(marks, [*marks[1:], len(tokens)], strict=False):
-                call = _account_call(starts, tokens, mark + 1, end, by_tool[tokens[mark]])
+                call = by_tool[tokens[mark]].cited(tokens, mark + 1, end)
                 if call is not None:
                     accounts[call] += 1
         cited: set[int] = set()
