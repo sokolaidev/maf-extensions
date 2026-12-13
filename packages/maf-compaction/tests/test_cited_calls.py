@@ -346,3 +346,15 @@ def test_calls_sharing_a_call_id_are_told_apart_by_their_own_ids() -> None:
 
     assert "[result of call 2]\nof limits" in transcript
     assert "[result of call 1]\nof scale" in transcript
+
+
+def test_an_account_that_does_not_name_its_calls_tool_marks_nothing() -> None:
+    messages = _searches(3)
+    groups = _half(messages).unrecorded_groups(messages)
+    keys = [tool_group_key(messages, group) for group in groups]
+    answer = (
+        f"[call 1] An overview of how the service scales was returned. {_account(2)} "
+        f"[call 3] research_docs returned an overview."
+    )
+
+    assert read_citations(messages, groups, answer)[0] == (keys[1],)

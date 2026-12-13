@@ -67,9 +67,6 @@ _RESULT_LABEL: Final[str] = "[result of call {number}]\n"
 #: A call's marker as an answer carries it, with the space that follows.
 _MARKER: Final[re.Pattern[str]] = re.compile(r"\[call (\d+)\]\s*")
 
-#: What an account must hold to be one: a letter or a digit, not punctuation alone.
-_WORD: Final[re.Pattern[str]] = re.compile(r"\w")
-
 #: What the summarizer is asked when it writes the record the agent's model never wrote.
 #:
 #: The same guidance the recall tool gives that model for its ``values`` argument, so both
@@ -215,33 +212,43 @@ def read_citations(
 
     ``groups`` are the ones :func:`tool_transcript` rendered for the request this answers, in
     that order, so a marker's number is the call the request gave it to. A marker counts when
-    words, not punctuation alone, follow it before the next marker or the answer's end; the
-    last one in an answer cut off at the output limit does not, since its account may be cut
-    with it. A group is marked when every one of its calls is.
+    the account behind it, up to the next marker or the answer's end, names that call's tool:
+    the marker says which call, and the name is what the count over tool names asks of a
+    record, so a marked group has met that rule for its own calls. The last marker in an
+    answer cut off at the output limit does not count, since its account may be cut with it.
+    A group is marked when every one of its calls is.
 
     Returns:
         The :func:`tool_group_key` of each marked group, and the answer's text as a record
         keeps it: the markers mean nothing outside the request that numbered the calls.
     """
-    found = list(_MARKER.finditer(text))
-    marked = {
-        int(marker.group(1))
-        for marker, after in zip(found, [*found[1:], None], strict=False)
-        if _WORD.search(text, marker.end(), len(text) if after is None else after.start())
-        and not (incomplete and after is None)
-    }
-    keys: list[str] = []
-    number = 1
-    for group in groups:
-        calls = sum(
-            content.type == "function_call"
+    spans = [
+        [
+            str(content.name or "")
             for message in messages[group["start_index"] : group["end_index"] + 1]
             for content in message.contents
-        )
+            if content.type == "function_call"
+        ]
+        for group in groups
+    ]
+    tools = dict(enumerate((name for names in spans for name in names), 1))
+    found = list(_MARKER.finditer(text))
+    marked: set[int] = set()
+    for marker, after in zip(found, [*found[1:], None], strict=False):
+        number = int(marker.group(1))
+        name = tools.get(number)
+        if not name or (incomplete and after is None):
+            continue
+        named = re.compile(rf"(?<!\w){re.escape(name)}(?!\w)", re.IGNORECASE)
+        if named.search(text, marker.end(), len(text) if after is None else after.start()):
+            marked.add(number)
+    keys: list[str] = []
+    number = 1
+    for group, names in zip(groups, spans, strict=True):
         key = tool_group_key(messages, group)
-        if calls and key is not None and marked.issuperset(range(number, number + calls)):
+        if names and key is not None and marked.issuperset(range(number, number + len(names))):
             keys.append(key)
-        number += calls
+        number += len(names)
     return tuple(keys), _MARKER.sub("", text).strip()
 
 
