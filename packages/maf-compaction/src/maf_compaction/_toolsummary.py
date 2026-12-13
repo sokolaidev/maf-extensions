@@ -3687,9 +3687,10 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         contains. Calls made twice in front of the anchor need an account each; one made
         again behind it does not take away what a record in front already covers.
 
-        A tool one of whose calls has arguments that cannot be read as phrases is left out:
-        what an account of it quotes may be those arguments, so none of its calls is cited
-        and its groups stay with the name count.
+        A tool one of whose calls has no phrase to be cited by, its arguments holding no
+        string or not readable as phrases, is left out: an account of that call may quote
+        anything, another call's query included, so none of the tool's calls is cited and
+        its groups stay with the name count.
         """
         if all(values for _, _, values in candidates):
             return set()
@@ -3707,7 +3708,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         unread = {
             name.lower()
             for name, phrases in (*_call_citations(messages[:anchor]), *behind)
-            if phrases is None
+            if not phrases
         }
         for call in quotable:
             if call[0].lower() not in unread:

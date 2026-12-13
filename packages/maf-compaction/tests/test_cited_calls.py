@@ -352,3 +352,10 @@ def test_a_call_whose_arguments_a_pass_shortened_is_left_to_the_name_count() -> 
     shortened = writes()
     shortened[2].additional_properties[SUPERSEDED_ARGUMENTS_KEY] = {"0": "digest"}
     assert _covered(shortened, text) == []
+
+
+def test_a_tool_with_a_call_that_has_no_phrase_is_left_to_the_name_count() -> None:
+    messages = _history(_search(0, None), _search(1, "scale rules"))
+    text = f"{_TOOL}(top=5, no query) returned an overview mentioning 'scale rules'."
+
+    assert _covered(messages, text) == []
