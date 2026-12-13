@@ -375,3 +375,31 @@ def test_calls_sharing_an_argument_are_told_apart_by_the_one_they_do_not_share()
 
     assert _covered(messages, " ".join(map(account, queries[1:3]))) == ["c1", "c2"]
     assert _covered(messages, f"{_TOOL} in 'contoso widgets' returned an overview.") == []
+
+
+def test_a_backslash_the_call_sent_is_not_read_as_an_escape() -> None:
+    messages = _history(_search(0, r"scale\nrules"), _search(1, "storage mounts"))
+
+    assert _covered(messages, _cite("scale rules")) == []
+    assert _covered(messages, _cite(r"scale\\nrules")) == ["c0"]
+
+
+def test_two_arguments_quoted_apart_are_not_one_longer_query() -> None:
+    messages = _history(
+        _search(0, "scale rules examples"),
+        _search(1, "scale rules", filter="examples"),
+    )
+
+    assert _covered(messages, f"{_TOOL} for 'scale rules', 'examples' returned a page.") == ["c1"]
+    assert _covered(messages, _cite("scale rules examples")) == ["c0"]
+
+
+def test_a_tools_name_inside_a_quoted_argument_is_not_a_mention_of_it() -> None:
+    for query in ("status scale rules", "scale rules status examples"):
+        messages = _history(
+            _search(0, query),
+            _search(1, "storage mounts"),
+            _search(2, "deploy", tool="status"),
+        )
+
+        assert _covered(messages, _cite(query), slice(0, 2)) == ["c0"]
