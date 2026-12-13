@@ -986,6 +986,26 @@ def tool_group_key(messages: list[Message], group: dict[str, Any]) -> str | None
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def _markable_groups(messages: list[Message]) -> dict[str, int]:
+    """Return where each tool group a mark can name ends, by its :func:`tool_group_key`.
+
+    Every tool group in the list is read, held ones included. A key two groups share is left
+    out: it cannot say which of them a mark was for.
+    """
+    ends: dict[str, int] = {}
+    shared: set[str] = set()
+    for group in group_messages(messages):
+        if group.get("kind") != "tool_call":
+            continue
+        key = tool_group_key(messages, group)
+        if key is None:
+            continue
+        if key in ends:
+            shared.add(key)
+        ends[key] = int(group["end_index"])
+    return {key: end for key, end in ends.items() if key not in shared}
+
+
 DEFAULT_RESULT_TOKEN_CACHE_BYTES: Final = 64 * 1024 * 1024
 # Bump when group text, distinctive tokens or table-row handling changes their meaning.
 _RESULT_TOKEN_VERSION: Final = 2
@@ -3072,14 +3092,17 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             if tools:
                 for replacement in replacements:
                     replacement.additional_properties[RECORD_TOOLS_KEY] = list(tools)
-            cites = sorted(
-                {
-                    str(key)
-                    for group in groups
-                    for message in messages[group["start_index"] : group["end_index"] + 1]
-                    for key in message.additional_properties.get(RECORD_CITES_KEY, ())
-                }
-            )
+            # A mark moves with the merge only while the list still holds the one group it
+            # was made for, in front of the record that carries it. Moved behind a later call
+            # that reuses the key of a group since trimmed away, it would cover that call.
+            carried = {
+                (index, str(key))
+                for group in groups
+                for index in range(group["start_index"], group["end_index"] + 1)
+                for key in messages[index].additional_properties.get(RECORD_CITES_KEY, ())
+            }
+            markable = _markable_groups(messages) if carried else {}
+            cites = sorted({key for index, key in carried if markable.get(key, index) < index})
             # Only onto a merge that comes out as one record. Of several parts none can be
             # said to hold a marked call's account, and each outlives the others. The merged
             # text is not read for the marks it keeps, so each such merge is logged.
@@ -3603,19 +3626,11 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         cited: set[int] = set()
         if cites:
             keyed = [(tool_group_key(messages, group), group) for group, _, _ in candidates]
-            # Counted over every tool group in the list, held ones and later ones included:
-            # a key another group shares cannot say which of them the mark was for.
-            shared = Counter(
-                tool_group_key(messages, group)
-                for group in group_messages(messages)
-                if group.get("kind") == "tool_call"
-            )
+            markable = _markable_groups(messages)
             cited = {
                 int(group["start_index"])
                 for key, group in keyed
-                if key is not None
-                and shared[key] == 1
-                and int(group["end_index"]) < cites.get(key, -1)
+                if key in markable and int(group["end_index"]) < cites.get(key, -1)
             }
         return record, quoted, named, cited
 

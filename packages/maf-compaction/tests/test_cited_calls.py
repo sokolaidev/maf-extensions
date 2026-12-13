@@ -403,3 +403,21 @@ def test_a_mark_is_for_a_group_in_front_of_the_record_that_carries_it() -> None:
 
     assert covered(6) == ["c1"], "the premise: a record behind the group it marks covers it"
     assert covered(4) == [], "a record in front of a call was not written about that call"
+
+
+def test_a_merge_passes_a_mark_on_only_from_behind_the_group_it_was_made_for() -> None:
+    def carried(place: int) -> object:
+        messages = _searches(1)
+        key = tool_group_key(messages, _half(messages).unrecorded_groups(messages)[0])
+        record = build_record_message(f"{_TOOL} returned an overview.")
+        record.additional_properties[RECORD_CITES_KEY] = [key]
+        messages.insert(place, record)
+        annotate_message_groups(messages, force_reannotate=True)
+        groups = group_messages(messages)
+        source = next(group for group in groups if group["start_index"] == place)
+        (merged,) = merged_record_messages(["one record"], "lineage")
+        _half(messages)._apply_merges(messages, [([source], [merged])], groups, {}, None)
+        return merged.additional_properties.get(RECORD_CITES_KEY)
+
+    assert carried(4), "the premise: a record behind the group it marks passes the mark on"
+    assert carried(2) is None, "in front of the only group with that key, the mark is not its"
