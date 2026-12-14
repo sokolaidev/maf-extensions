@@ -188,6 +188,55 @@ async def test_a_held_record_write_is_applied_once_the_cache_lapses_or_the_room_
         await work.close()
 
 
+async def test_a_write_published_while_the_pass_drains_is_counted(monkeypatch):
+    monkeypatch.setattr("maf_compaction._composed.time", lambda: NOW)
+    strategy, work, outgoing = await _prepared_writes()
+    try:
+        strategy.merge_cache_seconds = CACHE_SECONDS
+        strategy.last_call_at = NOW - CACHE_SECONDS
+        writes = list(work._ready)
+        original = strategy._apply_record_answers
+        drained: list[int] = []
+
+        async def publishing(messages, prepared):
+            if not drained:
+                work._ready.append(writes[0])
+            drained.append(len(prepared))
+            return await original(messages, prepared)
+
+        monkeypatch.setattr(strategy, "_apply_record_answers", publishing)
+        assert await strategy._apply_ready_merges(outgoing, over=False)
+        assert drained == [len(writes), 1], "the premise: the last drain took the late write"
+        assert strategy._merge_event_counts["write_applied[cold_cache]"] == len(writes) + 1
+    finally:
+        await work.close()
+
+
+async def test_a_merge_published_while_writes_drain_is_counted_applied(monkeypatch):
+    _, other, _ = await _prepared_writes()
+    writes = [item for item in other._ready if isinstance(item, PreparedWrite)]
+    await other.close()
+    strategy, work, messages = await ready(monkeypatch, last_call_ago=CACHE_SECONDS)
+    try:
+        merges, work._ready[:] = list(work._ready), writes
+        assert not work.merges_ready(), "the premise: only writes are ready when the pass starts"
+        applied: list[object] = []
+
+        async def record(_messages, prepared):
+            if not applied:
+                work._ready.extend(merges)
+            applied.extend(prepared)
+            return bool(prepared)
+
+        monkeypatch.setattr(strategy, "_apply_record_answers", record)
+        assert await strategy._apply_ready_merges(messages, over=False)
+        assert applied == [*writes, *merges]
+        assert strategy._merge_event_counts["ready_applied[cold_cache]"] == 1
+        assert strategy._merge_event_counts["write_applied[cold_cache]"] == len(writes)
+    finally:
+        await work.close()
+
+
 async def test_without_a_cache_lifetime_a_prepared_write_is_applied_as_before(monkeypatch):
     monkeypatch.setattr("maf_compaction._composed.time", lambda: NOW)
     strategy, work, outgoing = await _prepared_writes()
