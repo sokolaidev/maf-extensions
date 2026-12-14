@@ -199,7 +199,7 @@ from ._superseded import (
     ResourceTool,
     SupersededResourceCompactionStrategy,
 )
-from ._tool_rounds import SettledDecline, SettledTools
+from ._tool_rounds import ROUND_SHAPES, SettledDecline, SettledTools, round_properties
 from ._toolsummary import (
     CONSOLIDATE_EXCLUDE_REASON,
     PRESERVE_REASON_UNCOVERED,
@@ -1752,6 +1752,17 @@ def _meets_gain_floor(saved: int, replaced: int, fraction: float) -> bool:
     meets the floor exactly, as ``0.14 * 100`` does, and would refuse it.
     """
     return saved / replaced >= fraction
+
+
+#: Where a round that is not one plain tool call stood, for the pass line.
+_LAST_ROUND: Final[str] = "last round of the pass before"
+_ADDED_ROUND: Final[str] = "added round"
+
+
+def _refused_round(where: str, last: list[Message]) -> tuple[str, ...]:
+    """Name where a refused round stood and the extra properties it carries."""
+    keys = round_properties(last[0], last[1]) if len(last) == 2 else ()
+    return (where, *(f"property {key}" for key in keys))
 
 
 def _responses(messages: list[Message]) -> int:
@@ -4205,6 +4216,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     carried.settled_decline = settled
                 if settled is SettledDecline.CHANGED:
                     carried.settled_edits = self._list_edits
+                elif settled in ROUND_SHAPES:
+                    carried.settled_edits = _refused_round(_LAST_ROUND, messages[-2:])
             elif len(carried.view) == len(messages):
                 carried.settled_tools = settled
             else:
@@ -4317,7 +4330,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     )
                     if before != now
                 )
-            elif tokens is SettledDecline.CHANGED:
+            elif steady is not None and tokens in ROUND_SHAPES:
+                named = (_ADDED_ROUND, *(f"property {key}" for key in steady.refused_properties))
+            elif tokens is SettledDecline.CHANGED or tokens in ROUND_SHAPES:
                 named = edits
             moved = f" ({', '.join(named)})" if named else ""
             steady = None
