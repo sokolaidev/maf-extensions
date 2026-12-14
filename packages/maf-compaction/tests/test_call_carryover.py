@@ -729,12 +729,20 @@ def test_a_plain_round_still_gives_its_call_id() -> None:
 
 def test_the_parts_that_changed_the_list_are_named_in_pass_order() -> None:
     stages = [stage.value for stage in PassStage]
-    named = [edit.value for edit in ListEdit if edit is not ListEdit.USER_SUMMARIES]
+    # Summaries and background answers are put back inside another stage.
+    named = [
+        edit.value
+        for edit in ListEdit
+        if edit not in {ListEdit.USER_SUMMARIES, ListEdit.BACKGROUND}
+    ]
     assert named == [stage for stage in stages if stage in named]
     # Summaries are put back after the record phase, at the start of the user-turn phase.
     order = list(ListEdit)
     assert order.index(ListEdit.RECORDS) < order.index(ListEdit.USER_SUMMARIES)
     assert order.index(ListEdit.USER_SUMMARIES) < order.index(ListEdit.USER_TURNS)
+    # Ready background answers are applied at the start of the chain stage.
+    assert order.index(ListEdit.USER_TURNS) < order.index(ListEdit.BACKGROUND)
+    assert order.index(ListEdit.BACKGROUND) < order.index(ListEdit.CHAIN)
 
 
 @pytest.mark.parametrize(("shape", "share"), _SHAPES)
