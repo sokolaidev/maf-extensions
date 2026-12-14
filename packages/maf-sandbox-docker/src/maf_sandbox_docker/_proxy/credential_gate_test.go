@@ -403,13 +403,18 @@ func TestMAFCredentialResponseContentType(t *testing.T) {
 		name  string
 		types []string
 		want  string
+		flush bool
 	}{
-		{"missing", nil, "application/octet-stream"},
-		{"blank", []string{" "}, "application/octet-stream"},
-		{"ambiguous", []string{"text/event-stream", "text/html"}, "application/octet-stream"},
-		{"declared", []string{"text/plain; charset=utf-8"}, "text/plain; charset=utf-8"},
-		{"html", []string{"text/html"}, "text/html"},
-		{"events", []string{"text/event-stream; charset=utf-8"}, "text/event-stream; charset=utf-8"},
+		{"missing", nil, "application/octet-stream", false},
+		{"blank", []string{" "}, "application/octet-stream", false},
+		{"ambiguous", []string{"text/event-stream", "text/html"}, "application/octet-stream", false},
+		{"combined", []string{"text/event-stream, text/html"}, "application/octet-stream", false},
+		{"bad parameter", []string{"text/event-stream; charset=utf-8, text/html"}, "application/octet-stream", false},
+		{"missing subtype", []string{"text"}, "application/octet-stream", false},
+		{"quoted comma", []string{`text/plain; label="a,b"`}, `text/plain; label="a,b"`, false},
+		{"html", []string{"text/html"}, "text/html", false},
+		{"prefix", []string{"text/event-stream-extra"}, "text/event-stream-extra", false},
+		{"events", []string{"Text/Event-Stream; charset=utf-8"}, "Text/Event-Stream; charset=utf-8", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			transport := &http.Transport{Protocols: new(http.Protocols)}
@@ -433,6 +438,7 @@ func TestMAFCredentialResponseContentType(t *testing.T) {
 			defer resp.Body.Close()
 			require.Equal(t, http.StatusOK, resp.StatusCode)
 			require.Equal(t, responseBody, w.Body.String())
+			require.Equal(t, tc.flush, w.Flushed)
 			require.Equal(t, []string{tc.want}, resp.Header.Values("Content-Type"))
 			require.Equal(t, []string{"nosniff"}, resp.Header.Values("X-Content-Type-Options"))
 		})
