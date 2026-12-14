@@ -110,6 +110,8 @@ async def test_strategy_reaches_recorded_independent_decisions(monkeypatch):
         report = await shadow.measure_split_record_roles(
             history, task=case.task, task_role=case.role, deployment="replay", send=send
         )
+        for request in report.request_details:
+            assert request.error is None, (case.key, request.stage)
         (observation,) = report.observations
         assert (observation.strategy_outcome, observation.route) == ("accepted", "judge")
         assert (case.key, observation.decision) == (expected["case"], expected["split"])
