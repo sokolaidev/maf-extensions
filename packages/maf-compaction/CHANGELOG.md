@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.36.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.35.0...maf-compaction-v0.36.0) (2026-12-14)
+
+
+### Features
+
+* **compaction:** hold prepared record writes while the prompt cache is warm ([#3419](https://github.com/sokolaidev/maf-extensions/issues/3419)) ([0fca10a](https://github.com/sokolaidev/maf-extensions/commit/0fca10a24803103375af32f6a8f9a8016da97fb7))
+
+
+### Fixes
+
+* **compaction:** list the values to quote for every call in a summarizer record request ([#3418](https://github.com/sokolaidev/maf-extensions/issues/3418)) ([ac51840](https://github.com/sokolaidev/maf-extensions/commit/ac51840b277ac7ea6d7bc6b543c366df466f4680))
+* **compaction:** name a record, a recall, a hosted and an informational call apart when settled rounds are not reused ([#3416](https://github.com/sokolaidev/maf-extensions/issues/3416)) ([ebfb1dd](https://github.com/sokolaidev/maf-extensions/commit/ebfb1ddc3fb66b79dd3862f34cf55231aa448f0b))
+
 ## [0.35.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.34.0...maf-compaction-v0.35.0) (2026-12-14)
 
 
