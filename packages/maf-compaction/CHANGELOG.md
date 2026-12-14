@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.35.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.34.0...maf-compaction-v0.35.0) (2026-12-14)
+
+
+### Features
+
+* **compaction:** name why a round is not one plain tool call when settled rounds are not reused ([#3411](https://github.com/sokolaidev/maf-extensions/issues/3411)) ([3ca1074](https://github.com/sokolaidev/maf-extensions/commit/3ca1074f60474e34a0b71462c5e25d8b5b7ba818))
+* **compaction:** say why a summarizer record leaves tool groups uncovered ([#3408](https://github.com/sokolaidev/maf-extensions/issues/3408)) ([f63c48e](https://github.com/sokolaidev/maf-extensions/commit/f63c48e314d9e4a0f7d1709cd307c36dd36cd810))
+
 ## [0.34.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.33.0...maf-compaction-v0.34.0) (2026-12-13)
 
 
