@@ -18,6 +18,8 @@ Existing guards and conclusive local role comparisons run first. For unresolved 
 
 Each transport request carries one question. A mixed replacement uses up to three requests. `max_requests` defaults to three **per pass**, and `timeout_seconds` defaults to five per request. Each entry in `request_details` records the candidate ID, stage, selected label and probability, elapsed time, available token counts and any error. A completed check without a veto yields `accept/no_veto`. An incomplete change check yields `undecided` unless another component independently establishes a veto. Split measurements use fresh model responses within each pass and share an identical candidate only within that pass.
 
+The independent prose check can miss directions such as “use the first destination listed above” because it cannot see the candidate’s field order. The [positional-reference qualification](research/positional-role-qualification.md) compares reporting an undecided result with budgeting another shadow question for these cases.
+
 ## Disclosure boundary
 
 The host authorizes disclosure by explicitly calling `measure_record_roles` with a judge and a positive request budget. Ordinary strategy calls make no record-role decision requests. The separately configured input-prompt hook described below can make prompt decisions before generation. `max_requests=0` permits local comparison only and reports unresolved cases as `request_budget`; it does not mean that a configured service failed. This measurement entry point applies ordinary compaction first and judges afterward. Its verdicts do not authorize or undo edits. Verdict persistence is opt-in through the identity described below. Source retention in the qualification policy is distinct from runtime enforcement.
