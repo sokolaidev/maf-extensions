@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import logging
 import threading
 from typing import Any
@@ -25,6 +26,7 @@ from agent_framework import (
     create_harness_agent,
 )
 from agent_framework._compaction import (
+    EXCLUDE_REASON_KEY,
     EXCLUDED_KEY,
     GROUP_ANNOTATION_KEY,
     SUMMARY_OF_GROUP_IDS_KEY,
@@ -32,6 +34,7 @@ from agent_framework._compaction import (
     group_messages,
     set_excluded,
 )
+from agent_framework._types import SKILL_CONTEXT_NAME_KEY
 from agent_framework.exceptions import ChatClientInvalidRequestException
 from test_call_carryover import _read
 from test_pass_seconds import _ticking
@@ -39,12 +42,13 @@ from test_persisted_view_passes import _modes
 from test_record_instruction import record
 from test_refetchable import history as refetch_history
 from test_superseded import TOKENIZER, _composed, _exchange, _file_conversation, _on, _stale
-from test_toolsummary import _TABLE_HEADER, _conversation, _quota_rows
+from test_toolsummary import _TABLE_HEADER, _conversation, _quota_rows, _record_messages
 
 from maf_compaction import (
     CompactionStack,
     InMemoryViewStore,
     RecallGate,
+    RecordAwareUnloadSkillsCompactionStrategy,
     SessionCompactionRegistry,
     SessionToolResultRecallMiddleware,
     ToolResultRecallMiddleware,
@@ -52,12 +56,13 @@ from maf_compaction import (
     _usersummary,
     make_recall_tool,
     make_session_recall_tool,
+    set_preserved,
 )
 from maf_compaction._handed_form import handed_form
 from maf_compaction._host_exclusions import HostDecisions, host_exclusions, replay_exclusions
 from maf_compaction._pass_seconds import PassSeconds
 from maf_compaction._preserve import HOST_EXCLUSION, is_host_excluded
-from maf_compaction._record_replay import window_message_key
+from maf_compaction._record_replay import RECORD_ANCHOR_EXCLUDE_REASON, window_message_key
 from maf_compaction._request import RECALL_PROMPT_KEY
 from maf_compaction._tool_rounds import SettledTools
 from maf_compaction._toolsummary import _reasoning_prefix_guarded
@@ -158,6 +163,124 @@ async def test_harness_unloads_skill_before_next_request_and_restores_the_stored
     assert ("recall" in str(client.choices[-1])) == large_skill
     with pytest.raises(ChatClientInvalidRequestException, match="requires client-managed history"):
         await agent.run("Continue.", session=session, options={"store": True})
+
+
+@pytest.mark.parametrize("record_aware", [False, True])
+async def test_harness_skill_unload_after_record_loss(
+    record_aware: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    selector = (
+        RecordAwareUnloadSkillsCompactionStrategy
+        if record_aware
+        else UnloadSkillsCompactionStrategy
+    )
+    trigger = AgentTriggeredCompactionStrategy(selector())
+    first = _composed(host_strategies={"unload": trigger})
+    gate = RecallGate()
+    stack = CompactionStack(
+        first,
+        gate,
+        ToolResultRecallMiddleware(
+            trigger_fraction=1.0, max_input_tokens=2000, tokenizer=TOKENIZER, arm=gate.arm
+        ),
+    )
+    registry = SessionCompactionRegistry(lambda: stack)
+    before = first.compact_before
+    raw: list[Message] = []
+    state: dict[str, Any] = {}
+
+    async def with_record(messages: list[Message], *, options: dict[str, Any]) -> bool:
+        if not any(
+            c.type == "function_result" and c.call_id == "call-2" for c in messages[-1].contents
+        ):
+            return await before(messages, options=options)
+        raw.extend(copy.deepcopy(messages))
+        trigger_at = next(
+            i for i, m in enumerate(messages) if any(c.call_id == "call-2" for c in m.contents)
+        )
+        prefix = messages[:trigger_at] + _record_messages("load_skill: " + _BODY)
+        first.tool_results.keep_head_groups = 0
+        first.tool_results.trigger_fraction = 0.001
+        await first.tool_results(prefix)
+        hidden = [m for m in prefix if any(c.call_id == "call-1" for c in m.contents)]
+        assert len(hidden) == 2 and all(
+            m.additional_properties.get(EXCLUDE_REASON_KEY) == RECORD_ANCHOR_EXCLUDE_REASON
+            for m in hidden
+        )
+        messages[:trigger_at] = prefix
+        changed = await before(messages, options=options)
+        state.update(json.loads(json.dumps(first.session_state())))
+        assert all(is_host_excluded(m) == record_aware for m in hidden)
+        return changed
+
+    monkeypatch.setattr(first, "compact_before", with_record)
+    client = _Client()
+    skill = InlineSkill(
+        frontmatter=SkillFrontmatter(name="inventory", description="Inventory lookup"),
+        instructions=_BODY,
+    )
+    agent = create_harness_agent(
+        client,
+        name="unloader",
+        disable_compaction=True,
+        disable_todo=True,
+        disable_web_search=True,
+        disable_mode=True,
+        disable_file_memory=True,
+        skills_provider=SkillsProvider(skill, disable_load_skill_approval=True),
+        tools=[trigger.tool, _read],
+        middleware=[SessionToolResultRecallMiddleware(registry, compact_before=True)],
+    )
+    await agent.run("Inspect inventory.", session=agent.create_session())
+    assert _BODY in str([m.to_dict() for m in client.sent[1]])
+    assert not any(c.call_id == "call-1" for m in client.sent[2] for c in m.contents)
+    assert state["decisions"]["host_exclusions"]["consumed"]
+    restored = _composed(host_strategies={"unload": AgentTriggeredCompactionStrategy(selector())})
+    restored.restore_session_state(state)
+    raw.append(Message("user", ["Load inventory again."]))
+    reloaded = _exchange("again", "load_skill", {"skill_name": "inventory"}, _BODY)
+    reloaded[-1].contents[0].additional_properties[SKILL_CONTEXT_NAME_KEY] = "inventory"
+    raw.extend(reloaded)
+    await restored.compact_before(raw, options={})
+    assert not any(m.additional_properties.get(EXCLUDED_KEY) for m in reloaded)
+    load = [m for m in raw if any(c.call_id == "call-1" for c in m.contents)]
+    assert len(load) == 2 and all(
+        bool(m.additional_properties.get(EXCLUDED_KEY)) == record_aware for m in load
+    )
+
+
+async def test_record_aware_unload_matches_provenance_and_respects_other_owners() -> None:
+    trigger = AgentTriggeredCompactionStrategy(
+        RecordAwareUnloadSkillsCompactionStrategy(tool_name="forget")
+    )
+    groups = {
+        name: _exchange(name, "read_skill_resource", {"skill_name": "inventory"}, "resource")
+        for name in ("matching", "other", "missing", "failed", "partial", "external", "held")
+    }
+    for name, members in groups.items():
+        result = members[-1].contents[0]
+        if name != "missing":
+            result.additional_properties[SKILL_CONTEXT_NAME_KEY] = (
+                "other" if name == "other" else "inventory"
+            )
+        for message in members:
+            set_excluded(message, excluded=True, reason=RECORD_ANCHOR_EXCLUDE_REASON)
+    groups["failed"][-1].contents[0].exception = "failed"
+    set_excluded(groups["partial"][0], excluded=False)
+    set_excluded(groups["external"][0], excluded=True, reason="external")
+    set_preserved(groups["held"][0], preserved=True, reason="application")
+    unload = _exchange("u", "forget", {"skill_name": "inventory"}, "done")
+    unload[0].contents.insert(0, Content.from_text_reasoning(text="think", protected_data="signed"))
+    unload[-1].contents[0].items = await trigger.tool.invoke(arguments={"skill_name": "inventory"})
+    messages = [m for members in groups.values() for m in members] + unload
+    strategy = _composed(host_strategies={"unload": trigger})
+    await strategy(messages)
+    assert all(is_host_excluded(m) for m in groups["matching"])
+    for name, members in groups.items():
+        if name != "matching":
+            assert not any(is_host_excluded(m) for m in members), name
+    assert groups["external"][0].additional_properties[EXCLUDE_REASON_KEY] == "external"
+    assert not groups["partial"][0].additional_properties.get(EXCLUDED_KEY)
 
 
 @pytest.mark.parametrize("bad", ["partial", "content", "insert", "reinclude"])

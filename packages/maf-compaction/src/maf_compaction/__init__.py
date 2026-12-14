@@ -70,6 +70,7 @@ from ._composed import (
 )
 from ._decision_roles import make_decision_role_judge
 from ._handed_form import handed_form
+from ._host_exclusions import RecordAwareUnloadSkillsCompactionStrategy
 from ._judge_policy import RecordRoleIdentity, RecordRolePolicy, RecordRoleRubric
 from ._media import MediaTokenEstimator
 from ._nested import find_nested_strategy
@@ -187,6 +188,7 @@ from ._usersummary import (
 from ._view_stores import VIEW_PREFIX, BlobViewStore, FileViewStore, view_name
 
 __all__ = [
+    "RecordAwareUnloadSkillsCompactionStrategy",
     "make_systemone_prompt_judge",
     "PromptDecision",
     "PromptInput",
