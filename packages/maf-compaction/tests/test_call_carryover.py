@@ -70,6 +70,7 @@ from maf_compaction import (
     make_session_record_merge_middleware,
 )
 from maf_compaction._anchored import AnchoredCompactionStrategy, _is_marker
+from maf_compaction._artifacts import RECORD_MARKER
 from maf_compaction._carryover import CarriedView, Handed, _positions, _removals_unfit, apply_view
 from maf_compaction._composed import ListEdit
 from maf_compaction._pass_seconds import PassStage
@@ -673,6 +674,14 @@ def _rich() -> tuple[Message, Message]:
     return call, result
 
 
+def _record() -> tuple[Message, Message]:
+    call, _ = _plain_round(name=RECALL_TOOL_NAME)
+    result = Message(
+        "tool", [Content.from_function_result(call_id="c1", result=f"{RECORD_MARKER} kept")]
+    )
+    return call, result
+
+
 def _hosted() -> tuple[Message, Message]:
     call, result = _plain_round()
     call.contents[0].hosted = True
@@ -698,6 +707,7 @@ def _not_a_pair() -> tuple[Message, Message]:
         (_excluded, SettledDecline.EXCLUDED_OR_SUMMARY),
         (_two_calls, SettledDecline.SEVERAL_CALLS),
         (_text_only, SettledDecline.CALL_CONTENT),
+        (_record, SettledDecline.RECORD_CALL),
         (lambda: _plain_round(name=RECALL_TOOL_NAME), SettledDecline.RECALL_CALL),
         (_hosted, SettledDecline.HOSTED_CALL),
         (_informational, SettledDecline.INFORMATIONAL_CALL),
