@@ -18,7 +18,7 @@ from maf_compaction import (
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     observe_record_merges,
 )
-from maf_compaction._composed import _RecordMergeWork
+from maf_compaction._composed import ListEdit, _RecordMergeWork
 from maf_compaction._session import LAST_CALL_AT_STATE, CompactionStack
 from maf_compaction._summarizer_records import PreparedWrite
 
@@ -148,28 +148,67 @@ async def _prepared_writes() -> tuple[
     return strategy, work, [*deepcopy(messages), call, result]
 
 
-async def test_a_prepared_record_write_is_applied_while_the_cache_is_warm(monkeypatch):
+async def test_a_prepared_record_write_waits_while_the_cache_is_warm(monkeypatch):
     monkeypatch.setattr("maf_compaction._composed.time", lambda: NOW)
     strategy, work, outgoing = await _prepared_writes()
     try:
         strategy.merge_cache_seconds = CACHE_SECONDS
         strategy.last_call_at = NOW - 1
-        assert await strategy._apply_ready_merges(outgoing, over=False)
-        assert strategy.records_written == len(_written(outgoing)) > 0
-        assert not work._ready
-        assert not any(key.startswith("ready_") for key in strategy._merge_event_counts)
+        writes = list(work._ready)
+        before = [message.to_dict() for message in outgoing]
+        assert not await strategy._apply_ready_merges(outgoing, over=False)
+        assert [message.to_dict() for message in outgoing] == before
+        assert strategy.records_written == 0
+        assert work._ready == writes, "the writes wait for the cache to lapse"
+        assert strategy._merge_event_counts["write_deferred[warm_cache]"] == len(writes)
     finally:
         await work.close()
 
 
-async def test_a_warm_pass_holds_merges_and_applies_the_writes_beside_them(monkeypatch):
+@pytest.mark.parametrize(
+    ("last_call_ago", "over", "reason"),
+    [(CACHE_SECONDS, False, "cold_cache"), (1, True, "over_budget"), (None, False, "no_call")],
+)
+async def test_a_held_record_write_is_applied_once_the_cache_lapses_or_the_room_is_needed(
+    monkeypatch, last_call_ago, over, reason
+):
+    monkeypatch.setattr("maf_compaction._composed.time", lambda: NOW)
+    strategy, work, outgoing = await _prepared_writes()
+    try:
+        strategy.merge_cache_seconds = CACHE_SECONDS
+        strategy.last_call_at = NOW - 1
+        writes = len(work._ready)
+        assert not await strategy._apply_ready_merges(outgoing, over=False), "the premise"
+        strategy.last_call_at = None if last_call_ago is None else NOW - last_call_ago
+        assert await strategy._apply_ready_merges(outgoing, over=over)
+        assert strategy.records_written == len(_written(outgoing)) > 0
+        assert not work._ready
+        assert strategy._merge_event_counts[f"write_applied[{reason}]"] == writes
+    finally:
+        await work.close()
+
+
+async def test_without_a_cache_lifetime_a_prepared_write_is_applied_as_before(monkeypatch):
+    monkeypatch.setattr("maf_compaction._composed.time", lambda: NOW)
+    strategy, work, outgoing = await _prepared_writes()
+    try:
+        strategy.last_call_at = NOW - 1
+        assert await strategy._apply_ready_merges(outgoing, over=False)
+        assert strategy.records_written == len(_written(outgoing)) > 0
+        assert not work._ready
+        assert not any(key.startswith("write_") for key in strategy._merge_event_counts)
+    finally:
+        await work.close()
+
+
+async def test_a_warm_pass_holds_merges_and_writes_together(monkeypatch):
     _, other, _ = await _prepared_writes()
     writes = [item for item in other._ready if isinstance(item, PreparedWrite)]
     await other.close()
     strategy, work, messages = await ready(monkeypatch, last_call_ago=1)
     try:
-        merges = list(work._ready)
         work._ready.extend(writes)
+        kept = list(work._ready)
         applied: list[object] = []
 
         async def record(_messages, prepared):
@@ -177,11 +216,51 @@ async def test_a_warm_pass_holds_merges_and_applies_the_writes_beside_them(monke
             return bool(prepared)
 
         monkeypatch.setattr(strategy, "_apply_record_answers", record)
-        assert await strategy._apply_ready_merges(messages, over=False)
-        assert applied == writes
-        assert work._ready == merges, "the merges wait for the cache to lapse"
-        assert work._task is None, "the merges are held, not the worker"
+        assert not await strategy._apply_ready_merges(messages, over=False)
+        assert not applied
+        assert work._ready == kept
+        assert work._task is None, "the answers are held, not the worker"
         assert strategy._merge_event_counts["ready_deferred[warm_cache]"] == 1
+        assert strategy._merge_event_counts["write_deferred[warm_cache]"] == len(writes)
+    finally:
+        await work.close()
+
+
+async def test_a_worker_does_not_write_the_groups_a_held_write_covers(monkeypatch):
+    monkeypatch.setattr("maf_compaction._composed.time", lambda: NOW)
+    strategy, work, outgoing = await _prepared_writes()
+    summarizer = strategy.user_turns.client
+    assert isinstance(summarizer, _Summarizer)
+    try:
+        strategy.merge_cache_seconds = CACHE_SECONDS
+        strategy.last_call_at = NOW - 1
+        writes = [item for item in work._ready if isinstance(item, PreparedWrite)]
+        assert writes == work._ready, "the premise: only writes are ready"
+        held = {call for item in writes for call in item.calls}
+        assert not await strategy._apply_ready_merges(outgoing, over=False)
+        work.remember(outgoing, strategy._budget)
+        asked = len(summarizer.requests)
+        await work.start(tool_reply())
+        await running(work)
+        assert strategy._merge_event_counts["worker_started"] == 2
+        later = [
+            item for item in work._ready if isinstance(item, PreparedWrite) and item not in writes
+        ]
+        assert not held & {call for item in later for call in item.calls}
+        assert len(summarizer.requests) - asked == len(later), "no held group is asked again"
+    finally:
+        await work.close()
+
+
+async def test_a_pass_that_applies_a_ready_write_names_it_apart_from_the_chain(monkeypatch):
+    monkeypatch.setattr("maf_compaction._composed.time", lambda: NOW)
+    strategy, work, outgoing = await _prepared_writes()
+    try:
+        strategy.max_input_tokens = 10 * _size(outgoing)
+        await strategy(outgoing)
+        assert strategy.records_written > 0, "the premise: the pass applied the writes"
+        assert ListEdit.BACKGROUND in strategy._list_edits
+        assert ListEdit.CHAIN not in strategy._list_edits
     finally:
         await work.close()
 
@@ -205,31 +284,6 @@ async def test_a_held_merge_does_not_hold_off_the_next_worker(monkeypatch):
         await strategy(messages)
         assert strategy.records_merged == 1
         assert not work.merges_ready()
-    finally:
-        await work.close()
-
-
-async def test_a_merge_published_while_writes_apply_waits_on_a_warm_pass(monkeypatch):
-    _, other, _ = await _prepared_writes()
-    writes = [item for item in other._ready if isinstance(item, PreparedWrite)]
-    await other.close()
-    strategy, work, messages = await ready(monkeypatch, last_call_ago=1)
-    try:
-        merges, work._ready[:] = list(work._ready), writes
-        assert not work.merges_ready(), "the premise: only writes are ready when the pass starts"
-        applied: list[object] = []
-
-        async def record(_messages, prepared):
-            if not applied:
-                work._ready.extend(merges)
-            applied.extend(prepared)
-            return bool(prepared)
-
-        monkeypatch.setattr(strategy, "_apply_record_answers", record)
-        assert await strategy._apply_ready_merges(messages, over=False)
-        assert applied == writes
-        assert work._ready == merges, "a merge the worker publishes mid-pass waits too"
-        assert strategy._merge_event_counts["ready_deferred[warm_cache]"] == 1
     finally:
         await work.close()
 
