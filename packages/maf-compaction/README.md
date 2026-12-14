@@ -526,6 +526,8 @@ For provider-specific counting, supply `estimate_media(content)` or implement `c
 
 Pass an ordered mapping of stable keys to exclusion strategies when constructing `ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy`. To unload skills, create `unload = AgentTriggeredCompactionStrategy(UnloadSkillsCompactionStrategy())`, pass `host_strategies={"unload-skills-v1": unload}` to the composition, and register `unload.tool` with the harness. Use client-managed history and `SessionToolResultRecallMiddleware(registry, compact_before=True)` with harness compaction disabled.
 
+When an unload should survive the loss of a record that already hides the skill, import `RecordAwareUnloadSkillsCompactionStrategy` from `maf_compaction` and wrap it with `AgentTriggeredCompactionStrategy`. Register it with a distinct stable key such as `unload-skills-record-aware-v1`. Its selector also considers complete skill loads and resource reads hidden by the record stage. MAF matches successful result provenance against the unload request. Other host strategies continue to see the annotated history.
+
 Once the trigger completes, the next request drops the matching skill groups. The session carries their exclusions and the consumed trigger across calls and turns. Change a strategy’s key when its behavior changes. See [host exclusion strategies](https://github.com/sokolaidev/maf-extensions/blob/main/docs/compaction/strategies.md#host-exclusion-strategies) for the group and replay rules.
 
 ## Superseded files and resources

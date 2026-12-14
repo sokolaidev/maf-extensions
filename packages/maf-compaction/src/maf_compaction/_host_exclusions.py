@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 from collections import Counter
 from collections.abc import Mapping
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from agent_framework import Message
+from agent_framework import FunctionTool, Message, UnloadSkillsCompactionStrategy
 from agent_framework._compaction import (
     EXCLUDE_REASON_KEY,
     EXCLUDED_KEY,
@@ -30,6 +30,7 @@ from ._preserve import (
     is_preserved,
     removal_blocks,
 )
+from ._record_replay import RECORD_ANCHOR_EXCLUDE_REASON
 from ._request import RECALL_PROMPT_KEY
 from ._shed import durable_message_id
 from ._toolsummary import (
@@ -38,6 +39,10 @@ from ._toolsummary import (
     _last_reasoning_index,  # pyright: ignore[reportPrivateUsage]
 )
 from ._view_digest import json_digest
+
+if TYPE_CHECKING:
+    from agent_framework._tools import ApprovalMode
+
 
 # MAF stores this on the completed function call. Only host strategies need to see it.
 _CONSUMED = "_agent_compaction_trigger_consumed"
@@ -119,6 +124,66 @@ def _groups(messages: list[Message], originals: dict[int, str | None]) -> list[_
             )
         )
     return groups
+
+
+def _skill_selection_view(
+    messages: list[Message],
+) -> tuple[list[Message], list[tuple[Message, Message]]]:
+    view = list(messages)
+    exposed: list[tuple[Message, Message]] = []
+    for group in _groups(messages, {}):
+        members = messages[group.indices.start : group.indices.stop]
+        if group.removable and not any(m.additional_properties.get(EXCLUDED_KEY) for m in members):
+            continue
+        reveal = group.removable and all(
+            m.additional_properties.get(EXCLUDED_KEY)
+            and m.additional_properties.get(EXCLUDE_REASON_KEY) == RECORD_ANCHOR_EXCLUDE_REASON
+            for m in members
+        )
+        for index in group.indices:
+            original = messages[index]
+            if not reveal and original.additional_properties.get(EXCLUDED_KEY):
+                continue
+            projected = copy(original)
+            view[index] = projected
+            projected.additional_properties = dict(original.additional_properties)
+            set_excluded(projected, excluded=not reveal)
+            if reveal:
+                projected.additional_properties.pop(EXCLUDE_REASON_KEY, None)
+                exposed.append((original, projected))
+    return view, exposed
+
+
+class RecordAwareUnloadSkillsCompactionStrategy:
+    """Let a model-triggered unload also claim complete skill groups hidden by a record.
+
+    Wrap this selector in AgentTriggeredCompactionStrategy and register it in host_strategies.
+    """
+
+    def __init__(
+        self,
+        *,
+        tool_name: str = UnloadSkillsCompactionStrategy.DEFAULT_TOOL_NAME,
+        approval_mode: ApprovalMode = "never_require",
+    ) -> None:
+        self._selector = UnloadSkillsCompactionStrategy(
+            tool_name=tool_name, approval_mode=approval_mode
+        )
+
+    def create_trigger_tool(self) -> FunctionTool:
+        return self._selector.create_trigger_tool()
+
+    async def __call__(self, messages: list[Message]) -> bool:
+        view, exposed = await off_loop(_skill_selection_view, messages)
+        changed = await self._selector(view)
+        for original, projected in exposed:
+            if projected.additional_properties.get(EXCLUDED_KEY):
+                set_excluded(
+                    original,
+                    excluded=True,
+                    reason=projected.additional_properties[EXCLUDE_REASON_KEY],
+                )
+        return changed
 
 
 def _source_family(key: str) -> str:

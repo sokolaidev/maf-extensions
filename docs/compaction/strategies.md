@@ -163,6 +163,8 @@ A new exclusion that would change the prefix of retained reasoning waits with it
 
 For model-driven skill unloading, pass `{"unload-skills-v1": unload}` where `unload = AgentTriggeredCompactionStrategy(UnloadSkillsCompactionStrategy())` and register `unload.tool` as a harness tool. Use client-managed history. The wrapper decides which successful skill loads and reads match the completed trigger. The pass retains consumption even when the trigger matches no groups.
 
+When an unload should survive the loss of a record that already hides the skill, import `RecordAwareUnloadSkillsCompactionStrategy` from `maf_compaction` and wrap it with `AgentTriggeredCompactionStrategy`. Register it with a distinct stable key such as `unload-skills-record-aware-v1`. Its selector also considers complete skill loads and resource reads hidden by the record stage. MAF matches successful result provenance against the unload request. Other host strategies continue to see the annotated history.
+
 A strategy receives a private copy of the annotated messages. It may mark complete, uniquely identifiable groups excluded. Re-inclusion, partial exclusion, message insertion, removal, reordering and content changes raise `ValueError`. External holds and the existing whole-group removal checks apply. The session stores group identities and consumed call occurrences so a pass over retained history can restore them before record replay. Excluded groups leave the record candidates. A new exclusion changes the cached prefix once at the first removed group. The pass reports newly excluded groups as `host edits: groups=N` and measurable stage time under `host`.
 
 ## `SupersededResourceCompactionStrategy`
