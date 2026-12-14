@@ -36,11 +36,14 @@ index a75ada2..aeb09a7 100644
  
  // MatchAnyRule returns true if the request matches any rule in the list.
 diff --git a/internal/proxy/proxy.go b/internal/proxy/proxy.go
-index 73bde1f..a2243b5 100644
+index 73bde1f..f8884d5 100644
 --- a/internal/proxy/proxy.go
 +++ b/internal/proxy/proxy.go
-@@ -14,10 +14,13 @@ import (
+@@ -12,12 +12,16 @@ import (
+ 	"fmt"
+ 	"io"
  	"log/slog"
++	"mime"
  	"net"
  	"net/http"
 +	"net/netip"
@@ -53,7 +56,7 @@ index 73bde1f..a2243b5 100644
  	"time"
  
  	"github.com/ironsh/iron-proxy/internal/certcache"
-@@ -52,6 +55,8 @@ type Proxy struct {
+@@ -52,6 +56,8 @@ type Proxy struct {
  	mcpGateway           *mcpgateway.Holder
  	responseRetryHandler *responseretry.Handler
  	logger               *slog.Logger
@@ -62,7 +65,7 @@ index 73bde1f..a2243b5 100644
  
  	// shutdownCtx is canceled by Shutdown to unblock in-flight TCP-passthrough
  	// connections that would otherwise sit on blocking Reads.
-@@ -125,6 +130,8 @@ func New(opts Options) *Proxy {
+@@ -125,6 +131,8 @@ func New(opts Options) *Proxy {
  		mcpGateway:           opts.MCPGateway,
  		responseRetryHandler: opts.ResponseRetryHandler,
  		logger:               opts.Logger,
@@ -71,7 +74,7 @@ index 73bde1f..a2243b5 100644
  		shutdownCtx:          shutdownCtx,
  		shutdownCancel:       shutdownCancel,
  	}
-@@ -145,6 +152,8 @@ func New(opts Options) *Proxy {
+@@ -145,6 +153,8 @@ func New(opts Options) *Proxy {
  	// negotiated conns through the existing handler); zero config never errors.
  	_ = http2.ConfigureServer(p.httpsServer, &http2.Server{})
  
@@ -80,7 +83,7 @@ index 73bde1f..a2243b5 100644
  	return p
  }
  
-@@ -428,11 +437,11 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
+@@ -428,11 +438,11 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
  		}
  	}
  
@@ -96,7 +99,7 @@ index 73bde1f..a2243b5 100644
  		return
  	}
  
-@@ -491,6 +500,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
+@@ -491,6 +501,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
  		http.Error(w, "bad gateway", http.StatusBadGateway)
  		return
  	}
@@ -104,7 +107,7 @@ index 73bde1f..a2243b5 100644
  	copyHeaders(upstreamReq.Header, r.Header)
  	sanitizeUpstreamHeaders(upstreamReq.Header)
  	// If a transform buffered the request body, set ContentLength so the
-@@ -525,6 +535,9 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
+@@ -525,6 +536,9 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
  
  	resp, err := p.doUpstream(upstreamReq)
  	if err != nil {
@@ -114,7 +117,7 @@ index 73bde1f..a2243b5 100644
  		if markIfClientCancel(r, err, result) {
  			return
  		}
-@@ -544,7 +557,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
+@@ -544,7 +558,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
  		}
  		if replay {
  			_ = resp.Body.Close() // The 402 body is never returned after authorization.
@@ -123,7 +126,7 @@ index 73bde1f..a2243b5 100644
  			replayReq.Body = io.NopCloser(bytes.NewReader(replayBody))
  			replayReq.ContentLength = int64(len(replayBody))
  			replayReq.Header = upstreamReq.Header.Clone()
-@@ -573,6 +586,9 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
+@@ -573,6 +587,9 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
  					time.Since(replayStarted),
  					time.Since(chargeStarted),
  				)
@@ -133,7 +136,46 @@ index 73bde1f..a2243b5 100644
  				if markIfClientCancel(r, err, result) {
  					return
  				}
-@@ -872,6 +888,7 @@ func (p *Proxy) streamSSE(w http.ResponseWriter, resp *http.Response) {
+@@ -629,7 +646,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
+ 	}
+ 
+ 	// SSE: stream with flushing
+-	if isSSE(finalResp) {
++	if _, eventStream := responseContentType(finalResp); eventStream {
+ 		p.streamSSE(w, finalResp)
+ 		return
+ 	}
+@@ -855,15 +872,25 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request, scheme,
+ 	p.logger.Debug("websocket connection closed", slog.String("host", host))
+ }
+ 
+-// isSSE detects a Server-Sent Events response.
+-func isSSE(resp *http.Response) bool {
+-	ct := resp.Header.Get("Content-Type")
+-	return strings.HasPrefix(ct, "text/event-stream")
++// An untyped body must not be sniffed as HTML by the server or client.
++func responseContentType(resp *http.Response) (value string, eventStream bool) {
++	types := resp.Header.Values("Content-Type")
++	if len(types) == 1 {
++		mediaType, _, err := mime.ParseMediaType(types[0])
++		// ParseMediaType also accepts bare disposition tokens.
++		if err == nil && strings.Contains(mediaType, "/") {
++			return types[0], mediaType == "text/event-stream"
++		}
++	}
++	return "application/octet-stream", false
+ }
+ 
+ // streamSSE writes an SSE response with per-chunk flushing.
+ func (p *Proxy) streamSSE(w http.ResponseWriter, resp *http.Response) {
+ 	copyHeaders(w.Header(), resp.Header)
++	contentType, _ := responseContentType(resp)
++	w.Header().Set("Content-Type", contentType)
++	w.Header().Set("X-Content-Type-Options", "nosniff")
+ 	w.WriteHeader(resp.StatusCode)
+ 
+ 	reader := transform.RequireBufferedBody(resp.Body).StreamingReader()
+@@ -872,6 +899,7 @@ func (p *Proxy) streamSSE(w http.ResponseWriter, resp *http.Response) {
  	if !ok {
  		if _, err := io.Copy(w, reader); err != nil {
  			p.logger.Warn("SSE copy error", slog.String("error", err.Error()))
@@ -141,7 +183,7 @@ index 73bde1f..a2243b5 100644
  		}
  		return
  	}
-@@ -889,6 +906,7 @@ func (p *Proxy) streamSSE(w http.ResponseWriter, resp *http.Response) {
+@@ -889,6 +917,7 @@ func (p *Proxy) streamSSE(w http.ResponseWriter, resp *http.Response) {
  		if readErr != nil {
  			if readErr != io.EOF {
  				p.logger.Warn("SSE read error", slog.String("error", readErr.Error()))
@@ -149,7 +191,17 @@ index 73bde1f..a2243b5 100644
  			}
  			break
  		}
-@@ -910,6 +928,7 @@ func (p *Proxy) writeResponse(w http.ResponseWriter, resp *http.Response) {
+@@ -897,6 +926,9 @@ func (p *Proxy) streamSSE(w http.ResponseWriter, resp *http.Response) {
+ 
+ func (p *Proxy) writeResponse(w http.ResponseWriter, resp *http.Response) {
+ 	copyHeaders(w.Header(), resp.Header)
++	contentType, _ := responseContentType(resp)
++	w.Header().Set("Content-Type", contentType)
++	w.Header().Set("X-Content-Type-Options", "nosniff")
+ 	// Forward upstream trailers (e.g. gRPC status) after the body.
+ 	defer writeTrailers(w, resp)
+ 	if buf, ok := resp.Body.(*transform.BufferedBody); ok {
+@@ -910,6 +942,7 @@ func (p *Proxy) writeResponse(w http.ResponseWriter, resp *http.Response) {
  		w.WriteHeader(resp.StatusCode)
  		if _, err := io.Copy(w, buf.StreamingReader()); err != nil {
  			p.logger.Warn("response body copy error", slog.String("error", err.Error()))
@@ -157,7 +209,7 @@ index 73bde1f..a2243b5 100644
  		}
  	} else {
  		// Synthetic responses (e.g. reject) with plain bodies.
-@@ -917,6 +936,7 @@ func (p *Proxy) writeResponse(w http.ResponseWriter, resp *http.Response) {
+@@ -917,6 +950,7 @@ func (p *Proxy) writeResponse(w http.ResponseWriter, resp *http.Response) {
  		if resp.Body != nil {
  			if _, err := io.Copy(w, resp.Body); err != nil {
  				p.logger.Warn("response body copy error", slog.String("error", err.Error()))
@@ -165,7 +217,7 @@ index 73bde1f..a2243b5 100644
  			}
  		}
  	}
-@@ -937,7 +957,20 @@ func buildTransport(resolver *net.Resolver, guard *dnsguard.Guard, responseHeade
+@@ -937,7 +971,20 @@ func buildTransport(resolver *net.Resolver, guard *dnsguard.Guard, responseHeade
  		Timeout:   30 * time.Second,
  		KeepAlive: 30 * time.Second,
  		Resolver:  resolver,
@@ -187,7 +239,7 @@ index 73bde1f..a2243b5 100644
  	}
  	if responseHeaderTimeout <= 0 {
  		responseHeaderTimeout = config.DefaultUpstreamResponseHeaderTimeout
-@@ -959,7 +992,77 @@ func buildTransport(resolver *net.Resolver, guard *dnsguard.Guard, responseHeade
+@@ -959,7 +1006,77 @@ func buildTransport(resolver *net.Resolver, guard *dnsguard.Guard, responseHeade
  }
  
  func (p *Proxy) doUpstream(req *http.Request) (*http.Response, error) {
