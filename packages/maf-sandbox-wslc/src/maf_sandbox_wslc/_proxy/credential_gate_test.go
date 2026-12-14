@@ -396,6 +396,49 @@ func TestMAFCredentialBodyCancellation(t *testing.T) {
 	}
 }
 
+func TestMAFCredentialResponseContentType(t *testing.T) {
+	const requestBody = "<p>request</p>"
+	const responseBody = "<p>upstream</p>"
+	for _, tc := range []struct {
+		name  string
+		types []string
+		want  string
+	}{
+		{"missing", nil, "application/octet-stream"},
+		{"blank", []string{" "}, "application/octet-stream"},
+		{"ambiguous", []string{"text/event-stream", "text/html"}, "application/octet-stream"},
+		{"declared", []string{"text/plain; charset=utf-8"}, "text/plain; charset=utf-8"},
+		{"html", []string{"text/html"}, "text/html"},
+		{"events", []string{"text/event-stream; charset=utf-8"}, "text/event-stream; charset=utf-8"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := &http.Transport{Protocols: new(http.Protocols)}
+			transport.Protocols.SetHTTP1(true)
+			transport.RegisterProtocol("https", mafRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				body, err := io.ReadAll(r.Body)
+				require.NoError(t, err)
+				require.Equal(t, requestBody, string(body))
+				headers := http.Header{"X-Content-Type-Options": {"invalid"}}
+				for _, value := range tc.types {
+					headers.Add("Content-Type", value)
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: headers, Body: io.NopCloser(strings.NewReader(responseBody))}, nil
+			}))
+			p := New(Options{Pipeline: transform.NewPipelineHolder(transform.NewPipeline(nil, transform.BodyLimits{}, testLogger())), Logger: testLogger()})
+			p.transport = transport
+			r := httptest.NewRequest(http.MethodPost, "https://api.example.com/", strings.NewReader(requestBody))
+			w := httptest.NewRecorder()
+			p.handleHTTP(w, r, nil)
+			resp := w.Result()
+			defer resp.Body.Close()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			require.Equal(t, responseBody, w.Body.String())
+			require.Equal(t, []string{tc.want}, resp.Header.Values("Content-Type"))
+			require.Equal(t, []string{"nosniff"}, resp.Header.Values("X-Content-Type-Options"))
+		})
+	}
+}
+
 func TestMAFCredentialDownstreamTruncation(t *testing.T) {
 	for _, http2 := range []bool{false, true} {
 		for _, contentType := range []string{"application/octet-stream", "text/event-stream"} {
