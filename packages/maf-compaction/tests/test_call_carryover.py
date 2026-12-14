@@ -673,6 +673,18 @@ def _rich() -> tuple[Message, Message]:
     return call, result
 
 
+def _hosted() -> tuple[Message, Message]:
+    call, result = _plain_round()
+    call.contents[0].hosted = True
+    return call, result
+
+
+def _informational() -> tuple[Message, Message]:
+    call, result = _plain_round()
+    call.contents[0].informational_only = True
+    return call, result
+
+
 def _not_a_pair() -> tuple[Message, Message]:
     call, _ = _plain_round()
     return call, Message("assistant", ["Answer."])
@@ -686,7 +698,9 @@ def _not_a_pair() -> tuple[Message, Message]:
         (_excluded, SettledDecline.EXCLUDED_OR_SUMMARY),
         (_two_calls, SettledDecline.SEVERAL_CALLS),
         (_text_only, SettledDecline.CALL_CONTENT),
-        (lambda: _plain_round(name=RECALL_TOOL_NAME), SettledDecline.SPECIAL_CALL),
+        (lambda: _plain_round(name=RECALL_TOOL_NAME), SettledDecline.RECALL_CALL),
+        (_hosted, SettledDecline.HOSTED_CALL),
+        (_informational, SettledDecline.INFORMATIONAL_CALL),
         (_rich, SettledDecline.RICH_RESULT),
         (lambda: _plain_round(answers="c9"), SettledDecline.UNANSWERED),
     ],

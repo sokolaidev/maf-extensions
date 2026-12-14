@@ -72,8 +72,12 @@ class SettledDecline(StrEnum):
     SEVERAL_CALLS = "a round's call message declares several calls"
     #: the call message declares none, or holds content other than text and one call,
     CALL_CONTENT = "a round's call message holds other than text and one call"
-    #: the call is the recall tool, a hosted call or informational only,
-    SPECIAL_CALL = "a round's call is a recall, hosted or informational call"
+    #: the call is the recall tool,
+    RECALL_CALL = "a round's call is a recall"
+    #: the call is a hosted call,
+    HOSTED_CALL = "a round's call is a hosted call"
+    #: the call is informational only,
+    INFORMATIONAL_CALL = "a round's call is informational only"
     #: the result is not a plain string, or its items do not repeat it as one text,
     RICH_RESULT = "a round's result is not plain text"
     #: or the result is not a function result answering that call.
@@ -167,7 +171,9 @@ ROUND_SHAPES = frozenset(
         SettledDecline.EXCLUDED_OR_SUMMARY,
         SettledDecline.SEVERAL_CALLS,
         SettledDecline.CALL_CONTENT,
-        SettledDecline.SPECIAL_CALL,
+        SettledDecline.RECALL_CALL,
+        SettledDecline.HOSTED_CALL,
+        SettledDecline.INFORMATIONAL_CALL,
         SettledDecline.RICH_RESULT,
         SettledDecline.UNANSWERED,
     }
@@ -218,8 +224,12 @@ def _ordinary_call_id(call: Message, result: Message) -> str | SettledDecline:
         return SettledDecline.CALL_CONTENT
     declared = calls[0]
     answer = result.contents[0]
-    if declared.name == RECALL_TOOL_NAME or declared.hosted or declared.informational_only:
-        return SettledDecline.SPECIAL_CALL
+    if declared.name == RECALL_TOOL_NAME:
+        return SettledDecline.RECALL_CALL
+    if declared.hosted:
+        return SettledDecline.HOSTED_CALL
+    if declared.informational_only:
+        return SettledDecline.INFORMATIONAL_CALL
     if answer.type != "function_result":
         return SettledDecline.UNANSWERED
     if not isinstance(answer.result, str) or (
