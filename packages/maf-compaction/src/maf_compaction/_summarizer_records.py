@@ -193,14 +193,14 @@ def _entry(
 
     Each call carries its number in the request, from ``first`` on, and each result the
     number of the call it answers: that pairs them in a group of several calls, and is what
-    the answer copies to say which call an account is of.
+    the answer copies to say which call an account is of. With ``show_values``, each result
+    that holds distinctive values is followed by them.
     """
     contents = [
         content
         for message in messages[group["start_index"] : group["end_index"] + 1]
         for content in message.contents
     ]
-    paired = sum(content.type == "function_call" for content in contents) > 1
     # Calls that share a call id are told apart by the id the provider gave each, where a
     # result names one, and are otherwise answered in the order they were made.
     numbers: dict[str, list[tuple[int, str | None]]] = {}
@@ -228,7 +228,7 @@ def _entry(
             results.append(
                 result if answered is None else _RESULT_LABEL.format(number=answered) + result
             )
-            if paired and show_values and (values := _distinctive_tokens(result)):
+            if show_values and (values := _distinctive_tokens(result)):
                 results.append("Values to quote for this call: " + " ".join(sorted(values)))
     return "; ".join(calls) + "\n" + "\n".join(results), number
 
@@ -295,7 +295,12 @@ def read_citations(
 def write_transcript(
     messages: list[Message], groups: list[dict[str, Any]], tokenizer: TokenizerProtocol, limit: int
 ) -> str:
-    """Highlight each parallel result's coverage values when the whole request still fits."""
+    """Return the request for ``groups``, listing each result's coverage values where it fits.
+
+    A record covers a group that holds distinctive values only by quoting them, and a
+    summarizer cannot tell which tokens of a long result those are. The list is left out
+    when the request with it would pass ``limit``.
+    """
     transcript = tool_transcript(messages, groups, show_values=True)
     if fits_summary_input(
         DEFAULT_SUMMARIZER_RECORD_PROMPT, transcript, tokenizer=tokenizer, limit=limit
