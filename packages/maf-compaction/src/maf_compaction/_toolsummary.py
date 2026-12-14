@@ -213,6 +213,42 @@ MERGE_DROPPED_MARKS_LOG: Final[str] = (
     "those groups are judged by tool name from here on"
 )
 
+
+class RecordGap(Enum):
+    """Why a record leaves a tool group uncovered."""
+
+    #: It quotes too few of the group's distinctive values.
+    VALUES = "values"
+    #: The group has no distinctive value, no marked account, and its tools are named too seldom.
+    ACCOUNT = "account"
+    #: There is nothing to check the record against, or the group is not a candidate.
+    UNCHECKED = "unchecked"
+
+
+@dataclass(frozen=True)
+class RecordVerdict:
+    """How a record is judged against one tool group.
+
+    Attributes:
+        group: The tool group.
+        gap: Why the record leaves it uncovered, None when it covers it.
+        values: The distinctive values the group holds.
+        quoted: How many of them the records in front of it quote.
+        needed: How many they must quote.
+    """
+
+    group: dict[str, Any]
+    gap: RecordGap | None
+    values: int = 0
+    quoted: int = 0
+    needed: int = 0
+
+    @property
+    def covered(self) -> bool:
+        """Whether the record covers the group."""
+        return self.gap is None
+
+
 #: Hard ceiling put on the forced call's response, so a runaway record cannot cost more than
 #: intended.
 #:
@@ -3249,6 +3285,25 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             cites: The :func:`tool_group_key` of each group the record's writer marked call
                 by call, as the record would carry them under :data:`RECORD_CITES_KEY`.
         """
+        return [
+            verdict.group
+            for verdict in self.judge_record(messages, groups, text, cites)
+            if verdict.covered
+        ]
+
+    def judge_record(
+        self,
+        messages: list[Message],
+        groups: list[dict[str, Any]],
+        text: str,
+        cites: Iterable[str] = (),
+    ) -> list[RecordVerdict]:
+        """Return how a record reading ``text`` behind ``groups`` would be judged on each.
+
+        What :meth:`groups_covered_by` decides, with the reason a group is left uncovered and
+        the counts behind it. Takes the same arguments. A group the record half would not
+        judge at all comes last, as unchecked.
+        """
         insertion = int(groups[-1]["end_index"]) + 1
         wanted = {(int(group["start_index"]), int(group["end_index"])) for group in groups}
         record = build_record_message(text)
@@ -3264,17 +3319,31 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             _, quoted, named, cited = self._record_coverage(
                 messages, anchor, candidates, recall_results
             )
-            return [
-                group
+            verdicts = [
+                RecordVerdict(
+                    group,
+                    self._gap(
+                        quoted,
+                        names=names,
+                        values=values,
+                        named=named,
+                        cited=int(group["start_index"]) in cited,
+                    ),
+                    len(values),
+                    len(values & quoted),
+                    self._values_needed(values),
+                )
                 for group, names, values in candidates
                 if (int(group["start_index"]), int(group["end_index"])) in wanted
-                and self._is_covered(
-                    quoted,
-                    names=names,
-                    values=values,
-                    named=named,
-                    cited=int(group["start_index"]) in cited,
-                )
+            ]
+            judged = {
+                (int(verdict.group["start_index"]), int(verdict.group["end_index"]))
+                for verdict in verdicts
+            }
+            return verdicts + [
+                RecordVerdict(group, RecordGap.UNCHECKED)
+                for group in groups
+                if (int(group["start_index"]), int(group["end_index"])) not in judged
             ]
         finally:
             del messages[insertion]
@@ -3932,16 +4001,37 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         Returns:
             True when the group may be deleted.
         """
+        return self._gap(quoted, names=names, values=values, named=named, cited=cited) is None
+
+    def _values_needed(self, values: frozenset[str]) -> int:
+        """Return how many of a group's distinctive values a record must quote."""
+        # ``ceil`` rather than rounding, so the constant is a genuine floor on the share:
+        # seven of eight values clears 0.8 and six does not. It also makes 1.0 mean every
+        # value and 0.0 mean none, which is what those two ends have to mean for the
+        # keyword to be usable as a dial across its whole range.
+        return ceil(len(values) * self.coverage_share)
+
+    def _gap(
+        self,
+        quoted: set[str],
+        *,
+        names: set[str],
+        values: frozenset[str],
+        named: set[str],
+        cited: bool = False,
+    ) -> RecordGap | None:
+        """Return why the record leaves one group uncovered, None when it covers it.
+
+        Takes what :meth:`_is_covered` takes, which is this with the reason dropped.
+        """
         if values:
-            # ``ceil`` rather than rounding, so the constant is a genuine floor on the share:
-            # seven of eight values clears 0.8 and six does not. It also makes 1.0 mean every
-            # value and 0.0 mean none, which is what those two ends have to mean for the
-            # keyword to be usable as a dial across its whole range.
-            return len(values & quoted) >= ceil(len(values) * self.coverage_share)
+            return None if len(values & quoted) >= self._values_needed(values) else RecordGap.VALUES
+        if cited or (names and names.issubset(named)):
+            return None
         # No names either means a span of results whose declaration sits outside it, so there
         # is nothing at all to check the record against. Kept, on the same principle as
         # everything else here.
-        return cited or (bool(names) and names.issubset(named))
+        return RecordGap.ACCOUNT if names else RecordGap.UNCHECKED
 
     def _excluded(self, messages: list[Message]) -> int:
         """Return how many messages are currently excluded, for tests and diagnostics."""
