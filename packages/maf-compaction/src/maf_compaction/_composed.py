@@ -5428,9 +5428,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             seconds = min(seconds, chain_deadline - monotonic())
         loop = asyncio.get_running_loop()
         deadline = loop.time() + seconds
-        pending: set[str] = (
-            await off_loop(pending_tool_group_keys, messages) if ready is not None else set()
-        ) | held
+        pending = set(held)
+        if ready is not None:
+            pending |= await off_loop(pending_tool_group_keys, messages)
         changed = False
         while start is None or self._short_of_target(messages, start):
             batch = []
