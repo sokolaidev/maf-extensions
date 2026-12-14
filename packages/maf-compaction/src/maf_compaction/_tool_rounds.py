@@ -61,8 +61,23 @@ class SettledDecline(StrEnum):
     COUNT_DRIFT = "the pass before measured a different size than it left"
     #: The pass before left a list other than the one this call took up.
     VIEW_LENGTH = "the pass before left a list of another length"
-    #: The last round of the pass before, or a round added since, is not one plain tool call.
-    NOT_ONE_CALL = "a round is not one plain tool call and its result"
+    # The last round of the pass before, or a round added since, is not one plain tool call:
+    #: not an assistant message followed by a tool message holding one content,
+    NOT_A_PAIR = "a round is not a call message followed by one tool result"
+    #: a message carries a property other than attribution, exclusion and grouping,
+    HOST_PROPERTIES = "a round's message carries another property"
+    #: a message is excluded or stands in a summary,
+    EXCLUDED_OR_SUMMARY = "a round's message is excluded or stands in a summary"
+    #: the call message declares several calls,
+    SEVERAL_CALLS = "a round's call message declares several calls"
+    #: the call message declares none, or holds content other than text and one call,
+    CALL_CONTENT = "a round's call message holds other than text and one call"
+    #: the call is the recall tool, a hosted call or informational only,
+    SPECIAL_CALL = "a round's call is a recall, hosted or informational call"
+    #: the result is not a plain string, or its items do not repeat it as one text,
+    RICH_RESULT = "a round's result is not plain text"
+    #: or the result is not a function result answering that call.
+    UNANSWERED = "a round's result does not answer its call"
     #: A record stands in the last round of the pass before.
     RECORD_AT_TAIL = "a record stands in the last round"
     #: The last round is not a group of its own, or the kept head is not yet full.
@@ -141,19 +156,49 @@ def _contents(message: Message) -> Any:
         return object()
 
 
-def _ordinary_call_id(call: Message, result: Message) -> str | None:
-    """A complete ordinary exchange cannot answer a declaration outside its round."""
+#: The message properties a plain round may carry.
+_ROUND_PROPERTIES = frozenset({_ATTRIBUTION_KEY, EXCLUDED_KEY, GROUP_ANNOTATION_KEY})
+
+#: The reasons :func:`_ordinary_call_id` refuses a round for.
+ROUND_SHAPES = frozenset(
+    {
+        SettledDecline.NOT_A_PAIR,
+        SettledDecline.HOST_PROPERTIES,
+        SettledDecline.EXCLUDED_OR_SUMMARY,
+        SettledDecline.SEVERAL_CALLS,
+        SettledDecline.CALL_CONTENT,
+        SettledDecline.SPECIAL_CALL,
+        SettledDecline.RICH_RESULT,
+        SettledDecline.UNANSWERED,
+    }
+)
+
+
+def round_properties(call: Message, result: Message) -> tuple[str, ...]:
+    """The property names a round carries beyond those a plain round may, for the log line."""
+    return tuple(
+        sorted(
+            {
+                str(key)
+                for message in (call, result)
+                for key in message.additional_properties.keys() - _ROUND_PROPERTIES
+            }
+        )
+    )
+
+
+def _ordinary_call_id(call: Message, result: Message) -> str | SettledDecline:
+    """A complete ordinary exchange cannot answer a declaration outside its round.
+
+    Returns the call id, or why the round is not one plain tool call and its result.
+    """
     if call.role != "assistant" or result.role != "tool" or len(result.contents) != 1:
-        return None
+        return SettledDecline.NOT_A_PAIR
     for message in (call, result):
-        if message.additional_properties.keys() - {
-            _ATTRIBUTION_KEY,
-            EXCLUDED_KEY,
-            GROUP_ANNOTATION_KEY,
-        }:
-            return None
+        if message.additional_properties.keys() - _ROUND_PROPERTIES:
+            return SettledDecline.HOST_PROPERTIES
         if message.additional_properties.get(EXCLUDED_KEY):
-            return None
+            return SettledDecline.EXCLUDED_OR_SUMMARY
         annotation = message.additional_properties.get(GROUP_ANNOTATION_KEY, {})
         if any(
             key in annotation
@@ -163,33 +208,36 @@ def _ordinary_call_id(call: Message, result: Message) -> str | None:
                 SUMMARIZED_BY_SUMMARY_ID_KEY,
             )
         ):
-            return None
+            return SettledDecline.EXCLUDED_OR_SUMMARY
     calls = [c for c in call.contents if c.type == "function_call"]
-    if len(calls) != 1 or any(
+    if len(calls) > 1:
+        return SettledDecline.SEVERAL_CALLS
+    if not calls or any(
         c.type not in {"text", "text_reasoning", "function_call"} or c.items for c in call.contents
     ):
-        return None
+        return SettledDecline.CALL_CONTENT
     declared = calls[0]
     answer = result.contents[0]
-    if (
-        declared.name == RECALL_TOOL_NAME
-        or declared.hosted
-        or declared.informational_only
-        or answer.type != "function_result"
-        or not isinstance(answer.result, str)
-        or (
-            answer.items
-            and (
-                len(answer.items) != 1
-                or answer.items[0].type != "text"
-                or answer.items[0].text != answer.result
-                or answer.items[0].items
-            )
+    if declared.name == RECALL_TOOL_NAME or declared.hosted or declared.informational_only:
+        return SettledDecline.SPECIAL_CALL
+    if answer.type != "function_result":
+        return SettledDecline.UNANSWERED
+    if not isinstance(answer.result, str) or (
+        answer.items
+        and (
+            len(answer.items) != 1
+            or answer.items[0].type != "text"
+            or answer.items[0].text != answer.result
+            or answer.items[0].items
         )
-        or (answer.id and answer.id != declared.id)
-        or answer.call_id != declared.call_id
     ):
-        return None
+        return SettledDecline.RICH_RESULT
+    if (
+        (answer.id and answer.id != declared.id)
+        or answer.call_id != declared.call_id
+        or not declared.call_id
+    ):
+        return SettledDecline.UNANSWERED
     return declared.call_id
 
 
@@ -215,6 +263,8 @@ class SettledTools:
     # Value targets before this position were already captured for the outstanding recall.
     target_end: int = 0
     target_count: int = 0
+    #: The extra property names of the round :meth:`measure` last refused, for the log line.
+    refused_properties: tuple[str, ...] = ()
 
     @classmethod
     def capture(
@@ -228,8 +278,11 @@ class SettledTools:
         head: int,
         shed_sources: list[tuple[str, list[Message]]],
     ) -> SettledTools | SettledDecline:
-        if len(messages) < 2 or not _ordinary_call_id(messages[-2], messages[-1]):
-            return SettledDecline.NOT_ONE_CALL
+        if len(messages) < 2:
+            return SettledDecline.NOT_A_PAIR
+        shape = _ordinary_call_id(messages[-2], messages[-1])
+        if isinstance(shape, SettledDecline):
+            return shape
         anchor = find_record_index(messages)
         if anchor is not None and anchor >= len(messages) - 2:
             return SettledDecline.RECORD_AT_TAIL
@@ -317,8 +370,9 @@ class SettledTools:
         for index in range(start, len(messages), 2):
             call, result = messages[index : index + 2]
             identity = _ordinary_call_id(call, result)
-            if not identity:
-                return SettledDecline.NOT_ONE_CALL
+            if isinstance(identity, SettledDecline):
+                self.refused_properties = round_properties(call, result)
+                return identity
             ids = {identity, call.message_id, result.message_id}
             ids.update(part.id for part in call.contents if part.id)
             names = {value for value in ids if value}

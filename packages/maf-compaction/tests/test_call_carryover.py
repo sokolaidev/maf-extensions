@@ -76,7 +76,13 @@ from maf_compaction._pass_seconds import PassStage
 from maf_compaction._preserve import IN_LINKED_GROUP, MIXED_ATTRIBUTION
 from maf_compaction._request import RECALL_PROMPT_KEY
 from maf_compaction._summary_input import summary_input_tokens
-from maf_compaction._toolsummary import build_record_message
+from maf_compaction._tool_rounds import (
+    ROUND_SHAPES,
+    SettledDecline,
+    _ordinary_call_id,  # pyright: ignore[reportPrivateUsage]
+    round_properties,
+)
+from maf_compaction._toolsummary import RECALL_TOOL_NAME, build_record_message
 
 pytestmark = pytest.mark.anyio
 
@@ -597,6 +603,104 @@ async def test_a_carried_pass_names_the_part_of_the_pass_before_that_changed_the
 
     assert notes[3] == "; settled rounds not reused: the pass before changed the list (chain)"
     assert notes[2] == notes[4] == "; settled rounds reused"
+
+
+async def test_a_carried_pass_names_why_a_round_is_not_one_plain_tool_call(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    strategy, _, _, handed = await _applied(9, 4)
+    host = _Rebuilding(handed)
+    notes: list[str] = []
+    for call in range(1, 6):
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+            await _compact(strategy, host.hand())
+        (line,) = [r.getMessage() for r in caplog.records if "Compaction pass:" in r.getMessage()]
+        _, note, rest = line.partition("; settled rounds")
+        notes.append(note + rest.partition("; seconds:")[0])
+        host.answered(call)
+        if call == 3:
+            host.carried_in[-1].additional_properties["host_label"] = "kept"
+
+    refused = f"; settled rounds not reused: {SettledDecline.HOST_PROPERTIES.value}"
+    assert notes[2] == "; settled rounds reused"
+    assert notes[3] == f"{refused} (added round, property host_label)"
+    assert notes[4] == f"{refused} (last round of the pass before, property host_label)"
+
+
+def _plain_round(**changes: Any) -> tuple[Message, Message]:
+    call = Message(
+        "assistant",
+        [
+            Content.from_function_call(
+                call_id="c1", name=changes.get("name", "read"), arguments="{}"
+            )
+        ],
+    )
+    result = Message(
+        "tool",
+        [Content.from_function_result(call_id=changes.get("answers", "c1"), result="ok")],
+    )
+    return call, result
+
+
+def _two_calls() -> tuple[Message, Message]:
+    call, result = _plain_round()
+    call.contents.append(Content.from_function_call(call_id="c2", name="read", arguments="{}"))
+    return call, result
+
+
+def _text_only() -> tuple[Message, Message]:
+    _, result = _plain_round()
+    return Message("assistant", ["No call."]), result
+
+
+def _labelled() -> tuple[Message, Message]:
+    call, result = _plain_round()
+    result.additional_properties["host_label"] = "kept"
+    return call, result
+
+
+def _excluded() -> tuple[Message, Message]:
+    call, result = _plain_round()
+    call.additional_properties[EXCLUDED_KEY] = True
+    return call, result
+
+
+def _rich() -> tuple[Message, Message]:
+    call, result = _plain_round()
+    result.contents[0].items = [Content.from_text("Another text.")]
+    return call, result
+
+
+def _not_a_pair() -> tuple[Message, Message]:
+    call, _ = _plain_round()
+    return call, Message("assistant", ["Answer."])
+
+
+@pytest.mark.parametrize(
+    ("build", "reason"),
+    [
+        (_not_a_pair, SettledDecline.NOT_A_PAIR),
+        (_labelled, SettledDecline.HOST_PROPERTIES),
+        (_excluded, SettledDecline.EXCLUDED_OR_SUMMARY),
+        (_two_calls, SettledDecline.SEVERAL_CALLS),
+        (_text_only, SettledDecline.CALL_CONTENT),
+        (lambda: _plain_round(name=RECALL_TOOL_NAME), SettledDecline.SPECIAL_CALL),
+        (_rich, SettledDecline.RICH_RESULT),
+        (lambda: _plain_round(answers="c9"), SettledDecline.UNANSWERED),
+    ],
+)
+def test_each_way_a_round_is_not_one_plain_call_has_its_own_reason(
+    build: Any, reason: SettledDecline
+) -> None:
+    assert _ordinary_call_id(*build()) is reason
+    assert reason in ROUND_SHAPES
+
+
+def test_a_plain_round_still_gives_its_call_id() -> None:
+    assert _ordinary_call_id(*_plain_round()) == "c1"
+    assert round_properties(*_labelled()) == ("host_label",)
 
 
 def test_the_parts_that_changed_the_list_are_named_in_pass_order() -> None:
