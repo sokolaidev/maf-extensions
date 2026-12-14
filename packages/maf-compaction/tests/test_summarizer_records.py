@@ -69,6 +69,7 @@ pytestmark = pytest.mark.anyio
 
 _GROUPS = 12
 _CODE = re.compile(r"CODE-\d{4}")
+_VALUES_LINE = re.compile("^Values to quote for this call: .*$", re.MULTILINE)
 _RECORD_LINE = re.compile(r"lookup_\d+ returned CODE-\d{4}\.")
 _SHED = "Compaction shed unrecorded history"
 
@@ -112,6 +113,11 @@ def _stopped(
 
 def _codes_sent(messages: list[Message]) -> set[str]:
     return set(_CODE.findall(_sent_text(messages)))
+
+
+def _asked(body: str) -> list[str]:
+    """The codes a request's results hold, without the lines that list them to quote."""
+    return _CODE.findall(_VALUES_LINE.sub("", body))
 
 
 def _written(messages: list[Message]) -> list[Message]:
@@ -165,7 +171,7 @@ async def test_worker_refusals_survive_the_next_round_and_the_foreground_pass() 
         changed = next(m.contents[0] for m in messages if m.message_id == "r0")
         changed.result = str(changed.result).replace("CODE-0000", "CODE-0100")
         await tool_round()
-        assert _CODE.findall(summarizer.requests[-1][1]) == ["CODE-0100"]
+        assert _asked(summarizer.requests[-1][1]) == ["CODE-0100"]
         outgoing = [*copy.deepcopy(messages), call, result]
         assert _size(outgoing) > budget
         await strategy(outgoing)
@@ -718,7 +724,7 @@ async def test_every_call_of_a_run_is_sent_each_record_once(host_type: Any) -> N
     assert recorded, "the premise: records were written"
     assert modes[1:] == ["incremental"] * 5, "the carried list is continued, records and all"
     bodies = [body for _, body in summarizer.requests]
-    asked = [code for body in bodies for code in _CODE.findall(body)]
+    asked = [code for body in bodies for code in _asked(body)]
     assert len(asked) == len(set(asked)), "no tool group is sent to the summarizer twice"
 
 
@@ -826,7 +832,7 @@ async def test_a_record_that_covers_nothing_is_refused_and_not_asked_for_again(
 
     asked = len(summarizer.requests)
     assert asked == 1
-    assert len(_CODE.findall(summarizer.requests[0][1])) < _GROUPS - 2
+    assert len(_asked(summarizer.requests[0][1])) < _GROUPS - 2
     assert "refused a summarizer-written record" in caplog.text
     assert _SHED in caplog.text, "the overflow policy still fits the prompt"
     assert not _written(messages)
@@ -903,6 +909,32 @@ def test_a_group_is_keyed_by_its_calls_and_a_reused_call_id_keys_none() -> None:
     group = next(iter(before.values()))
     assert tool_group_key(messages, group) not in unique_tool_groups(messages)
     assert TOKENIZER.count_tokens(DEFAULT_SUMMARIZER_RECORD_PROMPT) > 0
+
+
+def test_a_lone_calls_result_is_followed_by_the_values_to_quote() -> None:
+    """A summarizer cannot tell which tokens of a long result the coverage check looks for."""
+
+    def lone(result: str) -> list[Message]:
+        call = {"type": "function_call", "call_id": "a", "name": "read", "arguments": "{}"}
+        return [
+            Message(role="assistant", contents=[call]),
+            Message(
+                role="tool",
+                contents=[{"type": "function_result", "call_id": "a", "result": result}],
+            ),
+        ]
+
+    span = {"start_index": 0, "end_index": 1}
+    valued = lone("Released as 7.10.0 and tracked under CODE-0001.")
+
+    request = write_transcript(valued, [span], TOKENIZER, 10_000)
+
+    assert request.endswith("\nValues to quote for this call: 7.10.0 CODE-0001")
+    plain = write_transcript(lone("It scales on demand."), [span], TOKENIZER, 10_000)
+    assert "Values to quote" not in plain
+    bare = tool_transcript(valued, [span])
+    limit = summary_input_tokens(DEFAULT_SUMMARIZER_RECORD_PROMPT, bare, tokenizer=TOKENIZER)
+    assert write_transcript(valued, [span], TOKENIZER, limit) == bare, "left out without room"
 
 
 def test_parallel_calls_are_paired_with_their_results_by_call_id() -> None:
