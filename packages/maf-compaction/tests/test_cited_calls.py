@@ -628,3 +628,24 @@ def test_a_stale_mark_put_back_leaves_the_mark_a_standing_record_holds() -> None
     assert RECORD_CITES_KEY not in put_back.additional_properties
     kept = next(m for m in messages if m.message_id == held.message_id)
     assert kept.additional_properties[RECORD_CITES_KEY] == [keys[0]]
+
+
+def test_records_put_back_with_one_key_for_two_occurrences_are_each_checked() -> None:
+    """The record whose mark is for the group the list holds keeps it; the other never has it."""
+    messages = _searches(4)
+    strategy = _stopped(_Summarizer(), budget=_size(messages))
+    groups = strategy.tool_results.unrecorded_groups(messages)
+    keys = [str(tool_group_key(messages, group)) for group in groups]
+    marked = str(marked_occurrence_key(messages, groups[0]))
+    valid = SummarizerRecord(keys[1], _account(1), (_TOOL,), (), ((keys[0], marked),))
+    stale = SummarizerRecord(keys[2], _account(1), (_TOOL,), (), ((keys[0], "another"),))
+    strategy._written_records = {valid.anchor: valid, stale.anchor: stale}
+
+    assert strategy._replay_written_records(messages)
+    put_back = {m.message_id: m.additional_properties for m in messages}
+    assert put_back[valid.record_id][RECORD_CITES_KEY] == [keys[0]]
+    assert RECORD_CITES_KEY not in put_back[stale.record_id], "before any merge is replayed"
+
+    strategy._check_replayed_marks(messages)
+    assert put_back[valid.record_id][RECORD_CITES_KEY] == [keys[0]]
+    assert RECORD_CITES_KEY not in put_back[stale.record_id]

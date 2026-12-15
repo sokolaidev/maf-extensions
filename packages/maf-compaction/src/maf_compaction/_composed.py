@@ -35,7 +35,15 @@ import logging
 import re
 import threading
 from collections import Counter
-from collections.abc import AsyncGenerator, Callable, Collection, Generator, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    Callable,
+    Collection,
+    Generator,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
 from copy import copy, deepcopy
@@ -404,6 +412,15 @@ _ROUND_POLICY_NAMES: Final[tuple[str, ...]] = (
     "keep_tail_user_turns",
     "summary_mode",
 )
+
+
+def _marks_for_one_occurrence(records: Iterable[SummarizerRecord]) -> set[str]:
+    """Return the keys ``records`` mark for one occurrence between them."""
+    occurrences: dict[str, set[str]] = {}
+    for record in records:
+        for key, occurrence in record.cites:
+            occurrences.setdefault(key, set()).add(occurrence)
+    return {key for key, marked in occurrences.items() if len(marked) == 1}
 
 
 def log_view_release(
@@ -4875,8 +4892,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """
         due, self._marks_due = self._marks_due, []
         standing, self._marks_standing = self._marks_standing, set()
-        marked = {key for record in due for key, _ in record.cites}
-        stale = marked - {key for record in due for key in record.marks_on(messages)}
+        stale = _marks_for_one_occurrence(due) - {
+            key for record in due for key in record.marks_on(messages)
+        }
         if not stale:
             return
         for message in messages:
@@ -5278,8 +5296,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             key=lambda found: found[0],
             reverse=True,
         )
-        # With every mark: a mark is for the occurrence the record was accepted on, results
-        # as this strategy had rewritten them, and those edits are not back yet (#3404).
+        # With its marks unchecked: a mark is for the occurrence the record was accepted on,
+        # results as this strategy had rewritten them, and those edits are not back yet
+        # (#3404). A key these records mark for more than one occurrence is checked now
+        # instead: a merge replayed before the later check could not tell whose mark it holds.
+        waiting = _marks_for_one_occurrence(record for _, record in insertions)
         # By id, which a replay that commits copies of the list keeps and a merge does not.
         standing = {
             str(message.message_id)
@@ -5287,8 +5308,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if message.message_id and RECORD_CITES_KEY in message.additional_properties
         }
         for index, record in insertions:
-            messages.insert(index, record.message())
-        self._marks_due = [record for _, record in insertions if record.cites]
+            checked = set(record.marks_on(messages)) if record.cites else set[str]()
+            marks = [key for key, _ in record.cites if key in waiting or key in checked]
+            messages.insert(index, record.message(marks))
+        self._marks_due = [record for _, record in insertions if record.cites] if waiting else []
         self._marks_standing = standing if self._marks_due else set()
         if insertions:
             annotate_message_groups(messages)
