@@ -15,9 +15,11 @@ from agent_framework import (
     ChatResponseUpdate,
     Content,
     FunctionInvocationLayer,
+    FunctionMiddleware,
     InMemoryHistoryProvider,
     Message,
     MessageInjectionMiddleware,
+    MiddlewareTermination,
     ResponseStream,
     enqueue_messages,
 )
@@ -473,6 +475,63 @@ async def test_gated_queued_messages_see_each_accepted_text_exchange(stream, rel
         outer.drop()
     expected = [*third, "accepted"] if release else ["prior"]
     assert [m.text for m in session.state["in_memory"]["messages"]] == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("release", [False, True])
+@pytest.mark.parametrize("stop_at", [1, 2])
+async def test_gated_terminal_result_is_saved_only_with_its_call(stream, release, stop_at):
+    def lookup() -> str:
+        return "value"
+
+    class StopLookup(FunctionMiddleware):
+        calls = 0
+
+        async def process(self, context, call_next):
+            self.calls += 1
+            if self.calls == stop_at:
+                raise MiddlewareTermination(result="terminal")
+            await call_next()
+
+    client = LookupClient()
+    outer = _RunPersistenceGate()
+    session = AgentSession()
+    session.state["in_memory"] = {"messages": []}
+    agent = Agent(
+        client=client,
+        tools=[lookup],
+        middleware=[Enclose(outer), StopLookup()],
+        context_providers=[
+            InMemoryHistoryProvider(store_context_messages=True),
+            CompactionMiddlewareProvider([]),
+        ],
+        require_per_service_call_history_persistence=True,
+    )
+    with outer:
+        if stream:
+            final = await agent.run("query", session=session, stream=True).get_final_response()
+        else:
+            final = await agent.run("query", session=session)
+    assert len(client.requests) == stop_at
+    assert final.messages[-1].contents[-1].result == "terminal"
+    assert not session.state["in_memory"]["messages"]
+    if release:
+        await outer.flush()
+    else:
+        outer.drop()
+    stored = session.state["in_memory"]["messages"]
+    if not release:
+        assert not stored
+        return
+    assert [m.role for m in stored] == ["user", *(["assistant", "tool"] * stop_at)]
+    for index in range(stop_at):
+        call = stored[1 + 2 * index].contents[0]
+        result = stored[2 + 2 * index].contents[0]
+        assert result.type == "function_result"
+        assert call.call_id == result.call_id == f"call-{index + 1}"
+        assert call.id == result.id
+        assert result.result == ("terminal" if index + 1 == stop_at else "value")
 
 
 class PerCallGate(ChatMiddleware):

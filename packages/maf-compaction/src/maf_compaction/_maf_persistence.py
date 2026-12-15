@@ -94,6 +94,7 @@ class _DeferredHistory(ChatMiddleware):
         self.gate = gate
         self.metadata = run.metadata
         self.pending: list[Message] = []
+        self.last_response: ChatResponse[Any] | None = None
 
     async def process(self, context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
         # MAF prepares a snapshot only for local per-service-call history.
@@ -119,12 +120,19 @@ class _DeferredHistory(ChatMiddleware):
             inputs, _ = _split_service_call_messages(context.messages)
             self.pending.extend(inputs)
             self.pending.extend(response.messages)
-            # MAF appends tool results and prepends earlier exchanges to the same response
-            # after this call. Its deferred write must see only this service call's output.
+            self.last_response = response
             output = {id(m): m for m in response.messages}
 
             async def isolate_output() -> None:
-                response.messages = [m for m in response.messages if id(m) in output]
+                # MAF prepends earlier exchanges and appends tool results. Only the last
+                # call has no later input snapshot to persist its appended results.
+                current: list[Message] = []
+                for message in response.messages:
+                    if id(message) in output:
+                        current.append(message)
+                    elif current and response is self.last_response and message.role == "tool":
+                        current.append(message)
+                response.messages = current
 
             self.gate.collect(isolate_output)
             return response
