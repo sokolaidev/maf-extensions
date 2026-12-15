@@ -26,10 +26,14 @@ from ._artifacts import RECORD_MARKER
 from ._media import annotate_token_counts
 from ._preserve import (
     _ATTRIBUTION_KEY,  # pyright: ignore[reportPrivateUsage]
+    PRESERVE_REASON_KEY,
+    PRESERVED_KEY,
+    is_preserved,
     stands_in,
 )
 from ._shed import positional_shed_sources, unique_shed_groups
 from ._toolsummary import (
+    PRESERVE_REASON_UNRECORDED,
     RECALL_TOOL_NAME,
     _droppable_groups_after,  # pyright: ignore[reportPrivateUsage]
     _newest_record_identity,  # pyright: ignore[reportPrivateUsage]
@@ -41,7 +45,8 @@ from ._toolsummary import (
 class SettledDecline(StrEnum):
     """Why a carried pass could not reuse the settled prefix the pass before it left."""
 
-    #: The pass before did not settle: it ran over budget, failed, or was not a carried pass.
+    #: The pass before did not settle: it changed the list and ran over budget, failed, or was
+    #: not a carried pass.
     UNSETTLED = "the pass before did not settle its rounds"
     #: A phase of the strategy is overridden, so every pass runs the phases in full.
     OVERRIDDEN_PHASE = "a phase is overridden"
@@ -105,8 +110,10 @@ class SettledDecline(StrEnum):
     PREFIX_CHANGED = "an earlier message changed"
     #: A message the pass before left counts differently now.
     COUNT_CHANGED = "an earlier message's count changed"
-    #: The list is now over the budget.
+    #: The list is now over the budget, and the pass before left it within.
     OVER_BUDGET = "the list is over the budget"
+    #: The list is now within the budget, and the pass before left it over.
+    WITHIN_BUDGET = "the list is no longer over the budget"
     #: The list crossed the record trigger since the pass before.
     TRIGGER = "the list crossed the record trigger"
     #: The round the pass before ended on was shed.
@@ -165,6 +172,8 @@ def _contents(message: Message) -> Any:
 
 #: The message properties a plain round may carry.
 _ROUND_PROPERTIES = frozenset({_ATTRIBUTION_KEY, EXCLUDED_KEY, GROUP_ANNOTATION_KEY})
+#: The properties of the hold the chain puts on a round no record covers before it falls back.
+_HOLD_PROPERTIES = frozenset({PRESERVED_KEY, PRESERVE_REASON_KEY})
 
 #: The reasons :func:`_ordinary_call_id` refuses a round for.
 ROUND_SHAPES = frozenset(
@@ -197,15 +206,29 @@ def round_properties(call: Message, result: Message) -> tuple[str, ...]:
     )
 
 
-def _ordinary_call_id(call: Message, result: Message) -> str | SettledDecline:
+def _held_unrecorded(message: Message) -> bool:
+    return (
+        is_preserved(message)
+        and message.additional_properties.get(PRESERVE_REASON_KEY) == PRESERVE_REASON_UNRECORDED
+    )
+
+
+def _ordinary_call_id(
+    call: Message, result: Message, *, held: bool = False
+) -> str | SettledDecline:
     """A complete ordinary exchange cannot answer a declaration outside its round.
+
+    ``held`` admits the hold a chain that ran over the budget left on the round.
 
     Returns the call id, or why the round is not one plain tool call and its result.
     """
     if call.role != "assistant" or result.role != "tool" or len(result.contents) != 1:
         return SettledDecline.NOT_A_PAIR
     for message in (call, result):
-        if message.additional_properties.keys() - _ROUND_PROPERTIES:
+        extra = message.additional_properties.keys() - _ROUND_PROPERTIES
+        if held and _held_unrecorded(message):
+            extra -= _HOLD_PROPERTIES
+        if extra:
             return SettledDecline.HOST_PROPERTIES
         if message.additional_properties.get(EXCLUDED_KEY):
             return SettledDecline.EXCLUDED_OR_SUMMARY
@@ -263,6 +286,10 @@ class SettledTools:
 
     The last tool pair stays outside the prefix total because the store can change where its
     exclusion flags last and which positional ids its token counts include.
+
+    A pass the closing budget check refused settles too when no part of it edited the list. Its
+    decisions stand as they would under the budget; only the chain and the closing check, which
+    the next pass runs in full, read the budget.
     """
 
     states: list[tuple[tuple[Any, ...], int | None]]
@@ -281,6 +308,8 @@ class SettledTools:
     target_count: int = 0
     #: The extra property names of the round :meth:`measure` last refused, for the log line.
     refused_properties: tuple[str, ...] = ()
+    #: Whether the pass left the list over the budget.
+    over_budget: bool = False
 
     @classmethod
     def capture(
@@ -291,12 +320,13 @@ class SettledTools:
         policy: tuple[Any, ...],
         responses: int,
         triggered: bool,
+        over_budget: bool,
         head: int,
         shed_sources: list[tuple[str, list[Message]]],
     ) -> SettledTools | SettledDecline:
         if len(messages) < 2:
             return SettledDecline.NOT_A_PAIR
-        shape = _ordinary_call_id(messages[-2], messages[-1])
+        shape = _ordinary_call_id(messages[-2], messages[-1], held=over_budget)
         if isinstance(shape, SettledDecline):
             return shape
         anchor = find_record_index(messages)
@@ -354,6 +384,7 @@ class SettledTools:
             responses=responses,
             records=len(active_record_groups(messages)),
             triggered=triggered,
+            over_budget=over_budget,
             shed_positions=[
                 (key, tuple(positions[id(m)] for m in members)) for key, members in shed_sources
             ],
@@ -415,8 +446,8 @@ class SettledTools:
                 reserved_ids=[m.message_id for m in messages[:start] if m.message_id],
             )
         tokens = self.prefix_tokens + included_token_count(boundary)
-        if tokens > budget:
-            return SettledDecline.OVER_BUDGET
+        if self.over_budget != (tokens > budget):
+            return SettledDecline.WITHIN_BUDGET if self.over_budget else SettledDecline.OVER_BUDGET
         if self.triggered != (tokens > trigger):
             return SettledDecline.TRIGGER
         if any(m.message_id in shed_ids for m in boundary) or (
@@ -434,7 +465,9 @@ class SettledTools:
     def added_rounds(self, messages: list[Message]) -> int:
         return (len(messages) - len(self.states)) // 2
 
-    def extend(self, messages: list[Message], tokens: int, policy: tuple[Any, ...]) -> None:
+    def extend(
+        self, messages: list[Message], tokens: int, policy: tuple[Any, ...], *, over_budget: bool
+    ) -> None:
         added = self.added_rounds(messages)
         self.pending += added
         self.responses += added
@@ -453,3 +486,4 @@ class SettledTools:
                 self.ids.update(value for value in (part.call_id, part.id) if value)
         self.prefix_tokens = tokens - included_token_count(messages[-2:])
         self.policy = policy
+        self.over_budget = over_budget

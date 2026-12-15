@@ -70,6 +70,7 @@ def prepare_stored_records(
     size = len(carried.states)
     if (
         steady is None
+        or steady.over_budget
         or not carried.portable
         or carried.staged
         or len(messages) < size

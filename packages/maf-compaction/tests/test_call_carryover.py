@@ -12,7 +12,7 @@ from __future__ import annotations
 import copy
 import logging
 from collections import Counter
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 import pytest
 from agent_framework import (
@@ -41,6 +41,7 @@ from agent_framework._compaction import (
     apply_compaction,
     included_token_count,
     project_included_messages,
+    set_excluded,
 )
 from test_pass_cost import _applied, _counting
 from test_record_budget import (
@@ -72,9 +73,14 @@ from maf_compaction import (
 from maf_compaction._anchored import AnchoredCompactionStrategy, _is_marker
 from maf_compaction._artifacts import RECORD_MARKER
 from maf_compaction._carryover import CarriedView, Handed, _positions, _removals_unfit, apply_view
-from maf_compaction._composed import ListEdit
+from maf_compaction._composed import ListEdit, _RecordMergeWork
 from maf_compaction._pass_seconds import PassStage
-from maf_compaction._preserve import IN_LINKED_GROUP, MIXED_ATTRIBUTION
+from maf_compaction._preserve import (
+    IN_LINKED_GROUP,
+    MIXED_ATTRIBUTION,
+    PRESERVE_REASON_KEY,
+    set_preserved,
+)
 from maf_compaction._request import RECALL_PROMPT_KEY
 from maf_compaction._summary_input import summary_input_tokens
 from maf_compaction._tool_rounds import (
@@ -83,7 +89,11 @@ from maf_compaction._tool_rounds import (
     _ordinary_call_id,  # pyright: ignore[reportPrivateUsage]
     round_properties,
 )
-from maf_compaction._toolsummary import RECALL_TOOL_NAME, build_record_message
+from maf_compaction._toolsummary import (
+    PRESERVE_REASON_UNRECORDED,
+    RECALL_TOOL_NAME,
+    build_record_message,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -293,6 +303,437 @@ async def test_settled_tool_rounds_match_full_passes(
             loop.carried_in[0].contents[0].result = f"delivery CODE-{call:05}"
     assert strategy.calls_resumed == 8
     assert len(summarizer.requests) == asked
+
+
+_REUSED_OVER = "; settled rounds reused, over the budget"
+_Policy = Literal["shed", "raise"]
+
+
+def _settled_note(caplog: pytest.LogCaptureFixture) -> str:
+    (line,) = [r.getMessage() for r in caplog.records if "Compaction pass:" in r.getMessage()]
+    _, note, rest = line.partition("; settled rounds")
+    return note + rest.partition("; seconds:")[0]
+
+
+async def _over_the_budget(
+    monkeypatch: pytest.MonkeyPatch, policy: _Policy, configuration: str = "stock"
+) -> tuple[_Composed, _Composed, list[Message]]:
+    """Return a strategy whose records alone exceed its budget, and one that never settles.
+
+    The run's rounds stay in the fallback's kept tail, so no pass can shed them.
+    """
+    strategy, _, applied, handed = await _applied(9, 4)
+    full = _strategy(_Summarizer(), budget=strategy.max_input_tokens, cap=None)
+    full.restore_session_state(strategy.session_state())
+    budget = _size(copy.deepcopy(applied)) // 2
+    if configuration == "subclass":
+        for part in (
+            strategy,
+            strategy.tool_results,
+            strategy.user_turns,
+            strategy.tool_results.fallback,
+        ):
+            monkeypatch.setattr(part, "__class__", type("Host", (type(part),), {}))
+    for compactor in (strategy, full):
+        compactor.max_input_tokens = budget
+        compactor.overflow_policy = policy
+        compactor.tool_results.fallback.keep_tail_groups = 40
+        if configuration == "resources":
+            compactor._superseded = _on()._superseded
+    monkeypatch.setattr(full, "_settled_tools", lambda *_: None)
+    return strategy, full, handed
+
+
+@pytest.mark.parametrize("policy", ["raise", "shed"])
+@pytest.mark.parametrize("configuration", ["stock", "subclass", "resources"])
+async def test_settled_tool_rounds_over_the_budget_match_full_passes(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    policy: _Policy,
+    configuration: str,
+) -> None:
+    """Every pass is refused with nothing left to edit, and the next one reuses its rounds."""
+    strategy, full, handed = await _over_the_budget(monkeypatch, policy, configuration)
+    host, reference = _Rebuilding(copy.deepcopy(handed)), _Rebuilding(copy.deepcopy(handed))
+    work: Counter[str] = Counter()
+    for owner, name in (
+        (strategy, "_replay_record_edits"),
+        (strategy, "_keep_decisions"),
+        (strategy, "_enforce_budget"),
+        (strategy.tool_results, "_resume_record_phase"),
+    ):
+        _counting(monkeypatch, owner, name, work)
+    raw = None
+    for call in range(1, 10):
+        work.clear()
+        caplog.clear()
+        actual, expected = host.hand(), reference.hand()
+        with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+            sent = await _compact(strategy, actual)
+        note = _settled_note(caplog)
+        assert sent == await _compact(full, expected)
+        assert included_token_count(actual) == included_token_count(expected)
+        assert included_token_count(actual) > strategy.max_input_tokens
+        assert [m.to_dict() for m in actual] == [m.to_dict() for m in expected]
+        assert strategy.session_state() == full.session_state()
+        assert work["_enforce_budget"] >= 1
+        if call >= 3:
+            assert note == _REUSED_OVER
+            assert work["_resume_record_phase"] == 1
+            assert work["_replay_record_edits"] == work["_keep_decisions"] == 0
+        raw = object()
+        for loop in (host, reference):
+            loop.answered(call)
+            loop.store[-1].contents[0].raw_representation = raw
+            loop.store[-1].contents.insert(0, Content.from_text_reasoning(text="checking"))
+            loop.carried_in[0].contents[0].result = f"delivery CODE-{call:05}"
+    assert strategy.calls_resumed == 8
+
+
+@pytest.mark.parametrize(
+    ("policy", "share"),
+    [("raise", 0.02), ("raise", 0.12), ("raise", 0.2), ("shed", 0.02), ("shed", 0.12)],
+)
+async def test_settled_tool_rounds_match_full_passes_as_the_list_crosses_the_budget(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    policy: _Policy,
+    share: float,
+) -> None:
+    """Passes that summarize, shed or fit stand between the refused ones that edit nothing."""
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, share)
+    strategy = _strategy(_Summarizer(), budget=budget, policy=policy)
+    full = _strategy(_Summarizer(), budget=budget, policy=policy)
+    for compactor in (strategy, full):
+        compactor.tool_results.fallback.keep_tail_groups = 6
+    monkeypatch.setattr(full, "_settled_tools", lambda *_: None)
+    host, reference = _Rebuilding(copy.deepcopy(transcript)), _Rebuilding(transcript)
+    notes: list[str] = []
+    for call in range(1, 13):
+        caplog.clear()
+        actual, expected = host.hand(), reference.hand()
+        with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+            sent = await _compact(strategy, actual)
+        notes.append(_settled_note(caplog))
+        assert sent == await _compact(full, expected)
+        assert included_token_count(actual) == included_token_count(expected)
+        assert [m.to_dict() for m in actual] == [m.to_dict() for m in expected]
+        assert strategy.session_state() == full.session_state()
+        for loop in (host, reference):
+            loop.answered(call)
+    assert _REUSED_OVER in notes
+
+
+@pytest.mark.parametrize("ending", ["edited", "unsettled"])
+async def test_a_refused_pass_that_edited_the_list_or_did_not_settle_leaves_no_settled_rounds(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, ending: str
+) -> None:
+    strategy, _, handed = await _over_the_budget(monkeypatch, "raise")
+    host = _Rebuilding(handed)
+    work: Counter[str] = Counter()
+    _counting(monkeypatch, strategy, "_replay_record_edits", work)
+    original = strategy._last_resort
+
+    async def edited(*args: Any, **kwargs: Any) -> bool:
+        await original(*args, **kwargs)
+        return True
+
+    async def unsettled(*args: Any, **kwargs: Any) -> bool:
+        raise CompactionBudgetExceeded(2, 1)
+
+    fourth = edited if ending == "edited" else unsettled
+    notes: list[str] = []
+    replays: list[int] = []
+    for call in range(1, 7):
+        monkeypatch.setattr(strategy, "_last_resort", fourth if call == 4 else original)
+        work.clear()
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+            await _compact(strategy, host.hand())
+        notes.append(_settled_note(caplog))
+        replays.append(work["_replay_record_edits"])
+        host.answered(call)
+
+    unsettled_note = f"; settled rounds not reused: {SettledDecline.UNSETTLED.value}"
+    assert notes[2:4] == [_REUSED_OVER, _REUSED_OVER]
+    assert replays[2:4] == [0, 0]
+    assert notes[4] == (unsettled_note if ending == "edited" else "")
+    assert replays[4] > 0
+    assert notes[5] == (_REUSED_OVER if ending == "edited" else unsettled_note)
+
+
+@pytest.mark.parametrize("policy", ["raise", "shed"])
+@pytest.mark.parametrize("merge_cache_seconds", [None, 300.0])
+async def test_a_ready_background_answer_applied_over_the_budget_leaves_no_settled_rounds(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    policy: _Policy,
+    merge_cache_seconds: float | None,
+) -> None:
+    """With merges left to the worker, refused passes are reused until one applies its answer.
+
+    Over the budget a warm prompt cache holds no answer back, so the pass after the worker
+    finishes applies it, and the pass after that one replays in full.
+    """
+    transcript = _history(12)
+    transcript[-1:-1] = _tool_group(100)
+    budget = _budget(transcript, 0.3)
+    pairs: list[tuple[_Composed, _RecordMergeWork]] = []
+    for _ in range(2):
+        compactor = _strategy(_Summarizer(), budget=budget, share=None, cap=None, policy=policy)
+        compactor.merge_cache_seconds = merge_cache_seconds
+        compactor.tool_results.fallback.keep_tail_groups = 40
+        work = _RecordMergeWork()
+        work.bind(compactor, None)
+        work.defer_merges = True
+        pairs.append((compactor, work))
+    (strategy, _), (full, _) = pairs
+    monkeypatch.setattr(full, "_settled_tools", lambda *_: None)
+    hosts = [_Rebuilding(copy.deepcopy(transcript)), _Rebuilding(transcript)]
+    replayed: Counter[str] = Counter()
+    for name in ("_replay_record_edits", "_keep_decisions"):
+        _counting(monkeypatch, strategy, name, replayed)
+    notes: list[str] = []
+    replays: list[int] = []
+    merged: list[int] = []
+    try:
+        for call in range(1, 10):
+            replayed.clear()
+            caplog.clear()
+            actual, expected = hosts[0].hand(), hosts[1].hand()
+            with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+                sent = await _compact(strategy, actual)
+            notes.append(_settled_note(caplog))
+            replays.append(sum(replayed.values()))
+            merged.append(strategy.records_merged)
+            assert sent == await _compact(full, expected)
+            assert included_token_count(actual) == included_token_count(expected)
+            assert included_token_count(actual) > budget
+            assert [m.to_dict() for m in actual] == [m.to_dict() for m in expected]
+            assert strategy.session_state() == full.session_state()
+            for host, (_, work) in zip(hosts, pairs, strict=True):
+                host.answered(call)
+                if call in (4, 7):
+                    # The worker starts on the model's tool call, and answers before the next pass.
+                    await work.start([host.store[-1]])
+                    assert work._task is not None
+                    await work._task
+                    assert work.merges_ready()
+    finally:
+        for _, work in pairs:
+            await work.close()
+
+    unsettled = f"; settled rounds not reused: {SettledDecline.UNSETTLED.value}"
+    assert notes == [
+        "",
+        unsettled,
+        _REUSED_OVER,
+        _REUSED_OVER,
+        _REUSED_OVER,
+        unsettled,
+        _REUSED_OVER,
+        _REUSED_OVER,
+        unsettled,
+    ]
+    assert merged == [0, 0, 0, 0, 1, 1, 1, 2, 2]
+    assert [count == 0 for count in replays] == [note == _REUSED_OVER for note in notes]
+
+
+@pytest.mark.parametrize("merge_cache_seconds", [None, 300.0])
+async def test_a_ready_record_write_applied_over_the_budget_leaves_no_settled_rounds(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    merge_cache_seconds: float | None,
+) -> None:
+    """Recall has stopped, so the worker writes the record for a round that leaves the kept tail.
+
+    Until the tail is full no round can be shed or written, and each refused pass is reused.
+    The pass after the worker prepares a write applies it, warm cache or not, and the pass
+    after that one replays in full.
+    """
+    from test_summarizer_records import _history as tool_run
+    from test_summarizer_records import _record_of, _stopped
+
+    from maf_compaction._summarizer_records import PreparedWrite
+
+    now = 1_000_000.0
+    monkeypatch.setattr("maf_compaction._composed.time", lambda: now)
+    transcript = tool_run(2)
+    pairs: list[tuple[_Composed, _RecordMergeWork]] = []
+    for _ in range(2):
+        compactor = _stopped(_Summarizer(rewrite=_record_of), budget=40)
+        compactor.user_turns.max_summary_input_tokens = 650
+        compactor.merge_cache_seconds = merge_cache_seconds
+        compactor.tool_results.fallback.keep_tail_groups = 8
+        work = _RecordMergeWork()
+        work.bind(compactor, None)
+        pairs.append((compactor, work))
+    (strategy, _), (full, _) = pairs
+    monkeypatch.setattr(full, "_settled_tools", lambda *_: None)
+    hosts = [_Rebuilding(copy.deepcopy(transcript)), _Rebuilding(transcript)]
+    replayed: Counter[str] = Counter()
+    for name in ("_replay_record_edits", "_keep_decisions"):
+        _counting(monkeypatch, strategy, name, replayed)
+    notes: list[str] = []
+    lines: list[str] = []
+    replays: list[int] = []
+    written: list[int] = []
+    prepared: list[int] = []
+    try:
+        for call in range(1, 11):
+            replayed.clear()
+            caplog.clear()
+            actual, expected = hosts[0].hand(), hosts[1].hand()
+            for compactor, _ in pairs:
+                # A refused pass records no call, and the host sends its list all the same.
+                compactor.last_call_at = now - 1
+            with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+                sent = await _compact(strategy, actual)
+            notes.append(_settled_note(caplog))
+            lines.extend(r.getMessage() for r in caplog.records if "pass:" in r.getMessage())
+            replays.append(sum(replayed.values()))
+            written.append(strategy.records_written)
+            assert sent == await _compact(full, expected)
+            assert included_token_count(actual) == included_token_count(expected)
+            assert included_token_count(actual) > strategy.max_input_tokens
+            assert [m.to_dict() for m in actual] == [m.to_dict() for m in expected]
+            assert strategy.session_state() == full.session_state()
+            for host, (_, work) in zip(hosts, pairs, strict=True):
+                host.answered(call)
+                await work.start([host.store[-1]])
+                if work._task is not None:
+                    await work._task
+                assert all(isinstance(item, PreparedWrite) for item in work._ready)
+            prepared.append(len(pairs[0][1]._ready))
+    finally:
+        for _, work in pairs:
+            await work.close()
+
+    unsettled = f"; settled rounds not reused: {SettledDecline.UNSETTLED.value}"
+    assert prepared == [0, 0, 0, 0, 0, 1, 1, 0, 0, 0]
+    assert written == [0, 0, 0, 0, 0, 0, 1, 2, 2, 2]
+    assert notes == [
+        "",
+        unsettled,
+        _REUSED_OVER,
+        _REUSED_OVER,
+        _REUSED_OVER,
+        _REUSED_OVER,
+        _REUSED_OVER,
+        unsettled,
+        unsettled,
+        _REUSED_OVER,
+    ]
+    assert [count == 0 for count in replays] == [note == _REUSED_OVER for note in notes]
+    assert not any("write_deferred" in line for line in lines)
+    applied = [call for call, line in enumerate(lines, 1) if "write_applied[over_budget]=1" in line]
+    assert applied == ([7, 8] if merge_cache_seconds else [])
+
+
+@pytest.mark.parametrize("policy", ["raise", "shed"])
+@pytest.mark.parametrize("hides", [None, "run2"])
+async def test_settled_tool_rounds_over_the_budget_match_full_passes_with_a_host_strategy(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    policy: _Policy,
+    hides: str | None,
+) -> None:
+    """A host strategy that decides nothing leaves refused passes reusable, and one that
+    excludes a round on the sixth call makes that pass an edit the next one replays after."""
+    source, _, applied, handed = await _applied(9, 4)
+    budget = _size(copy.deepcopy(applied)) // 2
+    deciding = False
+
+    def build() -> _Composed:
+        async def hide(messages: list[Message]) -> bool:
+            changed = False
+            for message in messages if deciding and hides else ():
+                if any(part.call_id == hides for part in message.contents):
+                    changed = set_excluded(message, excluded=True) or changed
+            return changed
+
+        base = _strategy(_Summarizer(), budget=source.max_input_tokens, cap=None, policy=policy)
+        compactor = _Composed(
+            tokenizer=base.tokenizer,
+            tool_results=base.tool_results,
+            user_turns=base.user_turns,
+            overflow_policy=policy,
+            harder_attempts=0,
+            host_strategies={"hide": hide},
+        )
+        compactor.restore_session_state(copy.deepcopy(source.session_state()))
+        compactor.max_input_tokens = budget
+        compactor.tool_results.fallback.keep_tail_groups = 40
+        return compactor
+
+    strategy, full = build(), build()
+    monkeypatch.setattr(full, "_settled_tools", lambda *_: None)
+    host, reference = _Rebuilding(copy.deepcopy(handed)), _Rebuilding(copy.deepcopy(handed))
+    replayed: Counter[str] = Counter()
+    for name in ("_replay_record_edits", "_keep_decisions"):
+        _counting(monkeypatch, strategy, name, replayed)
+    notes: list[str] = []
+    replays: list[int] = []
+    hidden: list[bool] = []
+    for call in range(1, 11):
+        deciding = call >= 6
+        replayed.clear()
+        caplog.clear()
+        actual, expected = host.hand(), reference.hand()
+        with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+            sent = await _compact(strategy, actual)
+        notes.append(_settled_note(caplog))
+        replays.append(sum(replayed.values()))
+        hidden.append(
+            any(
+                message.additional_properties.get(EXCLUDED_KEY)
+                for message in actual
+                if any(part.call_id == "run2" for part in message.contents)
+            )
+        )
+        assert sent == await _compact(full, expected)
+        assert included_token_count(actual) == included_token_count(expected)
+        assert included_token_count(actual) > budget
+        assert [m.to_dict() for m in actual] == [m.to_dict() for m in expected]
+        assert strategy.session_state() == full.session_state()
+        for loop in (host, reference):
+            loop.answered(call)
+
+    unsettled = f"; settled rounds not reused: {SettledDecline.UNSETTLED.value}"
+    if hides is None:
+        assert notes == ["", unsettled, *[_REUSED_OVER] * 8]
+        assert replays[2:] == [0] * 8
+        assert not any(hidden)
+    else:
+        # The sixth pass starts from settled rounds, and the exclusion sends it back to replay.
+        assert notes == ["", unsettled, *[_REUSED_OVER] * 4, unsettled, *[_REUSED_OVER] * 3]
+        assert replays[2:5] == replays[7:] == [0, 0, 0]
+        assert replays[5] > 0 and replays[6] > 0
+        assert hidden == [False] * 5 + [True] * 5
+
+
+async def test_rounds_settled_over_the_budget_are_not_reused_once_the_list_fits(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    strategy, full, handed = await _over_the_budget(monkeypatch, "raise")
+    outcomes: list[Any] = []
+    notes: list[str] = []
+    for compactor in (strategy, full):
+        loop = _Rebuilding(copy.deepcopy(handed))
+        for call in (1, 2, 3, 4):
+            if call == 4:
+                compactor.max_input_tokens = 1_000_000
+            messages = loop.hand()
+            caplog.clear()
+            with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+                sent = await _compact(compactor, messages)
+            notes.append(_settled_note(caplog))
+            loop.answered(call)
+        outcomes.append((sent, included_token_count(messages), compactor.session_state()))
+    assert outcomes[0] == outcomes[1]
+    assert notes[2] == _REUSED_OVER
+    assert notes[3] == f"; settled rounds not reused: {SettledDecline.WITHIN_BUDGET.value}"
 
 
 async def test_an_overridden_phase_still_runs_on_an_unchanged_prefix(
@@ -720,6 +1161,16 @@ def test_each_way_a_round_is_not_one_plain_call_has_its_own_reason(
 ) -> None:
     assert _ordinary_call_id(*build()) is reason
     assert reason in ROUND_SHAPES
+
+
+def test_a_round_held_as_unrecorded_is_plain_only_after_a_pass_over_the_budget() -> None:
+    call, result = _plain_round()
+    for message in (call, result):
+        set_preserved(message, preserved=True, reason=PRESERVE_REASON_UNRECORDED)
+    assert _ordinary_call_id(call, result) is SettledDecline.HOST_PROPERTIES
+    assert _ordinary_call_id(call, result, held=True) == "c1"
+    result.additional_properties[PRESERVE_REASON_KEY] = "host"
+    assert _ordinary_call_id(call, result, held=True) is SettledDecline.HOST_PROPERTIES
 
 
 def test_a_plain_round_still_gives_its_call_id() -> None:
