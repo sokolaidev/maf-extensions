@@ -4816,14 +4816,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         stage = self._superseded
         resources_replayed = False
         if stage is not None and stage.has_accepted_edits:
+            # Replaying also repairs the repeated-result notices.
             resources_replayed = stage.apply(messages, before_edit=before_edit, replay_only=True)
-            if stage.has_repeated_result_decisions:
-                resources_replayed = (
-                    stage.repair_repeated_results(
-                        messages, across_reasoning=False, before_edit=before_edit
-                    )
-                    or resources_replayed
-                )
         band = self.tool_results.unrecorded_groups(messages, refetchable=True)
         replay, fresh = notice_plan(messages, self._refetch_notices, band, self._refetchable_edits)
         # Measure the prompt as last sent before deciding to edit across retained reasoning.
