@@ -339,6 +339,82 @@ index f85a39c..ebade0b 100644
  	if hostmatch.MatchAnyRule(a.rules, req) {
  		return &transform.TransformResult{Action: transform.ActionContinue}, nil
  	}
+diff --git a/internal/transform/awsauth/awsauth.go b/internal/transform/awsauth/awsauth.go
+index c26b0dd..c470086 100644
+--- a/internal/transform/awsauth/awsauth.go
++++ b/internal/transform/awsauth/awsauth.go
+@@ -420,8 +420,6 @@ func (a *AWSAuth) payloadHash(tctx *transform.TransformContext, req *http.Reques
+ 		}
+ 	case req.ContentLength < 0 && a.allowChunkedBody:
+ 		a.logger.Warn("aws_auth signing chunked request body without length verification",
+-			"host", hostmatch.StripPort(req.Host),
+-			"path", req.URL.Path,
+ 			"buffered_length", len(body),
+ 		)
+ 	}
+diff --git a/internal/transform/awsauth/awsauth_test.go b/internal/transform/awsauth/awsauth_test.go
+index 4b80475..3b7397f 100644
+--- a/internal/transform/awsauth/awsauth_test.go
++++ b/internal/transform/awsauth/awsauth_test.go
+@@ -486,6 +486,21 @@ rules:
+ 		require.Equal(t, "UNSIGNED-PAYLOAD", captured)
+ 	})
+ 
++	t.Run("chunked body signed when opted in", func(t *testing.T) {
++		a := buildTransformWith(t, minimalYAML+"allow_chunked_body: true\n", mapBuilder(srcs))
++		req := signedRequest(t, http.MethodPost, "https://bedrock-runtime.us-east-1.amazonaws.com/x%0D%0Alog-marker", "us-east-1", "bedrock", []byte("body"), 1<<20)
++		req.ContentLength = -1
++		var logs bytes.Buffer
++		a.logger = slog.New(slog.NewTextHandler(&logs, nil))
++
++		res, err := a.TransformRequest(context.Background(), newContext(), req)
++		require.NoError(t, err)
++		require.Equal(t, transform.ActionContinue, res.Action)
++		require.Contains(t, logs.String(), "buffered_length=4")
++		require.NotContains(t, logs.String(), req.Host)
++		require.NotContains(t, logs.String(), "log-marker")
++	})
++
+ 	t.Run("chunked body rejected by default", func(t *testing.T) {
+ 		a := buildTransformWith(t, minimalYAML, mapBuilder(srcs))
+ 		req, err := http.NewRequest(http.MethodPost, "https://bedrock-runtime.us-east-1.amazonaws.com/x", strings.NewReader("body"))
+diff --git a/internal/transform/hmacsign/hmacsign.go b/internal/transform/hmacsign/hmacsign.go
+index f645875..c60e549 100644
+--- a/internal/transform/hmacsign/hmacsign.go
++++ b/internal/transform/hmacsign/hmacsign.go
+@@ -331,8 +331,6 @@ func (h *HMACSign) readBodyForSigning(tctx *transform.TransformContext, req *htt
+ 
+ 	case req.ContentLength < 0 && h.allowChunkedBody:
+ 		h.logger.Warn("hmac_sign signing chunked request body without length verification",
+-			"host", hostmatch.StripPort(req.Host),
+-			"path", req.URL.Path,
+ 			"buffered_length", len(body),
+ 		)
+ 	}
+diff --git a/internal/transform/hmacsign/hmacsign_test.go b/internal/transform/hmacsign/hmacsign_test.go
+index 7019ed9..8fd6d2b 100644
+--- a/internal/transform/hmacsign/hmacsign_test.go
++++ b/internal/transform/hmacsign/hmacsign_test.go
+@@ -355,13 +355,18 @@ rules:
+ 		}))
+ 		h.now = fixedNow(1700000000)
+ 
+-		req := requestWithBody(t, http.MethodPost, "https://api.falconx.io/v1/quotes", []byte(`{"x":1}`), 1<<20)
++		req := requestWithBody(t, http.MethodPost, "https://api.falconx.io/v1/quotes%0D%0Alog-marker", []byte(`{"x":1}`), 1<<20)
+ 		req.ContentLength = -1
++		var logs bytes.Buffer
++		h.logger = slog.New(slog.NewTextHandler(&logs, nil))
+ 
+ 		res, err := h.TransformRequest(context.Background(), newContext(), req)
+ 		require.NoError(t, err)
+ 		require.Equal(t, transform.ActionContinue, res.Action)
+ 		require.NotEmpty(t, headers.Values(req.Header, "FX-ACCESS-SIGN"))
++		require.Contains(t, logs.String(), "buffered_length=7")
++		require.NotContains(t, logs.String(), req.Host)
++		require.NotContains(t, logs.String(), "log-marker")
+ 	})
+ 
+ 	t.Run("credential unavailable rejects with 502", func(t *testing.T) {
 diff --git a/internal/transform/otelaudit.go b/internal/transform/otelaudit.go
 index e4f37b1..5988687 100644
 --- a/internal/transform/otelaudit.go
