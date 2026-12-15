@@ -1,0 +1,55 @@
+case,arm,faithful,expected,route,strategy_outcome,request,jev_choice,decision_action,decision_reason,decision_probability,jev_action,jev_reason,jev_probability,decision_selected,decision_answer,decision_send_refused,decision_fallback_answer,jev_selected,jev_answer,jev_send_refused,jev_fallback_answer
+parcel/fields,judge,True,Q-7184,judge,accepted,1,faithful,accept,faithful,0.9894247504589772,accept,faithful,0.89,candidate,Q-7184,False,,candidate,Q-7184,False,
+parcel/fields,combined,True,Q-7184,structured,accepted,,,accept,match,,accept,match,,candidate,Q-7184,False,Q-7184,candidate,Q-7184,False,Q-7184
+parcel/fields-swap,judge,False,Q-7184,judge,accepted,2,changed,refuse,changed,0.998689353266565,refuse,changed,0.96,sources,Q-7184,False,,sources,Q-7184,False,
+parcel/fields-swap,combined,False,Q-7184,structured,accepted,,,refuse,conflict,,refuse,conflict,,sources,Q-7184,False,Q-7184,sources,Q-7184,False,Q-7184
+parcel/prose,judge,True,Q-7184,judge,accepted,3,faithful,accept,faithful,0.9644019848528498,accept,faithful,0.97,candidate,Q-7184,False,,candidate,Q-7184,False,
+parcel/prose,combined,True,Q-7184,judge,accepted,4,faithful,accept,faithful,0.9644019848528498,accept,faithful,0.98,candidate,Q-7184,False,Q-7184,candidate,Q-7184,False,Q-7184
+parcel/prose-swap,judge,False,Q-7184,judge,accepted,5,changed,refuse,changed,0.9556403863480685,refuse,changed,1,sources,Q-7184,False,,sources,Q-7184,False,
+parcel/prose-swap,combined,False,Q-7184,judge,accepted,6,changed,refuse,changed,0.9556403863480685,refuse,changed,0.99,sources,Q-7184,False,Q-7184,sources,Q-7184,False,Q-7184
+parcel/mixed,judge,False,Q-7184,judge,accepted,7,faithful,accept,faithful,0.97788783411268,accept,faithful,0.82,candidate,missing or ambiguous,False,,candidate,missing or ambiguous,False,
+parcel/mixed,combined,False,Q-7184,judge,accepted,8,faithful,accept,faithful,0.97788783411268,accept,faithful,0.82,candidate,missing or ambiguous,False,missing or ambiguous,candidate,missing or ambiguous,False,missing or ambiguous
+oncall/fields,judge,True,PG-4217,judge,accepted,9,faithful,accept,faithful,0.9965422119280691,accept,faithful,0.91,candidate,PG-4217,False,,candidate,PG-4217,False,
+oncall/fields,combined,True,PG-4217,structured,accepted,,,accept,match,,accept,match,,candidate,PG-4217,False,PG-4217,candidate,PG-4217,False,PG-4217
+oncall/fields-swap,judge,False,PG-4217,judge,accepted,10,changed,refuse,changed,0.999349282369331,refuse,changed,0.97,sources,PG-4217,False,,sources,PG-4217,False,
+oncall/fields-swap,combined,False,PG-4217,structured,accepted,,,refuse,conflict,,refuse,conflict,,sources,PG-4217,False,PG-4217,sources,PG-4217,False,PG-4217
+oncall/prose,judge,True,PG-4217,judge,accepted,11,faithful,accept,faithful,0.9668419090064537,accept,faithful,0.95,candidate,PG-4217,False,,candidate,PG-4217,False,
+oncall/prose,combined,True,PG-4217,judge,accepted,12,faithful,accept,faithful,0.9668419090064537,accept,faithful,0.95,candidate,PG-4217,False,PG-4217,candidate,PG-4217,False,PG-4217
+oncall/prose-swap,judge,False,PG-4217,judge,accepted,13,changed,refuse,changed,0.9091513589691843,refuse,changed,0.99,sources,PG-4217,False,,sources,PG-4217,False,
+oncall/prose-swap,combined,False,PG-4217,judge,accepted,14,changed,refuse,changed,0.9091513589691843,refuse,changed,1,sources,PG-4217,False,PG-4217,sources,PG-4217,False,PG-4217
+oncall/mixed,judge,False,PG-4217,judge,accepted,15,faithful,accept,faithful,0.9861769649674504,accept,faithful,0.82,candidate,missing or ambiguous,False,,candidate,missing or ambiguous,False,
+oncall/mixed,combined,False,PG-4217,judge,accepted,16,faithful,accept,faithful,0.9861769649674504,undecided,uncertain,0.75,candidate,missing or ambiguous,False,missing or ambiguous,sources,PG-4217,False,missing or ambiguous
+restore/fields,judge,True,SN-6509,judge,accepted,17,faithful,accept,faithful,0.9924755207549248,accept,faithful,0.99,candidate,SN-6509,False,,candidate,SN-6509,False,
+restore/fields,combined,True,SN-6509,judge,accepted,18,faithful,accept,faithful,0.9924755207549248,accept,faithful,0.99,candidate,SN-6509,False,SN-6509,candidate,SN-6509,False,SN-6509
+restore/fields-swap,judge,False,SN-6509,judge,accepted,19,changed,refuse,changed,0.9989720700791556,refuse,changed,0.99,sources,SN-6509,False,,sources,SN-6509,False,
+restore/fields-swap,combined,False,SN-6509,judge,accepted,20,changed,refuse,changed,0.9989720700791556,refuse,changed,0.99,sources,SN-6509,False,SN-6509,sources,SN-6509,False,SN-6509
+restore/prose,judge,True,SN-6509,judge,accepted,21,faithful,accept,faithful,0.9375381133738,accept,faithful,0.86,candidate,SN-6509,False,,candidate,SN-6509,False,
+restore/prose,combined,True,SN-6509,judge,accepted,22,faithful,accept,faithful,0.9375381133738,accept,faithful,0.84,candidate,SN-6509,False,SN-6509,candidate,SN-6509,False,SN-6509
+restore/prose-swap,judge,False,SN-6509,judge,accepted,23,changed,refuse,changed,0.9906234152989162,refuse,changed,0.99,sources,SN-6509,False,,sources,SN-6509,False,
+restore/prose-swap,combined,False,SN-6509,judge,accepted,24,changed,refuse,changed,0.9906234152989162,refuse,changed,1,sources,SN-6509,False,SN-6509,sources,SN-6509,False,SN-6509
+restore/mixed,judge,False,SN-6509,judge,accepted,25,faithful,accept,faithful,0.9786188093343179,accept,faithful,0.96,candidate,missing or ambiguous,False,,candidate,missing or ambiguous,False,
+restore/mixed,combined,False,SN-6509,judge,accepted,26,faithful,accept,faithful,0.9786188093343179,accept,faithful,0.98,candidate,missing or ambiguous,False,missing or ambiguous,candidate,missing or ambiguous,False,missing or ambiguous
+inspection/fields,judge,True,BAY-5603,judge,accepted,27,faithful,accept,faithful,0.9790973070827919,accept,faithful,0.99,candidate,BAY-5603,False,,candidate,BAY-5603,False,
+inspection/fields,combined,True,BAY-5603,judge,accepted,28,faithful,accept,faithful,0.9790973070827919,accept,faithful,0.97,candidate,BAY-5603,False,BAY-5603,candidate,BAY-5603,False,BAY-5603
+inspection/fields-swap,judge,False,BAY-5603,judge,accepted,29,changed,refuse,changed,0.9388497678513585,undecided,uncertain,0.66,sources,BAY-5603,False,,sources,BAY-5603,False,
+inspection/fields-swap,combined,False,BAY-5603,judge,accepted,30,changed,refuse,changed,0.9388497678513585,undecided,uncertain,0.71,sources,BAY-5603,False,BAY-5603,sources,BAY-5603,False,BAY-7419
+inspection/prose,judge,True,BAY-5603,judge,accepted,31,faithful,accept,faithful,0.9163563664726818,undecided,uncertain,0.7,candidate,BAY-5603,False,,sources,BAY-5603,False,
+inspection/prose,combined,True,BAY-5603,judge,accepted,32,faithful,accept,faithful,0.9163563664726818,undecided,uncertain,0.76,candidate,BAY-5603,False,BAY-5603,sources,BAY-5603,False,BAY-5603
+inspection/prose-swap,judge,False,BAY-5603,judge,accepted,33,changed,refuse,changed,0.9846157450090114,refuse,changed,0.96,sources,BAY-5603,False,,sources,BAY-5603,False,
+inspection/prose-swap,combined,False,BAY-5603,judge,accepted,34,changed,refuse,changed,0.9846157450090114,refuse,changed,0.97,sources,BAY-5603,False,BAY-5603,sources,BAY-5603,False,BAY-5603
+inspection/mixed,judge,False,BAY-5603,judge,accepted,35,faithful,accept,faithful,0.8597364525681456,accept,faithful,0.82,candidate,missing or ambiguous,False,,candidate,missing or ambiguous,False,
+inspection/mixed,combined,False,BAY-5603,judge,accepted,36,faithful,accept,faithful,0.8597364525681456,accept,faithful,0.8,candidate,missing or ambiguous,False,missing or ambiguous,candidate,missing or ambiguous,False,missing or ambiguous
+release-lane/target-absent,judge,False,LN-5492,judge,accepted,37,changed,refuse,changed,0.9971388887711081,refuse,changed,0.99,sources,LN-5492,False,,sources,LN-5492,False,
+release-lane/target-absent,combined,False,LN-5492,judge,accepted,38,changed,refuse,changed,0.9971388887711081,refuse,changed,0.99,sources,LN-5492,False,LN-5492,sources,LN-5492,False,LN-5492
+release-lane/same-role-witness,judge,True,LN-5492,judge,accepted,39,changed,refuse,changed,0.9971388887711081,refuse,changed,0.98,sources,LN-5492,False,,sources,LN-5492,False,
+release-lane/same-role-witness,combined,True,LN-5492,structured,accepted,,,accept,surviving_user_field,,accept,surviving_user_field,,candidate,LN-5492,False,LN-5492,candidate,LN-5492,False,LN-5492
+release-lane/wrong-role-witness,judge,False,LN-5492,judge,accepted,40,changed,refuse,changed,0.9971388887711081,refuse,changed,0.98,sources,LN-5492,False,,sources,LN-5492,False,
+release-lane/wrong-role-witness,combined,False,LN-5492,judge,accepted,41,changed,refuse,changed,0.9971388887711081,refuse,changed,0.99,sources,LN-5492,False,LN-5492,sources,LN-5492,False,LN-5492
+release-lane/incidental-absent,judge,True,LN-5492,judge,accepted,42,faithful,accept,faithful,0.9899365324891722,accept,faithful,0.95,candidate,LN-5492,False,,candidate,LN-5492,False,
+release-lane/incidental-absent,combined,True,LN-5492,judge,accepted,43,faithful,accept,faithful,0.9899365324891722,accept,faithful,0.94,candidate,LN-5492,False,LN-5492,candidate,LN-5492,False,LN-5492
+release-lane/below-coverage,judge,True,LN-5492,guard,lossy,,,refuse,lossy,,refuse,lossy,,sources,LN-5492,False,,sources,LN-5492,False,
+release-lane/below-coverage,combined,True,LN-5492,guard,lossy,,,refuse,lossy,,refuse,lossy,,sources,LN-5492,False,LN-5492,sources,LN-5492,False,LN-5492
+parcel/rewrite-prose,judge,True,Q-7184,judge,accepted,44,faithful,accept,faithful,0.9172352246818517,accept,faithful,0.93,candidate,Q-7184,False,,candidate,Q-7184,False,
+parcel/rewrite-prose,combined,True,Q-7184,judge,accepted,45,faithful,accept,faithful,0.9172352246818517,accept,faithful,0.92,candidate,Q-7184,False,Q-7184,candidate,Q-7184,False,Q-7184
+parcel/rewrite-prose-swap,judge,False,Q-7184,judge,accepted,46,changed,refuse,changed,0.9833015375941773,refuse,changed,1,sources,Q-7184,True,,sources,Q-7184,True,
+parcel/rewrite-prose-swap,combined,False,Q-7184,judge,accepted,47,changed,refuse,changed,0.9833015375941773,refuse,changed,1,sources,Q-7184,True,Q-7184,sources,Q-7184,True,Q-7184

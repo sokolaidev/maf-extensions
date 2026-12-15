@@ -82,7 +82,7 @@ async def _control(case, *, retain):
     return _view(case, messages, budget)
 
 
-def _transport(send, deployment, attempts, *, fingerprints=None):
+def _transport(send, deployment, attempts, *, factory, fingerprints=None):
     async def counted(payload):
         start = perf_counter()
         if fingerprints is not None:
@@ -107,16 +107,21 @@ def _transport(send, deployment, attempts, *, fingerprints=None):
             response = await send(payload)
             if isinstance(response, dict):
                 row["model"] = response.get("model")
-                row["usage"] = response.get("usage")
+                usage = response.get("usage")
+                row["usage"] = usage
                 row["cost"] = response.get("cost")
+                if row["cost"] is None and isinstance(usage, dict):
+                    row["cost"] = usage.get("cost")
             return response
         finally:
             row["seconds"] = perf_counter() - start
 
-    return make_decision_role_judge(deployment or "offline", counted)
+    return factory(deployment or "offline", counted)
 
 
-async def compare(case: Case, send: Send | None = None, deployment: str = "") -> dict:
+async def compare(
+    case: Case, send: Send | None = None, deployment: str = "", *, factory=make_decision_role_judge
+) -> dict:
     """Compare policies on the same sources and score the independently projected views."""
     ordinary = await _control(case, retain=False)
     retained = await _control(case, retain=True)
@@ -127,7 +132,7 @@ async def compare(case: Case, send: Send | None = None, deployment: str = "") ->
         messages, budget, strategy = _setup(case, case.candidate)
         attempts = []
         fingerprints = []
-        judge = _transport(send, deployment, attempts, fingerprints=fingerprints)
+        judge = _transport(send, deployment, attempts, factory=factory, fingerprints=fingerprints)
 
         async def score(batch, judge=judge):
             # In the judge-only arm the local comparator abstains for lack of a role label.
@@ -198,11 +203,18 @@ async def compare(case: Case, send: Send | None = None, deployment: str = "") ->
     }
 
 
-async def long_pass(send: Send, deployment: str, *, isolated: bool, sibling_note: bool):
+async def long_pass(
+    send: Send,
+    deployment: str,
+    *,
+    isolated: bool,
+    sibling_note: bool,
+    factory=make_decision_role_judge,
+):
     """Measure physical sends on equivalent 1,000-message passes and retain per-question verdicts."""
     messages, model, strategy = _thousand_message_case(0.45)
     attempts = []
-    judge = _transport(send, deployment, attempts)
+    judge = _transport(send, deployment, attempts, factory=factory)
     evidence = {}
 
     original = "The lookup succeeded and its findings are listed above."
@@ -363,15 +375,19 @@ def _batch_comparison(runs):
     return comparisons
 
 
-async def qualify(send: Send | None, deployment: str) -> dict:
+async def qualify(send: Send | None, deployment: str, *, factory=make_decision_role_judge) -> dict:
     """Run all frozen cases; the offline judge always abstains and makes no network requests."""
     started = datetime.now(UTC).isoformat()
-    rows = [await compare(case, send, deployment) for case in cases()]
+    rows = [await compare(case, send, deployment, factory=factory) for case in cases()]
     long = []
     if send is not None:
         for note in (False, True):
             for isolated in (True, False):
-                long.append(await long_pass(send, deployment, isolated=isolated, sibling_note=note))
+                long.append(
+                    await long_pass(
+                        send, deployment, isolated=isolated, sibling_note=note, factory=factory
+                    )
+                )
     summary = _summaries(rows)
     comparisons = _batch_comparison(long) if long else []
     conflicting_inputs = _conflicting_inputs(rows)
@@ -442,10 +458,15 @@ async def _foundry(deployment: str) -> dict:
 
 
 def main() -> None:
-    """Write a synthetic-only report using an optional host-owned Decision-1.1 transport."""
+    """Write a synthetic-only report using an optional host-owned transport."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     transport = parser.add_mutually_exclusive_group()
+    transport.add_argument(
+        "--openrouter-jev",
+        action="store_true",
+        help="send synthetic cases using OPENROUTER_API_KEY",
+    )
     transport.add_argument(
         "--foundry", action="store_true", help="use FOUNDRY_ENDPOINT and Azure CLI"
     )
@@ -464,7 +485,14 @@ def main() -> None:
         if not separator:
             parser.error("--send must have the form module:function")
         send = getattr(import_module(module), name)
-    run = _foundry(args.deployment) if args.foundry else qualify(send, args.deployment or "")
+    if args.openrouter_jev:
+        from role_qualification_jev import run_jev
+
+        run = run_jev(qualify)
+    elif args.foundry:
+        run = _foundry(args.deployment)
+    else:
+        run = qualify(send, args.deployment or "")
     result = asyncio.run(run)
     with args.output.open("x", encoding="utf-8") as stream:
         print(json.dumps(result, indent=2, allow_nan=False), file=stream)
