@@ -2439,8 +2439,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # Private, and fingerprinted only when off, so the default keeps the digest it had.
         self._summarizer_records = summarizer_records
         self._written_records: dict[str, SummarizerRecord] = {}
-        #: Records this pass put back whose marks wait for its result edits to be back.
+        #: Records this pass put back whose marks wait for its result edits to be back, and
+        #: the marked records the list held before them.
         self._marks_due: list[SummarizerRecord] = []
+        self._marks_standing: list[Message] = []
         self._unwritten_groups: set[str] = set()
         self._records_written = 0
         # Private so a strategy without one keeps the configuration fingerprint it had.
@@ -4606,7 +4608,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """Apply all phases within the caller's replay-refusal scope."""
         decisions_kept = self._decisions_kept
         if stored is not None or steady is not None:
-            self._marks_due = []
+            self._marks_due, self._marks_standing = [], []
         if stored is not None:
             replayed = True
             shed_sources = await off_loop(positional_shed_sources, messages)
@@ -4868,16 +4870,20 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
 
         After the pass has put its result edits back, so a marked group reads as it did when
         its record was accepted. A merge replayed since carries the same marks, so every
-        record of the list is read.
+        record is read but those the list held before the pass put any back: their marks are
+        their own, whatever occurrence a record put back names under the same key.
         """
         due, self._marks_due = self._marks_due, []
+        standing, self._marks_standing = {id(m) for m in self._marks_standing}, []
         marked = {key for record in due for key, _ in record.cites}
         stale = marked - {key for record in due for key in record.marks_on(messages)}
         if not stale:
             return
         for message in messages:
             cites = message.additional_properties.get(RECORD_CITES_KEY)
-            if cites and (kept := [key for key in cites if key not in stale]) != list(cites):
+            if not cites or id(message) in standing:
+                continue
+            if (kept := [key for key in cites if key not in stale]) != list(cites):
                 if kept:
                     message.additional_properties[RECORD_CITES_KEY] = kept
                 else:
@@ -5239,7 +5245,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         a list is given each record once. The record phase after this drops what it covers,
         as it does for a record the model wrote: nothing else of the decision is replayed.
         """
-        self._marks_due = []
+        self._marks_due, self._marks_standing = [], []
         if not self._written_records:
             return False
         # By its lineage as well, for a host that stores a record without the id it was given.
@@ -5274,9 +5280,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         )
         # With every mark: a mark is for the occurrence the record was accepted on, results
         # as this strategy had rewritten them, and those edits are not back yet (#3404).
+        standing = [m for m in messages if RECORD_CITES_KEY in m.additional_properties]
         for index, record in insertions:
             messages.insert(index, record.message())
         self._marks_due = [record for _, record in insertions if record.cites]
+        self._marks_standing = standing if self._marks_due else []
         if insertions:
             annotate_message_groups(messages)
             annotate_token_counts(messages, tokenizer=self.tokenizer)

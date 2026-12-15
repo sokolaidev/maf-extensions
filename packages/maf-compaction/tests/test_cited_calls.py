@@ -603,3 +603,25 @@ async def test_a_mark_made_on_a_shortened_result_holds_on_the_next_pass() -> Non
     assert again.requests == [], "the groups are not asked for again"
     assert dropped(stored) == dropped(sent)
     assert _sent_text(stored) == _sent_text(sent)
+
+
+def test_a_stale_mark_put_back_leaves_the_mark_a_standing_record_holds() -> None:
+    """Two records mark one key: the list's own for the group it holds, an older one not."""
+    messages = _searches(4)
+    strategy = _stopped(_Summarizer(), budget=_size(messages))
+    groups = strategy.tool_results.unrecorded_groups(messages)
+    keys = [str(tool_group_key(messages, group)) for group in groups]
+    marked = str(marked_occurrence_key(messages, groups[0]))
+    standing = SummarizerRecord(keys[1], _account(1), (_TOOL,), (), ((keys[0], marked),))
+    older = SummarizerRecord(keys[2], _account(1), (_TOOL,), (), ((keys[0], "another"),))
+    held = standing.message()
+    messages.insert(int(groups[1]["end_index"]) + 1, held)
+    annotate_message_groups(messages)
+    strategy._written_records = {older.anchor: older}
+
+    assert strategy._replay_written_records(messages)
+    strategy._check_replayed_marks(messages)
+
+    put_back = next(m for m in messages if m.message_id == older.record_id)
+    assert RECORD_CITES_KEY not in put_back.additional_properties
+    assert held.additional_properties[RECORD_CITES_KEY] == [keys[0]]
