@@ -65,11 +65,6 @@ from agent_framework._compaction import (
     included_token_count,
     set_excluded,
 )
-from agent_framework._sessions import (
-    _CURRENT_RUN_IDENTITY,  # pyright: ignore[reportPrivateUsage]
-    _DEFERRED_RUN_PERSISTENCE,  # pyright: ignore[reportPrivateUsage]
-    _RunPersistenceGate,  # pyright: ignore[reportPrivateUsage]
-)
 from agent_framework.exceptions import ChatClientException
 
 from ._anchored import AnchoredCompactionStrategy, ShedLayout
@@ -84,6 +79,7 @@ from ._artifacts import (
     normalize_compaction_artifacts,
 )
 from ._host_sources import host_occurrence_keys
+from ._maf_persistence import as_compaction_context, run_with_deferred_persistence
 from ._media import MEDIA_TYPES, annotate_token_counts
 from ._occurrences import ContentPosition, function_result_candidates
 from ._offload import off_loop
@@ -104,7 +100,13 @@ from ._record_replay import (
     RecordText,
     source_lineage,
 )
-from ._request import RECALL_PROMPT_KEY, request_tools
+from ._request import (
+    RECALL_PROMPT_KEY,
+    attribute_compaction_context,
+    inherit_strategy_settings,
+    recall_checkpoint,
+    request_tools,
+)
 from ._summary_links import has_summary_links
 from ._tool_result import (
     ResultTextRewriter,
@@ -4251,6 +4253,12 @@ _MAX_ASK_LEAD: Final = 16
 _CALL_IDENTITY_PREFIXES: Final = ("occurrence:", "message:", "call:")
 
 
+def _recall_prompt(text: str) -> Message:
+    return as_compaction_context(
+        Message("user", [text], additional_properties={RECALL_PROMPT_KEY: True})
+    )
+
+
 def _without_recall_prompt(messages: Sequence[Message]) -> list[Message]:
     return [
         message for message in messages if not message.additional_properties.get(RECALL_PROMPT_KEY)
@@ -4620,10 +4628,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             anchors[start] = text
         self._kept_asks = kept
         for index in sorted(anchors, reverse=True):
-            messages.insert(
-                index,
-                Message("user", [anchors[index]], additional_properties={RECALL_PROMPT_KEY: True}),
-            )
+            messages.insert(index, _recall_prompt(anchors[index]))
         return bool(anchors)
 
     def forget_pending(self) -> None:
@@ -5026,6 +5031,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         async def compact_pass(messages: list[Message]) -> bool:
             nonlocal outgoing, unsent
             outgoing = messages
+            original_contents = {id(message.contents): message.contents for message in messages}
             if forced_this_call and self._capture_value_targets is not None:
                 self._capture_value_targets(messages)
             # History providers can load retained asks after middleware entry.
@@ -5056,6 +5062,8 @@ class ToolResultRecallMiddleware(ChatMiddleware):
                 if relief:
                     return True
                 raise
+            finally:
+                attribute_compaction_context(messages, original_contents)
             if asking:
                 # The ask was due before this pass; a prompt it leaves full fits no record, so
                 # the request is not sent at all.
@@ -5064,8 +5072,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
                 unsent = False
             return changed
 
-        if getattr(strategy, "requires_client_managed_history", False):
-            compact.requires_client_managed_history = True  # pyright: ignore[reportFunctionMemberAccess]
+        inherit_strategy_settings(compact, strategy)
         context.kwargs = {**context.kwargs, "compaction_strategy": compact}
         if isinstance(strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy):
             if request_budget is None:
@@ -5185,17 +5192,16 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             nonlocal prompt, sent_ask, answering_record, kept_sent
             instruction = self._ask_text()
             prompt = (
-                Message("user", [instruction], additional_properties={RECALL_PROMPT_KEY: True})
+                _recall_prompt(instruction)
                 if forced_this_call and instruction is not None
                 else None
             )
             sent_ask = instruction if prompt is not None else None
             answering_record = None
             kept_sent = False
-            if prompt is not None:
-                # Pinned instructions enter after history captures inputs for persistence.
-                context.messages = list(context.messages)
-                if self._pin_disabled:
+            if prompt is not None or (forced_this_call and strategy is not None):
+                context.messages = list(original_messages)
+                if prompt is not None and self._pin_disabled:
                     context.messages.append(prompt)
             sent_messages = context.messages
             try:
@@ -5260,21 +5266,8 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             if not forced_this_call:
                 await attempt()
                 return
-            # Per-service-call history must wait for the same verdict as tool execution.
-            persistence = _RunPersistenceGate()
-            owner = _CURRENT_RUN_IDENTITY.get()
-            persistence.bind_owner(owner)
-            outer = _DEFERRED_RUN_PERSISTENCE.get()
-            try:
-                with persistence:
-                    await attempt()
-            except BaseException:
-                persistence.drop()
-                raise
-            if outer is not None and outer.accepts(owner):
-                outer.collect(persistence.flush)
-            else:
-                await persistence.flush()
+            restore = recall_checkpoint(original_messages) if strategy is not None else None
+            await run_with_deferred_persistence(attempt, restore=restore)
 
         async def attempt_with_fallback() -> None:
             nonlocal asking

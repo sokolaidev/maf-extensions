@@ -45,6 +45,7 @@ from test_superseded import TOKENIZER, _composed, _exchange, _file_conversation,
 from test_toolsummary import _TABLE_HEADER, _conversation, _quota_rows, _record_messages
 
 from maf_compaction import (
+    CompactionMiddlewareProvider,
     CompactionStack,
     InMemoryViewStore,
     RecallGate,
@@ -138,7 +139,11 @@ async def test_harness_unloads_skill_before_next_request_and_restores_the_stored
             disable_file_memory=True,
             skills_provider=SkillsProvider(skill, disable_load_skill_approval=True),
             tools=[trigger.tool, _read, make_session_recall_tool(registry)],
-            middleware=[SessionToolResultRecallMiddleware(registry, compact_before=True)],
+            context_providers=[
+                CompactionMiddlewareProvider(
+                    [SessionToolResultRecallMiddleware(registry, compact_before=True)]
+                )
+            ],
         )
 
     agent = harness()

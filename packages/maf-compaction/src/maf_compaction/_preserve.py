@@ -62,6 +62,7 @@ from typing import TYPE_CHECKING, Any, Final
 from agent_framework import Message
 from agent_framework._compaction import EXCLUDE_REASON_KEY, EXCLUDED_KEY
 
+from ._maf_persistence import ATTRIBUTION_KEY
 from ._occurrences import ContentPosition, function_result_candidates
 
 if TYPE_CHECKING:
@@ -107,7 +108,7 @@ _SUPERSEDED: ContextVar[_Superseded] = ContextVar(
 #: The key ``SessionContext.extend_messages`` stamps on the copy of every message a history
 #: provider loads. Read here to tell a message loaded for this call from one the call itself
 #: carries; see :func:`removable_whole`. :mod:`._carryover` keeps it true of a list it resumes.
-_ATTRIBUTION_KEY: Final[str] = "_attribution"
+_ATTRIBUTION_KEY: Final[str] = ATTRIBUTION_KEY
 
 #: Marks a message no strategy may shorten, drop or shed. Named after ``EXCLUDED_KEY``, and
 #: read the same way: absent means false, so an unannotated conversation behaves exactly as it

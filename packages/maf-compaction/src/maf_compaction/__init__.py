@@ -73,6 +73,7 @@ from ._handed_form import handed_form
 from ._host_exclusions import RecordAwareUnloadSkillsCompactionStrategy
 from ._judge_policy import RecordRoleIdentity, RecordRolePolicy, RecordRoleRubric
 from ._media import MediaTokenEstimator
+from ._middleware_provider import CompactionMiddlewareProvider
 from ._nested import find_nested_strategy
 from ._persisted_view import (
     CompactedViewStore,
@@ -199,6 +200,7 @@ __all__ = [
     "PromptPolicy",
     "PromptRubric",
     "PromptVerdict",
+    "CompactionMiddlewareProvider",
     "DEFAULT_BAND_SHARE",
     "DEFAULT_CHAIN_GAIN_FRACTION",
     "DEFAULT_CHAIN_SECONDS",
