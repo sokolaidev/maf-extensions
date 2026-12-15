@@ -6,6 +6,7 @@ import json
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any, Final
 
@@ -193,6 +194,23 @@ def protected_repeat_targets(
     return {result_id for _, pinned in groups for result_id in pinned}
 
 
+@dataclass(slots=True)
+class RepeatNotice:
+    """A new notice a pass may make, with the notices naming its copy that it would move.
+
+    ``saving`` is what it reclaims from the prompt as last sent, where a moved notice was
+    already one.
+    """
+
+    copy: RepeatCandidate
+    text: str
+    moved: list[RepeatCandidate]
+    saving: int
+
+
+type RepeatHold = Callable[[list[RepeatNotice]], AbstractSet[int]]
+
+
 def repeated_edits(
     candidates: list[RepeatCandidate],
     messages: list[Message],
@@ -201,10 +219,18 @@ def repeated_edits(
     barrier: int,
     is_stand_in: Callable[[object], bool],
     repair_only: bool = False,
+    hold: RepeatHold | None = None,
 ) -> Iterator[tuple[RepeatCandidate, str]]:
-    """Choose the newest remaining full copy in result order, replaying signed prefixes exactly."""
-    for copies, pinned in _repeat_groups(
-        candidates, messages, accepted, barrier=barrier, is_stand_in=is_stand_in
+    """Point every copy but the newest full one at it, replaying signed prefixes exactly.
+
+    ``hold`` is shown every new notice and returns the ones held, by their place in the list:
+    a held copy stays whole. A notice already made keeps naming its copy while that copy stays
+    whole, and is moved to the newest copy once it does not.
+    """
+    plans: list[tuple[list[_Copy], str, list[_Copy], int]] = []
+    notices: list[RepeatNotice] = []
+    for copies, pinned in list(
+        _repeat_groups(candidates, messages, accepted, barrier=barrier, is_stand_in=is_stand_in)
     ):
         for copy in copies:
             if id(copy.candidate.result) in pinned:
@@ -213,23 +239,43 @@ def repeated_edits(
                 copy.recorded_target = None
         full = [copy for copy in copies if copy.recorded_target is None]
         newest = full[-1].call_id if full else ""
+        text = _notice(newest)
+        fresh = [
+            copy
+            for copy in full
+            if not repair_only
+            and copy.key is not None
+            and not copy.protected
+            and id(copy.candidate.result) not in pinned
+            and copy.call_id != newest
+            and len(text) < len(copy.candidate.result.result)
+        ]
+        plans.append((copies, newest, fresh, len(notices)))
+        if hold is None:
+            continue
+        naming: dict[str, list[RepeatCandidate]] = defaultdict(list)
+        for other in copies:
+            if other.recorded_target is not None and not other.protected:
+                naming[other.recorded_target].append(other.candidate)
+        for copy in fresh:
+            moved = naming.get(copy.call_id, [])
+            saving = len(copy.candidate.result.result) - len(text)
+            saving += len(moved) * (len(_notice(copy.call_id)) - len(text))
+            notices.append(RepeatNotice(copy.candidate, text, moved, saving))
+    held = hold(notices) if hold is not None and notices else frozenset[int]()
+    for copies, newest, fresh, start in plans:
+        made = {id(copy.candidate.result) for i, copy in enumerate(fresh) if start + i not in held}
+        whole = {
+            copy.call_id
+            for copy in copies
+            if copy.recorded_target is None and id(copy.candidate.result) not in made
+        }
         for copy in copies:
-            candidate, key = copy.candidate, copy.key
-            if key is None:
+            candidate, key, old = copy.candidate, copy.key, copy.recorded_target
+            if key is None or (old is None and id(candidate.result) not in made):
                 continue
-            old = copy.recorded_target
-            if old is None and (
-                repair_only
-                or copy.protected
-                or id(candidate.result) in pinned
-                or copy.call_id == newest
-            ):
-                continue
-            target = old if copy.protected and old is not None else newest
+            target = old if old is not None and (copy.protected or old in whole) else newest
             replacement = _notice(target)
-            current = candidate.result.result
-            if old is None and len(replacement) >= len(current):
-                continue
             accepted[key] = target
-            if replacement != current:
+            if replacement != candidate.result.result:
                 yield candidate, replacement
