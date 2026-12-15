@@ -539,6 +539,97 @@ async def test_a_ready_background_answer_applied_over_the_budget_leaves_no_settl
     assert [count == 0 for count in replays] == [note == _REUSED_OVER for note in notes]
 
 
+@pytest.mark.parametrize("merge_cache_seconds", [None, 300.0])
+async def test_a_ready_record_write_applied_over_the_budget_leaves_no_settled_rounds(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    merge_cache_seconds: float | None,
+) -> None:
+    """Recall has stopped, so the worker writes the record for a round that leaves the kept tail.
+
+    Until the tail is full no round can be shed or written, and each refused pass is reused.
+    The pass after the worker prepares a write applies it, warm cache or not, and the pass
+    after that one replays in full.
+    """
+    from test_summarizer_records import _history as tool_run
+    from test_summarizer_records import _record_of, _stopped
+
+    from maf_compaction._summarizer_records import PreparedWrite
+
+    now = 1_000_000.0
+    monkeypatch.setattr("maf_compaction._composed.time", lambda: now)
+    transcript = tool_run(2)
+    pairs: list[tuple[_Composed, _RecordMergeWork]] = []
+    for _ in range(2):
+        compactor = _stopped(_Summarizer(rewrite=_record_of), budget=40)
+        compactor.user_turns.max_summary_input_tokens = 650
+        compactor.merge_cache_seconds = merge_cache_seconds
+        compactor.tool_results.fallback.keep_tail_groups = 8
+        work = _RecordMergeWork()
+        work.bind(compactor, None)
+        pairs.append((compactor, work))
+    (strategy, _), (full, _) = pairs
+    monkeypatch.setattr(full, "_settled_tools", lambda *_: None)
+    hosts = [_Rebuilding(copy.deepcopy(transcript)), _Rebuilding(transcript)]
+    replayed: Counter[str] = Counter()
+    for name in ("_replay_record_edits", "_keep_decisions"):
+        _counting(monkeypatch, strategy, name, replayed)
+    notes: list[str] = []
+    lines: list[str] = []
+    replays: list[int] = []
+    written: list[int] = []
+    prepared: list[int] = []
+    try:
+        for call in range(1, 11):
+            replayed.clear()
+            caplog.clear()
+            actual, expected = hosts[0].hand(), hosts[1].hand()
+            for compactor, _ in pairs:
+                # A refused pass records no call, and the host sends its list all the same.
+                compactor.last_call_at = now - 1
+            with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+                sent = await _compact(strategy, actual)
+            notes.append(_settled_note(caplog))
+            lines.extend(r.getMessage() for r in caplog.records if "pass:" in r.getMessage())
+            replays.append(sum(replayed.values()))
+            written.append(strategy.records_written)
+            assert sent == await _compact(full, expected)
+            assert included_token_count(actual) == included_token_count(expected)
+            assert included_token_count(actual) > strategy.max_input_tokens
+            assert [m.to_dict() for m in actual] == [m.to_dict() for m in expected]
+            assert strategy.session_state() == full.session_state()
+            for host, (_, work) in zip(hosts, pairs, strict=True):
+                host.answered(call)
+                await work.start([host.store[-1]])
+                if work._task is not None:
+                    await work._task
+                assert all(isinstance(item, PreparedWrite) for item in work._ready)
+            prepared.append(len(pairs[0][1]._ready))
+    finally:
+        for _, work in pairs:
+            await work.close()
+
+    unsettled = f"; settled rounds not reused: {SettledDecline.UNSETTLED.value}"
+    assert prepared == [0, 0, 0, 0, 0, 1, 1, 0, 0, 0]
+    assert written == [0, 0, 0, 0, 0, 0, 1, 2, 2, 2]
+    assert notes == [
+        "",
+        unsettled,
+        _REUSED_OVER,
+        _REUSED_OVER,
+        _REUSED_OVER,
+        _REUSED_OVER,
+        _REUSED_OVER,
+        unsettled,
+        unsettled,
+        _REUSED_OVER,
+    ]
+    assert [count == 0 for count in replays] == [note == _REUSED_OVER for note in notes]
+    assert not any("write_deferred" in line for line in lines)
+    applied = [call for call, line in enumerate(lines, 1) if "write_applied[over_budget]=1" in line]
+    assert applied == ([7, 8] if merge_cache_seconds else [])
+
+
 async def test_rounds_settled_over_the_budget_are_not_reused_once_the_list_fits(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
