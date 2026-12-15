@@ -6,9 +6,14 @@ from copy import deepcopy
 import pytest
 from agent_framework import Content, Message
 from test_background_record_merges import prepared, running
+from test_record_budget import _size, _Summarizer, _tool_group
 from test_session import build_stack
+from test_summarizer_records import _GROUPS, _record_of, _stopped, _written
+from test_summarizer_records import _history as _write_history
 
 from maf_compaction import ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+from maf_compaction._composed import _RecordMergeWork
+from maf_compaction._summarizer_records import PreparedWrite
 
 pytestmark = pytest.mark.anyio
 
@@ -123,3 +128,29 @@ def test_the_setting_leaves_the_view_fingerprint_unchanged():
     before = strategy.configuration_fingerprint()
     strategy.merges_across_reasoning = True
     assert strategy.configuration_fingerprint() == before
+
+
+async def test_records_the_worker_writes_are_merged_across_reasoning(caplog):
+    """The snapshot taken again after the worker's writes keeps the guard lifted too."""
+    messages = _write_history()
+    strategy = _stopped(_Summarizer(rewrite=_record_of), budget=_size(messages) * 2)
+    strategy.user_turns.max_summary_input_tokens = 650
+    strategy.record_budget_share = 0.001
+    strategy.merges_across_reasoning = True
+    work = _RecordMergeWork()
+    work.bind(strategy, None)
+    call, _ = _tool_group(_GROUPS)
+    call.contents.insert(0, Content.from_text_reasoning(text="Compare the lookups."))
+    try:
+        await strategy(messages)
+        assert not _written(messages), "the premise: no record before the worker writes"
+        caplog.set_level(logging.INFO, logger="maf_compaction._composed")
+        caplog.clear()
+        await work.start([call])
+        await running(work)
+        line = worker_line(caplog)
+        assert any(isinstance(item, PreparedWrite) for item in work._ready), line
+        assert "guard_excluded" not in line
+        assert "batch_selected" in line, "the written records were searched across the reasoning"
+    finally:
+        await work.close()

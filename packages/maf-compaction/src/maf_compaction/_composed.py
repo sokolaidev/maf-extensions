@@ -1266,11 +1266,11 @@ class _RecordMergeWork:
             messages = counted_history(history, response, strategy.tokenizer)
             tokens = included_token_count(messages)
             with _yielding_when(over_budget=tokens > budget, policy=strategy.overflow_policy):
-                guarded = _reasoning_prefix_guard_on()
-                if merges:
-                    with strategy._merge_guard():  # pyright: ignore[reportPrivateUsage]
+                # Lifted even with no record yet: the worker's own writes are captured so too.
+                with strategy._merge_guard():  # pyright: ignore[reportPrivateUsage]
+                    guarded = _reasoning_prefix_guard_on()
+                    if merges:
                         records = BackgroundRecords.capture(messages)
-                        guarded = _reasoning_prefix_guard_on()
                 write_history = (
                     write_snapshot(messages)
                     if writes and tokens > int(budget * strategy.tool_results.trigger_fraction)
@@ -2849,9 +2849,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     policy=self.overflow_policy,
                 ):
                     if await self._write_records(write_history, None, ready=written, held=held):
-                        self._background_records = await off_loop(
-                            BackgroundRecords.capture, write_history
-                        )
+                        # Under the guard the snapshot was taken with, which answers report.
+                        with self._merge_guard():
+                            self._background_records = await off_loop(
+                                BackgroundRecords.capture, write_history
+                            )
                         messages = self._background_records.messages
             if not search:
                 return
