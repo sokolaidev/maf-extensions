@@ -41,13 +41,13 @@ Per operation, the frozen bar requires 100% decisive held-out coverage, zero fal
 
 | Operation | Offline integration | Decision-1.1 live prompt quality | Jev live prompt quality | Adoption |
 | --- | --- | --- | --- | --- |
-| User summary | Configured normal-path contracts | 12/16 decisive, 2 false accepts | Awaiting connection | Enforcement off |
-| Summary fold, including last-resort fold | Configured normal-path contracts | 14/16 decisive, 2 false accepts | Awaiting connection | Enforcement off |
-| Record merge, including background preparation/application | Configured normal-path contracts | 14/16 decisive, 2 false accepts | Awaiting connection | Enforcement off |
-| Every harder rewrite attempt | Configured normal-path contracts | 8/16 decisive and 2 false accepts on each attempt | Awaiting connection | Enforcement off |
+| User summary | Configured normal-path contracts | 12/16 decisive, 2 false accepts | 4/16 decisive, 2 false accepts | Enforcement off |
+| Summary fold, including last-resort fold | Configured normal-path contracts | 14/16 decisive, 2 false accepts | 4/16 decisive, 2 false accepts | Enforcement off |
+| Record merge, including background preparation/application | Configured normal-path contracts | 14/16 decisive, 2 false accepts | 2/16 decisive, 0 false accepts | Enforcement off |
+| Every harder rewrite attempt | Configured normal-path contracts | 8/16 decisive and 2 false accepts on each attempt | First 3/16 decisive, second 2/16 decisive. Two false accepts on each attempt. | Enforcement off |
 
 The [Decision-1.1 live result](prompt-qualification-decision-2026-12-10.md) covers 100 cases and independent task readback across all 160 held-out histories. The [earlier access report](prompt-qualification-access-2026-12-10.md) retains the partial attempt with the GitHub identity and its independent preservation assessment.
 
-[#3314](https://github.com/sokolaidev/maf-extensions/issues/3314) remains open until retained live evidence and independent preservation assessment satisfy its acceptance criteria. [#2777](https://github.com/sokolaidev/maf-extensions/issues/2777) remains the integration parent. The earlier failed Decision-1.1 record-role adoption decision is unchanged; [#2821](https://github.com/sokolaidev/maf-extensions/issues/2821) owns the Jev record-candidate comparison, and [#2784](https://github.com/sokolaidev/maf-extensions/issues/2784) owns record-role enforcement and conditional Cachebench adoption.
+The [Jev 1.14 OpenRouter replication](prompt-qualification-jev-2026-12-15.md) completed the input-prompt comparison for [#3314](https://github.com/sokolaidev/maf-extensions/issues/3314) under [#2777](https://github.com/sokolaidev/maf-extensions/issues/2777). Jev abstained on all 40 legitimate case-arms and allowed the obsolete destination eight times. The independent readback recovered the six work-order facts in all 160 projected histories. [#2821](https://github.com/sokolaidev/maf-extensions/issues/2821) owns the Jev record-candidate comparison, and [#2784](https://github.com/sokolaidev/maf-extensions/issues/2784) owns record-role enforcement and conditional Cachebench adoption.
 
 The [hosted offline run](https://github.com/sokolaidev/maf-extensions/actions/runs/48457946779) reached all 40 held-out operation fixtures, including both rewrite attempts, using uncertain fake responses. Its [retained synthetic evidence](https://github.com/sokolaidev/maf-extensions/actions/runs/48457946779/artifacts/16360301494) expires after 30 days. The same run passed all 4,128 compaction tests. This is execution evidence, with zero live provider calls and no reviewed preservation scores; all four operations remain unqualified for enforcement.
