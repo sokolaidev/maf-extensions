@@ -9,7 +9,6 @@ from agent_framework import ChatContext, ChatResponse, Content, Message, Session
 from agent_framework._agents import _PREPARED_PER_SERVICE_CALL_HISTORY_CONTEXT_KEY
 from agent_framework._sessions import (
     _defer_run_persistence,
-    _response_contains_follow_up_request,
     _run_identity_scope,
     _RunPersistenceGate,
     _split_service_call_messages,
@@ -109,26 +108,6 @@ async def test_store_failure_after_acceptance_does_not_restore_the_request():
         )
 
 
-@pytest.mark.parametrize(
-    ("part", "expected"),
-    [
-        (Content.from_text("done"), False),
-        (Content.from_function_call("a", "lookup", informational_only=True), False),
-        (Content.from_function_call("b", "lookup"), True),
-        (
-            Content.from_function_approval_request(
-                "c", Content.from_function_call("c", "lookup", id="c")
-            ),
-            True,
-        ),
-    ],
-)
-def test_public_follow_up_predicate_agrees_with_maf(part, expected):
-    response = ChatResponse(messages=[Message("assistant", "first"), Message("assistant", [part])])
-    assert compat.requires_follow_up(response) is expected
-    assert _response_contains_follow_up_request(response) is expected
-
-
 def test_history_split_preserves_origins_and_the_original_input():
     original = Message("user", "current")
     replay = compat.as_compaction_context(original)
@@ -146,7 +125,18 @@ def test_history_split_preserves_origins_and_the_original_input():
 
 
 @pytest.mark.anyio
-async def test_replay_requires_prepared_local_history_and_the_same_run_and_gate():
+@pytest.mark.parametrize(
+    "part",
+    [
+        Content.from_text("done"),
+        Content.from_function_call("a", "lookup", informational_only=True),
+        Content.from_function_call("b", "lookup"),
+        Content.from_function_approval_request(
+            "c", Content.from_function_call("c", "lookup", id="c")
+        ),
+    ],
+)
+async def test_replay_requires_prepared_local_history_and_the_same_run_and_gate(part):
     owner = object()
     gate = _RunPersistenceGate()
     gate.bind_owner(owner)
@@ -164,8 +154,7 @@ async def test_replay_requires_prepared_local_history_and_the_same_run_and_gate(
 
             async def answer():
                 seen.extend(m.text for m in chat.messages)
-                call = Content.from_function_call(text, "lookup")
-                chat.result = ChatResponse(messages=Message("assistant", [call]))
+                chat.result = ChatResponse(messages=Message("assistant", [part]))
 
             await middleware.process(chat, answer)
             assert [m.text for m in chat.messages] == [text]
@@ -182,5 +171,5 @@ async def test_replay_requires_prepared_local_history_and_the_same_run_and_gate(
         other.bind_owner(owner)
         with other:
             assert await send("different gate") == ["different gate"]
-        assert await send("next") == ["local", "", "next"]
+        assert await send("next") == ["local", part.text or "", "next"]
     gate.drop()

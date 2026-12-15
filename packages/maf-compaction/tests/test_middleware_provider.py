@@ -17,7 +17,9 @@ from agent_framework import (
     FunctionInvocationLayer,
     InMemoryHistoryProvider,
     Message,
+    MessageInjectionMiddleware,
     ResponseStream,
+    enqueue_messages,
 )
 from agent_framework._compaction import (
     GROUP_ANNOTATION_KEY,
@@ -429,6 +431,48 @@ async def test_gated_tool_loop_sees_only_accepted_history_before_commit(stream, 
         for m in session.state["in_memory"]["messages"]
         for c in m.contents
     ] == (expected if release else expected[:1])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("release", [False, True])
+async def test_gated_queued_messages_see_each_accepted_text_exchange(stream, release):
+    session = AgentSession()
+    session.state["in_memory"] = {"messages": [Message("user", "prior")]}
+
+    class QueuingClient(RecordingClient):
+        def _inner_get_response(self, **kwargs):
+            if len(self.requests) < 2:
+                enqueue_messages(session, f"queued-{len(self.requests) + 1}")
+            return super()._inner_get_response(**kwargs)
+
+    client = QueuingClient()
+    outer = _RunPersistenceGate()
+    agent = Agent(
+        client=client,
+        middleware=[Enclose(outer), MessageInjectionMiddleware()],
+        context_providers=[
+            InMemoryHistoryProvider(store_context_messages=True),
+            CompactionMiddlewareProvider([]),
+        ],
+        require_per_service_call_history_persistence=True,
+    )
+    with outer:
+        if stream:
+            await agent.run("query", session=session, stream=True).get_final_response()
+        else:
+            await agent.run("query", session=session)
+    assert [m.text for m in session.state["in_memory"]["messages"]] == ["prior"]
+    first = ["prior", "query"]
+    second = [*first, "accepted", "queued-1"]
+    third = [*second, "accepted", "queued-2"]
+    assert client.requests == [first, second, third]
+    if release:
+        await outer.flush()
+    else:
+        outer.drop()
+    expected = [*third, "accepted"] if release else ["prior"]
+    assert [m.text for m in session.state["in_memory"]["messages"]] == expected
 
 
 class PerCallGate(ChatMiddleware):

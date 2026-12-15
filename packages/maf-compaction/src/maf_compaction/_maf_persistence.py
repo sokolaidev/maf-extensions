@@ -79,16 +79,6 @@ def mark_compaction_context(message: Message) -> None:
     message.additional_properties[ATTRIBUTION_KEY] = {**metadata, "source_id": _CONTEXT_SOURCE}
 
 
-def requires_follow_up(response: ChatResponse[Any]) -> bool:
-    """Match MAF's continuation decision using public response content."""
-    return any(
-        item.type == "function_approval_request"
-        or (item.type == "function_call" and not item.informational_only)
-        for message in response.messages
-        for item in message.contents
-    )
-
-
 def deferred_history_for(context: SessionContext) -> ChatMiddleware | None:
     """Share one replay buffer across providers under an enclosing run gate."""
     gate = _owned_gate()
@@ -98,7 +88,7 @@ def deferred_history_for(context: SessionContext) -> ChatMiddleware | None:
 
 
 class _DeferredHistory(ChatMiddleware):
-    """Keep accepted exchanges visible to the tool loop until its run gate decides."""
+    """Keep accepted exchanges visible to later calls until the run gate decides."""
 
     def __init__(self, run: SessionContext, gate: _RunPersistenceGate) -> None:
         self.gate = gate
@@ -125,12 +115,10 @@ class _DeferredHistory(ChatMiddleware):
             if replay:
                 copies = {id(message.contents) for message in replay}
                 context.messages = [m for m in context.messages if id(m.contents) not in copies]
-            if requires_follow_up(response):
-                inputs, _ = _split_service_call_messages(context.messages)
-                self.pending.extend(inputs)
-                self.pending.extend(response.messages)
-            else:
-                self.pending.clear()
+            # Queued messages can continue the run even after a text-only response.
+            inputs, _ = _split_service_call_messages(context.messages)
+            self.pending.extend(inputs)
+            self.pending.extend(response.messages)
             # MAF appends tool results and prepends earlier exchanges to the same response
             # after this call. Its deferred write must see only this service call's output.
             output = {id(m): m for m in response.messages}
