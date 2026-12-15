@@ -80,11 +80,15 @@ Every pass sent all 18 eligible candidates with zero skips. Batches of 8, 8 and 
 
 ## Jev replication protocol
 
+**Live record-role qualification is pending.** On 15 December 2026 the non-corpus OpenRouter preflight returned HTTP 401. The runner stopped before the first case. There are no Jev record-role verdicts, latency measurements or inference costs from that attempt. The [completed Jev input-prompt evaluation](prompt-qualification-jev-2026-12-15.md) judged prompts before generation and cannot establish the quality of replacement records.
+
 The [Jev comparison](https://github.com/sokolaidev/maf-extensions/issues/2821) uses the frozen v2 strategy, whole-candidate rubric, reader and adoption criteria above. Keep the 0.8 threshold for both labels. The later split field and prose veto is a separate experiment. The ordinary and source-retaining passes supply the two projected histories for each short case. Only the scorer sees the reference answers.
 
 The qualification host sends the same named questions through [OpenRouter System One](https://openrouter.ai/docs/api/api-reference/systemone/submit-a-system-one-request) with model `typesafe/jev-1.14`. Require response model `typesafe/jev-1.14-20261014`. Match each `record_<id>` by name. A different model or an unexpected name invalidates the batch. A missing answer, wrong type, unknown label or invalid selected probability leaves that question undecided. Use `probabilities[choice]` for a native `choice` answer. Ignore the separate `confidence` field. At or above 0.8, `faithful` accepts and `changed` refuses. Lower probabilities and explicit `uncertain` answers retain the sources, as do missing or failed judgments. Also score the existing count fallback separately.
 
 Run one non-corpus connection check before the 89 planned requests. Exclude it from measurements. Send each request once with a five-second deadline and redirects disabled. Record native input and output tokens and `usage.cost` when supplied. Missing amounts remain unknown. Compare the four long passes by candidate ID and exact evidence, including the two note conditions and the unchanged siblings.
+
+An offline replay of [the original runner](https://github.com/sokolaidev/maf-extensions/tree/49b7a1d0ff0305e58cd8b22fc91049a7d0c98643) with the Jev alias produced the same 89 request payloads as the Jev adapter. The [comparison script](../../../tests/compare_jev_roles.py) pins the digest of the ordered request hashes. The ordinary and retained task answers, token counts, budgets and routes matched the Decision-1.1 archive on all 27 short cases. All 72 long-pass questions had identical candidate evidence across the two runners. These checks use a transport double and establish comparability only.
 
 ## Reproduce
 
@@ -105,7 +109,10 @@ For the opt-in Jev replication, supply `OPENROUTER_API_KEY` in the host environm
 
 ```bash
 uv run --locked python packages/maf-compaction/tests/role_qualification.py --openrouter-jev --output .pytest_cache/jev-roles.json
+uv run --locked python tests/compare_jev_roles.py --report .pytest_cache/jev-roles.json --output .pytest_cache/jev-comparison
 ```
+
+The second command is offline. It writes one row per short case and model arm in `cases.csv`, one row per long-pass question in `long.csv`, and one row per paired transport attempt in `requests.csv`. Join on `request` to count a batch once. Blank request numbers denote local decisions or guard refusals. The judge-only control bypasses the local role check. Only the combined arm has a count-fallback answer. A task answer on a refused send describes the retained history only.
 
 ## Cache effectiveness and legacy commands
 
