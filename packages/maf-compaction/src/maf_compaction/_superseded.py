@@ -542,11 +542,22 @@ def _paying_reach(costs: Sequence[tuple[int, int]], ratio: float) -> int:
     judged with what it and the ones behind it reclaim together. What those behind it
     reclaim is no longer sent, so it comes off what the edit leaves to be read again.
     """
+    return _paying_rank([(following, following, saving) for following, saving in costs], ratio)
+
+
+def _paying_rank(costs: Sequence[tuple[int, int, int]], ratio: float) -> int:
+    """The latest start an edit made may have, by rank, -1 when none pays.
+
+    Each edit is ``(rank, following, saving)``: ``rank`` orders the edits by where they start,
+    a larger rank further back, and ``following`` is what the edit leaves from its start on. An
+    edit that changes several items is ranked by its first, so the edits that start after it
+    are the ones behind it, whichever of its own items come later.
+    """
     reach = -1
     behind = 0
-    for following, saving in sorted(costs):
+    for rank, following, saving in sorted(costs):
         if (behind + saving) * ratio >= following - behind:
-            reach = following
+            reach = rank
         behind += saving
     return reach
 
@@ -841,32 +852,34 @@ class SupersededResourceCompactionStrategy:
         ``made`` is the resource edits this pass made, by place, with their costs measured
         before them. A notice is measured after them from the earliest item it changes, its copy
         or a notice it moves, with its own later items as it leaves them, and what they
-        reclaimed behind that item is added back, so every cost is in one measure.
+        reclaimed behind that item is added back, so every cost is in one measure. It is ranked
+        from that item with its own later items whole, so it sorts by where it starts.
         """
         ratio = cast(float, self.max_reread_ratio)
         positions = {id(message): index for index, message in enumerate(messages)}
         after = _chars_after(messages)
-        costs: list[tuple[int, int]] = []
+        costs: list[tuple[int, int, int]] = []
         for notice in notices:
             items = [notice.copy, *notice.moved]
             first = min(items, key=lambda item: (positions[id(item.message)], item.slot))
             place = (positions[id(first.message)], first.slot)
             owner = _Owner(first.message, first.result, is_result=True)
-            following = len(notice.text) + _chars_behind(owner) + after[place[0]]
-            following -= sum(
+            rank = len(notice.text) + _chars_behind(owner) + after[place[0]]
+            rank += sum(saving for at, _, saving in made if at > place)
+            # Its own later items are measured as it leaves them, but ranked as they stand.
+            following = rank - sum(
                 len(_result_text(item.result)) - len(notice.text)
                 for item in items
                 if item is not first
             )
-            following += sum(saving for at, _, saving in made if at > place)
-            costs.append((following, max(notice.saving, 0)))
-        resource = [(following, saving) for _, following, saving in made]
+            costs.append((rank, following, max(notice.saving, 0)))
+        resource = [(following, following, saving) for _, following, saving in made]
         # Everything after the earliest edit made is read again anyway.
         reach = max(
-            _paying_reach(resource + costs, ratio),
-            max((following for following, _ in resource), default=-1),
+            _paying_rank(resource + costs, ratio),
+            max((rank for rank, _, _ in resource), default=-1),
         )
-        return frozenset(index for index, (following, _) in enumerate(costs) if following > reach)
+        return frozenset(index for index, (rank, _, _) in enumerate(costs) if rank > reach)
 
     def _reclaimable(self, owner: _Owner, superseded_by: str) -> int:
         """The characters a new edit of this piece would remove, zero for one not made."""

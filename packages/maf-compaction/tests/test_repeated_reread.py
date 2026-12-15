@@ -222,3 +222,32 @@ def test_moving_an_early_notice_pays_when_the_copy_it_names_is_large() -> None:
 
     assert stage.apply(messages)
     assert _points_to(messages, "a", "c") and _points_to(messages, "b", "c")
+
+
+def _interleaved(ratio: float) -> tuple[SupersededResourceCompactionStrategy, list[Message]]:
+    stage = _stage(max_reread_ratio=ratio)
+    first = [*_read("a0", BIG), _filler(1_000), *_read("b1", SMALL), *_read("a1", BIG)]
+    stage.apply(first, hold_for_cache=False)
+    assert _points_to(first, "a0", "a1")
+    return stage, [*first, *_read("b2", SMALL), *_read("a2", BIG)]
+
+
+BIG, SMALL = "y" * 10_000, "x" * 2_000
+
+
+def test_interleaved_groups_are_weighed_from_where_each_notice_starts() -> None:
+    """a's notice starts at a0, before b1, so b's saving counts behind it and not the reverse."""
+    stage, messages = _interleaved(1.05)
+
+    assert not stage.apply(messages)
+    assert _points_to(messages, "a0", "a1")
+    assert _result_of(messages, "b1").result == SMALL
+    assert _result_of(messages, "a1").result == BIG
+
+
+def test_interleaved_groups_are_both_made_once_together_they_pay() -> None:
+    stage, messages = _interleaved(1.2)
+
+    assert stage.apply(messages)
+    assert _points_to(messages, "a0", "a2") and _points_to(messages, "a1", "a2")
+    assert _points_to(messages, "b1", "b2")
