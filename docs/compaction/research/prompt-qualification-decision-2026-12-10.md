@@ -38,4 +38,4 @@ The request counts include all work needed to reach each fixture target. Lower-l
 
 To repeat the experiment, select `--revision prompt-strategy-qualification-v2` at the measured checkout, supply the two host connections and record fresh independent answers against the projected-history bindings. The [runner guide](prompt-judging-qualification.md#execution-and-independent-assessment) includes the plan, execution and scoring commands.
 
-Jev still needs a host-provided inference connection. Its live qualification remains open under [#3314](https://github.com/sokolaidev/maf-extensions/issues/3314). Future runs on the kiln and orchard cases are replications of this run.
+The [Jev 1.14 OpenRouter replication](prompt-qualification-jev-2026-12-15.md) subsequently evaluated the same kiln and orchard cases for [#3314](https://github.com/sokolaidev/maf-extensions/issues/3314).
