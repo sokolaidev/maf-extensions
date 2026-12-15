@@ -25,6 +25,7 @@ from agent_framework._compaction import (
 from test_record_budget import _sent_text, _size, _strategy, _Summarizer
 from test_summarizer_records import _stopped, _written
 
+from maf_compaction import ResourceTool
 from maf_compaction._record_replay import RECORD_ANCHOR_EXCLUDE_REASON
 from maf_compaction._summarizer_records import (
     DEFAULT_SUMMARIZER_RECORD_PROMPT,
@@ -547,3 +548,104 @@ async def test_a_restored_record_does_not_mark_a_later_call_that_reuses_its_ids(
         )
     )
     assert dropped(await restored(reused)) == set()
+
+
+_PARTS = ("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima").split()
+#: The older call of each pair returned what the newer did, so its result becomes a stand-in.
+_REPEATS = {1: 6, 2: 7}
+
+
+async def test_a_mark_made_on_a_shortened_result_holds_on_the_next_pass() -> None:
+    """A record accepted behind a result this strategy had shortened is put back with its mark.
+
+    The stored history holds the result whole, and the mark was made for the stand-in. Call
+    ids hold no digit here, so a stand-in naming one holds no value and only a mark covers it.
+    """
+    groups: list[list[Message]] = []
+    for index, query in enumerate(_QUERIES):
+        part = _PARTS[_REPEATS.get(index, index)]
+        group = _search(index, query, result=f"The {part} part scales on demand. " * 12)
+        group[0].contents[0].call_id = group[1].contents[0].call_id = f"call{_PARTS[index]}"
+        groups.append(group)
+    original = _history(*groups)
+    budget = _size(original) * 2 // 3
+    resources = [ResourceTool(_TOOL, repeated_results=True, repeated_result_min_chars=1)]
+
+    def answer(body: str) -> str:
+        return " ".join(_account(int(n)) for n in _MARKED.findall(body) if int(n) != 1)
+
+    def dropped(history: list[Message]) -> set[str]:
+        return {
+            str(message.message_id)
+            for message in history
+            if message.role == "tool"
+            and message.additional_properties.get(EXCLUDE_REASON_KEY)
+            == RECORD_ANCHOR_EXCLUDE_REASON
+        }
+
+    first = _stopped(_Summarizer(rewrite=answer), budget=budget, resource_tools=resources)
+    sent = copy.deepcopy(original)
+    await first(sent)
+    whole = {m.message_id: m.contents[0].result for m in original if m.role == "tool"}
+    shortened = {
+        str(message.message_id)
+        for message in sent
+        if message.role == "tool" and message.contents[0].result != whole[message.message_id]
+    }
+    assert shortened and shortened <= dropped(sent), "the premise: a mark covers a stand-in"
+
+    again = _Summarizer(rewrite=answer)
+    second = _stopped(again, budget=budget, resource_tools=resources)
+    second.restore_session_state(copy.deepcopy(first.session_state()))
+    stored = copy.deepcopy(original)
+    await second(stored)
+
+    assert again.requests == [], "the groups are not asked for again"
+    assert dropped(stored) == dropped(sent)
+    assert _sent_text(stored) == _sent_text(sent)
+
+
+def test_a_stale_mark_put_back_leaves_the_mark_a_standing_record_holds() -> None:
+    """Two records mark one key: the list's own for the group it holds, an older one not."""
+    messages = _searches(4)
+    strategy = _stopped(_Summarizer(), budget=_size(messages))
+    groups = strategy.tool_results.unrecorded_groups(messages)
+    keys = [str(tool_group_key(messages, group)) for group in groups]
+    marked = str(marked_occurrence_key(messages, groups[0]))
+    standing = SummarizerRecord(keys[1], _account(1), (_TOOL,), (), ((keys[0], marked),))
+    older = SummarizerRecord(keys[2], _account(1), (_TOOL,), (), ((keys[0], "another"),))
+    held = standing.message()
+    messages.insert(int(groups[1]["end_index"]) + 1, held)
+    annotate_message_groups(messages)
+    strategy._written_records = {older.anchor: older}
+
+    assert strategy._replay_written_records(messages)
+    # A replay of record edits can commit copies of the list before the marks are checked.
+    messages[:] = copy.deepcopy(messages)
+    strategy._check_replayed_marks(messages)
+
+    put_back = next(m for m in messages if m.message_id == older.record_id)
+    assert RECORD_CITES_KEY not in put_back.additional_properties
+    kept = next(m for m in messages if m.message_id == held.message_id)
+    assert kept.additional_properties[RECORD_CITES_KEY] == [keys[0]]
+
+
+def test_records_put_back_with_one_key_for_two_occurrences_are_each_checked() -> None:
+    """The record whose mark is for the group the list holds keeps it; the other never has it."""
+    messages = _searches(4)
+    strategy = _stopped(_Summarizer(), budget=_size(messages))
+    groups = strategy.tool_results.unrecorded_groups(messages)
+    keys = [str(tool_group_key(messages, group)) for group in groups]
+    marked = str(marked_occurrence_key(messages, groups[0]))
+    valid = SummarizerRecord(keys[1], _account(1), (_TOOL,), (), ((keys[0], marked),))
+    stale = SummarizerRecord(keys[2], _account(1), (_TOOL,), (), ((keys[0], "another"),))
+    strategy._written_records = {valid.anchor: valid, stale.anchor: stale}
+
+    assert strategy._replay_written_records(messages)
+    put_back = {m.message_id: m.additional_properties for m in messages}
+    assert put_back[valid.record_id][RECORD_CITES_KEY] == [keys[0]]
+    assert RECORD_CITES_KEY not in put_back[stale.record_id], "before any merge is replayed"
+
+    strategy._check_replayed_marks(messages)
+    assert put_back[valid.record_id][RECORD_CITES_KEY] == [keys[0]]
+    assert RECORD_CITES_KEY not in put_back[stale.record_id]

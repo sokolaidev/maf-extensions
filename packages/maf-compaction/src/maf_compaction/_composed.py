@@ -35,7 +35,15 @@ import logging
 import re
 import threading
 from collections import Counter
-from collections.abc import AsyncGenerator, Callable, Collection, Generator, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    Callable,
+    Collection,
+    Generator,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
 from copy import copy, deepcopy
@@ -205,6 +213,7 @@ from ._toolsummary import (
     PRESERVE_REASON_UNCOVERED,
     PRESERVE_REASON_UNRECORDED,
     RECALL_TOOL_NAME,
+    RECORD_CITES_KEY,
     REFETCHABLE_HOLD,
     HostBudget,
     RecordDecisions,
@@ -403,6 +412,15 @@ _ROUND_POLICY_NAMES: Final[tuple[str, ...]] = (
     "keep_tail_user_turns",
     "summary_mode",
 )
+
+
+def _marks_for_one_occurrence(records: Iterable[SummarizerRecord]) -> set[str]:
+    """Return the keys ``records`` mark for one occurrence between them."""
+    occurrences: dict[str, set[str]] = {}
+    for record in records:
+        for key, occurrence in record.cites:
+            occurrences.setdefault(key, set()).add(occurrence)
+    return {key for key, marked in occurrences.items() if len(marked) == 1}
 
 
 def log_view_release(
@@ -2438,6 +2456,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # Private, and fingerprinted only when off, so the default keeps the digest it had.
         self._summarizer_records = summarizer_records
         self._written_records: dict[str, SummarizerRecord] = {}
+        #: Records this pass put back whose marks wait for its result edits to be back, and
+        #: the ids of the marked records the list held before them.
+        self._marks_due: list[SummarizerRecord] = []
+        self._marks_standing: set[str] = set()
         self._unwritten_groups: set[str] = set()
         self._records_written = 0
         # Private so a strategy without one keeps the configuration fingerprint it had.
@@ -4602,6 +4624,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     ) -> _PassResult:
         """Apply all phases within the caller's replay-refusal scope."""
         decisions_kept = self._decisions_kept
+        if stored is not None or steady is not None:
+            self._marks_due, self._marks_standing = [], set()
         if stored is not None:
             replayed = True
             shed_sources = await off_loop(positional_shed_sources, messages)
@@ -4643,6 +4667,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if superseded:
                 # A new change can retire a read anywhere in the measured prefix.
                 steady = None
+        if self._marks_due:
+            with self._stage(PassStage.RECORDS):
+                await off_loop(self._check_replayed_marks, messages)
         host_changed = False
         if self._host_strategies:
             with (
@@ -4854,6 +4881,31 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if not (edited or replayed):
             return False, entry_tokens
         return True, self._remeasured(messages)
+
+    def _check_replayed_marks(self, messages: list[Message]) -> None:
+        """Take back each mark a record put back this pass carries for another occurrence.
+
+        After the pass has put its result edits back, so a marked group reads as it did when
+        its record was accepted. A merge replayed since carries the same marks, so every
+        record is read but those the list held before the pass put any back: their marks are
+        their own, whatever occurrence a record put back names under the same key.
+        """
+        due, self._marks_due = self._marks_due, []
+        standing, self._marks_standing = self._marks_standing, set()
+        stale = _marks_for_one_occurrence(due) - {
+            key for record in due for key in record.marks_on(messages)
+        }
+        if not stale:
+            return
+        for message in messages:
+            cites = message.additional_properties.get(RECORD_CITES_KEY)
+            if not cites or message.message_id in standing:
+                continue
+            if (kept := [key for key in cites if key not in stale]) != list(cites):
+                if kept:
+                    message.additional_properties[RECORD_CITES_KEY] = kept
+                else:
+                    del message.additional_properties[RECORD_CITES_KEY]
 
     def _remeasured(self, messages: list[Message]) -> int:
         annotate_message_groups(messages)
@@ -5211,6 +5263,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         a list is given each record once. The record phase after this drops what it covers,
         as it does for a record the model wrote: nothing else of the decision is replayed.
         """
+        self._marks_due, self._marks_standing = [], set()
         if not self._written_records:
             return False
         # By its lineage as well, for a host that stores a record without the id it was given.
@@ -5243,8 +5296,23 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             key=lambda found: found[0],
             reverse=True,
         )
+        # With its marks unchecked: a mark is for the occurrence the record was accepted on,
+        # results as this strategy had rewritten them, and those edits are not back yet
+        # (#3404). A key these records mark for more than one occurrence is checked now
+        # instead: a merge replayed before the later check could not tell whose mark it holds.
+        waiting = _marks_for_one_occurrence(record for _, record in insertions)
+        # By id, which a replay that commits copies of the list keeps and a merge does not.
+        standing = {
+            str(message.message_id)
+            for message in messages
+            if message.message_id and RECORD_CITES_KEY in message.additional_properties
+        }
         for index, record in insertions:
-            messages.insert(index, record.message(record.marks_on(messages)))
+            checked = set(record.marks_on(messages)) if record.cites else set[str]()
+            marks = [key for key, _ in record.cites if key in waiting or key in checked]
+            messages.insert(index, record.message(marks))
+        self._marks_due = [record for _, record in insertions if record.cites] if waiting else []
+        self._marks_standing = standing if self._marks_due else set()
         if insertions:
             annotate_message_groups(messages)
             annotate_token_counts(messages, tokenizer=self.tokenizer)
