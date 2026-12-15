@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.37.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.36.0...maf-compaction-v0.37.0) (2026-12-15)
+
+
+### Features
+
+* **compaction:** hold repeated-result notices under max_reread_ratio ([#3436](https://github.com/sokolaidev/maf-extensions/issues/3436)) ([42fed03](https://github.com/sokolaidev/maf-extensions/commit/42fed03b2eb87831ae996b163709123c4dc4323c))
+* **compaction:** let hosts unload skills already hidden by a record ([#3423](https://github.com/sokolaidev/maf-extensions/issues/3423)) ([2155a9b](https://github.com/sokolaidev/maf-extensions/commit/2155a9b30ad84443206b10c4f77c4e3542de0c57))
+* **compaction:** merges_across_reasoning lets background merges reach records before retained reasoning under the budget ([#3437](https://github.com/sokolaidev/maf-extensions/issues/3437)) ([75935a5](https://github.com/sokolaidev/maf-extensions/commit/75935a5cb48607999601231da99b2193a9fccf7b))
+* **compaction:** reuse settled tool rounds after a pass the closing budget check refused without editing the list ([#3433](https://github.com/sokolaidev/maf-extensions/issues/3433)) ([e961fb6](https://github.com/sokolaidev/maf-extensions/commit/e961fb65bf98a1f80cc4e72851bf31c92d459632))
+
+
+### Fixes
+
+* **compaction:** check a put-back record's marks after the pass's result edits are back ([#3432](https://github.com/sokolaidev/maf-extensions/issues/3432)) ([c3eb811](https://github.com/sokolaidev/maf-extensions/commit/c3eb811a95657adbf1c02e7ce239c7016359317c))
+
 ## [0.36.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.35.0...maf-compaction-v0.36.0) (2026-12-14)
 
 
