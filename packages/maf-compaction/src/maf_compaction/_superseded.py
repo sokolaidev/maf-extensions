@@ -853,7 +853,9 @@ class SupersededResourceCompactionStrategy:
         before them. A notice is measured after them from the earliest item it changes, its copy
         or a notice it moves, with its own later items as it leaves them, and what they
         reclaimed behind that item is added back, so every cost is in one measure. It is ranked
-        from that item with its items whole, so it sorts by where it starts.
+        from that item with its items whole, so it sorts by where it starts. A notice whose moves
+        grow the prompt more than its copy saves is always held: it adds to what every edit
+        before it leaves, so it would only ride on their savings.
         """
         ratio = cast(float, self.max_reread_ratio)
         positions = {id(message): index for index, message in enumerate(messages)}
@@ -867,7 +869,7 @@ class SupersededResourceCompactionStrategy:
             rest = _chars_behind(owner) + after[place[0]]
             rest += sum(saving for at, _, saving in made if at > place)
             # Ranked as its items stand, since a moved notice can grow, and measured as it
-            # leaves them; a negative saving is growth the edits before it pay for.
+            # leaves them.
             rank = _content_chars(first.result) + rest
             following = len(notice.text) + rest
             following -= sum(
@@ -877,12 +879,16 @@ class SupersededResourceCompactionStrategy:
             )
             costs.append((rank, following, notice.saving))
         resource = [(following, following, saving) for _, following, saving in made]
-        # Everything after the earliest edit made is read again anyway.
+        paying = [cost for cost in costs if cost[2] >= 0]
+        # Everything after the earliest edit made is read again anyway, and without a growing
+        # notice what is made behind it only reclaims more.
         reach = max(
-            _paying_rank(resource + costs, ratio),
+            _paying_rank(resource + paying, ratio),
             max((rank for rank, _, _ in resource), default=-1),
         )
-        return frozenset(index for index, (rank, _, _) in enumerate(costs) if rank > reach)
+        return frozenset(
+            index for index, (rank, _, saving) in enumerate(costs) if saving < 0 or rank > reach
+        )
 
     def _reclaimable(self, owner: _Owner, superseded_by: str) -> int:
         """The characters a new edit of this piece would remove, zero for one not made."""

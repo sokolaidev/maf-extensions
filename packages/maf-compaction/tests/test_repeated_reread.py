@@ -257,36 +257,61 @@ def test_interleaved_groups_are_both_made_once_together_they_pay() -> None:
 
 
 GROWN = "a" + "9" * 400
-NEAR = "x" * (len(_notice(GROWN)) + 10)
+SKILL = ResourceTool(TOOL.name, repeated_results=True, repeated_result_min_chars=200)
 
 
-def _growing(ratio: float) -> tuple[SupersededResourceCompactionStrategy, list[Message]]:
+def _near(extra: int) -> str:
+    """A body that much longer than the notice naming the call with the long id."""
+    return "x" * (len(_notice(GROWN)) + extra)
+
+
+def _growing(
+    ratio: float, extra: int
+) -> tuple[SupersededResourceCompactionStrategy, list[Message]]:
     """b1 starts first; a1's notice moves a0's to name a call with a much longer id."""
-    spec = ResourceTool(TOOL.name, repeated_results=True, repeated_result_min_chars=200)
-    stage = SupersededResourceCompactionStrategy([spec], max_reread_ratio=ratio)
-    first = [*_read("b1", "b" * 3_000), _filler(200), *_read("a0", NEAR), *_read("a1", NEAR)]
+    stage = SupersededResourceCompactionStrategy([SKILL], max_reread_ratio=ratio)
+    near = _near(extra)
+    first = [*_read("b1", "b" * 3_000), _filler(200), *_read("a0", near), *_read("a1", near)]
     stage.apply(first, hold_for_cache=False)
     assert _points_to(first, "a0", "a1")
-    return stage, [*first, *_read("b2", "b" * 3_000), *_read(GROWN, NEAR)]
+    return stage, [*first, *_read("b2", "b" * 3_000), *_read(GROWN, near)]
 
 
-@pytest.mark.parametrize(
-    "ratio",
-    [
-        pytest.param(1.0, id="ranked-where-it-starts-as-it-stands"),
-        pytest.param(1.9, id="growth-counted-behind-the-earlier-notice"),
-    ],
-)
-def test_a_notice_that_grows_the_prompt_is_paid_for_by_the_edits_before_it(ratio: float) -> None:
-    stage, messages = _growing(ratio)
+def test_a_notice_that_grows_the_prompt_is_held_while_the_limit_is_on() -> None:
+    """b's notice pays alone and is made; a's would add to what b's leaves, so it is held."""
+    stage, messages = _growing(2.5, extra=10)
+
+    assert stage.apply(messages)
+    assert _points_to(messages, "b1", "b2")
+    assert _points_to(messages, "a0", "a1") and _result_of(messages, "a1").result == _near(10)
+
+
+def test_once_the_limit_is_lifted_a_growing_notice_is_made() -> None:
+    stage, messages = _growing(2.5, extra=10)
+
+    assert stage.apply(messages, hold_for_cache=False)
+    assert _points_to(messages, "a0", GROWN) and _points_to(messages, "a1", GROWN)
+
+
+def test_a_notice_is_ranked_from_its_first_item_as_it_stands() -> None:
+    """a's notice saves on net but grows a0, so ranked by what it leaves it sorted behind b's."""
+    stage, messages = _growing(1.2, extra=500)
 
     assert not stage.apply(messages)
     assert _points_to(messages, "a0", "a1")
     assert not _points_to(messages, "b1", "b2")
 
 
-def test_with_enough_saved_before_it_a_growing_notice_is_made() -> None:
-    stage, messages = _growing(2.5)
+def test_a_growing_notice_does_not_ride_on_a_resource_edit_made_before_it() -> None:
+    """The stale read only just pays, so the growth behind it would break the limit."""
+    stage = SupersededResourceCompactionStrategy(
+        [*OMIT_TOOLS, SKILL], succeeded=maf_file_access_succeeded, max_reread_ratio=0.75
+    )
+    near = _near(10)
+    first = [*_file_read("r1", body="value=" + "v" * 3_000), *_read("a0", near), *_read("a1", near)]
+    stage.apply(first, hold_for_cache=False)
+    messages = [*first[:2], *_write("w1"), *first[2:], *_read(GROWN, near)]
 
     assert stage.apply(messages)
-    assert _points_to(messages, "b1", "b2") and _points_to(messages, "a0", GROWN)
+    assert _stale(messages, "r1", by="w1")
+    assert _points_to(messages, "a0", "a1") and _result_of(messages, "a1").result == near
