@@ -209,3 +209,16 @@ async def test_the_composition_makes_it_once_the_pass_starts_over_budget() -> No
 
     assert _points_to(messages, "a", "b")
     assert _size(deepcopy(messages)) <= CEILING
+
+
+def test_moving_an_early_notice_pays_when_the_copy_it_names_is_large() -> None:
+    """From a's notice on, b is counted as the notice it becomes, not as its whole text."""
+    body = "é" * 20_000
+    stage = _stage(max_reread_ratio=2.0)
+    first = [*_read("a", body), _filler(10_000), *_read("b", body)]
+    stage.apply(first, hold_for_cache=False)
+    assert _points_to(first, "a", "b")
+    messages = [*first, *_read("c", body)]
+
+    assert stage.apply(messages)
+    assert _points_to(messages, "a", "c") and _points_to(messages, "b", "c")

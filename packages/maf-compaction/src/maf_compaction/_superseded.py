@@ -840,8 +840,8 @@ class SupersededResourceCompactionStrategy:
 
         ``made`` is the resource edits this pass made, by place, with their costs measured
         before them. A notice is measured after them from the earliest item it changes, its copy
-        or a notice it moves, and what they reclaimed behind that item is added back, so every
-        cost is in one measure.
+        or a notice it moves, with its own later items as it leaves them, and what they
+        reclaimed behind that item is added back, so every cost is in one measure.
         """
         ratio = cast(float, self.max_reread_ratio)
         positions = {id(message): index for index, message in enumerate(messages)}
@@ -853,6 +853,11 @@ class SupersededResourceCompactionStrategy:
             place = (positions[id(first.message)], first.slot)
             owner = _Owner(first.message, first.result, is_result=True)
             following = len(notice.text) + _chars_behind(owner) + after[place[0]]
+            following -= sum(
+                len(_result_text(item.result)) - len(notice.text)
+                for item in items
+                if item is not first
+            )
             following += sum(saving for at, _, saving in made if at > place)
             costs.append((following, max(notice.saving, 0)))
         resource = [(following, saving) for _, following, saving in made]

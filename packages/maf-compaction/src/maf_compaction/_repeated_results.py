@@ -251,12 +251,14 @@ def repeated_edits(
             and len(text) < len(copy.candidate.result.result)
         ]
         plans.append((copies, newest, fresh, len(notices)))
+        if hold is None:
+            continue
+        naming: dict[str, list[RepeatCandidate]] = defaultdict(list)
+        for other in copies:
+            if other.recorded_target is not None and not other.protected:
+                naming[other.recorded_target].append(other.candidate)
         for copy in fresh:
-            moved = [
-                other.candidate
-                for other in copies
-                if other.recorded_target == copy.call_id and not other.protected
-            ]
+            moved = naming.get(copy.call_id, [])
             saving = len(copy.candidate.result.result) - len(text)
             saving += len(moved) * (len(_notice(copy.call_id)) - len(text))
             notices.append(RepeatNotice(copy.candidate, text, moved, saving))
