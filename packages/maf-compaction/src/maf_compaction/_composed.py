@@ -212,6 +212,7 @@ from ._toolsummary import (
     CONSOLIDATE_EXCLUDE_REASON,
     PRESERVE_REASON_UNCOVERED,
     PRESERVE_REASON_UNRECORDED,
+    REASONING_PREFIX_EXCLUSION,
     RECALL_TOOL_NAME,
     RECORD_CITES_KEY,
     REFETCHABLE_HOLD,
@@ -1265,14 +1266,17 @@ class _RecordMergeWork:
             messages = counted_history(history, response, strategy.tokenizer)
             tokens = included_token_count(messages)
             with _yielding_when(over_budget=tokens > budget, policy=strategy.overflow_policy):
-                if merges:
-                    records = BackgroundRecords.capture(messages)
+                # Lifted even with no record yet: the worker's own writes are captured so too.
+                with strategy._merge_guard():  # pyright: ignore[reportPrivateUsage]
+                    guarded = _reasoning_prefix_guard_on()
+                    if merges:
+                        records = BackgroundRecords.capture(messages)
                 write_history = (
                     write_snapshot(messages)
                     if writes and tokens > int(budget * strategy.tool_results.trigger_fraction)
                     else None
                 )
-                return records, write_history, _reasoning_prefix_guard_on()
+                return records, write_history, guarded
 
         try:
             records, write_history, captured_guarded = await off_loop(
@@ -2275,6 +2279,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             ``write_applied[no_call]``.
             None, the default, applies a ready answer on the next pass, as before. Not part of
             the view fingerprint.
+        merges_across_reasoning: Let the background worker merge records that end before the
+            last retained reasoning block while the prompt is within the budget. Off, the
+            reasoning-prefix guard bars those records under the budget, and once a tool loop
+            carries reasoning that is every record, so ``record_budget_share`` merges nothing
+            until a pass runs over the budget; a search that finds records barred this way
+            counts ``guard_excluded``. Set it for a provider whose retained reasoning does not
+            depend on the exact messages before it. An answer is applied as any other, under
+            :attr:`merge_cache_seconds`. Default off. Not part of the view fingerprint.
         merge_answer_cache_bytes: Maximum serialized UTF-8 bytes of refused merge answers,
             default 1 MiB. Oldest answers are evicted first; zero disables retention.
         supersede_key: Names the state a preserved message holds
@@ -2354,6 +2366,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         record_write_seconds: float = _DEFAULT_RECORD_WRITE_SECONDS,
         worker_record_write_seconds: float = _DEFAULT_WORKER_RECORD_WRITE_SECONDS,
         merge_cache_seconds: float | None = None,
+        merges_across_reasoning: bool = False,
         supersede_key: SupersedeKey | None = None,
         refetchable_tools: Sequence[str] | Mapping[str, str] = (),
         resource_tools: Sequence[ResourceTool] = (),
@@ -2446,6 +2459,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self.record_write_seconds = record_write_seconds
         self.worker_record_write_seconds = worker_record_write_seconds
         self.merge_cache_seconds = merge_cache_seconds
+        self.merges_across_reasoning = merges_across_reasoning
         # Wall-clock time of the session's last per-call pass, carried in the stack snapshot.
         self.last_call_at: float | None = None
         self._write_deadlines = _RecordWriteDeadlines()
@@ -2656,6 +2670,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._refetchable_results = 0
         self._resources_latched = False
 
+    def _merge_guard(self) -> AbstractContextManager[None]:
+        """Lift the reasoning-prefix guard for merges, with ``merges_across_reasoning`` on."""
+        return (
+            _reasoning_prefix_yields_to_budget() if self.merges_across_reasoning else nullcontext()
+        )
+
     def _record_worker(
         self,
         budget: int,
@@ -2829,9 +2849,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     policy=self.overflow_policy,
                 ):
                     if await self._write_records(write_history, None, ready=written, held=held):
-                        self._background_records = await off_loop(
-                            BackgroundRecords.capture, write_history
-                        )
+                        # Under the guard the snapshot was taken with, which answers report.
+                        with self._merge_guard():
+                            self._background_records = await off_loop(
+                                BackgroundRecords.capture, write_history
+                            )
                         messages = self._background_records.messages
             if not search:
                 return
@@ -2842,7 +2864,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if start is None and self.record_budget_share is None:
                 self._merge_event("no_pressure")
                 return
-            with _yielding_when(over_budget=start is not None, policy=self.overflow_policy):
+            with (
+                _yielding_when(over_budget=start is not None, policy=self.overflow_policy),
+                self._merge_guard(),
+            ):
                 await self._merge_records(messages, start)
                 if self._merge_coverage.adaptive and self._merge_sweep_complete:
                     records = self._background_records
@@ -3986,6 +4011,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 del composed["worker_record_write_seconds"]
             # When a ready merge lands changes no view a pass writes, and the clock moves.
             del composed["merge_cache_seconds"], composed["last_call_at"]
+            # Which answers a worker prepares; an applied one is a decision like any other.
+            del composed["merges_across_reasoning"]
             if not self._summarizer_records:
                 composed[_SUMMARIZER_RECORDS_SETTING] = False
             if self._supersede_key is not None:
@@ -6711,12 +6738,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             return _numbered_records([bodies[last(group)] for group in prefix])
 
         def survey() -> tuple[list[dict[str, Any]], int, bool]:
-            exclusions: dict[str, int] | None = (
-                {} if record_merge_observer.get() is not None else None
-            )
+            observed = record_merge_observer.get() is not None
+            exclusions: dict[str, int] = {}
             groups, _, active = _consolidatable_record_groups(messages, exclusions=exclusions)
-            if exclusions is not None and self._background_records is not None:
+            if self._background_records is not None:
+                # The snapshot left out what was not eligible when it was taken.
                 exclusions.update(self._background_records.exclusions)
+            if guarded := exclusions.get(REASONING_PREFIX_EXCLUSION, 0):
+                self._merge_event("guard_excluded", records=guarded)
             missing = [group for group in groups if last(group) not in bodies]
             if missing:
                 for group, body in zip(missing, record_bodies(messages, missing), strict=True):
@@ -6746,7 +6775,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 or (start is not None and self._short_of_target(messages, start))
                 or (bound is None and start is None)
             )
-            if exclusions is not None:
+            if observed:
                 self._merge_event(
                     "survey",
                     details=exclusions,
