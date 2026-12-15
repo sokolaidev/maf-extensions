@@ -620,8 +620,11 @@ def test_a_stale_mark_put_back_leaves_the_mark_a_standing_record_holds() -> None
     strategy._written_records = {older.anchor: older}
 
     assert strategy._replay_written_records(messages)
+    # A replay of record edits can commit copies of the list before the marks are checked.
+    messages[:] = copy.deepcopy(messages)
     strategy._check_replayed_marks(messages)
 
     put_back = next(m for m in messages if m.message_id == older.record_id)
     assert RECORD_CITES_KEY not in put_back.additional_properties
-    assert held.additional_properties[RECORD_CITES_KEY] == [keys[0]]
+    kept = next(m for m in messages if m.message_id == held.message_id)
+    assert kept.additional_properties[RECORD_CITES_KEY] == [keys[0]]
