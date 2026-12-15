@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.31.2](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-docker-v0.31.1...maf-sandbox-docker-v0.31.2) (2026-12-15)
+
+
+### Fixes
+
+* prevent MIME sniffing in Docker and WSLC egress proxy responses ([#3422](https://github.com/sokolaidev/maf-extensions/issues/3422)) ([9437d9c](https://github.com/sokolaidev/maf-extensions/commit/9437d9c9623efec4ef20c9d065f203098a404ba6))
+
 ## [0.31.1](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-docker-v0.31.0...maf-sandbox-docker-v0.31.1) (2026-12-14)
 
 
