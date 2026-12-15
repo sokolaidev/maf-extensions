@@ -853,7 +853,7 @@ class SupersededResourceCompactionStrategy:
         before them. A notice is measured after them from the earliest item it changes, its copy
         or a notice it moves, with its own later items as it leaves them, and what they
         reclaimed behind that item is added back, so every cost is in one measure. It is ranked
-        from that item with its own later items whole, so it sorts by where it starts.
+        from that item with its items whole, so it sorts by where it starts.
         """
         ratio = cast(float, self.max_reread_ratio)
         positions = {id(message): index for index, message in enumerate(messages)}
@@ -864,15 +864,18 @@ class SupersededResourceCompactionStrategy:
             first = min(items, key=lambda item: (positions[id(item.message)], item.slot))
             place = (positions[id(first.message)], first.slot)
             owner = _Owner(first.message, first.result, is_result=True)
-            rank = len(notice.text) + _chars_behind(owner) + after[place[0]]
-            rank += sum(saving for at, _, saving in made if at > place)
-            # Its own later items are measured as it leaves them, but ranked as they stand.
-            following = rank - sum(
+            rest = _chars_behind(owner) + after[place[0]]
+            rest += sum(saving for at, _, saving in made if at > place)
+            # Ranked as its items stand, since a moved notice can grow, and measured as it
+            # leaves them; a negative saving is growth the edits before it pay for.
+            rank = _content_chars(first.result) + rest
+            following = len(notice.text) + rest
+            following -= sum(
                 len(_result_text(item.result)) - len(notice.text)
                 for item in items
                 if item is not first
             )
-            costs.append((rank, following, max(notice.saving, 0)))
+            costs.append((rank, following, notice.saving))
         resource = [(following, following, saving) for _, following, saving in made]
         # Everything after the earliest edit made is read again anyway.
         reach = max(

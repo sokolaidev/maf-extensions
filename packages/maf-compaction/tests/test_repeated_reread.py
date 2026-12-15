@@ -25,6 +25,9 @@ from maf_compaction import (
     SupersededResourceCompactionStrategy,
     maf_file_access_succeeded,
 )
+from maf_compaction._repeated_results import (
+    _notice,  # pyright: ignore[reportPrivateUsage]
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -251,3 +254,39 @@ def test_interleaved_groups_are_both_made_once_together_they_pay() -> None:
     assert stage.apply(messages)
     assert _points_to(messages, "a0", "a2") and _points_to(messages, "a1", "a2")
     assert _points_to(messages, "b1", "b2")
+
+
+GROWN = "a" + "9" * 400
+NEAR = "x" * (len(_notice(GROWN)) + 10)
+
+
+def _growing(ratio: float) -> tuple[SupersededResourceCompactionStrategy, list[Message]]:
+    """b1 starts first; a1's notice moves a0's to name a call with a much longer id."""
+    spec = ResourceTool(TOOL.name, repeated_results=True, repeated_result_min_chars=200)
+    stage = SupersededResourceCompactionStrategy([spec], max_reread_ratio=ratio)
+    first = [*_read("b1", "b" * 3_000), _filler(200), *_read("a0", NEAR), *_read("a1", NEAR)]
+    stage.apply(first, hold_for_cache=False)
+    assert _points_to(first, "a0", "a1")
+    return stage, [*first, *_read("b2", "b" * 3_000), *_read(GROWN, NEAR)]
+
+
+@pytest.mark.parametrize(
+    "ratio",
+    [
+        pytest.param(1.0, id="ranked-where-it-starts-as-it-stands"),
+        pytest.param(1.9, id="growth-counted-behind-the-earlier-notice"),
+    ],
+)
+def test_a_notice_that_grows_the_prompt_is_paid_for_by_the_edits_before_it(ratio: float) -> None:
+    stage, messages = _growing(ratio)
+
+    assert not stage.apply(messages)
+    assert _points_to(messages, "a0", "a1")
+    assert not _points_to(messages, "b1", "b2")
+
+
+def test_with_enough_saved_before_it_a_growing_notice_is_made() -> None:
+    stage, messages = _growing(2.5)
+
+    assert stage.apply(messages)
+    assert _points_to(messages, "b1", "b2") and _points_to(messages, "a0", GROWN)
