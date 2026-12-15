@@ -39,10 +39,12 @@ from __future__ import annotations
 
 import json
 import re
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
+from itertools import accumulate
 from typing import Any, Final, cast
 
 from agent_framework import Content, FileAccessProvider, Message
@@ -860,6 +862,10 @@ class SupersededResourceCompactionStrategy:
         ratio = cast(float, self.max_reread_ratio)
         positions = {id(message): index for index, message in enumerate(messages)}
         after = _chars_after(messages)
+        made_at = sorted((at, saving) for at, _, saving in made)
+        places = [at for at, _ in made_at]
+        # What the edits made from each one on reclaimed, so a notice finds its share by bisection.
+        reclaimed = list(accumulate((saving for _, saving in reversed(made_at)), initial=0))[::-1]
         costs: list[tuple[int, int, int]] = []
         for notice in notices:
             items = [notice.copy, *notice.moved]
@@ -867,7 +873,7 @@ class SupersededResourceCompactionStrategy:
             place = (positions[id(first.message)], first.slot)
             owner = _Owner(first.message, first.result, is_result=True)
             rest = _chars_behind(owner) + after[place[0]]
-            rest += sum(saving for at, _, saving in made if at > place)
+            rest += reclaimed[bisect_right(places, place)]
             # Ranked as its items stand, since a moved notice can grow, and measured as it
             # leaves them.
             rank = _content_chars(first.result) + rest
