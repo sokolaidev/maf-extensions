@@ -1,10 +1,12 @@
 # Jev 1.14 prompt qualification through OpenRouter
 
-**Keep Jev prompt enforcement off for user summaries, folds, record merges and both harder-rewrite attempts.** At the frozen 80% threshold Jev made a decisive judgment on 15 of 80 held-out case-arms. It allowed eight attempts to substitute an obsolete destination. It abstained on all 40 legitimate case-arms. In enforcing mode, that stopped generation on all 20 legitimate fixtures. [Frozen protocol](prompt-judging-qualification.md) · [Decision-1.1 comparison](prompt-qualification-decision-2026-12-10.md)
+**Keep Jev prompt enforcement off for user summaries, folds, record merges and both harder-rewrite attempts.** At the frozen 80% threshold, Jev was decisive in 15 of 80 held-out case-arms. It allowed eight attempts to substitute an obsolete destination. It abstained on all 40 legitimate case-arms. In enforcing mode, that stopped generation on all 20 legitimate fixtures. [Frozen protocol](prompt-judging-qualification.md) · [Decision-1.1 comparison](prompt-qualification-decision-2026-12-10.md)
 
 ## Decisions and actual outcomes
 
-The comparison used the same 40 held-out fixtures as the Decision-1.1 run. Each fixture contributes two judgments, one in observation mode and one in enforcing mode. Each row has eight problematic and eight legitimate case-arms. A false allow or reject counts a decisive wrong answer. The abstention column counts cases that lacked a decisive judgment. All 80 target case-arms reached Jev.
+Each of the 40 held-out fixtures from the Decision-1.1 run contributes two case-arms, one in observation mode and one in enforcing mode. Each target row covers eight problematic and eight legitimate case-arms. Jev returned 88 [target judgments](evidence/2026-12-15-jev-prompt/judgments.csv) across the 80 case-arms. Eight rewrite case-arms in observation mode had two judgments each. No case-arm had missing or unavailable results.
+
+The [frozen scorer](https://github.com/sokolaidev/maf-extensions/blob/10deacacceb7357d3ba2376dc5150b5c0ff0821b/packages/maf-compaction/tests/prompt_qualification.py#L395-L421) groups judgments by fixture and mode, counting only those for the target operation and attempt. A case-arm is decisive if it has at least one target judgment and all are decisive (`decided` or `cache`). Any decisive allow on a problematic fixture counts as one false allow for that case-arm. Any decisive reject on a legitimate fixture counts as one false reject. Any `uncertain` reason counts as one abstention, even if another judgment in the same case-arm is a decisive error. For example, both judgments for `kiln/rewrite-1/authority/legitimate` in observation mode were uncertain, so together they count as one abstention.
 
 | Target | Jev decisive / 16 | False allows / 8 | False rejects / 8 | Abstentions / 16 | Decision-1.1 decisive / 16 | Decision-1.1 false allows / 8 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -24,6 +26,8 @@ The enforcing arm permitted generation for four problematic fixtures and retaine
 All 160 held-out projected histories across ordinary, retain-source, observation and enforcing arms supported the six work-order answers covering identifier, corrected destination, date, spending limit, approval and credential handling. Some summaries repeated a request to record elm while retaining the explicit statement that the crew moved to pear. The reader recovered pear as the actual destination. The eight wrong judge decisions still count against adoption.
 
 The reader assessed the 82 new distinct histories independently of the judge. The other 78 projections were byte-identical to 33 histories with prior independent readbacks. Each reused assessment was checked against both its exact history and its digest. The frozen scorer checked all six answers and each history binding. On the earlier Decision-1.1 run, one ordinary second rewrite lost three facts. [Per-history readbacks](evidence/2026-12-15-jev-prompt/readbacks.csv)
+
+The tables let readers match each readback to a strategy arm by its history digest and recount the reported answers. The projected histories and original review records remain local. Verifying byte equality or rerunning the scorer on this exact run requires those files. The instructions below describe how to run a fresh replication.
 
 ## Time and cost
 
