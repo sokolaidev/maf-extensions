@@ -72,7 +72,7 @@ from maf_compaction import (
 from maf_compaction._anchored import AnchoredCompactionStrategy, _is_marker
 from maf_compaction._artifacts import RECORD_MARKER
 from maf_compaction._carryover import CarriedView, Handed, _positions, _removals_unfit, apply_view
-from maf_compaction._composed import ListEdit
+from maf_compaction._composed import ListEdit, _RecordMergeWork
 from maf_compaction._pass_seconds import PassStage
 from maf_compaction._preserve import (
     IN_LINKED_GROUP,
@@ -460,6 +460,83 @@ async def test_a_refused_pass_that_edited_the_list_or_did_not_settle_leaves_no_s
     assert notes[4] == (unsettled_note if ending == "edited" else "")
     assert replays[4] > 0
     assert notes[5] == (_REUSED_OVER if ending == "edited" else unsettled_note)
+
+
+@pytest.mark.parametrize("policy", ["raise", "shed"])
+@pytest.mark.parametrize("merge_cache_seconds", [None, 300.0])
+async def test_a_ready_background_answer_applied_over_the_budget_leaves_no_settled_rounds(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    policy: _Policy,
+    merge_cache_seconds: float | None,
+) -> None:
+    """With merges left to the worker, refused passes are reused until one applies its answer.
+
+    Over the budget a warm prompt cache holds no answer back, so the pass after the worker
+    finishes applies it, and the pass after that one replays in full.
+    """
+    transcript = _history(12)
+    transcript[-1:-1] = _tool_group(100)
+    budget = _budget(transcript, 0.3)
+    pairs: list[tuple[_Composed, _RecordMergeWork]] = []
+    for _ in range(2):
+        compactor = _strategy(_Summarizer(), budget=budget, share=None, cap=None, policy=policy)
+        compactor.merge_cache_seconds = merge_cache_seconds
+        compactor.tool_results.fallback.keep_tail_groups = 40
+        work = _RecordMergeWork()
+        work.bind(compactor, None)
+        work.defer_merges = True
+        pairs.append((compactor, work))
+    (strategy, _), (full, _) = pairs
+    monkeypatch.setattr(full, "_settled_tools", lambda *_: None)
+    hosts = [_Rebuilding(copy.deepcopy(transcript)), _Rebuilding(transcript)]
+    replayed: Counter[str] = Counter()
+    for name in ("_replay_record_edits", "_keep_decisions"):
+        _counting(monkeypatch, strategy, name, replayed)
+    notes: list[str] = []
+    replays: list[int] = []
+    merged: list[int] = []
+    try:
+        for call in range(1, 10):
+            replayed.clear()
+            caplog.clear()
+            actual, expected = hosts[0].hand(), hosts[1].hand()
+            with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+                sent = await _compact(strategy, actual)
+            notes.append(_settled_note(caplog))
+            replays.append(sum(replayed.values()))
+            merged.append(strategy.records_merged)
+            assert sent == await _compact(full, expected)
+            assert included_token_count(actual) == included_token_count(expected)
+            assert included_token_count(actual) > budget
+            assert [m.to_dict() for m in actual] == [m.to_dict() for m in expected]
+            assert strategy.session_state() == full.session_state()
+            for host, (_, work) in zip(hosts, pairs, strict=True):
+                host.answered(call)
+                if call in (4, 7):
+                    # The worker starts on the model's tool call, and answers before the next pass.
+                    await work.start([host.store[-1]])
+                    assert work._task is not None
+                    await work._task
+                    assert work.merges_ready()
+    finally:
+        for _, work in pairs:
+            await work.close()
+
+    unsettled = f"; settled rounds not reused: {SettledDecline.UNSETTLED.value}"
+    assert notes == [
+        "",
+        unsettled,
+        _REUSED_OVER,
+        _REUSED_OVER,
+        _REUSED_OVER,
+        unsettled,
+        _REUSED_OVER,
+        _REUSED_OVER,
+        unsettled,
+    ]
+    assert merged == [0, 0, 0, 0, 1, 1, 1, 2, 2]
+    assert [count == 0 for count in replays] == [note == _REUSED_OVER for note in notes]
 
 
 async def test_rounds_settled_over_the_budget_are_not_reused_once_the_list_fits(
