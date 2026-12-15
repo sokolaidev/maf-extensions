@@ -41,6 +41,7 @@ from agent_framework._compaction import (
     apply_compaction,
     included_token_count,
     project_included_messages,
+    set_excluded,
 )
 from test_pass_cost import _applied, _counting
 from test_record_budget import (
@@ -628,6 +629,88 @@ async def test_a_ready_record_write_applied_over_the_budget_leaves_no_settled_ro
     assert not any("write_deferred" in line for line in lines)
     applied = [call for call, line in enumerate(lines, 1) if "write_applied[over_budget]=1" in line]
     assert applied == ([7, 8] if merge_cache_seconds else [])
+
+
+@pytest.mark.parametrize("policy", ["raise", "shed"])
+@pytest.mark.parametrize("hides", [None, "run2"])
+async def test_settled_tool_rounds_over_the_budget_match_full_passes_with_a_host_strategy(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    policy: _Policy,
+    hides: str | None,
+) -> None:
+    """A host strategy that decides nothing leaves refused passes reusable, and one that
+    excludes a round on the sixth call makes that pass an edit the next one replays after."""
+    source, _, applied, handed = await _applied(9, 4)
+    budget = _size(copy.deepcopy(applied)) // 2
+    deciding = False
+
+    def build() -> _Composed:
+        async def hide(messages: list[Message]) -> bool:
+            changed = False
+            for message in messages if deciding and hides else ():
+                if any(part.call_id == hides for part in message.contents):
+                    changed = set_excluded(message, excluded=True) or changed
+            return changed
+
+        base = _strategy(_Summarizer(), budget=source.max_input_tokens, cap=None, policy=policy)
+        compactor = _Composed(
+            tokenizer=base.tokenizer,
+            tool_results=base.tool_results,
+            user_turns=base.user_turns,
+            overflow_policy=policy,
+            harder_attempts=0,
+            host_strategies={"hide": hide},
+        )
+        compactor.restore_session_state(copy.deepcopy(source.session_state()))
+        compactor.max_input_tokens = budget
+        compactor.tool_results.fallback.keep_tail_groups = 40
+        return compactor
+
+    strategy, full = build(), build()
+    monkeypatch.setattr(full, "_settled_tools", lambda *_: None)
+    host, reference = _Rebuilding(copy.deepcopy(handed)), _Rebuilding(copy.deepcopy(handed))
+    replayed: Counter[str] = Counter()
+    for name in ("_replay_record_edits", "_keep_decisions"):
+        _counting(monkeypatch, strategy, name, replayed)
+    notes: list[str] = []
+    replays: list[int] = []
+    hidden: list[bool] = []
+    for call in range(1, 11):
+        deciding = call >= 6
+        replayed.clear()
+        caplog.clear()
+        actual, expected = host.hand(), reference.hand()
+        with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+            sent = await _compact(strategy, actual)
+        notes.append(_settled_note(caplog))
+        replays.append(sum(replayed.values()))
+        hidden.append(
+            any(
+                message.additional_properties.get(EXCLUDED_KEY)
+                for message in actual
+                if any(part.call_id == "run2" for part in message.contents)
+            )
+        )
+        assert sent == await _compact(full, expected)
+        assert included_token_count(actual) == included_token_count(expected)
+        assert included_token_count(actual) > budget
+        assert [m.to_dict() for m in actual] == [m.to_dict() for m in expected]
+        assert strategy.session_state() == full.session_state()
+        for loop in (host, reference):
+            loop.answered(call)
+
+    unsettled = f"; settled rounds not reused: {SettledDecline.UNSETTLED.value}"
+    if hides is None:
+        assert notes == ["", unsettled, *[_REUSED_OVER] * 8]
+        assert replays[2:] == [0] * 8
+        assert not any(hidden)
+    else:
+        # The sixth pass starts from settled rounds, and the exclusion sends it back to replay.
+        assert notes == ["", unsettled, *[_REUSED_OVER] * 4, unsettled, *[_REUSED_OVER] * 3]
+        assert replays[2:5] == replays[7:] == [0, 0, 0]
+        assert replays[5] > 0 and replays[6] > 0
+        assert hidden == [False] * 5 + [True] * 5
 
 
 async def test_rounds_settled_over_the_budget_are_not_reused_once_the_list_fits(
