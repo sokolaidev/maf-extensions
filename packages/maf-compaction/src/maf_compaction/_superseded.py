@@ -59,6 +59,8 @@ from ._preserve import _marked as _host_preserved  # pyright: ignore[reportPriva
 from ._repeated_results import (
     REPEAT_KEY,
     RepeatCandidate,
+    RepeatHold,
+    RepeatNotice,
     is_repeat_key,
     is_repeated_notice,
     protected_repeat_targets,
@@ -462,6 +464,10 @@ def _overlap(first: _Copy, second: _Copy) -> bool:
     return first.call < second.result and second.call < first.result
 
 
+def _slot(owner: _Owner) -> int:
+    return next(i for i, content in enumerate(owner.message.contents) if content is owner.content)
+
+
 def _is_excluded(message: Message) -> bool:
     return bool(message.additional_properties.get(EXCLUDED_KEY, False))
 
@@ -707,12 +713,13 @@ class SupersededResourceCompactionStrategy:
         the pass, for a caller about to shed that prefix anyway; such an edit must still be
         recordable, so later passes put it back. ``before_edit`` is called with a message just
         before one of its items is rewritten, for a caller that tells this strategy's edits
-        from anyone else's. With ``max_reread_ratio`` set, a new resource edit that would cost
-        more cached prompt than the limit allows is held, and stays planned for a later pass;
-        ``hold_for_cache=False`` lifts that for the pass, for a caller whose prompt must
-        shrink whatever the cache holds. Repeated-result notices are not held.
-        ``replay_only`` puts the accepted resource edits back and makes nothing new, for a
-        caller that measures the prompt as last sent before it decides to lift the limit.
+        from anyone else's. With ``max_reread_ratio`` set, a new edit that would cost more
+        cached prompt than the limit allows is held, and stays planned for a later pass: a
+        resource edit, or a repeated-result notice weighed with the resource edits made, from
+        the earliest notice it would move; ``hold_for_cache=False`` lifts that for the pass,
+        for a caller whose prompt must shrink whatever the cache holds. ``replay_only`` puts
+        the accepted edits back, notices included, and makes nothing new, for a caller that
+        measures the prompt as last sent before it decides to lift the limit.
         """
         barrier = -1 if across_reasoning else _last_reasoning_index(messages)
         positions = {id(message): index for index, message in enumerate(messages)}
@@ -748,6 +755,13 @@ class SupersededResourceCompactionStrategy:
                     self._replace(owner, recorded, before_edit, legacy_arguments=legacy) or changed
                 )
         if replay_only:
+            if self.has_repeated_result_decisions:
+                changed = (
+                    self.repair_repeated_results(
+                        messages, across_reasoning=across_reasoning, before_edit=before_edit
+                    )
+                    or changed
+                )
             return changed
         # An accepted edit is final: editing its stand-in again would record a second step that
         # replay over the originals, blocked by later reasoning, could not take.
@@ -766,40 +780,88 @@ class SupersededResourceCompactionStrategy:
             if (key is None or counts[key] != 1) and _reasoning_prefix_guard_on():
                 continue
             planned.append((position, owner, superseded_by, key))
-        held = self._held_for_cache(messages, planned) if hold_for_cache else frozenset[int]()
-        for index, (_, owner, superseded_by, key) in enumerate(planned):
+        limited = hold_for_cache and self.max_reread_ratio is not None
+        held, costs = self._held_for_cache(messages, planned) if limited else (frozenset[int](), [])
+        made: list[tuple[tuple[int, int], int, int]] = []
+        for index, (position, owner, superseded_by, key) in enumerate(planned):
             if index in held or not self._replace(owner, superseded_by, before_edit):
                 continue
             changed = True
+            if costs:
+                made.append(((position, _slot(owner)), *costs[index]))
             if owner.is_result:
                 self._read_hook_results += owner.read_by_hook
                 self._change_hook_results += any(copy.changed_by_hook for copy in owner.copies)
             if key is not None and counts[key] == 1:
                 self._accepted[key] = superseded_by
         if repeats:
-            changed = self._apply_repeats(messages, repeats, barrier, before_edit) or changed
+
+            def hold(notices: list[RepeatNotice]) -> frozenset[int]:
+                return self._held_notices(messages, notices, made)
+
+            changed = (
+                self._apply_repeats(
+                    messages, repeats, barrier, before_edit, hold if limited else None
+                )
+                or changed
+            )
         return changed
 
     def _held_for_cache(
         self, messages: list[Message], planned: list[tuple[int, _Owner, str, str | None]]
-    ) -> frozenset[int]:
+    ) -> tuple[frozenset[int], list[tuple[int, int]]]:
         """The planned edits ``max_reread_ratio`` holds this pass, by their place in ``planned``.
 
-        An edit's cost is everything sent from its item on: what the edit leaves of the item
-        (the stand-in, or the arguments kept, which a removed field moves), the rest of its
-        own message, then the included messages after it.
+        Returned with each planned edit's cost: everything sent from its item on, what the edit
+        leaves of the item (the stand-in, or the arguments kept, which a removed field moves),
+        the rest of its own message, then the included messages after it, with the characters
+        it reclaims.
         """
         ratio = self.max_reread_ratio
         if ratio is None or not planned:
-            return frozenset()
+            return frozenset(), []
         after = _chars_after(messages)
         savings = [self._reclaimable(owner, by) for _, owner, by, _ in planned]
         following = [
             _content_chars(owner.content) - saving + _chars_behind(owner) + after[position]
             for (position, owner, _, _), saving in zip(planned, savings, strict=True)
         ]
-        reach = _paying_reach(list(zip(following, savings, strict=True)), ratio)
-        return frozenset(index for index, chars in enumerate(following) if chars > reach)
+        costs = list(zip(following, savings, strict=True))
+        reach = _paying_reach(costs, ratio)
+        return frozenset(index for index, chars in enumerate(following) if chars > reach), costs
+
+    def _held_notices(
+        self,
+        messages: list[Message],
+        notices: list[RepeatNotice],
+        made: list[tuple[tuple[int, int], int, int]],
+    ) -> frozenset[int]:
+        """The new repeated-result notices ``max_reread_ratio`` holds, by their place in the list.
+
+        ``made`` is the resource edits this pass made, by place, with their costs measured
+        before them. A notice is measured after them from the earliest item it changes, its copy
+        or a notice it moves, and what they reclaimed behind that item is added back, so every
+        cost is in one measure.
+        """
+        ratio = cast(float, self.max_reread_ratio)
+        positions = {id(message): index for index, message in enumerate(messages)}
+        after = _chars_after(messages)
+        costs: list[tuple[int, int]] = []
+        for notice in notices:
+            items = [notice.copy, *notice.moved]
+            first = min(items, key=lambda item: (positions[id(item.message)], item.slot))
+            place = (positions[id(first.message)], first.slot)
+            owner = _Owner(first.message, first.result, is_result=True)
+            following = len(notice.text) + _chars_behind(owner) + after[place[0]]
+            following += sum(saving for at, _, saving in made if at > place)
+            costs.append((following, max(notice.saving, 0)))
+        resource = [(following, saving) for _, following, saving in made]
+        # Everything after the earliest edit made is read again anyway.
+        reach = max(
+            _paying_reach(resource + costs, ratio),
+            max((following for following, _ in resource), default=-1),
+        )
+        return frozenset(index for index, (following, _) in enumerate(costs) if following > reach)
 
     def _reclaimable(self, owner: _Owner, superseded_by: str) -> int:
         """The characters a new edit of this piece would remove, zero for one not made."""
@@ -825,6 +887,7 @@ class SupersededResourceCompactionStrategy:
         repeats: list[RepeatCandidate],
         barrier: int,
         before_edit: Callable[[Message], None] | None,
+        hold: RepeatHold | None = None,
         *,
         repair_only: bool = False,
     ) -> bool:
@@ -836,6 +899,7 @@ class SupersededResourceCompactionStrategy:
             barrier=barrier,
             is_stand_in=is_superseded_stand_in,
             repair_only=repair_only,
+            hold=hold,
         ):
             owner = _Owner(candidate.message, candidate.result, is_result=True)
             self._write_result(owner, text, before_edit, current=candidate.result.result)

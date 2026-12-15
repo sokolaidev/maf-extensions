@@ -2302,10 +2302,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         host_strategies: Ordered, host-versioned exclusion strategies to run after resource edits
             and before judging records. Each may exclude complete groups.
         resource_max_reread_ratio: That stage's ``max_reread_ratio``: under the sending
-            budget, a new resource edit that would leave more characters after it than this
-            many per character reclaimed is held, since a provider's prompt cache reads
-            nothing after an edit. A pass over its sending budget, measured with the edits
-            already accepted put back, makes held edits whatever the limit. Off by default.
+            budget, a new resource edit or repeated-result notice that would leave more
+            characters after it than this many per character reclaimed is held, since a
+            provider's prompt cache reads nothing after an edit. A pass over its sending
+            budget, measured with the edits already accepted put back, makes held edits
+            whatever the limit. Off by default.
 
     Raises:
         ValueError: If the two phases measure against different ceilings or with different
