@@ -25,6 +25,7 @@ from agent_framework._compaction import (
 from test_record_budget import _sent_text, _size, _strategy, _Summarizer
 from test_summarizer_records import _stopped, _written
 
+from maf_compaction import ResourceTool
 from maf_compaction._record_replay import RECORD_ANCHOR_EXCLUDE_REASON
 from maf_compaction._summarizer_records import (
     DEFAULT_SUMMARIZER_RECORD_PROMPT,
@@ -547,3 +548,58 @@ async def test_a_restored_record_does_not_mark_a_later_call_that_reuses_its_ids(
         )
     )
     assert dropped(await restored(reused)) == set()
+
+
+_PARTS = ("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima").split()
+#: The older call of each pair returned what the newer did, so its result becomes a stand-in.
+_REPEATS = {1: 6, 2: 7}
+
+
+async def test_a_mark_made_on_a_shortened_result_holds_on_the_next_pass() -> None:
+    """A record accepted behind a result this strategy had shortened is put back with its mark.
+
+    The stored history holds the result whole, and the mark was made for the stand-in. Call
+    ids hold no digit here, so a stand-in naming one holds no value and only a mark covers it.
+    """
+    groups: list[list[Message]] = []
+    for index, query in enumerate(_QUERIES):
+        part = _PARTS[_REPEATS.get(index, index)]
+        group = _search(index, query, result=f"The {part} part scales on demand. " * 12)
+        group[0].contents[0].call_id = group[1].contents[0].call_id = f"call{_PARTS[index]}"
+        groups.append(group)
+    original = _history(*groups)
+    budget = _size(original) * 2 // 3
+    resources = [ResourceTool(_TOOL, repeated_results=True, repeated_result_min_chars=1)]
+
+    def answer(body: str) -> str:
+        return " ".join(_account(int(n)) for n in _MARKED.findall(body) if int(n) != 1)
+
+    def dropped(history: list[Message]) -> set[str]:
+        return {
+            str(message.message_id)
+            for message in history
+            if message.role == "tool"
+            and message.additional_properties.get(EXCLUDE_REASON_KEY)
+            == RECORD_ANCHOR_EXCLUDE_REASON
+        }
+
+    first = _stopped(_Summarizer(rewrite=answer), budget=budget, resource_tools=resources)
+    sent = copy.deepcopy(original)
+    await first(sent)
+    whole = {m.message_id: m.contents[0].result for m in original if m.role == "tool"}
+    shortened = {
+        str(message.message_id)
+        for message in sent
+        if message.role == "tool" and message.contents[0].result != whole[message.message_id]
+    }
+    assert shortened and shortened <= dropped(sent), "the premise: a mark covers a stand-in"
+
+    again = _Summarizer(rewrite=answer)
+    second = _stopped(again, budget=budget, resource_tools=resources)
+    second.restore_session_state(copy.deepcopy(first.session_state()))
+    stored = copy.deepcopy(original)
+    await second(stored)
+
+    assert again.requests == [], "the groups are not asked for again"
+    assert dropped(stored) == dropped(sent)
+    assert _sent_text(stored) == _sent_text(sent)
