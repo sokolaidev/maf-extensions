@@ -78,6 +78,14 @@ The combined arm avoided the faithful rewrite's budget failure and recorded the 
 
 Every pass sent all 18 eligible candidates with zero skips. Batches of 8, 8 and 2 saved 15 requests (83%) and 630 input tokens per pass. Packing identical questions together changed 5 of 18 verdicts in each note condition. Changing the note in one candidate left every individual verdict unchanged. Across the two batched passes, four unchanged siblings switched between faithful and uncertain while the edited candidate kept its verdict. These are single matched observations. They establish that verdicts differed in this run and do not estimate how often that happens. The separate Jev evaluation remains tracked in [#2821](https://github.com/sokolaidev/maf-extensions/issues/2821).
 
+## Jev replication protocol
+
+The [Jev comparison](https://github.com/sokolaidev/maf-extensions/issues/2821) uses the frozen v2 strategy, whole-candidate rubric, reader and adoption criteria above. Keep the 0.8 threshold for both labels. The later split field and prose veto is a separate experiment. The ordinary and source-retaining passes supply the two projected histories for each short case. Only the scorer sees the reference answers.
+
+The qualification host sends the same named questions through [OpenRouter System One](https://openrouter.ai/docs/api/api-reference/systemone/submit-a-system-one-request) with model `typesafe/jev-1.14`. Require response model `typesafe/jev-1.14-20261014`. Match each `record_<id>` by name. A different model or an unexpected name invalidates the batch. A missing answer, wrong type, unknown label or invalid selected probability leaves that question undecided. Use `probabilities[choice]` for a native `choice` answer. Ignore the separate `confidence` field. At or above 0.8, `faithful` accepts and `changed` refuses. Lower probabilities and explicit `uncertain` answers retain the sources, as do missing or failed judgments. Also score the existing count fallback separately.
+
+Run one non-corpus connection check before the 89 planned requests. Exclude it from measurements. Send each request once with a five-second deadline and redirects disabled. Record native input and output tokens and `usage.cost` when supplied. Missing amounts remain unknown. Compare the four long passes by candidate ID and exact evidence, including the two note conditions and the unchanged siblings.
+
 ## Reproduce
 
 From the repository root, use the workspace lockfile. The offline transport always returns uncertain and sends no text outside the process. The JSON includes each arm's selected answer, measured tokens and budget, routing and reasons, false accepts/refusals and abstentions.
@@ -91,6 +99,12 @@ For the live run, set `FOUNDRY_ENDPOINT` to the approved Azure Foundry resource 
 
 ```bash
 uv run --locked python packages/maf-compaction/tests/role_qualification.py --foundry --deployment "$FOUNDRY_DEPLOYMENT" --output decision-11.json
+```
+
+For the opt-in Jev replication, supply `OPENROUTER_API_KEY` in the host environment and use a new output file. This sends synthetic records to OpenRouter and incurs inference charges.
+
+```bash
+uv run --locked python packages/maf-compaction/tests/role_qualification.py --openrouter-jev --output .pytest_cache/jev-roles.json
 ```
 
 ## Cache effectiveness and legacy commands
