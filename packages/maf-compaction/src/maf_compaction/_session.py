@@ -33,7 +33,6 @@ from agent_framework import (
     ResponseStream,
     TokenizerProtocol,
 )
-from agent_framework._sessions import _CURRENT_RUN_IDENTITY  # pyright: ignore[reportPrivateUsage]
 
 from ._carryover import (
     CarryDecline,
@@ -54,6 +53,7 @@ from ._composed import (
     _RecordMergeWork,  # pyright: ignore[reportPrivateUsage]
     log_view_release,
 )
+from ._maf_persistence import current_run_identity
 from ._offload import off_loop
 from ._pass_seconds import format_seconds
 from ._persisted_view import (
@@ -476,7 +476,7 @@ class SessionCompactionRegistry:
         # A dropped list alone cannot distinguish an interrupted run from a mid-run eviction.
         held = strategy.carries_view or strategy.has_saved_view
         previous = self._handed.get(session_id)
-        run = _CURRENT_RUN_IDENTITY.get()
+        run = current_run_identity()
         if (
             not held
             and previous is not None
@@ -595,7 +595,7 @@ class SessionCompactionRegistry:
             if turn.mapped:
                 turn.declined = strategy.carry_decline
             turn.mapped = False
-        turn.run_identity = _CURRENT_RUN_IDENTITY.get()
+        turn.run_identity = current_run_identity()
         turn.carried = strategy.carries_view
         if not turn.mapped:
             await self._skip_unmapped_view(session_id, turn, strategy)
@@ -1139,7 +1139,7 @@ class _RecordMergeChatMiddleware(ChatMiddleware):
 
         await call_next()
         if isinstance(context.result, ResponseStream):
-            context.result.with_result_hook(observed)
+            context.result.with_result_transform(observed)
         elif isinstance(context.result, ChatResponse):
             await observed(context.result)
 

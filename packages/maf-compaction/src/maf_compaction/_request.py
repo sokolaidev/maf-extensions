@@ -8,14 +8,14 @@ from copy import copy
 from functools import lru_cache
 from typing import Any, Final, cast
 
-from agent_framework import Content, FunctionTool, Message, SessionContext, TokenizerProtocol
+from agent_framework import Content, FunctionTool, Message, TokenizerProtocol
 from agent_framework import tool as function_tool
 from agent_framework._compaction import GROUP_ANNOTATION_KEY
 
+from ._maf_persistence import mark_compaction_context
 from ._summary_links import has_summary_links
 
 RECALL_PROMPT_KEY: Final[str] = "_maf_recall_prompt"
-_CONTEXT_SOURCE: Final = "maf_compaction_context"
 
 
 def inherit_strategy_settings(
@@ -63,13 +63,6 @@ def recall_checkpoint(messages: Sequence[Message]) -> Callable[[], None]:
     return restore
 
 
-def as_compaction_context(message: Message) -> Message:
-    """Attribute derived request context so input-history sinks do not append it."""
-    context = SessionContext(input_messages=[])
-    context.extend_messages(_CONTEXT_SOURCE, [message])
-    return context.context_messages[_CONTEXT_SOURCE][0]
-
-
 def attribute_compaction_context(
     messages: Sequence[Message], original_contents: Mapping[int, object]
 ) -> None:
@@ -80,15 +73,7 @@ def attribute_compaction_context(
         if id(message.contents) not in original_contents and (
             has_summary_links(message) or _is_written_record(message)
         ):
-            # MAF can supply origins without the source id needed by history providers.
-            attribution = message.additional_properties.get("_attribution")
-            metadata: Mapping[str, Any] = (
-                cast(Mapping[str, Any], attribution) if isinstance(attribution, Mapping) else {}
-            )
-            message.additional_properties["_attribution"] = {
-                **metadata,
-                "source_id": _CONTEXT_SOURCE,
-            }
+            mark_compaction_context(message)
 
 
 def request_tools(options: Mapping[str, Any]) -> list[Any]:

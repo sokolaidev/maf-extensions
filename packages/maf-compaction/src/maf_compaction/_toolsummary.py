@@ -65,11 +65,6 @@ from agent_framework._compaction import (
     included_token_count,
     set_excluded,
 )
-from agent_framework._sessions import (
-    _CURRENT_RUN_IDENTITY,  # pyright: ignore[reportPrivateUsage]
-    _DEFERRED_RUN_PERSISTENCE,  # pyright: ignore[reportPrivateUsage]
-    _RunPersistenceGate,  # pyright: ignore[reportPrivateUsage]
-)
 from agent_framework.exceptions import ChatClientException
 
 from ._anchored import AnchoredCompactionStrategy, ShedLayout
@@ -84,6 +79,7 @@ from ._artifacts import (
     normalize_compaction_artifacts,
 )
 from ._host_sources import host_occurrence_keys
+from ._maf_persistence import as_compaction_context, run_with_deferred_persistence
 from ._media import MEDIA_TYPES, annotate_token_counts
 from ._occurrences import ContentPosition, function_result_candidates
 from ._offload import off_loop
@@ -106,7 +102,6 @@ from ._record_replay import (
 )
 from ._request import (
     RECALL_PROMPT_KEY,
-    as_compaction_context,
     attribute_compaction_context,
     inherit_strategy_settings,
     recall_checkpoint,
@@ -5271,24 +5266,8 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             if not forced_this_call:
                 await attempt()
                 return
-            # Per-service-call history must wait for the same verdict as tool execution.
-            persistence = _RunPersistenceGate()
-            owner = _CURRENT_RUN_IDENTITY.get()
-            persistence.bind_owner(owner)
-            outer = _DEFERRED_RUN_PERSISTENCE.get()
             restore = recall_checkpoint(original_messages) if strategy is not None else None
-            try:
-                with persistence:
-                    await attempt()
-            except BaseException:
-                persistence.drop()
-                if restore is not None:
-                    restore()
-                raise
-            if outer is not None and outer.accepts(owner):
-                outer.collect(persistence.flush)
-            else:
-                await persistence.flush()
+            await run_with_deferred_persistence(attempt, restore=restore)
 
         async def attempt_with_fallback() -> None:
             nonlocal asking
