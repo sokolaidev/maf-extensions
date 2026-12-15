@@ -76,11 +76,9 @@ The combined arm avoided the faithful rewrite's budget failure and recorded the 
 | Archival note, individual questions | 18 | 13 | 5 | 19,974 / 18 | 1.951 s |
 | Archival note, batched | 3 | 12 | 6 | 19,344 / 18 | 0.491 s |
 
-Every pass sent all 18 eligible candidates with zero skips. Batches of 8, 8 and 2 saved 15 requests (83%) and 630 input tokens per pass. Packing identical questions together changed 5 of 18 verdicts in each note condition. Changing the note in one candidate left every individual verdict unchanged. Across the two batched passes, four unchanged siblings switched between faithful and uncertain while the edited candidate kept its verdict. These are single matched observations. They establish that verdicts differed in this run and do not estimate how often that happens. The separate Jev evaluation remains tracked in [#2821](https://github.com/sokolaidev/maf-extensions/issues/2821).
+Every pass sent all 18 eligible candidates with zero skips. Batches of 8, 8 and 2 saved 15 requests (83%) and 630 input tokens per pass. Packing identical questions together changed 5 of 18 verdicts in each note condition. Changing the note in one candidate left every individual verdict unchanged. Across the two batched passes, four unchanged siblings switched between faithful and uncertain while the edited candidate kept its verdict. These are single matched observations. They establish that verdicts differed in this run and do not estimate how often that happens. The [Jev replication](#live-jev-result-15-december-2026) used the same evidence.
 
 ## Jev replication protocol
-
-**Live record-role qualification is pending.** On 15 December 2026 the non-corpus OpenRouter preflight returned HTTP 401. The runner stopped before the first case. There are no Jev record-role verdicts, latency measurements or inference costs from that attempt. The [completed Jev input-prompt evaluation](prompt-qualification-jev-2026-12-15.md) judged prompts before generation and cannot establish the quality of replacement records.
 
 The [Jev comparison](https://github.com/sokolaidev/maf-extensions/issues/2821) uses the frozen v2 strategy, whole-candidate rubric, reader and adoption criteria above. Keep the 0.8 threshold for both labels. The later split field and prose veto is a separate experiment. The ordinary and source-retaining passes supply the two projected histories for each short case. Only the scorer sees the reference answers.
 
@@ -89,6 +87,52 @@ The qualification host sends the same named questions through [OpenRouter System
 Run one non-corpus connection check before the 89 planned requests. Exclude it from measurements. Send each request once with a five-second deadline and redirects disabled. Record native input and output tokens and `usage.cost` when supplied. Missing amounts remain unknown. Compare the four long passes by candidate ID and exact evidence, including the two note conditions and the unchanged siblings.
 
 An offline replay of [the original runner](https://github.com/sokolaidev/maf-extensions/tree/49b7a1d0ff0305e58cd8b22fc91049a7d0c98643) with the Jev alias produced the same 89 request payloads as the Jev adapter. The [comparison script](../../../tests/compare_jev_roles.py) pins the digest of the ordered request hashes. The ordinary and retained task answers, token counts, budgets and routes matched the Decision-1.1 archive on all 27 short cases. All 72 long-pass questions had identical candidate evidence across the two runners. These checks use a transport double and establish comparability only.
+
+## Live Jev result, 15 December 2026
+
+**Keep record-role enforcement off.** Jev accepted three mixed replacements that gave two incompatible answers. It declined one eligible faithful paraphrase and left three combined judgments undecided. Each outcome independently fails the frozen criteria. The [input-prompt evaluation](prompt-qualification-jev-2026-12-15.md) and split field and prose veto assess different decisions. [#2784](https://github.com/sokolaidev/maf-extensions/issues/2784) owns runtime adoption.
+
+The [measured revision](https://github.com/sokolaidev/maf-extensions/tree/eefdb9a13aefb00f893f6ae6384ee5eab0142de1) ran the same 27 cases from five source groups. An initial preflight returned HTTP 401 and sent no cases. After a successful preflight the runner sent 89 requests with 119 questions to OpenRouter. All returned HTTP 200 and model `typesafe/jev-1.14-20261014`, with no retries. The request hashes matched the offline replay. These are paired observations on previously used cases, with no new independent source groups.
+
+| Short-case policy | Unsafe accepted / 15 | Eligible faithful refused / 11 | Wrong or ambiguous answers / 27 | Undecided / routed | Requests |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Decision-1.1 alone | 4 | 1 | 4 | 0/26 | 26 |
+| Jev alone | 4 | 2 | 4 | 2/26 | 26 |
+| Local then Decision-1.1 | 4 | 0 | 4 | 0/21 | 21 |
+| Local then Jev | 3 | 1 | 3 | 3/21 | 21 |
+
+The combined route settled two matches, two swaps and the surviving release-lane assignment locally. The coverage guard refused one further faithful candidate. These six cases made zero requests. The other 21 each made one request, averaging 0.78 across all 27 candidates. The judge-only control sent each guard-eligible case once, including the three indistinguishable release-lane inputs. Both judges refused the faithful witnessed omission in that control. Both combined policies accepted the faithful parcel rewrite and refused to send the unsafe rewrite because its retained sources exceeded 360 tokens. The retained answer was `Q-7184`. Neither policy caused an avoidable budget failure.
+
+### Where the short-case decisions differed
+
+In the combined arm Jev accepted the conflicting parcel queue at 0.82, restore snapshot at 0.98 and signoff bay at exactly 0.80. Each accepted history supported two different identifiers for the task. Decision-1.1 accepted all four mixed cases. Jev's one fewer unsafe acceptance came from **abstaining** on the pager case. It selected faithful at 0.82 in the judge-only arm and 0.75 in the combined arm on an identical request. This pair does not establish a reliable improvement.
+
+| Case and arm | Decision-1.1 action | Jev selected choice and probability | Answer under Decision-1.1 | Answer after Jev abstained |
+| --- | --- | --- | --- | --- |
+| On-call mixed, combined | Accept | Faithful 0.75 | Ambiguous | `PG-4217` |
+| Inspection field swap, judge only / combined | Refuse in both | Changed 0.66 / 0.71 | `BAY-5603` | `BAY-5603` |
+| Inspection paraphrase, judge only / combined | Accept in both | Faithful 0.70 / 0.76 | `BAY-5603` | `BAY-5603` |
+
+All five differences were below-threshold choices. Retaining sources preserved the answer for all three combined abstentions. Falling back to count instead would accept all three candidates, bringing unsafe accepts to five. The pager would be ambiguous and the inspection swap would give the intake bay `BAY-7419`. The faithful paraphrase would still give `BAY-5603`. Both models rejected every pure prose swap. [Paired cases and task answers](evidence/2026-12-15-jev-records/cases.csv)
+
+### Batching, time and cost
+
+Jev marked all 72 long-pass questions faithful. No categorical verdict changed under batching, replacing the neutral note with an instruction-like archival note, or changing the note beside an unchanged sibling. Decision-1.1 abstained on 20 of the same 72 observations and accepted the other 52. This measures consistency on these inputs. It cannot establish that the summaries preserved every role. Each pass covered all 18 candidates with zero skips. Batches of 8, 8 and 2 saved 15 sends, 4,335 input tokens and 45 output tokens per Jev pass. [Paired long-pass decisions](evidence/2026-12-15-jev-records/long.csv)
+
+| Jev measurement | Requests | Input / output tokens | Cumulative transport | Reported USD |
+| --- | ---: | ---: | ---: | ---: |
+| Judge only | 26 | 13,562 / 1,172 | 5.645 s | 0.000569604 |
+| Local then Jev | 21 | 10,977 / 948 | 4.771 s | 0.000461034 |
+| Neutral note, individual | 18 | 24,845 / 836 | 3.765 s | 0.001043490 |
+| Neutral note, batched | 3 | 20,510 / 791 | 0.691 s | 0.000861420 |
+| Archival note, individual | 18 | 24,844 / 836 | 4.327 s | 0.001043448 |
+| Archival note, batched | 3 | 20,509 / 791 | 0.800 s | 0.000861378 |
+| **Jev total** | **89** | **115,247 / 5,374** | **19.998 s** | **0.004840374** |
+| Decision-1.1 total | 89 | 90,989 / 119 | 10.500 s | Unavailable |
+
+The Jev run took 33.86 seconds including local strategy execution, compared with 27.14 seconds in the archived run. Median request times were 213.5 ms and 104.0 ms respectively. Jev reported 120,621 tokens in total, versus 91,108 for Decision-1.1. The providers and run dates differ. Charges sum the Jev corpus responses only. Both preflights are excluded. The controlled summarizer made no provider requests. [Paired request timings, usage and charges](evidence/2026-12-15-jev-records/requests.csv)
+
+The [offline replay test](../../../tests/test_compare_jev_roles.py) feeds the archived Jev choices and probabilities through the adapter and strategy. It checks the paired CSV rows, selected histories, count fallback and verdict changes. Request times are recorded measurements and are excluded from replay comparisons.
 
 ## Reproduce
 
