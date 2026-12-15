@@ -1351,6 +1351,10 @@ def consolidatable_record_groups(
     return _consolidatable_record_groups(messages, replay=replay)[0]
 
 
+#: Why a record before the last retained reasoning block is not eligible to merge.
+REASONING_PREFIX_EXCLUSION: Final = "reasoning_prefix"
+
+
 def _consolidatable_record_groups(
     messages: list[Message],
     *,
@@ -1372,7 +1376,7 @@ def _consolidatable_record_groups(
         if (group["start_index"], group["end_index"]) not in removable:
             reason = "not_removable_whole"
         elif group["end_index"] < last_reasoning:
-            reason = "reasoning_prefix"
+            reason = REASONING_PREFIX_EXCLUSION
         elif not _record_only_group(
             messages,
             group,
