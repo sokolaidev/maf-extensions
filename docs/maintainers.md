@@ -110,7 +110,7 @@ Set the first table under *Environment secrets* and the second under *Environmen
    | `AZURE_OPENAI_CHAT_MODEL` | the deployment name (Azure 5). A public model name — as a secret it would redact itself out of every sample's own output |
    | `DRAWIO_SANDBOX_IMAGE` | Reference of the imported [draw.io image](../images/drawio-sandbox/Dockerfile), with Python and Graphviz preinstalled. Sample 18 uses closed guest egress. |
    | `BICEP_SANDBOX_IMAGE` | `repository:tag` of the imported Bicep image (Azure 3) |
-   | `TERRAFORM_SANDBOX_IMAGE`, `OPENTOFU_SANDBOX_IMAGE` | Imported random-profile images for sample 20: `maf-terraform:1.16.6-random` and `maf-opentofu:1.13.11-random`. |
+   | `TERRAFORM_SANDBOX_IMAGE`, `OPENTOFU_SANDBOX_IMAGE` | Full GHCR digest references for the two imported sample 20 images. See [Terraform and OpenTofu images](#terraform-and-opentofu-images). |
    | `ACAS_SANDBOX_NONROOT_IMAGE` | **optional.** `repository:tag` of an imported image whose `USER` is not root. Nothing else in the live suites needs one, and unset is a supported state: the leg that measures the acquire-time non-root gate skips and names itself in the `-ra` summary. Set it and that leg costs two more billable sandboxes per run — the class fixture's, and one the cold-refusal test creates and deletes to prove a refused acquire leaks nothing |
 
 Each pair shares one assertion script, which is what keeps the two sides comparable. **None of them reads the model's prose for anything the run is being gated on**. Samples 01–06 and 09 each print a fenced block of what their tool returned — the framework records that beside the call, so the model does not write it — closed by a line the sample tagged `[measured]`. The samples pass every reply through `quoted` in `_scaffold.py` first, which turns any line of it beginning with that tag into a quotation, so a model can write the heading and cannot close the block.
@@ -129,30 +129,18 @@ The checker reads `CODEACT_IMAGE` from each sample under test and the prebuilt d
 
 [Sample 20](../samples/20_terraform_validation/) adds four jobs: Terraform and OpenTofu on Docker and ACAS. Each requires the pinned engine's failed validation of a random-provider module, plus per-call disposal. The two ACAS jobs each create at least one billable sandbox, one per tool call. Their `random` profiles contain provider schemas; the AVM catalog image is not required.
 
-Build and push both Linux amd64 images, then import them into the same live-verify sandbox group. The settings below come from that environment's Azure resources; keep their values out of repository files. Authenticate Docker to the configured registry first with `az acr login --name <registry-name>`.
+After delivery of a `terraform-random` or `opentofu-random` release, [Publish ACAS image](../.github/workflows/publish-acas-image.yml) authenticates the current image and consumer evidence. It imports the public GHCR digest into the live sandbox group when absent and reuses a unique existing snapshot. One billable sandbox runs the validation tool on the sample module without calling a model. The probe checks the engine version from [image.json](../images/terraform-sandbox/image.json), the pinned provider's missing `length` diagnostic, formatting and service-confirmed deletion.
+
+Configure a GitHub App installed on this repository with **Environments** write permission. Set `ACAS_PUBLISH_APP_CLIENT_ID` as a variable and `ACAS_PUBLISH_APP_PRIVATE_KEY` as a secret in `live-verify`. The Azure OIDC identity needs permission to import images and run sandboxes. Both image variables must already exist. For initial setup, create them with a placeholder such as `unconfigured` and run the workflow for each profile before enabling the live samples.
+
+Only after qualification does a separate job mint a repository-scoped App token, check the previous setting, update the corresponding image variable and read it back. The job summary records the previous reference. Older snapshots remain available. A failed ACAS job leaves the delivered container release intact. Check the current setting after a write or readback failure. To retry without republishing, dispatch the affected profile on `main`.
 
 ```bash
-set -euo pipefail
-python images/terraform-sandbox/build_image.py --engine terraform --profile random
-python images/terraform-sandbox/build_image.py --engine opentofu --profile random
-for image in maf-terraform:1.16.6-random maf-opentofu:1.13.11-random; do
-  docker tag "$image" "$ACAS_SANDBOX_REGISTRY/$image"
-  docker push "$ACAS_SANDBOX_REGISTRY/$image"
-  uv run python packages/maf-sandbox-acas/scripts/import_disk_image.py \
-    --endpoint "$ACAS_SANDBOX_ENDPOINT" --subscription "$ACAS_SANDBOX_SUBSCRIPTION_ID" \
-    --resource-group "$ACAS_SANDBOX_RESOURCE_GROUP" --group "$ACAS_SANDBOX_GROUP" \
-    --image "$ACAS_SANDBOX_REGISTRY/$image"
-done
+gh workflow run publish-acas-image.yml --ref main -f profile=opentofu-random
+gh workflow run publish-acas-image.yml --ref main -f profile=terraform-random
 ```
 
-For a private registry, supply the importer's `--identity` or `--username` with `--token-stdin` as described in the [ACAS scripts guide](../packages/maf-sandbox-acas/scripts/README.md). Set the two live-verify variables only after import succeeds:
-
-```bash
-gh variable set TERRAFORM_SANDBOX_IMAGE --repo sokolaidev/maf-extensions --env live-verify --body maf-terraform:1.16.6-random
-gh variable set OPENTOFU_SANDBOX_IMAGE --repo sokolaidev/maf-extensions --env live-verify --body maf-opentofu:1.13.11-random
-```
-
-The shared preflight requires both images for Terraform-kind, core, ACAS and all-sample runs, but only when the source under test contains sample 20. The daily conformance preflight checks them too. Docker jobs build the selected image on the runner and remain independent of ACAS. Rebuilds require a new registry tag and a new import; changing a tag cannot refresh an imported snapshot.
+The shared ACAS preflight checks presence. In published mode each sample 20 ACAS job also authenticates the current release for the sample commit and requires the configured digest to match before signing in to Azure. Docker pulls the qualified digest directly. Branch mode keeps its configured ACAS snapshot and local Docker build. Restoring an older reference preserves access for diagnosis but published verification rejects it while the catalogue points elsewhere.
 
 Dispatch `verify-live.yml` with `package: maf-sandbox-terraform` and `source: published`, then dispatch with an empty package for all samples. Retain both run URLs when recording measurements in the [kind guide](sandbox/kinds/terraform.md). The publish workflow dispatches the four jobs after a Terraform-kind release.
 
