@@ -583,6 +583,23 @@ jobs:
         run: |
           printf 'Completed image evidence: https://github.com/sokolaidev/maf-extensions/releases/tag/image-%s-v%s\n' "$PROFILE" "$VERSION" >> "$GITHUB_STEP_SUMMARY"
 
+  publish-acas:
+    needs: [reserve, deliver]
+    if: >-
+      !cancelled() && inputs.operation == 'release' &&
+      contains(fromJSON('["terraform-random","opentofu-random"]'), inputs.profile) &&
+      needs.reserve.result == 'success' &&
+      (needs.deliver.result == 'success' || needs.reserve.outputs.delivered == 'true')
+    permissions:
+      contents: read
+      attestations: read
+      id-token: write
+    uses: ./.github/workflows/publish-acas-image.yml
+    with:
+      profile: ${{ inputs.profile }}
+      version: ${{ inputs.version }}
+    secrets: inherit
+
   reconcile-issue:
     needs: [reserve, deliver]
     if: >-

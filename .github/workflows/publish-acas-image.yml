@@ -1,0 +1,105 @@
+name: Publish ACAS image
+run-name: Publish ${{ inputs.profile }} to ACAS live-verify
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Current qualified image to import and validate
+        required: true
+        type: choice
+        options: [opentofu-random, terraform-random]
+  workflow_call:
+    inputs:
+      profile:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-acas-image-${{ inputs.profile }}
+  queue: max
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    if: github.repository == 'sokolaidev/maf-extensions' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: live-verify
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      attestations: read
+      id-token: write
+    outputs:
+      image: ${{ steps.verify.outputs.image }}
+      variable: ${{ steps.verify.outputs.variable }}
+      previous: ${{ steps.verify.outputs.previous }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Verify release evidence, import once and validate sample 20
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROFILE: ${{ inputs.profile }}
+          VERSION: ${{ inputs.version }}
+          TERRAFORM_SANDBOX_IMAGE: ${{ vars.TERRAFORM_SANDBOX_IMAGE }}
+          OPENTOFU_SANDBOX_IMAGE: ${{ vars.OPENTOFU_SANDBOX_IMAGE }}
+          ACAS_SANDBOX_ENDPOINT: ${{ vars.ACAS_SANDBOX_ENDPOINT }}
+          ACAS_SANDBOX_SUBSCRIPTION_ID: ${{ secrets.ACAS_SANDBOX_SUBSCRIPTION_ID }}
+          ACAS_SANDBOX_RESOURCE_GROUP: ${{ secrets.ACAS_SANDBOX_RESOURCE_GROUP }}
+          ACAS_SANDBOX_GROUP: ${{ secrets.ACAS_SANDBOX_GROUP }}
+        run: uv run --locked python scripts/publish_acas_image.py --profile "$PROFILE" --version "$VERSION"
+
+  promote:
+    needs: qualify
+    runs-on: ubuntu-latest
+    environment: live-verify
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: Mint a repository-scoped environment token
+        id: publisher
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.ACAS_PUBLISH_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ACAS_PUBLISH_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: maf-extensions
+          permission-environments: write
+      - name: Update the verified digest and confirm readback
+        env:
+          GH_TOKEN: ${{ steps.publisher.outputs.token }}
+          PROFILE: ${{ inputs.profile }}
+          IMAGE: ${{ needs.qualify.outputs.image }}
+          VARIABLE: ${{ needs.qualify.outputs.variable }}
+          PREVIOUS: ${{ needs.qualify.outputs.previous }}
+        run: |
+          set -euo pipefail
+          case "$PROFILE:$VARIABLE" in
+            terraform-random:TERRAFORM_SANDBOX_IMAGE|opentofu-random:OPENTOFU_SANDBOX_IMAGE) ;;
+            *) exit 1 ;;
+          esac
+          [[ "$IMAGE" =~ ^ghcr\.io/sokolaidev/maf-extensions/${PROFILE}@sha256:[0-9a-f]{64}$ ]]
+          endpoint="repos/$GITHUB_REPOSITORY/environments/live-verify/variables/$VARIABLE"
+          current="$(gh api "$endpoint" --jq .value)"
+          if [[ "$current" != "$IMAGE" ]]; then
+            [[ -n "$PREVIOUS" && "$current" == "$PREVIOUS" ]] || { echo "::error::Image changed during validation"; exit 1; }
+            gh api "$endpoint" --method PATCH -f "name=$VARIABLE" -f "value=$IMAGE"
+          fi
+          [[ "$(gh api "$endpoint" --jq .value)" == "$IMAGE" ]]
+          printf 'Verified %s on ACAS. Previous reference: %s\n' "$IMAGE" "$current" >> "$GITHUB_STEP_SUMMARY"

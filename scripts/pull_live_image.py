@@ -66,15 +66,23 @@ def resolve(root: Path, head: str, profile: str) -> dict[str, Any]:
 
 
 def main() -> None:
-    """Export the immutable reference only after evidence verification and a successful pull."""
+    """Compare an ACAS pin or export an authenticated image after a successful Docker pull."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=PROFILE_ENV, required=True)
     parser.add_argument("--root", type=Path, default=Path.cwd())
     parser.add_argument("--head", default="HEAD")
+    parser.add_argument("--check-acas", action="store_true")
     args = parser.parse_args()
     try:
         selected = resolve(args.root, revision(args.root, args.head), args.profile)
         print(json.dumps(selected, indent=2), flush=True)
+        if args.check_acas:
+            variable = PROFILE_ENV[args.profile]
+            if os.environ.get(variable) != selected["image"]:
+                raise ValueError(
+                    f"{variable} is stale. Run Publish ACAS image for {args.profile} on main."
+                )
+            return
         pull_image(selected, selected["manifestSize"])
         if environment := os.environ.get("GITHUB_ENV"):
             with Path(environment).open("a", encoding="utf-8") as stream:

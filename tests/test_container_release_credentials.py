@@ -101,7 +101,12 @@ def test_only_catalogue_writers_receive_repository_scoped_app_tokens(filename, w
     assert workflow["env"]["GH_TOKEN"] == "${{ github.token }}"
     for name, job in workflow["jobs"].items():
         if "uses" in job:
-            assert name not in writers and "secrets" not in job
+            assert name not in writers
+            if name == "publish-acas":
+                assert job["uses"] == "./.github/workflows/publish-acas-image.yml"
+                assert job["secrets"] == "inherit"
+            else:
+                assert "secrets" not in job
             continue
         steps = job["steps"]
         minted = [
