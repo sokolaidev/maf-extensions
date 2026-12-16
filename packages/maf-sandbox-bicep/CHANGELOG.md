@@ -2,6 +2,13 @@
 
 All notable changes to `maf-sandbox-bicep` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this project has not yet reached a stable API, so every release before `1.0.0` may include breaking changes.
 
+## [0.29.0](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-bicep-v0.28.1...maf-sandbox-bicep-v0.29.0) (2026-12-16)
+
+
+### Features
+
+* support MAF 1.27 and Foundry 2.0 with per-call history and recall ([#2871](https://github.com/sokolaidev/maf-extensions/issues/2871)) ([23f6944](https://github.com/sokolaidev/maf-extensions/commit/23f69440aca67b2b3f9e10bbf5bb68234826b38f))
+
 ## [0.28.1](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-bicep-v0.28.0...maf-sandbox-bicep-v0.28.1) (2026-12-05)
 
 
