@@ -3,7 +3,7 @@
   "packages/maf-sandbox-acas": "0.34.0",
   "packages/maf-sandbox-bicep": "0.29.0",
   "packages/maf-sandbox-codeact": "0.29.0",
-  "packages/maf-sandbox-deepagents": "0.8.0",
+  "packages/maf-sandbox-deepagents": "0.9.0",
   "packages/maf-sandbox-docker": "0.32.0",
   "packages/maf-sandbox-hyperlight": "0.12.0",
   "packages/maf-sandbox-otel": "0.12.1",
