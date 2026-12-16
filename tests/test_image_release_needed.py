@@ -81,13 +81,13 @@ def test_no_reason_means_no_issue():
     assert optional_desired() is None
 
 
-def vulnerable_record(**updates):
+def vulnerable_record(*, findings=None, **updates):
     return (
         RECORD
         | {
             "latestAttempt": {
                 "outcome": "vulnerable",
-                "findings": [FINDING],
+                "findings": [FINDING] if findings is None else findings,
                 "evidenceRelease": "image-monitor-1-1",
             }
         }
@@ -304,6 +304,43 @@ def test_unfixed_published_vulnerability_opens_request_without_candidate():
     result = desired(record=RECORD | {"latestAttempt": observation})
     assert result["reasons"]["vulnerabilities"]["findings"] == [FINDING]
     assert result["status"] == "Blocked on remediation; no passing replacement assessed"
+    assert "How to apply the fix" not in tracker.body("graphviz", result)
+
+
+def test_release_summary_groups_matches_without_changing_evidence():
+    module = FINDING | {"fix": {"state": "fixed", "versions": ["0.64.0"]}}
+    stdlib = FINDING | {"fix": {"state": "fixed", "versions": ["1.27.5"]}}
+    record = vulnerable_record(findings=[module, stdlib] * 26)
+    observed = candidate(outcome="vulnerable")
+    observed["assessment"]["findings"] = [module, module]
+    state = desired(record=record, observed=observed)
+    original = copy.deepcopy(state)
+    body = tracker.body("graphviz", state)
+    saved = tracker.STATE.search(body)
+    assert saved and json.loads(saved[1]) == original
+    published, proposed = body[saved.end() :].split("Candidate findings")
+    for section in (published, proposed):
+        assert section.count(FINDING["id"]) == 1
+        assert "fix available" in section
+        assert "` fixed `" not in section
+        assert section.count("0.64.0") == 1
+    assert "52 matches" in published and published.count("1.27.5") == 1
+    assert "2 matches" in proposed and "1.27.5" not in proposed
+    assert body.count("How to apply the fix") == 1
+    assert "patched Go toolchain" in body and "rescan the image" in body
+    assert "container-image-releases.md#responding-to-monitor-findings" in body
+
+
+def test_candidate_fix_keeps_distinct_severities_and_unfixed_matches():
+    available = FINDING | {"fix": {"state": "fixed", "versions": []}}
+    observed = candidate(outcome="vulnerable")
+    observed["assessment"]["findings"] = [FINDING, available, available | {"severity": "Critical"}]
+    state = desired(record=vulnerable_record(), observed=observed)
+    summary = tracker.body("graphviz", state).split("Candidate findings")[1]
+    assert summary.count("1 match") == 3
+    assert summary.count("fix available") == 2
+    assert "Critical" in summary and "not-fixed" in summary
+    assert "How to apply the fix" in summary
 
 
 @pytest.mark.parametrize("outcome", ["unavailable", "running"])
