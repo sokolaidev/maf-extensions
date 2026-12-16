@@ -361,21 +361,24 @@ def _counting(monkeypatch: pytest.MonkeyPatch, owner: Any, name: str, calls: Cou
 async def test_a_steady_pass_replays_once_per_entry_point(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Three entry points replay, each in one traversal; no accepted edit adds another."""
+    """The entry and the chain replay, each in one traversal; no accepted edit adds another.
+
+    The entry's reshapes are not walked again after its walk of every edit changed nothing.
+    """
     strategy, summarizer, messages, _ = await _applied()
     await strategy(messages)
     asked = len(summarizer.requests)
     calls: Counter[str] = Counter()
     composed = ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
-    _counting(monkeypatch, composed, "_replay_record_edits", calls)
+    _counting(monkeypatch, composed, "_walk_record_edits", calls)
     _counting(monkeypatch, composed, "_replay_record_candidates", calls)
 
     assert not await strategy(messages)
 
     assert len(summarizer.requests) == asked
-    assert calls["_replay_record_edits"] == 3
+    assert calls["_walk_record_edits"] == 2
     # The private preview finds nothing to commit, so no second traversal follows it.
-    assert calls["_replay_record_candidates"] == 3
+    assert calls["_replay_record_candidates"] == 2
 
 
 @pytest.mark.anyio

@@ -4870,13 +4870,19 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """
         # First, so an edit that merged or rewrote one of these records finds it.
         replayed = self._replay_written_records(messages)
-        replayed = (
-            self._replay_record_edits(messages) if _last_reasoning_index(messages) >= 0 else False
-        ) or replayed
-        replayed = self._keep_shedding(messages) or replayed
+        edited, settled = (
+            self._walk_record_edits(messages)
+            if _last_reasoning_index(messages) >= 0
+            else (False, False)
+        )
+        shed = self._keep_shedding(messages)
+        replayed = replayed or edited or shed
         # Before the record phase counts records, so a stand-in and the pair it replaced are
-        # never both counted.
-        replayed = self._reshape_records(messages, replay=True) or replayed
+        # never both counted. A walk of every edit that changed nothing, on a list nothing
+        # has changed since, has already found no reshape to put back.
+        replayed = (
+            self._reshape_records(messages, replay=True, walked=settled and not shed) or replayed
+        )
         return replayed, positional_shed_sources(messages), included_token_count(messages)
 
     def _apply_refetchable(
@@ -5827,17 +5833,27 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         twice, once on copies to learn the answer and again on the history, which doubled
         the cost of putting every edit back on a history handed without them.
         """
+        return self._walk_record_edits(messages, reshape_only=reshape_only)[0]
+
+    def _walk_record_edits(
+        self, messages: list[Message], *, reshape_only: bool = False
+    ) -> tuple[bool, bool]:
+        """:meth:`_replay_record_edits`, and whether the walk ended with nothing to put back.
+
+        The second is False for a walk that put something back, for one that was refused
+        part of the way and taken back, and for one made on copies first: none of them says
+        what a walk of fewer edits would do.
+        """
         key_cache = MessageKeyCache()
         if not self._record_order or not any(replacement_identity(message) for message in messages):
-            return bool(
-                self._replay_record_candidates(
-                    messages, reshape_only=reshape_only, key_cache=key_cache
-                )
+            walked = self._replay_record_candidates(
+                messages, reshape_only=reshape_only, key_cache=key_cache
             )
+            return bool(walked), walked is False
         undo = ReplayUndo.take(messages)
         state = self._replay_state()
         if undo is None or state is None:
-            return self._replay_record_edits_previewed(messages, reshape_only, key_cache)
+            return self._replay_record_edits_previewed(messages, reshape_only, key_cache), False
         try:
             committed = self._replay_record_candidates(
                 messages, reshape_only=reshape_only, required_outputs=set(), key_cache=key_cache
@@ -5849,7 +5865,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if not committed:
             undo.restore()
             state()
-        return bool(committed)
+        return bool(committed), committed is False
 
     def _replay_record_edits_previewed(
         self, messages: list[Message], reshape_only: bool, key_cache: MessageKeyCache
@@ -6668,7 +6684,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 break
         return changed
 
-    def _reshape_records(self, messages: list[Message], *, replay: bool = False) -> bool:
+    def _reshape_records(
+        self, messages: list[Message], *, replay: bool = False, walked: bool = False
+    ) -> bool:
         """Rewrite each model-made record as a written record holding the same payload, losslessly.
 
         A record the model made is paid twice, once in the recall call's arguments and again in
@@ -6696,11 +6714,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
 
         Keyword Args:
             replay: Reshape only records an earlier pass reshaped.
+            walked: A walk of every accepted edit has just left this list as it found it,
+                so the accepted reshapes are not walked again.
 
         Returns:
             True if any record was reshaped.
         """
-        changed = self._replay_record_edits(messages, reshape_only=True) if replay else False
+        changed = (
+            self._replay_record_edits(messages, reshape_only=True)
+            if replay and not walked
+            else False
+        )
         groups = reshapeable_record_groups(messages)
         digests = [_digest(payload) for payload in reshape_payloads(messages, groups)]
         chosen = [
