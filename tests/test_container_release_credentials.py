@@ -23,8 +23,19 @@ RELEASES = "repos/sokolaidev/maf-extensions/releases"
     [
         ("POST", RELEASES, True),
         ("PATCH", RELEASES + "/123", True),
-        ("GET", RELEASES, False),
-        ("GET", RELEASES + "/123", False),
+        ("GET", RELEASES, True),
+        ("GET", RELEASES + "?per_page=100&page=42", True),
+        ("GET", RELEASES + "/123", True),
+        ("GET", RELEASES + "/123/assets?per_page=100&page=1", True),
+        ("GET", RELEASES + "/assets/123", True),
+        ("GET", "repos/sokolaidev/maf-extensions/git/ref/tags/image-shell-v0.4.0", True),
+        ("GET", "repos/sokolaidev/maf-extensions/git/tags/" + "a" * 40, True),
+        ("GET", RELEASES + "/../issues", False),
+        ("GET", RELEASES + "?anything=1", False),
+        ("GET", "repos/other/repository/releases", False),
+        ("GET", "https://example.invalid/" + RELEASES, False),
+        ("GET", "repos/sokolaidev/maf-extensions/issues", False),
+        ("GET", "repos/sokolaidev/maf-extensions/actions/runs/123", False),
         ("POST", RELEASES + "/123/assets", False),
         ("POST", "https://uploads.github.com/" + RELEASES + "/123/assets?name=test", False),
         ("POST", "repos/other/repository/releases", False),
@@ -96,7 +107,7 @@ def test_failed_app_write_is_not_retried_with_another_identity(monkeypatch):
         ("reconcile-published-image.yml", set()),
     ],
 )
-def test_only_catalogue_writers_receive_repository_scoped_app_tokens(filename, writers):
+def test_only_catalogue_writers_receive_app_write_tokens(filename, writers):
     workflow = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())
     assert workflow["env"]["GH_TOKEN"] == "${{ github.token }}"
     for name, job in workflow["jobs"].items():
@@ -105,6 +116,10 @@ def test_only_catalogue_writers_receive_repository_scoped_app_tokens(filename, w
             if name == "publish-acas":
                 assert job["uses"] == "./.github/workflows/publish-acas-image.yml"
                 assert job["secrets"] == "inherit"
+            elif name == "reconcile-issue":
+                assert job["secrets"] == {
+                    "CONTAINER_RELEASE_APP_PRIVATE_KEY": "${{ secrets.CONTAINER_RELEASE_APP_PRIVATE_KEY }}"
+                }
             else:
                 assert "secrets" not in job
             continue
@@ -115,6 +130,28 @@ def test_only_catalogue_writers_receive_repository_scoped_app_tokens(filename, w
             if step.get("uses", "").startswith("actions/create-github-app-token@")
         ]
         consumers = [step for step in steps if "CONTAINER_RELEASE_TOKEN" in step.get("env", {})]
+        readers = [step for step in steps if "CONTAINER_RELEASE_READ_TOKEN" in step.get("env", {})]
+        if (filename, name) in {
+            ("container-image-release.yml", "policy"),
+            ("reconcile-published-image.yml", "reconcile"),
+        }:
+            assert not consumers and len(minted) == len(readers) == 1
+            assert minted[0]["id"] == "catalogue-token"
+            assert minted[0]["with"] == {
+                "client-id": "${{ vars.CONTAINER_RELEASE_APP_CLIENT_ID }}",
+                "private-key": "${{ secrets.CONTAINER_RELEASE_APP_PRIVATE_KEY }}",
+                "owner": "${{ github.repository_owner }}",
+                "repositories": "maf-extensions",
+                "permission-contents": "read",
+            }
+            assert steps.index(minted[0]) < steps.index(readers[0])
+            assert (
+                readers[0]["env"]["CONTAINER_RELEASE_READ_TOKEN"]
+                == "${{ steps.catalogue-token.outputs.token }}"
+            )
+            assert "GH_TOKEN" not in readers[0]["env"]
+            continue
+        assert not readers
         if name not in writers:
             assert not minted and not consumers
             continue
@@ -150,6 +187,11 @@ def test_release_policy_refuses_missing_app_configuration_before_prepare():
     )
     assert 'if [ "$RELEASE_APP_CONFIGURED" != true ]; then' in policy["run"]
     assert "exit 1" in policy["run"]
+    steps = workflow["jobs"]["policy"]["steps"]
+    mint = next(step for step in steps if step.get("id") == "catalogue-token")
+    assert steps.index(policy) < steps.index(mint)
+    assert 'test "$GITHUB_REF" = refs/heads/main' in policy["run"]
+    assert mint["if"] == "inputs.operation == 'release'"
     assert workflow["jobs"]["prepare"]["needs"] == "policy"
 
 
@@ -171,3 +213,38 @@ def test_recovery_keeps_protected_approval_and_catalogue_writer_lock():
     assert writer["permissions"] == {"contents": "write", "actions": "read"}
     assert "id-token" not in str(workflow) and "actions/attest@" not in str(workflow)
     assert "github.ref == 'refs/heads/main'" in workflow["jobs"]["inspect"]["if"]
+
+
+def test_reader_cannot_authorize_writes_or_escape_to_other_endpoints(monkeypatch):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GH_TOKEN", "job")
+    monkeypatch.delenv("CONTAINER_RELEASE_TOKEN", raising=False)
+    monkeypatch.setenv("CONTAINER_RELEASE_READ_TOKEN", "reader")
+    tokens = []
+
+    def run(command, **kwargs):
+        tokens.append(kwargs["env"]["GH_TOKEN"])
+        assert "CONTAINER_RELEASE_READ_TOKEN" not in kwargs["env"]
+        return subprocess.CompletedProcess(command, 0, stdout=b"HTTP/2.0 200 OK\n\n{}")
+
+    monkeypatch.setattr("container_release_history.subprocess.run", run)
+    client = GitHub()
+    client.request(RELEASES)
+    client.request("repos/sokolaidev/maf-extensions/issues/1", method="PATCH")
+    client.request("repos/sokolaidev/maf-extensions/actions/runs/123")
+    with pytest.raises(ValueError, match="App token"):
+        client.request(RELEASES, method="POST")
+    assert tokens == ["reader", "job", "job"]
+
+
+def test_completion_restores_named_artifact_from_current_run_without_rest_token():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/container-image-release.yml").read_text())
+    steps = workflow["jobs"]["complete"]["steps"]
+    restore = next(s for s in steps if s.get("uses", "").startswith("actions/download-artifact@"))
+    assert restore["with"] == {
+        "name": "${{ needs.reserve.outputs.completed == 'true' && 'selected-image' || 'qualified-image-evidence' }}",
+        "path": "${{ runner.temp }}/candidate",
+    }
+    assert steps.index(restore) < next(
+        i for i, s in enumerate(steps) if s.get("id") == "release-token"
+    )

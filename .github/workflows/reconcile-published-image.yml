@@ -2,6 +2,9 @@ name: Reconcile published image
 
 on:
   workflow_call:
+    secrets:
+      CONTAINER_RELEASE_APP_PRIVATE_KEY:
+        required: true
     inputs:
       published:
         required: true
@@ -29,7 +32,17 @@ jobs:
           ref: main
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Create read-only release catalogue token
+        id: catalogue-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.CONTAINER_RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CONTAINER_RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: maf-extensions
+          permission-contents: read
       - name: Reconcile the published image's security issue
         env:
+          CONTAINER_RELEASE_READ_TOKEN: ${{ steps.catalogue-token.outputs.token }}
           PUBLISHED: ${{ inputs.published }}
         run: uv run --locked python scripts/image_release_needed.py --published "$PUBLISHED"

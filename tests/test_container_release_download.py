@@ -19,6 +19,7 @@ pytestmark = pytest.mark.workflow
 def delays(monkeypatch):
     values = []
     monkeypatch.setattr("container_release_history.time.sleep", values.append)
+    monkeypatch.setattr("container_release_history.secrets.randbelow", lambda _: 0)
     return values
 
 
@@ -48,7 +49,8 @@ def test_transient_download_restarts_from_empty_file(
     def run(command, **kwargs):
         output = kwargs["stdout"]
         assert output.tell() == 0
-        assert Path(output.name).stat().st_size == 0
+        assert output.seek(0, 2) == 0
+        assert "--include" in command
         assert command[-4:] == [
             "-H",
             "Accept: application/octet-stream",
@@ -62,14 +64,17 @@ def test_transient_download_restarts_from_empty_file(
             if diagnostic is None:
                 raise subprocess.TimeoutExpired(command, 600, stderr=b"timed out")
             raise subprocess.CalledProcessError(1, command, stderr=diagnostic)
-        output.write(b"complete")
+        output.write(b"HTTP/2.0 200 OK\r\n\r\ncomplete")
 
     monkeypatch.setattr("container_release_history.subprocess.run", run)
     destination = tmp_path / "asset"
     GitHub().download_file(123, destination)
     assert destination.read_bytes() == b"complete"
     assert len(calls) == 2
-    assert delays == [1]
+    if diagnostic == b"gh: Too Many Requests (HTTP 429)":
+        assert delays == [60]
+    else:
+        assert delays == [1]
     assert "Release asset 123 download attempt 1/3" in capsys.readouterr().err
 
 
@@ -175,7 +180,7 @@ def test_launch_failure_cleans_destination_without_retry(monkeypatch, tmp_path, 
 @pytest.mark.parametrize("body", [b"wrong", b"cut"])
 def test_successful_transport_still_requires_evidence_hash(monkeypatch, tmp_path, delays, body):
     def run(command, **kwargs):
-        kwargs["stdout"].write(body)
+        kwargs["stdout"].write(b"HTTP/2.0 200 OK\n\n" + body)
 
     monkeypatch.setattr("container_release_history.subprocess.run", run)
     expected = sha256(b"valid")
@@ -183,3 +188,27 @@ def test_successful_transport_still_requires_evidence_hash(monkeypatch, tmp_path
     with pytest.raises(ValueError, match="Durable evidence differs"):
         Evidence().download(asset, tmp_path / "asset", expected)
     assert delays == []
+
+
+def test_streamed_asset_honors_rate_limit_and_preserves_binary(monkeypatch, tmp_path, delays):
+    monkeypatch.setenv("GH_TOKEN", "job")
+    monkeypatch.setenv("CONTAINER_RELEASE_TOKEN", "app")
+    monkeypatch.setattr("container_release_history.time.time", lambda: 1000)
+    payload = b"\xff\r\n\r\n" + b"\x00" * 100000
+
+    def run(command, **kwargs):
+        assert kwargs["env"]["GH_TOKEN"] == "app"
+        assert "CONTAINER_RELEASE_TOKEN" not in kwargs["env"]
+        output = kwargs["stdout"]
+        if not delays:
+            output.write(
+                b"HTTP/2.0 403 Forbidden\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 1110\r\n\r\n"
+            )
+            raise subprocess.CalledProcessError(1, command, stderr=b"gh: Forbidden (HTTP 403)")
+        output.write(b"HTTP/2.0 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n" + payload)
+
+    monkeypatch.setattr("container_release_history.subprocess.run", run)
+    destination = tmp_path / "asset"
+    GitHub().download_file(123, destination)
+    assert destination.read_bytes() == payload
+    assert delays == [111]

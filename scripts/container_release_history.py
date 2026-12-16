@@ -8,8 +8,10 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 from copy import deepcopy
@@ -33,6 +35,13 @@ TAG = "security-history-v2-"
 ASSET = "catalogue.json"
 MAX_BYTES = 32 * 1024 * 1024
 MAX_SEQUENCE = 999_999_999_999
+MAX_RETRY_WAIT = 300
+RELEASES = f"repos/{REPOSITORY}/releases"
+RELEASE_READ = re.compile(
+    rf"{RELEASES}(?:/[1-9][0-9]*(?:/assets)?|/assets/[1-9][0-9]*)?"
+    r"(?:\?per_page=100&page=[1-9][0-9]*)?"
+    rf"|repos/{REPOSITORY}/git/(?:ref/tags/[a-z][a-z0-9.-]{{0,127}}|tags/[0-9a-f]{{40}})"
+)
 
 
 def encode(value: Any) -> bytes:
@@ -56,8 +65,29 @@ def sequence(release: dict[str, Any]) -> int | None:
     return int(match[1])
 
 
+def api_environment(method: str, endpoint: str) -> dict[str, str]:
+    """Only fixed repository release endpoints may use the App installation."""
+    environment = os.environ.copy()
+    writer = environment.pop("CONTAINER_RELEASE_TOKEN", "")
+    reader = environment.pop("CONTAINER_RELEASE_READ_TOKEN", "")
+    if method == "GET" and RELEASE_READ.fullmatch(endpoint):
+        if reader or writer:
+            environment["GH_TOKEN"] = reader or writer
+    elif (method == "POST" and endpoint == RELEASES) or (
+        method == "PATCH" and re.fullmatch(rf"{RELEASES}/[1-9][0-9]*", endpoint)
+    ):
+        if not writer and environment.get("GITHUB_ACTIONS") == "true":
+            raise ValueError("Release metadata writes require the container release App token")
+        if writer:
+            environment["GH_TOKEN"] = writer
+    return environment
+
+
 class GitHub:
     """Use the fixed GitHub repository and CLI credential handling for release assets."""
+
+    def __init__(self) -> None:
+        self._release_pages: dict[tuple[str, str], tuple[str, bytes]] = {}
 
     def request(
         self,
@@ -98,20 +128,23 @@ class GitHub:
         if isinstance(payload, bytes):
             # gh cannot infer the length of a piped release asset.
             command.extend(["-H", f"Content-Length: {len(payload)}"])
-        environment = os.environ.copy()
-        release_token = environment.pop("CONTAINER_RELEASE_TOKEN", "")
-        release_write = (method == "POST" and endpoint == f"repos/{REPOSITORY}/releases") or (
-            method == "PATCH"
-            and re.fullmatch(rf"repos/{REPOSITORY}/releases/[1-9][0-9]*", endpoint) is not None
-        )
-        if release_write:
-            if not release_token and environment.get("GITHUB_ACTIONS") == "true":
-                raise ValueError("Release metadata writes require the container release App token")
-            if release_token:
-                environment["GH_TOKEN"] = release_token
+        environment = api_environment(method, endpoint)
+        page = None
+        cached = None
         if method == "GET":
             command.append("--include")
+            # Only a fresh 304 for the same credential can validate a previous page.
+            if (
+                not binary
+                and endpoint.startswith(RELEASES + "?per_page=100&page=")
+                and environment.get("GH_TOKEN")
+            ):
+                page = (endpoint, sha256(environment["GH_TOKEN"].encode()))
+                cached = self._release_pages.get(page)
+                if cached:
+                    command.extend(["-H", f"If-None-Match: {cached[0]}"])
         attempt = 0
+        budget = MAX_RETRY_WAIT
         while True:
             try:
                 result = subprocess.run(
@@ -124,14 +157,23 @@ class GitHub:
                 )
                 break
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                # gh reports a 304 as a nonzero exit.
+                if (
+                    cached
+                    and isinstance(error, subprocess.CalledProcessError)
+                    and error.returncode == 1
+                    and re.match(rb"HTTP/[\d.]+ 304\b", error.stdout or b"")
+                ):
+                    return cached[1]
                 if error.stderr:
                     error.add_note(error.stderr.decode("utf-8", errors="replace")[:4096])
-                if method != "GET" or attempt == 3 or not retryable_download(error):
+                if method != "GET" or attempt == 3:
                     raise
                 headers = re.split(rb"\r?\n\r?\n", error.stdout or b"", maxsplit=1)[0]
-                wait = retry_delay(headers, attempt)
-                if wait > 60:
+                wait = retry_wait(error, headers, attempt, budget)
+                if wait is None:
                     raise
+                budget -= wait
                 print(
                     f"Retrying GET {endpoint} in {wait:.1f}s (attempt {attempt + 2}/4)",
                     file=sys.stderr,
@@ -140,13 +182,21 @@ class GitHub:
                 time.sleep(wait)
                 attempt += 1
         body = result.stdout
+        headers = b""
         if method == "GET":
             parts = re.split(rb"\r?\n\r?\n", body, maxsplit=1)
             if len(parts) != 2 or not parts[0].startswith(b"HTTP/"):
                 raise ValueError("Missing GitHub response headers")
-            body = parts[1]
+            headers, body = parts
         if len(body) > MAX_BYTES:
             raise ValueError("GitHub response exceeds the history size limit")
+        if page:
+            if cached and re.match(rb"HTTP/[\d.]+ 304\b", headers):
+                return cached[1]
+            etag = re.search(rb'(?im)^etag:[ \t]*((?:W/)?"[a-f0-9]+")[ \t]*\r?$', headers)
+            self._release_pages.pop(page, None)
+            if etag:
+                self._release_pages[page] = (etag[1].decode("ascii"), body)
         return body
 
     def pages(self, endpoint: str) -> list[dict[str, Any]]:
@@ -177,42 +227,62 @@ class GitHub:
     def download_file(self, asset_id: int, destination: Path) -> None:
         """Stream assets with bounded read retries, leaving no partial file on failure."""
         positive_id(asset_id)
+        endpoint = f"{RELEASES}/assets/{asset_id}"
+        environment = api_environment("GET", endpoint)
+        budget = MAX_RETRY_WAIT
+        command = [
+            "gh",
+            "api",
+            "--hostname",
+            "github.com",
+            endpoint,
+            "--include",
+            "-H",
+            "Accept: application/octet-stream",
+            "-H",
+            "Cache-Control: no-cache",
+        ]
+        # Stage headers and bytes separately from the destination, including on partial reads.
         with destination.open("xb") as output:
             try:
-                for attempt in range(3):
-                    output.seek(0)
-                    output.truncate()
-                    try:
-                        subprocess.run(
-                            [
-                                "gh",
-                                "api",
-                                "--hostname",
-                                "github.com",
-                                f"repos/{REPOSITORY}/releases/assets/{asset_id}",
-                                "-H",
-                                "Accept: application/octet-stream",
-                                "-H",
-                                "Cache-Control: no-cache",
-                            ],
-                            stdout=output,
-                            stderr=subprocess.PIPE,
-                            check=True,
-                            timeout=600,
-                        )
-                        return
-                    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-                        detail = (
-                            (error.stderr or b"").decode("utf-8", errors="replace") or str(error)
-                        )[:4096]
-                        note = (
-                            f"Release asset {asset_id} download attempt {attempt + 1}/3: {detail}"
-                        )
-                        error.add_note(note)
-                        if attempt == 2 or not retryable_download(error):
-                            raise
-                        print(note, file=sys.stderr)
-                        time.sleep(attempt + 1)
+                with tempfile.TemporaryFile() as response:
+                    for attempt in range(3):
+                        response.seek(0)
+                        response.truncate()
+                        try:
+                            subprocess.run(
+                                command,
+                                stdout=response,
+                                stderr=subprocess.PIPE,
+                                check=True,
+                                timeout=600,
+                                env=environment,
+                            )
+                            break
+                        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                            detail = (
+                                (error.stderr or b"").decode("utf-8", errors="replace")
+                                or str(error)
+                            )[:4096]
+                            note = f"Release asset {asset_id} download attempt {attempt + 1}/3: {detail}"
+                            error.add_note(note)
+                            if attempt == 2:
+                                raise
+                            response.seek(0)
+                            headers = re.split(rb"\r?\n\r?\n", response.read(65536), maxsplit=1)[0]
+                            wait = retry_wait(error, headers, attempt, budget)
+                            if wait is None:
+                                raise
+                            budget -= wait
+                            print(f"{note}. Retrying in {wait:.1f}s", file=sys.stderr)
+                            time.sleep(wait)
+                    response.seek(0)
+                    prefix = response.read(65536)
+                    boundary = re.search(rb"\r?\n\r?\n", prefix)
+                    if not boundary or not prefix.startswith(b"HTTP/"):
+                        raise ValueError("Missing GitHub response headers")
+                    output.write(prefix[boundary.end() :])
+                    shutil.copyfileobj(response, output)
             except BaseException:
                 output.close()
                 destination.unlink()
@@ -305,30 +375,62 @@ class Snapshot:
         return [*self.document["ancestors"], self.reference]
 
 
-def retry_delay(headers: bytes, attempt: int) -> float:
-    """Honor the server's retry time and stagger concurrent clients."""
-    delay = 2**attempt + secrets.randbelow(1000) / 1000
-    header = re.search(rb"(?im)^retry-after:[ \t]*([^\r\n]+)", headers)
-    if header:
-        value = header[1].decode("ascii", errors="replace").strip()
-        if value.isdecimal():
-            return max(delay, float(value))
+def retry_wait(
+    error: subprocess.CalledProcessError | subprocess.TimeoutExpired,
+    headers: bytes,
+    attempt: int,
+    budget: float,
+) -> float | None:
+    """Bound the total sleep for one GET without retrying before GitHub permits it."""
+    detail = (error.stderr or b"").decode("utf-8", errors="replace").lower()
+    response = re.match(rb"HTTP/[\d.]+ (\d{3})\b", headers)
+    status = re.search(r"\bhttp (\d{3})\b", detail)
+    code = int(response[1]) if response else int(status[1]) if status else None
+    limited = code == 429 or (
+        code in (403, None)
+        and ("rate limit exceeded" in detail or "secondary rate limit" in detail)
+    )
+    exhausted = re.search(rb"(?im)^x-ratelimit-remaining:[ \t]*0[ \t]*\r?$", headers)
+    retry = re.search(rb"(?im)^retry-after:[ \t]*([^\r\n]+)", headers)
+    if code == 403 and (exhausted or retry):
+        limited = True
+    if not limited and not transient_error(error, code, detail):
+        return None
+
+    delay = float(2**attempt)
+    delay += secrets.randbelow(1000) / 1000
+    if retry:
+        value = retry[1].decode("ascii", errors="replace").strip()
         try:
-            return max(delay, parsedate_to_datetime(value).timestamp() - time.time())
-        except (ValueError, TypeError, OverflowError):
-            pass
+            after = (
+                float(value)
+                if value.isdecimal()
+                else parsedate_to_datetime(value).timestamp() - time.time()
+            )
+            delay = max(delay, after)
+        except (ValueError, TypeError, OverflowError, OSError):
+            return None
+    reset = re.search(rb"(?im)^x-ratelimit-reset:[ \t]*(\d+)[ \t]*\r?$", headers)
+    if limited and reset and (exhausted or b"x-ratelimit-remaining:" not in headers.lower()):
+        delay = max(delay, float(reset[1]) - time.time() + 1)
+    elif limited and not retry:
+        delay = max(delay, 60 * 2**attempt)
+    if delay > budget:
+        error.add_note(
+            f"GitHub requested a {delay:.1f}s wait, exceeding the remaining {budget:.1f}s GET retry budget"
+        )
+        return None
     return delay
 
 
-def retryable_download(error: subprocess.CalledProcessError | subprocess.TimeoutExpired) -> bool:
-    """Retry transport failures and temporary HTTP responses, never permanent refusals."""
+def transient_error(
+    error: subprocess.CalledProcessError | subprocess.TimeoutExpired, code: int | None, detail: str
+) -> bool:
+    """Transport diagnostics must not override a permanent HTTP refusal."""
+    if code is not None and code >= 300:
+        return code == 408 or 500 <= code < 600
     if isinstance(error, subprocess.TimeoutExpired):
         return True
-    detail = (error.stderr or b"").decode("utf-8", errors="replace").lower()
-    status = re.search(r"\bhttp (\d{3})\b", detail)
-    if status:
-        code = int(status[1])
-        return code in {408, 429} or 500 <= code < 600
     return error.returncode == 1 and any(
         message in detail
         for message in (
@@ -444,9 +546,12 @@ class History:
             records[number] = release
         return records, overlap
 
-    def snapshot(self, number: int, release: dict[str, Any]) -> Snapshot:
+    def snapshot(
+        self, number: int, release: dict[str, Any], *, assets: list[dict[str, Any]] | None = None
+    ) -> Snapshot:
         """Verify the original snapshot asset and the envelope before considering its state."""
-        assets = self.github.assets(positive_id(release.get("id")))
+        if assets is None:
+            assets = self.github.assets(positive_id(release.get("id")))
         asset = catalogue_asset(assets)
         if (
             asset.get("state") != "uploaded"
@@ -493,7 +598,11 @@ class History:
         return Snapshot(number, hashed, value, release["id"])
 
     def head(self) -> Snapshot | None:
-        """Retry publication or missing predecessors twice without forgetting verified evidence."""
+        """Return the head after two consistent listings."""
+        return self._head_with_records()[0]
+
+    def _head_with_records(self) -> tuple[Snapshot | None, dict[int, dict[str, Any]]]:
+        """Retain the final listing for draft reconciliation within this transaction."""
         observed: dict[int, dict[str, Any]] = {}
         expected: dict[int, str] = {}
         for delay in (1, 2):
@@ -506,12 +615,6 @@ class History:
         except HistoryListingIncomplete as error:
             error.add_note("Release listing still omits verified predecessors after 3 reads")
             raise
-
-    def _committed(
-        self, observed: dict[int, dict[str, Any]], expected: dict[int, str]
-    ) -> dict[int, dict[str, Any]]:
-        """Keep committed evidence seen during one head read, including its retries."""
-        return {n: r for n, r in self.records(observed, expected).items() if not r["draft"]}
 
     @staticmethod
     def _remember(
@@ -536,7 +639,7 @@ class History:
 
     def _head_once(
         self, observed: dict[int, dict[str, Any]], expected: dict[int, str]
-    ) -> Snapshot | None:
+    ) -> tuple[Snapshot | None, dict[int, dict[str, Any]]]:
         """Check retained ancestry and current bytes without downloading every old snapshot."""
         records = self.records(observed, expected)
         committed = {n: r for n, r in records.items() if not r["draft"]}
@@ -591,10 +694,10 @@ class History:
                     expected.update(lineage)
                     raise HistoryListingIncomplete(message)
                 raise ValueError(message)
-        checked = self._committed(observed, expected)
-        if checked.keys() != committed.keys():
+        checked = self.records(observed, expected)
+        if {n for n, release in checked.items() if not release["draft"]} != committed.keys():
             raise HistoryAdvanced("Security history advanced during retrieval")
-        return current
+        return current, checked
 
     def append(
         self,
@@ -610,7 +713,7 @@ class History:
         if not re.fullmatch(r"[0-9a-f]{40}", source):
             raise ValueError("Expected the full workflow source commit")
         timestamp(at)
-        before = self.head()
+        before, records = self._head_with_records()
         state = before.catalogue if before else empty_catalogue()
         # Transforms must not mutate the committed snapshot used for comparison.
         after = transform(decode(encode(state)))
@@ -620,7 +723,6 @@ class History:
         parent = before.reference if before else None
         if before and timestamp(at) < timestamp(before.document["createdAt"]):
             raise ValueError("History transaction predates its parent")
-        records = self.records()
         matching: list[Snapshot] = []
         for number, release in records.items():
             if not release["draft"]:
@@ -630,7 +732,7 @@ class History:
                 asset.get("name") == ASSET and asset.get("state") == "uploaded" for asset in assets
             ):
                 continue
-            draft = self.snapshot(number, release)
+            draft = self.snapshot(number, release, assets=assets)
             if draft.document["operationId"] == operation:
                 matching.append(draft)
         if len(matching) > 1:

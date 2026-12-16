@@ -1193,3 +1193,126 @@ def test_failed_github_request_retains_cli_diagnostic_without_retry(monkeypatch)
     assert caught.value is error
     assert error.__notes__ == ["gh: Length Required (HTTP 411)"]
     assert len(calls) == 1
+
+
+def test_append_reuses_draft_listing_but_checks_head_around_publish(monkeypatch):
+    client = FakeGitHub()
+    reads = []
+    releases = client.releases
+
+    def listing():
+        reads.append([r["draft"] for r in releases()])
+        return releases()
+
+    monkeypatch.setattr(client, "releases", listing)
+    append_reservation(History(client))
+    assert reads == [[], [], [True], [True], [False], [False]]
+
+
+@pytest.mark.parametrize(
+    "status, headers, diagnostic, wait",
+    [
+        (403, b"X-RateLimit-Remaining: 0\r\nx-ratelimit-reset: 1090", b"Forbidden", 91),
+        (403, b"retry-after: 75", b"secondary rate limit", 75),
+        (429, b"Retry-After: 80\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 1030", b"", 80),
+        (429, b"Retry-After: Thu, 01 Jan 1970 00:17:30 GMT", b"", 50),
+        (429, b"X-RateLimit-Remaining: 1\r\nX-RateLimit-Reset: 9999", b"", 60),
+        (403, b"", b"API rate limit exceeded for installation", 60),
+        (403, b"", b"You have exceeded a secondary rate limit", 60),
+        (403, b"X-RateLimit-Reset: 1110", b"API rate limit exceeded", 111),
+        (200, b"", b"unexpected EOF", 1),
+    ],
+)
+def test_rate_limited_get_observes_server_delay(monkeypatch, status, headers, diagnostic, wait):
+    sleeps = []
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if len(calls) == 1:
+            raise subprocess.CalledProcessError(
+                1,
+                command,
+                output=f"HTTP/2.0 {status}\r\n".encode() + headers + b"\r\n\r\n{}",
+                stderr=diagnostic,
+            )
+        return subprocess.CompletedProcess(command, 0, stdout=b"HTTP/2.0 200 OK\r\n\r\n[]")
+
+    monkeypatch.setattr("container_release_history.secrets.randbelow", lambda _: 0)
+    monkeypatch.setattr("container_release_history.time.time", lambda: 1000)
+    monkeypatch.setattr("container_release_history.time.sleep", sleeps.append)
+    monkeypatch.setattr("container_release_history.subprocess.run", run)
+    assert GitHub().releases() == []
+    assert sleeps == [wait]
+    assert len(calls) == 2 and calls[0] == calls[1]
+
+
+@pytest.mark.parametrize(
+    "method, headers, waits",
+    [
+        ("POST", b"Retry-After: 3", []),
+        ("PATCH", b"Retry-After: 1", []),
+        ("GET", b"X-RateLimit-Remaining: 7\r\nX-RateLimit-Reset: 1100", []),
+        ("GET", b"X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 5000", []),
+        ("GET", b"Retry-After: 170", [170]),
+        ("GET", b"Retry-After: 12", [12, 12, 12]),
+    ],
+)
+def test_rate_limit_wait_is_bounded_and_never_replays_writes(monkeypatch, method, headers, waits):
+    calls = []
+    sleeps = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        raise subprocess.CalledProcessError(
+            1,
+            command,
+            output=b"HTTP/2.0 403 Forbidden\r\n" + headers + b"\r\n\r\n{}",
+            stderr=b"gh: Forbidden (HTTP 403)",
+        )
+
+    monkeypatch.setattr("container_release_history.time.time", lambda: 1000)
+    monkeypatch.setattr("container_release_history.time.sleep", sleeps.append)
+    monkeypatch.setattr("container_release_history.subprocess.run", run)
+    with pytest.raises(subprocess.CalledProcessError) as caught:
+        GitHub().request("repos/sokolaidev/maf-extensions/issues/1", method=method)
+    assert len(calls) == len(waits) + 1
+    assert sleeps == waits
+    if b"5000" in headers or b"170" in headers:
+        assert "budget" in caught.value.__notes__[-1]
+
+
+def test_catalogue_revalidates_each_page_and_separates_credentials(monkeypatch):
+    client = GitHub()
+    seen = []
+    first = [{"id": n} for n in range(100)]
+    monkeypatch.setenv("GH_TOKEN", "job")
+    monkeypatch.delenv("CONTAINER_RELEASE_TOKEN", raising=False)
+    monkeypatch.delenv("CONTAINER_RELEASE_READ_TOKEN", raising=False)
+
+    def run(command, **kwargs):
+        page = int(command[4].split("page=")[-1])
+        token = kwargs["env"]["GH_TOKEN"]
+        conditional = [h for h in command if h.startswith("If-None-Match:")]
+        seen.append((page, token, conditional))
+        if page == 1 and conditional:
+            raise subprocess.CalledProcessError(
+                1, command, output=b"HTTP/2.0 304 Not Modified\r\n\r\n", stderr=b"gh: HTTP 304"
+            )
+        body = first if page == 1 else [{"id": 101 if conditional else 100}]
+        output = f'HTTP/2.0 200 OK\r\nETag: W/"abc{page}"\r\n\r\n'.encode() + encode(body)
+        return subprocess.CompletedProcess(command, 0, stdout=output)
+
+    monkeypatch.setattr("container_release_history.subprocess.run", run)
+    assert client.releases() == first + [{"id": 100}]
+    assert client.releases() == first + [{"id": 101}]
+    monkeypatch.setenv("CONTAINER_RELEASE_READ_TOKEN", "reader")
+    assert client.releases() == first + [{"id": 100}]
+    assert seen == [
+        (1, "job", []),
+        (2, "job", []),
+        (1, "job", ['If-None-Match: W/"abc1"']),
+        (2, "job", ['If-None-Match: W/"abc2"']),
+        (1, "reader", []),
+        (2, "reader", []),
+    ]

@@ -1210,6 +1210,14 @@ def test_completion_is_committed_only_after_durable_evidence_and_retry_keeps_ide
     monkeypatch, tmp_path, recovery_writer
 ):
     history = MemoryHistory()
+    head_reads = []
+    read_head = history.head
+
+    def counted_head():
+        head_reads.append(None)
+        return read_head()
+
+    monkeypatch.setattr(history, "head", counted_head)
     stored = {}
     events = []
 
@@ -1269,6 +1277,7 @@ def test_completion_is_committed_only_after_durable_evidence_and_retry_keeps_ide
     else:
         publisher.retain_and_complete(initial)
     completed = copy.deepcopy(history.catalogue)
+    assert len(head_reads) == 2  # Reservation and the snapshot returned by append.
     assert events == ["retained"]
     assert history.calls == ["789/1/complete" if recovery_writer else "123/1/complete"]
     assert completed["releases"]["bicep/0.1.0"]["delivery"] == "pending"
@@ -1277,6 +1286,7 @@ def test_completion_is_committed_only_after_durable_evidence_and_retry_keeps_ide
     monkeypatch.setattr(publisher, "now", lambda: DONE)
     publisher.retain_and_complete(retry)
     assert history.catalogue == completed
+    assert len(head_reads) == 3
     assert events == ["retained", "recovered"]
     assert read(retry / "retained/completion-predicate.json") == read(
         initial / "completion-predicate.json"

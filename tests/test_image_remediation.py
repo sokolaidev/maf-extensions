@@ -922,7 +922,7 @@ def test_acquisition_binds_release_catalogue_and_monitor(
     monkeypatch.setattr(acquisition, "History", lambda _: SimpleNamespace(head=head))
     if mutation.startswith("history-"):
         monkeypatch.setattr(acquisition, "History", History)
-        monkeypatch.setattr(History, "_head_once", lambda *_: head())
+        monkeypatch.setattr(History, "_head_once", lambda *_: (head(), {}))
     monkeypatch.setattr(acquisition.time, "sleep", sleeps.append)
     monkeypatch.setattr(acquisition, "PROVIDER_MANIFESTS", {"terraform-random": "unused"})
     monkeypatch.setattr(acquisition, "git", lambda *_: SOURCE)
