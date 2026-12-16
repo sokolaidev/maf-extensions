@@ -81,13 +81,13 @@ def test_no_reason_means_no_issue():
     assert optional_desired() is None
 
 
-def vulnerable_record(**updates):
+def vulnerable_record(*, findings=None, **updates):
     return (
         RECORD
         | {
             "latestAttempt": {
                 "outcome": "vulnerable",
-                "findings": [FINDING],
+                "findings": [FINDING] if findings is None else findings,
                 "evidenceRelease": "image-monitor-1-1",
             }
         }
@@ -310,8 +310,7 @@ def test_unfixed_published_vulnerability_opens_request_without_candidate():
 def test_release_summary_groups_matches_without_changing_evidence():
     module = FINDING | {"fix": {"state": "fixed", "versions": ["0.64.0"]}}
     stdlib = FINDING | {"fix": {"state": "fixed", "versions": ["1.27.5"]}}
-    record = vulnerable_record()
-    record["latestAttempt"]["findings"] = [module, stdlib] * 26
+    record = vulnerable_record(findings=[module, stdlib] * 26)
     observed = candidate(outcome="vulnerable")
     observed["assessment"]["findings"] = [module, module]
     state = desired(record=record, observed=observed)
