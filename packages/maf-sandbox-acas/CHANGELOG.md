@@ -4,6 +4,13 @@ All notable changes to `maf-sandbox-acas` are documented here. The format follow
 
 Releases up to and including `0.2.3` were published as **`maf-sandbox-aca`**, and the entries below name it as it was — their tags and compare links point at real history and are left as they were written. `maf-sandbox-aca` is not maintained past `0.2.3`; PyPI names cannot be reused, so the rename is a new distribution rather than a continuation of that one.
 
+## [0.34.0](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-acas-v0.33.0...maf-sandbox-acas-v0.34.0) (2026-12-15)
+
+
+### Features
+
+* support MAF 1.27 and Foundry 2.0 with per-call history and recall ([#2871](https://github.com/sokolaidev/maf-extensions/issues/2871)) ([23f6944](https://github.com/sokolaidev/maf-extensions/commit/23f69440aca67b2b3f9e10bbf5bb68234826b38f))
+
 ## [0.33.0](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-acas-v0.32.3...maf-sandbox-acas-v0.33.0) (2026-11-22)
 
 
