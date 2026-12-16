@@ -659,6 +659,25 @@ def resolved_state(state: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def finding_summary(findings: list[dict]) -> str:
+    """Group scanner matches for display while preserving distinct severity and fix states."""
+    groups: dict[tuple[str, str, str], list[dict]] = {}
+    for finding in findings:
+        key = finding["id"], finding["severity"], finding["fix"]["state"]
+        groups.setdefault(key, []).append(finding)
+
+    lines = []
+    for (identifier, severity, state), matches in sorted(groups.items()):
+        label = "fix available" if state == "fixed" else state
+        count = "1 match" if len(matches) == 1 else f"{len(matches)} matches"
+        line = f"- {as_code(identifier)} ({as_code(severity)}, {as_code(label)}) — {count}"
+        versions = sorted({v for match in matches for v in match["fix"].get("versions", [])})
+        if versions:
+            line += " · reported fixes " + ", ".join(as_code(v) for v in versions)
+        lines.append(line)
+    return "\n".join(lines)
+
+
 def body(profile: str, state: dict[str, Any]) -> str:
     """Keep machine-owned request state reviewable and bounded by GitHub's issue limit."""
     reasons = state["reasons"]
@@ -681,23 +700,27 @@ def body(profile: str, state: dict[str, Any]) -> str:
             + ", ".join(as_code(p) for p in source["paths"])
             + ". These differences alone do not require replacement."
         )
+    published = []
+    candidate = state.get("candidateFindings", [])
     if "vulnerabilities" in reasons:
         value = reasons["vulnerabilities"]
+        published = value["findings"]
         details.append(
-            "High/Critical findings (including unfixed): "
-            + ", ".join(
-                f"{as_code(f['id'])} ({as_code(f['severity'])}, {as_code(f['fix']['state'])})"
-                for f in value["findings"]
-            )
+            "High/Critical findings (including unfixed)\n\n" + finding_summary(published)
         )
         details.append(f"[Monitoring evidence]({value['evidence']}).")
-    if state.get("candidateFindings"):
+    if candidate:
+        details.append("Candidate findings\n\n" + finding_summary(candidate))
+    if any(f["fix"]["state"] == "fixed" for f in published + candidate):
         details.append(
-            "Candidate blockers: "
-            + ", ".join(
-                f"{as_code(f['id'])} ({as_code(f['severity'])}, {as_code(f['fix']['state'])})"
-                for f in state["candidateFindings"]
-            )
+            "**How to apply the fix**\n\n"
+            "The scanned image still contains the affected component. "
+            "Check `grype.json` in the linked evidence for each component's patch version. "
+            "Update the dependency or base image and rebuild binaries that embed it. "
+            "For Go standard library findings, rebuild with a patched Go toolchain. "
+            "Rebuild and rescan the image to verify the fix, then follow the "
+            f"[replacement release procedure](https://github.com/{REPOSITORY}/blob/main/"
+            "docs/security/container-image-releases.md#responding-to-monitor-findings)."
         )
     state_json = (
         json.dumps(state, sort_keys=True, ensure_ascii=True)
