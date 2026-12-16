@@ -2060,7 +2060,7 @@ requires-dist = [
 
 [[package]]
 name = "maf-sandbox-shell"
-version = "0.5.2"
+version = "0.6.0"
 source = { editable = "packages/maf-sandbox-shell" }
 dependencies = [
     { name = "agent-framework-core" },
