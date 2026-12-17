@@ -17,10 +17,10 @@ COPY DEJAVU-LICENSE NOTO-EMOJI-LICENSE /usr/share/licenses/maf-document-export/
 
 FROM assembled AS flattened
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-# Read the image snapshot rather than the build container's runtime device mounts.
+# Omit build-time devices and Ubuntu's unused Pebble supervisor from the runtime layer.
 RUN --mount=type=bind,from=assembled,target=/source \
     set -o pipefail && mkdir /rootfs \
-    && tar -C /source --exclude='./dev/*' -cf - . | tar -C /rootfs -xf -
+    && tar -C /source --exclude='./dev/*' --exclude='./usr/bin/pebble' -cf - . | tar -C /rootfs -xf -
 
 FROM scratch
 # ACAS supplies runtime devices and rejects device nodes embedded in image layers.
