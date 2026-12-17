@@ -37,7 +37,8 @@ def test_sweep_uses_last_access_and_snapshots_every_page_before_deleting(monkeyp
     ]
     api = Mock(side_effect=[json.dumps(caches), json.dumps([[{"number": 6}], [{"number": 8}]])])
     monkeypatch.setattr(subprocess, "check_output", api)
-    assert cleanup.select(NOW) == {2: ("idle", 100), 3: ("closed PR", 100)}
+    selected = cleanup.select(NOW)
+    assert selected == {2: ("idle", 100), 3: ("closed PR", 100)}
     assert all(c.args[0][2:4] == ["--paginate", "--slurp"] for c in api.call_args_list)
 
 
@@ -48,7 +49,8 @@ def test_close_only_removes_exact_merge_ref_and_respects_reopen(
     caches = [entry(1, "refs/pull/7/merge"), entry(2, "refs/pull/70/merge"), entry(3, hours=72)]
     api = Mock(side_effect=[[{"actions_caches": caches}], [[{"number": n} for n in open_numbers]]])
     monkeypatch.setattr(cleanup, "pages", api)
-    assert set(cleanup.select(NOW, pr=7)) == expected
+    selected = cleanup.select(NOW, pr=7)
+    assert set(selected) == expected
     assert "ref=refs/pull/7/merge" in api.call_args_list[0].args[0]
 
 
@@ -63,7 +65,8 @@ def test_benchmark_only_removes_completed_attempt_even_on_an_open_pr(monkeypatch
     caches = [entry(i, "refs/pull/7/merge", 72, key) for i, key in enumerate(keys, 1)]
     api = Mock(return_value=[{"actions_caches": caches}])
     monkeypatch.setattr(cleanup, "pages", api)
-    assert set(cleanup.select(NOW, benchmark=(123, 2))) == {1, 2}
+    selected = cleanup.select(NOW, benchmark=(123, 2))
+    assert set(selected) == {1, 2}
     api.assert_called_once_with(f"actions/caches?per_page=100&key={BENCHMARK}")
 
 
@@ -102,7 +105,8 @@ def test_delete_by_id_tolerates_eviction_and_surfaces_permission_failures(monkey
         ]
     )
     monkeypatch.setattr(subprocess, "run", api)
-    assert cleanup.delete(21)
+    deleted = cleanup.delete(21)
+    assert deleted
     assert api.call_args.args[0] == [
         "gh",
         "api",
@@ -110,7 +114,8 @@ def test_delete_by_id_tolerates_eviction_and_surfaces_permission_failures(monkey
         "DELETE",
         f"{cleanup.REPO}/actions/caches/21",
     ]
-    assert not cleanup.delete(22)
+    deleted = cleanup.delete(22)
+    assert not deleted
     with pytest.raises(RuntimeError, match="403"):
         cleanup.delete(23)
 
