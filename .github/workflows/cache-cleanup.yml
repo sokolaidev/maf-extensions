@@ -54,3 +54,28 @@ jobs:
             *) exit 1 ;;
           esac
           python3 -I scripts/cleanup_actions_caches.py "${args[@]}"
+
+  report-failure:
+    needs: cleanup
+    if: always() && needs.cleanup.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - name: Report cache cleanup failure
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 scripts/report_workflow_failure.py
+          --marker '<!-- actions-cache-cleanup-failure-tracker -->'
+          --title 'Actions cache cleanup failed'
+          --reproduce 'Inspect the failed scope and dispatch cache-cleanup.yml on main with deletion disabled to preview the daily sweep.'
+          --expected 'Cleanup removes closed PR caches, completed benchmark entries and caches idle for 48 hours within the requested scope.'
+          --context 'Check cache permissions and API limits before retrying. An interrupted sweep can leave entries behind.'
+          --packages maf-sandbox-terraform

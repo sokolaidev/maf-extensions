@@ -129,6 +129,9 @@ def test_privileged_workflow_uses_only_trusted_code_and_exact_event_selectors():
     assert checkout["uses"].startswith("actions/checkout@")
     assert checkout["with"]["ref"] == "refs/heads/main"
     assert checkout["with"]["persist-credentials"] is False
+    reporter = workflow["jobs"]["report-failure"]
+    assert reporter["steps"][0]["with"]["ref"] == "refs/heads/main"
+    assert "actions" not in reporter["permissions"]
     assert "${{" not in step["run"]
     assert '--benchmark "$RUN_ID" "$ATTEMPT" --apply' in step["run"]
     assert '--pr "$PR" --apply' in step["run"]

@@ -12,7 +12,7 @@ The [shared reporter](../scripts/report_workflow_failure.py) opens issues and ad
 
 [Clean up Actions caches](../.github/workflows/cache-cleanup.yml) removes caches scoped to a closed pull request's merge ref and deletes each provider benchmark's temporary caches after that attempt finishes. At 03:23 UTC every day it also catches caches left by closed PRs and removes entries last accessed at least 48 hours ago, including old entries on `main`. It keeps recently accessed release caches. The workflow never deletes artifacts or changes billing settings.
 
-To preview the daily sweep, run the workflow on `main` with **Apply** unchecked, or run `python scripts/cleanup_actions_caches.py --sweep` with an authenticated GitHub CLI. Check the count and size before selecting **Apply** for a manual cleanup. The daily sweep also covers entries created before this workflow was installed.
+To preview the daily sweep, run the workflow on `main` with **Apply** unchecked, or run `python scripts/cleanup_actions_caches.py --sweep` with an authenticated GitHub CLI. Check the count and size before selecting **Apply** for a manual cleanup. The daily sweep also covers entries created before this workflow was installed. Failures use the shared workflow failure tracker.
 
 Only the repository test shard and the Linux and Windows portable workflow tests save `setup-uv` caches on pushes to `main`. Other jobs can restore matching entries. A provider benchmark needs a writable Actions cache and both jobs in the same attempt. If GitHub reports a read-only cache, check the Actions budget and cache usage, then rerun the entire benchmark once writes are available.
 
