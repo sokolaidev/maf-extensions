@@ -133,6 +133,10 @@ jobs:
           pattern: remediation-provider-*
           merge-multiple: true
           path: ${{ runner.temp }}/provider-results
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.5'
+          cache: false
       - name: Assemble verified provider results
         id: prepare
         env:
@@ -144,6 +148,16 @@ jobs:
           name: remediation-inputs
           path: ${{ runner.temp }}/remediation/
           overwrite: true
+          if-no-files-found: warn
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: remediation-preparation-summary-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/remediation/plan.json
+            ${{ runner.temp }}/remediation/receipt.json
+            ${{ runner.temp }}/remediation/deferral.json
           if-no-files-found: warn
           retention-days: 30
 
@@ -263,6 +277,17 @@ jobs:
             ${{ runner.temp }}/remediation
             ${{ runner.temp }}/results
           if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: remediation-qualification-summary-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/remediation/plan.json
+            ${{ runner.temp }}/remediation/receipt.json
+            ${{ runner.temp }}/remediation/deferral.json
+            ${{ runner.temp }}/remediation/qualified.json
+          if-no-files-found: warn
           retention-days: 30
       - name: Mint the dedicated remediation identity
         id: app

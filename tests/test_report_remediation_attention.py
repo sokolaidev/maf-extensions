@@ -725,3 +725,64 @@ def test_large_plans_fit_in_an_issue_and_point_to_complete_artifacts(monkeypatch
     assert len(writes) == 1
     assert len(writes[0]["body"]) < 65000
     assert "Showing 40 of 100" in writes[0]["body"]
+
+
+def test_go_report_reads_only_small_snapshots_and_delivery():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/image-remediation.yml").read_text())
+    uploads = {
+        step["with"]["name"]
+        .replace("${{ github.run_id }}", "123")
+        .replace("${{ github.run_attempt }}", "2"): step["with"]["path"]
+        for job in workflow["jobs"].values()
+        for step in job["steps"]
+        if step.get("uses", "").startswith("actions/upload-artifact@")
+    }
+    selected = report.artifact_names("go", "123", "2", uploads)
+    assert selected == [
+        "remediation-plan",
+        "remediation-preparation-summary-123-2",
+        "remediation-qualification-summary-123-2",
+        "remediation-delivery-123-2",
+    ]
+    assert {"remediation-inputs", "remediation-qualification-123-2"} <= uploads.keys()
+    for name in selected[1:]:
+        assert all(Path(path).name in report.DOCUMENTS for path in uploads[name].splitlines())
+    for name in selected[1:3]:
+        assert all(
+            "/" + doc in uploads[name] for doc in ("plan.json", "receipt.json", "deferral.json")
+        )
+    assert "/qualified.json" in uploads[selected[2]]
+
+
+def test_go_notification_skips_oversized_build_archives(monkeypatch):
+    run = source_run(path=".github/workflows/image-remediation.yml")
+    names = [
+        "remediation-inputs",
+        "remediation-qualification-123-2",
+        "remediation-qualification-summary-123-2",
+    ]
+    artifacts = [
+        {
+            "id": index,
+            "name": name,
+            "created_at": run["run_started_at"],
+            "expired": False,
+            "size_in_bytes": 1000 if index == 3 else report.MAX_ARTIFACT + 1,
+        }
+        for index, name in enumerate(names, 1)
+    ]
+    monkeypatch.setattr(
+        report,
+        "gh",
+        lambda endpoint, *args: json.dumps(
+            [{"artifacts": artifacts}] if "/artifacts?" in endpoint else run
+        ),
+    )
+
+    def download(args, *, stdout, check):
+        assert args[-1].endswith("/3/zip")
+        stdout.write(archive(**{"qualified.json": {"status": "ready"}}))
+
+    monkeypatch.setattr(report.subprocess, "run", download)
+    _, values = report.collect("go", "example/repo", "123", "2")
+    assert values == {"qualified.json": {"status": "ready"}}

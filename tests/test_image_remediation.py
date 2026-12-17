@@ -66,6 +66,9 @@ def test_cli_hands_the_acquired_plan_through_workers_and_assembly(
         monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
     monkeypatch.setattr(remediation, "ROOT", checkout)
     monkeypatch.setattr(remediation, "acquire", lambda *_, failed_release_run: plan)
+    monkeypatch.setattr(
+        preparation, "resolve_engine", lambda _, config, __: config["source_build"]["modules"]
+    )
     monkeypatch.setattr(remediation, "current", lambda *_: None)
     monkeypatch.setattr(preparation, "rebuild", lambda item, path, tooling: built(item, path))
 
@@ -94,7 +97,10 @@ def test_cli_hands_the_acquired_plan_through_workers_and_assembly(
 
 
 @pytest.fixture
-def proposal(checkout, tmp_path):
+def proposal(checkout, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        preparation, "resolve_engine", lambda _, config, __: config["source_build"]["modules"]
+    )
     work = tmp_path / "work"
     evidence = retained(work / "evidence")
     plan = planner.plan(checkout, [evidence])
@@ -2151,7 +2157,8 @@ def test_workflows_retain_evidence_on_failed_or_deferred_admission(workflow_name
     delivery = next(
         step
         for step in steps
-        if step.get("uses", "").startswith("actions/upload-artifact") and step != retain
+        if step.get("uses", "").startswith("actions/upload-artifact")
+        and "remediation-delivery-" in step["with"]["name"]
     )
     assert delivery["if"] == "always() && steps.deliver.outcome != 'skipped'"
     if platform:
@@ -2218,3 +2225,106 @@ def test_delivery_cli_records_early_and_late_freshness_deferrals(
     assert read(work / "qualified.json") == report
     assert not client.pulls
     assert bool(client.writes) == (fail_at == 3)
+
+
+def test_engine_proposal_records_verified_companions_and_rejects_unplanned_pins(
+    checkout, tmp_path, monkeypatch
+):
+    recipe = read(checkout / planner.RECIPE)
+    recipe["engines"]["opentofu"]["source_build"]["modules"]["golang.org/x/mod"] = "v0.41.0"
+    write(checkout / planner.RECIPE, recipe)
+    report = retained(
+        tmp_path, [finding("/usr/local/bin/tofu", fixed="0.64.0")], profile="opentofu-random"
+    )
+    expected = planner.plan(checkout, [report])
+
+    def resolve(engine, config, path):
+        assert engine == "opentofu"
+        return config["source_build"]["modules"] | {"golang.org/x/mod": "v0.42.0"}
+
+    monkeypatch.setattr(preparation, "resolve_engine", resolve)
+    output = tmp_path / "proposal"
+    preparation.prepare(checkout, [report], expected, output)
+    payload = remediation.proposal_files(checkout, output)
+    modules = json.loads(payload[planner.RECIPE])["engines"]["opentofu"]["source_build"]["modules"]
+    assert modules[MODULE] == "v0.64.0" and modules["golang.org/x/mod"] == "v0.42.0"
+    metadata = read(output / "proposal.json")
+    metadata["companionUpdates"][0]["module"] = "example.invalid/unplanned"
+    write(output / "proposal.json", metadata)
+    with pytest.raises(ValueError, match="companion"):
+        remediation.proposal_files(checkout, output)
+
+
+def test_builder_edits_are_exact_and_engine_inventory_must_match(checkout, tmp_path):
+    builder = checkout / planner.ENGINE_BUILD
+    builder.write_text(
+        f"FROM golang:1.27.3-alpine@sha256:{'a' * 64} AS terraform-build\n"
+        f"FROM golang:1.27.4-alpine@sha256:{'b' * 64} AS opentofu-build\n"
+    )
+    match = finding(module="stdlib", installed="go1.27.3", fixed="1.27.5")
+    match["vulnerability"]["fix"]["versions"].append("1.26.12")
+    report = retained(tmp_path, [match])
+    expected = planner.plan(checkout, [report])
+    output = tmp_path / "proposal"
+    preparation.prepare(checkout, [report], expected, output)
+    payload = remediation.proposal_files(checkout, output)
+    lines = payload[planner.ENGINE_BUILD].decode().splitlines()
+    assert (
+        lines[0]
+        == f"FROM golang:1.27.5-alpine@sha256:{planner.GO_BUILDERS['1.27.5']} AS terraform-build"
+    )
+    assert lines[1] == builder.read_text().splitlines()[1]
+    docs, _ = planner.inputs(checkout)
+    sbom = {"artifacts": [match["artifact"]]}
+    with pytest.raises(ValueError, match="proposed compiler"):
+        remediation.verify_modules(docs, sbom, "terraform-random", expected)
+    match["artifact"]["version"] = "go1.27.5"
+    remediation.verify_modules(docs, sbom, "terraform-random", expected)
+    proposed = output / "files" / planner.ENGINE_BUILD
+    proposed.write_bytes(payload[planner.ENGINE_BUILD] + b"RUN false\n")
+    metadata = read(output / "proposal.json")
+    metadata["files"][planner.ENGINE_BUILD] = planner.digest(proposed)
+    write(output / "proposal.json", metadata)
+    with pytest.raises(ValueError, match="builder edits"):
+        remediation.proposal_files(checkout, output)
+
+
+def test_single_provider_compiler_finding_updates_every_lock_and_worker(
+    checkout, tmp_path, monkeypatch
+):
+    (checkout / planner.PROVIDER_BUILD).write_text(
+        f"FROM golang:1.27.2-alpine@sha256:{'a' * 64} AS provider-toolchain\n"
+    )
+    docs, _ = planner.inputs(checkout)
+    locks = set()
+    for name, doc in docs.items():
+        for index, provider in enumerate(doc.get("providers", [])):
+            if "source_build" in provider:
+                provider["source_build"]["go_version"] = "go1.27.2"
+                locks.add((name, index))
+        write(checkout / name, doc)
+    match = finding(
+        provider_path(fixture_provider(checkout)),
+        module="stdlib",
+        installed="go1.27.2",
+        fixed="1.27.5",
+    )
+    report = retained(tmp_path, [match])
+    expected = planner.plan(checkout, [report])
+    assert remediation.go_version(checkout, expected) == "1.27.5"
+    assert all(
+        p["source_build"]["go_version"] == "go1.27.5"
+        for p in preparation.provider_requests(checkout, expected).values()
+    )
+    assert preparation.proposed_inputs(checkout, expected)[1] == locks
+    assert planner.PROVIDER_BUILD in preparation.builder_files(checkout, expected)
+    assert remediation.targets(expected) == {(match["vulnerability"]["id"], "stdlib")}
+    monkeypatch.setattr(preparation, "rebuild", lambda item, path, tooling: built(item, path))
+    output = tmp_path / "proposal"
+    preparation.prepare(checkout, [report], expected, output)
+    payload = remediation.proposal_files(checkout, output)
+    assert payload.keys() == {planner.PROVIDER_BUILD, *(name for name, _ in locks)}
+    assert all(
+        json.loads(payload[name])["providers"][index]["source_build"]["go_version"] == "go1.27.5"
+        for name, index in locks
+    )

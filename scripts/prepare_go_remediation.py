@@ -16,7 +16,18 @@ from pathlib import Path
 from typing import Any
 
 from container_release import ROOT, read, write
-from plan_go_remediation import RECIPE, TOOLING, digest, inputs, plan, semver
+from plan_go_remediation import (
+    ENGINE_BUILD,
+    GO_BUILDERS,
+    PROVIDER_BUILD,
+    RECIPE,
+    TOOLING,
+    builder_stage,
+    digest,
+    inputs,
+    plan,
+    semver,
+)
 from terraform_dependencies import load_manifest, verify_built_provider
 from terraform_manifest import render
 
@@ -135,6 +146,74 @@ def rebuild(provider: dict[str, Any], work: Path, tooling: Path) -> tuple[bytes,
     return package.read_bytes(), record["moduleFiles"]
 
 
+def resolve_engine(engine: str, config: dict[str, Any], checkout: Path) -> dict[str, str]:
+    """Resolve existing override pins against the same upstream revision as the engine build."""
+    source = config["source_build"]
+    repository = {
+        "terraform": "https://github.com/hashicorp/terraform.git",
+        "opentofu": "https://github.com/opentofu/opentofu.git",
+    }[engine]
+    if source["repository"] != repository:
+        raise ValueError("Unexpected engine repository")
+    semver(config["version"])
+    subprocess.run(
+        [
+            "git",
+            "clone",
+            "-c",
+            "core.longpaths=true",
+            "--depth=1",
+            "--branch",
+            "v" + config["version"],
+            repository,
+            str(checkout),
+        ],
+        check=True,
+        timeout=300,
+    )
+    revision = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=checkout, text=True
+    ).strip()
+    if revision != source["revision"]:
+        raise ValueError("Engine source revision mismatch")
+    # New transitive requirements may need go.sum entries in the disposable checkout.
+    env = {**os.environ, "GOTOOLCHAIN": "local", "GOWORK": "off", "GOFLAGS": "-mod=mod"}
+    return resolve_modules(source["modules"], checkout, env)
+
+
+def builder_files(root: Path, expected: dict[str, Any]) -> dict[str, bytes]:
+    """Reconstruct only the reviewed FROM substitutions from the bound input bytes."""
+    files: dict[str, bytes] = {}
+    for update in expected["updates"]:
+        if update["module"] != "stdlib":
+            continue
+        path, stage = update["path"], update["owner"]
+        stages = {
+            ENGINE_BUILD: {"terraform-build", "opentofu-build"},
+            PROVIDER_BUILD: {"provider-toolchain"},
+        }
+        if stage not in stages.get(path, set()):
+            raise ValueError("Unplanned Go builder stage")
+        if path not in files:
+            raw = (root / path).read_bytes()
+            if hashlib.sha256(raw).hexdigest() != expected["inputs"][path]:
+                raise ValueError("Go builder snapshot changed")
+            files[path] = raw
+        raw = files[path]
+        match = builder_stage(raw, stage)
+        before, after = update["before"], update["after"]
+        if (
+            match[1].decode() != before
+            or after not in GO_BUILDERS
+            or semver(before)[:2] != semver(after)[:2]
+            or semver(before) >= semver(after)
+        ):
+            raise ValueError("Unapproved Go compiler change")
+        line = f"FROM golang:{after}-alpine@sha256:{GO_BUILDERS[after]} AS {stage}"
+        files[path] = raw[: match.start()] + line.encode() + raw[match.end() :]
+    return files
+
+
 def proposed_inputs(
     root: Path, expected: dict[str, Any]
 ) -> tuple[dict[str, Any], set[tuple[str, int]], set[str]]:
@@ -147,12 +226,32 @@ def proposed_inputs(
     changed = set()
     for update in expected["updates"]:
         path, owner = update["path"], update["owner"]
+        if update["module"] == "stdlib":
+            if path == PROVIDER_BUILD:
+                # The prepared recipe compiles every source-built provider with one compiler.
+                for name, document in proposed.items():
+                    for i, provider in enumerate(document.get("providers", [])):
+                        if "source_build" not in provider:
+                            continue
+                        spec = provider["source_build"]
+                        if spec["go_version"] != "go" + update["before"]:
+                            raise ValueError("Provider lock differs from the builder toolchain")
+                        spec["go_version"] = "go" + update["after"]
+                        changed_providers.add((name, i))
+                        changed.add(name)
+            continue
         if path == RECIPE:
             source = proposed[path]["engines"][owner]["source_build"]
         else:
             index = int(owner)
             source = proposed[path]["providers"][index]["source_build"]
             changed_providers.add((path, index))
+        previous = source["modules"].get(update["module"])
+        if previous != update["before"]:
+            raise ValueError("Module update does not start at the expected version")
+        after = semver(update["after"])
+        if previous is not None and (semver(previous)[0] != after[0] or semver(previous) >= after):
+            raise ValueError("Unsafe module update")
         source["modules"][update["module"]] = update["after"]
         changed.add(path)
     return proposed, changed_providers, changed
@@ -283,6 +382,22 @@ def prepare(
         built: dict[str, tuple[bytes, dict[str, str], dict[str, str]]] = {}
         provider_records = []
         companion_updates = []
+        for engine in sorted({u["owner"] for u in expected["updates"] if u["path"] == RECIPE}):
+            config = proposed[RECIPE]["engines"][engine]
+            modules = config["source_build"]["modules"]
+            resolved = resolve_engine(engine, config, staging / engine)
+            companion_updates.extend(
+                {
+                    "path": RECIPE,
+                    "owner": engine,
+                    "module": name,
+                    "before": modules[name],
+                    "after": version,
+                }
+                for name, version in sorted(resolved.items())
+                if modules[name] != version
+            )
+            config["source_build"]["modules"] = resolved
         for path, index in sorted(changed_providers):
             provider = proposed[path]["providers"][index]
             source = provider["source_build"]
@@ -317,6 +432,11 @@ def prepare(
             (payload / package).write_bytes(data)
             provider_records.append({"path": path, "index": index, "package": package})
         files = {}
+        for name, contents in builder_files(root, expected).items():
+            target = payload / "files" / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(contents)
+            files[name] = digest(target)
         for name in sorted(changed):
             target = payload / "files" / name
             target.parent.mkdir(parents=True, exist_ok=True)

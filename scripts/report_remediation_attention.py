@@ -61,10 +61,16 @@ def artifact_names(kind: str, run_id: str, attempt: str, available: Collection[s
         if preparation in available:
             return [preparation, f"chrome-update-delivery-{run_id}-{attempt}"]
         return [f"chrome-update-{run_id}-{attempt}", f"chrome-update-delivery-{run_id}-{attempt}"]
-    prefix = "platform-remediation" if kind == "platform" else "remediation"
+    if kind == "go":
+        return [
+            "remediation-plan",
+            f"remediation-preparation-summary-{run_id}-{attempt}",
+            f"remediation-qualification-summary-{run_id}-{attempt}",
+            f"remediation-delivery-{run_id}-{attempt}",
+        ]
+    prefix = "platform-remediation"
     return [
         f"{prefix}-plan",
-        *(["remediation-inputs"] if kind == "go" else []),
         f"{prefix}-qualification-{run_id}-{attempt}",
         f"{prefix}-delivery-{run_id}-{attempt}",
     ]
