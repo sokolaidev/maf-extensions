@@ -177,6 +177,18 @@ def test_the_last_account_of_a_cut_answer_is_not_counted() -> None:
     assert read_citations(messages, groups, answer, incomplete=True)[0] == (keys[0],)
 
 
+def test_bare_tool_names_neither_mark_nor_cover_parallel_calls() -> None:
+    messages = _pair_then(0)
+    half = _half(messages)
+    groups = half.unrecorded_groups(messages)
+    cites, text = read_citations(messages, groups, f"[call 1] {_TOOL}. [call 2] {_TOOL}.")
+
+    assert not cites
+    assert not half.groups_covered_by(messages, groups, text)
+    assert not half.groups_covered_by(messages, groups, f"{_TOOL}: scales.")
+    assert half.groups_covered_by(messages, groups, f"{_TOOL}: scales. {_TOOL}: bills.") == groups
+
+
 def test_a_marked_group_is_covered_whatever_else_calls_its_tool() -> None:
     messages = _searches(3)
     half = _half(messages)

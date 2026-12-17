@@ -222,7 +222,7 @@ class RecordGap(Enum):
 
     #: It quotes too few of the group's distinctive values.
     VALUES = "values"
-    #: The group has no distinctive value, no marked account, and its tools are named too seldom.
+    #: The group has no distinctive value, no marked account and too few accounts by tool.
     ACCOUNT = "account"
     #: There is nothing to check the record against, or the group is not a candidate.
     UNCHECKED = "unchecked"
@@ -746,22 +746,14 @@ def _record_text(message: Message, recall_results: dict[int, str] | None) -> str
     return "\n".join(parts)
 
 
-def _called_function_names(messages: Sequence[Message], group: dict[str, Any]) -> set[str]:
-    """Return the distinct function names called inside one group's span.
-
-    Args:
-        messages: The conversation the span indexes into.
-        group: One span from :func:`group_messages`.
-
-    Returns:
-        The names, empty when the span holds only results whose declaration sits elsewhere.
-    """
-    return {
-        content.name
+def _called_function_names(messages: Sequence[Message], group: dict[str, Any]) -> tuple[str, ...]:
+    """Keep one name per call, including parallel calls to the same tool."""
+    return tuple(
+        content.name.lower()
         for message in messages[group["start_index"] : group["end_index"] + 1]
         for content in message.contents
         if content.type == "function_call" and content.name
-    }
+    )
 
 
 def _group_result_text(messages: Sequence[Message], group: dict[str, Any]) -> str:
@@ -1012,7 +1004,18 @@ def _distinctive_tokens(text: str) -> set[str]:
     }
 
 
-type _RecordCandidate = tuple[dict[str, Any], set[str], frozenset[str]]
+type _RecordCandidate = tuple[dict[str, Any], tuple[str, ...], frozenset[str]]
+
+
+def _tool_accounts(body: str, tools: Collection[str]) -> Iterable[str]:
+    """Count a name only if content follows it before the next tool or the record's end."""
+    pending = None
+    for token in _tokens(body):
+        if token in tools:
+            pending = token
+        elif pending is not None and any(map(str.isalnum, token)):
+            yield pending
+            pending = None
 
 
 def tool_group_key(messages: list[Message], group: dict[str, Any]) -> str | None:
@@ -1708,12 +1711,18 @@ def record_bodies(messages: list[Message], groups: list[dict[str, Any]]) -> list
 def _record_body(
     messages: list[Message], group: dict[str, Any], recall_results: dict[int, str]
 ) -> str:
-    parts: list[str] = []
-    for message in messages[group["start_index"] : group["end_index"] + 1]:
-        text = _record_text(message, recall_results)
-        for part in text.split(RECORD_MARKER)[1:]:
-            parts.append(part.strip().removeprefix(RECORD_PREAMBLE).strip())
-    return "\n".join(part for part in parts if part)
+    return "\n".join(
+        body
+        for message in messages[group["start_index"] : group["end_index"] + 1]
+        for body in _record_parts(_record_text(message, recall_results))
+    )
+
+
+def _record_parts(text: str) -> Iterable[str]:
+    """Keep each recall result separate even when a provider batches several in one message."""
+    for part in text.split(RECORD_MARKER)[1:]:
+        if body := part.strip().removeprefix(RECORD_PREAMBLE).strip():
+            yield body
 
 
 def covered_tools(
@@ -3695,7 +3704,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         """Read standing records against only the candidates that precede their anchor.
 
         Returns:
-            The records' text, its tokens, the tools it names as often as the candidates call
+            The records' text, its tokens, the tools it accounts for as often as the candidates call
             them, and the start of each candidate a record carries as marked call by call
             (:data:`RECORD_CITES_KEY`). Only a record whose text is read is asked for its marks, so
             one a pass has excluded marks nothing. A key two tool groups of the list share marks
@@ -3709,9 +3718,11 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         ]
         record = "\n".join(text for _, _, text in standing)
         quoted = set(_tokens(record, fold_case=False))
-        mentions = Counter(_tokens(record))
         demand = Counter(name for _, names, _ in candidates for name in names)
-        named = {name for name, needed in demand.items() if mentions[name.lower()] >= needed}
+        accounts = Counter(
+            name for body in _record_parts(record) for name in _tool_accounts(body, demand)
+        )
+        named = {name for name, needed in demand.items() if accounts[name] >= needed}
         # Each key under the newest record that carries it: a mark is for a group in front
         # of its record, so a later call that reuses the key is not the one it was made for.
         cites: dict[str, int] = {}
@@ -3769,14 +3780,9 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         by ``get_status``, and prefix-sharing names like ``read_file`` and ``read_file_lines``
         are the normal case rather than a contrived one.
 
-        **A group with no distinctive values falls back to the tool-name test.** By this rule
-        nothing in such a group is unreconstructable, so the value check has no evidence either
-        way -- and the two available shortcuts are both wrong. Calling it covered would let a
-        record that mentions nothing delete a group of prose findings, which is the silent loss
-        this whole method exists to stop. Calling it uncovered would make every prose-only tool
-        permanently undroppable, which is not a conservative choice but a broken one. The name
-        rule is a weaker instrument, and a weaker instrument is the right answer where the
-        stronger one has nothing to read.
+        **For prose, count accounts.** A tool name needs at least one token containing a
+        letter or digit before the next candidate tool name or the end of that record.
+        This rules out empty accounts but cannot judge the accuracy of a paraphrase.
 
         **A group a record carries as marked needs no count.** A record the summarizer wrote
         starts each call's account with the number its request gave that call, and the groups
@@ -3789,7 +3795,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         **Repeated calls to the same tool cannot be told apart by name.** Six calls to
         ``lookup_eu`` produce six groups and one name, and a record grouped by tool mentions
         that name once, so the name alone cannot say which of the six it accounted for. The
-        count rule therefore demands as many mentions as there are groups and keeps all of them
+        count rule therefore demands as many accounts as there are calls and keeps all of them
         when it does not get them. The demand is counted over every candidate, including those
         the value rule will settle, so a value-covered group raises the bar for a name-checked
         sibling sharing its tool. That over-demands, and it over-demands in the keeping
@@ -4007,7 +4013,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         self,
         quoted: set[str],
         *,
-        names: set[str],
+        names: tuple[str, ...],
         values: frozenset[str],
         named: set[str],
         cited: bool = False,
@@ -4020,7 +4026,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         Keyword Args:
             names: The functions called inside the group.
             values: The distinctive tokens its results contained, case kept.
-            named: Function names the record mentions as often as they are called.
+            named: Tools with at least one account per call across the standing records.
             cited: Whether a record carries the group as marked call by call. Read only for
                 a group with no distinctive value, where the value check has nothing to read.
 
@@ -4041,7 +4047,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         self,
         quoted: set[str],
         *,
-        names: set[str],
+        names: tuple[str, ...],
         values: frozenset[str],
         named: set[str],
         cited: bool = False,
@@ -4052,7 +4058,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         """
         if values:
             return None if len(values & quoted) >= self._values_needed(values) else RecordGap.VALUES
-        if cited or (names and names.issubset(named)):
+        if cited or (names and named.issuperset(names)):
             return None
         # No names either means a span of results whose declaration sits outside it, so there
         # is nothing at all to check the record against. Kept, on the same principle as

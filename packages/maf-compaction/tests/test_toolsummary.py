@@ -646,27 +646,16 @@ async def test_an_older_record_still_covers_what_it_carried_when_the_newer_one_s
     ("record", "kept"),
     [
         pytest.param("lookup: both deployments were healthy.", 2, id="one-mention-for-two-groups"),
+        pytest.param("lookup, LOOKUP.", 2, id="names-only"),
+        pytest.param("lookup: healthy. lookup: ...", 2, id="one-empty-account"),
+        pytest.param("lookup lookup: both deployments were healthy.", 2, id="one-account"),
         pytest.param("lookup: healthy. lookup: healthy.", 0, id="one-mention-each"),
     ],
 )
 async def test_a_name_shared_by_two_valueless_groups_needs_a_mention_for_each(
     record: str, kept: int
 ) -> None:
-    """Two calls to one tool are two groups and one name, which the name alone cannot resolve.
-
-    A record grouped by tool -- which is what the tool's own guidance asks for -- names that
-    tool once however many times it was called, so a single mention cannot say whether both
-    calls were accounted for or only one. The count rule resolves the ambiguity by keeping
-    both, and only a record that mentions the name once per group buys the drop. It errs
-    towards keeping on purpose: the cost of that choice is tokens, and the cost of the other
-    choice was a fact that vanished with no trace of where it went.
-
-    The results here carry no digit anywhere, so they yield no distinctive values and the name
-    rule is what decides them. That is now the *only* way to reach this rule, and it is why the
-    ambiguity it works around is a smaller problem than it was: two calls to one tool return
-    two different sets of values, so wherever there are values at all they say which call was
-    accounted for and the name never has to.
-    """
+    """Without marks, one account cannot say which of two calls it covers."""
     strategy = _strategy(max_input_tokens=5_000)
     messages = _conversation(
         tool_turns=2,
@@ -681,6 +670,20 @@ async def test_a_name_shared_by_two_valueless_groups_needs_a_mention_for_each(
     assert strategy.groups_kept_uncovered == kept
     assert strategy.fallbacks_used == 0
     assert ("the deployment is healthy x" in rendered) is (kept == 2)
+
+
+async def test_recall_framing_and_other_tool_names_cannot_supply_an_account() -> None:
+    strategy = _strategy(max_input_tokens=5_000)
+    messages = _conversation(tool_turns=2, result_values=lambda _: "the deployment is healthy")
+    recall = make_recall_tool()
+    for index, body in enumerate(("lookup_0, lookup_1", "Unrelated prose.")):
+        record = _record_messages(body, call_id=f"rec{index}")
+        record[-1].contents[0].result = recall(body)
+        messages.extend(record)
+
+    assert await strategy(messages) is False
+    assert strategy.groups_kept_uncovered == 2
+    assert _rendered(messages).count("the deployment is healthy x") == 2
 
 
 async def test_values_settle_two_calls_to_one_tool_that_the_name_cannot() -> None:
