@@ -53,7 +53,7 @@ from ._preserve import (
 from ._request import RECALL_PROMPT_KEY
 from ._shed import durable_message_id
 from ._tool_rounds import SettledDecline
-from ._view_digest import content_digest, is_per_call
+from ._view_digest import content_digest, is_per_call, item_digest
 
 if TYPE_CHECKING:
     from ._earlier_layout import EarlierLayout
@@ -157,10 +157,9 @@ def _drop_own_token_count(message: Message) -> None:
     _drop_token_count(message)
 
 
-def _items_changed(handed: Sequence[Content], built: Sequence[Content]) -> bool:
-    return len(handed) != len(built) or any(
-        new is not old for new, old in zip(handed, built, strict=True)
-    )
+def _marked(items: Sequence[Content]) -> tuple[str | None, ...]:
+    """The marked items as they stand now, read whole: an item edited in place reads changed."""
+    return tuple(item_digest(item) for item in items if is_per_call(item))
 
 
 def _same_contents(handed: Sequence[Content], stored: Sequence[Content]) -> bool:
@@ -470,6 +469,8 @@ class CarriedView:
             self.links.append(handed.links[index])
             self.standing.append(self._member(handed.stood[index], by_contents))
             self.source_ids.append(handed.stood[index].message_id)
+        #: By position, the marked items each kept source held when the pass counted it.
+        self.marked = [None if m is None else _marked(m.contents) for m in self.standing]
         self._inserted = self._members.difference(id(m) for m in self.standing if m is not None)
         self.completed = [self._member_state(message) for message in self.view]
 
@@ -549,8 +550,8 @@ class CarriedView:
                     current.unportable = self.unportable or LayoutGap.KEPT_SOURCE_EDITED
                     _departed(current, CarryDecline.KEPT_SOURCE_EDITED, f"kept source {position}")
                     return None
-                elif _items_changed(member.contents, self.contents[position]):
-                    # Only its per-call items changed, and the count was taken with the old ones.
+                if self.marked[position] != _marked(member.contents):
+                    # The count was taken with the marked items the pass saw, not these.
                     _drop_own_token_count(member)
             current.adopt(adopted)
             return Resumed(restored=False, changed=False)
@@ -560,6 +561,7 @@ class CarriedView:
         tail_start = len(messages)
         paired: list[tuple[Message, Message, int]] = []
         refresh: set[int] = set()
+        recount: set[int] = set()
         adopted: dict[int, str | None] = {}
         unportable = self.unportable
         for index, message in enumerate(messages):
@@ -630,12 +632,17 @@ class CarriedView:
                         return None
                     # This call's per-call items are sent, and the last call's are not.
                     refresh.add(index)
+                if self.marked[position] != _marked(message.contents):
+                    refresh.add(index)
+                    recount.add(index)
                 paired.append((standing, message, index))
             position += 1
         if position < stored:
             _departed(current, CarryDecline.SHORT, f"{position} of {stored} handed")
             return None
-        resumed = apply_view(self.view, messages, current, paired, tail_start, refresh=refresh)
+        resumed = apply_view(
+            self.view, messages, current, paired, tail_start, refresh=refresh, recount=recount
+        )
         if resumed is None:
             _departed(current, CarryDecline.UNFIT)
             return None
@@ -664,6 +671,7 @@ def apply_view(
     *,
     omitted: Iterable[int] = (),
     refresh: Collection[int] = (),
+    recount: Collection[int] = (),
 ) -> Resumed | None:
     """Commit a matched prefix, respecting this call's attribution, token counts and tail IDs."""
     excluded = {index for kept, _, index in paired if kept.additional_properties.get(EXCLUDED_KEY)}
@@ -685,6 +693,9 @@ def apply_view(
         ):
             # A positional id is this list's own; the view's is the one its notes refer to.
             message.message_id = standing.message_id
+            if index in recount:
+                # It may share the kept copy's annotation, counted with other marked items.
+                _drop_own_token_count(message)
             replacements[id(standing)] = message
             continue
         if index in refresh:

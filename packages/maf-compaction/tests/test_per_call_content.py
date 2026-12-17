@@ -426,26 +426,83 @@ def test_a_marked_call_and_an_unmarked_recall_call_get_distinct_identities() -> 
     assert _identity_forms(message, 0).isdisjoint(_identity_forms(message, 1))
 
 
-@pytest.mark.parametrize("change", ["added", "removed", "none"])
-def test_a_kept_message_whose_marked_items_changed_is_counted_again(change: str) -> None:
+def _counted_kept(*contents: Content) -> Message:
+    message = Message("assistant", list(contents), message_id="kept")
+    message.additional_properties = {GROUP_ANNOTATION_KEY: {GROUP_TOKEN_COUNT_KEY: 40}}
+    return message
+
+
+def _count(message: Message) -> int | None:
+    return message.additional_properties[GROUP_ANNOTATION_KEY].get(GROUP_TOKEN_COUNT_KEY)
+
+
+@pytest.mark.parametrize("staged", [False, True])
+@pytest.mark.parametrize("change", ["added", "removed", "grown", "none"])
+def test_a_kept_message_whose_marked_items_changed_is_counted_again(
+    change: str, staged: bool
+) -> None:
     """The kept list's count was taken with the last call's marked items, not this call's."""
     reasoning = mark_per_call(Content.from_text_reasoning(text=_REASONING))
     text = Content.from_text("Reading it first.")
-    stored = Message(
-        "assistant", [reasoning, text] if change == "removed" else [text], message_id="kept"
-    )
-    shared = {GROUP_TOKEN_COUNT_KEY: 40}
-    stored.additional_properties = {GROUP_ANNOTATION_KEY: shared}
-    view = CarriedView(Handed.take([stored]), [stored])
+    stored = _counted_kept(*([text] if change == "added" else [reasoning, text]))
+    shared = stored.additional_properties[GROUP_ANNOTATION_KEY]
+    handed = Handed.take([stored])
+    if staged:
+        # As a package edit left it, which skips the form check.
+        handed.staged[0] = handed.digests[0] or ""
+    view = CarriedView(handed, [stored])
     if change == "added":
         stored.contents.insert(0, reasoning)
     elif change == "removed":
         del stored.contents[0]
+    elif change == "grown":
+        reasoning.text = _REASONING * 50
     messages = [stored]
 
     resumed = view.resume(messages, Handed.take(messages))
 
     assert resumed is not None
-    count = stored.additional_properties[GROUP_ANNOTATION_KEY].get(GROUP_TOKEN_COUNT_KEY)
-    assert count == (40 if change == "none" else None)
+    assert _count(stored) == (40 if change == "none" else None)
     assert shared == {GROUP_TOKEN_COUNT_KEY: 40}
+
+
+def test_a_marked_item_removed_then_restored_on_the_kept_list_is_counted_each_time() -> None:
+    """A continuing view records the items its own pass counted, not the first view's."""
+    reasoning = mark_per_call(Content.from_text_reasoning(text=_REASONING))
+    stored = _counted_kept(reasoning, Content.from_text("Reading it first."))
+    view = CarriedView(Handed.take([stored]), [stored])
+    messages = [stored]
+    counts: list[int | None] = []
+    for change in ("remove", "restore"):
+        if change == "remove":
+            del stored.contents[0]
+        else:
+            stored.contents.insert(0, reasoning)
+        assert view.resume(messages, Handed.take(messages)) is not None
+        counts.append(_count(stored))
+        # The pass counts it again, and leaves a view that continues this one.
+        stored.additional_properties[GROUP_ANNOTATION_KEY][GROUP_TOKEN_COUNT_KEY] = 30
+        view = CarriedView(Handed.take(messages), list(messages), continuing=view)
+
+    assert counts == [None, None]
+
+
+@pytest.mark.parametrize("change", ["removed", "none"])
+def test_a_copy_sharing_the_kept_annotation_is_counted_again_when_marked_items_changed(
+    change: str,
+) -> None:
+    """A shallow copy with the kept message's own annotation stands in for it unchanged."""
+    reasoning = mark_per_call(Content.from_text_reasoning(text=_REASONING))
+    text = Content.from_text("Reading it first.")
+    stored = _counted_kept(reasoning, text)
+    view = CarriedView(Handed.take([stored]), [stored])
+    loaded = copy.copy(stored)
+    loaded.contents = [text] if change == "removed" else [reasoning, text]
+    messages = [loaded]
+
+    resumed = view.resume(messages, Handed.take(messages))
+
+    assert resumed is not None and resumed.restored
+    assert messages[0] is loaded
+    assert _count(loaded) == (None if change == "removed" else 40)
+    assert _count(stored) == 40
