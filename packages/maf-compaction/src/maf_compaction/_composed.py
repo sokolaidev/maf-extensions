@@ -341,6 +341,7 @@ class ListEdit(StrEnum):
 
     PREPARE = "prepare"
     REPLAY = "replay"
+    REFETCHABLE = "refetchable"
     SUPERSEDED = "superseded"
     HOST = "host"
     RECORDS = "records"
@@ -4433,8 +4434,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """Why no carried pass of this strategy can reuse settled rounds, if it cannot."""
         if not self._stock_phases():
             return SettledDecline.OVERRIDDEN_PHASE
-        if self._refetch_notices:
-            return SettledDecline.REFETCHABLE
         if self.tool_results.rewrite_result_text is not None:
             return SettledDecline.RESULT_REWRITE
         if (
@@ -4791,6 +4790,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 refetched, entry_tokens = await off_loop(
                     self._apply_refetchable, messages, entry_tokens, trigger_tokens, ordinary
                 )
+            if refetched:
+                steady = None
         over_budget = (
             host_over_budget(messages, entry_tokens, self._budget, ordinary)
             if self._superseded is not None
@@ -4919,6 +4920,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 self._background.remember(messages, self._budget)
         made = {
             ListEdit.REPLAY: replayed,
+            ListEdit.REFETCHABLE: refetched,
             ListEdit.SUPERSEDED: superseded,
             ListEdit.HOST: host_changed,
             ListEdit.RECORDS: changed,
