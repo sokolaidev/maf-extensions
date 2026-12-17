@@ -237,3 +237,77 @@ async def test_consecutive_calls_on_fresh_copies_keep_the_carried_view_as_items_
         assert strategy.calls_resumed == resumed
         sent = _reasoning_sent(handed)
         assert _CALL_MESSAGE in sent and set(sent.values()) == {carried}
+
+
+def _kept(messages: list[Message], message_id: str) -> Message:
+    return next(m for m in messages if m.message_id == message_id)
+
+
+@pytest.mark.parametrize("first_with", [True, False])
+async def test_marked_items_changed_on_the_kept_messages_still_carry_and_save(
+    first_with: bool,
+) -> None:
+    """A host that adds or drops marked items on the very messages the pass left keeps the
+    view: a later call on fresh copies resumes it, and the turn's layout saves."""
+    strategy = _strategy(_Summarizer(), budget=_BUDGET, policy="shed")
+    handed = _handed(reasoning=first_with)
+    await _pass(strategy, handed, None)
+    kept = _kept(handed, _CALL_MESSAGE)
+    if first_with:
+        kept.contents = [c for c in kept.contents if not is_per_call(c)]
+    else:
+        marked = mark_per_call(Content.from_text_reasoning(text=_REASONING))
+        kept.contents = [marked, *kept.contents]
+    await _pass(strategy, handed, None)
+    assert strategy.carries_view
+
+    fresh = _handed(reasoning=first_with)
+    await _pass(strategy, fresh, None)
+
+    assert strategy.calls_resumed == 1
+    sent = _reasoning_sent(fresh)
+    assert _CALL_MESSAGE in sent and set(sent.values()) == {first_with}
+    assert strategy.take_saved_view()
+
+
+@pytest.mark.parametrize("first_with", [True, False])
+async def test_a_turn_that_changed_marked_items_on_the_kept_messages_saves_its_layout(
+    first_with: bool,
+) -> None:
+    strategy = _strategy(_Summarizer(), budget=_BUDGET, policy="shed")
+    handed = _handed(reasoning=first_with)
+    await _pass(strategy, handed, None)
+    kept = _kept(handed, _CALL_MESSAGE)
+    if first_with:
+        kept.contents = [c for c in kept.contents if not is_per_call(c)]
+    else:
+        marked = mark_per_call(Content.from_text_reasoning(text=_REASONING))
+        kept.contents = [marked, *kept.contents]
+
+    await _pass(strategy, handed, None)
+
+    assert strategy.carries_view
+    assert strategy.take_saved_view()
+
+
+async def test_a_shared_item_edited_beside_an_added_marked_item_does_not_raise() -> None:
+    strategy = _strategy(_Summarizer(), budget=_BUDGET, policy="shed")
+    handed = _handed(reasoning=False)
+    original = list(handed)
+    async with handed_form(handed):
+        await _pass(strategy, handed, None)
+    assert strategy.carries_view
+
+    fresh: list[Message] = []
+    for message in original:
+        again = copy.copy(message)
+        again.contents = list(message.contents)
+        if message.message_id == _CALL_MESSAGE:
+            again.contents[0].text = "Reading it twice."
+            again.contents.append(mark_per_call(Content.from_text_reasoning(text=_REASONING)))
+        fresh.append(again)
+    async with handed_form(fresh):
+        await _pass(strategy, fresh, None)
+
+    sent = _reasoning_sent(fresh)
+    assert sent.get(_CALL_MESSAGE) is True

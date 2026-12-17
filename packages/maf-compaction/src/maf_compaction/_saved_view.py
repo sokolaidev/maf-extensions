@@ -32,7 +32,7 @@ from ._carryover import (
     Resumed,
     _host_state,  # pyright: ignore[reportPrivateUsage]
     _links,  # pyright: ignore[reportPrivateUsage]
-    _same_contents,  # pyright: ignore[reportPrivateUsage]
+    _same_but_per_call,  # pyright: ignore[reportPrivateUsage]
     apply_view,
 )
 from ._handed_form import handed_contents_digest
@@ -206,7 +206,7 @@ def _layout_data(
             if member is None:
                 required = max(required, i + 1)
             else:
-                if not _same_contents(items, member.contents):
+                if not _same_but_per_call(items, member.contents):
                     return LayoutGap.MEMBER_CONTENTS
                 accepted.append(_host_state(member))
                 known_links.append(_links(member))

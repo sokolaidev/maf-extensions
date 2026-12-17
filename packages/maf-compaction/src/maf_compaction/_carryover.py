@@ -163,12 +163,13 @@ def _same_contents(handed: Sequence[Content], stored: Sequence[Content]) -> bool
     )
 
 
+def _unmarked(items: Sequence[Content]) -> list[Content]:
+    return [item for item in items if not is_per_call(item)]
+
+
 def _same_but_per_call(handed: Sequence[Content], stored: Sequence[Content]) -> bool:
     """Return whether the two differ in nothing but the items a host marked per call."""
-    return _same_contents(
-        [item for item in handed if not is_per_call(item)],
-        [item for item in stored if not is_per_call(item)],
-    )
+    return _same_contents(_unmarked(handed), _unmarked(stored))
 
 
 def _is_transient(message: Message) -> bool:
@@ -576,9 +577,13 @@ class CarriedView:
                         current, CarryDecline.STORED_SOURCE_CHANGED, f"stored source {position}"
                     )
                     return None
-                if current.forms is not None and any(
-                    new is not old
-                    for new, old in zip(message.contents, self.contents[position], strict=True)
+                handed_items = _unmarked(message.contents)
+                kept_items = _unmarked(self.contents[position])
+                if current.forms is not None and (
+                    len(handed_items) != len(kept_items)
+                    or any(
+                        new is not old for new, old in zip(handed_items, kept_items, strict=True)
+                    )
                 ):
                     _departed(
                         current, CarryDecline.REBUILT_SOURCE_CHANGED, f"rebuilt source {position}"
@@ -597,14 +602,16 @@ class CarriedView:
             if standing is not None:
                 if same_form and message.contents is not standing.contents:
                     refresh.add(index)
-                elif per_call and _same_but_per_call(message.contents, standing.contents):
+                elif not _same_contents(message.contents, standing.contents):
+                    if not _same_but_per_call(message.contents, standing.contents):
+                        _departed(
+                            current,
+                            CarryDecline.REWRITTEN,
+                            f"stored message {position} of {stored}",
+                        )
+                        return None
                     # This call's per-call items are sent, and the last call's are not.
                     refresh.add(index)
-                elif not _same_contents(message.contents, standing.contents):
-                    _departed(
-                        current, CarryDecline.REWRITTEN, f"stored message {position} of {stored}"
-                    )
-                    return None
                 paired.append((standing, message, index))
             position += 1
         if position < stored:
