@@ -263,6 +263,7 @@ def test_failure_opens_or_comments_on_its_own_tracker_across_all_pages(
             "daily-image-schedule.yml": {"maf-sandbox"},
             "codeql.yml": {"maf-sandbox-docker", "maf-sandbox-wslc"},
             "bicep-catalog.yml": {"maf-sandbox-bicep"},
+            "cache-cleanup.yml": {"maf-sandbox-terraform"},
             "docker-live.yml": {
                 "maf-sandbox-mcp",
                 "maf-sandbox",

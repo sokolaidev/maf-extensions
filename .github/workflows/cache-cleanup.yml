@@ -1,0 +1,81 @@
+name: Clean up Actions caches
+
+on:
+  pull_request_target:
+    types: [closed]
+  workflow_run:
+    workflows: [Provider package cache qualification]
+    types: [completed]
+  schedule:
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: Delete selected caches (leave unchecked to preview)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  cleanup:
+    if: github.repository == 'sokolaidev/maf-extensions' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: read
+    steps:
+      # Privileged events may originate from forks. Never load code or artifacts from the PR.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+          sparse-checkout: scripts/cleanup_actions_caches.py
+          sparse-checkout-cone-mode: false
+      - name: Apply the event's cache scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          APPLY: ${{ inputs.apply }}
+        shell: bash
+        run: |
+          case "$GITHUB_EVENT_NAME" in
+            pull_request_target) args=(--pr "$PR" --apply) ;;
+            workflow_run) args=(--benchmark "$RUN_ID" "$ATTEMPT" --apply) ;;
+            schedule) args=(--sweep --apply) ;;
+            workflow_dispatch)
+              args=(--sweep)
+              if [[ "$APPLY" == true ]]; then args+=(--apply); fi ;;
+            *) exit 1 ;;
+          esac
+          python3 -I scripts/cleanup_actions_caches.py "${args[@]}"
+
+  report-failure:
+    needs: cleanup
+    if: always() && needs.cleanup.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - name: Report cache cleanup failure
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 scripts/report_workflow_failure.py
+          --marker '<!-- actions-cache-cleanup-failure-tracker -->'
+          --title 'Actions cache cleanup failed'
+          --reproduce 'Inspect the failed scope and dispatch cache-cleanup.yml on main with deletion disabled to preview the daily sweep.'
+          --expected 'Cleanup removes closed PR caches, completed benchmark entries and caches idle for 48 hours within the requested scope.'
+          --context 'Check cache permissions and API limits before retrying. An interrupted sweep can leave entries behind.'
+          --packages maf-sandbox-terraform

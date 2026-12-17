@@ -39,6 +39,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
       - uses: ./.github/actions/setup-classic-docker
       - name: Build and qualify the antivirus runtime
         run: |
@@ -63,6 +65,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
       - name: Build and qualify the document runtime
         run: |
           uv sync --locked
@@ -91,6 +95,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
       - name: Prepare qualification runtimes
         run: |
           uv sync --locked
@@ -176,6 +182,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
 
       - name: Sync workspace
         run: uv sync --locked
@@ -352,6 +360,7 @@ jobs:
           fetch-depth: 0
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          save-cache: false
           version: '0.12.5'
           python-version: '3.13.15'
       - name: Pin the newest verified Bicep AVM release on this branch
@@ -405,6 +414,7 @@ jobs:
           fetch-depth: 0
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          save-cache: false
           version: '0.12.5'
           python-version: '3.13.15'
       - name: Pin the newest verified Bicep AVM release on this branch
@@ -503,6 +513,7 @@ jobs:
           fetch-depth: 0
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          save-cache: false
           version: '0.12.5'
           python-version: '3.13.15'
       - name: Pin the newest verified Bicep AVM release on this branch

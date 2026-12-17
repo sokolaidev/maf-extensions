@@ -34,6 +34,8 @@ jobs:
             sha256sum "$recipe" | awk '{print "digest=" $1}' >> "$GITHUB_OUTPUT"
           fi
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
         if: steps.discover.outputs.digest != ''
       - uses: ./.github/actions/setup-classic-docker
         if: steps.discover.outputs.digest != ''

@@ -40,6 +40,8 @@ jobs:
         # Pinned to the commit v5 resolves to, as everywhere else here: a moving tag is a
         # supply-chain hole, since whoever can move it can run code in this workflow.
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
 
       - name: Sync workspace
         run: uv sync --locked
