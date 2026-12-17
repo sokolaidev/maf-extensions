@@ -472,10 +472,15 @@ RECALL_VALUES_DESCRIPTION: Final[str] = (
 )
 
 
-def _message_slot(message: Message, position: int) -> int:
-    """The call's slot in a ``message:`` identity: its place among the unmarked items."""
+#: Names a marked call's slot apart from the unmarked calls' slots in a ``message:`` identity.
+_PER_CALL_SLOT_PREFIX: Final = "per-call-"
+
+
+def _message_slot(message: Message, position: int) -> str:
+    """The call's slot in a ``message:`` identity: its place among the unmarked items, or for a
+    marked call its raw position under a prefix of its own, so the two never collide."""
     slot = occurrence_slot(message.contents, message.contents[position])
-    return position if slot is None else slot
+    return f"{_PER_CALL_SLOT_PREFIX}{position}" if slot is None else str(slot)
 
 
 def _call_identity(message: Message, position: int) -> str:

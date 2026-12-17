@@ -410,3 +410,15 @@ def test_a_recall_calls_identity_ignores_a_marked_item_before_it() -> None:
 
     assert _call_identity(plain, 1) == _call_identity(carried, 2) == "message:m-1:1"
     assert _identity_forms(plain, 1) == _identity_forms(carried, 2)
+
+
+def test_a_marked_call_and_an_unmarked_recall_call_get_distinct_identities() -> None:
+    from maf_compaction._toolsummary import _call_identity, _identity_forms
+
+    marked = mark_per_call(Content.from_function_call("call-p", "lookup", arguments={}))
+    recall = Content.from_function_call("call-r", "recall", arguments={})
+    message = Message("assistant", [marked, recall], message_id="m-1")
+
+    assert _call_identity(message, 1) == "message:m-1:0"
+    assert _call_identity(message, 0) == "message:m-1:per-call-0"
+    assert _identity_forms(message, 0).isdisjoint(_identity_forms(message, 1))
