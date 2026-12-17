@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import weakref
+from contextlib import nullcontext
 from copy import deepcopy
 
 import pytest
@@ -381,7 +382,10 @@ async def test_inflight_answers_apply_after_chain_admission_deadline(monkeypatch
     assert strategy.user_turns.summary_limiter.stats.requests_finished == 3
 
 
-async def test_late_answers_are_judged_even_after_a_sibling_failed(monkeypatch):
+@pytest.mark.parametrize("with_judge", [False, True])
+async def test_late_answers_are_judged_even_after_a_sibling_failed(monkeypatch, with_judge):
+    from test_prompt_judging import Judge, controller
+
     now = 0.0
     monkeypatch.setattr(module, "monotonic", lambda: now)
 
@@ -398,14 +402,17 @@ async def test_late_answers_are_judged_even_after_a_sibling_failed(monkeypatch):
     strategy = configured(model)
     strategy.user_turns.retry_without_summary_options = False
     messages = _history(18)
+    judging = controller(Judge()) if with_judge else None
+    strategy.user_turns.prompt_judging = judging
     token = strategy._chain_deadline.set(1)
     try:
-        task = asyncio.create_task(strategy._merge_batches(messages, None, 0.001))
-        await asyncio.wait_for(model.full.wait(), 2)
-        now = 2.0
-        await model.finish_reversed()
-        with pytest.raises(_ChainTimeSpent):
-            await task
+        with judging.scope() if judging else nullcontext():
+            task = asyncio.create_task(strategy._merge_batches(messages, None, 0.001))
+            await asyncio.wait_for(model.full.wait(), 2)
+            now = 2.0
+            await model.finish_reversed()
+            with pytest.raises(_ChainTimeSpent):
+                await task
     finally:
         strategy._chain_deadline.reset(token)
     assert strategy.record_summary_failures == 1

@@ -706,7 +706,8 @@ async def test_merge_planning_cannot_authorize_an_older_transcript(monkeypatch):
     assert not judge.calls and not cast(Any, strategy.user_turns.client).requests
 
 
-async def test_parallel_sibling_refusal_finalizes_unapplied_generations():
+@pytest.mark.parametrize("expired", [False, True])
+async def test_parallel_sibling_refusal_finalizes_unapplied_generations(monkeypatch, expired):
     from test_parallel_record_merges import configured
     from test_record_budget import _history, _Summarizer
 
@@ -720,6 +721,9 @@ async def test_parallel_sibling_refusal_finalizes_unapplied_generations():
 
     judging = controller(judge)
     strategy.user_turns.prompt_judging = judging
+    if expired:
+        # Both allowed requests have passed admission when the wave reads its first result.
+        monkeypatch.setattr(strategy, "_chain_expired", lambda: len(model.requests) == 2)
     with judging.scope():
         assert not await strategy._merge_batches(history, None, 0.001)
     generated = [row for row in judging.observations if row.action == "generate"]

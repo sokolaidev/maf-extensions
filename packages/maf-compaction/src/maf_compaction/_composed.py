@@ -3371,6 +3371,18 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             states.append((edits[index], edit_state(edits[index], previous)))
         return journal_state(state for _, state in states)
 
+    def _merge_outcome_state(self) -> dict[str, Any]:
+        """Search decisions that can arrive after the last phase saved the session."""
+        state: dict[str, Any] = {
+            "refused_merges": _refusal_states(self._refused_merges),
+            "split_merges": _refusal_states(self._split_merges),
+        }
+        if self._timed_out_merges:
+            state["timed_out_merges"] = [
+                [*key, seconds] for key, seconds in sorted(self._timed_out_merges.items())
+            ]
+        return state
+
     def session_state(self) -> dict[str, Any]:
         """Return JSON-safe behavioral state for session persistence.
 
@@ -3390,10 +3402,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             ]
         if self._unwritten_groups:
             written[UNWRITTEN_GROUPS_STATE] = sorted(self._unwritten_groups)
-        if self._timed_out_merges:
-            written["timed_out_merges"] = [
-                [*key, seconds] for key, seconds in sorted(self._timed_out_merges.items())
-            ]
         if self._write_deadlines != _RecordWriteDeadlines():
             written["record_write_deadlines"] = asdict(self._write_deadlines)
         return {
@@ -3442,8 +3450,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             },
             "shed_ids": sorted(self._shed_ids),
             "shed_groups": sorted(self._shed_groups),
-            "refused_merges": _refusal_states(self._refused_merges),
-            "split_merges": _refusal_states(self._split_merges),
+            **self._merge_outcome_state(),
             "refused_rewrites": [
                 {
                     _REFUSAL_DIGEST: digest,
@@ -7449,6 +7456,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 if task is not None:
                     try:
                         answer = task.result()
+                    except PromptJudgmentRefused:
+                        return changed, "failed"
                     except SummaryRateLimited:
                         rate_limited = True
                         continue
@@ -7459,9 +7468,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         if self._background_requests and self._background_requests.closed:
                             stopped = _RunFinished()
                             continue
-                        # A prompt veto still stops the wave. At the admission deadline,
-                        # drain completed siblings before reporting the stop.
-                        if configured(self) is None and self._chain_expired():
+                        if self._chain_expired():
                             stopped = _ChainTimeSpent()
                             continue
                         return changed, "failed"
@@ -8145,6 +8152,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 answer = await self._ask_records(
                     messages, groups, prompt, transcript, operation, request
                 )
+            except PromptJudgmentRefused:
+                return "failed"
             except SummaryRateLimited:
                 return "rate_limited"
         if answer is None:
@@ -8573,7 +8582,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 parts.append(usable)
                 rows.extend(answer.prompt_rows)
                 incomplete |= answer.incomplete
-        except (_ChainTimeSpent, SummaryRateLimited):
+        except (_ChainTimeSpent, SummaryRateLimited, PromptJudgmentRefused):
             for row in rows:
                 row.outcome = "not_applied"
             include_prompt_observations(tuple(rows))
@@ -8699,7 +8708,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             raise
         except PromptJudgmentRefused:
             include_prompt_observations(tuple(rows))
-            return None
+            raise
         except asyncio.CancelledError:
             if merge:
                 self._merge_event("request_cancelled")

@@ -8,6 +8,8 @@ from copy import deepcopy
 
 import pytest
 from agent_framework import (
+    Agent,
+    AgentContext,
     AgentMiddleware,
     AgentSession,
     CharacterEstimatorTokenizer,
@@ -52,6 +54,7 @@ from maf_compaction import _composed as composed_module
 from maf_compaction._composed import _RecordAnswer, _RecordMergeWork, _transcript
 from maf_compaction._preserve import set_preserved
 from maf_compaction._record_replay import journal_edit_states
+from maf_compaction._session import _RecordMergeRunMiddleware
 from maf_compaction._toolsummary import (
     _distinctive_tokens,
     consolidatable_record_groups,
@@ -646,6 +649,78 @@ async def test_worker_refusal_survives_without_a_ready_answer(monkeypatch, lossy
         assert not await restored._merge_records(messages)
         assert len(model.requests) == 1
         assert ("foreground", "batch_skipped", {"reason": "previous_refusal"}) in events
+
+
+@pytest.mark.parametrize("outcome", ["refused", "timeout", "reset", "replaced"])
+async def test_run_failure_preserves_only_the_owning_sessions_merge_outcomes(outcome):
+    entered = asyncio.Event()
+
+    class Summarizer(_Summarizer):
+        async def get_response(self, messages, **kwargs):
+            if outcome == "timeout" and not entered.is_set():
+                entered.set()
+                await asyncio.Event().wait()
+            return await super().get_response(messages, **kwargs)
+
+    model = Summarizer(merge=lambda body: _VALUE.findall(body)[0])
+
+    def build():
+        stack = build_stack(model, budget=100_000, summary_timeout_seconds=0.01)
+        assert isinstance(
+            stack.strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+        )
+        stack.strategy.record_budget_share = 0.001
+        return stack
+
+    registry = SessionCompactionRegistry(build)
+    session = AgentSession()
+    messages = _history(2)
+    context = AgentContext(agent=Agent(client=Model()), messages=messages, session=session)
+    middleware = _RecordMergeRunMiddleware(registry, defer_stored_chain=False)
+
+    async def start():
+        with registry.activate(session) as stack:
+            await stack.strategy(messages)
+        work = registry._merge_work[session.session_id][1]
+        await work.start(tool_reply())
+        if outcome == "timeout":
+            await entered.wait()
+        else:
+            await running(work)
+
+    async def fail():
+        if outcome != "timeout":
+            await start()
+        if outcome == "reset":
+            del session.state[registry.state_key]
+        elif outcome == "replaced":
+            session.state[registry.state_key]["strategy"]["shed_ids"] = ["replacement"]
+        raise ValueError("run failed")
+
+    async with asyncio.timeout(10):
+        if outcome == "timeout":
+            await middleware.process(context, start)
+            await running(registry._retained[session.session_id])
+        with pytest.raises(ValueError, match="run failed"):
+            await middleware.process(context, fail)
+
+    if outcome == "reset":
+        assert registry.state_key not in session.state
+        return
+    with registry.activate(session) as stack:
+        strategy = stack.strategy
+        assert isinstance(strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy)
+        if outcome == "replaced":
+            assert strategy._shed_ids == {"replacement"}
+            assert not strategy._refused_merges
+            return
+        if outcome == "refused":
+            assert len(strategy._refused_merges) == len(strategy._split_merges) == 1
+        else:
+            assert len(strategy._timed_out_merges) == 1
+        before = len(model.requests)
+        assert not await strategy._merge_records(messages)
+        assert len(model.requests) == before
 
 
 async def test_retained_deadline_waiting_for_capacity_does_not_suppress_a_merge():
