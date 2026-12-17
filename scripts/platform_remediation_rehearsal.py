@@ -47,6 +47,7 @@ class RehearsalGitHub(publication.BotGitHub):
     title = publication.REHEARSAL_TITLE
 
     def __init__(self, run_id: int, paths: set[str] | None = None) -> None:
+        super().__init__()
         self.paths = paths
         prefix = publication.REHEARSAL_BRANCH
         if paths is not None:

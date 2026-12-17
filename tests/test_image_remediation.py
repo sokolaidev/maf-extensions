@@ -1058,6 +1058,7 @@ def app_key():
 
 class FakeGitHub(publication.GitHub):
     def __init__(self):
+        super().__init__()
         self.head = None
         self.pulls = []
         self.blobs = {}

@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from chrome_update import ChromeGitHub  # noqa: E402
 from container_release import (  # noqa: E402
     abandon,
     complete,
@@ -34,6 +35,8 @@ from container_release_history import (  # noqa: E402
     encode,
     sha256,
 )
+from platform_remediation import PlatformGitHub  # noqa: E402
+from platform_remediation_rehearsal import RehearsalGitHub  # noqa: E402
 
 AT = "2026-01-01T00:00:00Z"
 LATER = "2026-01-02T00:00:00Z"
@@ -1282,8 +1285,17 @@ def test_rate_limit_wait_is_bounded_and_never_replays_writes(monkeypatch, method
         assert "budget" in caught.value.__notes__[-1]
 
 
-def test_catalogue_revalidates_each_page_and_separates_credentials(monkeypatch):
-    client = GitHub()
+@pytest.mark.parametrize(
+    "make_client",
+    [
+        GitHub,
+        pytest.param(lambda: PlatformGitHub(set()), id="platform"),
+        pytest.param(lambda: RehearsalGitHub(123), id="rehearsal"),
+        ChromeGitHub,
+    ],
+)
+def test_catalogue_revalidates_each_page_and_separates_credentials(monkeypatch, make_client):
+    client = make_client()
     seen = []
     first = [{"id": n} for n in range(100)]
     monkeypatch.setenv("GH_TOKEN", "job")
