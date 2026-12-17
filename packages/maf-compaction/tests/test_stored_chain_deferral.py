@@ -32,6 +32,7 @@ from maf_compaction import (
 )
 from maf_compaction._composed import (
     _BackgroundRequests,
+    _before,
     _RecordMergeWork,
     _RetainedRequestExpired,
     _RunFinished,
@@ -400,3 +401,16 @@ async def test_the_registry_names_what_the_turn_was_handed(
         await registry._compact_stored(_history(4))
 
     assert seen == [expected]
+
+
+def test_the_cut_finds_the_runs_first_message_in_a_copy_a_replay_put_in_its_place():
+    """A replay commits shallow copies; a positional id like ``msg_7`` names nothing durable."""
+    messages = _two_turns()
+    for index, message in enumerate(messages):
+        message.message_id = f"msg_{index}"
+    until = messages[_HANDED]
+    replayed = [copy.copy(message) for message in messages]
+
+    assert _before(replayed, until) == replayed[:_HANDED]
+    assert _before(messages, until) == messages[:_HANDED]
+    assert _before(replayed, Message("assistant", ["Elsewhere."], message_id="msg_7")) == replayed

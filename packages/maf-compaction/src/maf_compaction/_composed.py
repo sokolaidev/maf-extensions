@@ -1130,9 +1130,13 @@ def _source_at(messages: list[Message], sources: int | None) -> Message | None:
 
 
 def _before(messages: list[Message], message: Message) -> list[Message]:
-    """``messages`` up to ``message``, found as itself or by its id; all of them otherwise."""
+    """``messages`` up to ``message``; all of them where it is not found.
+
+    Found as itself, as a copy a replay put in its place, which shares its contents list, or
+    by its id where that is durable.
+    """
     for index, candidate in enumerate(messages):
-        if candidate is message:
+        if candidate is message or candidate.contents is message.contents:
             return messages[:index]
     if durable_message_id(message.message_id):
         for index, candidate in enumerate(messages):
