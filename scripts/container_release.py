@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -554,10 +555,23 @@ def unexpected_end(entry: dict[str, Any]) -> datetime | None:
     return timestamp(proof["checkedAt"])
 
 
+@cache
+def monitoring_exceptions() -> frozenset[str]:
+    """Only exact registry digests with a reviewed reason extend monitoring."""
+    entries = read(ROOT / "docs/security/monitoring-exceptions.json")
+    if not isinstance(entries, dict) or any(
+        not isinstance(reason, str) or not reason.strip() for reason in entries.values()
+    ):
+        raise ValueError("Monitoring exceptions must map SHA-256 digests to nonempty reasons")
+    return frozenset(require_digest(value) for value in entries)
+
+
 def monitoring_end(record: dict[str, Any]) -> datetime | None:
-    """Apply the 90-day window only to superseded completed releases."""
+    """Only superseded completed releases outside the exception list age out."""
     if record["state"] == "completed" and record.get("supersededAt"):
-        return timestamp(record["supersededAt"]) + timedelta(days=90)
+        if record["registryDigest"] in monitoring_exceptions():
+            return None
+        return timestamp(record["supersededAt"]) + timedelta(days=7)
     if record["state"] == "abandoned" and record.get("publicExposure") == "absent":
         proof = record.get("absenceProof", {})
         if (

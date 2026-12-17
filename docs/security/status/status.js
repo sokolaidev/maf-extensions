@@ -102,8 +102,12 @@ function unexpectedRecord(entry) {
   return {...entry, registryDigest: entry.digest, state: "unexpected", delivery: "not-approved"};
 }
 
+let exceptions = new Set();
+
 function monitoringEnd(record) {
-  if (record.state === "completed" && record.supersededAt) return date(record.supersededAt) + 90 * 24 * HOUR;
+  if (record.state === "completed" && record.supersededAt) {
+    return exceptions.has(record.registryDigest) ? null : date(record.supersededAt) + 7 * 24 * HOUR;
+  }
   const proof = record.absenceProof;
   if (record.state === "unexpected" && proof?.digest === record.registryDigest && proof.digestMissing === true && date(proof.checkedAt) >= date(record.discoveredAt)) return date(proof.checkedAt);
   if (record.state === "abandoned" && record.publicExposure === "absent" && proof?.digest === record.registryDigest && proof.digestMissing === true && proof.versionTagMissing === true && date(proof.checkedAt) >= date(record.abandonedAt)) {
@@ -194,7 +198,8 @@ function render(value, monitor, at) {
     const database = a?.database || r.lastKnownVulnerable?.database;
     const databaseText = database ? `Source: ${database.from}; built: ${database.built}; schema: ${database.schemaVersion}; checksum: ${database.checksum || "Unavailable"}${a?.database ? "" : " (last known vulnerable assessment)"}` : "Unavailable";
     const endTime = monitoringEnd(r);
-    const end = endTime === null ? "Not scheduled" : new Date(endTime).toISOString();
+    const end = endTime !== null ? new Date(endTime).toISOString() :
+      r.state === "completed" && r.supersededAt ? "Digest exception" : "Not scheduled";
     const workflow = monitor ? `Workflow ${monitor.id}, attempt ${monitor.run_attempt}: ${monitor.status} / ${monitor.conclusion || "pending"}${monitor.stateDeliveryVerified === true ? "; assessment delivery verified" : ""}` : "Workflow unavailable";
     const findings = (r.lastKnownVulnerable?.findings || []).map(f => `${f.id} (${f.severity}); fix: ${f.fix?.state || "unknown"}; versions: ${(f.fix?.versions || []).join(", ") || "not reported"}`).join("; ") || "None recorded";
     const publication = r.unexpectedDigests && Object.keys(r.unexpectedDigests).length ? " / failed: unexpected public bytes" : "";
@@ -215,7 +220,7 @@ function render(value, monitor, at) {
   document.getElementById("summary").textContent = (current.length === 0 ? "No current completed releases." : current.every(s => s === "clean") ? "Current releases have completed delivery and fresh scans with no applicable High/Critical findings at the time checked." : "Current release health needs attention. Review delivery and monitoring status below.") + (publications ? ` ${publications} incomplete, abandoned or unexpected publications also need attention.` : "");
   const historical = Object.values(groups.historical);
   const warnings = historical.filter(s => s !== "clean").length;
-  document.getElementById("historical-summary").textContent = `Historical releases: ${historical.length} within the 90-day monitoring window; ${warnings} with warnings. Their findings and replacement releases remain listed below.`;
+  document.getElementById("historical-summary").textContent = `Historical releases: ${historical.length} monitored (7-day window and digest exceptions); ${warnings} with warnings. Their findings and replacement releases remain listed below.`;
   document.getElementById("monitoring-summary").textContent = groups.monitoringProblems.length ? `Monitoring or delivery needs attention for ${groups.monitoringProblems.length} images. Historical warnings do not excuse missing evidence.` : "Monitoring and delivery evidence is available for all active images.";
 }
 
@@ -230,6 +235,9 @@ async function refresh() {
   document.getElementById("monitoring-summary").textContent = "";
   try {
     const started = Date.now();
+    const extended = await (await get("./monitoring-exceptions.json")).json();
+    assert(Array.isArray(extended) && extended.every(digest), "Invalid monitoring exceptions");
+    exceptions = new Set(extended);
     const first = await history();
     const raw = await (await get("./catalogue.json")).text();
     const value = await verifySnapshot(raw, first);

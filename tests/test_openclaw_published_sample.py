@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+IMAGE = "ghcr.io/sokolaidev/maf-extensions/bicep-avm@sha256:" + "f" * 64
 SPEC = importlib.util.spec_from_file_location(
     "openclaw_published_sample", ROOT / "samples/24_openclaw_bicep/agent.py"
 )
@@ -80,13 +81,13 @@ def test_launch_passes_the_verified_wheel_and_restores_process_arguments(tmp_pat
         assert args[args.index("--output") + 1] == str(output)
         assert args[args.index("--mode") + 1] == "model"
         assert args[args.index("--reasoning-effort") + 1] == "none"
-        assert args[args.index("--image") + 1] == sample.IMAGE
+        assert args[args.index("--image") + 1] == IMAGE
         assert sys.path[0] == str(sample.HARNESS.parent)
         raise SystemExit("failure")
 
     monkeypatch.setattr(sample.runpy, "run_path", run)
     with pytest.raises(SystemExit, match="failure"):
-        sample.launch(wheel, output, "model")
+        sample.launch(wheel, output, "model", IMAGE)
     assert sys.argv is before_argv and sys.path == before_path
 
 
@@ -113,22 +114,24 @@ def test_main_uses_temporary_wheel_and_propagates_failed_cleanup(tmp_path, monke
         return wheel
 
     def pull(command, **kwargs):
-        assert command == ["docker", "pull", sample.IMAGE]
+        assert command == ["docker", "pull", IMAGE]
         assert kwargs["check"] is True and kwargs["timeout"] == 300
         events.append("pull")
 
-    def launch(wheel, output, mode):
+    def launch(wheel, output, mode, image):
+        assert image == IMAGE
         assert wheel.read_bytes() == b"verified" and output == tmp_path / "state"
         assert mode == "smoke"
         events.append("launch")
         raise SystemExit("cleanup unconfirmed")
 
+    monkeypatch.setattr(sample, "branch_image", lambda: events.append("select") or IMAGE)
     monkeypatch.setattr(sample, "download", download)
     monkeypatch.setattr(sample.subprocess, "run", pull)
     monkeypatch.setattr(sample, "launch", launch)
     with pytest.raises(SystemExit, match="cleanup unconfirmed"):
         sample.main()
-    assert events == ["download", "pull", "launch"]
+    assert events == ["select", "download", "pull", "launch"]
     assert not downloaded[0].exists()
 
 
@@ -147,4 +150,24 @@ def test_published_launcher_matches_qualified_worker_and_hosted_image():
     finally:
         sys.path.pop(0)
     workflow = yaml.safe_load((ROOT / ".github/workflows/docker-live.yml").read_text())
-    assert workflow["jobs"]["openclaw-bicep"]["env"]["BICEP_IMAGE"] == sample.IMAGE
+    for name in ("openclaw-bicep", "openclaw-bicep-model", "openclaw-owner-loss"):
+        job = workflow["jobs"][name]
+        assert job["steps"][0]["with"]["fetch-depth"] == 0
+        assert job["permissions"]["attestations"] == "read"
+        commands = "\n".join(step.get("run", "") for step in job["steps"])
+        assert commands.count("scripts/resolve_branch_image.py bicep-avm") == 1
+        assert commands.index('echo "BICEP_IMAGE=$image"') < commands.index(
+            '--image "$BICEP_IMAGE"'
+        )
+        assert "bicep-avm@sha256:" not in commands
+        assert "BICEP_IMAGE" not in job.get("env", {})
+
+
+@pytest.mark.parametrize("image", ["latest", IMAGE[:-1], IMAGE.replace("bicep-avm", "bicep")])
+def test_unpinned_or_unrelated_image_refused_before_download(monkeypatch, image):
+    monkeypatch.setattr(sys, "argv", ["agent.py", "--image", image])
+    monkeypatch.setattr(sample.shutil, "which", lambda name: name)
+    monkeypatch.setattr(sample, "download", lambda _: pytest.fail("download must not start"))
+    with pytest.raises(SystemExit) as exc:
+        sample.main()
+    assert exc.value.code == 2

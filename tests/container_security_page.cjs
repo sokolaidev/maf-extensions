@@ -59,15 +59,26 @@ test('vulnerable labels do not hide unverified monitor delivery', () => {
   assert.deepEqual(health(catalogue, null, at).monitoringProblems, identities);
 });
 
-test('every superseded image retains its own full 90-day window', () => {
+test('every superseded image retains its own full 7-day window', () => {
   const catalogue = healthCatalogue();
   const old = catalogue.releases['bicep/0.1.0'];
   catalogue.releases['bicep/0.0.9'] = {...old, supersededAt: '2025-12-31T00:00:00Z'};
-  const beforeEnd = Date.parse('2026-03-31T23:59:59Z');
+  const beforeEnd = Date.parse('2026-01-07T23:59:59Z');
   assert.deepEqual(Object.keys(health(catalogue, run, beforeEnd).historical), ['bicep/0.1.0']);
   assert.deepEqual(health(catalogue, run, beforeEnd + 1000).historical, {});
   assert.equal(status(old, run, beforeEnd + 1000), 'no-longer-monitored');
   assert.equal(old.latestAttempt.outcome, 'vulnerable');
+});
+
+test('a digest exception extends only the selected historical release', () => {
+  const vm = require('node:vm');
+  const catalogue = healthCatalogue();
+  const old = catalogue.releases['bicep/0.1.0'];
+  const context = vm.createContext({old, run, later: at + 7 * 24 * 3600000});
+  vm.runInContext(require('node:fs').readFileSync(require.resolve('../docs/security/status/status.js'), 'utf8'), context);
+  assert.equal(vm.runInContext('exceptions.add(old.registryDigest); status(old, run, later)', context), 'vulnerable');
+  assert.equal(vm.runInContext('status({...old, registryDigest: "sha256:" + "a".repeat(64)}, run, later)', context), 'no-longer-monitored');
+  assert.equal(vm.runInContext('exceptions.clear(); status(old, run, later)', context), 'no-longer-monitored');
 });
 
 test('unfinished publications cannot be classified as historical even with a superseded time', () => {
@@ -91,7 +102,7 @@ test('render separates current health and historical warnings and names the repl
   vm.runInContext('render(value, run, at)', context);
   assert.match(nodes.summary.textContent, /fresh scans with no applicable High\/Critical findings/);
   assert.equal(context.value.catalogue.releases['bicep/0.1.1'].latestAttempt.counts.High, 1);
-  assert.match(nodes['historical-summary'].textContent, /1 within the 90-day monitoring window; 1 with warnings/);
+  assert.match(nodes['historical-summary'].textContent, /1 monitored \(7-day window and digest exceptions\); 1 with warnings/);
   assert.equal(nodes.releases.children[0].children[2].textContent, 'vulnerable');
   assert.match(nodes.releases.children[0].children[8].textContent, /historical; replacement: bicep\/0.1.1/);
   context.run = {...run, status: 'in_progress'};
@@ -247,7 +258,7 @@ test('render exposes assessment metadata, monitoring expiry and fix availability
   context.at = at;
   vm.runInContext('render(value, run, at)', context);
   const text = rows.children[0].children.map(n => n.textContent).join(' ');
-  for (const expected of ['https://example.test/db', '2025-12-31T00:00:00Z', '2026-04-01T00:00:00.000Z', 'fixed', '1.2.3', 'completed / success', 'Outcome: clean']) assert.ok(text.includes(expected), expected);
+  for (const expected of ['https://example.test/db', '2025-12-31T00:00:00Z', '2026-01-08T00:00:00.000Z', 'fixed', '1.2.3', 'completed / success', 'Outcome: clean']) assert.ok(text.includes(expected), expected);
   const wrong = 'sha256:' + 'c'.repeat(64);
   context.value.catalogue.releases['bicep/0.1.0'].state = 'incomplete';
   context.value.catalogue.releases['bicep/0.1.0'].unexpectedDigests = {[wrong]: {digest: wrong, discoveredAt: '2026-01-01T00:00:00Z', latestAttempt: {...record.latestAttempt, digest: wrong, outcome: 'vulnerable'}}};

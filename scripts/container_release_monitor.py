@@ -24,6 +24,7 @@ from container_release import (
     empty_catalogue,
     key,
     monitoring_end,
+    monitoring_exceptions,
     monitoring_health,
     now,
     observe,
@@ -234,6 +235,11 @@ def begin(directory: Path) -> None:
 
     def start(catalogue: dict[str, Any]) -> dict[str, Any]:
         result = copy.deepcopy(catalogue)
+        completed = {
+            r["registryDigest"] for r in catalogue["releases"].values() if r["state"] == "completed"
+        }
+        if unknown := monitoring_exceptions() - completed:
+            raise ValueError(f"Unknown monitoring exception digests: {sorted(unknown)}")
         for name, record in sorted(catalogue["releases"].items()):
             if not monitored(record, at):
                 continue
@@ -613,7 +619,7 @@ def finish(directory: Path) -> None:
     summary = ["## Current release health", ""]
     for scope, heading in (
         ("current", "Current releases"),
-        ("historical", "Historical releases (90-day monitoring)"),
+        ("historical", "Historical releases (7-day window and digest exceptions)"),
         ("publication", "Incomplete or abandoned publications"),
     ):
         summary.extend([f"### {heading}", ""])
@@ -624,6 +630,8 @@ def finish(directory: Path) -> None:
             detail = (
                 f"; replacement: {replacement}; monitoring ends: {end.isoformat()}" if end else ""
             )
+            if scope == "historical" and end is None:
+                detail = f"; replacement: {replacement}; monitoring extended by digest exception"
             summary.append(f"- {name}: **{state}**; delivery: {release_record['delivery']}{detail}")
         if not health[scope]:
             summary.append("None.")

@@ -10,7 +10,7 @@ This experimental harness tests a locally built `maf-sandbox-mcp` wheel against 
 
 ## Prerequisites
 
-- `uv`, `node` and `npm` on `PATH`. The pinned OpenClaw package requires Node `>=24.16.0 <25` or `>=26.1.0`. The launcher asks uv for Python 3.13.
+- A full Git checkout, authenticated GitHub CLI, `uv`, `node` and `npm` on `PATH`. The pinned OpenClaw package requires Node `>=24.16.0 <25` or `>=26.1.0`. The launcher asks uv for Python 3.13.
 - A reachable Docker daemon running Linux/amd64 containers, and a pulled or locally built prepared Bicep image. Follow the [AVM consumer guide](../../../images/bicep-sandbox/AVM.md) to verify the public release; its registry digest is distinct from a local Docker image ID.
 - Network access for the initial npm/Python installation and image pull. Bicep tool calls use the worker's closed-network guest configuration. Smoke mode makes no external model request.
 - A new, private output directory outside this checkout. It retains credentials, source, model responses, logs and OpenClaw state; do not upload it or place it in a shared directory. POSIX permissions restrict newly created state; on Windows choose a directory protected by your user's ACLs.
@@ -21,7 +21,8 @@ From the repository root, in PowerShell:
 
 ```powershell
 uv build --package maf-sandbox-mcp
-$image = 'ghcr.io/sokolaidev/maf-extensions/bicep-avm@sha256:b3f14b266052def3f7b5a7b6ca4fb38f06acdff0e99e7df2437dd4f0c6b0b82e'
+$image = uv run --no-project --python 3.12 scripts/resolve_branch_image.py bicep-avm
+if ($LASTEXITCODE -ne 0) { throw "Image verification failed" }
 docker pull $image
 $output = Join-Path $env:TEMP ('openclaw-bicep-' + [guid]::NewGuid().ToString('N'))
 uv run --no-project samples/experimental/openclaw_bicep_e2e/agent.py --wheel dist/maf_sandbox_mcp-0.3.1-py3-none-any.whl --image $image --output $output
@@ -32,7 +33,7 @@ Or in a POSIX shell:
 
 ```bash
 uv build --package maf-sandbox-mcp
-image='ghcr.io/sokolaidev/maf-extensions/bicep-avm@sha256:b3f14b266052def3f7b5a7b6ca4fb38f06acdff0e99e7df2437dd4f0c6b0b82e'
+image="$(uv run --no-project --python 3.12 scripts/resolve_branch_image.py bicep-avm)" || exit 1
 docker pull "$image"
 private_parent=$(mktemp -d)
 uv run --no-project samples/experimental/openclaw_bicep_e2e/agent.py --wheel dist/maf_sandbox_mcp-0.3.1-py3-none-any.whl --image "$image" --output "$private_parent/result"

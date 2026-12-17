@@ -22,6 +22,7 @@ from container_release import (  # noqa: E402
     complete,
     completion_predicate,
     empty_catalogue,
+    monitoring_exceptions,
     monitoring_health,
     observe,
     profiles,
@@ -115,18 +116,27 @@ def test_current_health_keeps_scan_and_publication_failures_blocking(fault):
     assert monitoring_health(catalogue, LATER)["attention"] is True
 
 
-def test_historical_warnings_expire_at_90_days_and_keep_known_findings():
+def test_historical_warnings_expire_at_7_days_and_keep_known_findings():
     catalogue = health_catalogue()
     current = catalogue["releases"]["bicep/0.2.0"]
-    current["latestAttempt"]["assessedAt"] = "2026-04-01T23:59:59Z"
+    current["latestAttempt"]["assessedAt"] = "2026-01-08T23:59:59Z"
     old = catalogue["releases"]["bicep/0.1.0"]
-    old["latestAttempt"]["assessedAt"] = "2026-04-01T23:59:59Z"
-    assert monitoring_health(catalogue, "2026-04-01T23:59:59Z")["historical"] == {
+    old["latestAttempt"]["assessedAt"] = "2026-01-08T23:59:59Z"
+    assert monitoring_health(catalogue, "2026-01-08T23:59:59Z")["historical"] == {
         "bicep/0.1.0": "vulnerable"
     }
-    result = monitoring_health(catalogue, "2026-04-02T00:00:00Z")
+    result = monitoring_health(catalogue, "2026-01-09T00:00:00Z")
     assert result["historical"] == {} and result["attention"] is False
     assert old["lastKnownVulnerable"]["outcome"] == "vulnerable"
+
+
+@pytest.mark.parametrize("entries", [[], {"latest": "rollbacks"}, {DIGEST: " "}, {DIGEST: 1}])
+def test_digest_exception_requires_an_exact_digest_and_reason(monkeypatch, entries):
+    monkeypatch.setattr("container_release.read", lambda _: entries)
+    with pytest.raises(ValueError):
+        monitoring_exceptions.__wrapped__()
+    monkeypatch.setattr("container_release.read", lambda _: {DIGEST: "rollbacks"})
+    assert monitoring_exceptions.__wrapped__() == {DIGEST}
 
 
 def test_release_scope_matches_every_candidate_scan():
@@ -291,12 +301,12 @@ def test_invalid_exception_expiry_cannot_produce_clean_status(decisions):
     assert assessment_status(history["releases"]["bicep/0.1.0"], AT) == "unavailable"
 
 
-def test_every_superseded_release_gets_90_days_but_incomplete_has_no_expiry():
+def test_every_superseded_release_gets_7_days_but_incomplete_has_no_expiry():
     first = completed()
     second = candidate("0.2.0", "124")
     history = complete(reserve(first, second, LATER), second, EVIDENCE, LATER)
     old = history["releases"]["bicep/0.1.0"]
-    assert assessment_status(old, "2026-04-02T00:00:00Z") == "no-longer-monitored"
+    assert assessment_status(old, "2026-01-09T00:00:00Z") == "no-longer-monitored"
     incomplete = reserve(empty_catalogue(), candidate(), AT)["releases"]["bicep/0.1.0"]
     assert assessment_status(incomplete, "2027-01-01T00:00:00Z") == "unavailable"
 

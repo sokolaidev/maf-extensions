@@ -134,12 +134,14 @@ Acceptance uses a deterministic provider and host-observed results, transport me
 
 The repository-local [runner](../../scripts/openclaw_conformance/__main__.py) qualifies the fixed `installed-bicep-windows-v4` profile against an explicitly selected candidate. It installs OpenClaw 2026.9.7 and the published `maf-sandbox-mcp` 0.1.0 wheel into a fresh external directory, verifies every installed Python wheel and npm dependency payload against its locked archive, including native files, and freezes a complete runtime file inventory. Installer-generated launchers and metadata are listed separately and bound by that inventory; they are not claimed to be archive payloads. Preflight, installed checks and postflight reject changed, missing or additional files. It also verifies installed imports and records complete dependency, host, image and configuration identities. The historical MAF 1.20/core 0.48 qualification is a different candidate; the published worker requires core 0.50 and its compatible MAF range.
 
-Use a private external directory, Node compatible with the pinned OpenClaw release, uv, and a reachable Docker daemon running Linux/amd64 guests. Pull the selected immutable prepared Bicep image first. Preparation reaches package indexes; the deterministic campaign needs no model account and does not deploy Azure resources. Linux is deliberately outside this profile.
+Use a private external directory, Node compatible with the pinned OpenClaw release, uv, and a reachable Docker daemon running Linux/amd64 guests. The commands use a full checkout and an authenticated GitHub CLI to select the newest delivered Bicep AVM digest on this branch. Preparation reaches package indexes; the deterministic campaign needs no model account and does not deploy Azure resources. Linux is deliberately outside this profile.
 
 ```powershell
 $prepared = Join-Path $env:TEMP ('oc-install-' + [guid]::NewGuid().ToString('N'))
 $campaign = Join-Path $env:TEMP ('oc-campaign-' + [guid]::NewGuid().ToString('N'))
-$image = 'ghcr.io/sokolaidev/maf-extensions/bicep-avm@sha256:b3f14b266052def3f7b5a7b6ca4fb38f06acdff0e99e7df2437dd4f0c6b0b82e'
+$image = uv run --no-project --python 3.13 scripts/resolve_branch_image.py bicep-avm
+if ($LASTEXITCODE -ne 0) { throw "Image verification failed" }
+docker pull $image
 uv run --no-project --python 3.13 python -m scripts.openclaw_conformance prepare --output $prepared --image $image
 uv run --no-project --python 3.13 python -m scripts.openclaw_conformance run --prepared $prepared --manifest "$prepared/candidate.json" --output $campaign
 uv run --no-project --python 3.13 python -m scripts.openclaw_conformance evaluate --bundle "$campaign/evidence" --plan "$campaign/plan.json" --manifest "$prepared/candidate.json"

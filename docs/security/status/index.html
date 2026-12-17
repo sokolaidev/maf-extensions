@@ -33,7 +33,7 @@
     <thead><tr><th>Image / version</th><th>Release delivery</th><th>Monitoring</th><th>Latest assessment</th><th>Latest attempt</th><th>Database identity</th><th>Monitoring ends</th><th>Known findings and fixes</th><th>Release scope / replacement</th></tr></thead>
     <tbody id="releases"></tbody>
   </table></div>
-  <p>Monitoring runs daily, assessments expire after 48 hours, and superseded completed releases remain monitored for 90 days. Historical findings appear as warnings separately from current-release health. Incomplete or abandoned public candidates and missing monitoring evidence still need attention. Previously known findings remain listed even if a later scan cannot complete.</p>
+  <p>Monitoring runs daily, assessments expire after 48 hours, and superseded completed releases remain monitored for seven days unless a digest exception extends coverage. Historical findings appear as warnings separately from current-release health. Incomplete or abandoned public candidates and missing monitoring evidence still need attention. Previously known findings remain listed even if a later scan cannot complete.</p>
   <p><a href="https://github.com/sokolaidev/maf-extensions/blob/main/docs/security/container-image-releases.md">Release contract and consumer verification</a> · <a href="https://github.com/sokolaidev/maf-extensions/actions/workflows/container-image-monitor.yml">Monitor runs</a> · <a href="./catalogue.json">Deployed catalogue snapshot</a></p>
   <p>Release identity and current monitoring are separate checks. This page does not verify image signatures or authorize execution.</p>
 </main>

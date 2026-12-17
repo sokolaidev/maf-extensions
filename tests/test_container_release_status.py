@@ -78,7 +78,7 @@ def test_status_is_separate_from_release_verification(current, outcome):
     assert "releaseIdentityVerified" not in result
 
 
-def test_historical_status_keeps_findings_and_names_replacement_digest(current):
+def test_historical_status_keeps_findings_and_names_replacement_digest(current, monkeypatch):
     catalogue = current["snapshot"].catalogue
     replacement = CANDIDATE | {
         "version": "0.1.1",
@@ -94,7 +94,15 @@ def test_historical_status_keeps_findings_and_names_replacement_digest(current):
     assert result["replacement"] == {
         field: replacement[field] for field in ("profile", "version", "registryDigest")
     }
-    assert result["monitoringEndsAt"] == "2026-04-01T00:00:00+00:00"
+    assert result["monitoringEndsAt"] == "2026-01-08T00:00:00+00:00"
+    end = "2026-01-08T00:00:00Z"
+    assert report(CANDIDATE, at=end)["monitoringStatus"] == "no-longer-monitored"
+    monkeypatch.setattr(
+        "container_release.monitoring_exceptions", lambda: {CANDIDATE["registryDigest"]}
+    )
+    extended = report(CANDIDATE, at=end)
+    assert extended["monitoringEndsAt"] is None
+    assert extended["monitoringStatus"] == "vulnerable"
 
 
 def test_status_ages_without_another_monitor_run(current):

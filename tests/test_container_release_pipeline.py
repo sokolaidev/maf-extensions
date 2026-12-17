@@ -95,6 +95,7 @@ class MemoryHistory:
 @pytest.fixture
 def monitor_context(monkeypatch):
     history = MemoryHistory()
+    monkeypatch.setattr(monitor, "monitoring_exceptions", frozenset)
     monkeypatch.setattr(monitor, "History", lambda: history)
     monkeypatch.setattr(monitor, "context", lambda *a: (CANDIDATE["sourceCommit"], "456", "1"))
     monkeypatch.setattr(monitor, "now", lambda: LATER)
@@ -533,16 +534,31 @@ def test_monitor_keeps_historical_scans_and_warns_without_failing_current_health
     assert ("Monitor worker did not deliver" in notification["summary"]) is missing_history
     text = summary.read_text()
     assert "bicep/0.1.1: **clean**" in text
-    assert "replacement: bicep/0.1.1; monitoring ends: 2026-04-02" in text
+    assert "replacement: bicep/0.1.1; monitoring ends: 2026-01-09" in text
     assert history.catalogue["releases"]["bicep/0.1.0"]["latestAttempt"]["outcome"] == (
         "unavailable" if missing_history else "vulnerable"
     )
     old = copy.deepcopy(history.catalogue["releases"]["bicep/0.1.0"])
-    monkeypatch.setattr(monitor, "now", lambda: "2026-04-02T00:00:00Z")
+    monkeypatch.setattr(monitor, "now", lambda: "2026-01-09T00:00:00Z")
     monitor.begin(tmp_path / "expired")
     remaining = read(tmp_path / "expired/plan.json")["targets"]
     assert [target["candidate"]["version"] for target in remaining] == ["0.1.1"]
     assert history.catalogue["releases"]["bicep/0.1.0"] == old
+
+    extended = frozenset({old["registryDigest"]})
+    monkeypatch.setattr(monitor, "monitoring_exceptions", lambda: extended)
+    monkeypatch.setattr("container_release.monitoring_exceptions", lambda: extended)
+    monitor.begin(tmp_path / "extended")
+    resumed = read(tmp_path / "extended/plan.json")["targets"]
+    assert [target["candidate"]["version"] for target in resumed] == ["0.1.0", "0.1.1"]
+    assert history.catalogue["releases"]["bicep/0.1.0"]["latestAttempt"]["outcome"] == "running"
+
+
+def test_monitor_refuses_an_unknown_digest_exception(monkeypatch, tmp_path, monitor_context):
+    monkeypatch.setattr(monitor, "monitoring_exceptions", lambda: {"sha256:" + "f" * 64})
+    with pytest.raises(ValueError, match="Unknown monitoring exception"):
+        monitor.begin(tmp_path)
+    assert not (tmp_path / "plan.json").exists()
 
 
 def test_monitor_delivery_failure_keeps_running_instead_of_clean(
@@ -1477,6 +1493,7 @@ def test_empty_pages_export_has_no_security_success_claim(tmp_path):
         pass
 
     export(tmp_path, Empty())
+    assert read(tmp_path / "monitoring-exceptions.json") == sorted(monitor.monitoring_exceptions())
     assert read(tmp_path / "catalogue.json")["catalogue"]["releases"] == {}
     assert "view report" in (tmp_path / "badge.svg").read_text()
     assert "passing" not in (tmp_path / "badge.svg").read_text()
