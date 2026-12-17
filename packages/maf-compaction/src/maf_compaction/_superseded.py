@@ -1151,12 +1151,13 @@ class SupersededResourceCompactionStrategy:
                 and not stand_in
                 and not change.keys
                 and (not spec.reads or self.succeeded is None or read.succeeded)
+                and (slot := occurrence_slot(included[result_index].contents, result)) is not None
             ):
                 repeats.append(
                     RepeatCandidate(
                         included[result_index],
                         result,
-                        result_slot,
+                        slot,
                         name,
                         arguments,
                         spec.repeated_result_min_chars,

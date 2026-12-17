@@ -361,3 +361,52 @@ async def test_a_marked_reasoning_item_still_guards_its_prefix_against_new_edits
     await strategy(messages)
 
     assert "content" in _arguments_of(messages, "w5")
+
+
+def _repeat_reads(*, marked: bool) -> list[Message]:
+    from test_repeated_results import _read
+
+    messages = [*_read("a"), *_read("b")]
+    if marked:
+        answer = messages[1]
+        answer.contents = [
+            mark_per_call(Content.from_text("Sent with this call only.")),
+            *answer.contents,
+        ]
+    return messages
+
+
+@pytest.mark.parametrize("first_with", [True, False])
+def test_an_accepted_repeat_notice_replays_whether_or_not_marked_items_come_first(
+    first_with: bool,
+) -> None:
+    """A repeated result's binding names it among the unmarked items, so a signed prefix still
+    gets the accepted notice back after a marked item before it comes or goes."""
+    from test_repeated_results import TOOL, _points_to, _read
+    from test_superseded import _reasoning
+
+    from maf_compaction import SupersededResourceCompactionStrategy
+
+    stage = SupersededResourceCompactionStrategy([TOOL])
+    first = _repeat_reads(marked=first_with)
+    assert stage.apply(first) and _points_to(first, "a", "b")
+    restored = SupersededResourceCompactionStrategy([TOOL])
+    restored.restore_session_state(stage.session_state())
+
+    later = _repeat_reads(marked=not first_with)
+    history = [*later[:2], _reasoning("signed"), *later[2:], *_read("c")]
+    assert restored.apply(history)
+
+    assert _points_to(history, "a", "b")
+
+
+def test_a_recall_calls_identity_ignores_a_marked_item_before_it() -> None:
+    from maf_compaction._toolsummary import _call_identity, _identity_forms
+
+    call = Content.from_function_call("call-r", "recall", arguments={})
+    plain = Message("assistant", [Content.from_text("Recalling."), call], message_id="m-1")
+    marked = mark_per_call(Content.from_text_reasoning(text=_REASONING))
+    carried = Message("assistant", [marked, *plain.contents], message_id="m-1")
+
+    assert _call_identity(plain, 1) == _call_identity(carried, 2) == "message:m-1:1"
+    assert _identity_forms(plain, 1) == _identity_forms(carried, 2)
