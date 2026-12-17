@@ -2960,6 +2960,22 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             f" ({detail})" if detail else "",
         )
 
+    def _discard_prepared_write(self, item: PreparedWrite, reason: str, groups: int) -> None:
+        """Drop a prepared record write the pass cannot apply, and say so in the log (#3453).
+
+        ``write_applied`` counts a write as taken in, before it is matched, so without this
+        event and line a summarizer answer paid for and not kept reads as applied.
+        """
+        self._merge_event("write_discarded", phase="apply", reason=reason)
+        logger.info(
+            "Compaction discarded a prepared record write for %d tool groups: %s "
+            "(groups=%d of %d).",
+            len(item.calls),
+            reason,
+            groups,
+            len(item.calls),
+        )
+
     @staticmethod
     def _unavailable_detail(messages: list[Message], item: _PreparedMerge) -> str:
         """Counts only: how the answer's guard compares with the pass's, and what is eligible."""
@@ -5602,9 +5618,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
 
     def _apply_prepared_write(self, messages: list[Message], item: PreparedWrite) -> bool:
         if not self._can_write_records():
+            self._discard_prepared_write(item, "writes_stopped", len(item.calls))
             return False
-        batch = item.matching_batch(messages, self.tool_results.unrecorded_groups(messages))
+        eligible = self.tool_results.unrecorded_groups(messages)
+        batch = item.matching_batch(messages, eligible)
         if not batch:
+            self._discard_prepared_write(item, *item.mismatch(messages, eligible))
             return False
         covered, _ = self._accept_written_record(
             messages, batch, item.text, incomplete=item.incomplete, remember_refusal=False

@@ -331,7 +331,9 @@ def _rebuilt_run(messages: list[Message], handed: int) -> list[Message]:
     return rebuilt
 
 
-async def _handed_over_writes(handed_sources: int | None) -> tuple[_Summarizer, list[Message]]:
+async def _handed_over_writes(
+    handed_sources: int | None, following: list[Message] | None = None, *, stop_writes=False
+) -> tuple[_Summarizer, list[Message]]:
     """Hand a stored pass's chain over, then pass the list a rebuilding host hands next."""
     messages = _two_turns()
     model = _Summarizer(rewrite=_record_of)
@@ -349,7 +351,10 @@ async def _handed_over_writes(handed_sources: int | None) -> tuple[_Summarizer, 
         strategy._request_budget.reset(token)
     await running(work)
 
-    following = _rebuilt_run(_two_turns(), _HANDED)
+    if following is None:
+        following = _rebuilt_run(_two_turns(), _HANDED)
+    if stop_writes:
+        strategy._summarizer_records = False
     await strategy(following)
     await work.close()
     return model, following
@@ -414,3 +419,46 @@ def test_the_cut_finds_the_runs_first_message_in_a_copy_a_replay_put_in_its_plac
     assert _before(replayed, until) == replayed[:_HANDED]
     assert _before(messages, until) == messages[:_HANDED]
     assert _before(replayed, Message("assistant", ["Elsewhere."], message_id="msg_7")) == replayed
+
+
+def _without_run() -> list[Message]:
+    """The next list of a host that dropped the finished run's tool rounds."""
+    turns = _two_turns()
+    return [*turns[:_HANDED], turns[-1]]
+
+
+@pytest.mark.parametrize(
+    ("following", "stop_writes", "expected"),
+    [
+        (lambda: _rebuilt_run(_two_turns(), _HANDED), False, "sources_edited"),
+        (_without_run, False, "sources_unavailable"),
+        (_two_turns, True, "writes_stopped"),
+        (_two_turns, False, None),
+    ],
+    ids=["other-ids", "groups-gone", "writes-stopped", "same-list"],
+)
+async def test_a_prepared_write_the_pass_cannot_apply_is_counted_and_logged(
+    caplog, following, stop_writes, expected
+):
+    """#3453: a summarizer answer paid for and dropped says so, as a discarded merge does."""
+    events: list[str] = []
+
+    def observe(phase, event, details):
+        if event == "write_discarded":
+            events.append(str(details.get("reason")))
+
+    with (
+        observe_record_merges(observe),
+        caplog.at_level(logging.INFO, logger="maf_compaction"),
+    ):
+        _, applied = await _handed_over_writes(None, following(), stop_writes=stop_writes)
+
+    lines = [
+        r.getMessage() for r in caplog.records if "discarded a prepared record write" in r.message
+    ]
+    if expected is None:
+        assert not events and not lines
+        assert any(_is_written_record(message) for message in applied)
+        return
+    assert expected in events
+    assert any(f": {expected} (groups=" in line for line in lines), lines

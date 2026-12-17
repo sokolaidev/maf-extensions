@@ -351,6 +351,25 @@ class PreparedWrite:
         batch = list(matched.values())
         return batch if self.source_members(messages, batch) == self.members else []
 
+    def mismatch(self, messages: list[Message], eligible: list[dict[str, Any]]) -> tuple[str, int]:
+        """Why :meth:`matching_batch` found no batch, and for how many of the write's groups.
+
+        ``sources_unavailable``: a group is not in ``messages``, or another group shares its
+        calls; counted are those groups. ``sources_edited``: every group is here, but a message
+        differs from what the summarizer was shown, an id included; counted are all groups, as
+        the members are compared together. ``sources_ineligible``: every group is here unchanged,
+        and one may no longer be written, as a group a record now covers; counted are those.
+        """
+        unique = unique_tool_groups(messages)
+        missing = sum(call not in unique for call in self.calls)
+        if missing:
+            return "sources_unavailable", missing
+        groups = [unique[call] for call in self.calls]
+        if self.source_members(messages, groups) != self.members:
+            return "sources_edited", len(groups)
+        keys = {tool_group_key(messages, group) for group in eligible}
+        return "sources_ineligible", sum(call not in keys for call in self.calls) or len(groups)
+
 
 @dataclass
 class SummarizerRecord:
