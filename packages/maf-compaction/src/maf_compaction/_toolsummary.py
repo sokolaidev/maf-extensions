@@ -1104,13 +1104,17 @@ def _read_hits(
     return hits
 
 
-def _settled_target_texts(messages: list[Message], start: int) -> Iterable[tuple[int, str | None]]:
+def _settled_target_texts(
+    messages: list[Message], start: int, refetchable: Collection[str]
+) -> Iterable[tuple[int, str | None]]:
+    """Each settled round's result, or None where a full capture would not take it."""
     for i in range(start, len(messages), 2):
         call, result = messages[i : i + 2]
         matched = (_ATTRIBUTION_KEY in call.additional_properties) == (
             _ATTRIBUTION_KEY in result.additional_properties
         )
-        yield i, cast(str, result.contents[0].result) if matched else None
+        taken = matched and not refetchable_group((call, result), refetchable)
+        yield i, cast(str, result.contents[0].result) if taken else None
 
 
 class _ResultTokenCache:
@@ -3445,7 +3449,9 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             if not self._target_capture_due(messages, budget):
                 return
             if steady is not None and steady.target_end and self._value_targets is not None:
-                for _, text in _settled_target_texts(messages, steady.target_end):
+                for _, text in _settled_target_texts(
+                    messages, steady.target_end, self.refetchable_tools
+                ):
                     if text is not None:
                         yield text
                 return
@@ -3562,7 +3568,9 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             return
         if steady is not None and steady.target_end and self._value_targets is not None:
             count = steady.target_count
-            for i, text in _settled_target_texts(messages, steady.target_end):
+            for i, text in _settled_target_texts(
+                messages, steady.target_end, self.refetchable_tools
+            ):
                 if text is not None:
                     self._value_targets.update(self._result_tokens.tokens(text))
                     count += 1

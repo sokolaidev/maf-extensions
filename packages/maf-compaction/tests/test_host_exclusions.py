@@ -1126,3 +1126,18 @@ async def test_generated_message_before_unidentified_exclusion_is_not_a_rebuild_
     assert decisions.consumed and is_host_excluded(annotated[2])
     replay_exclusions(original, HostDecisions.from_dict(decisions.to_dict()), None)
     assert is_host_excluded(original[1])
+
+
+def test_settled_value_targets_skip_refetchable_rounds_as_a_full_capture_does() -> None:
+    def capture(steady: SettledTools | None) -> tuple[frozenset[str] | None, int]:
+        tools = _composed(refetchable_tools=("search",)).tool_results
+        history = _conversation(1, payload_chars=0)
+        tools._capture_value_targets(history, steady=steady)
+        history.extend(_exchange("fetched", "search", {}, "code=CODE-77"))
+        history.extend(_conversation(1, first_turn=1, payload_chars=0)[-2:])
+        tools._capture_value_targets(history, steady=steady)
+        return tools.decision_state().value_targets, tools._value_target_groups
+
+    settled = capture(SettledTools([], set(), 0, (), None, "", 0, 0, 0, False, []))
+    assert settled == capture(None)
+    assert settled[0] == frozenset({"CODE-0", "CODE-1"})
