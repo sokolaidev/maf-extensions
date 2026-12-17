@@ -87,3 +87,29 @@ def test_no_fallback_to_another_branch_or_shallow_history(monkeypatch, tmp_path)
     monkeypatch.setattr(branch, "git", lambda *args: "true")
     with pytest.raises(ValueError, match="full Git history"):
         branch.resolve("graphviz", tmp_path)
+
+
+@pytest.mark.parametrize("retain", [False, True])
+def test_recovered_get_keeps_digest_output_machine_readable(monkeypatch, tmp_path, capsys, retain):
+    reference = branch.PREFIX + "/bicep-avm@sha256:" + "a" * 64
+    calls = []
+
+    def request(command, **kwargs):
+        calls.append(command)
+        if len(calls) == 1:
+            raise subprocess.CalledProcessError(1, command, stderr=b"gh: HTTP 502")
+        return subprocess.CompletedProcess(command, 0, stdout=b"HTTP/2 200\r\n\r\n{}")
+
+    def resolve(profile, directory):
+        assert branch.GitHub().request("repos/test/repo") == b"{}"
+        return reference
+
+    monkeypatch.setattr("container_release_history.subprocess.run", request)
+    monkeypatch.setattr("container_release_history.time.sleep", lambda _: None)
+    monkeypatch.setattr(branch, "resolve", resolve)
+    args = ["--output", str(tmp_path / "policy")] if retain else []
+    monkeypatch.setattr(sys, "argv", ["resolve_branch_image.py", "bicep-avm", *args])
+    branch.main()
+    captured = capsys.readouterr()
+    assert captured.out == reference + "\n"
+    assert "Retrying GET" in captured.err
