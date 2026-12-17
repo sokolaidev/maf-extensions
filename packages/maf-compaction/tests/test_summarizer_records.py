@@ -56,6 +56,7 @@ from maf_compaction._summarizer_records import (
     DEFAULT_SUMMARIZER_RECORD_PROMPT,
     RECORD_WRITER_KEY,
     RECORD_WRITER_SUMMARIZER,
+    PreparedWrite,
     SummarizerRecord,
     passed_over_key,
     tool_transcript,
@@ -377,8 +378,20 @@ async def test_worker_only_writes_for_eligible_tool_history(reason: str) -> None
         await work.close()
 
 
-@pytest.mark.parametrize("change", ["arguments", "result", "ambiguous", "protected"])
-async def test_prepared_write_requires_the_same_eligible_batch(change: str) -> None:
+@pytest.mark.parametrize(
+    ("change", "reason", "counted"),
+    [
+        # Members are compared together, so an edit counts every group.
+        ("arguments", "sources_edited", None),
+        ("result", "sources_edited", None),
+        ("ambiguous", "sources_unavailable", 1),
+        ("protected", "sources_ineligible", None),
+    ],
+)
+async def test_prepared_write_requires_the_same_eligible_batch(
+    change: str, reason: str, counted: int | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#3453: and a write it drops is counted and logged with why, and for how many groups."""
     messages = _history()
     summarizer = _Summarizer(rewrite=_record_of)
     strategy = _stopped(summarizer, budget=_size(messages) * 2, record_budget_share=None)
@@ -402,9 +415,19 @@ async def test_prepared_write_requires_the_same_eligible_batch(change: str) -> N
             outgoing.extend(_tool_group(index))
         else:
             strategy.tool_results.fallback.keep_head_groups = len(outgoing)
-        assert not await work.apply_ready(outgoing)
+        writes = [item for item in work._ready if isinstance(item, PreparedWrite)]
+        assert len(writes) == 1
+        calls = len(writes[0].calls)
+        with caplog.at_level(logging.INFO, logger="maf_compaction"):
+            assert not await work.apply_ready(outgoing)
         assert not strategy.records_written
         assert not _written(outgoing)
+        assert strategy._merge_event_counts[f"write_discarded[{reason}]"] == 1
+        groups = calls if counted is None else counted
+        assert any(
+            f"for {calls} tool groups: {reason} (groups={groups} of {calls})." in record.message
+            for record in caplog.records
+        ), [record.message for record in caplog.records]
     finally:
         await work.close()
 
