@@ -1,12 +1,12 @@
 # The initial supported guest platform is Linux amd64. Build each engine separately.
 ARG ENGINE=terraform
-FROM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS opentofu-build
+FROM golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d AS opentofu-build
 ENV CGO_ENABLED=0 GOTOOLCHAIN=local
 RUN apk add --no-cache git python3
 COPY Dockerfile image.json install.py build_opentofu.py build_go.py /recipe/
 RUN python3 /recipe/build_opentofu.py && go clean -cache -modcache
 
-FROM golang:1.27.3-alpine@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18 AS terraform-build
+FROM golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d AS terraform-build
 ENV CGO_ENABLED=0 GOTOOLCHAIN=local
 RUN apk add --no-cache git python3
 COPY Dockerfile image.json install.py build_terraform.py build_go.py /recipe/

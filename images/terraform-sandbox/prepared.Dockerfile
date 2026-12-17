@@ -5,7 +5,7 @@
 # every call instead of copying; the ZIPs never reach a published layer.
 ARG BASE_IMAGE=scratch
 ARG MODULE_ARCHIVES=empty-archives
-FROM golang:1.27.2-alpine@sha256:f92b6ef800e499660581efdabdf25d9d817a9d124eaf900924f0504e7e27e12d AS provider-toolchain
+FROM golang:1.27.5-alpine@sha256:5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d AS provider-toolchain
 ENV CGO_ENABLED=0 GOTOOLCHAIN=local
 RUN apk add --no-cache python3 git
 
