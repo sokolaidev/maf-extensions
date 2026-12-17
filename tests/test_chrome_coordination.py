@@ -151,7 +151,7 @@ class ChromeCoordinationTests(unittest.TestCase):
             self.assertEqual(acquire.call_count, 1)
 
     def test_monitor_completion_can_request_only_evidence_based_security_delivery(self):
-        with patch.dict("os.environ", {"GITHUB_EVENT_NAME": "workflow_run"}):
+        with patch("os.environ", {"GITHUB_EVENT_NAME": "workflow_run"}):
             self.assertIsNone(chrome.declared_requirement(None, ""))
             with self.assertRaises(ValueError):
                 chrome.declared_requirement("package", "new API")

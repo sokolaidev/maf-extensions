@@ -156,7 +156,7 @@ def test_real_local_core_override_can_install_the_split_this_check_refuses(tmp_p
     )
     assert created.returncode == 0, created.stderr
     python = environment / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
-    override = tmp_path / "override.txt"
+    override = tmp_path / "core override.txt"
     override.write_text(f"maf-sandbox @ {core.as_uri()}\n", encoding="utf-8")
     installed = subprocess.run(
         [
@@ -167,7 +167,8 @@ def test_real_local_core_override_can_install_the_split_this_check_refuses(tmp_p
             str(python),
             "--no-index",
             "--overrides",
-            str(override),
+            # uv splits --overrides on whitespace even within a single argument.
+            override.as_uri(),
             str(core),
             str(first),
             str(second),

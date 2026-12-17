@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace as NS
+from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -76,6 +77,18 @@ def test_owned_tls_holds_one_response_while_a_separate_socket_stays_idle(probe, 
         for server in servers:
             server.shutdown()
             server.server_close()
+
+
+def test_aborted_response_is_attributed_by_origin_receipt(probe, monkeypatch):
+    connection = Mock()
+    connection.getresponse.side_effect = ConnectionAbortedError
+    monkeypatch.setattr(probe.http.client, "HTTPSConnection", Mock(return_value=connection))
+    result = probe.GuestHTTPS().get("hold", "https://owned.test:8443/provider/first", {})
+    assert result == {"closed_during_request": "ConnectionAbortedError"}
+    assert probe.transport_outcome(result, None, followup=False) == "closed_without_origin_receipt"
+    assert probe.transport_outcome(result, {"path": "/provider/first"}, followup=False) == (
+        "closed_after_origin_receipt"
+    )
 
 
 @pytest.mark.parametrize("mode", ["announced_close", "idle_eof", "truncated", "oversize"])
