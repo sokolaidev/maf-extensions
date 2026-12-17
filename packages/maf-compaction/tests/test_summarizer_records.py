@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import logging
 import re
 import threading
 from typing import Any
 
 import pytest
-from agent_framework import AgentSession, Content, Message, tool
+from agent_framework import AgentSession, ChatResponse, Content, Message, UsageDetails, tool
 from agent_framework._compaction import (
     EXCLUDE_REASON_KEY,
     EXCLUDED_KEY,
@@ -1210,6 +1211,94 @@ def test_another_saved_record_does_not_vouch_for_a_reused_identity() -> None:
 
     assert not strategy._replay_written_records(trimmed)
     assert not any(_is_written_record(m) for m in trimmed)
+
+
+def _large_history(groups: int = 16) -> list[Message]:
+    messages = _history(0)
+    for index in range(groups):
+        messages[-1:-1] = _tool_group(index, chars=19_500)
+    _size(messages)
+    return messages
+
+
+@pytest.mark.parametrize(
+    ("cap", "expected"), [(None, 16), (1, 1), (4096, 4), (8192, 8), (16384, 16)]
+)
+async def test_first_write_sizes_whole_groups_for_the_output_cap(
+    cap: int | None, expected: int
+) -> None:
+    model = _Summarizer(rewrite=_record_of)
+    strategy = _stopped(model, budget=180_000, record_write_seconds=60)
+    strategy.user_turns.summary_options = {} if cap is None else {"max_tokens": cap}
+    messages = _large_history()
+
+    assert await strategy._write_records(messages, None)
+
+    assert [len(_asked(body)) for _, body in model.requests] == [expected] * (16 // expected)
+    assert [code for _, body in model.requests for code in _asked(body)] == [
+        f"CODE-{i:04d}" for i in range(16)
+    ]
+    assert "unwritten_groups" not in strategy.session_state()
+    assert "record_write_deadlines" not in strategy.session_state()
+
+
+class _MeteredWriter(_Summarizer):
+    def __init__(self, output: int, *, finish: str = "stop", refuse: bool = False) -> None:
+        super().__init__(rewrite=None if refuse else _record_of)
+        self.output = output
+        self.finish = finish
+
+    async def get_response(self, messages: list[Message], **kwargs: Any) -> ChatResponse:
+        response = await super().get_response(messages, **kwargs)
+        response.finish_reason = self.finish
+        response.usage_details = UsageDetails(
+            output_token_count=self.output, reasoning_output_token_count=self.output // 2
+        )
+        return response
+
+
+@pytest.mark.parametrize(("output", "expected"), [(2_000, 9), (8_100, 7)])
+async def test_worker_learns_from_a_complete_write_and_the_session_resumes_it(
+    output: int, expected: int
+) -> None:
+    model = _MeteredWriter(output)
+    strategy = _stopped(model, budget=180_000)
+    strategy.user_turns.summary_options = {"max_tokens": 8192}
+    worker = strategy._record_worker(180_000, lambda *_: None, lambda: True)
+    prepared: list[PreparedWrite] = []
+    assert await worker._write_records(_large_history(8), None, ready=prepared.append)
+    assert len(prepared) == 1
+    assert "record_write_deadlines" not in strategy.session_state()
+    strategy._remember_record_search(worker)
+
+    restored = _stopped(model, budget=180_000)
+    restored.user_turns.summary_options = {"max_tokens": 8192}
+    restored.restore_session_state(json.loads(json.dumps(strategy.session_state())))
+    for current in (worker, strategy, restored):
+        batch, _ = current._unrecorded_batch(_large_history(), set())
+        assert len(batch) == expected
+
+    restored.user_turns._summary_options_disabled = True
+    batch, _ = restored._unrecorded_batch(_large_history(), set())
+    assert len(batch) == 16
+
+
+@pytest.mark.parametrize("reason", ["cut", "refused", "uncapped", "no usage"])
+async def test_only_complete_accepted_capped_writes_with_usage_teach_the_ratio(reason: str) -> None:
+    model = _MeteredWriter(
+        0 if reason == "no usage" else 2_000,
+        finish="length" if reason == "cut" else "stop",
+        refuse=reason == "refused",
+    )
+    strategy = _stopped(model, budget=180_000)
+    strategy.user_turns.summary_options = {} if reason == "uncapped" else {"max_tokens": 8192}
+    assert await strategy._write_records(_large_history(8), None) == (reason != "refused")
+    if reason == "cut":
+        assert [len(_asked(body)) for _, body in model.requests] == [8, 1]
+        assert strategy._write_deadlines.max_groups == 4
+    else:
+        assert len(model.requests) == 1
+    assert strategy._write_deadlines.output_ratio == 1 / 6
 
 
 class _CutPast(_Summarizer):

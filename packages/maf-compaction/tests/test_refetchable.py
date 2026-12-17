@@ -84,7 +84,7 @@ async def test_default_notice_and_mixed_batches_use_separate_record_paths():
         messages[n * 2 + 1].contents.extend(result.contents)
     _size(messages)
     worker = strategy._record_worker(2_000, lambda *_: None, lambda: True)
-    batch = worker._unrecorded_batch(messages, set())
+    batch, _ = worker._unrecorded_batch(messages, set())
     assert [g["start_index"] for g in batch] == [6]
     await strategy(messages)
     assert _result_of(messages, "3").result == _result_of(history(), "3").result
