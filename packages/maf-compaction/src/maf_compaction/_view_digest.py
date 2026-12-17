@@ -57,6 +57,18 @@ def is_per_call(content: Content) -> bool:
     return bool(content.additional_properties.get(PER_CALL_CONTENT_KEY))
 
 
+def occurrence_slot(contents: Sequence[Content], content: Content) -> int | None:
+    """Where ``content`` stands among the items no host marked per call, the slot an occurrence
+    key names; None for a marked item or one not in ``contents``."""
+    slot = 0
+    for item in contents:
+        if item is content:
+            return None if is_per_call(item) else slot
+        if not is_per_call(item):
+            slot += 1
+    return None
+
+
 def content_digest(items: Sequence[Content]) -> str | None:
     """Digest a message's contents, leaving out the items a host marked per call.
 

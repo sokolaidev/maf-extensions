@@ -311,3 +311,53 @@ async def test_a_shared_item_edited_beside_an_added_marked_item_does_not_raise()
 
     sent = _reasoning_sent(fresh)
     assert sent.get(_CALL_MESSAGE) is True
+
+
+def _writes(*, reasoning: bool) -> list[Message]:
+    from test_superseded import _write
+
+    messages = [*_write("w1"), *_write("w2")]
+    if reasoning:
+        call = messages[0]
+        marked = mark_per_call(Content.from_text_reasoning(text=_REASONING))
+        call.contents = [marked, *call.contents]
+    return messages
+
+
+@pytest.mark.parametrize("first_with", [True, False])
+async def test_an_accepted_argument_omission_replays_whether_or_not_marked_items_come_first(
+    first_with: bool,
+) -> None:
+    """An edit is keyed by its item's place among the unmarked items, so a restore handed the
+    call with a marked item before it, or without the one it had, still replays the edit."""
+    from test_superseded import _arguments_of, _file_conversation, _on
+
+    strategy = _on()
+    await strategy(_file_conversation())
+    assert strategy.resources_latched
+    first = _writes(reasoning=first_with)
+    assert await strategy(first)
+    assert "content" not in _arguments_of(first, "w1")
+    restored = _on()
+    restored.restore_session_state(json.loads(json.dumps(strategy.session_state())))
+
+    again = _writes(reasoning=not first_with)
+    await restored(again)
+
+    assert "content" not in _arguments_of(again, "w1")
+
+
+async def test_a_marked_reasoning_item_still_guards_its_prefix_against_new_edits() -> None:
+    """A marked item is sent on its call, so the signed-reasoning guard holds for it: a call it
+    stands in front of gets no edit it did not already have."""
+    from test_superseded import _arguments_of, _file_conversation, _on, _write
+
+    strategy = _on()
+    await strategy(_file_conversation())
+    messages = [*_write("w5"), *_write("w6")]
+    marked = mark_per_call(Content.from_text_reasoning(text=_REASONING))
+    messages[2].contents = [marked, *messages[2].contents]
+
+    await strategy(messages)
+
+    assert "content" in _arguments_of(messages, "w5")

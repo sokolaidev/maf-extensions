@@ -74,7 +74,7 @@ from ._toolsummary import (  # pyright: ignore[reportPrivateUsage]
     _last_reasoning_index,  # pyright: ignore[reportPrivateUsage]
     _reasoning_prefix_guard_on,  # pyright: ignore[reportPrivateUsage]
 )
-from ._view_digest import item_digest, json_digest
+from ._view_digest import is_per_call, item_digest, json_digest, occurrence_slot
 
 __all__ = [
     "MAF_FILE_ACCESS_TOOLS",
@@ -375,9 +375,7 @@ def _is_stand_in(message: Message, result: Content, text: str) -> bool:
 
 def _marked_occurrence(message: Message, result: Content) -> str | None:
     """One result within its message, by position and call id: providers reuse call ids."""
-    slot = next(
-        (index for index, content in enumerate(message.contents) if content is result), None
-    )
+    slot = occurrence_slot(message.contents, result)
     return None if slot is None else f"{slot}:{result.call_id}"
 
 
@@ -387,7 +385,7 @@ def has_resource_edit(message: Message) -> bool:
     argument_marks = message.additional_properties.get(SUPERSEDED_ARGUMENTS_KEY, {})
     if not (result_marks or argument_marks):
         return False
-    for slot, part in enumerate(message.contents):
+    for slot, part in enumerate(p for p in message.contents if not is_per_call(p)):
         occurrence = f"{slot}:{part.call_id}"
         if (
             part.type == "function_result"
@@ -417,10 +415,7 @@ def _edit_key(owner: _Owner, accepted: Mapping[str, str] | None = None) -> str |
     message_id = owner.message.message_id
     if not durable_message_id(message_id):
         return None
-    slot = next(
-        (index for index, content in enumerate(owner.message.contents) if content is owner.content),
-        None,
-    )
+    slot = occurrence_slot(owner.message.contents, owner.content)
     if slot is None:
         return None
     # Bound to the call's tool and every original argument, not only what is replaced, so a
@@ -986,7 +981,8 @@ class SupersededResourceCompactionStrategy:
                 result = included[result_index].contents[result_slot]
                 calls_of[id(result)] = included[call_index].contents[call_slot]
         for message in included:
-            for slot, content in enumerate(message.contents):
+            unmarked = (c for c in message.contents if not is_per_call(c))
+            for slot, content in enumerate(unmarked):
                 if content.type == "function_result":
                     call = calls_of.get(id(content))
                     if call is None:
