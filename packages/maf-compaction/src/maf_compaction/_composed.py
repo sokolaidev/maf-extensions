@@ -342,6 +342,7 @@ class ListEdit(StrEnum):
 
     PREPARE = "prepare"
     REPLAY = "replay"
+    REFETCHABLE = "refetchable"
     SUPERSEDED = "superseded"
     HOST = "host"
     RECORDS = "records"
@@ -724,6 +725,7 @@ class _RecordAnswer:
     incomplete: bool = False
     prompt_policy: str | None = None
     prompt_rows: tuple[PromptObservation, ...] = ()
+    output_tokens: int | None = None
 
     def usable_text(self) -> RecordText:
         # Multipart answers have already discarded the cut word of each unfinished part.
@@ -1602,13 +1604,22 @@ _DEFAULT_RECORD_WRITE_SECONDS: Final[float] = 5.0
 _DEFAULT_WORKER_RECORD_WRITE_SECONDS: Final[float] = 120.0
 
 
+# Start near 39k transcript tokens for an 8k cap, leaving room for reasoning.
+_INITIAL_WRITE_RATIO: Final[float] = 1 / 6
+
+
 @dataclass
 class _RecordWriteDeadlines:
-    """Batch size and warning history after a session's record writes time out or are cut."""
+    """A session's record batch sizing and deadline warning history."""
 
     max_groups: int | None = None
     empty_stops: int = 0
     warned: bool = False
+    output_ratio: float = _INITIAL_WRITE_RATIO
+
+    def observe(self, transcript_tokens: int, output_tokens: int) -> None:
+        """Smooth the output cost of a complete write over changes in result density."""
+        self.output_ratio = 0.75 * self.output_ratio + 0.25 * output_tokens / transcript_tokens
 
     def halve(self, groups: int) -> bool:
         """Make the next batch half of this one; False when one group cannot be split."""
@@ -3580,10 +3591,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         }
         self._unwritten_groups = set(data.get(UNWRITTEN_GROUPS_STATE, []))
         deadlines = data.get("record_write_deadlines", {})
+        ratio = deadlines.get("output_ratio")
+        if type(ratio) is not float or not isfinite(ratio) or ratio <= 0:
+            ratio = _INITIAL_WRITE_RATIO
         self._write_deadlines = _RecordWriteDeadlines(
             deadlines.get("max_groups"),
             deadlines.get("empty_stops", 0),
             deadlines.get("warned", False),
+            ratio,
         )
         self._timed_out_merges = {
             (digest, count, policy): seconds
@@ -4498,8 +4513,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """Why no carried pass of this strategy can reuse settled rounds, if it cannot."""
         if not self._stock_phases():
             return SettledDecline.OVERRIDDEN_PHASE
-        if self._refetch_notices:
-            return SettledDecline.REFETCHABLE
         if self.tool_results.rewrite_result_text is not None:
             return SettledDecline.RESULT_REWRITE
         if (
@@ -4856,6 +4869,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 refetched, entry_tokens = await off_loop(
                     self._apply_refetchable, messages, entry_tokens, trigger_tokens, ordinary
                 )
+            if refetched:
+                steady = None
         over_budget = (
             host_over_budget(messages, entry_tokens, self._budget, ordinary)
             if self._superseded is not None
@@ -4984,6 +4999,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 self._background.remember(messages, self._budget)
         made = {
             ListEdit.REPLAY: replayed,
+            ListEdit.REFETCHABLE: refetched,
             ListEdit.SUPERSEDED: superseded,
             ListEdit.HOST: host_changed,
             ListEdit.RECORDS: changed,
@@ -5540,8 +5556,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             annotate_token_counts(messages, tokenizer=self.tokenizer)
         return bool(insertions)
 
-    def _unrecorded_batch(self, messages: list[Message], pending: set[str]) -> list[dict[str, Any]]:
-        """Return the oldest unrecorded tool groups that fit one summarizer request, off the loop.
+    def _unrecorded_batch(
+        self, messages: list[Message], pending: set[str]
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Return the oldest fitting groups and their estimated plain transcript tokens.
 
         A group that does not fit a request alone is passed over for good, as one an answer
         left uncovered is; so is a group whose calls do not identify it.
@@ -5550,7 +5568,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         unique = unique_tool_groups(messages)
         prompt = DEFAULT_SUMMARIZER_RECORD_PROMPT
 
+        cap = self._record_output_cap()
         room = limit
+        sizes: list[int] = []
         batch: list[dict[str, Any]] = []
         for group in self.tool_results.unrecorded_groups(messages):
             key = tool_group_key(messages, group)
@@ -5560,24 +5580,30 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if passed in self._unwritten_groups:
                 continue
             transcript = tool_transcript(messages, [group])
+            tokens = self.tokenizer.count_tokens(transcript)
             if batch:
-                cost = self.tokenizer.count_tokens(transcript)
-                if cost > room:
+                if tokens > room:
                     break
+                room -= tokens
             else:
                 cost = summary_input_tokens(prompt, transcript, tokenizer=self.tokenizer)
                 if cost > limit:
                     logger.warning(
                         "Compaction skipped a tool group too large for a summarizer-written "
                         "record: group_tokens=%d request_tokens=%d limit=%d.",
-                        self.tokenizer.count_tokens(transcript),
+                        tokens,
                         cost,
                         limit,
                     )
                     self._unwritten_groups.add(passed)
                     continue
+                room = limit - cost
+                # Only the hard input limit can disqualify a group on its own.
+                if cap is not None:
+                    target = _record_answer_tokens(cap) / self._write_deadlines.output_ratio
+                    room = int(min(room, target - tokens))
             batch.append(group)
-            room -= cost
+            sizes.append(tokens)
             if len(batch) == self._write_deadlines.max_groups:
                 break
         # Separators and numbering can make the complete request larger than the estimate.
@@ -5585,7 +5611,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             prompt, tool_transcript(messages, batch), tokenizer=self.tokenizer, limit=limit
         ):
             batch.pop()
-        return batch
+            sizes.pop()
+        return batch, sum(sizes)
 
     def _accept_written_record(
         self,
@@ -5714,7 +5741,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         A worker prepares eligible batches on its snapshot with a fresh deadline for each
         request. Only the foreground accepts a prepared answer into session history.
 
-        **What.** The oldest tool groups that shed would take, as many as one request holds
+        **What.** The oldest tool groups that shed would take, sized for the expected answer
         within ``max_summary_input_tokens``, sent with the guidance the recall tool gives the model.
         The answer is a written record, judged by the rule a model-made record is: each group
         whose values it quotes at the coverage share is dropped behind it, and the others stay
@@ -5747,7 +5774,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 deadline = loop.time() + self.worker_record_write_seconds
             try:
                 async with asyncio.timeout_at(deadline):
-                    batch = await off_loop(self._unrecorded_batch, messages, pending)
+                    batch, transcript_tokens = await off_loop(
+                        self._unrecorded_batch, messages, pending
+                    )
                     if not batch:
                         break
                     transcript = await off_loop(
@@ -5812,6 +5841,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 break
             changed = True
             self._write_deadlines.empty_stops = 0
+            if answer.output_tokens is not None and transcript_tokens > 0:
+                self._write_deadlines.observe(transcript_tokens, answer.output_tokens)
             if ready is not None and prepared is not None:
                 ready(prepared)
             logger.info(
@@ -8591,12 +8622,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._check_chain_deadline()
         started = monotonic()
         incomplete = False
+        output_tokens: int | None = None
         merge = operation == "merge"
         if merge:
             self._merge_event("request_prepared")
 
         def observe(response: ChatResponse) -> None:
-            nonlocal incomplete
+            nonlocal incomplete, output_tokens
             finish = (
                 str(response.finish_reason) if response.finish_reason is not None else "unknown"
             )
@@ -8604,6 +8636,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if finish not in {"stop", "length", "content_filter", "tool_calls"}:
                 finish = "unknown"
             usage = response.usage_details or {}
+            output = usage.get("output_token_count")
+            output_tokens = None
+            if (
+                operation == RECORD_WRITE
+                and (finish == "stop" or response.finish_reason is None)
+                and self._record_output_cap() is not None
+                and type(output) is int
+                and output > 0
+            ):
+                output_tokens = output
             if merge:
                 self._merge_event("response_received", finish=finish)
             logger.info(
@@ -8649,7 +8691,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 if row.outcome == "generated":
                     row.outcome = "not_applied"
             policy = rows[-1].policy_fingerprint if rows else None
-            return _RecordAnswer(text, incomplete, policy, tuple(rows))
+            return _RecordAnswer(text, incomplete, policy, tuple(rows), output_tokens)
         except _RetainedRequestExpired:
             if merge and not progress.in_flight:
                 # A wait for limiter capacity spent the deadline without asking this batch.

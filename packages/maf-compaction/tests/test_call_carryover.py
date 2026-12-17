@@ -81,6 +81,7 @@ from maf_compaction._preserve import (
     PRESERVE_REASON_KEY,
     set_preserved,
 )
+from maf_compaction._refetchable import notice_settings
 from maf_compaction._request import RECALL_PROMPT_KEY
 from maf_compaction._summary_input import summary_input_tokens
 from maf_compaction._tool_rounds import (
@@ -303,6 +304,62 @@ async def test_settled_tool_rounds_match_full_passes(
             loop.carried_in[0].contents[0].result = f"delivery CODE-{call:05}"
     assert strategy.calls_resumed == 8
     assert len(summarizer.requests) == asked
+
+
+_REFETCH_NOTICE = "Removed. Call read again if needed."
+_REUSED = "; settled rounds reused"
+_IDENTIFIED_ANSWERS = 3
+
+
+def _refetching(strategy: _Composed) -> None:
+    strategy._refetch_notices = notice_settings({"read": _REFETCH_NOTICE})
+    strategy.tool_results.refetchable_tools = frozenset(strategy._refetch_notices)
+
+
+class _Identified(_Rebuilding):
+    """A rebuilding host whose first answers carry message ids, so only theirs are refetchable."""
+
+    def answered(self, call: int) -> None:
+        super().answered(call)
+        if call <= _IDENTIFIED_ANSWERS:
+            self.store[-1].message_id = f"ask{call}"
+            self.carried_in[0].message_id = f"got{call}"
+
+
+@pytest.mark.parametrize(("trigger", "shortens"), [(0.0001, True), (0.9, False)])
+async def test_settled_tool_rounds_with_refetchable_tools_match_full_passes(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    trigger: float,
+    shortens: bool,
+) -> None:
+    """A pass that writes no new notice reuses settled rounds and sends what a full pass sends."""
+    strategy, _, _, handed = await _applied(9, 4)
+    full = _strategy(_Summarizer(), budget=strategy.max_input_tokens, cap=None)
+    for compactor in (strategy, full):
+        _refetching(compactor)
+        compactor.tool_results.trigger_fraction = trigger
+    full.restore_session_state(strategy.session_state())
+    monkeypatch.setattr(full, "_settled_tools", lambda *_: None)
+    host, reference = _Identified(copy.deepcopy(handed)), _Identified(copy.deepcopy(handed))
+    notes: list[str] = []
+    for call in range(1, 12):
+        actual, expected = host.hand(), reference.hand()
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+            sent = await _compact(strategy, actual)
+        notes.append(_settled_note(caplog))
+        assert sent == await _compact(full, expected)
+        assert [m.to_dict() for m in actual] == [m.to_dict() for m in expected]
+        assert strategy.session_state() == full.session_state()
+        host.answered(call)
+        reference.answered(call)
+
+    assert strategy.refetchable_results_shortened == full.refetchable_results_shortened
+    assert bool(strategy.refetchable_results_shortened) == shortens
+    assert notes[-4:] == [_REUSED] * 4
+    refetched = "; settled rounds not reused: the pass before changed the list (refetchable)"
+    assert (refetched in notes) == shortens
 
 
 _REUSED_OVER = "; settled rounds reused, over the budget"
@@ -1180,15 +1237,18 @@ def test_a_plain_round_still_gives_its_call_id() -> None:
 
 def test_the_parts_that_changed_the_list_are_named_in_pass_order() -> None:
     stages = [stage.value for stage in PassStage]
-    # Summaries and background answers are put back inside another stage.
+    # Notices, summaries and background answers are put back inside another stage.
     named = [
         edit.value
         for edit in ListEdit
-        if edit not in {ListEdit.USER_SUMMARIES, ListEdit.BACKGROUND}
+        if edit not in {ListEdit.REFETCHABLE, ListEdit.USER_SUMMARIES, ListEdit.BACKGROUND}
     ]
     assert named == [stage for stage in stages if stage in named]
-    # Summaries are put back after the record phase, at the start of the user-turn phase.
+    # Notices are written after the replay and before the superseded stage.
     order = list(ListEdit)
+    assert order.index(ListEdit.REPLAY) < order.index(ListEdit.REFETCHABLE)
+    assert order.index(ListEdit.REFETCHABLE) < order.index(ListEdit.SUPERSEDED)
+    # Summaries are put back after the record phase, at the start of the user-turn phase.
     assert order.index(ListEdit.RECORDS) < order.index(ListEdit.USER_SUMMARIES)
     assert order.index(ListEdit.USER_SUMMARIES) < order.index(ListEdit.USER_TURNS)
     # Ready background answers are applied at the start of the chain stage.
