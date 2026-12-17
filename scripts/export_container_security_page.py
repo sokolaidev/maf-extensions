@@ -6,7 +6,7 @@ import argparse
 import shutil
 from pathlib import Path
 
-from container_release import ROOT, empty_catalogue, monitoring_exceptions, write
+from container_release import ROOT, empty_catalogue
 from container_release_history import History, encode, sha256
 
 
@@ -18,7 +18,6 @@ def export(directory: Path, history: History | None = None) -> None:
         raise ValueError("Exported catalogue bytes differ from the immutable snapshot")
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "catalogue.json").write_bytes(raw)
-    write(directory / "monitoring-exceptions.json", sorted(monitoring_exceptions()))
     for name in ("index.html", "status.js", "badge.svg"):
         shutil.copyfile(ROOT / "docs/security/status" / name, directory / name)
 

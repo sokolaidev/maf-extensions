@@ -134,9 +134,9 @@ def test_historical_warnings_expire_at_7_days_and_keep_known_findings():
 def test_digest_exception_requires_an_exact_digest_and_reason(monkeypatch, entries):
     monkeypatch.setattr("container_release.read", lambda _: entries)
     with pytest.raises(ValueError):
-        monitoring_exceptions.__wrapped__()
+        monitoring_exceptions()
     monkeypatch.setattr("container_release.read", lambda _: {DIGEST: "rollbacks"})
-    assert monitoring_exceptions.__wrapped__() == {DIGEST}
+    assert monitoring_exceptions() == {DIGEST}
 
 
 def test_release_scope_matches_every_candidate_scan():

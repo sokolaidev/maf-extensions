@@ -6,10 +6,12 @@ const digest = 'sha256:' + 'b'.repeat(64);
 const run = {id: 123, run_attempt: 1, status: 'completed', conclusion: 'success', updated_at: '2026-01-01T12:00:00Z'};
 const record = {state: 'completed', registryDigest: digest, latestAttempt: {digest, monitorRunId: '123', monitorRunAttempt: 1, assessedAt: '2026-01-01T00:00:00Z', outcome: 'clean'}};
 
+const policy = {monitorRunId: '123', monitorRunAttempt: 1, supersededDays: 7, exceptions: []};
+
 function healthCatalogue() {
   const current = {...record, profile: 'bicep', delivery: 'complete'};
   const old = {...current, supersededAt: '2026-01-01T00:00:00Z', latestAttempt: {...record.latestAttempt, outcome: 'vulnerable'}};
-  return {current: {bicep: 'bicep/0.1.1'}, releases: {'bicep/0.1.0': old, 'bicep/0.1.1': current}};
+  return {monitoringPolicy: policy, current: {bicep: 'bicep/0.1.1'}, releases: {'bicep/0.1.0': old, 'bicep/0.1.1': current}};
 }
 
 test('current release health stays clean alongside historical vulnerability warnings', () => {
@@ -20,7 +22,7 @@ test('current release health stays clean alongside historical vulnerability warn
   assert.deepEqual(result.historical, {'bicep/0.1.0': 'vulnerable'});
   assert.deepEqual(result.monitoringProblems, []);
   assert.equal(JSON.stringify(catalogue), before);
-  assert.equal(status(catalogue.releases['bicep/0.1.0'], run, at), 'vulnerable');
+  assert.equal(status(catalogue.releases['bicep/0.1.0'], run, at, new Set()), 'vulnerable');
   catalogue.releases['bicep/0.1.1'].latestAttempt = {...record.latestAttempt, outcome: 'vulnerable'};
   assert.equal(health(catalogue, run, at).current['bicep/0.1.1'], 'vulnerable');
 });
@@ -66,19 +68,27 @@ test('every superseded image retains its own full 7-day window', () => {
   const beforeEnd = Date.parse('2026-01-07T23:59:59Z');
   assert.deepEqual(Object.keys(health(catalogue, run, beforeEnd).historical), ['bicep/0.1.0']);
   assert.deepEqual(health(catalogue, run, beforeEnd + 1000).historical, {});
-  assert.equal(status(old, run, beforeEnd + 1000), 'no-longer-monitored');
+  assert.equal(status(old, run, beforeEnd + 1000, new Set()), 'no-longer-monitored');
   assert.equal(old.latestAttempt.outcome, 'vulnerable');
 });
 
-test('a digest exception extends only the selected historical release', () => {
-  const vm = require('node:vm');
+test('only the policy for the observed monitor attempt can retire history', () => {
   const catalogue = healthCatalogue();
-  const old = catalogue.releases['bicep/0.1.0'];
-  const context = vm.createContext({old, run, later: at + 7 * 24 * 3600000});
-  vm.runInContext(require('node:fs').readFileSync(require.resolve('../docs/security/status/status.js'), 'utf8'), context);
-  assert.equal(vm.runInContext('exceptions.add(old.registryDigest); status(old, run, later)', context), 'vulnerable');
-  assert.equal(vm.runInContext('status({...old, registryDigest: "sha256:" + "a".repeat(64)}, run, later)', context), 'no-longer-monitored');
-  assert.equal(vm.runInContext('exceptions.clear(); status(old, run, later)', context), 'no-longer-monitored');
+  const later = at + 7 * 24 * 3600000;
+  const name = 'bicep/0.1.0';
+  catalogue.monitoringPolicy = {...policy, exceptions: [digest]};
+  assert.equal(health(catalogue, run, later).historical[name], 'vulnerable');
+  for (const invalid of [
+    undefined, {...policy, monitorRunId: '122'}, {...policy, monitorRunAttempt: 2},
+    {...policy, supersededDays: 90}, {...policy, exceptions: null},
+    {...policy, exceptions: ['latest']}, {...policy, exceptions: [digest, digest]},
+    {...policy, exceptions: ['sha256:' + 'a'.repeat(64)]},
+  ]) {
+    catalogue.monitoringPolicy = invalid;
+    assert.equal(health(catalogue, run, later).historical[name], 'unavailable');
+  }
+  catalogue.monitoringPolicy = policy;
+  assert.deepEqual(health(catalogue, run, later).historical, {});
 });
 
 test('unfinished publications cannot be classified as historical even with a superseded time', () => {
@@ -165,7 +175,7 @@ test('known current findings survive workflow failure', () => {
 
 test('retirement needs expiry or an abandoned candidate with explicit absence proof', () => {
   const old = {...record, supersededAt: '2025-01-01T00:00:00Z'};
-  assert.equal(status(old, run, at), 'no-longer-monitored');
+  assert.equal(status(old, run, at, new Set()), 'no-longer-monitored');
   assert.equal(status({...old, state: 'incomplete'}, run, at), 'clean');
   const abandoned = {...record, state: 'abandoned', publicExposure: 'absent', abandonedAt: '2025-01-01T00:00:00Z', absenceProof: {digest, checkedAt: '2026-01-01T00:00:00Z', digestMissing: true, versionTagMissing: true}};
   assert.equal(status(abandoned, run, at), 'no-longer-monitored');
@@ -253,7 +263,7 @@ test('render exposes assessment metadata, monitoring expiry and fix availability
   const node = () => ({textContent: '', children: [], append(child) { this.children.push(child); }, replaceChildren() { this.children = []; }});
   const rows = node();
   context.document = {getElementById: id => id === 'releases' ? rows : node(), createElement: node};
-  context.value = {catalogue: {releases: {'bicep/0.1.0': {...record, delivery: 'complete', supersededAt: '2026-01-01T00:00:00Z', latestAttempt: {...record.latestAttempt, database: {built: '2025-12-31T00:00:00Z', from: 'https://example.test/db', schemaVersion: '6', checksum: digest}}, lastKnownVulnerable: {findings: [{id: 'CVE-example', severity: 'High', fix: {state: 'fixed', versions: ['1.2.3']}}]}}}}};
+  context.value = {catalogue: {monitoringPolicy: policy, releases: {'bicep/0.1.0': {...record, delivery: 'complete', supersededAt: '2026-01-01T00:00:00Z', latestAttempt: {...record.latestAttempt, database: {built: '2025-12-31T00:00:00Z', from: 'https://example.test/db', schemaVersion: '6', checksum: digest}}, lastKnownVulnerable: {findings: [{id: 'CVE-example', severity: 'High', fix: {state: 'fixed', versions: ['1.2.3']}}]}}}}};
   context.run = run;
   context.at = at;
   vm.runInContext('render(value, run, at)', context);

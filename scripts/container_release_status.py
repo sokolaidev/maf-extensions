@@ -16,6 +16,7 @@ from container_release import (
     monitoring_end,
     now,
     read,
+    recorded_exceptions,
     release_scope,
     timestamp,
     validate_identity,
@@ -180,8 +181,6 @@ def report(
             result["replacement"] = {
                 field: replacement[field] for field in ("profile", "version", "registryDigest")
             }
-        end = monitoring_end(record)
-        result["monitoringEndsAt"] = end.isoformat() if end else None
         second = latest_monitor(client)
         result["observedMonitorWorkflow"] = second
         if first != second:
@@ -189,6 +188,13 @@ def report(
         if timestamp(second["updated_at"]) > timestamp(checked_at):
             raise ValueError("Monitor workflow is dated in the future")
         result["monitorWorkflow"] = second
+        exceptions = (
+            recorded_exceptions(snapshot.catalogue, str(second["id"]), second["run_attempt"])
+            if result["releaseScope"] == "historical"
+            else frozenset()
+        )
+        end = monitoring_end(record, exceptions)
+        result["monitoringEndsAt"] = end.isoformat() if end else None
         if end and timestamp(checked_at) >= end:
             result["monitoringStatus"] = "no-longer-monitored"
             return result
@@ -206,7 +212,7 @@ def report(
             or (second["conclusion"] == "failure" and second.get("stateDeliveryVerified") is True)
         ):
             raise ValueError("Latest monitor workflow has no confirmed successful state delivery")
-        result["monitoringStatus"] = assessment_status(record, checked_at)
+        result["monitoringStatus"] = assessment_status(record, checked_at, exceptions)
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
         # Subprocess output can contain local paths; keep it outside public status records.
         result["reason"] = (

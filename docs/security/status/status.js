@@ -4,6 +4,7 @@ const REPOSITORY = "sokolaidev/maf-extensions";
 const API = `https://api.github.com/repos/${REPOSITORY}`;
 const MONITOR = "container-image-monitor.yml";
 const HOUR = 3600000;
+const SUPERSEDED_DAYS = 7;
 const assert = (condition, message) => { if (!condition) throw new Error(message); };
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const date = value => { const n = Date.parse(value); assert(Number.isFinite(n), "Invalid evidence time"); return n; };
@@ -102,11 +103,23 @@ function unexpectedRecord(entry) {
   return {...entry, registryDigest: entry.digest, state: "unexpected", delivery: "not-approved"};
 }
 
-let exceptions = new Set();
+function recordedExceptions(catalogue, monitor) {
+  const policy = catalogue.monitoringPolicy;
+  if (!monitor || !policy || policy.monitorRunId !== String(monitor.id) ||
+      policy.monitorRunAttempt !== monitor.run_attempt || policy.supersededDays !== SUPERSEDED_DAYS ||
+      !Array.isArray(policy.exceptions)) return null;
+  const completed = new Set(Object.values(catalogue.releases)
+    .filter(r => r.state === "completed").map(r => r.registryDigest));
+  const entries = new Set(policy.exceptions);
+  if (entries.size !== policy.exceptions.length ||
+      !policy.exceptions.every(d => digest(d) && completed.has(d))) return null;
+  return entries;
+}
 
-function monitoringEnd(record) {
+function monitoringEnd(record, exceptions) {
   if (record.state === "completed" && record.supersededAt) {
-    return exceptions.has(record.registryDigest) ? null : date(record.supersededAt) + 7 * 24 * HOUR;
+    if (!exceptions) return undefined;
+    return exceptions.has(record.registryDigest) ? null : date(record.supersededAt) + SUPERSEDED_DAYS * 24 * HOUR;
   }
   const proof = record.absenceProof;
   if (record.state === "unexpected" && proof?.digest === record.registryDigest && proof.digestMissing === true && date(proof.checkedAt) >= date(record.discoveredAt)) return date(proof.checkedAt);
@@ -121,8 +134,9 @@ function monitorDelivered(monitor) {
   return monitor?.status === "completed" && (monitor.conclusion === "success" || (monitor.conclusion === "failure" && monitor.stateDeliveryVerified === true));
 }
 
-function status(record, monitor, at) {
-  const end = monitoringEnd(record);
+function status(record, monitor, at, exceptions) {
+  const end = monitoringEnd(record, exceptions);
+  if (end === undefined) return "unavailable";
   if (end !== null && at >= end) return "no-longer-monitored";
   const a = record.latestAttempt;
   if (!monitor || !a || a.digest !== record.registryDigest || a.monitorRunId !== String(monitor.id) || a.monitorRunAttempt !== monitor.run_attempt || date(a.assessedAt) > at || date(monitor.updated_at) > at) return "unavailable";
@@ -165,7 +179,7 @@ function releaseScope(catalogue, name, record) {
   throw new Error("Completed release has no current or historical scope");
 }
 
-function health(catalogue, monitor, at) {
+function health(catalogue, monitor, at, exceptions = recordedExceptions(catalogue, monitor)) {
   const groups = {current: {}, historical: {}, publication: {}, monitoringProblems: []};
   for (const [profile, name] of Object.entries(catalogue.current || {})) {
     const record = catalogue.releases[name];
@@ -173,7 +187,7 @@ function health(catalogue, monitor, at) {
   }
   for (const [name, record] of Object.entries(catalogue.releases)) {
     for (const r of [record, ...Object.values(record.unexpectedDigests || {}).map(unexpectedRecord)]) {
-      const state = status(r, monitor, at);
+      const state = status(r, monitor, at, exceptions);
       if (state === "no-longer-monitored") continue;
       const scope = releaseScope(catalogue, name, r);
       const identity = r.state === "unexpected" ? `${name} (${r.registryDigest})` : name;
@@ -188,17 +202,18 @@ function health(catalogue, monitor, at) {
 function render(value, monitor, at) {
   const rows = document.getElementById("releases");
   rows.replaceChildren();
-  const groups = health(value.catalogue, monitor, at);
+  const exceptions = recordedExceptions(value.catalogue, monitor);
+  const groups = health(value.catalogue, monitor, at, exceptions);
   const entries = Object.entries(value.catalogue.releases).sort().flatMap(([name, r]) => [[name, r], ...Object.values(r.unexpectedDigests || {}).map(entry => [name, unexpectedRecord(entry)])]);
   for (const [name, r] of entries) {
     assert(/^[a-z][a-z0-9-]*\/(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(name) && digest(r.registryDigest), "Invalid release identity");
-    const state = status(r, monitor, at);
+    const state = status(r, monitor, at, exceptions);
     const tr = document.createElement("tr");
     const a = r.latestAttempt;
     const database = a?.database || r.lastKnownVulnerable?.database;
     const databaseText = database ? `Source: ${database.from}; built: ${database.built}; schema: ${database.schemaVersion}; checksum: ${database.checksum || "Unavailable"}${a?.database ? "" : " (last known vulnerable assessment)"}` : "Unavailable";
-    const endTime = monitoringEnd(r);
-    const end = endTime !== null ? new Date(endTime).toISOString() :
+    const endTime = monitoringEnd(r, exceptions);
+    const end = endTime === undefined ? "Policy unavailable" : endTime !== null ? new Date(endTime).toISOString() :
       r.state === "completed" && r.supersededAt ? "Digest exception" : "Not scheduled";
     const workflow = monitor ? `Workflow ${monitor.id}, attempt ${monitor.run_attempt}: ${monitor.status} / ${monitor.conclusion || "pending"}${monitor.stateDeliveryVerified === true ? "; assessment delivery verified" : ""}` : "Workflow unavailable";
     const findings = (r.lastKnownVulnerable?.findings || []).map(f => `${f.id} (${f.severity}); fix: ${f.fix?.state || "unknown"}; versions: ${(f.fix?.versions || []).join(", ") || "not reported"}`).join("; ") || "None recorded";
@@ -220,7 +235,10 @@ function render(value, monitor, at) {
   document.getElementById("summary").textContent = (current.length === 0 ? "No current completed releases." : current.every(s => s === "clean") ? "Current releases have completed delivery and fresh scans with no applicable High/Critical findings at the time checked." : "Current release health needs attention. Review delivery and monitoring status below.") + (publications ? ` ${publications} incomplete, abandoned or unexpected publications also need attention.` : "");
   const historical = Object.values(groups.historical);
   const warnings = historical.filter(s => s !== "clean").length;
-  document.getElementById("historical-summary").textContent = `Historical releases: ${historical.length} monitored (7-day window and digest exceptions); ${warnings} with warnings. Their findings and replacement releases remain listed below.`;
+  const coverage = exceptions
+    ? `${historical.length} monitored (${SUPERSEDED_DAYS}-day window and digest exceptions); ${warnings} with warnings.`
+    : "Monitoring policy unavailable.";
+  document.getElementById("historical-summary").textContent = `Historical releases: ${coverage} Their findings and replacement releases remain listed below.`;
   document.getElementById("monitoring-summary").textContent = groups.monitoringProblems.length ? `Monitoring or delivery needs attention for ${groups.monitoringProblems.length} images. Historical warnings do not excuse missing evidence.` : "Monitoring and delivery evidence is available for all active images.";
 }
 
@@ -235,9 +253,6 @@ async function refresh() {
   document.getElementById("monitoring-summary").textContent = "";
   try {
     const started = Date.now();
-    const extended = await (await get("./monitoring-exceptions.json")).json();
-    assert(Array.isArray(extended) && extended.every(digest), "Invalid monitoring exceptions");
-    exceptions = new Set(extended);
     const first = await history();
     const raw = await (await get("./catalogue.json")).text();
     const value = await verifySnapshot(raw, first);

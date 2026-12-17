@@ -547,11 +547,21 @@ def test_monitor_keeps_historical_scans_and_warns_without_failing_current_health
 
     extended = frozenset({old["registryDigest"]})
     monkeypatch.setattr(monitor, "monitoring_exceptions", lambda: extended)
-    monkeypatch.setattr("container_release.monitoring_exceptions", lambda: extended)
     monitor.begin(tmp_path / "extended")
+    assert history.catalogue["monitoringPolicy"] == {
+        "monitorRunId": "456",
+        "monitorRunAttempt": 1,
+        "supersededDays": 7,
+        "exceptions": [old["registryDigest"]],
+    }
     resumed = read(tmp_path / "extended/plan.json")["targets"]
     assert [target["candidate"]["version"] for target in resumed] == ["0.1.0", "0.1.1"]
     assert history.catalogue["releases"]["bicep/0.1.0"]["latestAttempt"]["outcome"] == "running"
+    monkeypatch.setattr(monitor, "monitoring_exceptions", lambda: pytest.fail("policy reloaded"))
+    monkeypatch.setattr(monitor, "now", lambda: "2026-01-09T01:00:00Z")
+    monitor.finish(tmp_path / "extended")
+    assert emitted[-1]["historical_warnings"] == "1"
+    assert "monitoring extended by digest exception" in summary.read_text()
 
 
 def test_monitor_refuses_an_unknown_digest_exception(monkeypatch, tmp_path, monitor_context):
@@ -1493,7 +1503,7 @@ def test_empty_pages_export_has_no_security_success_claim(tmp_path):
         pass
 
     export(tmp_path, Empty())
-    assert read(tmp_path / "monitoring-exceptions.json") == sorted(monitor.monitoring_exceptions())
+    assert not (tmp_path / "monitoring-exceptions.json").exists()
     assert read(tmp_path / "catalogue.json")["catalogue"]["releases"] == {}
     assert "view report" in (tmp_path / "badge.svg").read_text()
     assert "passing" not in (tmp_path / "badge.svg").read_text()

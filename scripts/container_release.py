@@ -7,13 +7,13 @@ import hashlib
 import json
 import re
 from datetime import UTC, datetime, timedelta
-from functools import cache
 from pathlib import Path
 from typing import Any
 
 from sqlite_vulnerability import not_affected
 
 ROOT = Path(__file__).resolve().parents[1]
+SUPERSEDED_DAYS = 7
 REPOSITORY = "sokolaidev/maf-extensions"
 PREFIX = f"ghcr.io/{REPOSITORY}"
 SIGNER = (
@@ -555,7 +555,6 @@ def unexpected_end(entry: dict[str, Any]) -> datetime | None:
     return timestamp(proof["checkedAt"])
 
 
-@cache
 def monitoring_exceptions() -> frozenset[str]:
     """Only exact registry digests with a reviewed reason extend monitoring."""
     entries = read(ROOT / "docs/security/monitoring-exceptions.json")
@@ -566,12 +565,36 @@ def monitoring_exceptions() -> frozenset[str]:
     return frozenset(require_digest(value) for value in entries)
 
 
-def monitoring_end(record: dict[str, Any]) -> datetime | None:
+def recorded_exceptions(catalogue: dict[str, Any], run_id: str, attempt: int) -> frozenset[str]:
+    """Only the immutable snapshot for this attempt can establish the historical cutoff."""
+    policy = catalogue.get("monitoringPolicy")
+    if (
+        not isinstance(policy, dict)
+        or policy.get("monitorRunId") != run_id
+        or type(policy.get("monitorRunAttempt")) is not int
+        or policy["monitorRunAttempt"] != attempt
+        or policy.get("supersededDays") != SUPERSEDED_DAYS
+        or not isinstance(policy.get("exceptions"), list)
+    ):
+        raise ValueError("Monitoring policy unavailable for this workflow attempt")
+    entries = policy["exceptions"]
+    exceptions = frozenset(require_digest(value) for value in entries)
+    completed = {
+        r["registryDigest"] for r in catalogue["releases"].values() if r["state"] == "completed"
+    }
+    if unknown := exceptions - completed:
+        raise ValueError(f"Unknown monitoring exception digests: {sorted(unknown)}")
+    if len(exceptions) != len(entries):
+        raise ValueError("Duplicate monitoring exception digest")
+    return exceptions
+
+
+def monitoring_end(record: dict[str, Any], exceptions: frozenset[str]) -> datetime | None:
     """Only superseded completed releases outside the exception list age out."""
     if record["state"] == "completed" and record.get("supersededAt"):
-        if record["registryDigest"] in monitoring_exceptions():
+        if record["registryDigest"] in exceptions:
             return None
-        return timestamp(record["supersededAt"]) + timedelta(days=7)
+        return timestamp(record["supersededAt"]) + timedelta(days=SUPERSEDED_DAYS)
     if record["state"] == "abandoned" and record.get("publicExposure") == "absent":
         proof = record.get("absenceProof", {})
         if (
@@ -591,10 +614,12 @@ def monitoring_end(record: dict[str, Any]) -> datetime | None:
     return None
 
 
-def assessment_status(record: dict[str, Any], at: str) -> str:
+def assessment_status(
+    record: dict[str, Any], at: str, exceptions: frozenset[str] = frozenset()
+) -> str:
     """Evaluate freshness on read, preserving failed attempts over older passing scans."""
     clock = timestamp(at)
-    end = monitoring_end(record)
+    end = monitoring_end(record, exceptions)
     if end is not None and clock >= end:
         return "no-longer-monitored"
     attempt = record.get("latestAttempt")
@@ -635,13 +660,15 @@ def release_scope(catalogue: dict[str, Any], name: str) -> str:
     raise ValueError("Completed release has no current or historical scope")
 
 
-def monitoring_health(catalogue: dict[str, Any], at: str) -> dict[str, Any]:
+def monitoring_health(
+    catalogue: dict[str, Any], at: str, exceptions: frozenset[str] = frozenset()
+) -> dict[str, Any]:
     """Keep historical findings visible without masking failed monitoring or publication delivery."""
     validate_catalogue(catalogue)
     groups: dict[str, dict[str, str]] = {"current": {}, "historical": {}, "publication": {}}
     problems = []
     for name, record in sorted(catalogue["releases"].items()):
-        status = assessment_status(record, at)
+        status = assessment_status(record, at, exceptions)
         if status == "no-longer-monitored":
             continue
         groups[release_scope(catalogue, name)][name] = (
