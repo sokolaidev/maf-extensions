@@ -20,7 +20,7 @@ from ._carryover import (
 from ._handed_form import noting
 from ._persisted_view import split_layout_data
 from ._saved_view import _layout_data  # pyright: ignore[reportPrivateUsage]
-from ._view_digest import canonical_json, content_digest
+from ._view_digest import canonical_json, content_digest, item_digest
 
 
 @dataclass(frozen=True)
@@ -148,7 +148,7 @@ def _plain(item: Content) -> dict[str, Any] | str:
         fields = {k: v for k, v in vars(item).items() if v is not None}
         if all(type(v) in (str, bool) or (type(v) is dict and not v) for v in fields.values()):
             return fields
-    digest = content_digest((item,))
+    digest = item_digest(item)
     if digest is None:
         raise ValueError
     return digest

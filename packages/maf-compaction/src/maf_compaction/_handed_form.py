@@ -12,7 +12,7 @@ from typing import Any
 from agent_framework import Content, Message
 
 from ._offload import off_loop
-from ._view_digest import content_digest, json_digest
+from ._view_digest import content_digest, is_per_call, json_digest
 
 _READ_ERRORS = (AttributeError, KeyError, TypeError, ValueError, RecursionError)
 
@@ -110,12 +110,14 @@ def _note(messages: list[Message], enclosing: _Forms | None) -> _Forms:
     forms = _Forms()
     for message in messages:
         try:
-            current = [item.to_dict() for item in message.contents]
+            # A per-call item is no part of the form, as in :func:`content_digest`.
+            items = [item for item in message.contents if not is_per_call(item)]
+            current = [item.to_dict() for item in items]
         except _READ_ERRORS:
             forms.messages[id(message)] = (message, None)
             continue
         handed: list[Any] = []
-        for item, form in zip(message.contents, current, strict=True):
+        for item, form in zip(items, current, strict=True):
             # Inside another block, an item reads as that block was handed it.
             outer = None if enclosing is None else enclosing.items.get(id(item))
             first = (
@@ -155,6 +157,8 @@ def handed_contents_digest(items: Sequence[Content], *, carried: bool = False) -
     try:
         handed: list[Any] = []
         for item in items:
+            if is_per_call(item):
+                continue
             entry = forms.items.get(id(item)) if forms is not None else None
             if entry is not None and entry[0] is item:
                 handed.append(entry[1])

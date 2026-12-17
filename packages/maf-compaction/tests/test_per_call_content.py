@@ -1,0 +1,221 @@
+"""A content item a host adds for one run only is sent, and no stored view reads it."""
+
+from __future__ import annotations
+
+import copy
+import json
+from typing import Any
+
+import pytest
+from agent_framework import Content, Message
+from agent_framework._compaction import (
+    EXCLUDED_KEY,
+    apply_compaction,
+    project_included_messages,
+)
+from test_record_budget import _strategy, _Summarizer
+from test_user_summary_replay import history as user_history
+
+from maf_compaction import (
+    PER_CALL_CONTENT_KEY,
+    CompactionBudgetExceeded,
+    handed_form,
+    is_per_call,
+    mark_per_call,
+)
+from maf_compaction._carryover import CarriedView, Handed
+from maf_compaction._saved_view import resume_saved_view, save_view
+from maf_compaction._toolsummary import build_record_message
+from maf_compaction._view_digest import content_digest, item_digest
+
+pytestmark = pytest.mark.anyio
+
+_BUDGET = 6000
+_REASONING = "The file must be read before it is edited."
+_CALL_ID = "call-1"
+_CALL_MESSAGE = "call"
+_PLAN_MESSAGE = "plan"
+_REASONED = (_PLAN_MESSAGE, _CALL_MESSAGE)
+
+
+def _history() -> list[Message]:
+    turns = user_history()
+    return [
+        *turns[:2],
+        Message("assistant", ["The plan is to read, then edit."], message_id=_PLAN_MESSAGE),
+        *turns[2:],
+        Message(
+            "assistant",
+            [
+                Content.from_text("Reading it first."),
+                Content.from_function_call(_CALL_ID, "read", arguments={"path": "a.txt"}),
+            ],
+            message_id=_CALL_MESSAGE,
+        ),
+        Message(
+            "tool", [Content.from_function_result(_CALL_ID, result="alpha")], message_id="result"
+        ),
+        Message("assistant", ["Done."], message_id="reply"),
+    ]
+
+
+def _reload(messages: list[Message]) -> list[Message]:
+    return [Message.from_dict(json.loads(m.to_json())) for m in messages]
+
+
+def _handed(*, reasoning: bool, marked: bool = True, plan: str | None = None) -> list[Message]:
+    """The stored history as a run is handed it, the reasoning put back in copies or not."""
+    messages = _reload(_history())
+    for at, message in enumerate(messages):
+        if message.message_id not in _REASONED:
+            continue
+        contents = list(message.contents)
+        if plan is not None and message.message_id == _PLAN_MESSAGE:
+            contents[0] = Content.from_text(plan)
+        if reasoning:
+            item = Content.from_text_reasoning(text=_REASONING)
+            contents.insert(0, mark_per_call(item) if marked else item)
+        messages[at] = copy.copy(message)
+        messages[at].contents = contents
+    return messages
+
+
+def _saved(messages: list[Message]) -> dict[str, Any]:
+    """The view a pass over ``messages`` saves: everything up to the plan behind a record."""
+    handed = Handed.take(messages)
+    cut = next(i for i, m in enumerate(messages) if m.message_id == _PLAN_MESSAGE) + 1
+    view: list[Message] = []
+    for message in messages[:cut]:
+        hidden = copy.copy(message)
+        hidden.additional_properties = {EXCLUDED_KEY: True}
+        view.append(hidden)
+    view += [build_record_message("The user asked for an edit."), *messages[cut:]]
+    saved = save_view(CarriedView(handed, view), {})
+    assert saved
+    return json.loads(json.dumps(saved))
+
+
+def _reasoning_sent(messages: list[Message]) -> dict[str | None, bool]:
+    """Whether each included message a host put reasoning back in still carries it."""
+    return {
+        m.message_id: any(c.type == "text_reasoning" and is_per_call(c) for c in m.contents)
+        for m in project_included_messages(messages)
+        if m.message_id in _REASONED
+    }
+
+
+def test_marking_sets_and_clears_the_key_and_leaves_an_unmarked_digest_as_it_was() -> None:
+    item = Content.from_text_reasoning(text=_REASONING)
+    plain = [Content.from_text("Reading it first.")]
+    before = content_digest([item, *plain])
+    assert mark_per_call(item) is item
+    assert item.additional_properties == {PER_CALL_CONTENT_KEY: True} and is_per_call(item)
+    assert content_digest([item, *plain]) == content_digest(plain) != before
+    assert item_digest(item) != item_digest(Content.from_text_reasoning(text=_REASONING))
+    mark_per_call(item, per_call=False)
+    assert not is_per_call(item) and content_digest([item, *plain]) == before
+
+
+@pytest.mark.parametrize("saved_with", [True, False])
+def test_a_view_saved_with_or_without_per_call_items_resumes_on_the_other_list(
+    saved_with: bool,
+) -> None:
+    saved = _saved(_handed(reasoning=saved_with))
+    later = _handed(reasoning=not saved_with)
+    current = Handed.take(later)
+
+    assert resume_saved_view(saved, {}, later, current)
+
+    sent = project_included_messages(later)
+    assert [m.message_id for m in sent][-3:] == [_CALL_MESSAGE, "result", "reply"]
+    assert _reasoning_sent(later) == {_CALL_MESSAGE: not saved_with}
+
+
+@pytest.mark.parametrize("change", ["unmarked reasoning", "plan text"])
+def test_a_view_declines_a_message_that_differs_in_an_unmarked_item(change: str) -> None:
+    saved = _saved(_handed(reasoning=True))
+    later = (
+        _handed(reasoning=True, marked=False)
+        if change == "unmarked reasoning"
+        else _handed(reasoning=True, plan="The plan is to edit at once.")
+    )
+    before = [m.to_dict() for m in later]
+    current = Handed.take(later)
+
+    assert not resume_saved_view(saved, {}, later, current)
+
+    assert current.rebuild_reason == "history_mismatch"
+    assert [m.to_dict() for m in later] == before
+
+
+async def _pass(strategy: Any, messages: list[Message], saved: dict[str, Any] | None) -> None:
+    async def compact(messages: list[Message]) -> bool:
+        try:
+            if saved is not None:
+                strategy.restore_saved_view(saved)
+            return await strategy.compact_before(messages, options={})
+        except CompactionBudgetExceeded:
+            return True
+
+    await apply_compaction(messages, strategy=compact)
+
+
+@pytest.mark.parametrize("noted", [False, True])
+@pytest.mark.parametrize("order", ["marked first", "marked later", "marked both"])
+async def test_a_run_with_per_call_items_and_one_without_resume_each_others_view(
+    order: str, noted: bool
+) -> None:
+    first_with, later_with = {
+        "marked first": (True, False),
+        "marked later": (False, True),
+        "marked both": (True, True),
+    }[order]
+    first = _strategy(_Summarizer(), budget=_BUDGET, policy="shed")
+    handed = _handed(reasoning=first_with)
+    if noted:
+        async with handed_form(handed):
+            await _pass(first, handed, None)
+    else:
+        await _pass(first, handed, None)
+    sent = _reasoning_sent(handed)
+    assert _CALL_MESSAGE in sent and set(sent.values()) == {first_with}
+    saved = first.take_saved_view()
+    assert saved
+    restored = _strategy(_Summarizer(), budget=_BUDGET, policy="shed")
+    restored.restore_session_state(json.loads(json.dumps(first.session_state())))
+    later = _handed(reasoning=later_with)
+
+    if noted:
+        async with handed_form(later):
+            await _pass(restored, later, json.loads(json.dumps(saved)))
+    else:
+        await _pass(restored, later, json.loads(json.dumps(saved)))
+
+    assert restored.calls_resumed == 1
+    sent = _reasoning_sent(later)
+    assert _CALL_MESSAGE in sent and set(sent.values()) == {later_with}
+    # The run's next call is handed the list the pass left, and the one after it new copies.
+    await _pass(restored, later, None)
+    assert restored.carries_view and restored.calls_resumed == 1
+    again = _handed(reasoning=later_with)
+    if noted:
+        async with handed_form(again):
+            await _pass(restored, again, None)
+    else:
+        await _pass(restored, again, None)
+    assert restored.calls_resumed == 2
+    sent = _reasoning_sent(again)
+    assert _CALL_MESSAGE in sent and set(sent.values()) == {later_with}
+
+
+async def test_a_run_whose_unmarked_reasoning_differs_rebuilds() -> None:
+    first = _strategy(_Summarizer(), budget=_BUDGET, policy="shed")
+    await _pass(first, _handed(reasoning=True, marked=False), None)
+    saved = first.take_saved_view()
+    assert saved
+    restored = _strategy(_Summarizer(), budget=_BUDGET, policy="shed")
+    restored.restore_session_state(json.loads(json.dumps(first.session_state())))
+
+    await _pass(restored, _handed(reasoning=False), json.loads(json.dumps(saved)))
+
+    assert restored.calls_resumed == 0

@@ -74,7 +74,7 @@ from ._toolsummary import (  # pyright: ignore[reportPrivateUsage]
     _last_reasoning_index,  # pyright: ignore[reportPrivateUsage]
     _reasoning_prefix_guard_on,  # pyright: ignore[reportPrivateUsage]
 )
-from ._view_digest import content_digest, json_digest
+from ._view_digest import item_digest, json_digest
 
 __all__ = [
     "MAF_FILE_ACCESS_TOOLS",
@@ -401,7 +401,7 @@ def has_resource_edit(message: Message) -> bool:
             and isinstance(argument_marks, dict)
             and occurrence in argument_marks
         ):
-            if argument_marks[occurrence] == content_digest([part]):
+            if argument_marks[occurrence] == item_digest(part):
                 return True
     return False
 
@@ -1343,7 +1343,7 @@ class SupersededResourceCompactionStrategy:
             before_edit(owner.message)
         owner.content.arguments = candidate
         occurrence = _marked_occurrence(owner.message, owner.content)
-        if occurrence is not None and (digest := content_digest([owner.content])) is not None:
+        if occurrence is not None and (digest := item_digest(owner.content)) is not None:
             marks = owner.message.additional_properties.get(SUPERSEDED_ARGUMENTS_KEY)
             owner.message.additional_properties[SUPERSEDED_ARGUMENTS_KEY] = {
                 **(marks if isinstance(marks, dict) else {}),

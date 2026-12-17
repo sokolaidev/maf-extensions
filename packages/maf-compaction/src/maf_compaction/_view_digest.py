@@ -5,9 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Final
 
 from agent_framework import Content
+
+#: Set to True in a content item's ``additional_properties`` by a host that adds the item for one
+#: call or run only and does not store it. No digest of a message's contents reads such an item,
+#: so the message is the same source with it and without it; the item is still sent.
+PER_CALL_CONTENT_KEY: Final[str] = "_per_call_content"
 
 
 def canonical_json(value: Any) -> str:
@@ -38,9 +43,34 @@ def streamed_layout_digest(value: Any) -> str:
     return digest.hexdigest()
 
 
+def mark_per_call(content: Content, *, per_call: bool = True) -> Content:
+    """Mark ``content`` as added for this call or run only, or clear the mark; returns it."""
+    if per_call:
+        content.additional_properties[PER_CALL_CONTENT_KEY] = True
+    else:
+        content.additional_properties.pop(PER_CALL_CONTENT_KEY, None)
+    return content
+
+
+def is_per_call(content: Content) -> bool:
+    """Whether a host marked ``content`` as added for one call or run only."""
+    return bool(content.additional_properties.get(PER_CALL_CONTENT_KEY))
+
+
 def content_digest(items: Sequence[Content]) -> str | None:
-    """Return None when a host's contents cannot be represented in a portable layout."""
+    """Digest a message's contents, leaving out the items a host marked per call.
+
+    Returns None when a host's contents cannot be represented in a portable layout.
+    """
     try:
-        return json_digest([item.to_dict() for item in items])
+        return json_digest([item.to_dict() for item in items if not is_per_call(item)])
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+        return None
+
+
+def item_digest(item: Content) -> str | None:
+    """Digest one item as it stands, whatever its marks; None as for :func:`content_digest`."""
+    try:
+        return json_digest([item.to_dict()])
     except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
         return None
