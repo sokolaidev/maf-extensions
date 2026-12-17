@@ -20,18 +20,18 @@
           "sha256": "deb2e0fcfc6192d2a6ad165a271c3d64012afaf8ebf491867c9e7db8130e0059",
           "provenance": "Upstream v2.12.0 source archive at verified release commit"
         },
-        "go_version": "go1.27.2",
+        "go_version": "go1.27.5",
         "modules": {
-          "golang.org/x/crypto": "v0.58.0",
-          "golang.org/x/mod": "v0.41.0",
-          "golang.org/x/net": "v0.62.0",
+          "golang.org/x/crypto": "v0.60.0",
+          "golang.org/x/mod": "v0.42.0",
+          "golang.org/x/net": "v0.64.0",
           "google.golang.org/grpc": "v1.83.2"
         },
         "module_files": {
-          "go.mod": "b010e32130ce57a99897d37c42a17b8e5e0a69af7a9f3381842ed9791d15a5f9",
-          "go.sum": "9f7e410a1794856b7acb9b5d7d950815d39efd4c5c05fa4ee9b9c9575db9ba05"
+          "go.mod": "c55fb91675f6759813e0c47e8b9b4671c2dd8db27617a98c92c18590e1f9d868",
+          "go.sum": "f05d68aed02e4646c0f02740e5bc57d3949faf936e79d279db20907cb54c2ddf"
         },
-        "sha256": "b18a0cf42f8ddcf4f520a870e9592071ea4e6851573bef58b5a23bb3d4c27b2e"
+        "sha256": "122cb20d8b78ce260f019638164919ebdf3e8223c73524cbe4df25065f980895"
       }
     },
     {
@@ -52,19 +52,19 @@
           "sha256": "11736444c131b584e06bd7c189b724d78f4715975c6f007f4a292b8358e13024",
           "provenance": "Upstream v0.4.0 source archive at verified release commit"
         },
-        "go_version": "go1.27.2",
+        "go_version": "go1.27.5",
         "modules": {
-          "golang.org/x/crypto": "v0.58.0",
-          "golang.org/x/mod": "v0.41.0",
-          "golang.org/x/net": "v0.62.0",
-          "golang.org/x/text": "v0.43.0",
+          "golang.org/x/crypto": "v0.60.0",
+          "golang.org/x/mod": "v0.42.0",
+          "golang.org/x/net": "v0.64.0",
+          "golang.org/x/text": "v0.44.0",
           "google.golang.org/grpc": "v1.83.2"
         },
         "module_files": {
-          "go.mod": "9d7ac8d3509887e40bdaaf7360de1dee4709e7bd50ed8f92bdac045ceebb7aac",
-          "go.sum": "0b1228cfb95b7bdd6e92b1825eeca184de69a9c05b75fcf4ec47e144ff9f2e7d"
+          "go.mod": "a6d66e408ee4f8070e7ac47d1bcd86b23dbb50dd7850693dc6671927dd671dbb",
+          "go.sum": "62639608320d0fd870924f3daa2778b1fd58695034ca8a250393feb59e280e4d"
         },
-        "sha256": "01199fe9e6afbe3bf3a566a64bbee49429cd33fab4d214b8702dc76600ffdb14"
+        "sha256": "dc96053ecc1608101e1e65175501f1f2e9b359988da0e44d8760daa1540f7355"
       }
     },
     {
@@ -85,15 +85,15 @@
           "sha256": "25ed0ce7c721b3a09c15defd00ffa3256c1c98f214fe788cdb2184990d6430d6",
           "provenance": "OpenTofu v3.10.0 source archive at verified release commit"
         },
-        "go_version": "go1.27.2",
+        "go_version": "go1.27.5",
         "modules": {
-          "golang.org/x/net": "v0.62.0"
+          "golang.org/x/net": "v0.64.0"
         },
         "module_files": {
-          "go.mod": "46a545a12090c8da8e38122b2c201927bd1aa96a5b0379ee82c95b1a871a3a24",
-          "go.sum": "c5d2787f63e5bd636693140b03b3b9a4dc30bc675666768317638eaca14e9d3d"
+          "go.mod": "3c19ba0a56d46229f40c29f5494fd9c6fbae610dce3125043640201cb81e10bf",
+          "go.sum": "6d31969fbc6469382c38643dfc8f1903a04c546c581ddf2f087460a658702d6c"
         },
-        "sha256": "1140a0bde66b671bfe86e2cc65a4c0b996a9ee58cc2f8b0fdbd527b951f76053"
+        "sha256": "a00488c88146cc94d9ab2690c5d26efc16e20ea08bf7d3c72540e0a141c7d0b8"
       }
     },
     {
@@ -114,19 +114,19 @@
           "sha256": "0add085dff37898e77b654c378defbcd289569e09f83ab970c4da7adc97ab0a2",
           "provenance": "OpenTofu v4.81.0 source archive at verified release commit"
         },
-        "go_version": "go1.27.2",
+        "go_version": "go1.27.5",
         "modules": {
-          "golang.org/x/crypto": "v0.58.0",
-          "golang.org/x/mod": "v0.41.0",
-          "golang.org/x/net": "v0.62.0",
-          "golang.org/x/text": "v0.43.0",
+          "golang.org/x/crypto": "v0.60.0",
+          "golang.org/x/mod": "v0.42.0",
+          "golang.org/x/net": "v0.64.0",
+          "golang.org/x/text": "v0.44.0",
           "google.golang.org/grpc": "v1.83.2"
         },
         "module_files": {
-          "go.mod": "8e1ad4ea6a346e9f257910e7c7147fbf4c4ac4f109d704309ae9cc70a7c362e3",
-          "go.sum": "e80a233ea5553f68ac30258bf469a28cc922eb8e1b4678da96dbf2ecc45d123f"
+          "go.mod": "35c61c565b3b1701fe2555e60ea3d3111ab17518bc7db517eddad1fb8e5c8946",
+          "go.sum": "61862a0c20f571ba422b90f20168c44a59e99a9ae651b10b4267880d7ddd54c9"
         },
-        "sha256": "1b876e5a4d128b4a184715e713f27ff629a9d59535371edae5b8454919376f6e"
+        "sha256": "b8de3159a94673b3fe81d9779695a2bf9c54d4e18011b5ceef72f4ca148cbca8"
       }
     },
     {
@@ -147,15 +147,15 @@
           "sha256": "158e4f621d4c7ce75c1c62cf2a6fb824be13ee93ac5924be363048dd4f680cd4",
           "provenance": "OpenTofu v2.9.1 source archive at verified release commit"
         },
-        "go_version": "go1.27.2",
+        "go_version": "go1.27.5",
         "modules": {
-          "golang.org/x/net": "v0.62.0"
+          "golang.org/x/net": "v0.64.0"
         },
         "module_files": {
-          "go.mod": "2277c61f5bbd091ea1628c159640183b281fdddc2fdb23bdc03a612e576c2868",
-          "go.sum": "0c733b077da9ead21958111c147e52efdfd8fd6fcae25f7513ca9fdce047844b"
+          "go.mod": "d7c5e4b7673ea96e75a659779af92e040f7a97069b11950c4558f10523c5d143",
+          "go.sum": "acf6e20b976f053c7335622b9b1f35c8094269d4bb601068fc64ad417684ad97"
         },
-        "sha256": "ec05304e103a8ec7b5674c7d2d524c7351e80d6bfa8a6f368e37d20b2582de38"
+        "sha256": "33e9b5f2c3ba56eb8deef1f788e4918c2208ea60966f3acbc11e2bbc69281475"
       }
     },
     {
@@ -176,15 +176,15 @@
           "sha256": "a621b7e0a304e55ac68ac17429293f825486a9086cc5977f485fde6a8d85bd8a",
           "provenance": "OpenTofu v3.3.2 source archive at verified release commit"
         },
-        "go_version": "go1.27.2",
+        "go_version": "go1.27.5",
         "modules": {
-          "golang.org/x/net": "v0.62.0"
+          "golang.org/x/net": "v0.64.0"
         },
         "module_files": {
-          "go.mod": "3fed711bd2f2e555494757cc1a1c857c8085dfc7dd900f978ab29cdc5dc4e9d7",
-          "go.sum": "64b0e94726ae5037a7268f017f4691c7d37d27c35e854011aae40f7916dd31dd"
+          "go.mod": "3c960de229628a416b5241a037e390e5cca4bc8e0ecc150b3c1892102449016d",
+          "go.sum": "40476e9ad03979a97f9b7eef181cf65f63c57cf724bda1bb1a363b0687b63708"
         },
-        "sha256": "07536b5fe7e2d0952604ea8cff16848f52b8ed146e8f6202c2e49d19d30fe231"
+        "sha256": "816185ebd523d32c4de13c17b005e552db3e3723825299cdc31b9b4a755aeab5"
       }
     },
     {
@@ -205,19 +205,19 @@
           "sha256": "a1ce2bca7712f6b295644135486fee8fe45de66acc00c3ba3556eea82c12c8b3",
           "provenance": "Upstream v3.7.2 source archive at verified release commit"
         },
-        "go_version": "go1.27.2",
+        "go_version": "go1.27.5",
         "modules": {
-          "golang.org/x/crypto": "v0.58.0",
-          "golang.org/x/mod": "v0.41.0",
-          "golang.org/x/net": "v0.62.0",
-          "golang.org/x/text": "v0.43.0",
+          "golang.org/x/crypto": "v0.60.0",
+          "golang.org/x/mod": "v0.42.0",
+          "golang.org/x/net": "v0.64.0",
+          "golang.org/x/text": "v0.44.0",
           "google.golang.org/grpc": "v1.83.2"
         },
         "module_files": {
-          "go.mod": "85bfaa7364c695c9e760d507a1aa036f1815d395b8de347d751a8ba0f8e2da49",
-          "go.sum": "24cc70bcb0a0a040bee69388111ac5e174e115619e51dade6b56691ce9abf6cf"
+          "go.mod": "780ab973f1ef22b2448a4ec4bdd86a20b7748a472e3592844be4cd99a808ef29",
+          "go.sum": "558587364962217fb40ec6365fdb8cf3352269c1124fad0bfd8553bb7f8879c9"
         },
-        "sha256": "70589f793c82f302da33b9e766624ea168d5cfa39230fa4b47fc01824afd8fed"
+        "sha256": "57662c60d2ed30aee9326214b074d91cdf6ff03c9967bdb92beead56ba66d7e1"
       }
     },
     {
@@ -238,15 +238,15 @@
           "sha256": "e3a369517f5ba6d0b2da49b39daf0476c2093c3b245d941e204887f1429d0332",
           "provenance": "OpenTofu v0.14.2 source archive at verified release commit"
         },
-        "go_version": "go1.27.2",
+        "go_version": "go1.27.5",
         "modules": {
-          "golang.org/x/net": "v0.62.0"
+          "golang.org/x/net": "v0.64.0"
         },
         "module_files": {
-          "go.mod": "22a99896821aadaeb64d75b2a92a5ec035146b6241a36726c546f25ba46d6101",
-          "go.sum": "60fb37c9a3dfa2aaebc122936f82262a830ef997b93d00af7a89be8c5c3f25d6"
+          "go.mod": "a91fa0aae53205ace9967327f343b7de6e8db13b1c1ec481dcab43b4e527a564",
+          "go.sum": "3cf1c4f0781fe470d219ad2ca5d3f4114bebbaa3caba8eb36ef66a0f3f3cff88"
         },
-        "sha256": "50bca20dc00b6c4b1196bb04f11decab5948366b0ab9ad3c3a94b9025324a87a"
+        "sha256": "09f18218c778f4bc2c2246c3070e4fae056687c38d2432baf72456a6198a75d2"
       }
     },
     {
@@ -267,15 +267,15 @@
           "sha256": "4469500e686b1634dbf7007f0b4efab88ebaf313538737c8fe79190cb9cdaf76",
           "provenance": "OpenTofu v4.4.1 source archive at verified release commit"
         },
-        "go_version": "go1.27.2",
+        "go_version": "go1.27.5",
         "modules": {
-          "golang.org/x/net": "v0.62.0"
+          "golang.org/x/net": "v0.64.0"
         },
         "module_files": {
-          "go.mod": "83ec43b0a56fcff6cb2244d8036702e70f655b0507f722162c03a6383619ce58",
-          "go.sum": "1d97cbcb55a3f065b98ba35e16907279b6972c5875603a39d0758c7808786366"
+          "go.mod": "3d8dc04ce3235a65b44f91b79f7899af1a7aa4839e5566f04fc207a71d32b536",
+          "go.sum": "591c2561d07dbbd5a66dd9f196d8c8e254d5a91962fc5fb1e0016e6756027ed7"
         },
-        "sha256": "8d407591c0ded2188717703d34303065bbdb444029f825a2044fefc7bab935d4"
+        "sha256": "c258fa350b9b61e8f3c5fb0e9af786874a7c0db0e6820c17101ca1d879626b36"
       }
     }
   ],

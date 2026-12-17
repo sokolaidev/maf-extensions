@@ -19,15 +19,15 @@
           "sha256": "fa98baac39c33bec2999ee02de8693fa1e36b2fe10c57e378ba22ee44351c6f1",
           "provenance": "Upstream v3.9.1 source archive at verified release commit"
         },
-        "go_version": "go1.27.2",
+        "go_version": "go1.27.5",
         "modules": {
-          "golang.org/x/net": "v0.62.0"
+          "golang.org/x/net": "v0.64.0"
         },
         "module_files": {
-          "go.mod": "d5b17ee492485530f1ed5a28a80684b14cfbc440039e14f7341dffb93525a2df",
-          "go.sum": "fff4643afad6f6891acd37961065c9d039f493866749757259aae05bde7a130f"
+          "go.mod": "d14b522cf50bfca1d65a5e7b4d19eb8d1f6b2927a0bf248ce2efa262149186f2",
+          "go.sum": "ded6cd62f1be9ff3535af7b2f340c714ffb723579666a87db3ae25444c97aa62"
         },
-        "sha256": "dad8655d28548fbd3db765611a6d017bb4f14e4118986020c1cfe45653786290"
+        "sha256": "de82a72d02f8ad2900d0b91d5e954e1d6274544f01d3df8349b65d31fc0b5dc0"
       }
     }
   ],
