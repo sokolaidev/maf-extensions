@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import copy
 import json
 import os
 import re
@@ -18,71 +17,74 @@ from image_release_needed import git
 from image_remediation_evidence import EvidenceChanging, current, deferred, require_image_scope
 from image_remediation_evidence import acquire_with_retry as acquire
 from image_security_evidence import PROVIDER_MANIFESTS, record, verify_inventory, verify_providers
-from plan_go_remediation import CONTEXT, RECIPE, digest, inputs, locations, owners, semver
+from plan_go_remediation import (
+    CONTEXT,
+    ENGINE_BUILD,
+    RECIPE,
+    digest,
+    inputs,
+    locations,
+    owners,
+    semver,
+)
 from plan_go_remediation import plan as make_plan
 from prepare_container_release import assess
-from prepare_go_remediation import build_shard, prepare, provider_requests
+from prepare_go_remediation import (
+    build_shard,
+    builder_files,
+    prepare,
+    proposed_inputs,
+    provider_requests,
+)
 from terraform_dependencies import load_manifest, verify_built_provider
 
 
 def proposal_files(root: Path, directory: Path) -> dict[str, bytes]:
-    """Accept only planned module overlays and their regenerated provider lock fields."""
+    """Accept only planned builder pins, module overlays and regenerated provider locks."""
     expected = read(directory / "plan.json")
     proposal = read(directory / "proposal.json")
-    documents, hashes = inputs(root)
-    if hashes != expected["inputs"] or proposal.get("schemaVersion") != 1:
-        raise ValueError("Proposal inputs changed")
-    changed = {item["path"] for item in expected["updates"]}
-    if not changed or changed != proposal["files"].keys() or not changed <= documents.keys():
+    wanted, provider_keys, changed = proposed_inputs(root, expected)
+    builders = builder_files(root, expected)
+    files = changed | builders.keys()
+    if proposal.get("schemaVersion") != 1 or not files or files != proposal["files"].keys():
         raise ValueError("Proposal file set differs from planned edits")
-    wanted = copy.deepcopy(documents)
-    planned_providers = {
-        (item["path"], item["owner"]) for item in expected["updates"] if item["path"] != RECIPE
-    }
+    engines = {u["owner"] for u in expected["updates"] if u["path"] == RECIPE}
+    seen = set()
     for update in proposal["companionUpdates"]:
-        if (update["path"], update["owner"]) not in planned_providers:
-            raise ValueError("Unplanned companion owner")
-        source = documents[update["path"]]["providers"][int(update["owner"])]["source_build"]
-        requested = {
-            item["module"]
-            for item in expected["updates"]
-            if (item["path"], item["owner"]) == (update["path"], update["owner"])
-        }
-        if update["module"] not in source["modules"] and update["module"] not in requested:
-            raise ValueError("Unplanned companion module")
-    provider_keys = set()
-    for update in [*expected["updates"], *proposal["companionUpdates"]]:
         name, owner, module = update["path"], update["owner"], update["module"]
-        if name not in changed:
-            raise ValueError("Unplanned companion file")
-        source = (
-            wanted[name]["engines"][owner]["source_build"]
-            if name == RECIPE
-            else wanted[name]["providers"][int(owner)]["source_build"]
-        )
-        if source["modules"].get(module) != update["before"]:
-            raise ValueError("Module update does not start at the expected version")
-        after = semver(update["after"])
-        if update["before"] is not None:
-            before = semver(update["before"])
-            if before[0] != after[0] or after <= before:
-                raise ValueError("Unsafe companion module update")
+        if name == RECIPE and owner in engines:
+            source = wanted[name]["engines"][owner]["source_build"]
+        elif owner.isdecimal() and (name, int(owner)) in provider_keys:
+            source = wanted[name]["providers"][int(owner)]["source_build"]
+        else:
+            raise ValueError("Unplanned companion owner")
+        key = name, owner, module
+        if key in seen or module not in source["modules"]:
+            raise ValueError("Unplanned companion module")
+        seen.add(key)
+        if source["modules"][module] != update["before"]:
+            raise ValueError("Companion update does not start at the expected version")
+        before, after = semver(update["before"]), semver(update["after"])
+        if before[0] != after[0] or after <= before:
+            raise ValueError("Unsafe companion module update")
         source["modules"][module] = update["after"]
-        if name != RECIPE:
-            provider_keys.add((name, int(owner)))
     actual_keys = [(item["path"], item["index"]) for item in proposal["providers"]]
     if len(actual_keys) != len(set(actual_keys)) or set(actual_keys) != provider_keys:
         raise ValueError("Provider package set differs from planned edits")
     payload = {}
     parsed = {}
-    for name in sorted(changed):
+    for name in sorted(files):
         path = directory / "files" / name
         if path.is_symlink() or not path.resolve().is_relative_to(directory.resolve()):
             raise ValueError("Proposal path escapes its artifact")
         if digest(path) != proposal["files"][name]:
             raise ValueError("Proposal bytes changed")
         payload[name] = path.read_bytes()
-        parsed[name] = read(path) if name == RECIPE else load_manifest(payload[name])
+        if name in builders:
+            if payload[name] != builders[name]:
+                raise ValueError("Unexpected Go builder edits")
+        else:
+            parsed[name] = read(path) if name == RECIPE else load_manifest(payload[name])
     for item in proposal["providers"]:
         name, index = item["path"], item["index"]
         provider = parsed[name]["providers"][index]
@@ -98,7 +100,7 @@ def proposal_files(root: Path, directory: Path) -> dict[str, bytes]:
             target[field] = source[field]
     if any(parsed[name] != wanted[name] for name in changed):
         raise ValueError("Proposal changes fields outside the module overlay and lock")
-    if all(payload[name] == (root / name).read_bytes() for name in changed):
+    if all(payload[name] == (root / name).read_bytes() for name in files):
         raise ValueError("Empty remediation proposal")
     return payload
 
@@ -147,6 +149,20 @@ def verify_modules(
     engine = profile.split("-", 1)[0]
     for update in plan["updates"]:
         name, owner = update["path"], update["owner"]
+        if update["module"] == "stdlib":
+            # Provider inventory already checks every source lock against the compiler.
+            if name == ENGINE_BUILD and owner == f"{engine}-build":
+                guest_path = f"/usr/local/bin/{documents[RECIPE]['engines'][engine]['executable']}"
+                versions = {
+                    item["version"]
+                    for item in sbom["artifacts"]
+                    if item.get("type") == "go-module"
+                    and item["name"] == "stdlib"
+                    and guest_path in locations(item)
+                }
+                if versions != {"go" + update["after"]}:
+                    raise ValueError("Engine inventory differs from the proposed compiler")
+            continue
         if name != manifest_name and not (name == RECIPE and owner == engine):
             continue
         source = (
@@ -260,7 +276,10 @@ def qualify(root: Path, work: Path, results: Path) -> dict[str, Any]:
     validate_plan(root, work)
     payload = proposal_files(root, work / "proposal")
     original, baseline_hashes = inputs(root)
-    proposed = {**original, **{name: json.loads(raw) for name, raw in payload.items()}}
+    proposed = {
+        **original,
+        **{name: json.loads(raw) for name, raw in payload.items() if name in original},
+    }
     candidate_hashes = {**baseline_hashes, **read(work / "proposal/proposal.json")["files"]}
     wanted = targets(plan)
     if not wanted or plan["affectedProfiles"] != sorted(PROVIDER_MANIFESTS):
@@ -330,11 +349,10 @@ def qualify(root: Path, work: Path, results: Path) -> dict[str, Any]:
 
 def go_version(root: Path, plan: dict[str, Any]) -> str:
     """Select the declared provider toolchain; mixed toolchains need an explicit adapter."""
-    documents, _ = inputs(root)
+    proposed, providers, _ = proposed_inputs(root, plan)
     versions = {
-        documents[item["path"]]["providers"][int(item["owner"])]["source_build"]["go_version"]
-        for item in plan["updates"]
-        if item["path"] != RECIPE
+        proposed[path]["providers"][index]["source_build"]["go_version"]
+        for path, index in providers
     }
     if not versions:
         return ""

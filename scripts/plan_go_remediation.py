@@ -22,6 +22,12 @@ from terraform_dependencies import load_manifest
 
 CONTEXT = "images/terraform-sandbox"
 RECIPE = f"{CONTEXT}/image.json"
+ENGINE_BUILD = f"{CONTEXT}/Dockerfile"
+PROVIDER_BUILD = f"{CONTEXT}/prepared.Dockerfile"
+# A scan can select a reviewed compiler, never supply a container reference.
+GO_BUILDERS = {
+    "1.27.5": "5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d",
+}
 TOOLING = (
     "scripts/plan_go_remediation.py",
     "scripts/prepare_go_remediation.py",
@@ -201,6 +207,77 @@ def owners(
     return result
 
 
+def builder_stage(raw: bytes, stage: str) -> re.Match[bytes]:
+    """Identify a single immutable Go Alpine builder without touching sibling stages."""
+    matches = list(
+        re.finditer(
+            rb"^FROM golang:(\d+\.\d+\.\d+)-alpine@sha256:[0-9a-f]{64} AS "
+            + re.escape(stage.encode())
+            + rb"(?=\r?$)",
+            raw,
+            re.MULTILINE,
+        )
+    )
+    if len(matches) != 1:
+        raise ValueError(f"Expected one pinned Go stage for {stage}")
+    return matches[0]
+
+
+def plan_compiler(
+    root: Path,
+    documents: dict[str, Any],
+    hashes: dict[str, str],
+    row: dict[str, Any],
+    updates: dict[tuple[str, str, str], dict[str, Any]],
+) -> None:
+    """Map Go standard-library fixes to the compiler that produced each binary."""
+    decisions = row["decisions"]
+    installed = semver(row["installed"].removeprefix("go"))
+    fixes = row["fix"].get("versions") or []
+    candidates = [
+        v
+        for v in GO_BUILDERS
+        if v in fixes and semver(v)[:2] == installed[:2] and semver(v) > installed
+    ]
+    if row["fix"].get("state") != "fixed" or not candidates:
+        decisions.append({"status": "no-compatible-fix"})
+        return
+    target = max(candidates, key=semver)
+    if not row["guestPaths"]:
+        decisions.append({"status": "unmapped-binary"})
+    for guest_path in row["guestPaths"]:
+        mapped = owners(documents, row["profile"], guest_path)
+        if not mapped:
+            decisions.append({"status": "unmapped-binary", "guestPath": guest_path})
+            continue
+        name, owner, _ = mapped[0]
+        path, stage = (
+            (ENGINE_BUILD, f"{owner}-build")
+            if name == RECIPE
+            else (PROVIDER_BUILD, "provider-toolchain")
+        )
+        raw = (root / path).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != hashes[path]:
+            raise ValueError("Go builder changed during planning")
+        previous = builder_stage(raw, stage)[1].decode()
+        decision = {"path": path, "owner": stage, "target": target}
+        if semver(previous)[:2] != installed[:2]:
+            decisions.append({**decision, "status": "unsupported-version"})
+        elif semver(previous) >= semver(target):
+            decisions.append({**decision, "status": "override-already-sufficient"})
+        else:
+            decisions.append({**decision, "status": "update"})
+            key = path, stage, "stdlib"
+            if key not in updates or semver(updates[key]["after"]) < semver(target):
+                updates[key] = {
+                    "path": path,
+                    "owner": stage,
+                    "module": "stdlib",
+                    "before": previous,
+                    "after": target,
+                }
+
+
 def plan(root: Path, directories: list[Path]) -> dict[str, Any]:
     """Produce deterministic proposals without writing source files or resolving dependencies."""
     documents, hashes = inputs(root)
@@ -226,6 +303,13 @@ def plan(root: Path, directories: list[Path]) -> dict[str, Any]:
             }
             findings.append(row)
             decisions = row["decisions"]
+            if (
+                artifact["type"] == "go-module"
+                and artifact["name"] == "stdlib"
+                and re.fullmatch(r"go[0-9]+\.[0-9]+\.[0-9]+", artifact["version"])
+            ):
+                plan_compiler(root, documents, hashes, row, updates)
+                continue
             if artifact["type"] != "go-module" or not module_name(artifact["name"]):
                 decisions.append({"status": "unsupported-component"})
                 continue

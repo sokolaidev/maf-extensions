@@ -743,6 +743,9 @@ def test_sharded_assembly_refuses_incomplete_or_changed_results(sharded_proposal
 
 
 def test_engine_only_proposal_assembles_without_workers(checkout, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        preparation, "resolve_engine", lambda _, config, __: config["source_build"]["modules"]
+    )
     directory = retained(tmp_path)
     expected = planner.plan(checkout, [directory])
     assert preparation.provider_requests(checkout, expected) == {}
@@ -957,6 +960,9 @@ def test_failed_preparation_does_not_publish_partial_files(checkout, tmp_path, m
 
 
 def test_concurrent_output_directory_is_never_replaced(checkout, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        preparation, "resolve_engine", lambda _, config, __: config["source_build"]["modules"]
+    )
     directory = retained(tmp_path)
     expected = planner.plan(checkout, [directory])
     destination = tmp_path / "proposal"
@@ -991,7 +997,9 @@ def test_publication_without_exclusive_rename_support_fails_closed(tmp_path, mon
 
 
 def test_commands_prepare_reviewable_files_and_replanning_is_idempotent(checkout, tmp_path):
-    directory = retained(tmp_path)
+    directory = retained(tmp_path, [finding(module="stdlib", installed="go1.27.3", fixed="1.27.5")])
+    builder = checkout / planner.ENGINE_BUILD
+    builder.write_text(f"FROM golang:1.27.3-alpine@sha256:{'a' * 64} AS terraform-build\n")
     planned, output = tmp_path / "plan.json", tmp_path / "proposal"
     subprocess.run(
         [
@@ -1021,8 +1029,8 @@ def test_commands_prepare_reviewable_files_and_replanning_is_idempotent(checkout
         ],
         check=True,
     )
-    assert read(output / "proposal.json")["files"].keys() == {planner.RECIPE}
-    shutil.copyfile(output / "files" / planner.RECIPE, checkout / planner.RECIPE)
+    assert read(output / "proposal.json")["files"].keys() == {planner.ENGINE_BUILD}
+    shutil.copyfile(output / "files" / planner.ENGINE_BUILD, builder)
     assert planner.plan(checkout, [directory])["updates"] == []
 
 
@@ -1172,3 +1180,46 @@ def test_evidence_hashes_bind_the_parsed_snapshot(tmp_path, monkeypatch, filenam
     _, _, hashes = planner.evidence(directory)
     assert hashes[filename] == hashlib.sha256(raw).hexdigest()
     assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("drift", [False, True])
+def test_engine_graph_uses_verified_source_and_resolves_indirect_pin(
+    checkout, tmp_path, monkeypatch, drift
+):
+    config = read(checkout / planner.RECIPE)["engines"]["opentofu"]
+    modules = config["source_build"]["modules"]
+    modules[MODULE] = "v0.64.0"
+    modules["golang.org/x/mod"] = "v0.41.0"
+    calls = []
+
+    def resolve(requested, directory, env):
+        assert directory == tmp_path
+        assert env["GOTOOLCHAIN"] == "local" and env["GOFLAGS"] == "-mod=mod"
+        assert requested == modules
+        calls.append("resolve")
+        return requested | {"golang.org/x/mod": "v0.42.0"}
+
+    monkeypatch.setattr(preparation, "resolve_modules", resolve)
+    monkeypatch.setattr(subprocess, "run", lambda command, **kw: calls.append(command))
+    revision = "0" * 40 if drift else config["source_build"]["revision"]
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kw: revision)
+    if drift:
+        with pytest.raises(ValueError, match="revision"):
+            preparation.resolve_engine("opentofu", config, tmp_path)
+        assert len(calls) == 1
+    else:
+        result = preparation.resolve_engine("opentofu", config, tmp_path)
+        assert result["golang.org/x/mod"] == "v0.42.0"
+        assert calls[-1] == "resolve"
+    assert calls[0][:2] == ["git", "clone"]
+    assert "v" + config["version"] in calls[0]
+
+
+@pytest.mark.parametrize(
+    "installed,fix", [("go1.26.10", "1.27.5"), ("go1.27.2", "1.27.99"), ("go1.27.5", "1.27.5")]
+)
+def test_compiler_requires_reviewed_patch_on_installed_line(checkout, tmp_path, installed, fix):
+    report = retained(tmp_path, [finding(module="stdlib", installed=installed, fixed=fix)])
+    result = planner.plan(checkout, [report])
+    assert not result["updates"]
+    assert result["findings"][0]["decisions"] == [{"status": "no-compatible-fix"}]

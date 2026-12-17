@@ -270,7 +270,7 @@ def body(state: dict[str, Any], report: dict[str, Any], evidence_url: str) -> st
     changes = (
         "Only planned package version pins change; compiler, runtime and base-image policies remain reviewed inputs."
         if platform
-        else "Only planned module overrides and regenerated provider locks change."
+        else "Review the proposed Go builder pins, module overrides and regenerated provider locks."
     )
     issue = 2517 if platform else 2516
     vendor_note = (
