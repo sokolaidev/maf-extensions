@@ -1,6 +1,7 @@
 """A stored pass may leave its summarizer work to a worker that outlives the run."""
 
 import asyncio
+import copy
 import logging
 
 import pytest
@@ -13,7 +14,7 @@ from test_background_record_merges import (
     running,
     tool_reply,
 )
-from test_record_budget import _history, _size, _strategy, _Summarizer
+from test_record_budget import _history, _size, _strategy, _Summarizer, _tool_group
 from test_session import TOKENIZER, build_stack
 from test_summarizer_records import _history as _tool_history
 from test_summarizer_records import _record_of, _stopped
@@ -35,6 +36,8 @@ from maf_compaction._composed import (
     _RetainedRequestExpired,
     _RunFinished,
 )
+from maf_compaction._session import _TurnSources
+from maf_compaction._toolsummary import _is_written_record
 
 pytestmark = pytest.mark.anyio
 
@@ -307,3 +310,93 @@ async def test_a_handed_over_workers_record_writes_end_at_the_chain_deadline(sto
     else:
         assert len(model.requests) > 1, "a tool round's worker writes every batch, as before"
     await work.close()
+
+
+_HANDED = 7
+
+
+def _two_turns() -> list[Message]:
+    """A turn of two tool groups as the host handed it with the next request, and that run."""
+    run = [*_tool_group(2), *_tool_group(3)]
+    return [*_tool_history(2), *run, Message("assistant", ["Compared."], message_id="answer")]
+
+
+def _rebuilt_run(messages: list[Message], handed: int) -> list[Message]:
+    """The list a host that rebuilds its history hands next: the run's messages under new ids."""
+    rebuilt = copy.deepcopy(messages)
+    for message in rebuilt[handed:]:
+        if message.role in ("assistant", "tool"):
+            message.message_id = f"rebuilt-{message.message_id}"
+    return rebuilt
+
+
+async def _handed_over_writes(handed_sources: int | None) -> tuple[_Summarizer, list[Message]]:
+    """Hand a stored pass's chain over, then pass the list a rebuilding host hands next."""
+    messages = _two_turns()
+    model = _Summarizer(rewrite=_record_of)
+    strategy = _stopped(model, budget=_size(messages) + 60)
+    strategy.user_turns.max_summary_input_tokens = 650
+    work = _RecordMergeWork()
+    work.defer_stored_chain = True
+    work.bind(strategy, None)
+    await strategy(messages)
+
+    token = strategy._request_budget.set(OVER_BUDGET)
+    try:
+        await strategy.stored_call(messages, handed_sources=handed_sources)
+    finally:
+        strategy._request_budget.reset(token)
+    await running(work)
+
+    following = _rebuilt_run(_two_turns(), _HANDED)
+    await strategy(following)
+    await work.close()
+    return model, following
+
+
+async def test_a_handed_over_worker_is_given_what_the_host_handed_the_turn():
+    """#3498: the next run is handed the finished run in another form, and no answer fits it."""
+    model, following = await _handed_over_writes(_HANDED)
+
+    asked = " ".join(str(request) for request in model.requests)
+    assert "CODE-0000" in asked and "CODE-0001" in asked, "the groups the turn was handed"
+    assert "CODE-0002" not in asked and "CODE-0003" not in asked, "the run's own are not asked"
+    assert len(model.requests) == 1
+    written = [message for message in following if _is_written_record(message)]
+    assert written, "and the records written for the handed groups are on the next list"
+
+
+async def test_a_handed_over_worker_given_the_whole_list_writes_for_the_run_too():
+    """Without the count the worker reads the run's groups, as a host that stores them needs."""
+    model, _ = await _handed_over_writes(None)
+
+    asked = " ".join(str(request) for request in model.requests)
+    assert "CODE-0003" in asked
+
+
+@pytest.mark.parametrize(
+    ("covers_run", "mapped", "expected"),
+    [(False, True, 6), (False, False, None), (True, True, None)],
+)
+async def test_the_registry_names_what_the_turn_was_handed(
+    monkeypatch, covers_run, mapped, expected
+):
+    """Only a host whose run comes back in another form, and only a turn still counted."""
+    registry = SessionCompactionRegistry(
+        lambda: build_stack(budget=100_000), stored_view_covers_run=covers_run
+    )
+    session = AgentSession()
+    registry._handed[session.session_id] = _TurnSources(6, mapped=mapped)
+    seen: list[int | None] = []
+
+    async def stored_call(self, messages, *, handed_sources=None):
+        seen.append(handed_sources)
+        return False
+
+    monkeypatch.setattr(
+        ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy, "stored_call", stored_call
+    )
+    with registry.activate(session):
+        await registry._compact_stored(_history(4))
+
+    assert seen == [expected]

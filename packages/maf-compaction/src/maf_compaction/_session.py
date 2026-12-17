@@ -418,12 +418,16 @@ class SessionCompactionRegistry:
         state = self._views.get(session_id)
         if not isinstance(strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy):
             return await strategy(messages)
+        turn = None if self.stored_view_covers_run else self._handed.get(session_id)
+        # A worker this pass hands its chain to is given what the next turn is handed again.
+        handed = turn.count if turn is not None and turn.mapped else None
         if state is None or state.bound is None:
             with strategy._timed_stored_pass():  # pyright: ignore[reportPrivateUsage]
-                return await strategy.stored_call(messages)
-        changed, carried = await strategy.compact_stored(messages, bound=state.bound)
+                return await strategy.stored_call(messages, handed_sources=handed)
+        changed, carried = await strategy.compact_stored(
+            messages, bound=state.bound, handed_sources=handed
+        )
         if carried:
-            turn = None if self.stored_view_covers_run else self._handed.get(session_id)
             if turn is not None and not turn.mapped:
                 write = self._skip_unmapped_view(session_id, turn, strategy)
             else:
@@ -1159,6 +1163,9 @@ def make_session_record_merge_middleware(
             next pass that sends applies the worker's answers, waiting for it if it is still
             running, and enforces the budget. The worker starts no request after
             ``chain_seconds``, record writes included, and each request has its timeout.
+            On a registry with ``stored_view_covers_run=False`` and a view store it is given
+            only what the host handed the turn: the finished run comes back in another form,
+            which no answer about it would match (#3498).
             Requires a host that runs a pass before every model call. Off by default, where
             the stored pass fits the budget itself.
     """

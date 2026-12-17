@@ -84,7 +84,14 @@ from ._background_records import (
     member_key,
     write_snapshot,
 )
-from ._carryover import CarriedView, CarryDecline, Handed, LayoutGap, Resumed
+from ._carryover import (
+    CarriedView,
+    CarryDecline,
+    Handed,
+    LayoutGap,
+    Resumed,
+    _is_transient,  # pyright: ignore[reportPrivateUsage]
+)
 from ._carryover import logger as _carryover_logger
 from ._earlier_layout import EarlierLayout
 from ._handed_form import handed_form
@@ -1109,6 +1116,31 @@ def _pass_mode(
     return f"{PASS_MODE_FULL} (nothing carried or saved)"
 
 
+def _source_at(messages: list[Message], sources: int | None) -> Message | None:
+    """The message after the first ``sources`` a host handed, the recall prompt not counted."""
+    if sources is None:
+        return None
+    for message in messages:
+        if _is_transient(message):
+            continue
+        if sources == 0:
+            return message
+        sources -= 1
+    return None
+
+
+def _before(messages: list[Message], message: Message) -> list[Message]:
+    """``messages`` up to ``message``, found as itself or by its id; all of them otherwise."""
+    for index, candidate in enumerate(messages):
+        if candidate is message:
+            return messages[:index]
+    if durable_message_id(message.message_id):
+        for index, candidate in enumerate(messages):
+            if candidate.message_id == message.message_id:
+                return messages[:index]
+    return messages
+
+
 class _RecordMergeWork:
     """Prepare isolated record answers; only a foreground pass may accept them."""
 
@@ -1237,10 +1269,17 @@ class _RecordMergeWork:
         """Whether a stored pass may leave its chain to a worker started when it returns."""
         return self.defer_stored_chain and self._task is None
 
-    async def start_stored(self) -> None:
-        """Start the worker a stored pass handed its chain to, on the list that pass left."""
+    async def start_stored(self, *, until: Message | None = None) -> None:
+        """Start the worker a stored pass handed its chain to, on the list that pass left.
+
+        ``until`` is the first message of that list the next run is not handed as it is, on a
+        host that hands the finished run back in another form: the worker is given the list
+        before it. No answer about what follows could be matched, so none is asked for.
+        """
         if self._history is None or self.strategy is None or self._task is not None:
             return
+        if until is not None:
+            self._history = _before(self._history, until)
         self.defer_merges = True
         await self._start_worker([], stored=True)
         self._stored = self._task is not None
@@ -4082,7 +4121,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         }
 
     async def compact_stored(
-        self, messages: list[Message], *, bound: str | None = None
+        self,
+        messages: list[Message],
+        *,
+        bound: str | None = None,
+        handed_sources: int | None = None,
     ) -> tuple[bool, bool]:
         """Compact stored history as calling the strategy does, keeping a view of what it left.
 
@@ -4101,7 +4144,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         With the record-merge bundle's ``defer_stored_chain``, a list over the budget is left
         over it: the chain's summarizer work goes to a worker started as this pass returns, and
         nothing is shed or refused here. The next pass that sends applies the answers and holds
-        the list to the budget.
+        the list to the budget. ``handed_sources`` is how many of the list's first messages the
+        host handed the turn, for a host that hands the run's own back in another form: the
+        worker is then given those alone (:meth:`stored_call`).
         """
         with self._timed_stored_pass():
             with self._stage(PassStage.HANDED):
@@ -4112,7 +4157,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     bound = await off_loop(self.view_decisions_digest)
             self._pass_handed = handed
             try:
-                changed = await self.stored_call(messages)
+                changed = await self.stored_call(messages, handed_sources=handed_sources)
             finally:
                 self._pass_handed = None
             with self._stage(PassStage.DECISIONS):
@@ -4124,13 +4169,21 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._saved_view = None
             return changed, True
 
-    async def stored_call(self, messages: list[Message]) -> bool:
+    async def stored_call(
+        self, messages: list[Message], *, handed_sources: int | None = None
+    ) -> bool:
         """Call the strategy on stored history, which nothing is sent from.
 
         With the record-merge bundle's ``defer_stored_chain``, a list over the budget is left
         over it and its chain goes to a worker started as this returns; see
         :meth:`compact_stored`.
+
+        ``handed_sources`` is for a host that hands the next run the finished run's messages in
+        another form: how many of the list's first messages it handed the turn. The worker is
+        given the list up to there. Its answers are matched against the list the next run is
+        handed, and one about the run's own messages would match nothing there (#3498).
         """
+        run_start = _source_at(messages, handed_sources)
         self._stored_pass = True
         self._stored_chain_handed = False
         try:
@@ -4140,7 +4193,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if self._stored_chain_handed:
             self._stored_chain_handed = False
             if self._background is not None:
-                await self._background.start_stored()
+                await self._background.start_stored(until=run_start)
         return changed
 
     def view_decisions_digest(self) -> str:
