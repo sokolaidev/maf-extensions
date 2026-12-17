@@ -107,7 +107,8 @@ def test_published_openclaw_smoke_runs_routinely_and_only_uploads_bounded_eviden
         "github.event_name != 'workflow_dispatch' || !inputs.openclaw_bicep "
         "|| inputs.openclaw_mode == 'smoke'"
     )
-    assert "environment" not in job and "permissions" not in job
+    assert "environment" not in job
+    assert job["permissions"] == {"contents": "read", "attestations": "read"}
     assert job["runs-on"] == "ubuntu-24.04"
     assert "container" not in job
     steps = {step.get("name"): step for step in job["steps"]}
@@ -166,7 +167,7 @@ def test_real_model_requires_explicit_dispatch_and_isolates_credentials():
         "${{ inputs.openclaw_mode == 'model-operator-resume' && 'true' || 'false' }}"
     )
     assert job["environment"] == "live-verify"
-    assert job["permissions"] == {"contents": "read", "id-token": "write"}
+    assert job["permissions"] == {"contents": "read", "attestations": "read", "id-token": "write"}
     assert job["runs-on"] == "ubuntu-24.04" and job["timeout-minutes"] == 25
     steps = {step.get("name"): step for step in job["steps"]}
     download = steps["Download verified published worker and prepared compiler"]["run"]
