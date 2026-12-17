@@ -8,6 +8,14 @@ Read it before touching PyPI settings: much of it is one-time configuration whos
 
 The [shared reporter](../scripts/report_workflow_failure.py) opens issues and adds comments only for checks running on `main` or a release-please branch named `release-please--branches--main--components--<package>`. Checks on other branches, pull request merge refs and tags still show failures in Actions. For a manual run, the selected branch determines whether the reporter sends a notification.
 
+## Actions cache cleanup
+
+[Clean up Actions caches](../.github/workflows/cache-cleanup.yml) removes caches scoped to a closed pull request's merge ref and deletes each provider benchmark's temporary caches after that attempt finishes. At 03:23 UTC every day it also catches caches left by closed PRs and removes entries last accessed at least 48 hours ago, including old entries on `main`. It keeps recently accessed release caches. The workflow never deletes artifacts or changes billing settings.
+
+To preview the daily sweep, run the workflow on `main` with **Apply** unchecked, or run `python scripts/cleanup_actions_caches.py --sweep` with an authenticated GitHub CLI. Check the count and size before selecting **Apply** for a manual cleanup. The daily sweep also covers entries created before this workflow was installed.
+
+Only the repository test shard and the Linux and Windows portable workflow tests save `setup-uv` caches on pushes to `main`. Other jobs can restore matching entries. A provider benchmark needs a writable Actions cache and both jobs in the same attempt. If GitHub reports a read-only cache, check the Actions budget and cache usage, then rerun the entire benchmark once writes are available.
+
 ## CodeQL setup
 
 The [advanced CodeQL workflow](../.github/workflows/codeql.yml) analyzes Actions, JavaScript/TypeScript, Python, Rust and Go with the security-extended suite. Go uses [an explicit build](../scripts/codeql_go.py): each proxy's Dockerfile supplies the upstream commit and Go version, its patch and dependency manifests reconstruct the production module, and the standalone Go tools, dependency import anchors and credential tests are built too. CodeQL path transforms retain the original credential source paths. A database source-archive check requires all nine owned source and test files with their original bytes before upload. New tracked Go files require an explicit build decision.

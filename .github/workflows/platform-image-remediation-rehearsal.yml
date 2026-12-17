@@ -47,6 +47,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
       - name: Acquire the requested rehearsal case
         id: acquire
         env:
@@ -77,6 +79,8 @@ jobs:
           ref: ${{ needs.acquire.outputs.source }}
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: platform-rehearsal-plan-${{ github.run_attempt }}
@@ -119,6 +123,8 @@ jobs:
           ref: ${{ needs.acquire.outputs.source }}
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: platform-rehearsal-plan-${{ github.run_attempt }}
@@ -145,6 +151,8 @@ jobs:
           ref: ${{ needs.acquire.outputs.source }}
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: platform-rehearsal-plan-${{ github.run_attempt }}

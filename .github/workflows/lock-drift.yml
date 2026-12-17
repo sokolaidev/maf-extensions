@@ -57,6 +57,8 @@ jobs:
       - name: Install uv
         # Pinned to the commit v5 resolves to: a moving tag is a supply-chain hole.
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
 
       # The distributions come from the script rather than being spelled again here. Two lists
       # drift, and the one that drifts silently is the one that upgrades nothing.

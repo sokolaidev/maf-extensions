@@ -47,6 +47,7 @@ jobs:
       - if: github.event_name == 'workflow_dispatch' && (inputs.mxc_stream_kernel || inputs.mxc_streams)
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          save-cache: false
           python-version: "3.12"
       - name: Build pinned experimental kernel
         if: github.event_name == 'workflow_dispatch' && (inputs.mxc_stream_kernel || inputs.mxc_streams)
@@ -85,6 +86,7 @@ jobs:
       - if: github.event_name == 'workflow_dispatch' && inputs.mxc_streams
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          save-cache: false
           python-version: "3.12"
       - name: Permit runner-owned KVM access
         if: github.event_name == 'workflow_dispatch' && inputs.mxc_streams && runner.os == 'Linux'
@@ -148,6 +150,7 @@ jobs:
       - if: github.event_name == 'workflow_dispatch' && inputs.mxc_files
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          save-cache: false
           python-version: "3.12"
       - name: Build pinned experimental kernel
         if: github.event_name == 'workflow_dispatch' && inputs.mxc_files
@@ -186,6 +189,7 @@ jobs:
       - if: github.event_name == 'workflow_dispatch' && inputs.mxc_files
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          save-cache: false
           python-version: "3.12"
       - name: Permit runner-owned KVM access
         if: github.event_name == 'workflow_dispatch' && inputs.mxc_files && runner.os == 'Linux'
@@ -291,6 +295,7 @@ jobs:
       - if: github.event_name == 'workflow_dispatch' && inputs.mxc_v1 != 'off'
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          save-cache: false
           python-version: "3.12"
       - name: Permit runner-owned KVM access
         if: github.event_name == 'workflow_dispatch' && inputs.mxc_v1 != 'off' && runner.os == 'Linux'
@@ -359,6 +364,7 @@ jobs:
       - if: github.event_name == 'workflow_dispatch' && inputs.mxc_v11 != 'off'
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          save-cache: false
           python-version: "3.12"
       - name: Permit runner-owned KVM access
         if: github.event_name == 'workflow_dispatch' && inputs.mxc_v11 != 'off' && runner.os == 'Linux'

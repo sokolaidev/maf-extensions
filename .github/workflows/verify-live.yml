@@ -180,6 +180,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
 
       - name: Check the live configuration is present
         env:
@@ -281,6 +283,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
 
       # Fail early and by name if the environment was never configured — azure/login's own
       # error for an empty client-id does not say which field is missing.
@@ -424,6 +428,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
 
       # Fail early and by name if the environment was never configured — azure/login's own
       # error for an empty client-id does not say which field is missing, which is the whole
@@ -543,6 +549,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
 
       - name: Check the live configuration is present
         env:
@@ -641,6 +649,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
 
       - name: Check the live configuration is present
         env:
@@ -752,6 +762,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
 
       # The federation inputs azure/login needs and the two model variables the sample reads —
       # there is no sandbox configuration for this backend. azure/login's own error for an empty
@@ -862,6 +874,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
 
       - name: Check the live configuration is present
         env:
@@ -964,6 +978,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
 
       - name: Check the live configuration is present
         env:
@@ -1073,6 +1089,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
 
       - name: Check the live configuration is present
         env:
@@ -1185,6 +1203,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
 
       # The host sample must use the compiler identity in the selected checkout's image recipe.
       - name: Install the bicep CLI
@@ -1299,6 +1319,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
 
       - name: Wait for this runner's PyPI edge to serve the release
         if: ${{ inputs.version != '' }}
@@ -1382,6 +1404,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
 
       - name: Check the live configuration is present
         env:
@@ -1508,6 +1532,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
 
       - name: Wait for this runner's PyPI edge to serve the release
         if: ${{ inputs.version != '' }}
@@ -1583,6 +1609,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
 
       - name: Check the live configuration is present
         env:
@@ -1706,6 +1734,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
 
       # The same nine sample 03's job checks: the six this sample reads — no registry and no
       # image variable, because CODEACT_IMAGE is a hardcoded reference — plus the three
@@ -1841,6 +1871,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
 
       # Sample 14's nine, unchanged: this sample boots the same disk image and reads the same
       # six variables, so a group already serving 14 needs nothing new imported.
@@ -1955,6 +1987,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
 
       # The model's configuration only: on docker the sample reads no sandbox variable.
       - name: Check the live configuration is present
@@ -2061,6 +2095,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
 
       - name: Check the live configuration is present
         env:
@@ -2168,6 +2204,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
 
       - name: Check the live configuration is present
         env:
@@ -2265,6 +2303,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
 
       - name: Check the live configuration is present
         env:
@@ -2379,6 +2419,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
 
       # The five the suite reads plus the three azure/login consumes. No model variables: this
       # job calls no model. BICEP_SANDBOX_IMAGE is here because it supplies the guest below —
@@ -2472,6 +2514,8 @@ jobs:
           sparse-checkout: scripts
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
       - name: Check the live configuration is present
         env:
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
@@ -2564,6 +2608,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
 
       - name: Check the live configuration is present
         env:
@@ -2672,6 +2718,8 @@ jobs:
             images
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
       - name: Check the live configuration is present
         env:
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
@@ -2769,6 +2817,8 @@ jobs:
             images
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
       - name: Check the live configuration is present
         env:
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
@@ -2872,6 +2922,8 @@ jobs:
             images
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
       - name: Check the live configuration is present
         env:
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
@@ -2974,6 +3026,8 @@ jobs:
             images
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
       - name: Check the live configuration is present
         env:
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
@@ -3052,6 +3106,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
       - uses: ./.github/actions/setup-wslc
       - name: Qualify execution, file transfer and removal
         run: |
@@ -3106,6 +3162,8 @@ jobs:
           sparse-checkout: scripts
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
       - uses: ./.github/actions/setup-wslc
       - name: Qualify execution, file transfer and removal
         run: |
@@ -3201,6 +3259,8 @@ jobs:
           sparse-checkout: scripts
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
       - uses: ./.github/actions/setup-wslc
       - name: Qualify execution, file transfer and removal
         run: |
@@ -3295,6 +3355,8 @@ jobs:
           path: .harness
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
       - name: Sign in to Azure with OIDC
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
@@ -3388,6 +3450,8 @@ jobs:
             images
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
       - name: Check the live configuration is present
         env:
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
@@ -3480,6 +3544,8 @@ jobs:
           sparse-checkout: scripts
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
       - name: Check the live configuration is present
         env:
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
@@ -3565,6 +3631,8 @@ jobs:
           sparse-checkout: scripts
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
       - name: Check the live configuration is present
         env:
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
@@ -3659,6 +3727,8 @@ jobs:
             images
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
       - name: Wait for this runner's PyPI edge to serve the release
         if: ${{ inputs.version != '' && inputs.source != 'branch' }}
         env:
