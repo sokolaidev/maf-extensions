@@ -546,3 +546,21 @@ def test_a_stored_record_between_sources_restores_with_marked_text_before_it(
         stored[1].contents.insert(0, mark_per_call(Content.from_text("Sent on this run only.")))
 
     assert resume_saved_view(json.loads(json.dumps(saved)), {}, stored, Handed.take(stored))
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_a_reply_echoing_a_record_after_every_source_restores_with_marked_items_before_it(
+    marked: bool,
+) -> None:
+    """After every source an echo is new history, whatever a host put in front of it."""
+    asked = Message("user", ["Edit a.txt."], message_id="asked")
+    reply = Message("assistant", ["Done."], message_id="reply")
+    record = build_record_message("The user asked for an edit.")
+    saved = save_view(CarriedView(Handed.take([asked, reply]), [asked, record, reply]), {})
+    assert saved is not None
+    echo = Message("assistant", [record.text], message_id="echo")
+    if marked:
+        echo.contents.insert(0, mark_per_call(Content.from_text_reasoning(text=_REASONING)))
+    later = [*_reload([asked, reply]), echo]
+
+    assert resume_saved_view(json.loads(json.dumps(saved)), {}, later, Handed.take(later))

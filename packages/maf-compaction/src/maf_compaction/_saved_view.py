@@ -223,7 +223,7 @@ def _layout_data(
                     or known_links[0]
                     or member.additional_properties.get(EXCLUDED_KEY)
                     or member.additional_properties.get(PRESERVED_KEY)
-                    or is_generated_message(member)
+                    or is_generated_message(_without_per_call(member))
                 ):
                     required = max(required, i + 1)
             flags = {_flags(dict(state[3])) for state in accepted}
@@ -525,10 +525,9 @@ def _match(
     for at in range(consumed, len(messages)):
         form = current.form(at)
         # After every source, an echo is new history here too.
-        if is_generated_message(messages[at]) or (
-            form is not None
-            and unmatched[form]
-            and not (complete and is_compaction_echo(messages[at]))
+        stored = _without_per_call(messages[at])
+        if is_generated_message(stored) or (
+            form is not None and unmatched[form] and not (complete and is_compaction_echo(stored))
         ):
             _declined(current, DeclineReason.TRAILING, at=at, message=messages[at])
             return None
