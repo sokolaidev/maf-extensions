@@ -7,7 +7,7 @@ import json
 from typing import Any
 
 import pytest
-from agent_framework import Content, Message
+from agent_framework import CharacterEstimatorTokenizer, Content, Message
 from agent_framework._compaction import (
     EXCLUDED_KEY,
     GROUP_ANNOTATION_KEY,
@@ -26,6 +26,7 @@ from maf_compaction import (
     mark_per_call,
 )
 from maf_compaction._carryover import CarriedView, Handed
+from maf_compaction._media import annotate_token_counts
 from maf_compaction._saved_view import resume_saved_view, save_view
 from maf_compaction._toolsummary import build_record_message
 from maf_compaction._view_digest import content_digest, item_digest
@@ -426,99 +427,89 @@ def test_a_marked_call_and_an_unmarked_recall_call_get_distinct_identities() -> 
     assert _identity_forms(message, 0).isdisjoint(_identity_forms(message, 1))
 
 
-def _counted_kept(*contents: Content) -> Message:
-    message = Message("assistant", list(contents), message_id="kept")
-    message.additional_properties = {GROUP_ANNOTATION_KEY: {GROUP_TOKEN_COUNT_KEY: 40}}
-    return message
+class _Tally(CharacterEstimatorTokenizer):
+    """Counts how many messages it was asked to count."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    def count_tokens(self, text: str) -> int:
+        self.calls += 1
+        return super().count_tokens(text)
 
 
 def _count(message: Message) -> int | None:
     return message.additional_properties[GROUP_ANNOTATION_KEY].get(GROUP_TOKEN_COUNT_KEY)
 
 
-@pytest.mark.parametrize("staged", [False, True])
-@pytest.mark.parametrize("change", ["added", "removed", "grown", "none"])
-def test_a_kept_message_whose_marked_items_changed_is_counted_again(
-    change: str, staged: bool
+def _fresh_count(message: Message) -> int | None:
+    probe = Message(message.role, list(message.contents), message_id=message.message_id)
+    annotate_token_counts([probe], tokenizer=CharacterEstimatorTokenizer())
+    return _count(probe)
+
+
+_PATHS = ("kept", "staged", "mixed", "shared copy", "inserted record")
+_CHANGES = ("added", "removed", "grown", "none")
+
+
+@pytest.mark.parametrize("change", _CHANGES)
+@pytest.mark.parametrize("path", _PATHS)
+def test_a_resumed_message_is_counted_with_the_marked_items_it_now_holds(
+    path: str, change: str
 ) -> None:
-    """The kept list's count was taken with the last call's marked items, not this call's."""
+    """Whichever way a view resumes, a count taken with other marked items is taken again."""
     reasoning = mark_per_call(Content.from_text_reasoning(text=_REASONING))
-    text = Content.from_text("Reading it first.")
-    stored = _counted_kept(*([text] if change == "added" else [reasoning, text]))
-    shared = stored.additional_properties[GROUP_ANNOTATION_KEY]
-    handed = Handed.take([stored])
-    if staged:
-        # As a package edit left it, which skips the form check.
-        handed.staged[0] = handed.digests[0] or ""
-    view = CarriedView(handed, [stored])
+    held = [] if change == "added" else [reasoning]
+    reply = Message("assistant", ["Done."], message_id="reply")
+    if path == "inserted record":
+        target = build_record_message("The user asked for an edit.")
+        target.contents[:0] = held
+        built = [target, reply]
+        handed = Handed.take([reply])
+    else:
+        target = Message("assistant", [*held, Content.from_text("Reading it.")], message_id="kept")
+        built = [target, reply]
+        handed = Handed.take(list(built))
+        if path == "staged":
+            # As the package's own edit left it, which skips the form check.
+            handed.staged[0] = handed.digests[0] or ""
+    annotate_token_counts(built, tokenizer=CharacterEstimatorTokenizer())
+    view = CarriedView(handed, list(built))
+    messages = list(built)
+    if path == "mixed":
+        messages[1] = copy.copy(reply)
+    elif path == "shared copy":
+        # A shallow copy shares the kept message's annotation, and so its count.
+        messages[0] = copy.copy(target)
+        messages[0].contents = list(target.contents)
+    contents = messages[0].contents
     if change == "added":
-        stored.contents.insert(0, reasoning)
+        contents.insert(0, reasoning)
     elif change == "removed":
-        del stored.contents[0]
+        del contents[0]
     elif change == "grown":
         reasoning.text = _REASONING * 50
-    messages = [stored]
 
-    resumed = view.resume(messages, Handed.take(messages))
+    assert view.resume(messages, Handed.take(messages)) is not None
+    tally = _Tally()
+    annotate_token_counts(messages, tokenizer=tally)
 
-    assert resumed is not None
-    assert _count(stored) == (40 if change == "none" else None)
-    assert shared == {GROUP_TOKEN_COUNT_KEY: 40}
+    assert _count(messages[0]) == _fresh_count(messages[0])
+    if change == "none":
+        assert tally.calls == 0
 
 
-def test_a_marked_item_removed_then_restored_on_the_kept_list_is_counted_each_time() -> None:
-    """A continuing view records the items its own pass counted, not the first view's."""
+def test_a_count_from_an_index_reaches_back_to_a_message_whose_marked_items_changed() -> None:
+    """A caller counting only from the end still gets the changed message counted again."""
     reasoning = mark_per_call(Content.from_text_reasoning(text=_REASONING))
-    stored = _counted_kept(reasoning, Content.from_text("Reading it first."))
-    view = CarriedView(Handed.take([stored]), [stored])
-    messages = [stored]
-    counts: list[int | None] = []
-    for change in ("remove", "restore"):
-        if change == "remove":
-            del stored.contents[0]
-        else:
-            stored.contents.insert(0, reasoning)
-        assert view.resume(messages, Handed.take(messages)) is not None
-        counts.append(_count(stored))
-        # The pass counts it again, and leaves a view that continues this one.
-        stored.additional_properties[GROUP_ANNOTATION_KEY][GROUP_TOKEN_COUNT_KEY] = 30
-        view = CarriedView(Handed.take(messages), list(messages), continuing=view)
+    messages = [
+        Message("assistant", [Content.from_text("Reading it.")], message_id="kept"),
+        Message("assistant", ["Done."], message_id="reply"),
+    ]
+    annotate_token_counts(messages, tokenizer=CharacterEstimatorTokenizer())
+    messages[0].contents.insert(0, reasoning)
 
-    assert counts == [None, None]
+    annotate_token_counts(messages, tokenizer=CharacterEstimatorTokenizer(), from_index=1)
 
-
-@pytest.mark.parametrize("change", ["removed", "none"])
-def test_a_copy_sharing_the_kept_annotation_is_counted_again_when_marked_items_changed(
-    change: str,
-) -> None:
-    """A shallow copy with the kept message's own annotation stands in for it unchanged."""
-    reasoning = mark_per_call(Content.from_text_reasoning(text=_REASONING))
-    text = Content.from_text("Reading it first.")
-    stored = _counted_kept(reasoning, text)
-    view = CarriedView(Handed.take([stored]), [stored])
-    loaded = copy.copy(stored)
-    loaded.contents = [text] if change == "removed" else [reasoning, text]
-    messages = [loaded]
-
-    resumed = view.resume(messages, Handed.take(messages))
-
-    assert resumed is not None and resumed.restored
-    assert messages[0] is loaded
-    assert _count(loaded) == (None if change == "removed" else 40)
-    assert _count(stored) == 40
-
-
-def test_a_kept_message_beside_a_fresh_copy_is_counted_again_when_marked_items_changed() -> None:
-    """A list mixing kept messages with fresh copies resumes the stored way, kept ones as-is."""
-    reasoning = mark_per_call(Content.from_text_reasoning(text=_REASONING))
-    kept = _counted_kept(Content.from_text("Reading it first."))
-    reply = Message("assistant", ["Done."], message_id="reply")
-    view = CarriedView(Handed.take([kept, reply]), [kept, reply])
-    kept.contents.insert(0, reasoning)
-    messages = [kept, copy.copy(reply)]
-
-    resumed = view.resume(messages, Handed.take(messages))
-
-    assert resumed is not None and resumed.restored
-    assert messages[0] is kept
-    assert _count(kept) is None
+    assert _count(messages[0]) == _fresh_count(messages[0])

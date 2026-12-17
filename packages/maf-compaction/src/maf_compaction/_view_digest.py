@@ -80,6 +80,26 @@ def content_digest(items: Sequence[Content]) -> str | None:
         return None
 
 
+#: What :func:`per_call_digest` gives for marked items it cannot read: never a match.
+UNREADABLE_PER_CALL: Final = "unreadable"
+
+
+def per_call_digest(items: Sequence[Content]) -> str | None:
+    """One digest of the items a host marked per call, read whole; None when there are none."""
+    for item in items:
+        if PER_CALL_CONTENT_KEY in item.additional_properties:
+            break
+    else:
+        return None
+    marked = [item for item in items if is_per_call(item)]
+    if not marked:
+        return None
+    try:
+        return json_digest([item.to_dict() for item in marked])
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+        return UNREADABLE_PER_CALL
+
+
 def item_digest(item: Content) -> str | None:
     """Digest one item as it stands, whatever its marks; None as for :func:`content_digest`."""
     try:
