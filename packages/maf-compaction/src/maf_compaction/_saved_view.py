@@ -141,6 +141,13 @@ def _unlinked(links: Any) -> Any:
     return tuple(pair for pair in links if pair[0] not in _LINKS)
 
 
+def _without_per_call(message: Message) -> Message:
+    """The message as stored: a host's per-call items are sent with it, never stored with it."""
+    stored = copy(message)
+    stored.contents = [item for item in message.contents if not is_per_call(item)]
+    return stored
+
+
 def _insertable(message: Message) -> bool:
     return (
         len(message.contents) == 1
@@ -243,9 +250,7 @@ def _layout_data(
         for message in carried.view[first_member:]:
             position = positions.get(id(message))
             if position is None:
-                # A host's per-call items are sent with it, and never stored with it.
-                inserted = copy(message)
-                inserted.contents = [item for item in message.contents if not is_per_call(item)]
+                inserted = _without_per_call(message)
                 if not _insertable(inserted):
                     return LayoutGap.FOREIGN
                 order.append({"insert": inserted.to_dict()})
@@ -452,9 +457,11 @@ def _match(
         # Once every source is matched, a model reply repeating a note or a record is no copy of
         # one: it ends the matched part, as new history the pass excludes as an echo (#3067).
         # Between sources it stands where a stored copy would, and is read as one.
-        elif unmatched[digest] and not (position >= len(sources) and is_compaction_echo(message)):
+        elif unmatched[digest] and not (
+            position >= len(sources) and is_compaction_echo(_without_per_call(message))
+        ):
             slot, behind = None, False
-            if is_generated_message(message):
+            if is_generated_message(_without_per_call(message)):
                 # An id-less copy is numbered here, and fits an id-less note too.
                 ids = [numbered[index].message_id]
                 if not message.message_id:

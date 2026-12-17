@@ -529,3 +529,20 @@ def test_an_inserted_record_saves_without_the_marked_items_a_host_added_to_it() 
 
     assert plain is not None
     assert saved(marked=True) == plain
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_a_stored_record_between_sources_restores_with_marked_text_before_it(
+    marked: bool,
+) -> None:
+    """The record is recognized by what is stored of it, whatever a host put in front."""
+    asked = Message("user", ["Edit a.txt."], message_id="asked")
+    reply = Message("assistant", ["Done."], message_id="reply")
+    record = build_record_message("The user asked for an edit.")
+    saved = save_view(CarriedView(Handed.take([asked, reply]), [asked, record, reply]), {})
+    assert saved is not None
+    stored = _reload([asked, record, reply])
+    if marked:
+        stored[1].contents.insert(0, mark_per_call(Content.from_text("Sent on this run only.")))
+
+    assert resume_saved_view(json.loads(json.dumps(saved)), {}, stored, Handed.take(stored))
