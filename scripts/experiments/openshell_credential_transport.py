@@ -62,6 +62,7 @@ class GuestHTTPS:
         except (
             http.client.RemoteDisconnected,
             http.client.IncompleteRead,
+            ConnectionAbortedError,
             ConnectionResetError,
             BrokenPipeError,
             ssl.SSLEOFError,
@@ -99,6 +100,7 @@ def transport_outcome(observed, event, *, followup):
     if observed.get("closed_during_request") in (
         "RemoteDisconnected",
         "IncompleteRead",
+        "ConnectionAbortedError",
         "ConnectionResetError",
         "BrokenPipeError",
         "SSLEOFError",

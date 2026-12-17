@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 import unittest
@@ -34,7 +33,7 @@ class RemediationDispatchTests(unittest.TestCase):
         for workflow in dispatch.WORKFLOWS:
             with self.subTest(workflow=workflow):
                 with (
-                    patch.dict(os.environ, ENV, clear=True),
+                    patch("os.environ", ENV.copy()),
                     patch.object(dispatch.subprocess, "run") as run,
                 ):
                     dispatch.dispatch(workflow)
@@ -60,7 +59,7 @@ class RemediationDispatchTests(unittest.TestCase):
     def test_only_go_receives_the_failed_release_run(self):
         for workflow in dispatch.WORKFLOWS:
             with (
-                patch.dict(os.environ, ENV | {"FAILED_RELEASE_RUN_ID": "321"}, clear=True),
+                patch("os.environ", ENV | {"FAILED_RELEASE_RUN_ID": "321"}),
                 patch.object(dispatch.subprocess, "run") as run,
             ):
                 dispatch.dispatch(workflow)
@@ -71,7 +70,7 @@ class RemediationDispatchTests(unittest.TestCase):
 
     def test_chrome_requests_security_delivery_without_a_package_justification(self):
         with (
-            patch.dict(os.environ, ENV, clear=True),
+            patch("os.environ", ENV.copy()),
             patch.object(dispatch.subprocess, "run") as run,
         ):
             dispatch.dispatch("chrome-image-update.yml")
@@ -84,7 +83,7 @@ class RemediationDispatchTests(unittest.TestCase):
             for disabled in ("", "false"):
                 with self.subTest(workflow=workflow, disabled=disabled):
                     with (
-                        patch.dict(os.environ, ENV | {flag: disabled}, clear=True),
+                        patch("os.environ", ENV | {flag: disabled}),
                         patch.object(dispatch.subprocess, "run") as run,
                     ):
                         dispatch.dispatch(workflow)
@@ -92,7 +91,7 @@ class RemediationDispatchTests(unittest.TestCase):
 
     def test_platform_enable_flag_is_independent_of_go_and_chrome(self):
         with (
-            patch.dict(os.environ, ENV | {"IMAGE_REMEDIATION_ENABLED": "false"}, clear=True),
+            patch("os.environ", ENV | {"IMAGE_REMEDIATION_ENABLED": "false"}),
             patch.object(dispatch.subprocess, "run") as run,
         ):
             dispatch.dispatch("platform-image-remediation.yml")
@@ -105,7 +104,7 @@ class RemediationDispatchTests(unittest.TestCase):
         ):
             with self.subTest(change=change):
                 with (
-                    patch.dict(os.environ, ENV | change, clear=True),
+                    patch("os.environ", ENV | change),
                     patch.object(dispatch.subprocess, "run") as run,
                 ):
                     with self.assertRaisesRegex(ValueError, "trusted main"):
@@ -117,14 +116,13 @@ class RemediationDispatchTests(unittest.TestCase):
             for workflow in dispatch.WORKFLOWS:
                 with (
                     self.subTest(evidence_attempt=evidence_attempt, workflow=workflow),
-                    patch.dict(
-                        os.environ,
+                    patch(
+                        "os.environ",
                         ENV
                         | {
                             "GITHUB_RUN_ATTEMPT": "2",
                             "MONITOR_EVIDENCE_ATTEMPT": evidence_attempt,
                         },
-                        clear=True,
                     ),
                     patch.object(dispatch.subprocess, "run") as run,
                 ):
@@ -136,10 +134,9 @@ class RemediationDispatchTests(unittest.TestCase):
         for workflow in dispatch.WORKFLOWS:
             with (
                 self.subTest(workflow=workflow),
-                patch.dict(
-                    os.environ,
+                patch(
+                    "os.environ",
                     ENV | {"GITHUB_RUN_ATTEMPT": "2", "MONITOR_EVIDENCE_ATTEMPT": "2"},
-                    clear=True,
                 ),
                 patch.object(dispatch.subprocess, "run") as run,
             ):
@@ -150,10 +147,9 @@ class RemediationDispatchTests(unittest.TestCase):
         for attempt in ("", "0", "invalid"):
             with (
                 self.subTest(attempt=attempt),
-                patch.dict(
-                    os.environ,
+                patch(
+                    "os.environ",
                     ENV | {"GITHUB_RUN_ATTEMPT": attempt, "MONITOR_EVIDENCE_ATTEMPT": attempt},
-                    clear=True,
                 ),
                 patch.object(dispatch.subprocess, "run") as run,
             ):
@@ -163,7 +159,7 @@ class RemediationDispatchTests(unittest.TestCase):
 
     def test_api_failure_is_not_reported_as_success(self):
         with (
-            patch.dict(os.environ, ENV, clear=True),
+            patch("os.environ", ENV.copy()),
             patch.object(
                 dispatch.subprocess, "run", side_effect=subprocess.CalledProcessError(1, ["gh"])
             ),

@@ -140,8 +140,8 @@ class TestImageIssueReporting(unittest.TestCase):
                 patch.object(attention, "retained_scan_order", return_value={}),
                 patch.object(attention, "notify", side_effect=OSError("Issue write failed")),
                 patch.object(sys, "argv", ["report_remediation_attention.py", "--kind", "scan"]),
-                patch.dict(
-                    attention.os.environ,
+                patch(
+                    "os.environ",
                     {
                         "GITHUB_REPOSITORY": "example/repo",
                         "GITHUB_RUN_ID": "2",
@@ -342,8 +342,8 @@ class TestImageIssueReporting(unittest.TestCase):
             stack.enter_context(patch.object(release.History, "head", return_value=snapshot))
             stack.enter_context(patch.object(sys, "argv", ["image_release_needed.py"]))
             stack.enter_context(
-                patch.dict(
-                    release.os.environ,
+                patch(
+                    "os.environ",
                     {
                         "GITHUB_REPOSITORY": release.REPOSITORY,
                         "GITHUB_REF": "refs/heads/main",
@@ -871,7 +871,7 @@ class TestWorkflowAlertDelivery(unittest.TestCase):
                 }
                 if damage in {"setup", "download"}:
                     job["steps"].append({"name": damage, "conclusion": "failure"})
-                with patch.dict(workflow.os.environ, environment):
+                with patch("os.environ", workflow.os.environ | environment):
                     if damage == "missing-proof":
                         workflow.os.environ["MONITOR_VULNERABILITY_ONLY"] = "false"
                     with patch.object(
@@ -902,8 +902,8 @@ class TestWorkflowAlertDelivery(unittest.TestCase):
                     )
                     output.write_text("", encoding="utf-8")
                     with (
-                        patch.dict(
-                            monitor_gate.os.environ,
+                        patch(
+                            "os.environ",
                             {
                                 "BEGIN": "failure" if damage == "job-failed" else "success",
                                 "SCAN": "success",
@@ -925,8 +925,8 @@ class TestWorkflowAlertDelivery(unittest.TestCase):
                     )
 
     def setUp(self):
-        environment = patch.dict(
-            workflow.os.environ,
+        environment = patch(
+            "os.environ",
             {
                 "GITHUB_REF": "refs/heads/main",
                 "GITHUB_REPOSITORY": "example/repo",
@@ -994,9 +994,10 @@ class TestWorkflowAlertDelivery(unittest.TestCase):
                 self.assertIn("/runs/123/attempts/1", api.items[0]["body"])
 
     def test_incomplete_monitor_health_cannot_suppress_an_alert(self):
-        with patch.dict(
-            workflow.os.environ,
+        with patch(
+            "os.environ",
             {
+                **workflow.os.environ,
                 "MONITOR_NOTIFICATION": json.dumps(
                     {"attention": True, "operationalAttention": False}
                 ),

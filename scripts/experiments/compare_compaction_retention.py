@@ -45,8 +45,14 @@ def prompt_policy(variant: str, *, prefix: str = "") -> Iterator[dict[str, str]]
         )
 
     with ExitStack() as stack:
+        # Restoring the whole environment drops unrelated empty values on Windows.
+        previous = os.environ.get(PROMPT_VERSION_ENV)
+        if previous is None:
+            stack.callback(os.environ.pop, PROMPT_VERSION_ENV, None)
+        else:
+            stack.callback(os.environ.__setitem__, PROMPT_VERSION_ENV, previous)
         # Each selected string already contains its complete prompt policy.
-        stack.enter_context(patch.dict(os.environ, {PROMPT_VERSION_ENV: "1"}))
+        os.environ[PROMPT_VERSION_ENV] = "1"
         for module, name, value in (
             (_usersummary, "DEFAULT_USER_SUMMARY_PROMPT", selected["summary"]),
             (_usersummary, "DEFAULT_USER_FOLD_PROMPT", selected["fold"]),
