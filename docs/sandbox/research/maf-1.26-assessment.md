@@ -2,7 +2,7 @@
 
 > Release assessment and adoption record. The current framework range and release order are recorded in [release compatibility](../../release-compatibility.md#maf-127-adoption).
 
-The 1.26 implementation tracks [#2641](https://github.com/sokolaidev/maf-extensions/issues/2641), following the merged 1.25 implementation in [#2643](https://github.com/sokolaidev/maf-extensions/pull/2643). The [1.26 qualification and release sequence](../../release-compatibility.md#maf-126-adoption) separates current evidence from the retained assessment below.
+[#2871](https://github.com/sokolaidev/maf-extensions/pull/2871) delivered the [#2641](https://github.com/sokolaidev/maf-extensions/issues/2641) migration on 1.27 after the 1.25 baseline in [#2643](https://github.com/sokolaidev/maf-extensions/pull/2643). See the [published-wheel and live results](../../release-compatibility.md#published-wheel-qualification) for the routes exercised. The [1.26 measurements](../../release-compatibility.md#maf-126-adoption) cover the intermediate candidate.
 
 ## MAF 1.27 adoption
 
@@ -29,7 +29,7 @@ The comparison covers 184 commits between the Python release tags. Comparing bot
 
 The release preparation updates distribution metadata. The additional MCP approval-correlation change in the tag range is confined to .NET. Other changes outside the release-note inventory include development dependencies and upstream CI. [Release preparation](https://github.com/microsoft/agent-framework/pull/10656) · [.NET approval correlation](https://github.com/microsoft/agent-framework/pull/10613)
 
-## Current implementation
+## MAF 1.26 candidate implementation
 
 On main `b04514386`, the same 4,967-case selection passed 4,965 tests with two skips on 1.25 and failed 19 on the published 1.26 cohort; all 19 reproduced serially. Fifteen failures came from derived summaries and recall instructions being classified as new input by the finalized request snapshot. Four record-rewrite/budget failures came from recall retries loading already prepared history again. Request-boundary context attribution and the public context-provider middleware hook address these separately. No framework snapshot capture, replay check, budget, or grouping assertion is disabled.
 
