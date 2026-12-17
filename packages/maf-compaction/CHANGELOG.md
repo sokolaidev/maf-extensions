@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.38.1](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.38.0...maf-compaction-v0.38.1) (2026-12-16)
+
+
+### Performance
+
+* **compaction:** skip the entry's second walk of accepted reshapes when the walk of every record edit changed nothing ([#3486](https://github.com/sokolaidev/maf-extensions/issues/3486)) ([2f3361c](https://github.com/sokolaidev/maf-extensions/commit/2f3361cdb9147933a8ded23df5b74c4fbf377d22))
+
 ## [0.38.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.37.0...maf-compaction-v0.38.0) (2026-12-16)
 
 
