@@ -10,6 +10,8 @@ import pytest
 from agent_framework import Content, Message
 from agent_framework._compaction import (
     EXCLUDED_KEY,
+    GROUP_ANNOTATION_KEY,
+    GROUP_TOKEN_COUNT_KEY,
     apply_compaction,
     project_included_messages,
 )
@@ -422,3 +424,28 @@ def test_a_marked_call_and_an_unmarked_recall_call_get_distinct_identities() -> 
     assert _call_identity(message, 1) == "message:m-1:0"
     assert _call_identity(message, 0) == "message:m-1:per-call-0"
     assert _identity_forms(message, 0).isdisjoint(_identity_forms(message, 1))
+
+
+@pytest.mark.parametrize("change", ["added", "removed", "none"])
+def test_a_kept_message_whose_marked_items_changed_is_counted_again(change: str) -> None:
+    """The kept list's count was taken with the last call's marked items, not this call's."""
+    reasoning = mark_per_call(Content.from_text_reasoning(text=_REASONING))
+    text = Content.from_text("Reading it first.")
+    stored = Message(
+        "assistant", [reasoning, text] if change == "removed" else [text], message_id="kept"
+    )
+    shared = {GROUP_TOKEN_COUNT_KEY: 40}
+    stored.additional_properties = {GROUP_ANNOTATION_KEY: shared}
+    view = CarriedView(Handed.take([stored]), [stored])
+    if change == "added":
+        stored.contents.insert(0, reasoning)
+    elif change == "removed":
+        del stored.contents[0]
+    messages = [stored]
+
+    resumed = view.resume(messages, Handed.take(messages))
+
+    assert resumed is not None
+    count = stored.additional_properties[GROUP_ANNOTATION_KEY].get(GROUP_TOKEN_COUNT_KEY)
+    assert count == (40 if change == "none" else None)
+    assert shared == {GROUP_TOKEN_COUNT_KEY: 40}

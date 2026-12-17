@@ -148,6 +148,21 @@ def _drop_token_count(message: Message) -> None:
         annotation.pop(GROUP_TOKEN_COUNT_KEY, None)
 
 
+def _drop_own_token_count(message: Message) -> None:
+    """Drop a message's count without touching an annotation it shares with a stored copy."""
+    if (group := _annotation(message)) is None or GROUP_TOKEN_COUNT_KEY not in group:
+        return
+    message.additional_properties = dict(message.additional_properties)
+    message.additional_properties[GROUP_ANNOTATION_KEY] = dict(group)
+    _drop_token_count(message)
+
+
+def _items_changed(handed: Sequence[Content], built: Sequence[Content]) -> bool:
+    return len(handed) != len(built) or any(
+        new is not old for new, old in zip(handed, built, strict=True)
+    )
+
+
 def _same_contents(handed: Sequence[Content], stored: Sequence[Content]) -> bool:
     """Return whether a handed message carries the contents a stored one was handed with.
 
@@ -534,6 +549,9 @@ class CarriedView:
                     current.unportable = self.unportable or LayoutGap.KEPT_SOURCE_EDITED
                     _departed(current, CarryDecline.KEPT_SOURCE_EDITED, f"kept source {position}")
                     return None
+                elif _items_changed(member.contents, self.contents[position]):
+                    # Only its per-call items changed, and the count was taken with the old ones.
+                    _drop_own_token_count(member)
             current.adopt(adopted)
             return Resumed(restored=False, changed=False)
         members = self._members
