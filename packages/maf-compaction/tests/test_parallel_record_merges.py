@@ -381,6 +381,38 @@ async def test_inflight_answers_apply_after_chain_admission_deadline(monkeypatch
     assert strategy.user_turns.summary_limiter.stats.requests_finished == 3
 
 
+async def test_late_answers_are_judged_even_after_a_sibling_failed(monkeypatch):
+    now = 0.0
+    monkeypatch.setattr(module, "monotonic", lambda: now)
+
+    class Mixed(Ordered):
+        async def get_response(self, messages, **kwargs):
+            response = await super().get_response(messages, **kwargs)
+            if "VAL-000-0" in messages[-1].text:
+                raise ValueError("unavailable")
+            return response
+
+    model = Mixed(
+        merge=lambda body: body * 2 if "VAL-005-0" in body else " ".join(_VALUE.findall(body))
+    )
+    strategy = configured(model)
+    strategy.user_turns.retry_without_summary_options = False
+    messages = _history(18)
+    token = strategy._chain_deadline.set(1)
+    try:
+        task = asyncio.create_task(strategy._merge_batches(messages, None, 0.001))
+        await asyncio.wait_for(model.full.wait(), 2)
+        now = 2.0
+        await model.finish_reversed()
+        with pytest.raises(_ChainTimeSpent):
+            await task
+    finally:
+        strategy._chain_deadline.reset(token)
+    assert strategy.record_summary_failures == 1
+    assert strategy.records_merged == strategy.record_merges_rejected == 1
+    assert len(strategy._refused_merges) == 1
+
+
 async def test_user_rate_limit_does_not_increment_failure_backoff():
     class Limited(_Summarizer):
         async def get_response(self, messages, **kwargs):

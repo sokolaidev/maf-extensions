@@ -258,6 +258,7 @@ from ._usersummary import (
     SUMMARY_MODE_RECOMPACT,
     SummaryWorkStopped,
     UserTurnAnchoredSummarizationCompactionStrategy,
+    _SummaryProgress,  # pyright: ignore[reportPrivateUsage]
     summary_request_admission,
 )
 from ._usersummary import (
@@ -650,6 +651,9 @@ class _RetainedRequestExpired(_RunFinished):
     """An admitted request reached its deadline after the run ended."""
 
 
+_RETAINED_MERGE_SECONDS: Final[float] = 120.0
+
+
 class _BackgroundRequests:
     """Arm each outstanding request's timeout when its run finishes.
 
@@ -776,6 +780,7 @@ def _view_decisions(state: dict[str, Any]) -> dict[str, Any]:
         "partition_searches",
         "refused_merges",
         "split_merges",
+        "timed_out_merges",
         "record_role_verdicts",
         "record_write_deadlines",
         UNWRITTEN_GROUPS_STATE,
@@ -1229,6 +1234,8 @@ class _RecordMergeWork:
         self._stored = False
 
     async def close(self) -> None:
+        if self.strategy is not None and self._worker is not None:
+            self.strategy._remember_merge_outcomes(self._worker)  # pyright: ignore[reportPrivateUsage]
         self.cancel()
         if self.strategy is not None:
             self.strategy._background = None  # pyright: ignore[reportPrivateUsage]
@@ -1510,6 +1517,13 @@ class _RecordMergeWork:
                 ):
                     self.defer_merges = False
                 self._stored = False
+                if worker._lossy_lineages:  # pyright: ignore[reportPrivateUsage]
+                    await off_loop(
+                        strategy._remember_lossy_merges,  # pyright: ignore[reportPrivateUsage]
+                        messages,
+                        worker,
+                        self._worker_captured_guarded,
+                    )
                 if worker._completed_merge_sweep is not None:  # pyright: ignore[reportPrivateUsage]
                     # A later worker writes only, so this stays the sweep to apply.
                     self._held_sweep = (worker, self._worker_captured_guarded)
@@ -2634,6 +2648,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # A merge refusal holds its transcript as a digest (_refusal_key).
         self._refused_merges: set[tuple[str, int, str]] = set()
         self._split_merges: set[tuple[str, int, str]] = set()
+        self._timed_out_merges: dict[tuple[str, int, str], float] = {}
+        self._lossy_lineages: dict[str, tuple[str, ...]] = {}
         # Per start record (body digest, cap): how far the batch search from it got, so a later
         # sweep resumes it, or takes the batch it found, only while those records stand.
         self._searched: dict[tuple[str, int], _Searched] = {}
@@ -2750,6 +2766,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self,
             "_refused_merges",
             "_split_merges",
+            "_timed_out_merges",
             "_searched",
             "_record_input_fits",
             "_pending_merges",
@@ -2758,6 +2775,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # Every container it can write is its own, so its steps and the foreground's run on
         # worker threads side by side (_offload).
         worker._merge_event_lock = threading.Lock()
+        worker._record_merges_rejected = worker._record_consolidations_lossy = 0
         worker._write_deadlines = copy(self._write_deadlines)
         worker._partial_answers = {"merge": self._partial_answers["merge"].copy(), "rewrite": {}}
         worker._partition_searches = {
@@ -3053,9 +3071,48 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     self._split_merges.add(key)
         return changed
 
+    def _remember_lossy_merges(
+        self,
+        messages: list[Message],
+        worker: ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
+        captured_guarded: bool | None,
+    ) -> None:
+        """Bind cached candidates to live sources before a later coverage step can use them."""
+        self._sync_merge_coverage()
+        coverage, prior = self._merge_coverage, worker._merge_coverage
+        if (coverage.prompt, coverage.start, coverage.floor, coverage.step) != (
+            prior.prompt,
+            prior.start,
+            prior.floor,
+            prior.step,
+        ):
+            return
+        for answer in prior.answers:
+            batch = _background_batch_with_records(
+                messages,
+                worker._lossy_lineages[answer.sources],
+                captured_guarded=captured_guarded,
+                searched_guarded=answer.guarded,
+            )
+            if batch and (sources := source_key(messages, batch)) is not None:
+                coverage.remember(replace(answer, sources=sources, guarded=captured_guarded))
+
+    def _remember_merge_outcomes(
+        self, worker: ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+    ) -> None:
+        # These keys already include the prompt. A later prompt change cannot invalidate them.
+        self._refused_merges.update(worker._refused_merges)
+        self._split_merges.update(worker._split_merges)
+        for key, seconds in worker._timed_out_merges.items():
+            self._timed_out_merges[key] = max(seconds, self._timed_out_merges.get(key, 0))
+        self._record_merges_rejected += worker._record_merges_rejected
+        self._record_consolidations_lossy += worker._record_consolidations_lossy
+        worker._record_merges_rejected = worker._record_consolidations_lossy = 0
+
     def _remember_record_search(
         self, worker: ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
     ) -> None:
+        self._remember_merge_outcomes(worker)
         self._unwritten_groups.update(worker._unwritten_groups)
         self._write_deadlines = copy(worker._write_deadlines)
         if worker.merge_prompt != self.merge_prompt:
@@ -3322,6 +3379,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             ]
         if self._unwritten_groups:
             written[UNWRITTEN_GROUPS_STATE] = sorted(self._unwritten_groups)
+        if self._timed_out_merges:
+            written["timed_out_merges"] = [
+                [*key, seconds] for key, seconds in sorted(self._timed_out_merges.items())
+            ]
         if self._write_deadlines != _RecordWriteDeadlines():
             written["record_write_deadlines"] = asdict(self._write_deadlines)
         return {
@@ -3524,6 +3585,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             deadlines.get("empty_stops", 0),
             deadlines.get("warned", False),
         )
+        self._timed_out_merges = {
+            (digest, count, policy): seconds
+            for digest, count, policy, seconds in data.get("timed_out_merges", [])
+        }
         self._refused_merges = _stored_refusals(data["refused_merges"])
         self._split_merges = (
             _stored_refusals(data["split_merges"]) & self._refused_merges
@@ -3696,7 +3761,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
 
     @property
     def record_merges_skipped(self) -> int:
-        """Merges not asked for after a refusal or for lack of answer room for required values.
+        """Merges skipped after refusal, retained request timeout or for lack of answer room.
 
         Step a skipped for :meth:`_merge_records`'s reason, per pass, or because the shortest
         text holding the values a batch must keep exceeds the answer budget of its capped
@@ -5759,13 +5824,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             )
         return changed
 
+    def _chain_expired(self) -> bool:
+        deadline = self._chain_deadline.get()
+        return deadline is not None and monotonic() >= deadline
+
     def _check_chain_deadline(self) -> None:
         if self._record_work_current is not None and not self._record_work_current():
             raise asyncio.CancelledError
         if self._background_requests is not None and self._background_requests.closed:
             raise _RunFinished
-        deadline = self._chain_deadline.get()
-        if deadline is not None and monotonic() >= deadline:
+        if self._chain_expired():
             raise _ChainTimeSpent
 
     def _keep_decisions(self, messages: list[Message], *, replayed_user_fold: bool = False) -> bool:
@@ -7280,6 +7348,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             {} if self.user_turns._summary_options_disabled else self.user_turns.summary_options,  # pyright: ignore[reportPrivateUsage]
         )
 
+    def _merge_timed_out(self, request: _RecordRequest) -> bool:
+        # chain_seconds only limits admission. Retained requests have their own timeout.
+        seconds = self.user_turns.summary_timeout_seconds or _RETAINED_MERGE_SECONDS
+        return self._timed_out_merges.get(request.refusal, 0) >= seconds
+
     async def _merge_parallel_batches(
         self,
         messages: list[Message],
@@ -7324,7 +7397,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         ]
         tasks = [
             asyncio.create_task(self._ask_records(messages, groups, prompt, body, "merge", request))
-            if request.refusal not in self._refused_merges and overflow is None
+            if request.refusal not in self._refused_merges
+            and not self._merge_timed_out(request)
+            and overflow is None
             else None
             for (groups, body, _), overflow, request in zip(
                 batches, overflows, requests, strict=True
@@ -7352,6 +7427,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     if answer is None:
                         if self._background_requests and self._background_requests.closed:
                             stopped = _RunFinished()
+                            continue
+                        # A prompt veto still stops the wave. At the admission deadline,
+                        # drain completed siblings before reporting the stop.
+                        if configured(self) is None and self._chain_expired():
+                            stopped = _ChainTimeSpent()
                             continue
                         return changed, "failed"
                 if expected is None or self.merge_prompt != prompt:
@@ -7424,6 +7504,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if key in self._refused_merges:
             self._merge_event("batch_skipped", reason="previous_refusal")
             self._record_merges_skipped += 1
+        elif answer is None and self._merge_timed_out(request):
+            self._merge_event("batch_skipped", reason="previous_timeout")
+            self._record_merges_skipped += 1
+            return False, None
         elif (
             answer is None
             and request.part_limit is None
@@ -8040,6 +8124,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             return "skipped"
         if not await off_loop(current):
             return "skipped"
+        identity = None
         if self._record_answer_ready is not None:
             prepared_sources = source_key(messages, groups)
             identity = (
@@ -8048,10 +8133,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 and messages is self._background_records.messages
                 else None
             )
-            if prepared_sources is not None and identity is not None:
-                self._record_answer_ready(
-                    prepared_sources, len(groups), transcript, answer, *identity
-                )
         if any(_record_has_external_hold(message) for message in sources):
             if merge:
                 self._merge_event("answer_discarded", phase=merge_phase, reason="external_hold")
@@ -8097,6 +8178,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 and cache_sources == source_key(messages, groups)
                 and _meets_gain_floor(saved, replaced_tokens, min_gain_fraction)
             ):
+                if identity is not None:
+                    self._lossy_lineages[cache_sources] = identity[0]
                 self._merge_coverage.remember(
                     LossyMerge(
                         cache_sources,
@@ -8134,6 +8217,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         )
         if not applied:
             return "skipped"
+        if (
+            self._record_answer_ready is not None
+            and prepared_sources is not None
+            and identity is not None
+        ):
+            self._record_answer_ready(prepared_sources, len(groups), transcript, answer, *identity)
         self._record_consolidations_by_coverage[bar] = (
             self._record_consolidations_by_coverage.get(bar, 0) + 1
         )
@@ -8381,9 +8470,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             matches_request=lambda: _transcript(messages, groups) == transcript,
         )
         with prompt_sources(current):
-            answer = await self._ask_bound_records(
-                messages, groups, prompt, transcript, operation, request
-            )
+            try:
+                answer = await self._ask_bound_records(
+                    messages, groups, prompt, transcript, operation, request
+                )
+            except _RetainedRequestExpired:
+                if operation == "merge":
+                    self._timed_out_merges[request.refusal] = (
+                        self.user_turns.summary_timeout_seconds or _RETAINED_MERGE_SECONDS
+                    )
+                    self._merge_event("deadline")
+                raise
             return answer if await off_loop(current) else None
 
     async def _ask_bound_records(
@@ -8522,10 +8619,15 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
 
         capped_prompt = await off_loop(self._budgeted_prompt, prompt, request_tokens)
         rows: list[PromptObservation] = []
+        progress = _SummaryProgress()
         try:
             requests = self._background_requests
             with prompt_observations() as rows:
-                fallback = self.worker_record_write_seconds if operation == RECORD_WRITE else 120.0
+                fallback = (
+                    self.worker_record_write_seconds
+                    if operation == RECORD_WRITE
+                    else _RETAINED_MERGE_SECONDS
+                )
                 async with (
                     requests.request(fallback_seconds=fallback)
                     if requests is not None
@@ -8535,6 +8637,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         transcript,
                         prompt=prompt,
                         observe=observe,
+                        progress=progress,
                         allow_empty_on_length=True,
                         before_request=self._check_chain_deadline,
                         capped_prompt=capped_prompt,
@@ -8547,6 +8650,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     row.outcome = "not_applied"
             policy = rows[-1].policy_fingerprint if rows else None
             return _RecordAnswer(text, incomplete, policy, tuple(rows))
+        except _RetainedRequestExpired:
+            if merge and not progress.in_flight:
+                # A wait for limiter capacity spent the deadline without asking this batch.
+                raise _RunFinished from None
+            raise
         except PromptJudgmentRefused:
             include_prompt_observations(tuple(rows))
             return None

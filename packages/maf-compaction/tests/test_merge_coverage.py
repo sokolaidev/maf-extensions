@@ -510,13 +510,12 @@ async def test_background_retains_answers_but_foreground_alone_relaxes() -> None
     await running(work)
     worker = work._worker
     assert worker is not None
-    prepared = work._ready
-    assert len(prepared) == 3
+    assert not work._ready
+    assert len(worker._merge_coverage.answers) == 3
     assert worker.current_merge_coverage_share == strategy.current_merge_coverage_share == 0.8
     assert not strategy.session_state()["merge_coverage"]["answers"]
-    assert not await strategy._apply_record_answers(messages, prepared)
-    strategy._remember_record_search(worker)
-    assert await strategy._merge_records(messages)
+    assert await work.apply_ready(messages)
+    assert strategy.record_merges_rejected == strategy.record_consolidations_lossy == 3
     assert len(summarizer.merges) == 3
     assert strategy.current_merge_coverage_share == 0.75
     assert worker.current_merge_coverage_share == 0.8
