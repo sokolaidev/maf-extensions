@@ -219,3 +219,21 @@ async def test_a_run_whose_unmarked_reasoning_differs_rebuilds() -> None:
     await _pass(restored, _handed(reasoning=False), json.loads(json.dumps(saved)))
 
     assert restored.calls_resumed == 0
+
+
+@pytest.mark.parametrize("first_with", [True, False])
+async def test_consecutive_calls_on_fresh_copies_keep_the_carried_view_as_items_come_and_go(
+    first_with: bool,
+) -> None:
+    """Without ``handed_form``, a call whose fresh copies add or drop only marked items still
+    carries the view, and each call sends its own marked items."""
+    strategy = _strategy(_Summarizer(), budget=_BUDGET, policy="shed")
+    await _pass(strategy, _handed(reasoning=first_with), None)
+    assert strategy.carries_view
+
+    for resumed, carried in enumerate((not first_with, first_with), start=1):
+        handed = _handed(reasoning=carried)
+        await _pass(strategy, handed, None)
+        assert strategy.calls_resumed == resumed
+        sent = _reasoning_sent(handed)
+        assert _CALL_MESSAGE in sent and set(sent.values()) == {carried}

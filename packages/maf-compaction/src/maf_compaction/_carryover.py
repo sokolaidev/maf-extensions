@@ -53,7 +53,7 @@ from ._preserve import (
 from ._request import RECALL_PROMPT_KEY
 from ._shed import durable_message_id
 from ._tool_rounds import SettledDecline
-from ._view_digest import content_digest
+from ._view_digest import content_digest, is_per_call
 
 if TYPE_CHECKING:
     from ._earlier_layout import EarlierLayout
@@ -160,6 +160,14 @@ def _same_contents(handed: Sequence[Content], stored: Sequence[Content]) -> bool
     return len(handed) == len(stored) and all(
         new is old or (new.type == old.type and new.to_dict() == old.to_dict())
         for new, old in zip(handed, stored, strict=True)
+    )
+
+
+def _same_but_per_call(handed: Sequence[Content], stored: Sequence[Content]) -> bool:
+    """Return whether the two differ in nothing but the items a host marked per call."""
+    return _same_contents(
+        [item for item in handed if not is_per_call(item)],
+        [item for item in stored if not is_per_call(item)],
     )
 
 
@@ -546,7 +554,9 @@ class CarriedView:
                 and current.forms[index] == self.forms[position]
                 and current.digests[index] is not None
             )
-            if not same_form and not _same_contents(message.contents, self.contents[position]):
+            same = same_form or _same_contents(message.contents, self.contents[position])
+            per_call = not same and _same_but_per_call(message.contents, self.contents[position])
+            if not same and not per_call:
                 if id(message) in members:
                     # The host kept something the pass inserted, and the view already holds it.
                     continue
@@ -586,6 +596,9 @@ class CarriedView:
                 unportable = unportable or LayoutGap.SHARED_EDIT
             if standing is not None:
                 if same_form and message.contents is not standing.contents:
+                    refresh.add(index)
+                elif per_call and _same_but_per_call(message.contents, standing.contents):
+                    # This call's per-call items are sent, and the last call's are not.
                     refresh.add(index)
                 elif not _same_contents(message.contents, standing.contents):
                     _departed(
