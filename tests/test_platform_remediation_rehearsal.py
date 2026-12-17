@@ -769,8 +769,7 @@ def test_changed_current_evidence_never_admits_rehearsal(qualified, context, mon
 
 class FakeRehearsal(rehearsal.RehearsalGitHub, FakeGitHub):
     def __init__(self, paths=None):
-        FakeGitHub.__init__(self)
-        rehearsal.RehearsalGitHub.__init__(self, 123, paths)
+        super().__init__(123, paths)
 
 
 @pytest.fixture

@@ -28,7 +28,7 @@ from container_release import (
     write,
 )
 from container_release_assets import Evidence, image_tag, indexed_files
-from container_release_history import GitHub, History, decode, positive_id
+from container_release_history import GitHub, History, Snapshot, decode, positive_id
 from container_release_registry import anonymous_pull, promote
 from prepare_container_release import run
 from verify_container_release import verify_candidate, verify_evidence, verify_identity
@@ -79,7 +79,11 @@ def outputs(values: dict[str, Any]) -> None:
 
 def committed(candidate: dict[str, Any]) -> dict[str, Any]:
     """Retrieve a completion from authoritative state before signing or delivering it."""
-    head = History().head()
+    return committed_record(candidate, History().head())
+
+
+def committed_record(candidate: dict[str, Any], head: Snapshot | None) -> dict[str, Any]:
+    """Bind the candidate to a verified snapshot before producing a predicate."""
     if head is None:
         raise ValueError("Release catalogue is unavailable")
     record = head.catalogue["releases"].get(key(candidate))
@@ -160,7 +164,7 @@ def complete_candidate(
         raise ValueError("Completion requires a durable reservation")
     evidence = Evidence()
     if head.catalogue["releases"][key(candidate)]["state"] == "completed":
-        record = committed(candidate)
+        record = committed_record(candidate, head)
         restored = directory / "retained"
         evidence.fetch(image_tag(candidate), restored)
         verify_evidence(restored, record["evidenceIndexSha256"])
@@ -202,13 +206,13 @@ def complete_candidate(
         # Upload the index last: its presence is the durable recovery checkpoint.
         evidence.retain(release, directory, indexed_files(directory))
         at = now()
-        history.append(
+        head = history.append(
             lambda catalogue: complete(catalogue, candidate, evidence_hash, at),
             operation=f"{run_id}/{attempt}/complete",
             source=source,
             at=at,
         )
-        record = committed(candidate)
+        record = committed_record(candidate, head)
     write(directory / "completion-predicate.json", completion_predicate(record))
     outputs(
         {

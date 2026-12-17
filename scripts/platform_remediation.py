@@ -62,6 +62,7 @@ class PlatformGitHub(BotGitHub):
     title = "build: remediate image dependencies with verified security fixes"
 
     def __init__(self, paths: set[str]) -> None:
+        super().__init__()
         self.paths = paths
 
     def request(self, endpoint: str, **kwargs: Any) -> bytes:
