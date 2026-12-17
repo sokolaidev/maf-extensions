@@ -57,7 +57,7 @@ from ._usersummary import (
     FOLD_EXCLUDE_REASON,
 )
 from ._usersummary import PRESERVE_REASON as USER_PRESERVE_REASON
-from ._view_digest import canonical_json, content_digest, json_digest
+from ._view_digest import canonical_json, content_digest, is_per_call, json_digest
 
 _EXCLUSIONS = (EXCLUDED_KEY, EXCLUDE_REASON_KEY, HOST_CLAIM_KEY)
 _VERSION = 6
@@ -243,9 +243,12 @@ def _layout_data(
         for message in carried.view[first_member:]:
             position = positions.get(id(message))
             if position is None:
-                if not _insertable(message):
+                # A host's per-call items are sent with it, and never stored with it.
+                inserted = copy(message)
+                inserted.contents = [item for item in message.contents if not is_per_call(item)]
+                if not _insertable(inserted):
                     return LayoutGap.FOREIGN
-                order.append({"insert": message.to_dict()})
+                order.append({"insert": inserted.to_dict()})
                 required = max(required, previous + 1)
             else:
                 if position <= previous:

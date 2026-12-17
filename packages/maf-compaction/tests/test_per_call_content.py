@@ -513,3 +513,19 @@ def test_a_count_from_an_index_reaches_back_to_a_message_whose_marked_items_chan
     annotate_token_counts(messages, tokenizer=CharacterEstimatorTokenizer(), from_index=1)
 
     assert _count(messages[0]) == _fresh_count(messages[0])
+
+
+def test_an_inserted_record_saves_without_the_marked_items_a_host_added_to_it() -> None:
+    """A marked item on a record the pass inserted neither stops the save nor is stored."""
+    reply = Message("assistant", ["Done."], message_id="reply")
+
+    def saved(*, marked: bool) -> dict[str, Any] | None:
+        record = build_record_message("The user asked for an edit.")
+        if marked:
+            record.contents.insert(0, mark_per_call(Content.from_text_reasoning(text=_REASONING)))
+        return save_view(CarriedView(Handed.take([reply]), [record, reply]), {})
+
+    plain = saved(marked=False)
+
+    assert plain is not None
+    assert saved(marked=True) == plain
