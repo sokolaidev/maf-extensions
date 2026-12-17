@@ -226,7 +226,9 @@ def body(state: dict[str, Any], report: dict[str, Any], evidence_url: str) -> st
             f"Qualified commit: `{state['current']['head']}`. Base: `{report['source']}`. "
             f"[Retained qualification]({evidence_url}).\n\n"
             "The candidate passed offline PDF rendering, resource denial, cleanup, browser "
-            "inventory and the High/Critical security gate. Normal PR CI is a separate result. "
+            "inventory and the Critical security gate. "
+            f"High findings retained in the assessment: {len(report['scans'][0]['assessment']['findings'])}. "
+            "Normal PR CI is a separate result. "
             "No image was published.\n\n"
             f"<!-- {MARKER} {{}} -->\n",
             state,

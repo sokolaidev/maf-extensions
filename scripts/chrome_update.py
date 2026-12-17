@@ -16,7 +16,16 @@ import chrome_inventory
 import chrome_repository as repository
 import chrome_update_security as security
 from check_container_release_image import check
-from container_release import REPOSITORY, ROOT, now, read, scan_result, timestamp, write
+from container_release import (
+    REPOSITORY,
+    ROOT,
+    now,
+    read,
+    release_scan_passes,
+    scan_result,
+    timestamp,
+    write,
+)
 from container_release_history import GitHub, HistoryAdvanced, positive_id
 from image_release_needed import git
 from image_remediation import outputs
@@ -163,11 +172,10 @@ def qualify(root: Path, work: Path) -> dict[str, Any]:
         < timedelta(hours=48)
     ):
         raise ValueError("Chrome vulnerability database expired")
-    if (
-        scan_result(read(directory / "grype.json"), image, at, sbom=sbom) != assessment
-        or assessment["outcome"] != "clean"
-    ):
-        raise ValueError("Chrome candidate did not pass the High/Critical security gate")
+    if scan_result(read(directory / "grype.json"), image, at, sbom=sbom) != assessment:
+        raise ValueError("Chrome candidate assessment differs from the scan")
+    if not release_scan_passes(assessment):
+        raise ValueError("Chrome candidate has applicable Critical findings")
     hashes = {name: hashlib.sha256(raw).hexdigest() for name, raw in files.items()}
     if read(directory / "inputs.json") != hashes:
         raise ValueError("Chrome candidate build inputs differ from the proposal")
