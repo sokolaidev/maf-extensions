@@ -299,7 +299,6 @@ def _service_listening(container: str, *ports: int) -> None:
                 "container",
                 "exec",
                 container,
-                "/bin/busybox",
                 "cat",
                 "/proc/net/tcp",
                 "/proc/net/tcp6",
@@ -822,7 +821,7 @@ def _network_present(name: str) -> bool:
 
 @pytest.mark.skipif(
     not _PROXY_IMAGE,
-    reason="needs MAF_SANDBOX_WSLC_E2E_PROXY_IMAGE naming a built proxy image (and curl in the image)",
+    reason="needs MAF_SANDBOX_WSLC_E2E_PROXY_IMAGE naming a built proxy image (and curl and openssl in the image)",
 )
 class TestAllowlistEgress:
     """The whole point of ALLOWLIST: an allowed host is reachable and a denied one is not.
@@ -937,7 +936,7 @@ class TestAllowlistEgress:
         force_proxy: bool = False,
         follow_redirects: bool = False,
     ) -> tuple[int, str]:
-        args = ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "25"]
+        args = ["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "25"]
         if follow_redirects:
             args.append("--location")
         if method == "HEAD":
@@ -954,6 +953,8 @@ class TestAllowlistEgress:
                 timeout=45,
             )
         )
+        if result.exit_code:
+            print(f"curl exited with {result.exit_code}: {result.stderr}")
         return result.exit_code, result.stdout.strip()
 
     def test_an_allowed_host_answers_a_denied_one_does_not_and_teardown_leaves_nothing(self):
@@ -1213,7 +1214,6 @@ class TestAllowlistEgress:
             assert self._curl_status(sandbox, url, method="HEAD") == (0, "200")
             assert self._curl_status(sandbox, url, method="POST")[1] == "403"
             assert self._curl_status(sandbox, "https://badssl.com/")[1] == "000"
-            assert self._curl_status(sandbox, "https://self-signed.badssl.com/")[1] == "502"
         finally:
             asyncio.run(backend.dispose_scope(scope, "thread-1"))
 
@@ -1297,22 +1297,34 @@ class TestAllowlistEgress:
                 ["wslc", "container", "remove", "-f", service], check=False, capture_output=True
             )
 
-    def test_private_tls_validates_the_upstream_certificate(self):
-        assert _PROXY_IMAGE is not None
+    @pytest.mark.parametrize("self_signed", [False, True], ids=["trusted", "self-signed"])
+    def test_private_tls_validates_the_upstream_certificate(self, self_signed):
+        assert _PROXY_IMAGE and _IMAGE
         scope = f"e2e-{uuid.uuid4()}"
         network = f"maf-private-{uuid.uuid4().hex[:12]}"
         service = f"maf-tls-relay-{uuid.uuid4().hex[:12]}"
-        upstream = socket.gethostbyname("mcr.microsoft.com")
-        relay = (
-            f"printf '#!/bin/sh\\nexec /bin/busybox nc {upstream} 443\\n' >/tmp/relay; "
-            "chmod +x /tmp/relay; exec /bin/busybox nc -lk -p 8443 -e /tmp/relay"
-        )
+        if self_signed:
+            host = "untrusted.test"
+            image = _IMAGE
+            command = (
+                "openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=untrusted.test "
+                "-addext subjectAltName=DNS:untrusted.test -keyout /tmp/key -out /tmp/cert && "
+                "exec openssl s_server -accept 8443 -cert /tmp/cert -key /tmp/key -www"
+            )
+        else:
+            host = "mcr.microsoft.com"
+            image = _PROXY_IMAGE
+            upstream = socket.gethostbyname(host)
+            command = (
+                f"printf '#!/bin/sh\\nexec /bin/busybox nc {upstream} 443\\n' >/tmp/relay; "
+                "chmod +x /tmp/relay; exec /bin/busybox nc -lk -p 8443 -e /tmp/relay"
+            )
         backend = WslcSandboxBackend(self._config())
         spec = SandboxSpec(
             kind="e2e",
             image=_IMAGE,
             egress=Egress.ALLOWLIST,
-            egress_allow=("mcr.microsoft.com",),
+            egress_allow=(host,),
         )
         subprocess.run(["wslc", "network", "create", network], check=True, capture_output=True)
         try:
@@ -1327,12 +1339,12 @@ class TestAllowlistEgress:
                     "--network",
                     network,
                     "--network-alias",
-                    "mcr.microsoft.com",
+                    host,
                     "--entrypoint",
                     "/bin/sh",
-                    _PROXY_IMAGE,
+                    image,
                     "-c",
-                    relay,
+                    command,
                 ],
                 check=True,
                 capture_output=True,
@@ -1344,7 +1356,16 @@ class TestAllowlistEgress:
                 check=True,
                 capture_output=True,
             )
-            assert self._curl_status(sandbox, "https://mcr.microsoft.com:8443/v2/") == (0, "200")
+            result = self._curl_status(sandbox, f"https://{host}:8443/v2/")
+            if self_signed:
+                # A timeout or EOF also produces a 502. This proxy serves just this request.
+                logs = subprocess.check_output(
+                    ["wslc", "container", "logs", sandbox.container_name + "-proxy"], timeout=60
+                ).decode()
+                assert result == (0, "502"), logs
+                assert "x509: certificate signed by unknown authority" in logs, logs
+            else:
+                assert result == (0, "200")
         finally:
             asyncio.run(backend.dispose_scope(scope, "thread-1"))
             subprocess.run(
