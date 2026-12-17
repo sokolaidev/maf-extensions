@@ -687,6 +687,8 @@ def apply_view(
     before = _sent(messages)
     for standing, message, index in paired:
         if standing is message:
+            if index in recount:
+                _drop_own_token_count(message)
             continue
         if current.states[index] == _host_state(standing) and current.links[index] == _links(
             standing

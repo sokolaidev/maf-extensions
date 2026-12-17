@@ -506,3 +506,19 @@ def test_a_copy_sharing_the_kept_annotation_is_counted_again_when_marked_items_c
     assert messages[0] is loaded
     assert _count(loaded) == (None if change == "removed" else 40)
     assert _count(stored) == 40
+
+
+def test_a_kept_message_beside_a_fresh_copy_is_counted_again_when_marked_items_changed() -> None:
+    """A list mixing kept messages with fresh copies resumes the stored way, kept ones as-is."""
+    reasoning = mark_per_call(Content.from_text_reasoning(text=_REASONING))
+    kept = _counted_kept(Content.from_text("Reading it first."))
+    reply = Message("assistant", ["Done."], message_id="reply")
+    view = CarriedView(Handed.take([kept, reply]), [kept, reply])
+    kept.contents.insert(0, reasoning)
+    messages = [kept, copy.copy(reply)]
+
+    resumed = view.resume(messages, Handed.take(messages))
+
+    assert resumed is not None and resumed.restored
+    assert messages[0] is kept
+    assert _count(kept) is None
