@@ -133,7 +133,9 @@ class GitHub:
                 if wait > 60:
                     raise
                 print(
-                    f"Retrying GET {endpoint} in {wait:.1f}s (attempt {attempt + 2}/4)", flush=True
+                    f"Retrying GET {endpoint} in {wait:.1f}s (attempt {attempt + 2}/4)",
+                    file=sys.stderr,
+                    flush=True,
                 )
                 time.sleep(wait)
                 attempt += 1

@@ -111,7 +111,7 @@ def test_source_installs_cannot_claim_published_sdk(monkeypatch):
     "fault", [None, "render-leftover", "timeout-leftover", "no-timeout", "external-network"]
 )
 def test_cleanup_recovery_cannot_turn_sdk_failure_into_success(tmp_path, monkeypatch, fault):
-    policy = json.loads((SAMPLE / "graphviz-policy.json").read_text(encoding="utf-8"))
+    policy = json.loads((ROOT / "tests/fixtures/graphviz-policy.json").read_text(encoding="utf-8"))
     image = f"{qualification.PREFIX}/graphviz@{policy['registryDigest']}"
     owned = []
     purged = []
@@ -196,7 +196,7 @@ def test_failed_identity_never_reaches_docker_and_retains_failure(tmp_path, monk
             "qualify",
             "--hardened-cli",
             "--policy",
-            str(SAMPLE / "graphviz-policy.json"),
+            str(ROOT / "tests/fixtures/graphviz-policy.json"),
             "--evidence",
             str(tmp_path),
             "--output",
@@ -230,6 +230,10 @@ def test_manual_workflow_installs_published_wheels_and_keeps_failure_evidence():
     assert "uv sync" not in commands and "docker build" not in commands
     assert "uv run --isolated --no-project --python 3.12" in commands
     assert "--hardened-cli" in commands
+    assert job["steps"][0]["with"]["fetch-depth"] == 0
+    assert 'resolve_branch_image.py graphviz --output "$RUNNER_TEMP/graphviz-release"' in commands
+    assert '--policy "$RUNNER_TEMP/graphviz-release/policy.json"' in commands
+    assert '--evidence "$RUNNER_TEMP/graphviz-release/evidence"' in commands
     source = (SAMPLE / "qualify.py").read_text(encoding="utf-8")
     assert "maf-sandbox==0.48.0" in source and "maf-sandbox-docker==0.27.0" in source
     upload = job["steps"][-1]
@@ -425,7 +429,7 @@ def test_cli_refuses_wrong_bind_mounts(cli_container, tmp_path, fault):
     "fault", [None, "timeout", "leftover", "bad-png", "cleanup-failure", "inspection-failure"]
 )
 def test_cli_cleanup_cannot_turn_failure_into_success(tmp_path, monkeypatch, cli_container, fault):
-    policy = json.loads((SAMPLE / "graphviz-policy.json").read_text(encoding="utf-8"))
+    policy = json.loads((ROOT / "tests/fixtures/graphviz-policy.json").read_text(encoding="utf-8"))
     image = f"{qualification.PREFIX}/graphviz@{policy['registryDigest']}"
     cli_container["Image"] = policy["imageId"]
     cli_container["Config"]["Image"] = image
@@ -496,7 +500,7 @@ def test_cli_is_optional_and_cannot_hide_failed_qualification(tmp_path, monkeypa
     arguments = [
         "qualify",
         "--policy",
-        str(SAMPLE / "graphviz-policy.json"),
+        str(ROOT / "tests/fixtures/graphviz-policy.json"),
         "--evidence",
         str(tmp_path),
         "--output",
@@ -569,7 +573,7 @@ def test_cli_refuses_unsupported_host_before_docker(monkeypatch, tmp_path, platf
 def test_cli_timeout_requires_live_renderer_failure_and_cleanup(
     tmp_path, monkeypatch, cli_container, fault
 ):
-    policy = json.loads((SAMPLE / "graphviz-policy.json").read_text(encoding="utf-8"))
+    policy = json.loads((ROOT / "tests/fixtures/graphviz-policy.json").read_text(encoding="utf-8"))
     image = f"{qualification.PREFIX}/graphviz@{policy['registryDigest']}"
     cli_container["Image"] = policy["imageId"]
     cli_container["Config"]["Image"] = image

@@ -557,7 +557,8 @@ def test_owner_loss_workflow_uses_fixed_installed_baseline_and_markdown_only():
         == "github.event_name == 'workflow_dispatch' && inputs.openclaw_bicep && inputs.openclaw_mode == 'owner-loss'"
     )
     assert job["runs-on"] == "ubuntu-24.04"
-    assert "environment" not in job and "permissions" not in job
+    assert "environment" not in job
+    assert job["permissions"] == {"contents": "read", "attestations": "read"}
     steps = {s.get("name"): s for s in job["steps"]}
     assert profile.WHEEL in steps["Download verified published worker and prepared compiler"]["run"]
     assert "mcp==2.2.0" in steps["Run a fresh installed deterministic baseline"]["run"]

@@ -4,7 +4,7 @@ Run an isolated OpenClaw Gateway with the published Bicep MCP worker and a Docke
 
 ## Quick start
 
-Use a checkout of this repository with `uv`, Node/npm and Docker on `PATH`. Docker must run Linux/amd64 containers. The qualified Node version is 26.8.1; OpenClaw requires Node `>=24.16.0 <25` or `>=26.1.0`. Setup downloads the Python worker, its dependencies, OpenClaw and the compiler image, so it needs internet access and can take several minutes.
+Use a full Git checkout of this repository with an authenticated GitHub CLI (`gh`), `uv`, Node/npm and Docker on `PATH`. Docker must run Linux/amd64 containers. The qualified Node version is 26.8.1; OpenClaw requires Node `>=24.16.0 <25` or `>=26.1.0`. Setup downloads the Python worker, its dependencies, OpenClaw and the compiler image, so it needs internet access and can take several minutes.
 
 From the repository root:
 
@@ -14,7 +14,9 @@ uv run --no-project samples/24_openclaw_bicep/agent.py
 
 The default smoke mode uses a deterministic local provider and needs no model account. The launcher prints the private output directory. To choose its location, add `--output <new-private-directory>` outside the checkout. Every attempt requires a new directory; protect it with your user's filesystem permissions. It contains credentials, Gateway state, logs and raw responses and must not be shared or committed. The temporary wheel download is removed when execution ends; private run state remains for diagnosis.
 
-The host verifies the published worker SHA-256 before installing it. The worker runs in its own environment, with core 0.53.1, Bicep 0.25.1, Docker backend 0.30.6, MAF 1.24.0 and MCP 2.2.0. Worker 0.3.1, OpenClaw 2026.11.10 and the compiler image digest have fresh [Linux deterministic, real-model and fifteen-case recovery evidence](../../docs/sandbox/research/openclaw-gateway-qualification.md#newer-gateway-model-and-recovery-qualification-2026-11-27). Other transitive versions resolve at installation and are recorded; this is not a complete dependency lock. The launcher itself uses only the Python standard library and its canonical sample scaffold, so its PEP 723 dependency list is empty.
+The [branch resolver](../../scripts/resolve_branch_image.py) selects the newest completed Bicep AVM release with delivered evidence built from a commit in the checkout history. It verifies the signed evidence before the launcher pulls and runs that exact digest. Docker live resolves once and passes the verified reference via `--image`. The digest can advance between runs, so check the recorded image before comparing results with previous qualifications.
+
+The host verifies the published worker SHA-256 before installing it. The worker runs in its own environment, with core 0.53.1, Bicep 0.25.1, Docker backend 0.30.6, MAF 1.24.0 and MCP 2.2.0. Worker 0.3.1, OpenClaw 2026.11.10 and the compiler digest tested in November have [Linux deterministic, real-model and fifteen-case recovery evidence](../../docs/sandbox/research/openclaw-gateway-qualification.md#newer-gateway-model-and-recovery-qualification-2026-11-27). Other transitive versions resolve at installation and are recorded; this is not a complete dependency lock. The launcher itself uses only the Python standard library and its canonical sample scaffold, so its PEP 723 dependency list is empty.
 
 The launcher calls the [existing Gateway harness](../experimental/openclaw_bicep_e2e/agent.py) in the same process, preserving its signal handling and resource ownership. Keep the checkout intact; downloading only this numbered directory is insufficient. The harness installs the pinned OpenClaw package into the private output directory and uses fresh configuration, sessions and worker ownership state. No existing Gateway configuration is changed.
 

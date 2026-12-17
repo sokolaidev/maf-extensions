@@ -170,11 +170,11 @@ SAMPLE_BACKEND=docker-sbx DIAGRAM_SANDBOX_IMAGE=graphviz-sandbox:local uv run sa
 
 ## Qualify the published image through the SDK
 
-**Selected release: Graphviz 0.1.2; consumer qualification complete for the recorded SDK and hardened CLI checks.** Independent signed-bundle verification and [hosted qualification on 2026-10-11](https://github.com/sokolaidev/maf-extensions/actions/runs/38146241248) passed for this digest, including normal rendering and blocked-input CLI timeout cleanup. The measured record below identifies the tested combination, retained evidence and limits. Historical 0.1.0 and 0.1.1 results qualify only their recorded digests.
+**Graphviz 0.1.2 passed the recorded SDK and hardened CLI checks.** Independent signed-bundle verification and [hosted qualification on 2026-10-11](https://github.com/sokolaidev/maf-extensions/actions/runs/38146241248) passed for this digest, including normal rendering and blocked-input CLI timeout cleanup. The measured record below identifies the tested combination, retained evidence and limits. Historical 0.1.0 and 0.1.1 results qualify only their recorded digests.
 
 The manual [Graphviz consumer qualification workflow](https://github.com/sokolaidev/maf-extensions/actions/workflows/graphviz-sdk-qualification.yml) invokes this sample's decorated `render_diagram` tool directly, without a model or Azure credentials. It installs published `maf-sandbox==0.48.0`, `maf-sandbox-docker==0.27.0` and `agent-framework-core==1.20.0` in a clean environment. Core 0.48.0 satisfies that Docker release's `<0.49` bound; the workspace's core version is not substituted. The workflow runs only when manually dispatched on `main`, retains reports on success or failure for 90 days, and adds no image execution to ordinary PR CI. It does not build or publish an image.
 
-[qualify.py](qualify.py) first verifies the selected release's provenance, SBOM and completion using the existing consumer verifier. [graphviz-policy.json](graphviz-policy.json) pins the independently selected Graphviz 0.1.2 identity from the [consumer guide](../../images/graphviz-sandbox/README.md); review that selection before running. Update the policy and published SDK pins deliberately when qualifying a different combination. The publication attempt number is inspection context, not an authenticated identity field. Current monitoring status is reported separately and does not override successful release identity verification.
+Use a full Git checkout. The [branch resolver](../../scripts/resolve_branch_image.py) selects the newest completed Graphviz release with delivered evidence whose source commit belongs to the checkout history. It verifies the retained release and writes a matching policy and evidence directory for this run. [qualify.py](qualify.py) verifies the signed bundles against that policy before running the SDK checks. Monitoring status is reported separately. Each new digest needs its own qualification.
 
 The qualification passes only when the real router and Docker backend deliver a PNG through `FILES_OUT`, reject invalid DOT without delivering a PNG, and remove their containers after both calls. It checks PNG chunk checksums, exact decompressed scanline sizes and filter bytes for noninterlaced 8-bit RGB/RGBA output; other layouts and critical chunks are refused. It observes the digest reference and `network=none` on each acquired container, and checks that the timeout probe has no active interface other than loopback (inactive kernel tunnel devices are permitted). A separate SDK `sleep 30` execution must time out with a one-second limit, return within 20 seconds including disposal, and leave no container. This is a deterministic backend timeout check; it does not test the renderer's timeout-message branch. A final scope purge runs on failure, but cannot turn a failed SDK cleanup check into a pass.
 
@@ -184,11 +184,11 @@ To reproduce both checks on a Linux host with a local Linux/amd64 Docker engine 
 
 ```bash
 QUALIFICATION_ROOT="$(mktemp -d)"
-gh release download image-graphviz-v0.1.2 --repo sokolaidev/maf-extensions \
-  --dir "$QUALIFICATION_ROOT/evidence"
+uv run --no-project --python 3.12 scripts/resolve_branch_image.py graphviz \
+  --output "$QUALIFICATION_ROOT/release"
 uv run --isolated --no-project --python 3.12 samples/07_docker_diagram/qualify.py \
-  --policy samples/07_docker_diagram/graphviz-policy.json \
-  --hardened-cli --evidence "$QUALIFICATION_ROOT/evidence" --output "$QUALIFICATION_ROOT/result"
+  --policy "$QUALIFICATION_ROOT/release/policy.json" \
+  --hardened-cli --evidence "$QUALIFICATION_ROOT/release/evidence" --output "$QUALIFICATION_ROOT/result"
 ```
 
 `qualification.json` records the selected image identity, verification and monitoring results, installed package versions, Docker/Python versions, checkout commit and dirty state, harness/sample hashes, container observations and each check's outcome. Source or editable SDK installations are refused. The optional `hardenedCli` section records observed CLI controls, timing, PNG details and cleanup; the CLI PNG is retained at `cli-output/diagram.png`. The separate `hardenedCliTimeout` section records the expected and observed timeout, state at the deadline, absence of output, forced cleanup and total elapsed time. Its `passed` result means the expected timeout and cleanup were observed, not that rendering succeeded. On Windows, omit `--hardened-cli` to run the SDK checks with Docker Desktop in Linux-container mode.

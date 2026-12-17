@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import http.client
+import re
 import runpy
 import shutil
 import subprocess
@@ -25,10 +26,6 @@ HARNESS = ROOT / "samples/experimental/openclaw_bicep_e2e/agent.py"
 WHEEL = "maf_sandbox_mcp-0.3.1-py3-none-any.whl"
 WHEEL_PATH = "/packages/b9/2f/7958be1bb8a8bcfdca8b14817f6ea8bc74a0e4bd432a24eb591c1c7a0a53/" + WHEEL
 WHEEL_SHA256 = "36d1af36ef6ed6fc174eeedc34a2c5f9a5e6a670134e0f6682d9c35955b079b1"
-IMAGE = (
-    "ghcr.io/sokolaidev/maf-extensions/bicep-avm@sha256:"
-    "b3f14b266052def3f7b5a7b6ca4fb38f06acdff0e99e7df2437dd4f0c6b0b82e"
-)
 MAX_WHEEL_BYTES = 4 * 1024 * 1024
 
 
@@ -52,7 +49,16 @@ def download(root: Path) -> Path:
         connection.close()
 
 
-def launch(wheel: Path, output: Path, mode: str) -> None:
+def branch_image() -> str:
+    """Resolve once so the pull and worker use the same verified release."""
+    return subprocess.check_output(
+        [sys.executable, str(ROOT / "scripts/resolve_branch_image.py"), "bicep-avm"],
+        text=True,
+        encoding="utf-8",
+    ).strip()
+
+
+def launch(wheel: Path, output: Path, mode: str, image: str) -> None:
     """Use the existing lifecycle in this process so signal handling and cleanup stay together."""
     original_argv, original_path = sys.argv, sys.path[:]
     try:
@@ -62,7 +68,7 @@ def launch(wheel: Path, output: Path, mode: str) -> None:
             "--wheel",
             str(wheel),
             "--image",
-            IMAGE,
+            image,
             "--output",
             str(output),
             "--mode",
@@ -80,6 +86,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("smoke", "model"), default="smoke")
     parser.add_argument("--output", type=Path, help="New private directory outside the checkout")
+    parser.add_argument("--image", help="Preverified Bicep AVM digest from resolve_branch_image.py")
     args = parser.parse_args()
     output = (
         args.output or Path(tempfile.gettempdir()) / ("openclaw-bicep-" + uuid.uuid4().hex)
@@ -89,17 +96,21 @@ def main() -> None:
     for program in ("uv", "node", "npm", "docker"):
         if shutil.which(program) is None:
             parser.error(f"Install {program} and place it on PATH")
+    image = args.image if args.image is not None else branch_image()
+    if not re.fullmatch(r"ghcr\.io/sokolaidev/maf-extensions/bicep-avm@sha256:[0-9a-f]{64}", image):
+        parser.error("Expected an immutable published Bicep AVM digest")
+    print(f"{MEASURED}Compiler image: {image}", flush=True)
     print(f"Private sample state: {output}", flush=True)
     with tempfile.TemporaryDirectory(prefix="openclaw-wheel-") as temporary:
         wheel = download(Path(temporary))
         print(f"{MEASURED}Verified published worker: {WHEEL} SHA-256 {WHEEL_SHA256}", flush=True)
         subprocess.run(
-            [str(shutil.which("docker")), "pull", IMAGE],
+            [str(shutil.which("docker")), "pull", image],
             check=True,
             timeout=300,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        launch(wheel, output, args.mode)
+        launch(wheel, output, args.mode, image)
 
 
 if __name__ == "__main__":

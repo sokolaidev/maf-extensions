@@ -78,7 +78,7 @@ def test_status_is_separate_from_release_verification(current, outcome):
     assert "releaseIdentityVerified" not in result
 
 
-def test_historical_status_keeps_findings_and_names_replacement_digest(current):
+def test_historical_status_keeps_findings_and_names_replacement_digest(current, monkeypatch):
     catalogue = current["snapshot"].catalogue
     replacement = CANDIDATE | {
         "version": "0.1.1",
@@ -88,13 +88,46 @@ def test_historical_status_keeps_findings_and_names_replacement_digest(current):
     catalogue = complete(reserve(catalogue, replacement, AT), replacement, DIGEST, AT)
     catalogue["releases"]["bicep/0.1.0"]["latestAttempt"]["outcome"] = "vulnerable"
     current["snapshot"].catalogue = catalogue
+    policy = {
+        "monitorRunId": "200",
+        "monitorRunAttempt": 1,
+        "supersededDays": 7,
+        "exceptions": [],
+    }
+    catalogue["monitoringPolicy"] = policy
+    monkeypatch.setattr("container_release.monitoring_exceptions", lambda: {DIGEST})
     result = report(CANDIDATE, at=AT)
     assert result["monitoringStatus"] == "vulnerable"
     assert result["releaseScope"] == "historical"
     assert result["replacement"] == {
         field: replacement[field] for field in ("profile", "version", "registryDigest")
     }
-    assert result["monitoringEndsAt"] == "2026-04-01T00:00:00+00:00"
+    assert result["monitoringEndsAt"] == "2026-01-08T00:00:00+00:00"
+    end = "2026-01-08T00:00:00Z"
+    assert report(CANDIDATE, at=end)["monitoringStatus"] == "no-longer-monitored"
+    policy["exceptions"] = [DIGEST]
+    monkeypatch.setattr(
+        "container_release.monitoring_exceptions", lambda: pytest.fail("local policy read")
+    )
+    extended = report(CANDIDATE, at=end)
+    assert extended["monitoringEndsAt"] is None
+    assert extended["monitoringStatus"] == "vulnerable"
+    for invalid in (
+        None,
+        policy | {"monitorRunId": "199"},
+        policy | {"monitorRunAttempt": 2},
+        policy | {"monitorRunAttempt": True},
+        policy | {"supersededDays": 90},
+        policy | {"exceptions": ["latest"]},
+        policy | {"exceptions": ["sha256:" + "f" * 64]},
+        policy | {"exceptions": [DIGEST, DIGEST]},
+        policy | {"exceptions": None},
+    ):
+        catalogue["monitoringPolicy"] = invalid
+        unavailable = report(CANDIDATE, at=end)
+        assert unavailable["monitoringStatus"] == "unavailable"
+        assert "monitoringEndsAt" not in unavailable
+        assert unavailable["replacement"] == result["replacement"]
 
 
 def test_status_ages_without_another_monitor_run(current):

@@ -19,15 +19,18 @@ from typing import Any
 from container_release import (
     PREFIX,
     REPOSITORY,
+    SUPERSEDED_DAYS,
     decode,
     digest,
     empty_catalogue,
     key,
     monitoring_end,
+    monitoring_exceptions,
     monitoring_health,
     now,
     observe,
     read,
+    recorded_exceptions,
     require_digest,
     scan_result,
     timestamp,
@@ -220,9 +223,9 @@ def target_digest(target: dict[str, Any]) -> str:
     return require_digest(target.get("unexpectedDigest", target["candidate"]["registryDigest"]))
 
 
-def monitored(record: dict[str, Any], at: str) -> bool:
+def monitored(record: dict[str, Any], at: str, exceptions: frozenset[str] = frozenset()) -> bool:
     """Incomplete and abandoned candidates stay active until retirement is independently proven."""
-    end = monitoring_end(record)
+    end = monitoring_end(record, exceptions)
     return end is None or timestamp(at) < end
 
 
@@ -234,8 +237,15 @@ def begin(directory: Path) -> None:
 
     def start(catalogue: dict[str, Any]) -> dict[str, Any]:
         result = copy.deepcopy(catalogue)
+        result["monitoringPolicy"] = {
+            "monitorRunId": run_id,
+            "monitorRunAttempt": int(attempt),
+            "supersededDays": SUPERSEDED_DAYS,
+            "exceptions": sorted(monitoring_exceptions()),
+        }
+        exceptions = recorded_exceptions(result, run_id, int(attempt))
         for name, record in sorted(catalogue["releases"].items()):
-            if not monitored(record, at):
+            if not monitored(record, at, exceptions):
                 continue
             candidate = record["candidate"]
             validate_identity(candidate)
@@ -576,6 +586,7 @@ def finish(directory: Path) -> None:
 
     def record(catalogue: dict[str, Any]) -> dict[str, Any]:
         result = copy.deepcopy(catalogue)
+        recorded_exceptions(catalogue, run_id, int(attempt))
         for name, assessment in assessments.items():
             target = next(t for t in value["targets"] if target_name(t) == name)
             expected = target["candidate"]
@@ -601,7 +612,8 @@ def finish(directory: Path) -> None:
         record, operation=f"{run_id}/{attempt}/monitor-finish", source=source, at=at
     )
     catalogue = snapshot.catalogue if snapshot else empty_catalogue()
-    health = monitoring_health(catalogue, at)
+    exceptions = recorded_exceptions(catalogue, run_id, int(attempt))
+    health = monitoring_health(catalogue, at, exceptions)
     diagnostics = json.loads(notification(catalogue, health))
     # Keep a safe fallback in the producer log even when artifact storage is unavailable.
     token = uuid.uuid4().hex
@@ -613,17 +625,19 @@ def finish(directory: Path) -> None:
     summary = ["## Current release health", ""]
     for scope, heading in (
         ("current", "Current releases"),
-        ("historical", "Historical releases (90-day monitoring)"),
+        ("historical", "Historical releases (7-day window and digest exceptions)"),
         ("publication", "Incomplete or abandoned publications"),
     ):
         summary.extend([f"### {heading}", ""])
         for name, state in health[scope].items():
             release_record = catalogue["releases"][name]
-            end = monitoring_end(release_record)
+            end = monitoring_end(release_record, exceptions)
             replacement = catalogue["current"].get(release_record["profile"])
             detail = (
                 f"; replacement: {replacement}; monitoring ends: {end.isoformat()}" if end else ""
             )
+            if scope == "historical" and end is None:
+                detail = f"; replacement: {replacement}; monitoring extended by digest exception"
             summary.append(f"- {name}: **{state}**; delivery: {release_record['delivery']}{detail}")
         if not health[scope]:
             summary.append("None.")
