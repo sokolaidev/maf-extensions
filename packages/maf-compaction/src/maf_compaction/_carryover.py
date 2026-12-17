@@ -44,7 +44,7 @@ from agent_framework._compaction import (
 from ._anchored import AnchoredCompactionStrategy, _is_marker  # pyright: ignore[reportPrivateUsage]
 from ._artifacts import shed_note_text
 from ._handed_form import handed_digest, noting
-from ._media import MESSAGE_COUNTED
+from ._media import COUNTED_PER_CALL_KEY, MESSAGE_COUNTED
 from ._preserve import (
     _ATTRIBUTION_KEY,  # pyright: ignore[reportPrivateUsage]
     HOST_CLAIM_KEY,
@@ -53,7 +53,7 @@ from ._preserve import (
 from ._request import RECALL_PROMPT_KEY
 from ._shed import durable_message_id
 from ._tool_rounds import SettledDecline
-from ._view_digest import content_digest
+from ._view_digest import content_digest, is_per_call
 
 if TYPE_CHECKING:
     from ._earlier_layout import EarlierLayout
@@ -78,6 +78,7 @@ _PER_CALL_ANNOTATIONS: Final[frozenset[str]] = frozenset(
         GROUP_HAS_REASONING_KEY,
         GROUP_TOKEN_COUNT_KEY,
         GROUP_TOKEN_COUNT_BASIS_KEY,
+        COUNTED_PER_CALL_KEY,
     }
 )
 
@@ -161,6 +162,15 @@ def _same_contents(handed: Sequence[Content], stored: Sequence[Content]) -> bool
         new is old or (new.type == old.type and new.to_dict() == old.to_dict())
         for new, old in zip(handed, stored, strict=True)
     )
+
+
+def _unmarked(items: Sequence[Content]) -> list[Content]:
+    return [item for item in items if not is_per_call(item)]
+
+
+def _same_but_per_call(handed: Sequence[Content], stored: Sequence[Content]) -> bool:
+    """Return whether the two differ in nothing but the items a host marked per call."""
+    return _same_contents(_unmarked(handed), _unmarked(stored))
 
 
 def _is_transient(message: Message) -> bool:
@@ -546,7 +556,9 @@ class CarriedView:
                 and current.forms[index] == self.forms[position]
                 and current.digests[index] is not None
             )
-            if not same_form and not _same_contents(message.contents, self.contents[position]):
+            same = same_form or _same_contents(message.contents, self.contents[position])
+            per_call = not same and _same_but_per_call(message.contents, self.contents[position])
+            if not same and not per_call:
                 if id(message) in members:
                     # The host kept something the pass inserted, and the view already holds it.
                     continue
@@ -566,9 +578,13 @@ class CarriedView:
                         current, CarryDecline.STORED_SOURCE_CHANGED, f"stored source {position}"
                     )
                     return None
-                if current.forms is not None and any(
-                    new is not old
-                    for new, old in zip(message.contents, self.contents[position], strict=True)
+                handed_items = _unmarked(message.contents)
+                kept_items = _unmarked(self.contents[position])
+                if current.forms is not None and (
+                    len(handed_items) != len(kept_items)
+                    or any(
+                        new is not old for new, old in zip(handed_items, kept_items, strict=True)
+                    )
                 ):
                     _departed(
                         current, CarryDecline.REBUILT_SOURCE_CHANGED, f"rebuilt source {position}"
@@ -588,10 +604,15 @@ class CarriedView:
                 if same_form and message.contents is not standing.contents:
                     refresh.add(index)
                 elif not _same_contents(message.contents, standing.contents):
-                    _departed(
-                        current, CarryDecline.REWRITTEN, f"stored message {position} of {stored}"
-                    )
-                    return None
+                    if not _same_but_per_call(message.contents, standing.contents):
+                        _departed(
+                            current,
+                            CarryDecline.REWRITTEN,
+                            f"stored message {position} of {stored}",
+                        )
+                        return None
+                    # This call's per-call items are sent, and the last call's are not.
+                    refresh.add(index)
                 paired.append((standing, message, index))
             position += 1
         if position < stored:

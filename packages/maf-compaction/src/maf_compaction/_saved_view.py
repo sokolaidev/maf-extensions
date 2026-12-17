@@ -32,7 +32,7 @@ from ._carryover import (
     Resumed,
     _host_state,  # pyright: ignore[reportPrivateUsage]
     _links,  # pyright: ignore[reportPrivateUsage]
-    _same_contents,  # pyright: ignore[reportPrivateUsage]
+    _same_but_per_call,  # pyright: ignore[reportPrivateUsage]
     apply_view,
 )
 from ._handed_form import handed_contents_digest
@@ -57,7 +57,7 @@ from ._usersummary import (
     FOLD_EXCLUDE_REASON,
 )
 from ._usersummary import PRESERVE_REASON as USER_PRESERVE_REASON
-from ._view_digest import canonical_json, content_digest, json_digest
+from ._view_digest import canonical_json, content_digest, is_per_call, json_digest
 
 _EXCLUSIONS = (EXCLUDED_KEY, EXCLUDE_REASON_KEY, HOST_CLAIM_KEY)
 _VERSION = 6
@@ -141,6 +141,13 @@ def _unlinked(links: Any) -> Any:
     return tuple(pair for pair in links if pair[0] not in _LINKS)
 
 
+def _without_per_call(message: Message) -> Message:
+    """The message as stored: a host's per-call items are sent with it, never stored with it."""
+    stored = copy(message)
+    stored.contents = [item for item in message.contents if not is_per_call(item)]
+    return stored
+
+
 def _insertable(message: Message) -> bool:
     return (
         len(message.contents) == 1
@@ -206,7 +213,7 @@ def _layout_data(
             if member is None:
                 required = max(required, i + 1)
             else:
-                if not _same_contents(items, member.contents):
+                if not _same_but_per_call(items, member.contents):
                     return LayoutGap.MEMBER_CONTENTS
                 accepted.append(_host_state(member))
                 known_links.append(_links(member))
@@ -216,7 +223,7 @@ def _layout_data(
                     or known_links[0]
                     or member.additional_properties.get(EXCLUDED_KEY)
                     or member.additional_properties.get(PRESERVED_KEY)
-                    or is_generated_message(member)
+                    or is_generated_message(_without_per_call(member))
                 ):
                     required = max(required, i + 1)
             flags = {_flags(dict(state[3])) for state in accepted}
@@ -243,9 +250,10 @@ def _layout_data(
         for message in carried.view[first_member:]:
             position = positions.get(id(message))
             if position is None:
-                if not _insertable(message):
+                inserted = _without_per_call(message)
+                if not _insertable(inserted):
                     return LayoutGap.FOREIGN
-                order.append({"insert": message.to_dict()})
+                order.append({"insert": inserted.to_dict()})
                 required = max(required, previous + 1)
             else:
                 if position <= previous:
@@ -449,9 +457,11 @@ def _match(
         # Once every source is matched, a model reply repeating a note or a record is no copy of
         # one: it ends the matched part, as new history the pass excludes as an echo (#3067).
         # Between sources it stands where a stored copy would, and is read as one.
-        elif unmatched[digest] and not (position >= len(sources) and is_compaction_echo(message)):
+        elif unmatched[digest] and not (
+            position >= len(sources) and is_compaction_echo(_without_per_call(message))
+        ):
             slot, behind = None, False
-            if is_generated_message(message):
+            if is_generated_message(_without_per_call(message)):
                 # An id-less copy is numbered here, and fits an id-less note too.
                 ids = [numbered[index].message_id]
                 if not message.message_id:
@@ -515,10 +525,9 @@ def _match(
     for at in range(consumed, len(messages)):
         form = current.form(at)
         # After every source, an echo is new history here too.
-        if is_generated_message(messages[at]) or (
-            form is not None
-            and unmatched[form]
-            and not (complete and is_compaction_echo(messages[at]))
+        stored = _without_per_call(messages[at])
+        if is_generated_message(stored) or (
+            form is not None and unmatched[form] and not (complete and is_compaction_echo(stored))
         ):
             _declined(current, DeclineReason.TRAILING, at=at, message=messages[at])
             return None

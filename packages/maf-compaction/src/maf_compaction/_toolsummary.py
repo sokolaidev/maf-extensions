@@ -115,6 +115,7 @@ from ._tool_result import (
     refetchable_group,
     repair_compacted_items,
 )
+from ._view_digest import occurrence_slot
 
 if TYPE_CHECKING:
     from agent_framework import TokenizerProtocol
@@ -471,12 +472,23 @@ RECALL_VALUES_DESCRIPTION: Final[str] = (
 )
 
 
+#: Names a marked call's slot apart from the unmarked calls' slots in a ``message:`` identity.
+_PER_CALL_SLOT_PREFIX: Final = "per-call-"
+
+
+def _message_slot(message: Message, position: int) -> str:
+    """The call's slot in a ``message:`` identity: its place among the unmarked items, or for a
+    marked call its raw position under a prefix of its own, so the two never collide."""
+    slot = occurrence_slot(message.contents, message.contents[position])
+    return f"{_PER_CALL_SLOT_PREFIX}{position}" if slot is None else str(slot)
+
+
 def _call_identity(message: Message, position: int) -> str:
     content = message.contents[position]
     return (
         f"occurrence:{content.id}"
         if content.id
-        else f"message:{message.message_id}:{position}"
+        else f"message:{message.message_id}:{_message_slot(message, position)}"
         if message.message_id and not re.fullmatch(r"msg_[0-9]+", message.message_id)
         else f"call:{content.call_id}"
     )
@@ -487,7 +499,7 @@ def _identity_forms(message: Message, position: int) -> set[str]:
     content = message.contents[position]
     forms = {_call_identity(message, position)}
     if message.message_id and not re.fullmatch(r"msg_[0-9]+", message.message_id):
-        forms.add(f"message:{message.message_id}:{position}")
+        forms.add(f"message:{message.message_id}:{_message_slot(message, position)}")
     if content.call_id:
         forms.add(f"call:{content.call_id}")
     return forms

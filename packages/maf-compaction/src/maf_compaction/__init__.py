@@ -31,6 +31,8 @@ as it can:
   or shed, which is how a record survives the fallback that trims tool results. The composed
   strategy's ``supersede_key`` reads an outdated copy of a host's per-run state as not
   preserved for a pass while a newer preserved copy follows it (:func:`superseding`).
+- :func:`mark_per_call` marks a content item a host adds for one call or run only
+  (:data:`PER_CALL_CONTENT_KEY`): the item is sent, and no stored view reads it.
 - :func:`find_nested_strategy` and :func:`record_text` are for the code that wires a strategy
   up: finding the record half inside a composition, and reading the record it wrote.
 
@@ -186,6 +188,7 @@ from ._usersummary import (
     USER_SUMMARY_MARKER,
     UserTurnAnchoredSummarizationCompactionStrategy,
 )
+from ._view_digest import PER_CALL_CONTENT_KEY, is_per_call, mark_per_call
 from ._view_stores import VIEW_PREFIX, BlobViewStore, FileViewStore, view_name
 
 __all__ = [
@@ -229,6 +232,7 @@ __all__ = [
     "FOLD_ID_PREFIX",
     "MAF_FILE_ACCESS_TOOLS",
     "MARKER_ID_PREFIX",
+    "PER_CALL_CONTENT_KEY",
     "PRESERVED_KEY",
     "PRESERVE_REASON_KEY",
     "PRESERVE_REASON_UNCOVERED",
@@ -303,9 +307,11 @@ __all__ = [
     "handed_form",
     "find_record_index",
     "is_compaction_echo",
+    "is_per_call",
     "is_preserved",
     "is_superseded_stand_in",
     "make_decision_role_judge",
+    "mark_per_call",
     "make_recall_tool",
     "make_session_recall_tool",
     "maf_file_access_resources_read",

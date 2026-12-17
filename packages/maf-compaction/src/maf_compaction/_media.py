@@ -22,9 +22,13 @@ from agent_framework._compaction import (
     annotate_token_counts as framework_annotate_token_counts,
 )
 
+from ._view_digest import UNREADABLE_PER_CALL, per_call_digest
+
 MEDIA_TYPES = frozenset({"data", "uri", "hosted_file"})
 _MEDIA_COUNTED = "_maf_media_counted"
 MESSAGE_COUNTED = "_maf_message_counted"
+#: Beside a message's count, the per-call items it was taken with (:func:`per_call_digest`).
+COUNTED_PER_CALL_KEY = "maf_compaction_counted_per_call"
 
 
 def _message_counter(tokenizer: TokenizerProtocol) -> Callable[[Message], int] | None:
@@ -216,9 +220,72 @@ def annotate_token_counts(
 ) -> None:
     """Retain incremental text counts, recomputing media costs without accumulating them.
 
+    A count taken with other per-call items than the message now holds is taken again,
+    whichever path brought the message here: a host adds or drops those between calls.
+
     ``counts`` shares one replay call's counts between its candidate histories; it is read
     only for a count from an index, which is the one that repeats.
     """
+    marks, stale = _forget_stale_counts(messages)
+    if stale is not None and from_index is not None:
+        from_index = min(from_index, stale)
+    _annotate_token_counts(
+        messages,
+        tokenizer=tokenizer,
+        from_index=from_index,
+        force_retokenize=force_retokenize,
+        counts=counts,
+    )
+    for index, mark in marks.items():
+        if (group := _group(messages[index])) is None:
+            continue
+        if mark is None:
+            group.pop(COUNTED_PER_CALL_KEY, None)
+        else:
+            group[COUNTED_PER_CALL_KEY] = mark
+
+
+def _group(message: Message) -> dict[str, Any] | None:
+    group = message.additional_properties.get(GROUP_ANNOTATION_KEY)
+    return cast(dict[str, Any], group) if isinstance(group, dict) else None
+
+
+def _forget_stale_counts(messages: list[Message]) -> tuple[dict[int, str | None], int | None]:
+    """Drop each count taken with other per-call items.
+
+    Returns, by index, the per-call digest of each message that holds per-call items or was
+    counted with some, and the first index whose count was dropped.
+    """
+    marks: dict[int, str | None] = {}
+    first: int | None = None
+    for index, message in enumerate(messages):
+        mark = per_call_digest(message.contents)
+        group = message.additional_properties.get(GROUP_ANNOTATION_KEY)
+        counted = (
+            cast(dict[str, Any], group).get(COUNTED_PER_CALL_KEY)
+            if isinstance(group, dict)
+            else None
+        )
+        if mark is None and counted is None:
+            continue
+        marks[index] = mark
+        group = _group(message)
+        if group is None or GROUP_TOKEN_COUNT_KEY not in group:
+            continue
+        if mark == UNREADABLE_PER_CALL or counted != mark:
+            del group[GROUP_TOKEN_COUNT_KEY]
+            first = index if first is None else first
+    return marks, first
+
+
+def _annotate_token_counts(
+    messages: list[Message],
+    *,
+    tokenizer: TokenizerProtocol,
+    from_index: int | None,
+    force_retokenize: bool,
+    counts: TokenCounts | None,
+) -> None:
     count = structural_counter(tokenizer)
     if count is not None:
         start = (
