@@ -92,7 +92,8 @@ async def test_a_shed_during_a_record_request_leaves_its_groups_and_the_answer_i
         }
         assert shed, "the premise: the pass shed"
         assert not shed & asked
-        assert events.count("write_spared") == 1
+        assert len(asked) > 1, "the premise: the batch holds several groups"
+        assert events.count("write_spared") == len(asked)
 
         model.release.set()
         await running(work)
@@ -117,7 +118,13 @@ async def test_the_awaited_groups_are_shed_when_nothing_else_meets_the_budget():
     finally:
         await work.close()
     assert _excluded(messages, "c1")
-    assert "write_shed" in events
+    shed = [
+        key
+        for key, group in unique_tool_groups(messages).items()
+        if _excluded(messages, messages[group["start_index"]].message_id)
+    ]
+    assert len(shed) > 1, "the premise: several awaited groups were shed"
+    assert events.count("write_shed") == len(shed)
 
 
 def test_sparing_leaves_each_message_as_it_was():

@@ -5379,10 +5379,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     )
             if spared:
                 taken = sum(all(_is_excluded(message) for message in group) for group in spared)
-                if taken:
-                    self._merge_event("write_shed", groups=taken)
-                if len(spared) > taken:
-                    self._merge_event("write_spared", groups=len(spared) - taken)
+                # One event a group, so the pass line's counts are groups.
+                for _ in range(taken):
+                    self._merge_event("write_shed")
+                for _ in range(len(spared) - taken):
+                    self._merge_event("write_spared")
             self._shed_ids.update(
                 message.message_id
                 for message in lost
