@@ -1,14 +1,18 @@
 """Build-time downloads with fixed archive checksums; never used at validation time."""
 
 import hashlib
+import http.client
 import io
 import json
 import re
+import socket
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
+from time import sleep
 from typing import Any
 
 _PROVIDER_NAME = r"[a-z0-9][a-z0-9_-]{0,63}"
@@ -108,13 +112,43 @@ def load_plan(engine: str, profile: str, config_path: Path | None = None) -> dic
     }
 
 
-def download(url: str, digest: str) -> bytes:
+def _download_once(url: str, digest: str) -> bytes:
     """Verify archive identity before extracting or installing it."""
     with urllib.request.urlopen(url, timeout=120) as response:
         data = response.read()
     if hashlib.sha256(data).hexdigest() != digest:
         raise ValueError("archive checksum mismatch")
     return data
+
+
+def _retryable(error: Exception) -> bool:
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in {408, 429, 500, 502, 503, 504}
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    if isinstance(reason, socket.gaierror):
+        return reason.errno == socket.EAI_AGAIN
+    return isinstance(reason, (ConnectionError, TimeoutError, http.client.IncompleteRead))
+
+
+def download(url: str, digest: str) -> bytes:
+    """Retry transient transfers up to twice and verify the complete archive once."""
+    attempt = 1
+    while True:
+        try:
+            return _download_once(url, digest)
+        except (OSError, http.client.IncompleteRead) as error:
+            if attempt == 3 or not _retryable(error):
+                raise
+            if isinstance(error, urllib.error.HTTPError):
+                error.close()
+            delay = 2**attempt
+            print(
+                f"Archive download failed ({error}), retrying ({attempt + 1}/3) in {delay}s",
+                file=sys.stderr,
+                flush=True,
+            )
+            sleep(delay)
+            attempt += 1
 
 
 def main(
