@@ -672,7 +672,7 @@ class SupersededResourceCompactionStrategy:
 
     @property
     def resource_edits_held(self) -> int:
-        """New edits and notices ``max_reread_ratio`` held, once for each pass that held them."""
+        """New edits and notices ``max_reread_ratio`` kept from being made, once per pass."""
         return self._edits_held
 
     def settings(self) -> dict[str, Any]:
@@ -796,7 +796,8 @@ class SupersededResourceCompactionStrategy:
             planned.append((position, owner, superseded_by, key))
         limited = hold_for_cache and self.max_reread_ratio is not None
         held, costs = self._held_for_cache(messages, planned) if limited else (frozenset[int](), [])
-        self._edits_held += len(held)
+        # An edit that reclaims nothing would not be made without the limit either.
+        self._edits_held += sum(1 for index in held if costs[index][1] > 0)
         made: list[tuple[tuple[int, int], int, int]] = []
         for index, (position, owner, superseded_by, key) in enumerate(planned):
             if index in held or not self._replace(owner, superseded_by, before_edit):

@@ -3466,7 +3466,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
 
     @property
     def resource_edits_held(self) -> int:
-        """New edits and notices the superseded-resource stage held for the prompt cache."""
+        """New edits and notices the superseded-resource re-read limit kept back."""
         return 0 if self._superseded is None else self._superseded.resource_edits_held
 
     def decision_state(self) -> ChainDecisions:

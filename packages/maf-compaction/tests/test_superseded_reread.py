@@ -69,6 +69,14 @@ def test_a_held_edit_counts_once_for_each_pass_that_holds_it() -> None:
     assert strategy.resource_edits_held == 2
 
 
+def test_a_read_shorter_than_its_stand_in_is_not_counted_as_held() -> None:
+    strategy = _strategy(max_reread_ratio=RATIO)
+    messages = [*_read("r1", body="ok"), *_write("w1"), _filler(50_000)]
+
+    assert not strategy.apply(messages)
+    assert strategy.resource_edits_held == 0
+
+
 def test_without_the_limit_the_same_read_is_shortened() -> None:
     strategy, messages = _strategy(), _early()
 
