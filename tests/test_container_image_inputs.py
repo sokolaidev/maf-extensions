@@ -183,6 +183,12 @@ def test_acas_runtime_layers_exclude_build_time_devices(recipe):
     assert "SSL_CERT_FILE=" in final[1]
 
 
+def test_document_export_omits_the_base_image_supervisor():
+    recipe = (ROOT / "images/document-export/Dockerfile").read_text()
+    flatten = next(line for line in recipe.splitlines() if "tar -C /source " in line)
+    assert "--exclude='./usr/bin/pebble'" in flatten
+
+
 @pytest.mark.parametrize("name", ["source.Dockerfile", "prepared.Dockerfile"])
 def test_non_default_recipes_are_retained_as_build_inputs(name):
     assert ROOT / "images/bicep-sandbox" / name in build_inputs(ROOT)

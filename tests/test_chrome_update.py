@@ -300,6 +300,27 @@ def candidate(upstream, inventory, monkeypatch):
     return work, receipt, files
 
 
+def test_high_findings_survive_qualification_and_are_reported(candidate):
+    work, _, _ = candidate
+    directory = work / "candidate"
+    grype = read(directory / "grype.json")
+    grype["matches"] = [
+        {"vulnerability": {"id": "GO-test", "severity": "High"}, "artifact": {"name": "stdlib"}}
+    ]
+    write(directory / "grype.json", grype)
+    with pytest.raises(ValueError, match="assessment differs"):
+        update.qualify(ROOT, work)
+
+    assessment = scan_result(grype, IMAGE, AT)
+    write(directory / "assessment.json", assessment)
+    report = update.qualify(ROOT, work)
+    assert report["scans"][0]["assessment"] == assessment
+    assert assessment["outcome"] == "vulnerable"
+    report["requirement"] = {"kind": "package", "reason": "Required browser capability"}
+    body = publication.body({"current": {"head": SOURCE}}, report, URL)
+    assert "High findings retained in the assessment: 1" in body
+
+
 def test_complete_candidate_passes(candidate):
     work, _, _ = candidate
     report = update.qualify(ROOT, work)
@@ -319,7 +340,6 @@ def test_complete_candidate_passes(candidate):
         "expired",
         "database",
         "critical",
-        "high",
         "ignored",
     ],
 )
@@ -346,7 +366,7 @@ def test_incomplete_or_unsafe_candidate_cannot_be_delivered(candidate, change):
         value = read(directory / "assessment.json")
         value["database"]["built"] = "2026-11-01T00:00:00Z"
         write(directory / "assessment.json", value)
-    elif change in {"critical", "high", "ignored"}:
+    elif change in {"critical", "ignored"}:
         grype = read(directory / "grype.json")
         if change == "ignored":
             grype["ignoredMatches"] = [{}]
