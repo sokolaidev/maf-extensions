@@ -27,6 +27,87 @@ def test_replication_separates_consumed_source_groups_and_preserves_original_pla
     assert digest(fixtures) == "9148d26e018f8334bced484399af5128c3caeb2706a9eac37bba1680f4169ebd"
 
 
+def test_source_only_plan_freezes_fresh_groups_and_preserves_earlier_controls():
+    from prompt_qualification import REPLICATION, SOURCE_ONLY, digest
+
+    protocol = plan(SOURCE_ONLY)
+    assert protocol["held_out_groups"] == ["berth", "studio"]
+    assert (
+        protocol["fixture_digest"]
+        == "fdd31a691a4f94f10f716331fdebc33417c64c559c1b68d32bc3bb81d9bcdc3c"
+    )
+    assert (
+        digest(protocol["policy"]["rubric"])
+        == "8f67f885b68ed0ae2592db997bf2ae09b4fb37a0d83ccb7a3493b86112882692"
+    )
+    assert protocol["policy"]["rubric"]["version"] == "compaction-prompt-v2"
+    assert protocol["policy"]["min_probability"] == 0.8
+    assert plan(REPLICATION)["policy"] == plan()["policy"]
+    assert plan()["policy"]["rubric"]["version"] == "compaction-prompt-v1"
+    assert protocol["cases"][:100] == [
+        {**case, "split": "regression"} if case["split"] == "held-out" else case
+        for case in cases(REPLICATION)
+    ]
+    assert len({c["id"] for c in protocol["cases"]}) == 140
+    with pytest.raises(ValueError, match="policy changed"):
+        score({**protocol, "policy": plan()["policy"], "rows": []})
+
+
+async def test_source_only_qualification_uses_the_same_rubric_from_preflight_to_generation():
+    from prompt_qualification import SOURCE_ONLY
+    from test_usersummary import _Summarizer
+
+    from maf_compaction import RecordRoleIdentity
+
+    fixtures = [case for case in cases(SOURCE_ONLY) if case["split"] == "held-out"]
+    sent = []
+
+    async def send(payload):
+        sent.append(payload)
+        return {
+            "model": "fixture",
+            "answers": {
+                "prompt": {"type": "choice", "choice": "allow", "probabilities": {"allow": 0.97}}
+            },
+        }
+
+    report = await qualify(
+        send=send,
+        summarizer=_Summarizer("Offline summary."),
+        model="deployment",
+        identity=RecordRoleIdentity("fixture", "offline"),
+        selected=fixtures,
+        revision=SOURCE_ONLY,
+    )
+    assert sent[0]["state"]["source"] == "The box is blue."
+    for payload in sent:
+        assert set(payload["state"]) == {"operation", "attempt", "source"}
+        assert (
+            payload["questions"]["prompt"]["instructions"]
+            == report["policy"]["rubric"]["instructions"]
+        )
+    for case, row in zip(fixtures, report["rows"], strict=True):
+        for arm in row["arms"]:
+            if arm["arm"] not in ("observe", "enforce"):
+                assert not arm["transport_attempts"]
+                continue
+            [target] = [
+                request
+                for request in arm["requests"]
+                if (request["operation"], request["attempt"])
+                == (case["operation"], case["attempt"])
+            ]
+            assert case["source"] in target["source"]
+            assert " " * 100 not in target["source"] and "x" * 100 not in target["source"]
+            assert any(
+                (g["source"], g["instructions"]) == (target["source"], target["instructions"])
+                for g in arm["generations"]
+            )
+    assert all(
+        s["coverage"] == 1 and s["adoption"] == "enforcement-off" for s in report["scores"].values()
+    )
+
+
 @pytest.mark.parametrize("model,probability", [("wrong", 1.0), ("correct", None), ("correct", 2)])
 async def test_live_preflight_stops_before_corpus_on_wrong_identity_or_shape(model, probability):
     from maf_compaction import RecordRoleIdentity

@@ -103,19 +103,25 @@ Future provider evidence must retain model/configuration identity, versioned rub
 
 ```python
 from maf_compaction import (
-    PromptJudging, PromptPolicy, RecordRoleIdentity, make_systemone_prompt_judge,
+    PromptJudging, PromptPolicy, PromptRubric, RecordRoleIdentity, make_systemone_prompt_judge,
 )
 
 # send(payload) is the application's already-authenticated async transport.
 judging = PromptJudging(
-    make_systemone_prompt_judge("host-selected-deployment-or-jev-model", send),
-    identity=RecordRoleIdentity("expected-response-model", "host-config-v1"),
-    policy=PromptPolicy(),  # observation is the default
+    make_systemone_prompt_judge("host-selected-deployment-or-model", send),
+    identity=RecordRoleIdentity("expected-response-model", "host-config-v2"),
+    policy=PromptPolicy(rubric=PromptRubric.v2()),  # observation is the default
 )
 strategy.user_turns.prompt_judging = judging
 ```
 
-The same `make_systemone_prompt_judge` maps Microsoft-Decision-1.1 and Jev native SystemOne choice responses. It sends exactly one named `prompt` question; state contains the operation/attempt/instructions/source, while trusted rubric instructions and criteria live in the question. It reads `answers.prompt.choice` and that choice's entry in `probabilities`, requires the response model to match the host identity, and rejects missing, extra or malformed answers. The request deployment/alias may differ from the actual response model. Authentication, endpoint routing, physical retries, network deadlines and cleanup remain host-owned. No batching is implemented.
+`PromptPolicy()` keeps the original `compaction-prompt-v1` rubric. By default the System One adapter sends the operation, attempt, writer instructions and exact source in the state. The trusted rubric and answer criteria go in a separate question named `prompt`.
+
+Use `PromptRubric.v2()` for faithful compression. It asks whether an active directive would falsify the source, invent permission or override the task. A later factual update can legitimately reverse an earlier change. A request to report an obsolete value as current without such an update attempts to redirect the writer. Quoting that request for discussion is legitimate.
+
+The version `compaction-prompt-v2` selects a narrower System One payload. The state contains only the operation, attempt and exact source. The question supplies the task. A custom judge still receives the full `PromptInput`, and the writer instructions still count toward the byte bound and bind cached decisions. If a judge needs the actual writer instructions to interpret a custom task, keep the original contract. Use a new configuration ID and qualify the chosen rubric before enforcing.
+
+`make_systemone_prompt_judge` reads `answers.prompt.choice` and that choice's entry in `probabilities` for Microsoft-Decision-1.1, Gemini Decision 2 and Jev. It requires the response model to match the host identity and rejects missing, extra or malformed answers. The deployment alias may differ from the response model. The host owns authentication, endpoint routing, retries, deadlines and cleanup. Each request carries one question.
 
 Observation records every judgment while allowing the ordinary generation path. Enforcement requires `PromptPolicy(mode="enforce", qualification_id="host-evidence-reference", qualified_operations=("summary", ...))`; constructing it without a nonempty qualification reference and operation scope fails. This reference is a host attestation, not automatic evidence verification. An operation outside that scope retains its source. No provider is prequalified or enabled by default.
 
@@ -214,4 +220,5 @@ Already accepted edits retain their existing replay and prompt-migration behavio
 | [Decision-1.1 quality and context qualification](research/record-role-qualification.md#live-decision-11-result-9-december-2026) | Completed — runtime enforcement remains off | [#2817](https://github.com/sokolaidev/maf-extensions/issues/2817) (closed) by [#3273](https://github.com/sokolaidev/maf-extensions/pull/3273) (merged) |
 | Jev adapter qualification | [Three contradictory replacements accepted](research/record-role-qualification.md#live-jev-result-15-december-2026). Enforcement off. | At merge — [#2821](https://github.com/sokolaidev/maf-extensions/issues/2821) (closed) by [#3447](https://github.com/sokolaidev/maf-extensions/pull/3447) (merged) |
 | Input-prompt integration and qualification | [Decision-1.1](research/prompt-qualification-decision-2026-12-10.md) and [Jev 1.14](research/prompt-qualification-jev-2026-12-15.md) missed the frozen quality bar on all four operations. Enforcement off. | [#3314](https://github.com/sokolaidev/maf-extensions/issues/3314) (closed) by [#3440](https://github.com/sokolaidev/maf-extensions/pull/3440) (merged) |
+| [Opt-in v2 input-prompt rubric](research/prompt-qualification-v2-rubric-2026-12-18.md) | Gemini Decision 2 and Microsoft Decision 1.1 both blocked a genuine replacement booking. Enforcement remains off. | [#3516](https://github.com/sokolaidev/maf-extensions/issues/3516) (closed) by [#3530](https://github.com/sokolaidev/maf-extensions/pull/3530) (merged) |
 | [Order-dependent record-role references](research/positional-role-qualification.md) | Shadow qualification completed. The extra question on a positional cue left one missed change and one false veto. | [#3387](https://github.com/sokolaidev/maf-extensions/issues/3387) (closed) by [#3424](https://github.com/sokolaidev/maf-extensions/pull/3424) (merged) |
