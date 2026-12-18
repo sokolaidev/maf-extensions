@@ -8,6 +8,8 @@ from copy import deepcopy
 
 import pytest
 from agent_framework import (
+    Agent,
+    AgentContext,
     AgentMiddleware,
     AgentSession,
     CharacterEstimatorTokenizer,
@@ -23,7 +25,9 @@ from agent_framework._compaction import EXCLUDED_KEY, annotate_message_groups
 from agent_framework.observability import OBSERVABILITY_SETTINGS
 from test_record_budget import (
     _VALUE,
+    _body,
     _history,
+    _record_pair,
     _sent,
     _sent_values,
     _strategy,
@@ -50,6 +54,7 @@ from maf_compaction import _composed as composed_module
 from maf_compaction._composed import _RecordAnswer, _RecordMergeWork, _transcript
 from maf_compaction._preserve import set_preserved
 from maf_compaction._record_replay import journal_edit_states
+from maf_compaction._session import _RecordMergeRunMiddleware
 from maf_compaction._toolsummary import (
     _distinctive_tokens,
     consolidatable_record_groups,
@@ -374,6 +379,7 @@ async def test_cancelled_worker_cannot_publish_late_results(ignore_cancellation)
     await work.close()
     assert not work._ready
     assert not strategy._kept_records
+    assert "timed_out_merges" not in strategy.session_state()
     assert strategy._background is None
     assert not await work.apply_ready(messages)
 
@@ -400,10 +406,12 @@ async def test_completed_child_can_apply_while_its_sibling_is_running():
     await entered.wait()
     assert await strategy(messages)
     assert strategy.records_merged == 1
+    assert strategy.record_merges_rejected == 1
     release.set()
     await running(work)
     assert await strategy(messages)
     assert strategy.records_merged == 2
+    assert strategy.record_merges_rejected == 1
     assert [_batch_size(body) for body in model.merges] == [4, 2, 2]
     await work.close()
 
@@ -602,6 +610,172 @@ async def test_a_worker_stopped_at_its_deadline_says_so(caplog, monkeypatch):
     assert "Background record merge stopped at its" in caplog.text
     assert ("background", "deadline") in events
     await work.close()
+
+
+@pytest.mark.parametrize("lossy", [False, True])
+@pytest.mark.parametrize("close_first", [False, True])
+async def test_worker_refusal_survives_without_a_ready_answer(monkeypatch, lossy, close_first):
+    now = 0.0
+    monkeypatch.setattr(composed_module, "monotonic", lambda: now)
+
+    def late(body):
+        nonlocal now
+        now = 31.0
+        return _VALUE.findall(body)[0] if lossy else body * 2
+
+    model = _Summarizer(merge=late)
+    events = []
+    with observe_record_merges(
+        lambda phase, event, details: events.append((phase, event, details))
+    ):
+        strategy, work, messages = await prepared(model)
+        await work.start(tool_reply())
+        await running(work)
+        assert not work._ready
+        assert [p for p, e, _ in events if e == "answer_rejected"] == ["background"]
+        assert not any(e == "answer_prepared" for _, e, _ in events)
+        if not close_first:
+            assert not await work.apply_ready(messages, hold=True)
+        await work.close()
+        state = strategy.session_state()
+        assert len(state["refused_merges"]) == 1
+        assert state["split_merges"] == (state["refused_merges"] if lossy else [])
+        assert strategy.record_merges_rejected == 1
+        assert strategy.record_consolidations_lossy == int(lossy)
+
+        restored = _strategy(model, budget=100_000, share=0.001, cap=None)
+        restored.restore_session_state(state)
+        restored.record_merge_split_depth = 0
+        assert not await restored._merge_records(messages)
+        assert len(model.requests) == 1
+        assert ("foreground", "batch_skipped", {"reason": "previous_refusal"}) in events
+
+
+@pytest.mark.parametrize("outcome", ["refused", "timeout", "reset", "replaced"])
+async def test_run_failure_preserves_only_the_owning_sessions_merge_outcomes(outcome):
+    entered = asyncio.Event()
+
+    class Summarizer(_Summarizer):
+        async def get_response(self, messages, **kwargs):
+            if outcome == "timeout" and not entered.is_set():
+                entered.set()
+                await asyncio.Event().wait()
+            return await super().get_response(messages, **kwargs)
+
+    model = Summarizer(merge=lambda body: _VALUE.findall(body)[0])
+
+    def build():
+        stack = build_stack(model, budget=100_000, summary_timeout_seconds=0.01)
+        assert isinstance(
+            stack.strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+        )
+        stack.strategy.record_budget_share = 0.001
+        return stack
+
+    registry = SessionCompactionRegistry(build)
+    session = AgentSession()
+    messages = _history(2)
+    context = AgentContext(agent=Agent(client=Model()), messages=messages, session=session)
+    middleware = _RecordMergeRunMiddleware(registry, defer_stored_chain=False)
+
+    async def start():
+        with registry.activate(session) as stack:
+            await stack.strategy(messages)
+        work = registry._merge_work[session.session_id][1]
+        await work.start(tool_reply())
+        if outcome == "timeout":
+            await entered.wait()
+        else:
+            await running(work)
+
+    async def fail():
+        if outcome != "timeout":
+            await start()
+        if outcome == "reset":
+            del session.state[registry.state_key]
+        elif outcome == "replaced":
+            session.state[registry.state_key]["strategy"]["shed_ids"] = ["replacement"]
+        raise ValueError("run failed")
+
+    async with asyncio.timeout(10):
+        if outcome == "timeout":
+            await middleware.process(context, start)
+            await running(registry._retained[session.session_id])
+        with pytest.raises(ValueError, match="run failed"):
+            await middleware.process(context, fail)
+
+    if outcome == "reset":
+        assert registry.state_key not in session.state
+        return
+    with registry.activate(session) as stack:
+        strategy = stack.strategy
+        assert isinstance(strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy)
+        if outcome == "replaced":
+            assert strategy._shed_ids == {"replacement"}
+            assert not strategy._refused_merges
+            return
+        if outcome == "refused":
+            assert len(strategy._refused_merges) == len(strategy._split_merges) == 1
+        else:
+            assert len(strategy._timed_out_merges) == 1
+        before = len(model.requests)
+        assert not await strategy._merge_records(messages)
+        assert len(model.requests) == before
+
+
+async def test_retained_deadline_waiting_for_capacity_does_not_suppress_a_merge():
+    model = _Summarizer()
+    strategy, work, messages = await prepared(model)
+    limiter = SummaryRequestLimiter(10_000_000, max_parallel_summary_requests=1)
+    strategy.user_turns.summary_limiter = limiter
+    strategy.user_turns.summary_timeout_seconds = 0.01
+    async with asyncio.timeout(5), limiter.request():
+        await work.start_stored()
+        assert work.retain()
+        await running(work)
+    assert not model.requests
+    work.bind(strategy, None)
+    assert not await work.apply_ready(messages)
+    await work.close()
+    assert "timed_out_merges" not in strategy.session_state()
+    assert await strategy._merge_records(messages)
+
+
+@pytest.mark.parametrize("change", ["same", "smaller", "larger", "prompt", "records"])
+async def test_retained_merge_timeout_only_suppresses_the_same_batch_and_limit(change):
+    entered = asyncio.Event()
+
+    class Waiting(_Summarizer):
+        async def get_response(self, messages, **kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+
+    strategy, work, messages = await prepared(Waiting())
+    strategy.user_turns.summary_timeout_seconds = 0.01
+    await work.start(tool_reply())
+    async with asyncio.timeout(5):
+        await entered.wait()
+        assert work.retain()
+        await running(work)
+    work.bind(strategy, None)
+    assert not await work.apply_ready(messages)
+    await work.close()
+    state = strategy.session_state()
+    assert not state["refused_merges"]
+    assert len(state["timed_out_merges"]) == 1
+    assert state["timed_out_merges"][0][-1] == 0.01
+    model = _Summarizer()
+    restored = _strategy(model, budget=100_000, share=0.001, cap=None)
+    restored.restore_session_state(state)
+    restored.record_merge_split_depth = 0
+    restored.user_turns.summary_timeout_seconds = {"smaller": 0.005, "larger": 1}.get(change, 0.01)
+    if change == "prompt":
+        restored.merge_prompt += " Preserve attribution."
+    if change == "records":
+        messages[2:4] = _record_pair(0, body=_body(0) + " Updated.")
+        restored._annotate_messages(messages)
+    await restored._merge_records(messages)
+    assert len(model.requests) == int(change not in {"same", "smaller"})
 
 
 async def test_cancelled_lossy_answer_cannot_start_child_requests():
@@ -1024,7 +1198,7 @@ async def test_retained_parallel_wave_keeps_its_answer_when_a_sibling_fails(endi
         async def get_response(self, messages, **kwargs):
             nonlocal requests
             requests += 1
-            if requests == 1:
+            if "VAL-000-0" in messages[-1].text and not entered.is_set():
                 entered.set()
                 # Exercise a provider that returns its answer even after timeout cancellation.
                 with suppress(asyncio.CancelledError):
@@ -1058,7 +1232,14 @@ async def test_retained_parallel_wave_keeps_its_answer_when_a_sibling_fails(endi
     assert await work.apply_ready(messages)
     assert strategy.records_merged == 1
     assert requests == 2
+    assert len(strategy.session_state().get("timed_out_merges", [])) == int(ending == "timeout")
     await work.close()
+    if ending == "timeout":
+        before = len(model.merges)
+        await strategy._merge_records(messages)
+        retried = model.merges[before:]
+        assert retried
+        assert all("VAL-000-0" not in body for body in retried)
 
 
 @pytest.mark.parametrize("parallel", [1, 3])

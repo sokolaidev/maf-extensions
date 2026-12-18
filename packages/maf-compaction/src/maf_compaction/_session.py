@@ -790,6 +790,25 @@ class SessionCompactionRegistry:
         if entry := self._merge_work.get(session.session_id):
             entry[1].expected_state = deepcopy(session.state[self.state_key])
 
+    async def _close_merge_work(self, session: AgentSession, work: _RecordMergeWork) -> None:
+        """Save late outcomes only while the closing worker still owns the snapshot."""
+        await work.close()
+        stack = self._cache.get(session.session_id)
+        snapshot = session.state.get(self.state_key)
+        strategy = work.strategy
+        if (
+            strategy is not None
+            and stack is not None
+            and stack.strategy is strategy
+            and snapshot is not None
+            and snapshot == work.expected_state
+        ):
+            outcomes = strategy._merge_outcome_state()  # pyright: ignore[reportPrivateUsage]
+            session.state[self.state_key] = {
+                **snapshot,
+                "strategy": {**snapshot["strategy"], **outcomes},
+            }
+
     def current_stack(self) -> CompactionStack:
         """Return the active stack, refusing calls outside a session phase."""
         return self._active_phase()[1]
@@ -883,7 +902,11 @@ class _RecordMergeRunMiddleware(AgentMiddleware):
                     return
                 try:
                     async with AsyncExitStack() as discard:
-                        discard.push_async_callback(work.close)
+                        discard.push_async_callback(
+                            self.registry._close_merge_work,  # pyright: ignore[reportPrivateUsage]
+                            session,
+                            work,
+                        )
                         await self.registry._end_turn(session.session_id)  # pyright: ignore[reportPrivateUsage]
                         cached = self.registry._cache.get(session.session_id)  # pyright: ignore[reportPrivateUsage]
                         if (

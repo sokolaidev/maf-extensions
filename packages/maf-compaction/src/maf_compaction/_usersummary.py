@@ -120,6 +120,7 @@ class _SummaryProgress:
     """Retain the request phase when a whole-summary deadline interrupts it."""
 
     waiting_for_capacity: bool = False
+    in_flight: bool = False
 
 
 _REQUEST_ADMISSION: ContextVar[Callable[[], None] | None] = ContextVar(
@@ -2422,6 +2423,8 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
         options = self.summary_options if not self._summary_options_disabled else {}
 
         async def ask(call_options: dict[str, Any]) -> str:
+            if progress is not None:
+                progress.in_flight = False
             request_prompt = capped_prompt if call_options and capped_prompt is not None else prompt
             row = None
             judging = self.prompt_judging
@@ -2464,12 +2467,16 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
                 await check_source()
                 if before_request is not None:
                     before_request()
+                if progress is not None:
+                    progress.in_flight = True
                 response = await self.client.get_response(
                     summary_request(request_prompt, transcript), stream=False, options=call_options
                 )
                 task = asyncio.current_task()
                 if task is not None and task.cancelling():
                     raise asyncio.CancelledError
+                if progress is not None:
+                    progress.in_flight = False
             if row is not None:
                 row.outcome = "generated"
             await check_source()
