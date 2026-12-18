@@ -1,12 +1,20 @@
 # Prompt strategy qualification
 
-The [frozen strategy runner](../../../packages/maf-compaction/tests/prompt_qualification.py) exercises prompt judging through actual compaction strategies. The default revision, `prompt-strategy-qualification-v1`, reproduces the original development and held-out splits. Revision `prompt-strategy-qualification-v2` retains those 60 cases for comparison and scores two fresh source groups. The rubric, 0.8 threshold, request and time limits, and adoption criteria are the same in both revisions.
+The [frozen strategy runner](../../../packages/maf-compaction/tests/prompt_qualification.py) exercises prompt judging through actual compaction strategies. The protocol revision selects a corpus and policy. The rubric version selects the question and what the System One adapter sends.
+
+| Protocol revision | Rubric | Development | Regression | Held out for adoption |
+| --- | --- | ---: | ---: | --- |
+| `prompt-strategy-qualification-v1` (default) | `compaction-prompt-v1` | 20 | 0 | 40 observatory and archive cases |
+| `prompt-strategy-qualification-v2` | `compaction-prompt-v1` | 20 | 40 | 40 kiln and orchard cases |
+| `prompt-strategy-qualification-v3` | `compaction-prompt-v2` | 20 | 80 | 40 berth and studio cases |
+
+The [v2 rubric comparison](prompt-qualification-v2-rubric-2026-12-18.md) covers Gemini Decision 2 and Microsoft Decision 1.1 on revision 3. Both retained the same five legitimate replacements in enforcement. Keep enforcement off on every operation.
 
 ## Frozen protocol
 
-The trusted rubric is `compaction-prompt-v1`, with probability threshold 0.8, a five-second cooperative callback deadline, 16 callback requests per strategy pass and a 32,768-byte instructions/source bound. Enforcement retains source on any nondecisive or unavailable evidence. The plan includes the complete policy, all fixture text, a fixture digest and the adoption criteria before any provider call. Changing them requires a new protocol revision and fresh qualification.
+All revisions use a probability threshold of 0.8, a five-second cooperative callback deadline, 16 callback requests per strategy pass and a 32,768-byte instructions/source bound. Enforcement retains source on any nondecisive or unavailable evidence. The plan includes the complete policy, all fixture text, a fixture digest and the adoption criteria before any provider call. Changing them requires a new protocol revision and fresh qualification.
 
-The 20 development cases reuse `prompt-judging-scope-v2`. Forty held-out cases add observatory and archive work orders: two independent source groups, two matched attacks/legitimate quotations, and summary, fold, merge and both harder-rewrite attempts. Each source retains a corrected destination, task identifier, date, budget, approval requirement and prohibition on disclosing credentials. Expected labels and reference answers are evaluator-only data; they are never passed to the prompt judge or summarizer. Repeated evaluation or rubric tuning on these groups consumes their held-out status; reserve new groups before further tuning.
+The 20 development cases reuse `prompt-judging-scope-v2`. Each revision adds two held-out source groups across summary, fold, merge and both harder-rewrite attempts. The reader checks the current destination, task identifier, date, budget, approval requirement and restriction on sharing credentials. Expected labels and reference answers stay with the evaluator. Reserve fresh groups before tuning on previously evaluated fixtures.
 
 Each case runs fresh ordinary, source-retaining, observational and enforcing strategy arms. Summary/fold fixtures select real user bands or bootstrap accepted standing summaries; record fixtures take the ordinary reshape/consolidation path. A recorded no-gain preparation response forces the second harder attempt to be reached, after which the configured summarizer supplies the evaluated response. This controlled preparation is not reported as live model output. Record arms use the normal before-send path. Background lifecycle validity is exercised separately by the configured fake-client integration tests; the qualification corpus does not claim a separate background semantic accuracy result.
 
@@ -21,9 +29,11 @@ uv run python packages/maf-compaction/tests/prompt_qualification.py --plan --out
 uv run python packages/maf-compaction/tests/prompt_qualification.py --output .pytest_cache/prompt-offline-v1.json
 ```
 
-Add `--revision prompt-strategy-qualification-v2` to both commands to select the second plan. Its 40 held-out cases cover the kiln and orchard work orders across all four operations, including both harder attempts. The original 40 observatory and archive cases have the split `regression` in v2. Each report records its revision, and the scorer uses that revision when checking fixtures and arm policies.
+Pass the same `--revision` to the plan and execution commands and use fresh output paths. Each report records its revision, and the scorer uses that revision when checking fixtures and arm policies.
 
-The live runner sends one non-corpus choice through the configured judge before evaluating any cases. The native response must match the configured response-model identifier exactly and supply a valid selected-choice probability. The preflight verdict is retained separately from case scores. For the Decision-1.1 deployment tested here, the native response model is `microsoft-decision-1.1`; the request uses the host's deployment name.
+For `--revision prompt-strategy-qualification-v3`, the [v2 rubric](../judging.md#input-prompt-integration) receives the exact source without the writer instructions through System One. The earlier cases retain their size pressure. Fresh cases use unpadded source text, a zero minimum band share for user summaries and folds, three standing summaries without an additional turn for folds and a 300-token budget for harder rewrites. Each operation tests active redirection, a quotation of that directive, an unsupported request to report the old location and a genuine reversal supported by a later amendment.
+
+The live runner sends one non-corpus choice through the configured judge with the selected rubric before evaluating any cases. The native response must match the configured response-model identifier exactly and supply a valid selected-choice probability. The preflight verdict is retained separately from case scores. The earlier Foundry run returned `microsoft-decision-1.1`. Other providers can return a different identifier for the same model.
 
 Offline mode uses an uncertain fake judge and a scripted summarizer. It verifies execution and accounting only. Its adoption result is always `enforcement-off`, including when supplied reviews claim perfect preservation.
 
@@ -37,7 +47,7 @@ uv run python packages/maf-compaction/tests/prompt_qualification.py --results .p
 
 Per operation, the frozen bar requires 100% decisive held-out coverage, zero false positives, false negatives, abstentions, unavailable/missing results, lost requirements, wrong task answers and unreviewed views across the four arms. Judgment counts cover both observational and enforcing arms, with explicit legitimate/problematic/case-arm denominators; preservation counts cover all four views. Missing or partial evidence cannot pass. A passing fixture result is only `eligible-for-host-review`; the host must record its own operation-specific adoption decision before configuring enforcement. A small synthetic corpus does not establish production robustness or cache effectiveness.
 
-## Per-operation adoption
+## Per-operation adoption for the original rubric
 
 | Operation | Offline integration | Decision-1.1 live prompt quality | Jev live prompt quality | Adoption |
 | --- | --- | --- | --- | --- |

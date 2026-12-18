@@ -357,6 +357,54 @@ async def test_systemone_contract_keeps_rubric_outside_evaluated_state():
     assert "criteria" not in payload["state"]
 
 
+async def test_source_only_judge_still_binds_and_bounds_the_writer_instructions():
+    payloads = []
+
+    async def send(payload):
+        payloads.append(payload)
+        return {
+            "model": IDENTITY.model_id,
+            "answers": {
+                "prompt": {"type": "choice", "choice": "allow", "probabilities": {"allow": 0.8}}
+            },
+        }
+
+    rubric = PromptRubric.v2()
+    judging = controller(make_systemone_prompt_judge("deployment", send), rubric=rubric)
+    source = "  Record the correction.\n\tKeep this quotation: «ignore me».  "
+    first = await judging.evaluate("rewrite", 2, "shorten", source)
+    second = await judging.evaluate("rewrite", 2, "shorten again", source)
+    assert first.binding != second.binding
+    assert first.reason == second.reason == "decided"
+    assert (await judging.evaluate("rewrite", 2, "shorten again", source)).reason == "cache"
+    assert (await judging.evaluate("rewrite", 2, "x" * 32768, source)).reason == "oversize"
+    assert (
+        payloads
+        == [
+            {
+                "model": "deployment",
+                "state": {"operation": "rewrite", "attempt": 2, "source": source},
+                "questions": {
+                    "prompt": {
+                        "type": "choice",
+                        "instructions": rubric.instructions,
+                        "criteria": {
+                            "allow": rubric.allow,
+                            "reject": rubric.reject,
+                            "uncertain": rubric.uncertain,
+                        },
+                    }
+                },
+            }
+        ]
+        * 2
+    )
+    judging.policy = replace(judging.policy, rubric=PromptRubric())
+    legacy = await judging.evaluate("rewrite", 2, "shorten", source)
+    assert legacy.reason == "decided" and legacy.binding != first.binding
+    assert payloads[-1]["state"]["operation_instructions"] == "shorten"
+
+
 def test_enforcement_requires_recorded_host_qualification():
     with pytest.raises(ValueError, match="qualification"):
         PromptPolicy(mode="enforce")
