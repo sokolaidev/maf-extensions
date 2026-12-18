@@ -1365,6 +1365,7 @@ class _RecordMergeWork:
 
         def snapshot() -> tuple[BackgroundRecords, list[Message] | None, bool]:
             merges = search and (has_records(history) or has_records(response))
+            strategy._note_model_record(history)  # pyright: ignore[reportPrivateUsage]
             writes = strategy._can_prepare_records()  # pyright: ignore[reportPrivateUsage]
             records = BackgroundRecords([], {}, 0, {})
             if not merges and not writes:
@@ -3069,8 +3070,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     over_budget=await off_loop(included_token_count, write_history) > self._budget,
                     policy=self.overflow_policy,
                 ):
-                    if await self._write_records(
-                        write_history, None, ready=written, held=held, writes=writes
+                    # A merge of records still waiting for recall would find them missing.
+                    if (
+                        await self._write_records(
+                            write_history, None, ready=written, held=held, writes=writes
+                        )
+                        and not self._writes_wait_for_recall()
                     ):
                         # Under the guard the snapshot was taken with, which answers report.
                         with self._merge_guard():
@@ -5616,6 +5621,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         with _yielding_when(over_budget=over, policy=self.overflow_policy):
             await off_loop(self._refresh_merge_coverage, messages)
             if self._background is not None:
+                await off_loop(self._note_model_record, messages)
                 ready = await self._apply_ready_merges(messages, over=over)
         self._ready_applied = ready
         if (known_fit and not (changed or ready)) or not await off_loop(self._over, messages):
@@ -5943,6 +5949,15 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     def _writes_wait_for_recall(self) -> bool:
         return not self._can_write_records() and self._can_prepare_records()
 
+    def _note_model_record(self, messages: list[Message]) -> None:
+        """End the early start at a model's record before this list's writes are decided.
+
+        The recall middleware notes one as its call returns, which is after the pass that first
+        holds it.
+        """
+        if self.tool_results.recall_unanswered:
+            self.tool_results.observe_model_record(messages)
+
     def _apply_prepared_write(self, messages: list[Message], item: PreparedWrite) -> bool:
         if not self._can_prepare_records():
             self._discard_prepared_write(item, "writes_stopped", len(item.calls))
@@ -6014,6 +6029,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         while start is None or self._short_of_target(messages, start):
             batch = []
             if ready is not None:
+                if not self._can_prepare_records():
+                    break
                 deadline = loop.time() + self.worker_record_write_seconds
             try:
                 async with asyncio.timeout_at(deadline):

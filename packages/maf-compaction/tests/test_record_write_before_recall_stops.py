@@ -12,13 +12,16 @@ from test_summarizer_records import _GROUPS, _record_of, _strategy, _written
 from test_summarizer_records import _history as _write_history
 
 from maf_compaction import make_recall_tool, observe_record_merges
+from maf_compaction._background_records import BackgroundRecords
 from maf_compaction._composed import _RecordMergeWork
 from maf_compaction._toolsummary import (
     PIN_REASON_PROMPT_CACHE,
     PIN_REASON_UNSUPPORTED,
     RECALL_TOOL_NAME,
     RECORD_MARKER,
+    _is_written_record,
     build_record_message,
+    stands_in,
 )
 
 pytestmark = pytest.mark.anyio
@@ -183,3 +186,74 @@ def test_a_state_saved_without_the_flag_reads_a_record_as_the_models():
     restored, _ = recall()
     restored.restore_session_state(state)
     assert not restored.recall_unanswered
+
+
+class _Answering(_Summarizer):
+    """A summarizer during whose first request the model writes its own record."""
+
+    def __init__(self, answered) -> None:
+        super().__init__(rewrite=_record_of)
+        self.answered = answered
+
+    async def get_response(self, messages, *, stream=False, **kwargs):
+        self.answered()
+        return await super().get_response(messages, stream=stream, **kwargs)
+
+
+@pytest.mark.parametrize("answers", [False, True])
+async def test_the_worker_asks_for_no_further_batch_once_the_model_writes_a_record(answers):
+    messages = _write_history()
+    call, _ = _tool_group(_GROUPS)
+    unanswered = [True]
+    model = _Answering(lambda: unanswered.__setitem__(0, not answers))
+    strategy = _unanswered(model, budget=_size(messages) + ROOM)
+    strategy.tool_results._recall_unanswered = lambda: unanswered[0]
+    work = await _prepared(strategy, messages, call)
+    await work.close()
+    assert (len(model.requests) == 1) is answers, "the premise: several batches otherwise"
+
+
+@pytest.mark.parametrize("stopped", [True, False])
+async def test_the_worker_searches_no_merge_of_a_record_still_waiting_for_recall(
+    stopped, monkeypatch
+):
+    captured: list[bool] = []
+    capture = BackgroundRecords.capture.__func__
+
+    def spy(cls, history):
+        captured.append(any(_is_written_record(message) for message in history))
+        return capture(cls, history)
+
+    monkeypatch.setattr(BackgroundRecords, "capture", classmethod(spy))
+    messages = _write_history()
+    call, _ = _tool_group(_GROUPS)
+    model = _Summarizer(rewrite=_record_of)
+    strategy = _unanswered(model, budget=_size(messages) + ROOM)
+    if stopped:
+        strategy.tool_results._recall_disabled = lambda: True
+    work = await _prepared(strategy, messages, call)
+    await work.close()
+    assert model.requests
+    assert any(captured) is stopped
+
+
+async def test_a_models_record_in_the_list_drops_the_prepared_write_on_that_pass():
+    messages = _write_history()
+    call, result = _tool_group(_GROUPS)
+    model = _Summarizer(rewrite=_record_of)
+    strategy = _unanswered(model, budget=_size(messages) + ROOM)
+    middleware, _ = recall()
+    middleware._disable_pin(PIN_REASON_UNSUPPORTED)
+    strategy.tool_results._recall_unanswered = lambda: middleware.recall_unanswered
+    strategy.tool_results._observe_model_record = middleware._observe_model_record
+    events: list[tuple[str, object]] = []
+    with _observing(events):
+        work = await _prepared(strategy, messages, call)
+        assert model.requests
+        following = _grown(messages, call, result)
+        following[-1:-1] = _model_record()
+        await _send(strategy, following)
+    await work.close()
+    assert not middleware.recall_unanswered
+    assert all(stands_in([record]) for record in _written(following)), "only the model's own"
+    assert DISCARDED in events

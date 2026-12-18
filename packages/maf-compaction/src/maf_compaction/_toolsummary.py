@@ -2467,6 +2467,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         self._value_capture_due: Callable[[list[Message], int | None], bool] | None = None
         self._recall_disabled: Callable[[], bool] = lambda: False
         self._recall_unanswered: Callable[[], bool] = lambda: False
+        self._observe_model_record: Callable[[list[Message]], None] = lambda messages: None
         self._observe_record_values: Callable[[str, bool], None] | None = None
         # Group ids whose asking has ended -- uncovered still, after a record that covered none
         # of them or after an ask that produced no record -- and which are preserved for good
@@ -2769,6 +2770,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         self._recall_due = self._value_capture_due if middleware.reforce is not None else None
         self._recall_disabled = lambda: middleware.recall_disabled
         self._recall_unanswered = lambda: middleware.recall_unanswered
+        self._observe_model_record = middleware._observe_model_record  # pyright: ignore[reportPrivateUsage]
         self._observe_record_values = middleware._observe_record_values  # pyright: ignore[reportPrivateUsage]
         middleware.reforce_feedback = (
             self.recall_feedback if middleware.reforce is not None else None
@@ -3292,6 +3294,10 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
     def recall_unanswered(self) -> bool:
         """Whether the bound middleware can only ask in the prompt and no record has come yet."""
         return self._recall_unanswered()
+
+    def observe_model_record(self, messages: list[Message]) -> None:
+        """Let the bound middleware see a model's record in a list before its call returns."""
+        self._observe_model_record(messages)
 
     def unrecorded_groups(
         self, messages: list[Message], *, refetchable: bool = False
@@ -4806,6 +4812,14 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             and not self._model_record_seen
         )
 
+    def _observe_model_record(self, messages: list[Message], index: int | None = None) -> None:
+        if index is None:
+            index = find_record_index(messages)
+        if index is not None:
+            record = messages[index]
+            if not _is_written_record(record) or stands_in([record]):
+                self._model_record_seen = True
+
     @property
     def pin_disabled_reason(self) -> str | None:
         """Why pinning stopped: unsupported, prompt_cache, ignored, failed, value_free, rejected.
@@ -5472,10 +5486,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         newest = _newest_record_identity(messages) if record_index is not None else ""
         if newest and newest != self._last_record:
             self._last_record = newest
-            if record_index is not None:
-                record = messages[record_index]
-                if not _is_written_record(record) or stands_in([record]):
-                    self._model_record_seen = True
+            self._observe_model_record(messages, record_index)
             # Attributed to the ask, not to the call the record became visible on: a forced
             # call cannot see its own record, so the record surfaces one call later and
             # crediting that call would report every forced record as volunteered. A record
