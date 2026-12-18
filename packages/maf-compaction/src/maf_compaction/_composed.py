@@ -268,6 +268,7 @@ from ._usersummary import (
 from ._usersummary import (
     _release_sources as _release_user_sources,  # pyright: ignore[reportPrivateUsage]
 )
+from ._value_free import ValueFreeJudge, ValueFreePass, ValueFreeReport
 from ._view_digest import canonical_json, json_digest, layout_text_digest, streamed_layout_digest
 
 if TYPE_CHECKING:
@@ -4760,6 +4761,38 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             head=self.tool_results.keep_head_groups,
             shed_sources=sources,
         )
+
+    async def measure_value_free_records(
+        self,
+        messages: list[Message],
+        *,
+        judge: ValueFreeJudge | None = None,
+        identity: RecordRoleIdentity | None = None,
+        max_requests: int = 16,
+        max_text_bytes: int = 32_768,
+        min_probability: float = 0.8,
+        timeout_seconds: float = 5.0,
+        options: Mapping[str, Any] | None = None,
+    ) -> ValueFreeReport:
+        """Run an ordinary pass and disclose covered prose results and records to the judge.
+
+        Supply an identity with the judge. Without a judge no evidence is collected.
+        Judgments follow the edits. They never authorize or undo a removal.
+        """
+        if judge is not None and identity is None:
+            raise ValueError("supply the expected identity with the value-free judge")
+        measurement = ValueFreePass(
+            self.tool_results, max_requests, max_text_bytes, min_probability, timeout_seconds
+        )
+        with measurement.capture() if judge is not None else nullcontext():
+            changed = (
+                await self(messages)
+                if options is None
+                else await self.compact_before(messages, options=options)
+            )
+        if judge is None or identity is None:
+            return ValueFreeReport(changed, identity, (), 0, 0)
+        return await measurement.finish(changed, judge, identity)
 
     async def measure_record_roles(
         self,

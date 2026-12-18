@@ -16,6 +16,7 @@ from maf_compaction import (
     RecordRoleIdentity,
     RecordRolePolicy,
     RecordRoleResponse,
+    RecordRoleRubric,
     RecordRoleVerdict,
 )
 from maf_compaction._record_role_cache import RecordRoleCache
@@ -60,6 +61,7 @@ async def query(cache, *, operation="merge", sources=("source",), candidate="can
         {"identity": replace(IDENTITY, model_id="other-model")},
         {"policy": RecordRolePolicy(min_probability=0.96)},
         {"policy": RecordRolePolicy(timeout_seconds=6)},
+        {"policy": RecordRolePolicy(rubric=RecordRoleRubric.v2())},
         {"policy": RecordRolePolicy(rubric=replace(RecordRolePolicy().rubric, version="v2"))},
         {
             "policy": RecordRolePolicy(

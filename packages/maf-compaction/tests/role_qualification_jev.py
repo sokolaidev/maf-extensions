@@ -20,6 +20,13 @@ RESPONSE_MODEL = "typesafe/jev-1.14-20261014"
 
 def make_jev_role_judge(model, send):
     """Keep the original question and rubric, and bind choices to the pinned Jev revision."""
+    return make_openrouter_role_judge(model, send, response_model=RESPONSE_MODEL)
+
+
+def make_openrouter_role_judge(model, send, *, response_model):
+    """Compare providers on the same payload with an explicit expected response identity."""
+    if not response_model.strip():
+        raise ValueError("supply the pinned response model")
 
     async def judge(batch: RecordRoleBatch) -> RecordRoleResponse:
         payload = decision_role_payload(model, batch)
@@ -33,7 +40,7 @@ def make_jev_role_judge(model, send):
             usage = {}
         verdicts = {}
         if (
-            identity == RESPONSE_MODEL
+            identity == response_model
             and isinstance(answers, dict)
             and not answers.keys() - payload["questions"].keys()
         ):

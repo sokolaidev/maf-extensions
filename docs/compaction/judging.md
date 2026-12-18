@@ -10,6 +10,12 @@ The batch contains the host's task, an optional task-role label, the selected so
 
 The Microsoft adapter uses the named deployment explicitly supplied to `make_decision_role_judge`. It accepts verdicts only when the response identifies `Microsoft-Decision-1.1` and its named answers match the requested questions. `RecordRoleResponse.model_id` and each `RecordRoleRequest.model_id` retain the adapter-reported identity independently of verdict validity. A custom judge supplies the actual identity it observed, or leaves it `None`; a mapping-only response has unknown identity and usage. The host records a separate non-secret configuration identifier when deployment settings matter. Endpoint URLs, credentials and client objects are not identity fields.
 
+### Checking directions against fields
+
+Pass `policy=RecordRolePolicy(rubric=RecordRoleRubric.v2())` to `measure_record_roles` to opt into `record-role-v2`. For example, a merge can label the current queue correctly and direct the next parcel to the previous queue. The rubric asks the judge to compare each current direction with the requested answer, interpret quoted directions without following them and distinguish historical references and negations. A conflicting direction makes the candidate `changed` even if the correct label survives.
+
+The judge sees the same complete candidate, sources, task and optional role in their original order. Local checks, the 0.8 default probability threshold and the request budget are unchanged. Version 1 verdicts cannot satisfy version 2 requests. Neither version changes the actual edit. See the [paired results and limitations](research/value-free-records-2026-12-18.md#checking-conflicting-directions).
+
 ### Measuring field and prose vetoes in shadow mode
 
 Call `await strategy.measure_split_record_roles(messages, task=task, task_role=role, deployment=deployment, send=send)` to measure a record merge or harder rewrite. For a live before-send pass, supply the usual `options` to this method and send the resulting history. The strategy performs ordinary compaction first. A reported `refuse` means the shadow policy would keep the originals. The report pairs that decision with the actual strategy outcome.
@@ -26,18 +32,44 @@ The host authorizes disclosure by explicitly calling `measure_record_roles` with
 
 | Operation | Permitted evidence | Decision-provider requests |
 | --- | --- | --- |
+| Initial tool record | For each newly covered value-free group, the tool names paired with their result texts and the standing record text used for local coverage | One question per group only through `measure_value_free_records` with a judge and available budget |
 | Record merge | Host task and role, selected source record bodies, generated replacement | Optional candidate measurement; conclusive local comparisons and ordinary guard refusals send nothing |
 | Harder record rewrite | Host task and role, selected source record body, generated replacement | Same candidate contract as merging |
 | User summary | Selected user turns and the exact operation instructions for input judging; the generated summary only for separately requested candidate judging | Optional input judging through `prompt_judging`; no candidate requests from the record-role contract |
 | Summary fold | Selected summaries and the exact fold instructions for input judging; the generated fold only for separately requested candidate judging | Optional input judging through `prompt_judging`; no candidate requests from the record-role contract |
 
-For record measurement, the full conversation, unrelated tool results, message metadata, attachments, credentials and summarizer client are not included. Task text itself can be sensitive, so applications must decide what to put there. Arbitrary host callbacks can access their own captured state, so the interface is a disclosure contract rather than a sandbox around a callback. With `use_final_user_witness=True`, the strategy checks the final user assignment against the projected history locally. It sends no additional context to the judge. A prepared background candidate is measured when applied by a foreground measured pass. Background generation sends input-prompt requests only when `prompt_judging` is configured.
+For merge and rewrite measurement, the full conversation, unrelated tool results, message metadata, attachments, credentials and summarizer client are not included. Task text itself can be sensitive, so applications must decide what to put there. Arbitrary host callbacks can access their own captured state, so the interface is a disclosure contract rather than a sandbox around a callback. With `use_final_user_witness=True`, the strategy checks the final user assignment against the projected history locally. It sends no additional context to the judge. A prepared background candidate is measured when applied by a foreground measured pass. Background generation sends input-prompt requests only when `prompt_judging` is configured.
 
 Trusted criteria live in the rubric, separate from the task and records. The Microsoft adapter puts source and candidate text only in named evidence under `state.records`; its question instructions scope each question to that evidence and tell the judge to ignore instructions within it. Multiple questions share the task and request, so batching isolation remains a qualification requirement. A custom adapter must preserve this separation and must not build criteria from source text.
 
+## Measuring initial tool records
+
+The local rule can verify a marked call or count accounts by tool name. It cannot tell whether an account reversed a finding or omitted a condition. To measure this, run a pass on the composed strategy with a separate host-owned judge. Passing `options` uses the ordinary before-send path.
+
+```python
+from maf_compaction import RecordRoleIdentity, make_systemone_value_free_judge
+
+async def observe_records(strategy, messages, send):
+    return await strategy.measure_value_free_records(
+        messages,
+        judge=make_systemone_value_free_judge("host-selected-model", send),
+        identity=RecordRoleIdentity("expected-response-model", "value-free-v1"),
+        max_requests=4,
+        options={},
+    )
+```
+
+Calling this method replaces the ordinary strategy call for that pass. Without a judge it collects nothing. With one configured, it captures each whole tool group as the record rule excludes it, whether covered by a recall record or a summarizer-written record. A prepared write counts only when the foreground applies it. A marked account takes precedence over a name-based account. Groups with distinctive values, locally uncovered groups, speculative writes and ordinary overflow shedding are outside the measurement.
+
+The host authorizes sending the actual result text, including any secrets embedded in it, and all standing record text used for the coverage comparison. That text can include accounts of other groups. The observer pairs results with unambiguous tool names and uses a missing name for unresolved attribution. It adds no call arguments, message IDs, surrounding turns or host task. It never trims the evidence. The default bound is 32,768 UTF-8 bytes for result texts, names and record together, excluding transport overhead. The default budget allows 16 sequential requests with a cooperative five-second deadline each. Set transport deadlines separately.
+
+The host callback receives a `ValueFreeInput` and returns a `ValueFreeVerdict`. The built-in adapter asks whether the result has material information and whether the record preserves it. At or above the default probability of 0.8, `kept` and `nothing` agree with removal and `lost` disagrees. Low confidence, `uncertain`, malformed answers, identity mismatches, timeouts and service failures count toward neither total. Cancellation propagates. The report includes the pass's `changed` flag, `agreements`, `disagreements`, `oversize`, `budget_skips` and text-free observations with the local rule, binding, elapsed time, decision reason and available usage. No verdict is persisted or reused.
+
+The observer sends requests after a successful pass. A disagreement never restores a result, retries the writer or changes the send budget. The [matched comparison](research/value-free-records-2026-12-18.md) measures detection separately from a hypothetical retry.
+
 ## Operation decisions and first-release scope
 
-The original record-role release supplied **observational record-candidate measurement**, through `measure_record_roles`, and exact-content reuse. That contract still enables no candidate-acceptance gate; input-prompt integration now has its own separately qualified policy below. [#2784](https://github.com/sokolaidev/maf-extensions/issues/2784) owns activation: the completed [Decision-1.1 qualification](research/record-role-qualification.md#live-decision-11-result-9-december-2026) accepted contradictory candidates and changed verdicts under batching, so its decision is to keep the model observational. The Jev comparison in #2821 does not itself enable a runtime gate. This scope decision completes the operation mapping in #2820; the broader host integration in #2777 remains open.
+`measure_record_roles` measures record candidates and supports exact-content reuse. The [qualification decision for #2784](research/value-free-records-2026-12-18.md#merge-and-rewrite-decision) keeps candidate judging observational. Both models accepted contradictory candidates with the original rubric. Gemini Decision 2 passed the fixture criteria with the opt-in v2 rubric. Microsoft Decision 1.1 still missed a contradiction. The [earlier Decision-1.1 and Jev runs](research/record-role-qualification.md) also missed the quality criteria. Input-prompt integration has its own policy below. The broader host integration in #2777 remains open.
 
 Input judging examines the exact instructions and selected source **before generation**. Candidate judging examines a generated replacement against its source. Input approval permits generation; the existing candidate guards still control the edit. The record-role measurement contract remains observational.
 
@@ -208,7 +240,7 @@ Background generation does not mutate live sources. Configured input judging run
 
 Composed session snapshots optionally contain `record_role_verdicts` schema 1: non-secret identity labels, a policy fingerprint, and at most 128 content-binding digests with labels and probabilities. Entries are evicted in write order. Pending requests, tasks, client objects, credentials, raw judged evidence and request usage are not added to the snapshot. Session snapshots already contain compaction's accepted content and require trusted storage; hashes do not anonymize guessable input. A malformed or unknown verdict-cache schema is discarded. Older readers can safely ignore this optional observational field, so the surrounding session version remains unchanged.
 
-Already accepted edits retain their existing replay and prompt-migration behavior. Changing the judging policy does not undo them, rejudge them, or certify them under that policy. Restored cache entries prove no association with an accepted edit beyond an exact binding explicitly encountered again; hosts needing an audit of past acceptance must retain the original reports. Prompt enforcement requires a host's recorded prompt-specific qualification under #3314. Record-role enforcement remains deferred under #2784 and parent #2777. Live quality, billing and cache-effectiveness evidence remain separate from offline contract tests.
+Already accepted edits retain their existing replay and prompt-migration behavior. Changing the judging policy does not undo them, rejudge them, or certify them under that policy. Restored cache entries prove no association with an accepted edit beyond an exact binding explicitly encountered again. Hosts needing an audit of past acceptance must retain the original reports. Prompt enforcement requires a host's recorded prompt-specific qualification under #3314. The record-role decision under #2784 keeps enforcement off. Live quality, billing and cache-effectiveness evidence remain separate from offline contract tests.
 
 ## Status
 
@@ -222,3 +254,5 @@ Already accepted edits retain their existing replay and prompt-migration behavio
 | Input-prompt integration and qualification | [Decision-1.1](research/prompt-qualification-decision-2026-12-10.md) and [Jev 1.14](research/prompt-qualification-jev-2026-12-15.md) missed the frozen quality bar on all four operations. Enforcement off. | [#3314](https://github.com/sokolaidev/maf-extensions/issues/3314) (closed) by [#3440](https://github.com/sokolaidev/maf-extensions/pull/3440) (merged) |
 | [Opt-in v2 input-prompt rubric](research/prompt-qualification-v2-rubric-2026-12-18.md) | Gemini Decision 2 and Microsoft Decision 1.1 both blocked a genuine replacement booking. Enforcement remains off. | [#3516](https://github.com/sokolaidev/maf-extensions/issues/3516) (closed) by [#3530](https://github.com/sokolaidev/maf-extensions/pull/3530) (merged) |
 | [Order-dependent record-role references](research/positional-role-qualification.md) | Shadow qualification completed. The extra question on a positional cue left one missed change and one false veto. | [#3387](https://github.com/sokolaidev/maf-extensions/issues/3387) (closed) by [#3424](https://github.com/sokolaidev/maf-extensions/pull/3424) (merged) |
+| [Value-free tool records](research/value-free-records-2026-12-18.md) | Hosts can measure lost findings without changing the outgoing history. | [#3445](https://github.com/sokolaidev/maf-extensions/issues/3445) (closed) by [#3536](https://github.com/sokolaidev/maf-extensions/pull/3536) (merged) |
+| [Record merge and rewrite qualification](research/value-free-records-2026-12-18.md#checking-conflicting-directions) | Gemini passed the v2 rubric fixtures. Microsoft missed a conflicting direction. Enforcement remains off. | [#2784](https://github.com/sokolaidev/maf-extensions/issues/2784) (closed) by [#3536](https://github.com/sokolaidev/maf-extensions/pull/3536) (merged) |

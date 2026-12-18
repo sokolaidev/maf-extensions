@@ -115,6 +115,7 @@ from ._tool_result import (
     refetchable_group,
     repair_compacted_items,
 )
+from ._value_free import active_measurement
 from ._view_digest import occurrence_slot
 
 if TYPE_CHECKING:
@@ -3860,6 +3861,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         )
         quoted_rows = {row for row in _table_rows(record).values() if source_rows[row] == 1}
         self._observe_values(messages, anchor, candidates, recall_results)
+        measurement = active_measurement(self)
 
         changed = False
         # Rebuilt every pass rather than accumulated, so the count answers "how much is the
@@ -3906,6 +3908,12 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 for message in members:
                     set_preserved(message, preserved=True, reason=PRESERVE_REASON_UNCOVERED)
                 continue
+            if (
+                measurement is not None
+                and not values
+                and any(not member.additional_properties.get(EXCLUDED_KEY) for member in members)
+            ):
+                measurement.observe(members, record, marked=int(group["start_index"]) in cited)
             for message in members:
                 # A hold of ours, if any -- anything else's was skipped above. Released before
                 # the exclusion, so a covered group leaves no protection behind it for another

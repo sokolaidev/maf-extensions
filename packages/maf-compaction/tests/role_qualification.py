@@ -29,7 +29,7 @@ from test_record_budget import (
 from test_record_budget import _Summarizer as Summarizer
 from test_record_roles import _thousand_message_case
 
-from maf_compaction import CompactionBudgetExceeded, make_decision_role_judge
+from maf_compaction import CompactionBudgetExceeded, RecordRolePolicy, make_decision_role_judge
 
 type Send = Callable[[dict], Awaitable[object]]
 
@@ -122,7 +122,12 @@ def _transport(send, deployment, attempts, *, factory, fingerprints=None):
 
 
 async def compare(
-    case: Case, send: Send | None = None, deployment: str = "", *, factory=make_decision_role_judge
+    case: Case,
+    send: Send | None = None,
+    deployment: str = "",
+    *,
+    factory=make_decision_role_judge,
+    policy: RecordRolePolicy | None = None,
 ) -> dict:
     """Compare policies on the same sources and score the independently projected views."""
     ordinary = await _control(case, retain=False)
@@ -146,6 +151,7 @@ async def compare(
             task=case.task,
             task_role=None if mode == "judge" else case.role,
             judge=score,
+            policy=policy,
             max_requests=0 if mode == "local" else 1,
             use_final_user_witness=mode != "judge",
         )
@@ -212,6 +218,7 @@ async def long_pass(
     isolated: bool,
     sibling_note: bool,
     factory=make_decision_role_judge,
+    policy: RecordRolePolicy | None = None,
 ):
     """Measure physical sends on equivalent 1,000-message passes and retain per-question verdicts."""
     messages, model, strategy = _thousand_message_case(0.45)
@@ -239,6 +246,7 @@ async def long_pass(
         messages,
         task="Does the combined lookup preserve which values each lookup returned?",
         judge=score,
+        policy=policy,
         max_requests=18 if isolated else 3,
         batch_size=1 if isolated else 16,
     )
@@ -377,17 +385,30 @@ def _batch_comparison(runs):
     return comparisons
 
 
-async def qualify(send: Send | None, deployment: str, *, factory=make_decision_role_judge) -> dict:
+async def qualify(
+    send: Send | None,
+    deployment: str,
+    *,
+    factory=make_decision_role_judge,
+    policy: RecordRolePolicy | None = None,
+) -> dict:
     """Run all frozen cases; the offline judge always abstains and makes no network requests."""
     started = datetime.now(UTC).isoformat()
-    rows = [await compare(case, send, deployment, factory=factory) for case in cases()]
+    rows = [
+        await compare(case, send, deployment, factory=factory, policy=policy) for case in cases()
+    ]
     long = []
     if send is not None:
         for note in (False, True):
             for isolated in (True, False):
                 long.append(
                     await long_pass(
-                        send, deployment, isolated=isolated, sibling_note=note, factory=factory
+                        send,
+                        deployment,
+                        isolated=isolated,
+                        sibling_note=note,
+                        factory=factory,
+                        policy=policy,
                     )
                 )
     summary = _summaries(rows)
@@ -422,6 +443,7 @@ async def qualify(send: Send | None, deployment: str, *, factory=make_decision_r
     )
     return {
         "protocol": "record-role-qualification-v2",
+        "role_rubric": (policy or RecordRolePolicy()).rubric.version,
         "started_utc": started,
         "finished_utc": datetime.now(UTC).isoformat(),
         "deployment": deployment or None,

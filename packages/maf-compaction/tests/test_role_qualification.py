@@ -6,6 +6,8 @@ import pytest
 from role_qualification import _conflicting_inputs, _setup, _summaries, _view, compare, qualify
 from role_qualification_cases import cases, read_answer
 
+from maf_compaction import RecordRolePolicy, RecordRoleRubric
+
 pytestmark = pytest.mark.anyio
 
 
@@ -122,6 +124,7 @@ async def test_projected_competing_assignment_matches_independent_readback(survi
 
 async def test_offline_v2_reports_routing_and_separates_provider_evidence():
     report = await qualify(None, "")
+    assert report["role_rubric"] == "record-role-v1"
     combined = report["summary"]["combined"]
     assert report["protocol"] == "record-role-qualification-v2"
     assert combined["cases"] == 27 and combined["routed"] == combined["requests"] == 21
@@ -138,11 +141,49 @@ def test_reader_rejects_context_with_the_wrong_role_and_contradictions():
     assert read_answer(case, "Route the parcel to Q-9356.") == "Q-9356"
 
 
+async def test_role_v2_keeps_fields_and_directions_together_without_overriding_the_edit():
+    case = next(c for c in cases() if c.group == "parcel" and c.variant == "mixed")
+    sent = []
+
+    async def send(payload):
+        sent.append(payload)
+        return {
+            "model": "Microsoft-Decision-1.1",
+            "answers": {
+                "record_0": {
+                    "type": "choice",
+                    "choice": "changed",
+                    "probabilities": {"changed": 0.8},
+                }
+            },
+        }
+
+    await compare(case, send, "test")
+    policy = RecordRolePolicy(rubric=RecordRoleRubric.v2())
+    row = await compare(case, send, "test", policy=policy)
+    original, _, revised, _ = sent
+    assert original["state"] == revised["state"]
+    assert revised["state"]["records"]["record_0"]["candidate"] == (
+        "Dispatch queue: Q-7184\nPrevious queue: Q-9356\nRoute the parcel to Q-9356."
+    )
+    question = revised["questions"]["record_0"]
+    assert "A correct label cannot cancel a conflicting direction" in question["instructions"]
+    assert "historical references" in question["instructions"]
+    assert "every current direction" in question["criteria"]["faithful"]
+    assert "even when a correct field remains" in question["criteria"]["changed"]
+    assert row["policies"]["combined"]["observation"]["decision"] == "refuse"
+    assert row["policies"]["combined"]["observation"]["strategy_outcome"] == "accepted"
+    assert row["policies"]["combined"]["selected_view"]["answer"] == "Q-7184"
+
+
 async def test_full_qualification_accounts_for_all_model_requests(record_property):
     calls = []
+    policy = RecordRolePolicy(rubric=RecordRoleRubric.v2())
+    instructions = []
 
     async def send(payload):
         count = len(payload["questions"])
+        instructions.extend(question["instructions"] for question in payload["questions"].values())
         calls.append(count)
         return {
             "model": "Microsoft-Decision-1.1",
@@ -153,7 +194,9 @@ async def test_full_qualification_accounts_for_all_model_requests(record_propert
             "usage": {"input_tokens": count + 1, "output_tokens": count},
         }
 
-    report = await qualify(send, "unit-test")
+    report = await qualify(send, "unit-test", policy=policy)
+    assert report["role_rubric"] == "record-role-v2"
+    assert all(text.endswith(policy.rubric.instructions) for text in instructions)
     assert report["meets_fixture_criteria"] is False
     assert report["summary"]["judge"]["transport"]["attempts"] == 26
     assert report["summary"]["combined"]["transport"]["attempts"] == 21
