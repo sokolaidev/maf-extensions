@@ -191,6 +191,7 @@ def test_a_retired_worker_does_not_clear_its_replacements_batch():
     retired = work.writes()
     assert retired.ask(frozenset({"old"}))
     work.cancel()
+    assert not work.awaited_writes(), "its answer can no longer be accepted"
     current = work.writes()
     assert current.ask(frozenset({"new"}))
     retired.done()
@@ -198,4 +199,17 @@ def test_a_retired_worker_does_not_clear_its_replacements_batch():
     assert retired.ask(frozenset({"stale"}))
     assert work.awaited_writes() == {"new"}
     current.done()
+    assert not work.awaited_writes()
+
+
+def test_a_worker_ending_its_writes_does_not_wait_for_a_shed():
+    """Its cleanup runs on the event loop, where waiting would stall every session."""
+    work = _RecordMergeWork()
+    writes = work.writes()
+    assert writes.ask(frozenset({"asked"}))
+    with work.shedding():
+        ending = threading.Thread(target=writes.done, daemon=True)
+        ending.start()
+        ending.join(WAIT_SECONDS)
+        assert not ending.is_alive()
     assert not work.awaited_writes()

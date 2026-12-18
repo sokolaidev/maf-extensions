@@ -1181,15 +1181,18 @@ class _WorkerWrites:
                 return True
             if groups & work._shed:  # pyright: ignore[reportPrivateUsage]
                 return False
-            work._asked = groups  # pyright: ignore[reportPrivateUsage]
+            work._asked = (self.generation, groups)  # pyright: ignore[reportPrivateUsage]
             return True
 
     def done(self) -> None:
-        """No request is out: every answer is published or refused."""
+        """No request is out: every answer is published or refused.
+
+        Called on the event loop, so it does not wait for a shed: it clears only a batch this
+        worker's generation registered, and a shed that already read the batch spares it once.
+        """
         work = self.work
-        with work._shedding:  # pyright: ignore[reportPrivateUsage]
-            if self.generation == work._generation:  # pyright: ignore[reportPrivateUsage]
-                work._asked = frozenset()  # pyright: ignore[reportPrivateUsage]
+        if work._asked[0] == self.generation:  # pyright: ignore[reportPrivateUsage]
+            work._asked = (self.generation, frozenset())  # pyright: ignore[reportPrivateUsage]
 
 
 class _RecordMergeWork:
@@ -1221,8 +1224,10 @@ class _RecordMergeWork:
         self._worker_steps = threading.Lock()
         # Tool groups of the record write the worker has out, and those the foreground has shed
         # since the worker took its list. The two sides run on different threads: a shed and a
-        # batch's registration each hold the lock, so neither sees half of the other.
-        self._asked: frozenset[str] = frozenset()
+        # batch's registration each hold the lock, so neither sees half of the other. The batch
+        # is kept with the generation that registered it and read only in that generation, so
+        # one a cancelled worker left, or registers late, spares nothing.
+        self._asked: tuple[int, frozenset[str]] = (0, frozenset())
         self._shed: frozenset[str] = frozenset()
         self._shedding = threading.Lock()
 
@@ -1434,7 +1439,8 @@ class _RecordMergeWork:
         )
         worker._background_records = records  # pyright: ignore[reportPrivateUsage]
         self._worker = worker
-        self._asked = self._shed = frozenset()
+        self._asked = (self._generation, frozenset())
+        self._shed = frozenset()
         self._worker_captured_guarded = captured_guarded
         self._worker_steps = threading.Lock()
         self._task = asyncio.create_task(
@@ -1518,7 +1524,9 @@ class _RecordMergeWork:
 
     def awaited_writes(self) -> frozenset[str]:
         """Tool groups a record write is out for, or is ready for and not yet taken in."""
-        return self._asked | self._held_write_calls()
+        generation, asked = self._asked
+        current = asked if generation == self._generation else frozenset[str]()
+        return current | self._held_write_calls()
 
     def shed(self, groups: frozenset[str]) -> None:
         """Tell a running worker the tool groups shed, inside :meth:`shedding` (#3358)."""
