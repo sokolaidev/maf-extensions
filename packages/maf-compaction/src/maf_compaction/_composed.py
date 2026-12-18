@@ -2485,9 +2485,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             causes is paid anyway, or on a pass whose prompt is over the budget. Until then it
             stays ready and the pass logs it as ``ready_deferred[warm_cache]`` or
             ``write_deferred[warm_cache]``, and a worker does not write the groups a held write
-            covers. Only :meth:`compact_before` records the call time, so a wiring that compacts
-            only at run boundaries applies every answer, counted ``ready_applied[no_call]`` or
-            ``write_applied[no_call]``.
+            covers. Only :meth:`compact_before` records the call time. It counts a pass refused
+            by the closing budget check, since the host may still send the list. A wiring that
+            compacts only at run boundaries applies every answer, counted ``ready_applied[no_call]``
+            or ``write_applied[no_call]``.
             None, the default, applies a ready answer on the next pass, as before. Not part of
             the view fingerprint.
         merges_across_reasoning: Let the background worker merge records that end before the
@@ -4619,6 +4620,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 self._carried = kept
                 if settled is not None:
                     self._leave_settled(kept, settled, messages)
+                # The host may still send the list the closing check refused.
+                self.last_call_at = time()
             elif resumed is not None:
                 log_view_release(ViewReleaseReason.OVER_BUDGET_UNSETTLED)
             raise
