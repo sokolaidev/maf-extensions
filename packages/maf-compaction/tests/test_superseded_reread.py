@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections import UserDict
 from copy import deepcopy
 from typing import Any
@@ -32,6 +33,8 @@ from maf_compaction._superseded import (
 pytestmark = pytest.mark.anyio
 
 RATIO = 10.0
+_LOGGER = "maf_compaction"
+_PASS_LINE = "Compaction pass:"
 LONG = "value=" + "v" * 5_000
 
 
@@ -55,6 +58,15 @@ def test_an_early_stale_read_is_held_while_much_follows_it() -> None:
     assert _whole(messages, "r1")
     assert strategy.accepted_edits == {}
     assert strategy.resource_results_shortened == 0
+
+
+def test_a_held_edit_counts_once_for_each_pass_that_holds_it() -> None:
+    strategy = _strategy(max_reread_ratio=RATIO)
+
+    strategy.apply(_early())
+    assert strategy.resource_edits_held == 1
+    strategy.apply(_early())
+    assert strategy.resource_edits_held == 2
 
 
 def test_without_the_limit_the_same_read_is_shortened() -> None:
@@ -88,11 +100,13 @@ def test_a_held_edit_is_made_once_the_limit_is_lifted_and_put_back_under_it() ->
     over = _early()
     strategy.apply(over, hold_for_cache=False)
     assert _stale(over, "r1", by="w1")
+    assert strategy.resource_edits_held == 1
 
     # An accepted edit is a decision already sent: the limit is about new edits only.
     again = _early()
     assert strategy.apply(again)
     assert _stale(again, "r1", by="w1")
+    assert strategy.resource_edits_held == 1
 
 
 def _three_files(following: int) -> list[Message]:
@@ -284,6 +298,18 @@ async def test_the_composition_holds_an_early_edit_under_budget() -> None:
     assert strategy.resources_latched
     assert _whole(messages, "r1")
     assert strategy.resource_results_shortened == 0
+    assert strategy.resource_edits_held == 1
+
+
+async def test_the_pass_line_names_the_edits_the_stage_held(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    strategy = _on(resource_max_reread_ratio=RATIO)
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await strategy.compact_before(_under_budget_over_trigger(), options={})
+
+    (line,) = [r.getMessage() for r in caplog.records if r.getMessage().startswith(_PASS_LINE)]
+    assert "; resource edits: results=0 arguments=0 held=1." in line, line
 
 
 async def test_the_composition_makes_it_without_the_limit() -> None:
