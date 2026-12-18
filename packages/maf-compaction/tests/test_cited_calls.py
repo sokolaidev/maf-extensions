@@ -189,6 +189,36 @@ def test_bare_tool_names_neither_mark_nor_cover_parallel_calls() -> None:
     assert half.groups_covered_by(messages, groups, f"{_TOOL}: scales. {_TOOL}: bills.") == groups
 
 
+def _two_tools(name: str, other: str) -> list[Message]:
+    first, second = _search(0, "scale rules"), _search(1, "limits")
+    first[0].contents[0].name = name
+    second[0].contents[0].name = other
+    return _history(first, second)
+
+
+@pytest.mark.parametrize("other", ["_probe", "probe_", "-probe", "probe-"])
+@pytest.mark.parametrize("marked", [False, True])
+def test_another_tool_name_is_not_an_account(other: str, marked: bool) -> None:
+    messages = _two_tools("lookup", other)
+    half = _half(messages)
+    groups = half.unrecorded_groups(messages)
+    answer = f"lookup, {other}."
+    cites, text = read_citations(messages, groups, f"[call 1] {answer}" if marked else answer)
+
+    assert not cites
+    assert not half.groups_covered_by(messages, groups, text)
+
+
+@pytest.mark.parametrize("other", ["_probe", "probe_", "-probe", "probe-"])
+def test_edge_punctuation_distinguishes_tool_names_in_unmarked_accounts(other: str) -> None:
+    messages = _two_tools("probe", other)
+    half = _half(messages)
+    groups = half.unrecorded_groups(messages)
+
+    assert half.groups_covered_by(messages, groups, f"{other.upper()}: healthy.") == groups[1:]
+    assert half.groups_covered_by(messages, groups, "probe: healthy.") == groups[:1]
+
+
 def test_a_marked_group_is_covered_whatever_else_calls_its_tool() -> None:
     messages = _searches(3)
     half = _half(messages)

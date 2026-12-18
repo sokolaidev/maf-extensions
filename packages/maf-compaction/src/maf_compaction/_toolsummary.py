@@ -902,7 +902,9 @@ def _read_coverage_text(text: str) -> str:
     return "".join(parts)
 
 
-def _tokens(text: str, *, fold_case: bool = True) -> list[str]:
+def _tokens(
+    text: str, *, fold_case: bool = True, strip_chars: str = string.punctuation
+) -> list[str]:
     """Split ``text`` into the words a record and a tool result can be compared through.
 
     Split on whitespace and :data:`RECORD_VALUE_SEPARATORS`, stripping punctuation from both
@@ -947,6 +949,7 @@ def _tokens(text: str, *, fold_case: bool = True) -> list[str]:
 
     Keyword Args:
         fold_case: Lowercase each token.
+        strip_chars: Punctuation to trim at either end of each piece.
 
     Returns:
         The tokens, in order, duplicates included.
@@ -955,7 +958,7 @@ def _tokens(text: str, *, fold_case: bool = True) -> list[str]:
         text = _read_coverage_text(text)
     found: list[str] = []
     for piece in text.translate(_SEPARATOR_TABLE).split():
-        token = piece.strip(string.punctuation)
+        token = piece.strip(strip_chars)
         _, equals, value = token.rpartition("=")
         if equals:
             token = value
@@ -1007,10 +1010,18 @@ def _distinctive_tokens(text: str) -> set[str]:
 type _RecordCandidate = tuple[dict[str, Any], tuple[str, ...], frozenset[str]]
 
 
+_ACCOUNT_PUNCTUATION = string.punctuation.replace("_", "").replace("-", "")
+
+
+def account_tokens(text: str) -> list[str]:
+    """Keep underscores and hyphens at tool-name boundaries, as the marker check does."""
+    return _tokens(text, strip_chars=_ACCOUNT_PUNCTUATION)
+
+
 def _tool_accounts(body: str, tools: Collection[str]) -> Iterable[str]:
     """Count a name only if content follows it before the next tool or the record's end."""
     pending = None
-    for token in _tokens(body):
+    for token in account_tokens(body):
         if token in tools:
             pending = token
         elif pending is not None and any(map(str.isalnum, token)):
