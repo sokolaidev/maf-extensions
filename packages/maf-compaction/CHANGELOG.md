@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.39.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.38.1...maf-compaction-v0.39.0) (2026-12-18)
+
+
+### Features
+
+* **compaction:** a prepared record write the pass cannot apply is counted write_discarded and logged ([#3504](https://github.com/sokolaidev/maf-extensions/issues/3504)) ([b393a56](https://github.com/sokolaidev/maf-extensions/commit/b393a56c0306017272c819b29a195a89f88d170b))
+* **compaction:** judge source directives separately from writer instructions ([#3530](https://github.com/sokolaidev/maf-extensions/issues/3530)) ([2203243](https://github.com/sokolaidev/maf-extensions/commit/22032436e8608a91cccc1d784ce69fc96885d4ac))
+* **compaction:** let a host mark a content item as sent for one call only, so a stored view matches the message with and without it ([#3501](https://github.com/sokolaidev/maf-extensions/issues/3501)) ([9912649](https://github.com/sokolaidev/maf-extensions/commit/9912649cc754e9f2cdc43b8723c24cea5b4c2a2d))
+
+
+### Fixes
+
+* **compaction:** a handed-over stored-pass worker is given only what the host handed the turn where the run comes back in another form ([#3499](https://github.com/sokolaidev/maf-extensions/issues/3499)) ([e1c69a0](https://github.com/sokolaidev/maf-extensions/commit/e1c69a0f28a638d85836c546844e56c77c3e6aa4))
+* **compaction:** keep late record merge answers and skip batches already refused or timed out ([#3510](https://github.com/sokolaidev/maf-extensions/issues/3510)) ([97cff3e](https://github.com/sokolaidev/maf-extensions/commit/97cff3e6c1c9a7b7275c4cb23a13f84ecc110f50))
+* **compaction:** keep prose results when a record lists only tool names ([#3511](https://github.com/sokolaidev/maf-extensions/issues/3511)) ([93c3216](https://github.com/sokolaidev/maf-extensions/commit/93c321657e94e7c57332cfa3eef0dab84725ba75))
+* **compaction:** keep the shed off tool groups a worker record write is out for ([#3515](https://github.com/sokolaidev/maf-extensions/issues/3515)) ([4ac654b](https://github.com/sokolaidev/maf-extensions/commit/4ac654b05eb8f145b982d90793bc1aff2f29933e))
+* **compaction:** reuse settled rounds with refetchable_tools set ([#3507](https://github.com/sokolaidev/maf-extensions/issues/3507)) ([7bedea9](https://github.com/sokolaidev/maf-extensions/commit/7bedea9a25ac30aba5d7389e6758805844660d85))
+
+
+### Performance
+
+* **compaction:** size summarizer record batches for the output cap and adapt to each session ([#3508](https://github.com/sokolaidev/maf-extensions/issues/3508)) ([ab37bd9](https://github.com/sokolaidev/maf-extensions/commit/ab37bd9a85bc3088b0ce435f95304d733a31e3d8))
+
 ## [0.38.1](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.38.0...maf-compaction-v0.38.1) (2026-12-16)
 
 
