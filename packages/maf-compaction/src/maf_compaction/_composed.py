@@ -1994,7 +1994,7 @@ def _meets_gain_floor(saved: int, replaced: int, fraction: float) -> bool:
     return saved / replaced >= fraction
 
 
-#: Where a round that is not one plain tool call stood, for the pass line.
+#: Where a round that is not plain tool calls stood, for the pass line.
 _LAST_ROUND: Final[str] = "last round of the pass before"
 _ADDED_ROUND: Final[str] = "added round"
 

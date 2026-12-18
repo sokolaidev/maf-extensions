@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import sys
 from collections import Counter
 from typing import Any, Final, Literal
 
@@ -87,7 +88,7 @@ from maf_compaction._summary_input import summary_input_tokens
 from maf_compaction._tool_rounds import (
     ROUND_SHAPES,
     SettledDecline,
-    _ordinary_call_id,  # pyright: ignore[reportPrivateUsage]
+    _ordinary_call_ids,  # pyright: ignore[reportPrivateUsage]
     round_properties,
 )
 from maf_compaction._toolsummary import (
@@ -129,21 +130,37 @@ def _budget(transcript: list[Message], share: float) -> int:
     return int(_size(copy.deepcopy(transcript)) * share)
 
 
+#: How many calls each round a host answers declares; the results come back in another order.
+_parallel = 1
+_ROUND_SIZES = [pytest.param(1, id="one-call"), pytest.param(3, id="parallel-calls")]
+
+
+@pytest.fixture
+def parallel(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> int:
+    monkeypatch.setattr(sys.modules[__name__], "_parallel", request.param)
+    return request.param
+
+
 def _answer(call: int) -> tuple[Message, Message]:
-    """Return a model's tool call and its result, neither with an id of its own."""
+    """Return a model's tool calls and their results in one message, neither with an id."""
+    names = [f"run{call}" if n == 0 else f"run{call}.{n}" for n in range(_parallel)]
     return (
         Message(
             "assistant",
-            [{"type": "function_call", "call_id": f"run{call}", "name": "read", "arguments": "{}"}],
+            [
+                {"type": "function_call", "call_id": name, "name": "read", "arguments": "{}"}
+                for name in names
+            ],
         ),
         Message(
             "tool",
             [
                 {
                     "type": "function_result",
-                    "call_id": f"run{call}",
-                    "result": f"result {call} " + "y" * (300 + 40 * call),
+                    "call_id": name,
+                    "result": f"result {name} " + "y" * (300 + 40 * call),
                 }
+                for name in reversed(names)
             ],
         ),
     )
@@ -242,12 +259,14 @@ async def test_a_rebuilt_list_sends_what_a_kept_list_sends(
     assert strategy.calls_resumed == _CALLS - 1
 
 
+@pytest.mark.parametrize("parallel", _ROUND_SIZES, indirect=True)
 @pytest.mark.parametrize("trigger", [0.0001, 0.9])
 @pytest.mark.parametrize("configuration", ["stock", "subclass", "resources", "both"])
 async def test_settled_tool_rounds_match_full_passes(
     monkeypatch: pytest.MonkeyPatch,
     trigger: float,
     configuration: str,
+    parallel: int,
 ) -> None:
     strategy, summarizer, _, handed = await _applied(9, 4)
     if configuration in {"subclass", "both"}:
@@ -326,12 +345,14 @@ class _Identified(_Rebuilding):
             self.carried_in[0].message_id = f"got{call}"
 
 
+@pytest.mark.parametrize("parallel", _ROUND_SIZES, indirect=True)
 @pytest.mark.parametrize(("trigger", "shortens"), [(0.0001, True), (0.9, False)])
 async def test_settled_tool_rounds_with_refetchable_tools_match_full_passes(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     trigger: float,
     shortens: bool,
+    parallel: int,
 ) -> None:
     """A pass that writes no new notice reuses settled rounds and sends what a full pass sends."""
     strategy, _, _, handed = await _applied(9, 4)
@@ -401,6 +422,7 @@ async def _over_the_budget(
     return strategy, full, handed
 
 
+@pytest.mark.parametrize("parallel", _ROUND_SIZES, indirect=True)
 @pytest.mark.parametrize("policy", ["raise", "shed"])
 @pytest.mark.parametrize("configuration", ["stock", "subclass", "resources"])
 async def test_settled_tool_rounds_over_the_budget_match_full_passes(
@@ -408,6 +430,7 @@ async def test_settled_tool_rounds_over_the_budget_match_full_passes(
     caplog: pytest.LogCaptureFixture,
     policy: _Policy,
     configuration: str,
+    parallel: int,
 ) -> None:
     """Every pass is refused with nothing left to edit, and the next one reuses its rounds."""
     strategy, full, handed = await _over_the_budget(monkeypatch, policy, configuration)
@@ -1144,9 +1167,64 @@ def _plain_round(**changes: Any) -> tuple[Message, Message]:
 
 
 def _two_calls() -> tuple[Message, Message]:
+    """Return a round of two calls whose results come back in the other order."""
     call, result = _plain_round()
     call.contents.append(Content.from_function_call(call_id="c2", name="read", arguments="{}"))
+    result.contents.insert(0, Content.from_function_result(call_id="c2", result="fine"))
     return call, result
+
+
+def _one_of_two_answered() -> tuple[Message, Message]:
+    call, result = _two_calls()
+    del result.contents[0]
+    return call, result
+
+
+def _one_answered_twice() -> tuple[Message, Message]:
+    call, result = _two_calls()
+    result.contents[0].call_id = "c1"
+    return call, result
+
+
+def _two_calls_under_one_id() -> tuple[Message, Message]:
+    call, result = _two_calls()
+    call.contents[1].call_id = result.contents[0].call_id = "c1"
+    return call, result
+
+
+def _answered_from_outside() -> tuple[Message, Message]:
+    call, result = _two_calls()
+    result.contents.append(Content.from_function_result(call_id="c0", result="late"))
+    return call, result
+
+
+def _two_calls_one_recall() -> tuple[Message, Message]:
+    call, result = _two_calls()
+    call.contents[1].name = RECALL_TOOL_NAME
+    return call, result
+
+
+def _two_calls_one_record() -> tuple[Message, Message]:
+    call, result = _two_calls_one_recall()
+    result.contents[0].result = f"{RECORD_MARKER} kept"
+    return call, result
+
+
+def _two_calls_one_hosted() -> tuple[Message, Message]:
+    call, result = _two_calls()
+    call.contents[1].hosted = True
+    return call, result
+
+
+def _two_calls_one_rich() -> tuple[Message, Message]:
+    call, result = _two_calls()
+    result.contents[0].items = [Content.from_text("Another text.")]
+    return call, result
+
+
+def _no_result() -> tuple[Message, Message]:
+    call, _ = _plain_round()
+    return call, Message("tool", [])
 
 
 def _text_only() -> tuple[Message, Message]:
@@ -1203,7 +1281,15 @@ def _not_a_pair() -> tuple[Message, Message]:
         (_not_a_pair, SettledDecline.NOT_A_PAIR),
         (_labelled, SettledDecline.HOST_PROPERTIES),
         (_excluded, SettledDecline.EXCLUDED_OR_SUMMARY),
-        (_two_calls, SettledDecline.SEVERAL_CALLS),
+        (_no_result, SettledDecline.NOT_A_PAIR),
+        (_one_of_two_answered, SettledDecline.UNANSWERED),
+        (_one_answered_twice, SettledDecline.UNANSWERED),
+        (_two_calls_under_one_id, SettledDecline.UNANSWERED),
+        (_answered_from_outside, SettledDecline.UNANSWERED),
+        (_two_calls_one_recall, SettledDecline.RECALL_CALL),
+        (_two_calls_one_record, SettledDecline.RECORD_CALL),
+        (_two_calls_one_hosted, SettledDecline.HOSTED_CALL),
+        (_two_calls_one_rich, SettledDecline.RICH_RESULT),
         (_text_only, SettledDecline.CALL_CONTENT),
         (_record, SettledDecline.RECORD_CALL),
         (lambda: _plain_round(name=RECALL_TOOL_NAME), SettledDecline.RECALL_CALL),
@@ -1213,10 +1299,10 @@ def _not_a_pair() -> tuple[Message, Message]:
         (lambda: _plain_round(answers="c9"), SettledDecline.UNANSWERED),
     ],
 )
-def test_each_way_a_round_is_not_one_plain_call_has_its_own_reason(
+def test_each_way_a_round_is_not_plain_calls_has_its_own_reason(
     build: Any, reason: SettledDecline
 ) -> None:
-    assert _ordinary_call_id(*build()) is reason
+    assert _ordinary_call_ids(*build()) is reason
     assert reason in ROUND_SHAPES
 
 
@@ -1224,14 +1310,15 @@ def test_a_round_held_as_unrecorded_is_plain_only_after_a_pass_over_the_budget()
     call, result = _plain_round()
     for message in (call, result):
         set_preserved(message, preserved=True, reason=PRESERVE_REASON_UNRECORDED)
-    assert _ordinary_call_id(call, result) is SettledDecline.HOST_PROPERTIES
-    assert _ordinary_call_id(call, result, held=True) == "c1"
+    assert _ordinary_call_ids(call, result) is SettledDecline.HOST_PROPERTIES
+    assert _ordinary_call_ids(call, result, held=True) == ("c1",)
     result.additional_properties[PRESERVE_REASON_KEY] = "host"
-    assert _ordinary_call_id(call, result, held=True) is SettledDecline.HOST_PROPERTIES
+    assert _ordinary_call_ids(call, result, held=True) is SettledDecline.HOST_PROPERTIES
 
 
-def test_a_plain_round_still_gives_its_call_id() -> None:
-    assert _ordinary_call_id(*_plain_round()) == "c1"
+def test_a_plain_round_still_gives_its_call_ids() -> None:
+    assert _ordinary_call_ids(*_plain_round()) == ("c1",)
+    assert _ordinary_call_ids(*_two_calls()) == ("c1", "c2")
     assert round_properties(*_labelled()) == ("host_label",)
 
 
