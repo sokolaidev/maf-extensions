@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import threading
+from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -122,7 +123,77 @@ def test_generation_capture_requires_owned_supervisor_and_redacts_failures(
     "fault",
     [
         None,
+        "missing",
+        "extra",
+        "auth_style",
+        "header",
+        "strategy",
+        "issuer",
+        "material",
+        "lifetime",
+    ],
+)
+def test_refresh_configuration_refuses_unexpected_declarations(probe, monkeypatch, fault):
+    expected = NS(
+        id="profile",
+        credentials=[
+            NS(
+                name="api_token",
+                auth_style="bearer",
+                header_name="authorization",
+                refresh=NS(
+                    strategy="client_credentials",
+                    token_url="https://issuer.test/token",
+                    material=["client_id", "client_secret"],
+                    max_lifetime=300,
+                ),
+            )
+        ],
+    )
+    stored = deepcopy(expected)
+    stored.resource_version = 7
+    stored.source, stored.scope = "user", "workspace"
+    stored.description = "synthetic-secret-material"
+    credential = stored.credentials[0]
+    if fault == "missing":
+        stored.credentials.clear()
+    elif fault == "extra":
+        stored.credentials.append(deepcopy(credential))
+    elif fault == "auth_style":
+        credential.auth_style = "basic"
+    elif fault == "header":
+        credential.header_name = "x-api-key"
+    elif fault == "strategy":
+        credential.refresh.strategy = "refresh_token"
+    elif fault == "issuer":
+        credential.refresh.token_url = "https://other.test/token"
+    elif fault == "material":
+        credential.refresh.material.append("other")
+    elif fault == "lifetime":
+        credential.refresh.max_lifetime += 1
+
+    def rpc(method, request):
+        assert method == "GetProviderProfile"
+        return NS(profile=stored)
+
+    client = NS(pb=NS(GetProviderProfileRequest=NS), scope=NS(workspace="owned"), rpc=rpc)
+    profile = object.__new__(probe.HTTPSRefreshProfile)
+    profile.profile_id = expected.id
+    monkeypatch.setattr(profile, "build_profile", lambda _: deepcopy(expected))
+    if fault is None:
+        monkeypatch.setattr(probe.RefreshProfile, "configure_refresh", lambda self, client: "ok")
+        assert profile.configure_refresh(client) == "ok"
+        return
+    with pytest.raises(RuntimeError, match="^unsupported HTTPS credential profile$"):
+        profile.configure_refresh(client)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
         "baseline",
+        "credential",
         "scope",
         "rejected",
         "version",
@@ -142,8 +213,6 @@ def test_generation_capture_requires_owned_supervisor_and_redacts_failures(
     ],
 )
 def test_profile_path_edit_is_conditional_exact_and_never_replayed(probe, monkeypatch, fault):
-    from copy import deepcopy
-
     class Message(NS):
         def CopyFrom(self, other):
             vars(self).update(deepcopy(vars(other)))
@@ -198,6 +267,8 @@ def test_profile_path_edit_is_conditional_exact_and_never_replayed(probe, monkey
     state = NS(stored=deepcopy(before), calls=[], records=[])
     if fault == "baseline":
         state.stored.endpoints[0].path = "/replacement"
+    if fault == "credential":
+        state.stored.credentials[0].auth_style = "basic"
     if fault == "scope":
         state.stored.scope = "platform"
 
@@ -247,6 +318,7 @@ def test_profile_path_edit_is_conditional_exact_and_never_replayed(probe, monkey
     )
     profile = object.__new__(probe.HTTPSRefreshProfile)
     profile.profile_id, profile.endpoint_path = "profile", "/provider/**"
+    monkeypatch.setattr(profile, "build_profile", lambda _: deepcopy(before))
 
     def record(kind, row):
         state.records.append((kind, deepcopy(row)))
@@ -307,7 +379,7 @@ def test_profile_path_edit_is_conditional_exact_and_never_replayed(probe, monkey
         assert profile.endpoint_path == "/provider/**"
         assert not any("stored_profile_revision" in row for _, row in state.records)
     assert sum(method == "UpdateProviderProfiles" for method, _ in state.calls) == (
-        0 if fault in ("baseline", "scope") else 1
+        0 if fault in ("baseline", "credential", "scope") else 1
     )
     retained = json.dumps(state.records)
     assert "synthetic-secret-material" not in retained
