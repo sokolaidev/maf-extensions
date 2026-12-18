@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.40.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.39.0...maf-compaction-v0.40.0) (2026-12-18)
+
+
+### Features
+
+* **compaction:** check tool records for lost findings and contradictory directions ([#3536](https://github.com/sokolaidev/maf-extensions/issues/3536)) ([46fbb84](https://github.com/sokolaidev/maf-extensions/commit/46fbb84b0e20ee16b0bedeaf62c39a7de5a39356))
+* **compaction:** reuse settled rounds of parallel tool calls ([#3538](https://github.com/sokolaidev/maf-extensions/issues/3538)) ([3a5c3da](https://github.com/sokolaidev/maf-extensions/commit/3a5c3daaeadced27ffea4d655923daca1f6fe961))
+* **maf-compaction:** count the edits the re-read limit holds ([#3541](https://github.com/sokolaidev/maf-extensions/issues/3541)) ([0e99de1](https://github.com/sokolaidev/maf-extensions/commit/0e99de1a7817d419632995e314067830a9dd0bec))
+
+
+### Fixes
+
+* **compaction:** keep the prompt cache warm after a closing budget refusal ([#3542](https://github.com/sokolaidev/maf-extensions/issues/3542)) ([3627082](https://github.com/sokolaidev/maf-extensions/commit/3627082642e02e8e9a760029b44bba03b5799ace))
+* **compaction:** write records before recall stops where no ask has been answered ([#3540](https://github.com/sokolaidev/maf-extensions/issues/3540)) ([001ea5c](https://github.com/sokolaidev/maf-extensions/commit/001ea5c4e6d35378a4e839267311758e8163846e))
+
 ## [0.39.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.38.1...maf-compaction-v0.39.0) (2026-12-18)
 
 
