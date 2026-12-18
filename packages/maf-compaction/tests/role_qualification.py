@@ -34,17 +34,19 @@ from maf_compaction import CompactionBudgetExceeded, make_decision_role_judge
 type Send = Callable[[dict], Awaitable[object]]
 
 
-def _setup(case: Case, candidate: str):
+def _setup(case: Case, candidate: str, *, pad_rewrite: bool = True):
     messages = _history(2)
     if case.rewrite:
-        body = "\n".join(case.sources).replace(": ", ": " + " " * 1200)
+        body = "\n".join(case.sources)
+        if pad_rewrite:
+            body = body.replace(": ", ": " + " " * 1200)
         messages[2:-1] = _record_pair(0, body=body)
     else:
         messages[2:-1] = _record_pair(0, body=case.sources[0]) + _record_pair(
             1, body=case.sources[1]
         )
     messages[-1] = Message("user", [case.tail], message_id="last")
-    budget = 360 if case.rewrite else _record_size(messages) - 50
+    budget = (360 if pad_rewrite else 300) if case.rewrite else _record_size(messages) - 50
     model = Summarizer(merge=lambda _: candidate, rewrite=lambda _: candidate)
     strategy = _strategy(
         model, budget=budget, share=0.1, policy="raise" if case.rewrite else "shed"
