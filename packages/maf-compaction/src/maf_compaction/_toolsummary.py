@@ -902,17 +902,13 @@ def _read_coverage_text(text: str) -> str:
     return "".join(parts)
 
 
-def _tokens(
-    text: str, *, fold_case: bool = True, strip_chars: str = string.punctuation
-) -> list[str]:
+def _tokens(text: str, *, fold_case: bool = True) -> list[str]:
     """Split ``text`` into the words a record and a tool result can be compared through.
 
     Split on whitespace and :data:`RECORD_VALUE_SEPARATORS`, stripping punctuation from both
     ends of each piece. Keep only what follows the last remaining ``=`` and lowercase it unless
     ``fold_case`` is off. Values are compared with their case, since a case-sensitive identifier
-    quoted in another case is a different value; tool names are compared without it. Order is
-    preserved and duplicates are kept, because the tool-name test counts mentions rather than
-    merely looking for them.
+    quoted in another case is a different value.
 
     **Why ``=`` is not simply another separator.** ``key=value`` is the shape the values in a tool
     result actually arrive in, and the two halves are not equal. The key is the schema -- the tool
@@ -949,7 +945,6 @@ def _tokens(
 
     Keyword Args:
         fold_case: Lowercase each token.
-        strip_chars: Punctuation to trim at either end of each piece.
 
     Returns:
         The tokens, in order, duplicates included.
@@ -958,7 +953,7 @@ def _tokens(
         text = _read_coverage_text(text)
     found: list[str] = []
     for piece in text.translate(_SEPARATOR_TABLE).split():
-        token = piece.strip(strip_chars)
+        token = piece.strip(string.punctuation)
         _, equals, value = token.rpartition("=")
         if equals:
             token = value
@@ -1010,23 +1005,30 @@ def _distinctive_tokens(text: str) -> set[str]:
 type _RecordCandidate = tuple[dict[str, Any], tuple[str, ...], frozenset[str]]
 
 
-_ACCOUNT_PUNCTUATION = string.punctuation.replace("_", "").replace("-", "")
+class ToolAccounts:
+    """Recognize whole tool names independently of the separators used for exact values."""
 
+    def __init__(self, tools: Iterable[str]) -> None:
+        names = sorted({name.lower() for name in tools if name}, key=len, reverse=True)
+        # A longer name can contain a shorter one separated by punctuation.
+        choices = "|".join(map(re.escape, names))
+        self._names = re.compile(rf"(?<![\w-])({choices})(?![\w-])") if names else None
 
-def account_tokens(text: str) -> list[str]:
-    """Keep underscores and hyphens at tool-name boundaries, as the marker check does."""
-    return _tokens(text, strip_chars=_ACCOUNT_PUNCTUATION)
-
-
-def _tool_accounts(body: str, tools: Collection[str]) -> Iterable[str]:
-    """Count a name only if content follows it before the next tool or the record's end."""
-    pending = None
-    for token in account_tokens(body):
-        if token in tools:
-            pending = token
-        elif pending is not None and any(map(str.isalnum, token)):
-            yield pending
-            pending = None
+    def names_with_content(self, text: str, *, marked: bool = False) -> Iterable[str]:
+        """A marker bounds one account. Otherwise each tool starts its own account."""
+        if self._names is None:
+            return
+        if "\\" in text:
+            text = _read_coverage_text(text)
+        parts = self._names.split(text.lower())
+        names = parts[1::2]
+        if marked:
+            if any(char.isalnum() for part in parts[::2] for char in part):
+                yield from names
+            return
+        for name, following in zip(names, parts[2::2], strict=True):
+            if any(map(str.isalnum, following)):
+                yield name
 
 
 def tool_group_key(messages: list[Message], group: dict[str, Any]) -> str | None:
@@ -3730,8 +3732,9 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         record = "\n".join(text for _, _, text in standing)
         quoted = set(_tokens(record, fold_case=False))
         demand = Counter(name for _, names, _ in candidates for name in names)
+        tools = ToolAccounts(demand)
         accounts = Counter(
-            name for body in _record_parts(record) for name in _tool_accounts(body, demand)
+            name for body in _record_parts(record) for name in tools.names_with_content(body)
         )
         named = {name for name, needed in demand.items() if accounts[name] >= needed}
         # Each key under the newest record that carries it: a mark is for a group in front
@@ -3787,11 +3790,11 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         substring of some longer identifier or date, so the check built to stop silent deletion
         was itself licensing it. The record is therefore read with the same tokeniser as the
         results and a value counts only when it is one of the record's own tokens. The tool-name
-        test below counts whole tokens for the same reason: ``record.count("get")`` is satisfied
+        test below checks whole names for the same reason: ``record.count("get")`` is satisfied
         by ``get_status``, and prefix-sharing names like ``read_file`` and ``read_file_lines``
         are the normal case rather than a contrived one.
 
-        **For prose, count accounts.** A tool name needs at least one token containing a
+        **For prose, count accounts.** A tool name needs at least one
         letter or digit before the next candidate tool name or the end of that record.
         This rules out empty accounts but cannot judge the accuracy of a paraphrase.
 

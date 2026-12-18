@@ -219,6 +219,20 @@ def test_edge_punctuation_distinguishes_tool_names_in_unmarked_accounts(other: s
     assert half.groups_covered_by(messages, groups, "probe: healthy.") == groups[:1]
 
 
+@pytest.mark.parametrize("separator", ["/", ":", ".", "→"])
+@pytest.mark.parametrize("marked", [False, True])
+def test_punctuation_between_tool_names_does_not_supply_prose(separator: str, marked: bool) -> None:
+    messages = _two_tools("lookup", "probe")
+    half = _half(messages)
+    groups = half.unrecorded_groups(messages)
+    answer = f"lookup, probe{separator}probe."
+    cites, text = read_citations(messages, groups, f"[call 1] {answer}" if marked else answer)
+
+    assert not cites
+    assert not half.groups_covered_by(messages, groups, text)
+    assert half.groups_covered_by(messages, groups, f"{text} healthy.") == groups[1:]
+
+
 def test_a_marked_group_is_covered_whatever_else_calls_its_tool() -> None:
     messages = _searches(3)
     half = _half(messages)

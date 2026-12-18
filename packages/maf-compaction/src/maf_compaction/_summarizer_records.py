@@ -27,8 +27,8 @@ from ._toolsummary import (
     RECALL_VALUES_DESCRIPTION,
     RECORD_CITES_KEY,
     RECORD_TOOLS_KEY,
+    ToolAccounts,
     _distinctive_tokens,  # pyright: ignore[reportPrivateUsage]
-    account_tokens,
     merged_record_messages,
     tool_group_key,
 )
@@ -271,7 +271,7 @@ def read_citations(
         for group in groups
     ]
     tools = dict(enumerate((name for names in spans for name in names), 1))
-    tool_names = {token for name in tools.values() for token in account_tokens(name)}
+    accounts = ToolAccounts(tools.values())
     found = list(_MARKER.finditer(text))
     marked: set[int] = set()
     for marker, after in zip(found, [*found[1:], None], strict=False):
@@ -279,12 +279,8 @@ def read_citations(
         name = tools.get(number)
         if not name or (incomplete and after is None):
             continue
-        named = re.compile(rf"(?<![\w-]){re.escape(name)}(?![\w-])", re.IGNORECASE)
         account = text[marker.end() : after.start() if after else None]
-        if named.search(account) and any(
-            token not in tool_names and any(map(str.isalnum, token))
-            for token in account_tokens(named.sub(" ", account))
-        ):
+        if name.lower() in accounts.names_with_content(account, marked=True):
             marked.add(number)
     keys: list[str] = []
     number = 1
