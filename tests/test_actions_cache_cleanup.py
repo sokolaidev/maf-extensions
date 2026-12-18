@@ -124,10 +124,10 @@ def test_privileged_workflow_uses_only_trusted_code_and_exact_event_selectors():
     workflow = yaml.safe_load((WORKFLOWS / "cache-cleanup.yml").read_text(encoding="utf-8"))
     benchmark = yaml.safe_load((WORKFLOWS / "provider-cache.yml").read_text(encoding="utf-8"))
     events = workflow[True]
-    assert events["pull_request_target"]["types"] == ["closed"]
+    assert set(events) == {"workflow_run", "schedule", "workflow_dispatch"}
     assert events["workflow_run"] == {"workflows": [benchmark["name"]], "types": ["completed"]}
     assert events["workflow_dispatch"]["inputs"]["apply"]["default"] is False
-    assert events["schedule"]
+    assert events["schedule"] == [{"cron": "23 3 * * *"}]
     job = workflow["jobs"]["cleanup"]
     assert job["permissions"] == {"contents": "read", "pull-requests": "read", "actions": "write"}
     checkout, step = job["steps"]
@@ -139,7 +139,7 @@ def test_privileged_workflow_uses_only_trusted_code_and_exact_event_selectors():
     assert "actions" not in reporter["permissions"]
     assert "${{" not in step["run"]
     assert '--benchmark "$RUN_ID" "$ATTEMPT" --apply' in step["run"]
-    assert '--pr "$PR" --apply' in step["run"]
+    assert "--pr" not in step["run"]
     assert "schedule) args=(--sweep --apply)" in step["run"]
     assert "github.event.workflow_run.run_attempt" in step["env"]["ATTEMPT"]
 
