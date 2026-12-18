@@ -1124,14 +1124,16 @@ def _read_hits(
 def _settled_target_texts(
     messages: list[Message], start: int, refetchable: Collection[str]
 ) -> Iterable[tuple[int, str | None]]:
-    """Each settled round's result, or None where a full capture would not take it."""
+    """Each settled round's results as one text, or None where a full capture would not take it."""
     for i in range(start, len(messages), 2):
         call, result = messages[i : i + 2]
         matched = (_ATTRIBUTION_KEY in call.additional_properties) == (
             _ATTRIBUTION_KEY in result.additional_properties
         )
         taken = matched and not refetchable_group((call, result), refetchable)
-        yield i, cast(str, result.contents[0].result) if taken else None
+        # Joined as :func:`_group_result_text` joins a group's results.
+        text = "\n".join(cast(str, answer.result) for answer in result.contents)
+        yield i, text if taken else None
 
 
 class _ResultTokenCache:

@@ -66,29 +66,27 @@ class SettledDecline(StrEnum):
     COUNT_DRIFT = "the pass before measured a different size than it left"
     #: The pass before left a list other than the one this call took up.
     VIEW_LENGTH = "the pass before left a list of another length"
-    # The last round of the pass before, or a round added since, is not one plain tool call:
-    #: not an assistant message followed by a tool message holding one content,
-    NOT_A_PAIR = "a round is not a call message followed by one tool result"
+    # The last round of the pass before, or a round added since, is not plain tool calls:
+    #: not an assistant message followed by a tool message,
+    NOT_A_PAIR = "a round is not a call message followed by one tool message"
     #: a message carries a property other than attribution, exclusion and grouping,
     HOST_PROPERTIES = "a round's message carries another property"
     #: a message is excluded or stands in a summary,
     EXCLUDED_OR_SUMMARY = "a round's message is excluded or stands in a summary"
-    #: the call message declares several calls,
-    SEVERAL_CALLS = "a round's call message declares several calls"
-    #: the call message declares none, or holds content other than text and one call,
-    CALL_CONTENT = "a round's call message holds other than text and one call"
-    #: the call is the recall tool and its result is a record,
+    #: the call message declares no call, or holds content other than text and calls,
+    CALL_CONTENT = "a round's call message holds other than text and calls"
+    #: a call is the recall tool and a result is a record,
     RECORD_CALL = "a round's call wrote a record"
-    #: the call is the recall tool and its result is no record,
+    #: a call is the recall tool and no result is a record,
     RECALL_CALL = "a round's call is a recall that wrote no record"
-    #: the call is a hosted call,
+    #: a call is a hosted call,
     HOSTED_CALL = "a round's call is a hosted call"
-    #: the call is informational only,
+    #: a call is informational only,
     INFORMATIONAL_CALL = "a round's call is informational only"
-    #: the result is not a plain string, or its items do not repeat it as one text,
+    #: a result is not a plain string, or its items do not repeat it as one text,
     RICH_RESULT = "a round's result is not plain text"
-    #: or the result is not a function result answering that call.
-    UNANSWERED = "a round's result does not answer its call"
+    #: or the tool message does not hold one function result for each call, matched by call id.
+    UNANSWERED = "a round's results do not answer its calls one for one"
     #: A record stands in the last round of the pass before.
     RECORD_AT_TAIL = "a record stands in the last round"
     #: The last round is not a group of its own, or the kept head is not yet full.
@@ -174,13 +172,12 @@ _ROUND_PROPERTIES = frozenset({_ATTRIBUTION_KEY, EXCLUDED_KEY, GROUP_ANNOTATION_
 #: The properties of the hold the chain puts on a round no record covers before it falls back.
 _HOLD_PROPERTIES = frozenset({PRESERVED_KEY, PRESERVE_REASON_KEY})
 
-#: The reasons :func:`_ordinary_call_id` refuses a round for.
+#: The reasons :func:`_ordinary_call_ids` refuses a round for.
 ROUND_SHAPES = frozenset(
     {
         SettledDecline.NOT_A_PAIR,
         SettledDecline.HOST_PROPERTIES,
         SettledDecline.EXCLUDED_OR_SUMMARY,
-        SettledDecline.SEVERAL_CALLS,
         SettledDecline.CALL_CONTENT,
         SettledDecline.RECORD_CALL,
         SettledDecline.RECALL_CALL,
@@ -212,16 +209,29 @@ def _held_unrecorded(message: Message) -> bool:
     )
 
 
-def _ordinary_call_id(
+def _plain_result(answer: Content) -> bool:
+    return isinstance(answer.result, str) and (
+        not answer.items
+        or (
+            len(answer.items) == 1
+            and answer.items[0].type == "text"
+            and answer.items[0].text == answer.result
+            and not answer.items[0].items
+        )
+    )
+
+
+def _ordinary_call_ids(
     call: Message, result: Message, *, held: bool = False
-) -> str | SettledDecline:
+) -> tuple[str, ...] | SettledDecline:
     """A complete ordinary exchange cannot answer a declaration outside its round.
 
-    ``held`` admits the hold a chain that ran over the budget left on the round.
+    A round is one call message and the tool message that answers each of its calls once, in
+    any order. ``held`` admits the hold a chain that ran over the budget left on the round.
 
-    Returns the call id, or why the round is not one plain tool call and its result.
+    Returns the call ids as declared, or why the round is not plain tool calls and their results.
     """
-    if call.role != "assistant" or result.role != "tool" or len(result.contents) != 1:
+    if call.role != "assistant" or result.role != "tool" or not result.contents:
         return SettledDecline.NOT_A_PAIR
     for message in (call, result):
         extra = message.additional_properties.keys() - _ROUND_PROPERTIES
@@ -242,48 +252,39 @@ def _ordinary_call_id(
         ):
             return SettledDecline.EXCLUDED_OR_SUMMARY
     calls = [c for c in call.contents if c.type == "function_call"]
-    if len(calls) > 1:
-        return SettledDecline.SEVERAL_CALLS
     if not calls or any(
         c.type not in {"text", "text_reasoning", "function_call"} or c.items for c in call.contents
     ):
         return SettledDecline.CALL_CONTENT
-    declared = calls[0]
-    answer = result.contents[0]
-    if declared.name == RECALL_TOOL_NAME:
-        if RECORD_MARKER in str(answer.result):
+    answers = result.contents
+    if any(declared.name == RECALL_TOOL_NAME for declared in calls):
+        if any(RECORD_MARKER in str(answer.result) for answer in answers):
             return SettledDecline.RECORD_CALL
         return SettledDecline.RECALL_CALL
-    if declared.hosted:
+    if any(declared.hosted for declared in calls):
         return SettledDecline.HOSTED_CALL
-    if declared.informational_only:
+    if any(declared.informational_only for declared in calls):
         return SettledDecline.INFORMATIONAL_CALL
-    if answer.type != "function_result":
+    if any(answer.type != "function_result" for answer in answers):
         return SettledDecline.UNANSWERED
-    if not isinstance(answer.result, str) or (
-        answer.items
-        and (
-            len(answer.items) != 1
-            or answer.items[0].type != "text"
-            or answer.items[0].text != answer.result
-            or answer.items[0].items
-        )
-    ):
+    if not all(_plain_result(answer) for answer in answers):
         return SettledDecline.RICH_RESULT
-    if (
-        (answer.id and answer.id != declared.id)
-        or answer.call_id != declared.call_id
-        or not declared.call_id
+    declared_ids = {declared.call_id: declared.id for declared in calls if declared.call_id}
+    if len(declared_ids) != len(calls) or len(answers) != len(calls):
+        return SettledDecline.UNANSWERED
+    answered = {answer.call_id for answer in answers}
+    if answered != declared_ids.keys() or any(
+        answer.id and answer.id != declared_ids[cast(str, answer.call_id)] for answer in answers
     ):
         return SettledDecline.UNANSWERED
-    return declared.call_id
+    return tuple(declared_ids)
 
 
 @dataclass
 class SettledTools:
     """Inputs of a per-call pass whose outgoing history needed no further edit.
 
-    The last tool pair stays outside the prefix total because the store can change where its
+    The last tool round stays outside the prefix total because the store can change where its
     exclusion flags last and which positional ids its token counts include.
 
     A pass the closing budget check refused settles too when no part of it edited the list. Its
@@ -325,7 +326,7 @@ class SettledTools:
     ) -> SettledTools | SettledDecline:
         if len(messages) < 2:
             return SettledDecline.NOT_A_PAIR
-        shape = _ordinary_call_id(messages[-2], messages[-1], held=over_budget)
+        shape = _ordinary_call_ids(messages[-2], messages[-1], held=over_budget)
         if isinstance(shape, SettledDecline):
             return shape
         anchor = find_record_index(messages)
@@ -415,11 +416,11 @@ class SettledTools:
         seen = set[str]()
         for index in range(start, len(messages), 2):
             call, result = messages[index : index + 2]
-            identity = _ordinary_call_id(call, result)
-            if isinstance(identity, SettledDecline):
+            identities = _ordinary_call_ids(call, result)
+            if isinstance(identities, SettledDecline):
                 self.refused_properties = round_properties(call, result)
-                return identity
-            ids = {identity, call.message_id, result.message_id}
+                return identities
+            ids = {*identities, call.message_id, result.message_id}
             ids.update(part.id for part in call.contents if part.id)
             names = {value for value in ids if value}
             if not self.ids.isdisjoint(names) or not seen.isdisjoint(names):
