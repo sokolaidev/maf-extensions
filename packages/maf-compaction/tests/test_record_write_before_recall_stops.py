@@ -14,6 +14,7 @@ from test_summarizer_records import _history as _write_history
 from maf_compaction import make_recall_tool, observe_record_merges
 from maf_compaction._background_records import BackgroundRecords
 from maf_compaction._composed import _RecordMergeWork
+from maf_compaction._preserve import stands_in
 from maf_compaction._toolsummary import (
     PIN_REASON_PROMPT_CACHE,
     PIN_REASON_UNSUPPORTED,
@@ -21,7 +22,6 @@ from maf_compaction._toolsummary import (
     RECORD_MARKER,
     _is_written_record,
     build_record_message,
-    stands_in,
 )
 
 pytestmark = pytest.mark.anyio
