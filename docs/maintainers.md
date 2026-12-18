@@ -10,7 +10,7 @@ The [shared reporter](../scripts/report_workflow_failure.py) opens issues and ad
 
 ## Actions cache cleanup
 
-[Clean up Actions caches](../.github/workflows/cache-cleanup.yml) removes caches scoped to a closed pull request's merge ref and deletes each provider benchmark's temporary caches after that attempt finishes. At 03:23 UTC every day it also catches caches left by closed PRs and removes entries last accessed at least 48 hours ago, including old entries on `main`. It keeps recently accessed release caches. The workflow never deletes artifacts or changes billing settings.
+[Clean up Actions caches](../.github/workflows/cache-cleanup.yml) runs a daily sweep at 03:23 UTC. It removes caches scoped to closed pull requests' merge refs regardless of age and removes other entries last accessed at least 48 hours ago, including old entries on `main`. It keeps recently accessed release caches. Each provider benchmark's temporary caches are deleted separately when that attempt finishes. The workflow never deletes artifacts or changes billing settings.
 
 To preview the daily sweep, run the workflow on `main` with **Apply** unchecked, or run `python scripts/cleanup_actions_caches.py --sweep` with an authenticated GitHub CLI. Check the count and size before selecting **Apply** for a manual cleanup. The daily sweep also covers entries created before this workflow was installed. Failures use the shared workflow failure tracker.
 

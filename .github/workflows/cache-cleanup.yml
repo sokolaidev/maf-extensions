@@ -1,8 +1,6 @@
 name: Clean up Actions caches
 
 on:
-  pull_request_target:
-    types: [closed]
   workflow_run:
     workflows: [Provider package cache qualification]
     types: [completed]
@@ -38,14 +36,12 @@ jobs:
       - name: Apply the event's cache scope
         env:
           GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           APPLY: ${{ inputs.apply }}
         shell: bash
         run: |
           case "$GITHUB_EVENT_NAME" in
-            pull_request_target) args=(--pr "$PR" --apply) ;;
             workflow_run) args=(--benchmark "$RUN_ID" "$ATTEMPT" --apply) ;;
             schedule) args=(--sweep --apply) ;;
             workflow_dispatch)
