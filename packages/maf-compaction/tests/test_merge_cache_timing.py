@@ -7,13 +7,20 @@ from copy import deepcopy
 import pytest
 from agent_framework import AgentSession, tool
 from test_background_answers_kept import CAP, RECORDS, RUNS, _LoopModel
-from test_background_record_merges import background_harness, prepared, running, tool_reply
+from test_background_record_merges import (
+    OVER_BUDGET,
+    background_harness,
+    prepared,
+    running,
+    tool_reply,
+)
 from test_record_budget import _history, _size, _strategy, _Summarizer, _tool_group
 from test_session import build_stack
 from test_summarizer_records import _GROUPS, _record_of, _stopped, _written
 from test_summarizer_records import _history as _write_history
 
 from maf_compaction import (
+    CompactionBudgetExceeded,
     SessionCompactionRegistry,
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     observe_record_merges,
@@ -343,6 +350,43 @@ async def test_a_per_call_pass_marks_the_call_time(monkeypatch):
     strategy = composed(stack)
     assert strategy.last_call_at is None
     await strategy.compact_before([], options={})
+    assert strategy.last_call_at == NOW
+
+
+async def test_a_closing_budget_refusal_keeps_the_next_fitting_pass_warm(monkeypatch):
+    now = NOW
+    monkeypatch.setattr("maf_compaction._composed.time", lambda: now)
+    strategy, work, messages = await prepared()
+    strategy.merge_cache_seconds = CACHE_SECONDS
+    budget = strategy.max_input_tokens
+    strategy.max_input_tokens = OVER_BUDGET
+    work.defer_merges = True
+    try:
+        for now in (NOW, NOW + CACHE_SECONDS):
+            with pytest.raises(CompactionBudgetExceeded):
+                await strategy.compact_before(messages, options={})
+            assert strategy.last_call_at == now
+
+        await work.start(tool_reply())
+        await running(work)
+        assert work.merges_ready()
+        strategy.max_input_tokens = budget
+        now += 1
+        await strategy.compact_before(messages, options={})
+        assert work.merges_ready()
+        assert strategy.records_merged == 0
+    finally:
+        await work.close()
+
+
+async def test_excess_request_overhead_does_not_refresh_the_call_time(monkeypatch):
+    now = NOW
+    monkeypatch.setattr("maf_compaction._composed.time", lambda: now)
+    strategy = composed(build_stack(budget=1000))
+    await strategy.compact_before([], options={})
+    now += 1
+    with pytest.raises(CompactionBudgetExceeded):
+        await strategy.compact_before([], options={"instructions": "x" * 8000})
     assert strategy.last_call_at == NOW
 
 
