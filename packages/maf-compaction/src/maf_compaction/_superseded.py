@@ -640,6 +640,7 @@ class SupersededResourceCompactionStrategy:
         self._results_shortened = 0
         self._arguments_shortened = 0
         self._chars_reclaimed = 0
+        self._edits_held = 0
         self._copies_visited = 0
         self._accepted: dict[str, str] = {}
         self._repeats_enabled = any(tool.repeated_results for tool in self.tools)
@@ -668,6 +669,11 @@ class SupersededResourceCompactionStrategy:
     def resource_chars_reclaimed(self) -> int:
         """Characters of result text and argument values those replacements removed."""
         return self._chars_reclaimed
+
+    @property
+    def resource_edits_held(self) -> int:
+        """New edits and notices ``max_reread_ratio`` kept from being made, once per pass."""
+        return self._edits_held
 
     def settings(self) -> dict[str, Any]:
         """The specs as plain values, for fingerprinting a configuration."""
@@ -790,6 +796,8 @@ class SupersededResourceCompactionStrategy:
             planned.append((position, owner, superseded_by, key))
         limited = hold_for_cache and self.max_reread_ratio is not None
         held, costs = self._held_for_cache(messages, planned) if limited else (frozenset[int](), [])
+        # An edit that reclaims nothing would not be made without the limit either.
+        self._edits_held += sum(1 for index in held if costs[index][1] > 0)
         made: list[tuple[tuple[int, int], int, int]] = []
         for index, (position, owner, superseded_by, key) in enumerate(planned):
             if index in held or not self._replace(owner, superseded_by, before_edit):
@@ -805,7 +813,9 @@ class SupersededResourceCompactionStrategy:
         if repeats:
 
             def hold(notices: list[RepeatNotice]) -> frozenset[int]:
-                return self._held_notices(messages, notices, made)
+                held = self._held_notices(messages, notices, made)
+                self._edits_held += len(held)
+                return held
 
             changed = (
                 self._apply_repeats(

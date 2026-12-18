@@ -58,6 +58,7 @@ def test_an_early_repeat_is_held_while_much_follows_it() -> None:
     assert _whole(messages, "a")
     assert not stage.has_repeated_result_decisions
     assert stage.resource_results_shortened == 0
+    assert stage.resource_edits_held == 1
 
 
 def test_without_the_limit_the_same_repeat_becomes_a_notice() -> None:
@@ -65,6 +66,7 @@ def test_without_the_limit_the_same_repeat_becomes_a_notice() -> None:
 
     assert stage.apply(messages)
     assert _points_to(messages, "a", "b")
+    assert stage.resource_edits_held == 0
 
 
 def test_a_recent_repeat_becomes_a_notice() -> None:

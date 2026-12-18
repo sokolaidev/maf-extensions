@@ -2985,7 +2985,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         prefix: str,
         *,
         mode: str | None = None,
-        resource_edits: tuple[int, int] = (0, 0),
+        resource_edits: tuple[int, int, int] = (0, 0, 0),
         refetchable: int = 0,
         seconds: PassSeconds | None = None,
     ) -> None:
@@ -2994,7 +2994,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         The events reach only an observer, so without this a host cannot see why background
         merges stall: how many batches a worker selected, skipped and why, or whether it ran out
         of time. Names and reason codes only, never values. ``resource_edits`` are the results
-        and arguments the superseded-resource stage shortened in the pass, named when any.
+        and arguments the superseded-resource stage shortened in the pass and the edits it held,
+        named when any.
         ``seconds`` are the pass's stages, named after its mode and outcome.
         """
         with self._merge_event_lock:
@@ -3002,7 +3003,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._merge_event_counts.clear()
         events = " ".join(f"{name}={count}" for name, count in counts) or "none"
         if any(resource_edits):
-            events += "; resource edits: results={} arguments={}".format(*resource_edits)
+            results, arguments, held = resource_edits
+            events += f"; resource edits: results={results} arguments={arguments}"
+            if held:
+                events += f" held={held}"
         if refetchable:
             events += f"; refetchable={refetchable}"
         if mode is not None and self._host_groups:
@@ -3459,6 +3463,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     def resource_chars_reclaimed(self) -> int:
         """Characters the superseded-resource stage's replacements removed."""
         return 0 if self._superseded is None else self._superseded.resource_chars_reclaimed
+
+    @property
+    def resource_edits_held(self) -> int:
+        """New edits and notices the superseded-resource re-read limit kept back."""
+        return 0 if self._superseded is None else self._superseded.resource_edits_held
 
     def decision_state(self) -> ChainDecisions:
         """Return the chain's carried decisions and the record half's, independent of both."""
@@ -4513,6 +4522,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         refetchable = self.refetchable_results_shortened
         self._host_groups = 0
         results, arguments = self.resource_results_shortened, self.resource_arguments_shortened
+        held = self.resource_edits_held
         seconds = self._pass_seconds = PassSeconds()
         try:
             # Bound before a view is resumed, which reads the marks of what it hides.
@@ -4531,6 +4541,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 resource_edits=(
                     self.resource_results_shortened - results,
                     self.resource_arguments_shortened - arguments,
+                    self.resource_edits_held - held,
                 ),
                 seconds=seconds,
             )
