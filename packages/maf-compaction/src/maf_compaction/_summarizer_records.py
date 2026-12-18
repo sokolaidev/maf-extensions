@@ -27,6 +27,7 @@ from ._toolsummary import (
     RECALL_VALUES_DESCRIPTION,
     RECORD_CITES_KEY,
     RECORD_TOOLS_KEY,
+    ToolAccounts,
     _distinctive_tokens,  # pyright: ignore[reportPrivateUsage]
     merged_record_messages,
     tool_group_key,
@@ -251,10 +252,8 @@ def read_citations(
     """Read which of ``groups`` an answer marks call by call, and return it without its markers.
 
     ``groups`` are the ones :func:`tool_transcript` rendered for the request this answers, in
-    that order, so a marker's number is the call the request gave it to. A marker counts when
-    the account behind it, up to the next marker or the answer's end, names that call's tool:
-    the marker says which call, and the name is what the count over tool names asks of a
-    record, so a marked group has met that rule for its own calls. The last marker in an
+    that order, so a marker's number is the call the request gave it to. The account up to
+    the next marker must name that tool and contain more than tool names. The last marker in an
     answer cut off at the output limit does not count, since its account may be cut with it.
     A group is marked when every one of its calls is.
 
@@ -272,6 +271,7 @@ def read_citations(
         for group in groups
     ]
     tools = dict(enumerate((name for names in spans for name in names), 1))
+    accounts = ToolAccounts(tools.values())
     found = list(_MARKER.finditer(text))
     marked: set[int] = set()
     for marker, after in zip(found, [*found[1:], None], strict=False):
@@ -279,8 +279,8 @@ def read_citations(
         name = tools.get(number)
         if not name or (incomplete and after is None):
             continue
-        named = re.compile(rf"(?<![\w-]){re.escape(name)}(?![\w-])", re.IGNORECASE)
-        if named.search(text, marker.end(), len(text) if after is None else after.start()):
+        account = text[marker.end() : after.start() if after else None]
+        if name.lower() in accounts.names_with_content(account, marked=True):
             marked.add(number)
     keys: list[str] = []
     number = 1
