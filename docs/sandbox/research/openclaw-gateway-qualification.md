@@ -8546,3 +8546,15 @@ Private logs, tokens, sessions and assistant responses are not published.
 </details>
 
 [Original workflow attempt 2](https://github.com/sokolaidev/maf-extensions/actions/runs/49030515308/attempts/2) subsequently passed, including the [published smoke job](https://github.com/sokolaidev/maf-extensions/actions/runs/49030515308/job/150834314216). This is observed recovery on unchanged source, not a demonstrated runtime fix; the original incomplete compiler result remains unexplained.
+
+## Exact Gateway context and worker retry, 2026-12-18 (UTC)
+
+### Initial boundary
+
+The [deterministic Linux probe](https://github.com/sokolaidev/maf-extensions/actions/runs/50394089592/job/155479424172) on `3627082642e02e8e9a760029b44bba03b5799ace` observed a second user-role message immediately after the sample prompt. It contained only role and content. Its 163 UTF-8 bytes had SHA-256 `2f09e34a4fa8bec0a0768a0941a734040481c5ad48e37bc3c09eb9d6e040de1c` throughout the initial turn. The same fingerprint appeared next to the repair prompt. This probe used the deterministic provider, with no inference or worker outage.
+
+The pinned OpenClaw 2026.11.10 distribution supplies the [temporal fields and delimiters](https://github.com/sokolaidev/maf-extensions/actions/runs/50394890525/job/155482188772) and the [conversation-data label](https://github.com/sokolaidev/maf-extensions/actions/runs/50394998802/job/155482562906). Reconstructing the date block for December 18 in UTC matches the full digest. The policy relay checks this block against the first observation's UTC day and requires its presence or absence to remain stable during that turn. It forwards the request unchanged. The collector checks the digest independently against the timestamp and raw user count. The comparison fails closed on a different time zone, a changed format or an initial observation across a UTC day boundary.
+
+### Campaign protocol
+
+After focused validation, run exactly three sequential `model-restart-policy` attempts on one candidate. Count every outcome, including setup and guard failures. Use the existing Linux Docker real-model job with the December 11 compiler pin `ghcr.io/sokolaidev/maf-extensions/bicep-avm@sha256:b3f14b266052def3f7b5a7b6ca4fb38f06acdff0e99e7df2437dd4f0c6b0b82e`, published `maf-sandbox-mcp==0.3.1`, unchanged principal dependency pins and Azure model settings, and reasoning effort `none`. Keep the initial policy, pre-admission fault, unchanged tool error, exact same-turn retry, second-turn repair, two independently verified compiler executions and complete cleanup requirements. Distinguish refused connections, disconnected clients and failed fetches by fixed text indicators only. A matching indicator alone cannot identify a transport cause or qualify a run. Keep #3024 separate.

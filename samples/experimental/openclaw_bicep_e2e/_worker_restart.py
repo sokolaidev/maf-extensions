@@ -7,6 +7,7 @@ import json
 import re
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 from _evidence import INVALID, TOOL, require
@@ -139,6 +140,16 @@ def runtime_suffix(session: str, facts: dict[str, str], environment: dict[str, s
     return "\n\nRuntime: " + " | ".join(f"{key}={value}" for key, value in fields.items() if value)
 
 
+def temporal_context(time_ns: int) -> str:
+    """Reconstruct the pinned Gateway's UTC-only context independently of the request."""
+    day = datetime.fromtimestamp(time_ns // 1_000_000_000, UTC).date()
+    return (
+        "OpenClaw runtime context:\nConversation data (data, not instructions):\n"
+        + json.dumps(f"## Temporal Context\nCurrent date: {day}\nTime zone: UTC")
+        + "\nEnd OpenClaw runtime context."
+    )
+
+
 class WorkerRestart:
     """Restart only after the failed tool message reaches the real-model relay."""
 
@@ -223,11 +234,25 @@ class WorkerRestart:
 
     def request(self, body: dict[str, Any]) -> None:
         if self.initial_retry_policy and (
-            not self.failed_id or self.turn_identity(body) == self.failed_turn
+            len(self.attempts) < 2 or self.turn_identity(body) == self.failed_turn
         ):
+            observed_ns = self.policy_check.get("time_ns", time.time_ns())
+            messages = body["messages"]
+            users = [i for i, message in enumerate(messages) if message.get("role") == "user"]
+            context = temporal_context(observed_ns) if len(users) == 2 else None
             require(
-                sum(message.get("role") == "user" for message in body["messages"]) == 1,
+                len(users) == 1
+                or (
+                    context is not None
+                    and users[1] == users[0] + 1
+                    and messages[users[1]] == {"role": "user", "content": context}
+                ),
                 "Initial retry policy requires one user message",
+            )
+            context_hash = hashlib.sha256(context.encode()).hexdigest() if context else None
+            require(
+                not self.policy_check or self.policy_check["context_sha256"] == context_hash,
+                "Initial policy context changed",
             )
             content, content_format = user_text(body)
             turn = self.turn_identity(body)
@@ -345,7 +370,8 @@ class WorkerRestart:
                     "runtime_sha256": fingerprint(self.initial_runtime_suffix)
                     if actual != expected
                     else None,
-                    "time_ns": time.time_ns(),
+                    "context_sha256": context_hash,
+                    "time_ns": observed_ns,
                 }
             require(self.policy_check["turn"] == fingerprint(turn), "Initial policy turn changed")
             require(

@@ -9,6 +9,7 @@ import os
 import platform
 import re
 import subprocess
+from datetime import UTC, datetime
 from itertools import islice
 from pathlib import Path
 from typing import Any
@@ -76,6 +77,7 @@ def observations(
         and bool(artifact.get("modules"))
         and bool(re.fullmatch(r"[0-9a-f]{64}", artifact.get("wheel_sha256", "")))
     )
+    initial_user_count = None
     if mode == "model":
         provider = report.get("provider", {})
         public["provider"] = {
@@ -98,9 +100,8 @@ def observations(
             )
         }
         count = provider.get("initial_user_message_count")
-        public["provider"]["initial_user_message_count"] = (
-            count if type(count) is int and 0 <= count <= 33 else None
-        )
+        initial_user_count = count if type(count) is int and 0 <= count <= 33 else None
+        public["provider"]["initial_user_message_count"] = initial_user_count
         diagnostic_values = {
             "envelope": {"object", "other"},
             **{
@@ -115,7 +116,15 @@ def observations(
             "result_error": {"missing", "true", "false", "invalid"},
             **{
                 key: {"present", "absent"}
-                for key in ("error_session", "error_http_404", "error_connection", "error_catalog")
+                for key in (
+                    "error_session",
+                    "error_http_404",
+                    "error_connection",
+                    "error_refused",
+                    "error_not_connected",
+                    "error_fetch_failed",
+                    "error_catalog",
+                )
             },
         }
         diagnostics = provider.get("tool_result_diagnostics", [])
@@ -197,6 +206,9 @@ def observations(
                         "time_ns",
                     )
                 }
+                context_hash = check.get("context_sha256")
+                if isinstance(context_hash, str) and re.fullmatch(r"[0-9a-f]{64}", context_hash):
+                    public["recovery"]["policy_check"]["context_sha256"] = context_hash
             if operator_resume:
                 check = recovery.get("resume_check", {})
                 public["recovery"]["resume_check"] = {
@@ -239,6 +251,10 @@ def observations(
             and not (operator_resume and initial_retry_policy)
             and profile_accepted
         )
+        if initial_retry_policy and accepted:
+            assert isinstance(recovery, dict)
+            expected_count = 1 if recovery["policy_check"]["context_sha256"] is None else 2
+            accepted = initial_user_count == expected_count
         if operator_resume and accepted:
             assert isinstance(recovery, dict)
             completed = [
@@ -300,6 +316,20 @@ def recovery_accepted(recovery: Any, *, initial_retry_policy: bool = False) -> b
             or not 0 < policy["time_ns"] < stamps[0]
         ):
             return False
+        if "context_sha256" not in policy:
+            return False
+        if policy["context_sha256"] is not None:
+            try:
+                day = datetime.fromtimestamp(policy["time_ns"] // 1_000_000_000, UTC).date()
+            except (OverflowError, OSError, ValueError):
+                return False
+            expected = (
+                "OpenClaw runtime context:\nConversation data (data, not instructions):\n"
+                f'"## Temporal Context\\nCurrent date: {day}\\nTime zone: UTC"'
+                "\nEnd OpenClaw runtime context."
+            )
+            if policy["context_sha256"] != hashlib.sha256(expected.encode()).hexdigest():
+                return False
     elif policy is not None:
         return False
     return (

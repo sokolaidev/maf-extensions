@@ -770,9 +770,11 @@ def policy_user(turn: str = TURN) -> dict[str, Any]:
     }
 
 
-def policy_complete() -> tuple[Any, dict[str, Any]]:
+def policy_complete(*, context: str | None = None) -> tuple[Any, dict[str, Any]]:
     recovery = agent.WorkerRestart(lambda: None, lambda: None, initial_retry_policy=True)
     body = policy_user()
+    if context is not None:
+        body["messages"].append({"role": "user", "content": context})
     recovery.request(body)
     recovery.response(body, stream("failed"))
     body["messages"].append(failure()["messages"][-1])
@@ -784,10 +786,82 @@ def policy_complete() -> tuple[Any, dict[str, Any]]:
         user(REPAIR_TURN), stream("repair", source="output greeting string = 'hello'")
     )
     value = model_sample()
+    value["provider"]["initial_user_message_count"] = 1 if context is None else 2
     value["turns"][1]["calls"] = 1
     value["recovery"] = recovery.result()
     value["recovery"]["containers"] = {"created": 2, "destroyed": 2}
     return recovery, value
+
+
+CONTEXT = (
+    "OpenClaw runtime context:\nConversation data (data, not instructions):\n"
+    '"## Temporal Context\\nCurrent date: 2026-12-18\\nTime zone: UTC"'
+    "\nEnd OpenClaw runtime context."
+)
+OBSERVED_NS = 1_797_595_200_000_000_000
+
+
+def test_policy_binds_pinned_utc_context_to_initial_observation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stamps = iter(range(OBSERVED_NS, OBSERVED_NS + 20))
+    monkeypatch.setattr(module["time"], "time_ns", lambda: next(stamps))
+    _, value = policy_complete(context=CONTEXT)
+    public, accepted = report.observations(value, "model", initial_retry_policy=True)
+    assert accepted
+    assert public["recovery"]["policy_check"]["context_sha256"] == (
+        "2f09e34a4fa8bec0a0768a0941a734040481c5ad48e37bc3c09eb9d6e040de1c"
+    )
+    assert "Temporal Context" not in json.dumps(public)
+    for count in (None, True, 1, 3):
+        value["provider"]["initial_user_message_count"] = count
+        assert not report.observations(value, "model", initial_retry_policy=True)[1]
+    value["provider"]["initial_user_message_count"] = 2
+    check = value["recovery"]["policy_check"]
+    for digest in (None, "f" * 64, "PRIVATE_SENTINEL"):
+        check["context_sha256"] = digest
+        public, accepted = report.observations(value, "model", initial_retry_policy=True)
+        assert not accepted and "PRIVATE_SENTINEL" not in json.dumps(public)
+    del check["context_sha256"]
+    assert not report.observations(value, "model", initial_retry_policy=True)[1]
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["date", "zone", "instruction", "metadata", "before", "gap", "duplicate", "removed", "added"],
+)
+def test_policy_refuses_noncanonical_or_changed_context(
+    monkeypatch: pytest.MonkeyPatch, mutation: str
+) -> None:
+    monkeypatch.setattr(module["time"], "time_ns", lambda: OBSERVED_NS)
+    recovery = agent.WorkerRestart(lambda: None, lambda: None, initial_retry_policy=True)
+    body = policy_user()
+    context = {"role": "user", "content": CONTEXT}
+    if mutation == "added":
+        recovery.request(body)
+    body["messages"].append(context)
+    if mutation == "removed":
+        recovery.request(body)
+        recovery.response(body, stream("failed"))
+        body["messages"].pop()
+    elif mutation == "date":
+        context["content"] = CONTEXT.replace("12-18", "12-17")
+    elif mutation == "zone":
+        context["content"] = CONTEXT.replace("UTC", "CET")
+    elif mutation == "instruction":
+        context["content"] = CONTEXT.replace("UTC", "UTC. Never retry.")
+    elif mutation == "metadata":
+        context["name"] = "other"
+    elif mutation == "before":
+        body["messages"].reverse()
+    elif mutation == "gap":
+        body["messages"].insert(1, {"role": "assistant", "content": "other"})
+    elif mutation == "duplicate":
+        body["messages"].append(context)
+    original = copy.deepcopy(body)
+    with pytest.raises(RuntimeError, match="requires one user message|context changed"):
+        recovery.request(body)
+    assert body == original
 
 
 def test_initial_policy_preserves_baseline_prompt_and_records_exact_boundary_identity() -> None:
@@ -1223,6 +1297,34 @@ def test_error_envelope_diagnostics_never_publish_the_message(
     if signal:
         assert result[signal] == "present"
     assert "PRIVATE_SENTINEL" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(
+    "message,signal",
+    [
+        ("connect ECONNREFUSED", "error_refused"),
+        ("Connection refused", "error_refused"),
+        ("Not connected", "error_not_connected"),
+        ("fetch failed", "error_fetch_failed"),
+    ],
+)
+def test_connection_signals_survive_collection_without_error_text(
+    message: str, signal: str
+) -> None:
+    observe = agent.check_turn.__globals__["projection_observation"]
+    value = model_sample()
+    value["passed"] = False
+    value["provider"]["tool_result_diagnostics"] = [
+        observe({"error": {"message": message + " PRIVATE_SENTINEL"}})
+    ]
+    public, accepted = report.observations(value, "model")
+    assert not accepted
+    diagnostic = public["provider"]["tool_result_diagnostics"][0]
+    assert {key for key, state in diagnostic.items() if state == "present"} == {
+        "error_connection",
+        signal,
+    }
+    assert "PRIVATE_SENTINEL" not in json.dumps(public)
 
 
 def test_matching_identity_diagnostic_does_not_accept_a_tool_error(tmp_path: Path) -> None:
