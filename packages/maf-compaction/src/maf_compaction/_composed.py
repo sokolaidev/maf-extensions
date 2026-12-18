@@ -111,6 +111,7 @@ from ._persisted_view import (
 )
 from ._preserve import (
     PRESERVE_REASON_KEY,
+    PRESERVED_KEY,
     STANDS_IN_KEY,
     SupersedeKey,
     is_host_excluded,
@@ -1179,6 +1180,11 @@ class _RecordMergeWork:
         ) = None
         # Held by each of the worker's steps on its thread (_offload.steps_locked).
         self._worker_steps = threading.Lock()
+        # Tool groups of the record write the worker has out, and those the foreground has shed
+        # since the worker took its list. Each is replaced whole, never edited: the two sides
+        # run on different threads.
+        self._asked: frozenset[str] = frozenset()
+        self._shed: frozenset[str] = frozenset()
 
     def _in_run_context[**P, R](
         self, callback: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs
@@ -1388,6 +1394,7 @@ class _RecordMergeWork:
         )
         worker._background_records = records  # pyright: ignore[reportPrivateUsage]
         self._worker = worker
+        self._asked = self._shed = frozenset()
         self._worker_captured_guarded = captured_guarded
         self._worker_steps = threading.Lock()
         self._task = asyncio.create_task(
@@ -1400,6 +1407,7 @@ class _RecordMergeWork:
                 written,
                 search=search,
                 held=held,
+                work=self,
             ),
             context=self._run_context.copy(),
         )
@@ -1417,14 +1425,17 @@ class _RecordMergeWork:
         *,
         search: bool = True,
         held: frozenset[str] = frozenset(),
+        work: _RecordMergeWork | None = None,
     ) -> None:
         try:
             with steps_locked(steps), background_prompt_host(host, worker):
                 if prompt_host_current():
                     await worker._prepare_record_merges(  # pyright: ignore[reportPrivateUsage]
-                        messages, write_history, written, search=search, held=held
+                        messages, write_history, written, search=search, held=held, work=work
                     )
         finally:
+            if work is not None:
+                work.asking(frozenset())
             worker._log_merge_events("Compaction background worker finished")  # pyright: ignore[reportPrivateUsage]
             worker._background_records = None  # pyright: ignore[reportPrivateUsage]
             worker._record_answer_ready = None  # pyright: ignore[reportPrivateUsage]
@@ -1454,6 +1465,22 @@ class _RecordMergeWork:
         return frozenset(
             call for item in self._ready if isinstance(item, PreparedWrite) for call in item.calls
         )
+
+    def asking(self, groups: frozenset[str]) -> None:
+        """Name the tool groups of the record write the worker is waiting on, or none."""
+        self._asked = groups
+
+    def awaited_writes(self) -> frozenset[str]:
+        """Tool groups a record write is out for, or is ready for and not yet taken in."""
+        return self._asked | self._held_write_calls()
+
+    def shed(self, groups: frozenset[str]) -> None:
+        """Tell a running worker the tool groups the foreground has shed (#3358)."""
+        if self._task is not None and not self._task.done():
+            self._shed = self._shed | groups
+
+    def shed_groups(self) -> frozenset[str]:
+        return self._shed
 
     async def _apply_prepared(
         self,
@@ -1583,6 +1610,41 @@ def _release_shed_holds(messages: list[Message]) -> Generator[None]:
     finally:
         for message in held:
             set_preserved(message, preserved=True)
+
+
+@contextmanager
+def _sparing_awaited_writes(
+    messages: list[Message], awaited: frozenset[str]
+) -> Generator[list[list[Message]]]:
+    """Keep the tool groups a record write is out for from the shed; yield those groups (#3358).
+
+    The shed takes the oldest unrecorded groups, which are the ones the worker writes first, so
+    without this an answer that takes longer than a tool round finds its groups gone. Each
+    message is left exactly as it was found.
+    """
+    spared: list[list[Message]] = []
+    restore: list[tuple[Message, bool, Any]] = []
+    if awaited:
+        for key, group in unique_tool_groups(messages).items():
+            members = messages[group["start_index"] : group["end_index"] + 1]
+            if key not in awaited or any(_is_excluded(message) for message in members):
+                continue
+            spared.append(members)
+            for message in members:
+                if not is_preserved(message):
+                    properties = message.additional_properties
+                    restore.append(
+                        (message, PRESERVED_KEY in properties, properties.get(PRESERVED_KEY))
+                    )
+                    properties[PRESERVED_KEY] = True
+    try:
+        yield spared
+    finally:
+        for message, present, value in restore:
+            if present:
+                message.additional_properties[PRESERVED_KEY] = value
+            else:
+                message.additional_properties.pop(PRESERVED_KEY, None)
 
 
 #: One of the two phases, which is what walking :attr:`.strategies` hands back.
@@ -2913,6 +2975,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         *,
         search: bool = True,
         held: frozenset[str] = frozenset(),
+        work: _RecordMergeWork | None = None,
     ) -> None:
         self._completed_merge_sweep = None
         token = self._chain_deadline.set(None)
@@ -2928,7 +2991,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     over_budget=await off_loop(included_token_count, write_history) > self._budget,
                     policy=self.overflow_policy,
                 ):
-                    if await self._write_records(write_history, None, ready=written, held=held):
+                    if await self._write_records(
+                        write_history, None, ready=written, held=held, work=work
+                    ):
                         # Under the guard the snapshot was taken with, which answers report.
                         with self._merge_guard():
                             self._background_records = await off_loop(
@@ -5220,18 +5285,47 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if self._over(messages) and self.overflow_policy == "shed":
             included = [message for message in messages if not _is_excluded(message)]
             start = _ChainStart.take(messages)
-            ceiling = self._budget
-            with _release_shed_holds(messages):
+
+            def shed_rounds() -> bool:
+                ceiling, any_shed = self._budget, False
                 for _ in range(_MAX_FALLBACK_ROUNDS):
                     shed = self.tool_results.fallback.shed_to(messages, ceiling=ceiling)
-                    changed = shed or changed
+                    any_shed = shed or any_shed
                     behind = start.tokens_behind_first_edit(messages)
                     reserve = ceil(self.chain_gain_fraction * min(behind or 0, self._budget))
                     target = self._budget - reserve
                     if not shed or target >= ceiling:
                         break
                     ceiling = target
+                return any_shed
+
+            background = self._background
+            awaited = frozenset[str]() if background is None else background.awaited_writes()
+            with _release_shed_holds(messages):
+                # A record is on its way for these groups; shed them only if nothing else fits.
+                with _sparing_awaited_writes(messages, awaited) as spared:
+                    changed = shed_rounds() or changed
+                if spared and self._over(messages):
+                    changed = shed_rounds() or changed
             lost = [message for message in included if _is_excluded(message)]
+            if spared:
+                taken = sum(all(_is_excluded(message) for message in group) for group in spared)
+                if taken:
+                    self._merge_event("write_shed", groups=taken)
+                if len(spared) > taken:
+                    self._merge_event("write_spared", groups=len(spared) - taken)
+            if lost and background is not None:
+                gone = {id(message) for message in lost}
+                background.shed(
+                    frozenset(
+                        key
+                        for key, group in unique_tool_groups(messages).items()
+                        if any(
+                            id(message) in gone
+                            for message in messages[group["start_index"] : group["end_index"] + 1]
+                        )
+                    )
+                )
             self._shed_ids.update(
                 message.message_id
                 for message in lost
@@ -5736,6 +5830,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         *,
         ready: Callable[[PreparedWrite], None] | None = None,
         held: frozenset[str] = frozenset(),
+        work: _RecordMergeWork | None = None,
     ) -> bool:
         """Have the summarizer write the record the model never will, before the shed runs.
 
@@ -5746,7 +5841,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         with nothing standing in for them, on every pass over the budget.
 
         A worker prepares eligible batches on its snapshot with a fresh deadline for each
-        request. Only the foreground accepts a prepared answer into session history.
+        request. Only the foreground accepts a prepared answer into session history. The worker
+        names each batch to ``work`` while its request is out, so the foreground's shed takes
+        other groups first, and leaves out of its next batch any group the foreground has shed
+        since the snapshot: an answer about one could not be applied (#3358).
 
         **What.** The oldest tool groups that shed would take, sized for the expected answer
         within ``max_summary_input_tokens``, sent with the guidance the recall tool gives the model.
@@ -5782,10 +5880,20 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             try:
                 async with asyncio.timeout_at(deadline):
                     batch, transcript_tokens = await off_loop(
-                        self._unrecorded_batch, messages, pending
+                        self._unrecorded_batch,
+                        messages,
+                        pending if work is None else pending | work.shed_groups(),
                     )
                     if not batch:
                         break
+                    if work is not None:
+                        work.asking(
+                            frozenset(
+                                key
+                                for group in batch
+                                if (key := tool_group_key(messages, group)) is not None
+                            )
+                        )
                     transcript = await off_loop(
                         write_transcript,
                         messages,
@@ -5860,6 +5968,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 covered,
                 saved,
             )
+        if work is not None:
+            # Every answer is published or refused by now; a refused group is the shed's again.
+            work.asking(frozenset())
         return changed
 
     def _chain_expired(self) -> bool:
