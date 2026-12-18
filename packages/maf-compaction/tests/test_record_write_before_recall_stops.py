@@ -213,9 +213,9 @@ async def test_the_worker_asks_for_no_further_batch_once_the_model_writes_a_reco
     assert (len(model.requests) == 1) is answers, "the premise: several batches otherwise"
 
 
-@pytest.mark.parametrize("stopped", [True, False])
-async def test_the_worker_searches_no_merge_of_a_record_still_waiting_for_recall(
-    stopped, monkeypatch
+@pytest.mark.parametrize("recall_state", ["stopped", "unanswered", "answered"])
+async def test_the_worker_searches_no_merge_of_a_record_no_pass_will_take_in_yet(
+    recall_state, monkeypatch
 ):
     captured: list[bool] = []
     capture = BackgroundRecords.capture.__func__
@@ -227,14 +227,16 @@ async def test_the_worker_searches_no_merge_of_a_record_still_waiting_for_recall
     monkeypatch.setattr(BackgroundRecords, "capture", classmethod(spy))
     messages = _write_history()
     call, _ = _tool_group(_GROUPS)
-    model = _Summarizer(rewrite=_record_of)
+    unanswered = [True]
+    model = _Answering(lambda: unanswered.__setitem__(0, recall_state != "answered"))
     strategy = _unanswered(model, budget=_size(messages) + ROOM)
-    if stopped:
+    strategy.tool_results._recall_unanswered = lambda: unanswered[0]
+    if recall_state == "stopped":
         strategy.tool_results._recall_disabled = lambda: True
     work = await _prepared(strategy, messages, call)
     await work.close()
     assert model.requests
-    assert any(captured) is stopped
+    assert any(captured) is (recall_state == "stopped")
 
 
 async def test_a_models_record_in_the_list_drops_the_prepared_write_on_that_pass():

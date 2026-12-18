@@ -3070,12 +3070,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     over_budget=await off_loop(included_token_count, write_history) > self._budget,
                     policy=self.overflow_policy,
                 ):
-                    # A merge of records still waiting for recall would find them missing.
+                    # A merge of records a pass holds or drops would find them missing.
                     if (
                         await self._write_records(
                             write_history, None, ready=written, held=held, writes=writes
                         )
-                        and not self._writes_wait_for_recall()
+                        and self._can_write_records()
                     ):
                         # Under the guard the snapshot was taken with, which answers report.
                         with self._merge_guard():
