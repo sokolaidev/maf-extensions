@@ -162,6 +162,7 @@ Packages version independently. There is no lockstep release, and a fix in one i
 - **Publish a tag that disagrees with the manifest.** PyPI releases are immutable, so a mismatched version would be permanent and unreproducible from this history.
 - **Publish without the full gate passing on the tagged commit.** The Package and Sandbox Validation workflow ran on a branch; a tag can point anywhere.
 - **Publish a stale or mixed `dist/`.** Exactly one sdist and one wheel, both named for the package being released.
+- **Publish an sdist with GNU tar headers.** Both PR and release builds check every tar header for the [POSIX pax format](https://packaging.python.org/en/latest/specifications/source-distribution-format/). If the check fails, verify the `uv_build` range in the package’s `pyproject.toml` and rebuild.
 - **Publish a wheel missing `py.typed` or the licence.** Both are invisible to this repository's own tests and break consumers.
 - **Publish a package whose dependency is not on PyPI yet** (see *Release order*).
 - **Publish a version with no changelog entry.** An empty release reads as "nothing changed", which is never true of a release.

@@ -458,6 +458,7 @@ jobs:
           for package in packages/*/; do
             uv build --package "$(basename "$package")"
           done
+          python3 scripts/check_sdist_headers.py dist/*.tar.gz
           uv run twine check dist/*
 
       - name: The dependent core ranges overlap

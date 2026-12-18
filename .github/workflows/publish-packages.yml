@@ -334,7 +334,10 @@ jobs:
           test -f "dist/${module}-${VERSION}-py3-none-any.whl"
 
       - name: Check metadata
-        run: uv run twine check dist/*
+        run: |
+          set -euo pipefail
+          python3 scripts/check_sdist_headers.py dist/*.tar.gz
+          uv run twine check dist/*
 
       # py.typed and the licence travel in the wheel or the package is broken for consumers
       # in ways no test in this repository would notice.
