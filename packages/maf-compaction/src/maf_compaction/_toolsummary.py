@@ -176,11 +176,14 @@ _RECALL_INSTRUCTION: Final[str] = (
 #: ``pin_disabled_reason`` of a session asking by prompt because the host chose
 #: ``preserve_prompt_cache``, not because a pin failed.
 PIN_REASON_PROMPT_CACHE: Final[str] = "prompt_cache"
+PIN_REASON_UNSUPPORTED: Final[str] = "unsupported"
 #: Consecutive forced calls a host's check may reject before recall stops for the session.
 #: Below it, each rejection asks for the record again on the next call.
 MAX_REJECTED_RECORD_STREAK: Final[int] = 3
 #: Reasons that stop pinning but keep prompt-based recall running.
-_PROMPTED_REASONS: Final[frozenset[str]] = frozenset({"unsupported", PIN_REASON_PROMPT_CACHE})
+_PROMPTED_REASONS: Final[frozenset[str]] = frozenset(
+    {PIN_REASON_UNSUPPORTED, PIN_REASON_PROMPT_CACHE}
+)
 
 #: Optional guidance for pinned recall calls; not enabled unless the host selects it.
 DEFAULT_RECORD_INSTRUCTION: Final[str] = (
@@ -2463,6 +2466,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         self._recall_due: Callable[[list[Message], int | None], bool] | None = None
         self._value_capture_due: Callable[[list[Message], int | None], bool] | None = None
         self._recall_disabled: Callable[[], bool] = lambda: False
+        self._recall_unanswered: Callable[[], bool] = lambda: False
         self._observe_record_values: Callable[[str, bool], None] | None = None
         # Group ids whose asking has ended -- uncovered still, after a record that covered none
         # of them or after an ask that produced no record -- and which are preserved for good
@@ -2764,6 +2768,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         )
         self._recall_due = self._value_capture_due if middleware.reforce is not None else None
         self._recall_disabled = lambda: middleware.recall_disabled
+        self._recall_unanswered = lambda: middleware.recall_unanswered
         self._observe_record_values = middleware._observe_record_values  # pyright: ignore[reportPrivateUsage]
         middleware.reforce_feedback = (
             self.recall_feedback if middleware.reforce is not None else None
@@ -3282,6 +3287,11 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
     def recall_stopped(self) -> bool:
         """Whether the bound middleware has stopped asking the model for records this session."""
         return self._recall_disabled()
+
+    @property
+    def recall_unanswered(self) -> bool:
+        """Whether the bound middleware can only ask in the prompt and no record has come yet."""
+        return self._recall_unanswered()
 
     def unrecorded_groups(
         self, messages: list[Message], *, refetchable: bool = False
@@ -4549,6 +4559,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         self._records_volunteered = 0
         self._records_truncated = 0
         self._last_record = ""
+        self._model_record_seen = False
         self._awaiting_record = False
         self._pin_disabled = False
         self._ignored_streak = 0
@@ -4572,6 +4583,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             "reforce_next": self._reforce_next,
             "awaiting_record": self._awaiting_record,
             "last_record": self._last_record,
+            "model_record_seen": self._model_record_seen,
             "pin_disabled": self._pin_disabled,
             "ignored_streak": self._ignored_streak,
             "value_free_streak": self._value_free_streak,
@@ -4590,6 +4602,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         self._reforce_next = data["reforce_next"]
         self._awaiting_record = data["awaiting_record"]
         self._last_record = data["last_record"]
+        self._model_record_seen = data.get("model_record_seen", bool(self._last_record))
         self._pin_disabled = data.get("pin_disabled", False)
         self._ignored_streak = data.get("ignored_streak", 0)
         self._value_free_streak = data.get("value_free_streak", 0)
@@ -4777,6 +4790,21 @@ class ToolResultRecallMiddleware(ChatMiddleware):
     def recall_disabled(self) -> bool:
         """Whether both pinned and prompt-based recall have stopped for this session."""
         return self._pin_disabled and self._pin_disabled_reason not in _PROMPTED_REASONS
+
+    @property
+    def recall_unanswered(self) -> bool:
+        """Whether the provider cannot pin the recall call and the model has written no record.
+
+        Prompt-based recall still runs then, and two ignored asks stop it. Until the model
+        writes one record, nothing shows that it will; a record the package wrote in place of
+        results shows nothing either. False where the host chose the prompted
+        ask (``prompt_cache``): that is a setting, not a provider that cannot be made to call.
+        """
+        return (
+            self._pin_disabled
+            and self._pin_disabled_reason == PIN_REASON_UNSUPPORTED
+            and not self._model_record_seen
+        )
 
     @property
     def pin_disabled_reason(self) -> str | None:
@@ -4985,7 +5013,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             if self.preserve_prompt_cache:
                 self._disable_pin(PIN_REASON_PROMPT_CACHE)
             elif not self.supports_tool_choice:
-                self._disable_pin("unsupported")
+                self._disable_pin(PIN_REASON_UNSUPPORTED)
         original_options = context.options
         available = original_options or {}
         choice = available.get("tool_choice")
@@ -5326,7 +5354,7 @@ class ToolResultRecallMiddleware(ChatMiddleware):
             except ChatClientException as exc:
                 if not forced_this_call or self._pin_disabled or not _mentions_tool_choice(exc):
                     raise
-                self._disable_pin("unsupported")
+                self._disable_pin(PIN_REASON_UNSUPPORTED)
                 restore_request()
                 asking = True
                 context.options = self._forced_options(available)
@@ -5444,6 +5472,10 @@ class ToolResultRecallMiddleware(ChatMiddleware):
         newest = _newest_record_identity(messages) if record_index is not None else ""
         if newest and newest != self._last_record:
             self._last_record = newest
+            if record_index is not None:
+                record = messages[record_index]
+                if not _is_written_record(record) or stands_in([record]):
+                    self._model_record_seen = True
             # Attributed to the ask, not to the call the record became visible on: a forced
             # call cannot see its own record, so the record surfaces one call later and
             # crediting that call would report every forced record as volunteered. A record

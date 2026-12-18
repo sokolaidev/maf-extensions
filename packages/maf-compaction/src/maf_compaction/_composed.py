@@ -1365,7 +1365,7 @@ class _RecordMergeWork:
 
         def snapshot() -> tuple[BackgroundRecords, list[Message] | None, bool]:
             merges = search and (has_records(history) or has_records(response))
-            writes = strategy._can_write_records()  # pyright: ignore[reportPrivateUsage]
+            writes = strategy._can_prepare_records()  # pyright: ignore[reportPrivateUsage]
             records = BackgroundRecords([], {}, 0, {})
             if not merges and not writes:
                 return records, None, _reasoning_prefix_guard_on()
@@ -1540,11 +1540,24 @@ class _RecordMergeWork:
         messages: list[Message],
         hold: bool,
         reason: str | None,
+        over: bool,
+        waiting: set[int],
     ) -> tuple[bool, bool]:
-        """Apply what is ready unless held; also say whether a merge answer was among it."""
+        """Apply what is ready unless held; also say whether a merge answer was among it.
+
+        A write prepared ahead of recall stopping stays for a later pass while the prompt is
+        within the budget: the model may yet write its own record of those groups (#3358).
+        """
         if hold:
             return False, False
         prepared, self._ready = self._ready, []
+        if not over and strategy._writes_wait_for_recall():  # pyright: ignore[reportPrivateUsage]
+            self._ready = [item for item in prepared if isinstance(item, PreparedWrite)]
+            prepared = [item for item in prepared if not isinstance(item, PreparedWrite)]
+            for item in self._ready:
+                if id(item) not in waiting:
+                    waiting.add(id(item))
+                    strategy._merge_event("write_deferred", reason="recall_unanswered")  # pyright: ignore[reportPrivateUsage]
         if reason is not None:
             for item in prepared:
                 if isinstance(item, PreparedWrite):
@@ -1554,9 +1567,17 @@ class _RecordMergeWork:
         return changed, merged
 
     async def apply_ready(
-        self, messages: list[Message], *, hold: bool = False, reason: str | None = None
+        self,
+        messages: list[Message],
+        *,
+        hold: bool = False,
+        reason: str | None = None,
+        over: bool = False,
     ) -> bool:
         """Take in ready answers; ``hold`` keeps them, and a finished sweep, for a later pass.
+
+        ``over`` says the prompt is over its budget, which takes in a write prepared ahead of
+        recall stopping.
 
         With ``reason``, each write taken in is counted ``write_applied[reason]`` and a pass
         that takes in a merge answer or sweep ``ready_applied[reason]``, as they are drained:
@@ -1575,7 +1596,10 @@ class _RecordMergeWork:
                 "pass handed over.",
                 monotonic() - waited,
             )
-        changed, merged = await self._apply_prepared(strategy, messages, hold, reason)
+        waiting: set[int] = set()
+        changed, merged = await self._apply_prepared(
+            strategy, messages, hold, reason, over, waiting
+        )
         # A worker step still writing what the search found is not read half way: the next
         # pass reads it instead. A finished worker holds no step, so its search is always read.
         if self._worker is not None and self._worker_steps.acquire(blocking=False):
@@ -1590,7 +1614,9 @@ class _RecordMergeWork:
             if worker is not None:
                 # The worker can publish its last answers while the foreground applies the first.
                 if self._ready:
-                    late, late_merged = await self._apply_prepared(strategy, messages, hold, reason)
+                    late, late_merged = await self._apply_prepared(
+                        strategy, messages, hold, reason, over, waiting
+                    )
                     changed = late or changed
                     merged = merged or late_merged
                 if self._stored or (
@@ -5668,7 +5694,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if background is None:
             return False
         if self.merge_cache_seconds is None:
-            return await background.apply_ready(messages)
+            return await background.apply_ready(messages, over=over)
         warm = (
             self.last_call_at is not None and time() - self.last_call_at < self.merge_cache_seconds
         )
@@ -5682,7 +5708,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 self._merge_event("write_deferred", reason="warm_cache")
             return changed
         reason = "over_budget" if warm else "no_call" if self.last_call_at is None else "cold_cache"
-        return await background.apply_ready(messages, reason=reason)
+        return await background.apply_ready(messages, reason=reason, over=over)
 
     def _replay_written_records(self, messages: list[Message]) -> bool:
         """Put back each summarizer-written record a list lacks, behind the group it follows.
@@ -5900,8 +5926,25 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             and self.tool_results.recall_stopped
         )
 
+    def _can_prepare_records(self) -> bool:
+        """Whether a worker may write records: also ahead of recall stopping (#3358).
+
+        Where the provider cannot pin the recall call and the model has answered no ask yet,
+        two ignored asks are all that stand before the shed, and the first shed then comes
+        before a record could be ready. The worker writes from the record trigger on; a pass
+        takes its answers in once recall has stopped or the prompt is over the budget.
+        """
+        return (
+            self._summarizer_records
+            and self.overflow_policy == "shed"
+            and (self.tool_results.recall_stopped or self.tool_results.recall_unanswered)
+        )
+
+    def _writes_wait_for_recall(self) -> bool:
+        return not self._can_write_records() and self._can_prepare_records()
+
     def _apply_prepared_write(self, messages: list[Message], item: PreparedWrite) -> bool:
-        if not self._can_write_records():
+        if not self._can_prepare_records():
             self._discard_prepared_write(item, "writes_stopped", len(item.calls))
             return False
         eligible = self.tool_results.unrecorded_groups(messages)
@@ -5931,6 +5974,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         chain has none to merge, and the shed that closes the pass removes whole tool groups
         with nothing standing in for them, on every pass over the budget.
 
+        A worker also prepares while that provider's prompted ask has had no answer yet
+        (:meth:`_can_prepare_records`), so a record is ready when the first shed is due.
+
         A worker prepares eligible batches on its snapshot with a fresh deadline for each
         request. Only the foreground accepts a prepared answer into session history. The worker
         names each batch to ``writes`` before its request goes out, so the foreground's shed
@@ -5953,7 +5999,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         Returns:
             True if a record was written.
         """
-        if not self._can_write_records():
+        if not (self._can_write_records() if ready is None else self._can_prepare_records()):
             return False
         seconds = self.record_write_seconds
         chain_deadline = self._chain_deadline.get()
@@ -6054,9 +6100,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if ready is not None and prepared is not None:
                 ready(prepared)
             logger.info(
-                "Compaction %s a record with its summarizer, recall having stopped: "
+                "Compaction %s a record with its summarizer, recall %s: "
                 "groups=%d covered=%d saved_tokens=%d.",
                 "prepared" if ready is not None else "wrote",
+                "having stopped" if self.tool_results.recall_stopped else "unanswered so far",
                 len(batch),
                 covered,
                 saved,
