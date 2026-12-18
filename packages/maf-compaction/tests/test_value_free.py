@@ -10,7 +10,13 @@ from dataclasses import asdict
 import pytest
 from test_record_budget import _record_pair, _sent_text, _size, _tool_group
 from test_summarizer_records import _history, _stopped, _Summarizer, _written
-from value_free_qualification import cases, compare, regeneration_controls, retry_views
+from value_free_qualification import (
+    cases,
+    compare,
+    regeneration_controls,
+    retry_views,
+    writer_views,
+)
 
 from maf_compaction import (
     RecordRoleIdentity,
@@ -316,3 +322,22 @@ async def test_matched_controls_exercise_both_local_rules():
     assert sum(view["retry"] for view in views) == 1
     assert views[0]["projected_history"] == rows[0]["projected_history"]
     assert ACCOUNT in views[1]["projected_history"]
+
+
+async def test_writer_guidance_keeps_repeated_evidence_and_separate_calls():
+    writer = _Summarizer(rewrite=lambda _: "[call 1] lookup_0: result.\n[call 2] lookup_0: result.")
+    views = [view async for view in writer_views(writer)]
+    assert len(views) == len(writer.requests) == 19
+    assert all(size <= budget for _, _, size, budget in views)
+    prompt, first = writer.requests[0]
+    assert "Never count copies of text" in prompt
+    assert "list their explicit IDs together" in prompt
+    assert "preserve every caveat and correction" in prompt
+    assert "reporting tool itself failed or succeeded" in prompt
+    assert first.count("The east trail is closed.") == 20
+    assert "7 dispatch attempts, 2 of which succeeded" in writer.requests[12][1]
+    assert "Correction: dispatch succeeded" in writer.requests[13][1]
+    ledger = writer.requests[-1][1]
+    assert "[result of call 1]" in ledger and "[result of call 2]" in ledger
+    assert ledger.count("Dispatch failed because the queue was full.") == 6
+    assert ledger.count("Event 4: Dispatch succeeded") == 2

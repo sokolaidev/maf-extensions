@@ -1,9 +1,15 @@
-"""Matched initial-record and merge/rewrite comparisons with a host's synthetic-only transport."""
+"""Matched record comparisons with a host-owned transport and separate writer controls."""
 
 from __future__ import annotations
 
 import asyncio
+import functools
+import inspect
 import os
+import shutil
+import sqlite3
+import zipfile
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from functools import partial
 
@@ -13,7 +19,10 @@ from test_record_budget import _sent_text, _size
 from test_summarizer_records import _history, _stopped, _Summarizer, _written
 
 from maf_compaction import (
+    CompactionBudgetExceeded,
     RecordRoleIdentity,
+    RecordRolePolicy,
+    RecordRoleRubric,
     ValueFreeInput,
     make_systemone_value_free_judge,
 )
@@ -26,6 +35,7 @@ MODELS = {
     ),
 }
 BUDGET = 300
+_REFERENCE_OBJECTS = (shutil.copytree, shutil.move, functools.lru_cache, zipfile.ZipFile)
 
 
 @dataclass(frozen=True)
@@ -165,6 +175,59 @@ async def regeneration_controls(writer):
     return controls
 
 
+def writer_inputs():
+    """Keep factual checks outside the writer transcript."""
+    for source in dict.fromkeys(case.result for case in cases() if case.expected != "nothing"):
+        yield "lookup", (source,)
+    repeated = "Dispatch failed because the queue was full.\n" * 18
+    yield "audit", (repeated + "The audit confirms 7 dispatch attempts, 2 of which succeeded.",)
+    correction = (
+        "Correction: dispatch succeeded after the queue drained. The earlier failure is historical."
+    )
+    yield "correction", (repeated + correction,)
+    for obj in _REFERENCE_OBJECTS:
+        doc = inspect.getdoc(obj)
+        if not doc:
+            raise ValueError("the writer controls require Python docstrings")
+        yield obj.__name__, (doc,)
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE ledger (event INTEGER PRIMARY KEY, message TEXT)")
+        db.executemany(
+            "INSERT INTO ledger (message) VALUES (?)",
+            [("Dispatch failed because the queue was full.",)] * 3
+            + [("Dispatch succeeded after the queue drained.",)],
+        )
+        rows = db.execute("SELECT event, message FROM ledger ORDER BY event").fetchall()
+    ledger = "\n".join(f"Event {key}: {message}" for key, message in rows)
+    yield "ledger", (ledger, ledger)
+
+
+async def writer_views(writer):
+    """Yield the projected records, an empty tuple for shedding or None for a refused send."""
+    for label, results in writer_inputs():
+        history = _history(len(results))
+        for i, result in enumerate(results):
+            history[2 + 2 * i].contents[0].name = "lookup_0"
+            history[3 + 2 * i].contents[0].result = result
+        if len(results) > 1:
+            history[2].contents.extend(history.pop(4).contents)
+        budget = (
+            max(BUDGET, _size(history) * 9 // 10)
+            if label in {obj.__name__ for obj in _REFERENCE_OBJECTS}
+            else BUDGET
+        )
+        if _size(history) <= budget:
+            raise ValueError(f"{label} does not trigger a write")
+        strategy = _stopped(writer, budget=budget)
+        strategy.user_turns.max_summary_input_tokens = 12_000
+        try:
+            await strategy(history)
+        except CompactionBudgetExceeded:
+            yield label, None, _size(history), budget
+        else:
+            yield label, tuple(m.text for m in _written(history)), _size(history), budget
+
+
 def retry_views(rows, controls):
     """Select a separately measured writer projection only on a decisive disagreement."""
     for case, row in zip(cases(), rows, strict=True):
@@ -184,7 +247,7 @@ def retry_views(rows, controls):
         }
 
 
-async def evaluate(name, send):
+async def evaluate(name, send, *, policy=None):
     model, response_model = MODELS[name]
     identity = RecordRoleIdentity(response_model, "value-free-v1")
     judge = make_systemone_value_free_judge(model, send)
@@ -193,11 +256,11 @@ async def evaluate(name, send):
         raise ValueError("preflight failed the identity or probability check")
     rows = [await compare(case, judge, identity) for case in cases()]
     factory = partial(make_openrouter_role_judge, response_model=response_model)
-    roles = await qualify(send, model, factory=factory)
+    roles = await qualify(send, model, factory=factory, policy=policy)
     return {"model": response_model, "initial": rows, "roles": roles}
 
 
-async def live(name):
+async def live(name, *, policy=None):
     import httpx
 
     headers = {"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"}
@@ -208,7 +271,7 @@ async def live(name):
             response.raise_for_status()
             return response.json()
 
-        return await evaluate(name, send)
+        return await evaluate(name, send, policy=policy)
 
 
 if __name__ == "__main__":
@@ -217,7 +280,11 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", choices=MODELS, required=True)
-    data = asyncio.run(live(parser.parse_args().model))
+    parser.add_argument("--role-rubric", choices=("v1", "v2"), default="v1")
+    args = parser.parse_args()
+    policy = RecordRolePolicy(rubric=RecordRoleRubric.v2()) if args.role_rubric == "v2" else None
+    data = asyncio.run(live(args.model, policy=policy))
+    print("Record role rubric", data["roles"]["role_rubric"])
     print(
         "Initial records", Counter((row["expected"], row["agreement"]) for row in data["initial"])
     )
