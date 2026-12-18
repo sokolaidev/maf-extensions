@@ -2,17 +2,22 @@
 
 import ast
 import hashlib
+import http.client
 import io
 import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
+import urllib.error
 import uuid
 import zipfile
+from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, call
 
 import pytest
 
@@ -261,6 +266,67 @@ def test_live_build_with_custom_provider_manifest(tmp_path, engine):
         assert inspected.returncode == 0, inspected.stdout + inspected.stderr
     finally:
         subprocess.run(["docker", "image", "rm", tag], capture_output=True, timeout=30)
+
+
+@pytest.fixture
+def transfer(monkeypatch):
+    fetch, sleep = Mock(), Mock()
+    monkeypatch.setattr(install.urllib.request, "urlopen", fetch)
+    monkeypatch.setattr(install, "sleep", sleep)
+    return fetch, sleep
+
+
+def test_download_retries_refusal_and_incomplete_read_from_scratch(transfer):
+    fetch, sleep = transfer
+    url = "https://example.com/provider.zip"
+    partial = MagicMock()
+    partial.__enter__.return_value.read.side_effect = http.client.IncompleteRead(b"part")
+    fetch.side_effect = [
+        urllib.error.URLError(ConnectionRefusedError()),
+        partial,
+        io.BytesIO(b"archive"),
+    ]
+
+    assert install.download(url, hashlib.sha256(b"archive").hexdigest()) == b"archive"
+    assert fetch.call_args_list == [call(url, timeout=120)] * 3
+    assert sleep.call_args_list == [call(2), call(4)]
+    partial.__exit__.assert_called_once()
+
+
+def test_download_raises_last_error_after_three_attempts(transfer):
+    fetch, sleep = transfer
+    url = "https://example.com/provider.zip"
+    last = TimeoutError("timed out")
+    fetch.side_effect = [
+        urllib.error.HTTPError(url, 429, "busy", Message(), None),
+        urllib.error.HTTPError(url, 503, "unavailable", Message(), None),
+        last,
+    ]
+
+    with pytest.raises(TimeoutError) as raised:
+        install.download(url, "0" * 64)
+    assert raised.value is last
+    assert fetch.call_count == 3
+    assert sleep.call_args_list == [call(2), call(4)]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        urllib.error.HTTPError("https://example.com", 404, "missing", Message(), None),
+        urllib.error.URLError(ssl.SSLCertVerificationError()),
+        io.BytesIO(b"wrong archive"),
+    ],
+)
+def test_download_never_retries_permanent_failures(transfer, failure):
+    fetch, sleep = transfer
+    fetch.side_effect = [failure]
+
+    expected = type(failure) if isinstance(failure, Exception) else ValueError
+    with pytest.raises(expected):
+        install.download("https://example.com/provider.zip", "0" * 64)
+    fetch.assert_called_once()
+    sleep.assert_not_called()
 
 
 @pytest.mark.parametrize("engine", ["terraform", "opentofu"])
