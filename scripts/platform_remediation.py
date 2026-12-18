@@ -10,8 +10,9 @@ import tempfile
 from collections import Counter
 from collections.abc import Callable
 from functools import cache, partial
+from itertools import groupby
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import playwright_remediation as bundled
 import replacement_image_request as replacement
@@ -252,23 +253,58 @@ def applies(row: dict[str, Any], profile: str) -> bool:
     )
 
 
-def vendor_requests(expected: dict[str, Any], profile: str) -> list[tuple[str, str, str]]:
+class VendorRequest(NamedTuple):
+    """A literal APK pin or the minimum compatible fix for an unpinned package."""
+
+    base: str
+    component: str
+    target: str
+    exact: bool
+
+    def constraint(self) -> str:
+        if self.exact:
+            return f"{self.component}={self.target}"
+        major, minor, *_ = version(self.target, "apk")
+        return f"{self.component}~{major}.{minor}"
+
+    def installed(self, stdout: str, stderr: str) -> str:
+        """Validate one exact install receipt against the pin or advisory minimum."""
+        prefix = f"verified:{self.component}="
+        matches = [line[len(prefix) :] for line in stdout.splitlines() if line.startswith(prefix)]
+        if len(matches) == 1 and APK_VERSION.fullmatch(matches[0]):
+            actual, minimum = version(matches[0], "apk"), version(self.target, "apk")
+            if matches[0] == self.target or (
+                not self.exact and actual[:2] == minimum[:2] and actual >= minimum
+            ):
+                return matches[0]
+        raise ValueError(
+            f"Vendor package probe did not install the requested version {self.component}={self.target} "
+            f"from {self.base}; stdout={stdout[-4000:]!r}; stderr={stderr[-4000:]!r}"
+        )
+
+
+def vendor_requests(expected: dict[str, Any], profile: str) -> list[VendorRequest]:
     """One highest compatible package version must satisfy every targeted finding."""
-    selected: dict[tuple[str, str], str] = {}
+    selected: dict[tuple[str, str], VendorRequest] = {}
     for row in expected["findings"]:
         if not applies(row, profile) or row["type"] != "apk" or row["status"] not in ACTIONABLE:
             continue
         key = row["base"], row["component"]
-        target = row["target"]
-        if key not in selected or version(target, "apk") > version(selected[key], "apk"):
-            selected[key] = target
-    return [(base, name, selected[base, name]) for base, name in sorted(selected)]
+        exact = row["status"] != "rebuild-required" and "apkFloor" not in row
+        request = VendorRequest(*key, row["target"], exact)
+        if key not in selected or version(request.target, "apk") > version(
+            selected[key].target, "apk"
+        ):
+            selected[key] = request
+    return sorted(selected.values())
 
 
 def vendor_checks(expected: dict[str, Any], profile: str) -> list[dict[str, str]]:
     """Require signed repository packages on the recipe's pinned vendor image."""
     reports = []
-    for base, name, target in vendor_requests(expected, profile):
+    # Split packages can require the same revision of their siblings.
+    for base, group in groupby(vendor_requests(expected, profile), key=lambda r: r.base):
+        requests = list(group)
         result = subprocess.run(
             [
                 "docker",
@@ -282,31 +318,30 @@ def vendor_checks(expected: dict[str, Any], profile: str) -> list[dict[str, str]
                 "sh",
                 "-ec",
                 (
-                    'apk add --no-cache "$1=$2"; apk info -e "$1=$2" >/dev/null; '
-                    'printf "verified:%s=%s\\n" "$1" "$2"'
+                    'apk add --no-cache --upgrade "$@"; '
+                    "for spec do name=${spec%%[~=]*}; "
+                    'pkg=$(apk info -v -e "$name"); installed=${pkg#"$name-"}; '
+                    'apk info -e "$name=$installed" >/dev/null; '
+                    'printf "verified:%s=%s\\n" "$name" "$installed"; done'
                 ),
                 "vendor-package",
-                name,
-                target,
+                *(request.constraint() for request in requests),
             ],
             capture_output=True,
             text=True,
             check=True,
             timeout=600,
         )
-        if f"verified:{name}={target}" not in result.stdout.splitlines():
-            raise ValueError(
-                f"Vendor package probe did not install the requested version {name}={target} "
-                f"from {base}; stdout={result.stdout[-4000:]!r}; stderr={result.stderr[-4000:]!r}"
-            )
-        reports.append(
+        reports.extend(
             {
                 "base": base,
-                "component": name,
-                "version": target,
+                "component": request.component,
+                "target": request.target,
+                "version": request.installed(result.stdout, result.stderr),
                 "stdout": result.stdout,
                 "stderr": result.stderr,
             }
+            for request in requests
         )
     return reports
 
@@ -655,16 +690,16 @@ def qualify(
                 baseline_updates += len(remaining(report, updates))
             else:
                 vendor = read(directory / "vendor.json")
-                required = set(vendor_requests(expected, profile))
-                observed = {(row["base"], row["component"], row["version"]) for row in vendor}
-                if observed != required or len(vendor) != len(required):
+                required = vendor_requests(expected, profile)
+                observed = {(row["base"], row["component"]): row for row in vendor}
+                if len(vendor) != len(required) or len(observed) != len(required):
                     raise ValueError("Vendor availability evidence is incomplete")
-                for row in vendor:
-                    if (
-                        f"verified:{row['component']}={row['version']}"
-                        not in row["stdout"].splitlines()
-                    ):
-                        raise ValueError("Vendor evidence did not install the requested package")
+                for package in required:
+                    proof = observed.get((package.base, package.component))
+                    if not proof or proof.get("target") != package.target:
+                        raise ValueError("Vendor availability evidence is incomplete")
+                    if proof["version"] != package.installed(proof["stdout"], proof["stderr"]):
+                        raise ValueError("Vendor package version differs from its receipt")
                 outstanding, resolved = vendor_resolutions(found, rows, sbom)
                 if outstanding:
                     unresolved.extend(outstanding)

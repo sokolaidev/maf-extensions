@@ -78,7 +78,7 @@ def test_unpinned_checkout_survives_pinned_replay_source(tmp_path, monkeypatch, 
     expected = planner.plan(root, [retained(tmp_path, [apk()], profile="graphviz")])
     assert expected["findings"][0]["status"] == "rebuild-required"
     assert remediation.vendor_requests(expected, "graphviz") == [
-        (expected["findings"][0]["base"], "glibc", "2.43-r2")
+        (expected["findings"][0]["base"], "glibc", "2.43-r2", False)
     ]
     assert recipe.read_bytes() == pinned
 
@@ -160,7 +160,7 @@ def test_hyperlight_openssl_findings_are_planned_without_inventing_a_fix(checkou
     assert planner.proposal(checkout, expected) == {}
     if fixed:
         assert remediation.vendor_requests(expected, "hyperlight-aks-probe") == [
-            (planner.runtime_base(checkout, "hyperlight-aks-probe"), "openssl-4.0", fixed)
+            (planner.runtime_base(checkout, "hyperlight-aks-probe"), "openssl-4.0", fixed, False)
         ]
 
 
@@ -346,7 +346,7 @@ def test_sufficient_apk_pin_qualifies_the_current_recipe_version(checkout, tmp_p
     assert not planner.proposal(checkout, expected)
 
     def run(command, **kwargs):
-        assert command[-2:] == ["clamav-scanner", "1.4.6-r2"]
+        assert command[-1] == "clamav-scanner=1.4.6-r2"
         return subprocess.CompletedProcess(command, 0, "verified:clamav-scanner=1.4.6-r2\n", "")
 
     monkeypatch.setattr(remediation.subprocess, "run", run)
@@ -705,9 +705,13 @@ def test_scan_worker_artifacts_require_complete_qualification(
                 calls.append(command)
                 if command[:2] == ["docker", "run"]:
                     assert variant == "candidate"
-                    return subprocess.CompletedProcess(
-                        command, 0, f"verified:{command[-2]}={command[-1]}\n", ""
-                    )
+                    if kind == "apk-pin":
+                        assert command[-1] == "clamav-scanner=1.4.6-r1"
+                        package = command[-1]
+                    else:
+                        assert command[-1] == "glibc~2.43"
+                        package = "glibc=2.43-r3"
+                    return subprocess.CompletedProcess(command, 0, f"verified:{package}\n", "")
                 if command[:2] == ["docker", "create"]:
                     assert profile == "graphviz"
                     assert command[command.index("--entrypoint") + 2] == image
@@ -920,6 +924,19 @@ def test_scan_worker_artifacts_require_complete_qualification(
             remediation.qualify(checkout, work, results)
         return
     report = remediation.qualify(checkout, work, results)
+    if kind == "apk-rebuild":
+        path = results / "candidate-graphviz/vendor.json"
+        (proof,) = read(path)
+        assert (proof["target"], proof["version"]) == ("2.43-r2", "2.43-r3")
+        for change in (
+            {"target": "2.43-r1"},
+            {"version": "2.43-r4"},
+            {"version": "2.43-r1", "stdout": "verified:glibc=2.43-r1"},
+        ):
+            write(path, [proof | change])
+            with pytest.raises(ValueError, match="Vendor"):
+                remediation.qualify(checkout, work, results)
+        write(path, [proof])
     assert report["status"] == (
         "release-needed" if kind in {"apk-rebuild", "apk-vendor", "hyperlight"} else "ready"
     )
@@ -1468,10 +1485,52 @@ def test_vendor_probe_uses_signed_install_and_exact_pinned_base(checkout, tmp_pa
     reports = remediation.vendor_checks(expected, "graphviz")
     assert reports[0]["version"] == "2.43-r2"
     assert "@sha256:" in reports[0]["base"]
-    assert calls[0][0][-2:] == ["glibc", "2.43-r2"]
+    assert calls[0][0][-1] == "glibc~2.43"
     assert "--allow-untrusted" not in " ".join(calls[0][0])
-    assert 'apk info -e "$1=$2"' in " ".join(calls[0][0])
+    assert 'apk info -e "$name=$installed"' in " ".join(calls[0][0])
     assert calls[0][1]["check"] is True
+
+
+def test_coupled_alpine_packages_resolve_together_above_advisory_minima(
+    checkout, tmp_path, monkeypatch
+):
+    names = ["busybox", "busybox-binsh", "ssl_client"]
+    matches = []
+    for name in names:
+        for revision in (33, 34):
+            match = apk(name, "1.37.0-r32", f"1.37.0-r{revision}", "alpine")
+            match["artifact"]["id"] = name
+            match["vulnerability"]["id"] = f"CVE-{revision}"
+            matches.append(match)
+    expected = planner.plan(checkout, [retained(tmp_path, matches, profile="antivirus")])
+
+    def run(command, **kwargs):
+        assert command[command.index("vendor-package") + 1 :] == [f"{n}~1.37" for n in names]
+        assert 'apk add --no-cache --upgrade "$@"' in command[command.index("-ec") + 1]
+        stdout = "".join(f"verified:{n}=1.37.0-r35\n" for n in names)
+        return subprocess.CompletedProcess(command, 0, stdout, "")
+
+    monkeypatch.setattr(remediation.subprocess, "run", run)
+    reports = remediation.vendor_checks(expected, "antivirus")
+    assert [(r["component"], r["target"], r["version"]) for r in reports] == [
+        (name, "1.37.0-r34", "1.37.0-r35") for name in names
+    ]
+
+
+@pytest.mark.parametrize(
+    "exact,installed",
+    [
+        (False, "1.37.0-r33"),
+        (False, "1.38.0-r35"),
+        (False, "1.37.0_rc1-r35"),
+        (False, "1.37.0-r35\nverified:busybox=1.37.0-r34"),
+        (True, "1.37.0-r35"),
+    ],
+)
+def test_vendor_receipt_must_respect_the_recipe_constraint(exact, installed):
+    request = remediation.VendorRequest("base", "busybox", "1.37.0-r34", exact)
+    with pytest.raises(ValueError, match="requested version"):
+        request.installed(f"verified:busybox={installed}", "")
 
 
 def test_vendor_probe_failure_does_not_become_no_fix_or_clean(checkout, tmp_path, monkeypatch):
@@ -1492,7 +1551,7 @@ def test_multiple_findings_request_only_the_highest_required_vendor_fix(checkout
     for profile in expected["affectedProfiles"]:
         requests = remediation.vendor_requests(expected, profile)
         assert len(requests) == 1
-        assert requests[0][1:] == ("glibc", "2.43-r2")
+        assert requests[0][1:] == ("glibc", "2.43-r2", False)
 
 
 def test_human_readable_apk_output_cannot_replace_exact_version_proof(

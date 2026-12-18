@@ -268,14 +268,14 @@ def apk_rehearsal(root, tmp_path, monkeypatch, case):
                 directory / "vendor.json",
                 [
                     {
-                        "base": base,
-                        "component": component,
-                        "version": version,
-                        "stdout": f"verified:{component}={version}",
+                        "base": request.base,
+                        "component": request.component,
+                        "target": request.target,
+                        "version": request.target,
+                        "stdout": f"verified:{request.component}={request.target}",
+                        "stderr": "",
                     }
-                    for base, component, version in rehearsal.platform.vendor_requests(
-                        expected, "graphviz"
-                    )
+                    for request in rehearsal.platform.vendor_requests(expected, "graphviz")
                 ],
             )
     return root, work, results
