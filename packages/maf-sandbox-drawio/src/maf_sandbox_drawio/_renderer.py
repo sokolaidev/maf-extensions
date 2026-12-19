@@ -26,6 +26,8 @@ _MAX_CELLS = 1000
 _MAX_PAGES = 8
 _PIXELS_PER_INCH = 96
 _MARGIN = 40
+_NEEDS_DOT = "Provision native Graphviz in the sandbox before diagram calls"
+_NEEDS_PNG = "Provision Graphviz PNG libraries/plugins in the sandbox"
 _DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 _GEOMETRY_ATTRIBUTES = {
     "mxGeometry": {"as", "x", "y", "width", "height", "relative"},
@@ -259,7 +261,7 @@ def _probe_graphviz(deadline: float) -> None:
         source.seek(0)
         stdout, stderr = _capture_graphviz(source.fileno(), deadline, ["dot", "-V"])
         if b"graphviz" not in (stdout + stderr).lower():
-            raise ConversionError("Provision native Graphviz in the sandbox before diagram calls")
+            raise ConversionError(_NEEDS_DOT)
         source.seek(0)
         png, diagnostic = _capture_graphviz(source.fileno(), deadline, ["dot", "-Tpng"])
         if (
@@ -267,7 +269,7 @@ def _probe_graphviz(deadline: float) -> None:
             or not png.startswith(b"\x89PNG\r\n\x1a\n")
             or not png.endswith(b"IEND\xaeB`\x82")
         ):
-            raise ConversionError("Provision Graphviz PNG libraries/plugins in the sandbox")
+            raise ConversionError(_NEEDS_PNG)
 
 
 def _capture_graphviz(
@@ -310,6 +312,10 @@ def _capture_graphviz(
         if overflow.is_set() or any(thread.is_alive() for thread in threads):
             raise ConversionError("Graphviz exceeded its output limit")
         if process.returncode != 0:
+            if command[-1] == "-V":
+                raise ConversionError(_NEEDS_DOT)
+            if command[-1] == "-Tpng":
+                raise ConversionError(_NEEDS_PNG)
             raise ConversionError("Graphviz could not lay out this graph")
         return bytes(buffers[0]), bytes(buffers[1])
 

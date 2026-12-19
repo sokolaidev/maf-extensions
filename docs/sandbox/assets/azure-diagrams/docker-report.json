@@ -1,6 +1,6 @@
 {
   "source": "checkout",
-  "imageId": "sha256:5d1eeccda5c396803a51c382e85e567dc2626659ab101a975748e6faef13f2ed",
+  "imageId": "sha256:f4f74a0c8e083ece72ec3b0a1d7a2b7cc6add04452258a334ce54adcf2e52156",
   "docker": "29.10.1",
   "packages": {
     "maf-sandbox": "0.56.0",
@@ -67,51 +67,51 @@
     {
       "case": "web",
       "verdict": "created",
-      "seconds": 13.187355399975786,
+      "seconds": 18.962980099982815,
       "png": {
-        "sha256": "7e46ed1ad077804362e6758e0df534a9ff8fc83ff832433c3ea4e6319a6f23d1",
-        "bytes": 69450,
-        "width": 1371,
+        "sha256": "902482aede9fc7ae5ded9202c3367bb6e708f20ee4d8125d4fb5c3b1f43c2880",
+        "bytes": 76182,
+        "width": 1337,
         "height": 667
       }
     },
     {
       "case": "nested",
       "verdict": "created",
-      "seconds": 12.851352500001667,
+      "seconds": 12.710699199989904,
       "png": {
-        "sha256": "e19854430723e85cd1e6690141163d77a75a67db2fd3010b24da874508380ba7",
-        "bytes": 144936,
-        "width": 1581,
+        "sha256": "26681936006093b83ef6b246e83ef3cbcb868de1eec931625ff5ce5d3cd971e0",
+        "bytes": 139425,
+        "width": 1527,
         "height": 1573
       }
     },
     {
       "case": "fanout",
       "verdict": "created",
-      "seconds": 14.643822900019586,
+      "seconds": 10.590921399998479,
       "png": {
-        "sha256": "ec41a46d51364917ae207a94f8fed9f5e75cf19cf4c92ad6e194a4bc6ed3cac1",
-        "bytes": 227653,
-        "width": 2297,
-        "height": 1253
+        "sha256": "5230d1ced19b9636d4793e44408a9ba2e006dd0ac2ec2f801dbc9274136f216f",
+        "bytes": 224258,
+        "width": 2243,
+        "height": 1252
       }
     },
     {
       "case": "web-repeat",
       "verdict": "created",
-      "seconds": 12.472274100000504,
+      "seconds": 9.491819099988788,
       "png": {
-        "sha256": "7e46ed1ad077804362e6758e0df534a9ff8fc83ff832433c3ea4e6319a6f23d1",
-        "bytes": 69450,
-        "width": 1371,
+        "sha256": "902482aede9fc7ae5ded9202c3367bb6e708f20ee4d8125d4fb5c3b1f43c2880",
+        "bytes": 76182,
+        "width": 1337,
         "height": 667
       }
     },
     {
       "case": "unsupported-glyph",
       "verdict": "refused",
-      "seconds": 7.531528800027445,
+      "seconds": 10.067493100010324,
       "png": null
     }
   ],
@@ -122,10 +122,10 @@
   "visualReview": "Inspected web, nested and fanout PNGs on 2026-12-19; see README.md",
   "modelSelection": "not run",
   "nativeBackends": "See separate native-report.json",
+  "frameworkInvocation": "FunctionTool.invoke with raw graph validation",
   "sourceFilesSha256": {
-    "_runner.py": "43a5ee2d7f9083b09b9c5ad38d48f16447381e61fe8804788f70f852502668da",
-    "_graph.py": "38c1f32df8fa7226f4ae136a6d86c00eaabfad360500d7f7609b37a7700b88dc",
+    "_runner.py": "a2c9bde073a21fbe032b552e2eca22c2829c34084821cefb9d7759e68d9204ec",
+    "_graph.py": "a8cd3506b6d6ee9087f054413cebaa62d1c8e3bc71a79dc65996ce1c8c8841ea",
     "_tool.py": "ba39c55c2a8a9b29cdba6899cc10c63491890a2c9da0fc32b19030e7e8c662d5"
-  },
-  "frameworkInvocation": "FunctionTool.invoke with raw graph validation"
+  }
 }

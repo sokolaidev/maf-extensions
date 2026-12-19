@@ -64,7 +64,7 @@
     {
       "case": "prepared",
       "result": "created",
-      "pngSha256": "7e46ed1ad077804362e6758e0df534a9ff8fc83ff832433c3ea4e6319a6f23d1",
+      "pngSha256": "902482aede9fc7ae5ded9202c3367bb6e708f20ee4d8125d4fb5c3b1f43c2880",
       "cleanup": "complete"
     },
     {
@@ -130,7 +130,7 @@
     {
       "case": "restored",
       "result": "created",
-      "pngSha256": "7e46ed1ad077804362e6758e0df534a9ff8fc83ff832433c3ea4e6319a6f23d1",
+      "pngSha256": "902482aede9fc7ae5ded9202c3367bb6e708f20ee4d8125d4fb5c3b1f43c2880",
       "cleanup": "complete"
     }
   ],
@@ -175,13 +175,13 @@
     }
   ],
   "modelSelection": "not run",
-  "sourceFilesSha256": {
-    "_runner.py": "43a5ee2d7f9083b09b9c5ad38d48f16447381e61fe8804788f70f852502668da",
-    "_graph.py": "38c1f32df8fa7226f4ae136a6d86c00eaabfad360500d7f7609b37a7700b88dc",
-    "_tool.py": "ba39c55c2a8a9b29cdba6899cc10c63491890a2c9da0fc32b19030e7e8c662d5"
-  },
   "frameworkInvocation": "FunctionTool.invoke with raw graph validation",
   "visualReview": "Inspected web, nested and fanout PNGs on 2026-12-19; see README.md",
   "bubblewrapExecutableVersion": "0.11.1",
-  "runtimeArchiveSha256": "51569d915b270ca5733c454e804f04b7350991aa1dd5fef184e927a854227df7"
+  "sourceFilesSha256": {
+    "_runner.py": "a2c9bde073a21fbe032b552e2eca22c2829c34084821cefb9d7759e68d9204ec",
+    "_graph.py": "a8cd3506b6d6ee9087f054413cebaa62d1c8e3bc71a79dc65996ce1c8c8841ea",
+    "_tool.py": "ba39c55c2a8a9b29cdba6899cc10c63491890a2c9da0fc32b19030e7e8c662d5"
+  },
+  "runtimeArchiveSha256": "9069ad8b5ce3856958681b128ec4107ed5c36b02a256d02c2e91b6a6463bcaa9"
 }
