@@ -134,6 +134,11 @@ def test_published_sample_compares_authenticated_digest_before_login(profile, mo
     assert job["permissions"]["attestations"] == "read"
     steps = job["steps"]
     check = next(s for s in steps if "--check-acas" in s.get("run", ""))
+    harness = next(s for s in steps if s.get("with", {}).get("path") == ".harness")
+    assert steps.index(harness) < steps.index(check)
+    # Catalogue validation reads images/release-profiles.json beside the harness scripts.
+    if "sparse-checkout" in harness["with"]:
+        assert {"scripts", "images"} <= set(harness["with"]["sparse-checkout"].splitlines())
     assert (job.get("env", {}) | check["env"])[variable] == "${{ vars." + variable + " }}"
     assert check["if"] == "env.SOURCE == 'published'"
     assert f"--profile {profile}" in check["run"]
