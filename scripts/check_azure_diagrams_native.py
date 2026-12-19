@@ -10,6 +10,7 @@ import platform
 import shutil
 import socket
 import sys
+import zlib
 from importlib.metadata import version
 from importlib.resources import files
 from pathlib import Path
@@ -99,6 +100,7 @@ async def check(args: argparse.Namespace) -> dict[str, Any]:
             "missing-dot",
             "non-executable-dot",
             "missing-icon",
+            "undecodable-icon",
             "missing-font",
             "missing-import",
             "missing-manifest",
@@ -113,6 +115,7 @@ async def check(args: argparse.Namespace) -> dict[str, Any]:
         ):
             path = {
                 "missing-icon": icon,
+                "undecodable-icon": icon,
                 "missing-font": font,
                 "missing-png-plugin": plugin,
                 "missing-import": dependency,
@@ -130,6 +133,18 @@ async def check(args: argparse.Namespace) -> dict[str, Any]:
             try:
                 if case.startswith("missing-"):
                     path.unlink()
+                elif case == "undecodable-icon":
+                    broken = bytearray(data)
+                    start = broken.index(b"IDAT")
+                    end = start + 4 + int.from_bytes(broken[start - 4 : start])
+                    broken[start + 4] = 0
+                    broken[end : end + 4] = zlib.crc32(broken[start:end]).to_bytes(4)
+                    path.write_bytes(broken)
+                    with Image.open(path) as picture:
+                        picture.verify()
+                    key = "/" + path.relative_to(root).as_posix()
+                    manifest["files"][key] = hashlib.sha256(broken).hexdigest()
+                    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
                 elif case == "corrupt-manifest":
                     path.write_bytes(b"not JSON")
                 elif case.endswith("-charset"):
@@ -173,6 +188,8 @@ async def check(args: argparse.Namespace) -> dict[str, Any]:
                     )
                 if case.endswith("-charset"):
                     require("charset" in " ".join(text), "Missing font provisioning diagnostic")
+                if case == "undecodable-icon":
+                    require("Catalog icon" in " ".join(text), "Failed to decode a catalog icon")
                 artifact = output / "azure-diagram.png"
                 require(artifact.exists() == success, "Unexpected artifact")
                 require(not list(args.state.glob("*.json")), "Sandbox ownership survived the call")
@@ -180,7 +197,15 @@ async def check(args: argparse.Namespace) -> dict[str, Any]:
                 digest = None
                 if success:
                     with Image.open(artifact) as picture:
+                        require(
+                            picture.format == "PNG"
+                            and max(picture.size) <= 4096
+                            and picture.width * picture.height <= 12_000_000,
+                            "Expected a bounded PNG",
+                        )
                         picture.verify()
+                    with Image.open(artifact) as picture:
+                        picture.load()
                     digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
                 cases.append(
                     {

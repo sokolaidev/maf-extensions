@@ -112,10 +112,16 @@ def _assets(classes: dict[str, Any]) -> list[Path]:
     assets = [root / cls._icon_dir / cls._icon for cls in classes.values()]
     image = importlib.import_module("PIL.Image")
     for path in assets:
-        with image.open(path) as icon:
-            if icon.format != "PNG" or max(icon.size) > 1024:
-                raise RuntimeFailure("Catalog icon is not a bounded PNG")
-            icon.verify()
+        try:
+            with image.open(path) as icon:
+                if icon.format != "PNG" or max(icon.size) > 1024 or icon.is_animated:
+                    raise RuntimeFailure("Catalog icon must be a static, bounded PNG")
+                icon.verify()
+            # PNG chunk checksums alone do not establish that the pixels decode.
+            with image.open(path) as icon:
+                icon.load()
+        except (OSError, SyntaxError, ValueError) as exc:
+            raise RuntimeFailure(f"Catalog icon could not be decoded: {path.name}") from exc
     return assets
 
 

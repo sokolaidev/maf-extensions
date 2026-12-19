@@ -59,7 +59,15 @@ async def run(args: argparse.Namespace) -> None:
             raise RuntimeError("Sandbox cleanup incomplete")
     path = output / "azure-diagram.png"
     with Image.open(path) as picture:
+        if (
+            picture.format != "PNG"
+            or max(picture.size) > 4096
+            or picture.width * picture.height > 12_000_000
+        ):
+            raise ValueError("Expected a bounded PNG")
         picture.verify()
+    with Image.open(path) as picture:
+        picture.load()
     print(
         json.dumps(
             {

@@ -5,8 +5,10 @@ import importlib.metadata
 import json
 import shutil
 import sys
+import zlib
 from importlib.resources import files
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from maf_sandbox import (
@@ -66,6 +68,24 @@ def test_packaged_fixtures_obey_the_public_contract(fixture):
         .read_text("utf-8")
     )
     runner._CONTRACT["validate_graph"](graph)
+
+
+def test_catalog_requires_decodable_pixels_even_when_png_checksums_pass(tmp_path, monkeypatch):
+    icon = tmp_path / "icon.png"
+    Image.new("RGBA", (16, 16), "blue").save(icon)
+    monkeypatch.setattr(runner, "_resource_root", lambda: tmp_path)
+    classes = {"service": SimpleNamespace(_icon_dir="", _icon=icon.name)}
+    assert runner._assets(classes) == [icon]
+    data = bytearray(icon.read_bytes())
+    start = data.index(b"IDAT")
+    end = start + 4 + int.from_bytes(data[start - 4 : start])
+    data[start + 4] = 0
+    data[end : end + 4] = zlib.crc32(data[start:end]).to_bytes(4)
+    icon.write_bytes(data)
+    with Image.open(icon) as picture:
+        picture.verify()
+    with pytest.raises(runner.RuntimeFailure, match="Catalog icon"):
+        runner._assets(classes)
 
 
 def test_png_validation_refuses_blank_corrupt_and_oversized_images(tmp_path):
