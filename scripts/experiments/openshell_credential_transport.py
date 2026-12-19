@@ -1,4 +1,4 @@
-"""Observe an owned HTTPS response and one same-socket follow-up across a profile description edit."""
+"""Observe owned HTTPS traffic across provider detach and a profile description edit."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
+from openshell_credentials_probe import credential_observation
 from openshell_egress_probe import origin_get
 
 
@@ -111,10 +112,14 @@ def transport_outcome(observed, event, *, followup):
     raise RuntimeError("unattributed TLS transport response")
 
 
-async def measure_transport(guest, profile, client, mint, ip, host, reconcile, record):
-    """Bracket a stored profile description change with a held origin response."""
+async def measure_transport(
+    guest, profile, client, mint, ip, host, reconcile, record, *, detach=None
+):
+    """Keep the origin response pending until exact profile readback or installed detach."""
     marker = uuid.uuid4().hex
-    path = profile.endpoint_path + "?case=" + marker + "&transport="
+    source = "current" if detach is not None else "edited"
+    endpoint = "/provider/ok" if detach is not None else profile.endpoint_path
+    path = endpoint + "?case=" + marker + "&transport="
     base = {
         "method": "GET",
         "host": host + ":8443",
@@ -124,15 +129,19 @@ async def measure_transport(guest, profile, client, mint, ip, host, reconcile, r
     url = "https://" + host + ":8443" + path
     row = {
         "case": marker,
-        "path": profile.endpoint_path,
-        "profile_edit": "description_only",
+        "path": endpoint,
+        "transition": "provider_detach" if detach is not None else "description_only",
         "guest_continuity_observed": None,
         "complete": False,
     }
+    if detach is None:
+        row["profile_edit"] = "description_only"
+    else:
+        row["fresh_refusal_observed_ns"] = None
     record("transport", row)
     await reconcile(expected=[])
-    await guest.command(operation="prime", url=url + "prime", source="edited")
-    primed = await guest.request_result("edited")
+    await guest.command(operation="prime", url=url + "prime", source=source)
+    primed = await guest.request_result(source)
     idle = attributed_event(await reconcile(), {**base, "path": path + "prime"})
     if (
         transport_outcome(primed["guest"], idle, followup=False) != "response_received"
@@ -141,7 +150,7 @@ async def measure_transport(guest, profile, client, mint, ip, host, reconcile, r
         raise RuntimeError("idle HTTPS connection did not return its control response")
     row.update(idle_guest=primed, idle_origin=idle)
     try:
-        await guest.command(operation="hold", url=url + "held", source="edited")
+        await guest.command(operation="hold", url=url + "held", source=source)
         deadline = time.monotonic() + 10
         while True:
             arrivals = await reconcile()
@@ -153,32 +162,50 @@ async def measure_transport(guest, profile, client, mint, ip, host, reconcile, r
             await asyncio.sleep(0.1)
         row["held_origin"] = held
         row["receipt_observed_ns"] = time.monotonic_ns()
-        await asyncio.to_thread(profile.update_description, client, record)
-        row["exact_readback_ns"] = time.monotonic_ns()
+        if detach is None:
+            await asyncio.to_thread(profile.update_description, client, record)
+            row["exact_readback_ns"] = time.monotonic_ns()
+        else:
+            row["detach_started_ns"] = time.monotonic_ns()
+            receipt = await detach()
+            row["revoked_observed_ns"] = time.monotonic_ns()
+            row["detach_receipt_id"] = receipt.receipt_id
     finally:
         release = await asyncio.to_thread(
             origin_get, ip, "/__release_tls?case=" + marker, method="POST"
         )
         row["origin_released"] = release == {"released": True}
     if not row["origin_released"]:
-        raise RuntimeError("TLS response was no longer held at profile readback")
-    first = await guest.request_result("edited")
+        raise RuntimeError("TLS response was no longer held at the transition barrier")
+    first = await guest.request_result(source)
     row["held_guest"] = first
     row["in_flight"] = transport_outcome(first["guest"], held, followup=False)
     await reconcile(expected=[])
-    await guest.command(operation="reuse", url=url + "reuse", source="edited")
-    second = await guest.request_result("edited")
+    row["followup_started_ns"] = time.monotonic_ns()
+    await guest.command(operation="reuse", url=url + "reuse", source=source)
+    second = await guest.request_result(source)
     row["followup_guest"] = second
     arrivals = await reconcile()
-    event = attributed_event(arrivals, {**base, "path": path + "reuse"}) if arrivals else None
+    row["followup_observed_ns"] = time.monotonic_ns()
+    request = {**base, "path": path + "reuse"}
+    event = attributed_event(arrivals, request) if arrivals else None
     row["followup_origin"] = event
-    row["followup"] = transport_outcome(second["guest"], event, followup=True)
+    if detach is not None and credential_observation(
+        second["guest"], arrivals, "credential_unavailable", request
+    ):
+        row["followup"] = "credential_unavailable"
+    else:
+        row["followup"] = transport_outcome(second["guest"], event, followup=True)
     row["same_origin_connection"] = (
         event["origin_connection"] == idle["origin_connection"] if event is not None else None
     )
     if not primed["guest"]["kept_open"] and row["followup"] != "socket_closed_before_request":
         raise RuntimeError("closed idle TLS connection was replaced")
+    if detach is not None:
+        row["followup_credential_reached_origin"] = event is not None
     row.update(
         complete=True,
-        guest_continuity_observed=row["in_flight"] == row["followup"] == "response_received",
+        guest_continuity_observed=row["in_flight"] == "response_received"
+        and row["followup"] in ("response_received", "credential_unavailable"),
     )
+    return row
