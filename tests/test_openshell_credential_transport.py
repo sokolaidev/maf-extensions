@@ -41,7 +41,8 @@ def tls_origin(probe, monkeypatch, tmp_path):
     return https, tls_dir, host
 
 
-def test_owned_tls_holds_one_response_while_a_separate_socket_stays_idle(probe, tls_origin):
+@pytest.mark.parametrize("path", ["/provider/first", "/provider/ok"])
+def test_owned_tls_holds_one_response_while_a_separate_socket_stays_idle(probe, tls_origin, path):
     https, tls_dir, host = tls_origin
     gate = https.HeldTLSResponse()
     servers, events = https.native_tls_servers(tls_dir, ports=(0, 0, 0, 0), held_response=gate)
@@ -49,7 +50,7 @@ def test_owned_tls_holds_one_response_while_a_separate_socket_stays_idle(probe, 
     transport = probe.GuestHTTPS()
     get = transport.get
     marker = "a" * 32
-    url = f"https://{host}:{port}/provider/first?case={marker}&transport="
+    url = f"https://{host}:{port}{path}?case={marker}&transport="
     try:
         prime = get("prime", url + "prime", {})
         assert prime["status"] == 200 and prime["kept_open"]
@@ -171,10 +172,16 @@ def test_real_guest_connection_faults(probe, tls_origin, mode):
     assert requests == expected
 
 
+@pytest.mark.parametrize("detaching", [False, True])
 @pytest.mark.parametrize(
     "mode",
     [
         "reused",
+        "refused",
+        "refused_with_receipt",
+        "wrong_refusal",
+        "interrupted_before_receipt",
+        "interrupted_after_receipt",
         "different_upstream",
         "closed",
         "early_close",
@@ -186,16 +193,20 @@ def test_real_guest_connection_faults(probe, tls_origin, mode):
         "extra_event",
     ],
 )
-def test_edit_is_bracketed_by_receipt_and_release(probe, monkeypatch, mode):
+def test_transition_is_bracketed_by_receipt_and_release(probe, monkeypatch, mode, detaching):
     order, events, rows = [], [], []
     current = {}
     first_id, other_id = "a" * 32, "b" * 32
-    host, path = "owned.test", "/provider/first"
+    host = "owned.test"
+    path = "/provider/ok" if detaching else "/provider/first"
+    reference = "current" if detaching else "edited"
+    change = "detach" if detaching else "edit"
 
     class Guest:
         async def command(self, *, operation, url, source):
-            assert source == "edited"
+            assert source == reference
             target = urlsplit(url)
+            assert target.path == path
             marker = parse_qs(target.query)["case"][0]
             if current:
                 assert marker == current["marker"]
@@ -213,7 +224,13 @@ def test_edit_is_bracketed_by_receipt_and_release(probe, monkeypatch, mode):
             order.append(operation)
             if operation == "hold" and mode == "bad_receipt":
                 row["authorization_sha256"] = "other"
-            if operation != "reuse" or mode not in ("closed", "early_close"):
+            if operation != "reuse" or mode not in (
+                "closed",
+                "early_close",
+                "refused",
+                "wrong_refusal",
+                "interrupted_before_receipt",
+            ):
                 events.append(row)
             if operation == "hold" and mode == "hold_write_failed":
                 raise OSError("control stream close failed")
@@ -221,11 +238,17 @@ def test_edit_is_bracketed_by_receipt_and_release(probe, monkeypatch, mode):
                 events.append(dict(row))
 
         async def request_result(self, source):
+            assert source == reference
             op = current["operation"]
             if op == "hold":
                 assert "release" in order
             if op == "reuse" and mode in ("closed", "early_close"):
                 return {"guest": {"closed_before_request": True}}
+            if op == "reuse" and mode in ("refused", "refused_with_receipt", "wrong_refusal"):
+                error = "other" if mode == "wrong_refusal" else "credential_unavailable"
+                return {"guest": {"status": 500, "body": json.dumps({"error": error})}}
+            if op == "reuse" and mode.startswith("interrupted"):
+                return {"guest": {"closed_during_request": "ConnectionResetError"}}
             if op == "hold" and mode == "lost_response":
                 return {"guest": {"closed_during_request": "RemoteDisconnected"}}
             result = {"status": 200, "body": json.dumps(current["row"])}
@@ -234,10 +257,18 @@ def test_edit_is_bracketed_by_receipt_and_release(probe, monkeypatch, mode):
             return {"guest": result}
 
     def edit(client, record):
+        assert not detaching
         assert order == ["prime", "hold"]
         order.append("edit")
         if mode == "edit_failed":
             raise RuntimeError("write failed")
+
+    async def detach():
+        assert order == ["prime", "hold"]
+        order.append("detach")
+        if mode == "edit_failed":
+            raise RuntimeError("detach unconfirmed")
+        return NS(receipt_id="installed-detach")
 
     def release(ip, path, *, method):
         assert path == "/__release_tls?case=" + current["marker"] and method == "POST"
@@ -252,7 +283,7 @@ def test_edit_is_bracketed_by_receipt_and_release(probe, monkeypatch, mode):
         return out
 
     monkeypatch.setattr(probe, "origin_get", release)
-    profile = NS(endpoint_path=path, update_description=edit)
+    profile = NS(endpoint_path="/provider/**" if detaching else path, update_description=edit)
     run = probe.measure_transport(
         Guest(),
         profile,
@@ -262,6 +293,7 @@ def test_edit_is_bracketed_by_receipt_and_release(probe, monkeypatch, mode):
         host,
         reconcile,
         lambda group, row: rows.append(row),
+        detach=detach if detaching else None,
     )
     if mode == "hold_write_failed":
         with pytest.raises(OSError, match="control stream close failed"):
@@ -269,25 +301,52 @@ def test_edit_is_bracketed_by_receipt_and_release(probe, monkeypatch, mode):
         assert order == ["prime", "hold", "release"]
         assert rows[0]["origin_released"] and not rows[0]["complete"]
         return
-    if mode in ("bad_receipt", "edit_failed", "expired_hold", "extra_event"):
+    if mode in (
+        "bad_receipt",
+        "edit_failed",
+        "expired_hold",
+        "extra_event",
+        "refused_with_receipt",
+        "wrong_refusal",
+    ) or (mode == "refused" and not detaching):
         with pytest.raises(RuntimeError):
             asyncio.run(run)
         assert "release" in order
         assert not rows[0]["complete"]
         assert rows[0]["guest_continuity_observed"] is None
         if mode == "bad_receipt":
-            assert "edit" not in order
+            assert change not in order
         return
-    asyncio.run(run)
-    assert order == ["prime", "hold", "edit", "release", "reuse"]
+    assert asyncio.run(run) is rows[0]
+    assert order == ["prime", "hold", change, "release", "reuse"]
     (row,) = rows
-    assert row["profile_edit"] == "description_only"
-    assert row["guest_continuity_observed"] is (mode in ("reused", "different_upstream"))
-    assert row["complete"] and row["receipt_observed_ns"] <= row["exact_readback_ns"]
+    assert row["complete"] and row["path"] == path
+    if detaching:
+        assert row["transition"] == "provider_detach" and "profile_edit" not in row
+        assert row["detach_receipt_id"] == "installed-detach"
+        assert row["receipt_observed_ns"] <= row["detach_started_ns"] <= row["revoked_observed_ns"]
+        assert (
+            row["revoked_observed_ns"] <= row["followup_started_ns"] <= row["followup_observed_ns"]
+        )
+        assert row["followup_credential_reached_origin"] is (row["followup_origin"] is not None)
+    else:
+        assert row["transition"] == row["profile_edit"] == "description_only"
+        assert row["receipt_observed_ns"] <= row["exact_readback_ns"]
+        assert "revoked_observed_ns" not in row
+    assert row["guest_continuity_observed"] is (mode in ("reused", "different_upstream", "refused"))
     assert row["in_flight"] == (
         "closed_after_origin_receipt" if mode == "lost_response" else "response_received"
     )
-    if mode in ("closed", "early_close"):
+    if mode == "refused":
+        assert row["followup"] == "credential_unavailable" and row["followup_origin"] is None
+        assert row["same_origin_connection"] is None
+    elif mode == "interrupted_before_receipt":
+        assert row["followup"] == "closed_without_origin_receipt"
+        assert row["same_origin_connection"] is None
+    elif mode == "interrupted_after_receipt":
+        assert row["followup"] == "closed_after_origin_receipt"
+        assert row["same_origin_connection"] is True
+    elif mode in ("closed", "early_close"):
         assert row["followup"] == "socket_closed_before_request"
         assert row["same_origin_connection"] is None
     else:
