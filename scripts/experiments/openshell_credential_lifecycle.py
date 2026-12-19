@@ -528,21 +528,22 @@ class HTTPSRefreshProfile(RefreshProfile):
         self.configure_refresh(client)
         self.rotate(client)
 
-    def edit_baseline(self, client):
+    def configure_refresh(self, client):
+        self.checked_profile(client)
+        return super().configure_refresh(client)
+
+    def checked_profile(self, client):
+        """Require the fixture's exact HTTPS and credential declarations before a mutation."""
         query = client.pb.GetProviderProfileRequest(
             workspace_scope=client.scope, id=self.profile_id
         )
         before = client.rpc("GetProviderProfile", query).profile
-        if (
-            before.id != self.profile_id
-            or not before.resource_version
-            or (before.source, before.scope) != ("user", "workspace")
-            or len(before.endpoints) != 1
-            or len(before.endpoints[0].rules) != 1
-            or before.endpoints[0].path != self.endpoint_path
-            or before.endpoints[0].rules[0].allow.path != self.endpoint_path
-        ):
-            raise RuntimeError("profile edit baseline mismatch")
+        expected = self.build_profile(client)
+        expected.source, expected.scope = "user", "workspace"
+        expected.resource_version = before.resource_version
+        expected.description = before.description
+        if not before.resource_version or before != expected:
+            raise RuntimeError("unsupported HTTPS credential profile")
         return query, before
 
     def path_edit_request(self, client, before, path):
@@ -562,12 +563,12 @@ class HTTPSRefreshProfile(RefreshProfile):
 
     def update_path(self, client, path, record):
         """Persist a conditional path edit and verify it against the catalogue."""
-        query, before = self.edit_baseline(client)
+        query, before = self.checked_profile(client)
         request = self.path_edit_request(client, before, path)
         self.store_edit(client, query, before, request, record)
 
     def update_description(self, client, record):
-        query, before = self.edit_baseline(client)
+        query, before = self.checked_profile(client)
         request = self.path_edit_request(client, before, self.endpoint_path)
         request.profile.profile.description = before.description + " (transport observation)"
         self.store_edit(client, query, before, request, record)
@@ -613,7 +614,7 @@ class HTTPSRefreshProfile(RefreshProfile):
 
     def competing_path_edits(self, client, record):
         """Submit both fixture edits once and verify the committed winner."""
-        query, before = self.edit_baseline(client)
+        query, before = self.checked_profile(client)
         requests = [self.path_edit_request(client, before, path) for path in PROFILE_EDIT_PATHS]
         row = {
             "method": "UpdateProviderProfiles",
@@ -700,7 +701,7 @@ async def measure_credentials(fixture, ip, ca_file):
         "provider_and_profile_cleanup_verified": False,
         "unqualified": [
             "persistent connections and in-flight traffic across changes to credential authority",
-            "profile credential declarations, refresh settings, methods and hosts",
+            "changes to credential declarations, refresh settings, methods and hosts",
             "additional controllers and concurrent edits beyond two conditional path updates",
             "gateway/supervisor disconnect and restart",
             "refresh-token reauthorization",
