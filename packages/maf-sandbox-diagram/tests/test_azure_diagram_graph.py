@@ -7,7 +7,7 @@ import json
 
 import pytest
 
-from maf_sandbox_azure_diagrams._graph import CATALOG, GraphError, encode_graph, validate_graph
+from maf_sandbox_diagram._graph import CATALOG, GraphError, encode_graph, validate_graph
 
 GRAPH = {
     "version": 1,

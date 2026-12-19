@@ -42,7 +42,7 @@ _PACKAGES = {
     "maf-sandbox-terraform": "maf_sandbox_terraform",
     "maf-sandbox-shell": "maf_sandbox_shell",
     "maf-sandbox-azure-pricing": "maf_sandbox_azure_pricing",
-    "maf-sandbox-azure-diagrams": "maf_sandbox_azure_diagrams",
+    "maf-sandbox-diagram": "maf_sandbox_diagram",
     "maf-sandbox-mcp": "maf_sandbox_mcp",
     "maf-sandbox-mxc": "maf_sandbox_mxc",
     "maf-sandbox-tui": "maf_sandbox_tui",
@@ -1036,7 +1036,7 @@ def _smoke_maf_sandbox_azure_pricing() -> str:
     return "pricing tool executes fixed argv, projects a bounded report and disposes its sandbox"
 
 
-def _smoke_maf_sandbox_azure_diagrams() -> str:
+def _smoke_maf_sandbox_diagram() -> str:
     import tempfile
     from importlib.resources import files
 
@@ -1054,9 +1054,9 @@ def _smoke_maf_sandbox_azure_diagrams() -> str:
         InProcessSandbox,
         InProcessSandboxBackend,
     )
-    from maf_sandbox_azure_diagrams import make_azure_diagram_tools
+    from maf_sandbox_diagram import make_azure_diagram_tools
 
-    root = files("maf_sandbox_azure_diagrams")
+    root = files("maf_sandbox_diagram")
     for name in ("_runner.py", "_graph.py"):
         compile(root.joinpath(name).read_text(encoding="utf-8"), name, "exec")
     assert "MIT" in root.joinpath("UPSTREAM-LICENSE").read_text(encoding="utf-8")
@@ -1099,7 +1099,7 @@ def _smoke_maf_sandbox_azure_diagrams() -> str:
 
 
 _SMOKES = {
-    "maf-sandbox-azure-diagrams": _smoke_maf_sandbox_azure_diagrams,
+    "maf-sandbox-diagram": _smoke_maf_sandbox_diagram,
     "maf-sandbox-azure-pricing": _smoke_maf_sandbox_azure_pricing,
     "maf-sandbox": _smoke_maf_sandbox,
     "maf-sandbox-acas": _smoke_maf_sandbox_acas,

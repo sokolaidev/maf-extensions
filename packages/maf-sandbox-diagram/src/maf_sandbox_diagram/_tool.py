@@ -52,7 +52,7 @@ _FIXED_SENTENCES = (_FAILED, _REFUSED, _PREREQUISITES, _DELIVERY, _TIMEOUT)
 
 
 def _programs() -> dict[str, str]:
-    root = files("maf_sandbox_azure_diagrams")
+    root = files("maf_sandbox_diagram")
     return {
         "runner.py": root.joinpath("_runner.py").read_text(encoding="utf-8"),
         "_graph.py": root.joinpath("_graph.py").read_text(encoding="utf-8"),

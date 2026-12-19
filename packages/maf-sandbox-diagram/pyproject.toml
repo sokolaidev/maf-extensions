@@ -1,5 +1,5 @@
 [project]
-name = "maf-sandbox-azure-diagrams"
+name = "maf-sandbox-diagram"
 version = "0.0.0"
 description = "Render Azure architecture PNGs using sandboxed Python Diagrams and native Graphviz."
 readme = "README.md"
@@ -33,7 +33,7 @@ Issues = "https://github.com/sokolaidev/maf-extensions/issues"
 maf-sandbox = { workspace = true }
 
 [tool.uv.build-backend]
-module-name = "maf_sandbox_azure_diagrams"
+module-name = "maf_sandbox_diagram"
 module-root = "src"
 
 [tool.ruff]

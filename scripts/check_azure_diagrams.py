@@ -25,7 +25,7 @@ from maf_sandbox import (
     make_file_system_sink,
 )
 from maf_sandbox.maf import COMPLETED_TEXT, list_no_files, make_caller_context
-from maf_sandbox_azure_diagrams import make_azure_diagram_tools
+from maf_sandbox_diagram import make_azure_diagram_tools
 from maf_sandbox_docker import DockerSandboxBackend, DockerSandboxConfig
 from PIL import Image
 
@@ -170,7 +170,7 @@ async def check(image: str, output: Path) -> dict[str, Any]:
             if attempt == 9:
                 raise ValueError("Positive network control did not reach the endpoint")
             await asyncio.sleep(0.2)
-        examples = files("maf_sandbox_azure_diagrams").joinpath("examples")
+        examples = files("maf_sandbox_diagram").joinpath("examples")
         for case in ("web", "nested", "fanout", "web-repeat", "unsupported-glyph"):
             source = "web" if case in {"web-repeat", "unsupported-glyph"} else case
             graph = json.loads(examples.joinpath(source + ".json").read_text(encoding="utf-8"))
@@ -224,7 +224,7 @@ async def check(image: str, output: Path) -> dict[str, Any]:
         "docker": docker("version", "--format", "{{.Server.Version}}"),
         "packages": {
             name: version(name)
-            for name in ("maf-sandbox", "maf-sandbox-docker", "maf-sandbox-azure-diagrams")
+            for name in ("maf-sandbox", "maf-sandbox-docker", "maf-sandbox-diagram")
         },
         "runtime": runtime,
         "cases": reports,

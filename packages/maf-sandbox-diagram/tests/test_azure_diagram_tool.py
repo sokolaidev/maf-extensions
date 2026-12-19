@@ -30,7 +30,7 @@ from maf_sandbox.testing import (
     InProcessSandboxBackend,
 )
 
-from maf_sandbox_azure_diagrams import azure_diagram_sandbox_spec, make_azure_diagram_tools
+from maf_sandbox_diagram import azure_diagram_sandbox_spec, make_azure_diagram_tools
 
 GRAPH = {
     "version": 1,

@@ -1,6 +1,6 @@
 # Azure architecture PNGs
 
-`maf-sandbox-azure-diagrams` exposes `create_azure_diagram(graph)`. It constructs real [Python Diagrams](https://github.com/mingrammer/diagrams) nodes, clusters and edges and renders through native Graphviz. A bounded, versioned graph is the only model input. The host chooses the runtime, direction, execution deadline and `OutputSink`; the result is a saved PNG reference.
+`maf-sandbox-diagram` exposes `create_azure_diagram(graph)`. It constructs real [Python Diagrams](https://github.com/mingrammer/diagrams) nodes, clusters and edges and renders through native Graphviz. A bounded, versioned graph is the only model input. The host chooses the runtime, direction, execution deadline and `OutputSink`; the result is a saved PNG reference.
 
 ## Selection alongside draw.io
 
@@ -18,7 +18,7 @@ PNG creation is easier through the new kind when editing a draw.io document is u
 
 ## Contract and failure behavior
 
-The [package README](../../../packages/maf-sandbox-azure-diagrams/README.md) defines the schema and factory. Version 1 accepts 24 catalog services, directed edges, repeated service instances and groups nested at most three levels. Limits are 60 nodes, 120 edges, 16 groups and 64 KiB input; labels allow three lines of 48 characters each. Unknown fields, remote assets, paths, arbitrary attributes, Python and DOT are not inputs.
+The [package README](../../../packages/maf-sandbox-diagram/README.md) defines the schema and factory. Version 1 accepts 24 catalog services, directed edges, repeated service instances and groups nested at most three levels. Limits are 60 nodes, 120 edges, 16 groups and 64 KiB input; labels allow three lines of 48 characters each. Unknown fields, remote assets, paths, arbitrary attributes, Python and DOT are not inputs.
 
 The spec requires POSIX `EXEC`, `FILES_IN`, `FILES_OUT` and call isolation, with `Egress.CLOSED`, no allowlist and no host tools. Before staging the requested graph, the fixed guest runner checks its prepared manifest, Python imports, all catalog icons, font and executable hashes, Graphviz version, font resolution and a small native PNG render. It never uses the outer host's Graphviz, installs dependencies or widens networking. Every call performs a fresh check; no success cache outlives runtime replacement.
 

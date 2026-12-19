@@ -119,14 +119,14 @@
         }
       ]
     },
-    "packages/maf-sandbox-azure-diagrams": {
-      "package-name": "maf-sandbox-azure-diagrams",
-      "exclude-paths": ["packages/maf-sandbox-azure-diagrams/tests"],
+    "packages/maf-sandbox-diagram": {
+      "package-name": "maf-sandbox-diagram",
+      "exclude-paths": ["packages/maf-sandbox-diagram/tests"],
       "extra-files": [
         {
           "type": "toml",
           "path": "/uv.lock",
-          "jsonpath": "$.package[?(@.name.value=='maf-sandbox-azure-diagrams')].version"
+          "jsonpath": "$.package[?(@.name.value=='maf-sandbox-diagram')].version"
         }
       ]
     },

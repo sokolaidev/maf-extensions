@@ -19,23 +19,22 @@ __all__ = [
     "DiagramEdge",
     "DiagramGroup",
     "DiagramNode",
-    "MafSandboxAzureDiagramsExperimentalWarning",
+    "MafSandboxDiagramExperimentalWarning",
     "azure_diagram_sandbox_spec",
     "make_azure_diagram_tools",
 ]
 
 
-class MafSandboxAzureDiagramsExperimentalWarning(UserWarning):
+class MafSandboxDiagramExperimentalWarning(UserWarning):
     """Warning category for the experimental Azure diagram kind."""
 
 
 def _warn_experimental() -> None:
     # Hosts that promote warnings to errors must still be able to import the kind.
-    with _suppress(MafSandboxAzureDiagramsExperimentalWarning):
+    with _suppress(MafSandboxDiagramExperimentalWarning):
         _warnings.warn(
-            "maf_sandbox_azure_diagrams is experimental and may change or be removed "
-            "without notice.",
-            category=MafSandboxAzureDiagramsExperimentalWarning,
+            "maf_sandbox_diagram is experimental and may change or be removed without notice.",
+            category=MafSandboxDiagramExperimentalWarning,
             stacklevel=2,
         )
 

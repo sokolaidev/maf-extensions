@@ -16,12 +16,12 @@ members = [
     "maf-sandbox",
     "maf-sandbox-acas",
     "maf-sandbox-antivirus",
-    "maf-sandbox-azure-diagrams",
     "maf-sandbox-azure-pricing",
     "maf-sandbox-bicep",
     "maf-sandbox-bubblewrap",
     "maf-sandbox-codeact",
     "maf-sandbox-deepagents",
+    "maf-sandbox-diagram",
     "maf-sandbox-docker",
     "maf-sandbox-docker-sbx",
     "maf-sandbox-document",
@@ -1682,12 +1682,12 @@ dependencies = [
     { name = "maf-sandbox" },
     { name = "maf-sandbox-acas" },
     { name = "maf-sandbox-antivirus" },
-    { name = "maf-sandbox-azure-diagrams" },
     { name = "maf-sandbox-azure-pricing" },
     { name = "maf-sandbox-bicep" },
     { name = "maf-sandbox-bubblewrap" },
     { name = "maf-sandbox-codeact" },
     { name = "maf-sandbox-deepagents" },
+    { name = "maf-sandbox-diagram" },
     { name = "maf-sandbox-docker" },
     { name = "maf-sandbox-docker-sbx" },
     { name = "maf-sandbox-document" },
@@ -1751,12 +1751,12 @@ requires-dist = [
     { name = "maf-sandbox", editable = "packages/maf-sandbox" },
     { name = "maf-sandbox-acas", editable = "packages/maf-sandbox-acas" },
     { name = "maf-sandbox-antivirus", editable = "packages/maf-sandbox-antivirus" },
-    { name = "maf-sandbox-azure-diagrams", editable = "packages/maf-sandbox-azure-diagrams" },
     { name = "maf-sandbox-azure-pricing", editable = "packages/maf-sandbox-azure-pricing" },
     { name = "maf-sandbox-bicep", editable = "packages/maf-sandbox-bicep" },
     { name = "maf-sandbox-bubblewrap", editable = "packages/maf-sandbox-bubblewrap" },
     { name = "maf-sandbox-codeact", editable = "packages/maf-sandbox-codeact" },
     { name = "maf-sandbox-deepagents", editable = "packages/maf-sandbox-deepagents" },
+    { name = "maf-sandbox-diagram", editable = "packages/maf-sandbox-diagram" },
     { name = "maf-sandbox-docker", editable = "packages/maf-sandbox-docker" },
     { name = "maf-sandbox-docker-sbx", editable = "packages/maf-sandbox-docker-sbx" },
     { name = "maf-sandbox-document", editable = "packages/maf-sandbox-document" },
@@ -1859,23 +1859,6 @@ requires-dist = [
 ]
 
 [[package]]
-name = "maf-sandbox-azure-diagrams"
-version = "0.0.0"
-source = { editable = "packages/maf-sandbox-azure-diagrams" }
-dependencies = [
-    { name = "agent-framework-core" },
-    { name = "maf-sandbox" },
-    { name = "pydantic" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "agent-framework-core", specifier = ">=1.27.0,<1.28" },
-    { name = "maf-sandbox", editable = "packages/maf-sandbox" },
-    { name = "pydantic", specifier = ">=2.12,<3" },
-]
-
-[[package]]
 name = "maf-sandbox-azure-pricing"
 version = "0.5.0"
 source = { editable = "packages/maf-sandbox-azure-pricing" }
@@ -1944,6 +1927,23 @@ dependencies = [
 requires-dist = [
     { name = "deepagents", specifier = ">=0.7.13,<0.8" },
     { name = "maf-sandbox", editable = "packages/maf-sandbox" },
+]
+
+[[package]]
+name = "maf-sandbox-diagram"
+version = "0.0.0"
+source = { editable = "packages/maf-sandbox-diagram" }
+dependencies = [
+    { name = "agent-framework-core" },
+    { name = "maf-sandbox" },
+    { name = "pydantic" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "agent-framework-core", specifier = ">=1.27.0,<1.28" },
+    { name = "maf-sandbox", editable = "packages/maf-sandbox" },
+    { name = "pydantic", specifier = ">=2.12,<3" },
 ]
 
 [[package]]

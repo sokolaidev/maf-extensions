@@ -19,8 +19,8 @@ from uuid import uuid4
 
 from maf_sandbox import SandboxRouter, make_file_system_sink
 from maf_sandbox.maf import COMPLETED_TEXT, list_no_files, make_caller_context
-from maf_sandbox_azure_diagrams import make_azure_diagram_tools
 from maf_sandbox_bubblewrap import BubblewrapSandboxBackend, BubblewrapSandboxConfig
+from maf_sandbox_diagram import make_azure_diagram_tools
 from maf_sandbox_drawio import make_drawio_tools
 from PIL import Image
 
@@ -90,7 +90,7 @@ async def check(args: argparse.Namespace) -> dict[str, Any]:
     router = Router([backend], min_isolation=backend.isolation)
     context = make_caller_context(list_no_files, lambda: scope, lambda: "qualification")
     graph = json.loads(
-        files("maf_sandbox_azure_diagrams").joinpath("examples", "web.json").read_text("utf-8")
+        files("maf_sandbox_diagram").joinpath("examples", "web.json").read_text("utf-8")
     )
     cases = []
     drawio_cases = []

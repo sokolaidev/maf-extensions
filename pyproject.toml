@@ -16,12 +16,12 @@ dependencies = [
     "maf-sandbox",
     "maf-sandbox-acas",
     "maf-sandbox-antivirus",
-    "maf-sandbox-azure-diagrams",
     "maf-sandbox-azure-pricing",
     "maf-sandbox-bicep",
     "maf-sandbox-bubblewrap",
     "maf-sandbox-codeact",
     "maf-sandbox-deepagents",
+    "maf-sandbox-diagram",
     "maf-sandbox-docker",
     "maf-sandbox-docker-sbx",
     "maf-sandbox-document",
@@ -48,12 +48,12 @@ maf-compaction = { workspace = true }
 maf-sandbox = { workspace = true }
 maf-sandbox-acas = { workspace = true }
 maf-sandbox-antivirus = { workspace = true }
-maf-sandbox-azure-diagrams = { workspace = true }
 maf-sandbox-azure-pricing = { workspace = true }
 maf-sandbox-bicep = { workspace = true }
 maf-sandbox-bubblewrap = { workspace = true }
 maf-sandbox-codeact = { workspace = true }
 maf-sandbox-deepagents = { workspace = true }
+maf-sandbox-diagram = { workspace = true }
 maf-sandbox-docker = { workspace = true }
 maf-sandbox-docker-sbx = { workspace = true }
 maf-sandbox-document = { workspace = true }
@@ -216,10 +216,10 @@ executionEnvironments = [
   { root = "packages/maf-sandbox-terraform/tests", reportArgumentType = "warning", reportOptionalMemberAccess = "warning", reportIncompatibleMethodOverride = "warning", reportOperatorIssue = "warning" },
   { root = "packages/maf-sandbox-codeact/tests", reportArgumentType = "warning", reportOptionalMemberAccess = "warning", reportIncompatibleMethodOverride = "warning", reportOperatorIssue = "warning" },
   { root = "packages/maf-sandbox-deepagents/tests", reportArgumentType = "warning", reportOptionalMemberAccess = "warning", reportIncompatibleMethodOverride = "warning", reportOperatorIssue = "warning" },
+  { root = "packages/maf-sandbox-diagram/tests", reportArgumentType = "warning", reportOptionalMemberAccess = "warning", reportIncompatibleMethodOverride = "warning", reportOperatorIssue = "warning" },
   { root = "packages/maf-sandbox-docker/tests", reportArgumentType = "warning", reportOptionalMemberAccess = "warning", reportIncompatibleMethodOverride = "warning", reportOperatorIssue = "warning" },
   { root = "packages/maf-sandbox-docker-sbx/tests", reportArgumentType = "warning", reportOptionalMemberAccess = "warning", reportIncompatibleMethodOverride = "warning", reportOperatorIssue = "warning" },
   { root = "packages/maf-sandbox-hyperlight/tests", reportArgumentType = "warning", reportOptionalMemberAccess = "warning", reportIncompatibleMethodOverride = "warning", reportOperatorIssue = "warning" },
-  { root = "packages/maf-sandbox-azure-diagrams/tests", reportArgumentType = "warning", reportOptionalMemberAccess = "warning", reportIncompatibleMethodOverride = "warning", reportOperatorIssue = "warning" },
   { root = "packages/maf-sandbox-drawio/tests", reportArgumentType = "warning", reportOptionalMemberAccess = "warning", reportIncompatibleMethodOverride = "warning", reportOperatorIssue = "warning" },
   { root = "packages/maf-sandbox-otel/tests", reportArgumentType = "warning", reportOptionalMemberAccess = "warning", reportIncompatibleMethodOverride = "warning", reportOperatorIssue = "warning" },
   { root = "packages/maf-sandbox-mxc/tests", reportArgumentType = "warning", reportOptionalMemberAccess = "warning", reportIncompatibleMethodOverride = "warning", reportOperatorIssue = "warning" },
@@ -250,10 +250,10 @@ testpaths = [
     "packages/maf-sandbox-bicep/tests",
     "packages/maf-sandbox-terraform/tests",
     "packages/maf-sandbox-shell/tests",
-    "packages/maf-sandbox-azure-diagrams/tests",
     "packages/maf-sandbox-azure-pricing/tests",
     "packages/maf-sandbox-codeact/tests",
     "packages/maf-sandbox-deepagents/tests",
+    "packages/maf-sandbox-diagram/tests",
     "packages/maf-sandbox-docker/tests",
     "packages/maf-sandbox-docker-sbx/tests",
     "packages/maf-sandbox-hyperlight/tests",

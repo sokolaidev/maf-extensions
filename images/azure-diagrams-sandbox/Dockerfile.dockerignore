@@ -4,9 +4,9 @@
 !images/azure-diagrams-sandbox/requirements.txt
 !images/azure-diagrams-sandbox/DEJAVU-LICENSE
 !packages/
-!packages/maf-sandbox-azure-diagrams/
-!packages/maf-sandbox-azure-diagrams/src/
-!packages/maf-sandbox-azure-diagrams/src/maf_sandbox_azure_diagrams/
-!packages/maf-sandbox-azure-diagrams/src/maf_sandbox_azure_diagrams/_graph.py
-!packages/maf-sandbox-azure-diagrams/src/maf_sandbox_azure_diagrams/_runner.py
-!packages/maf-sandbox-azure-diagrams/src/maf_sandbox_azure_diagrams/UPSTREAM-LICENSE
+!packages/maf-sandbox-diagram/
+!packages/maf-sandbox-diagram/src/
+!packages/maf-sandbox-diagram/src/maf_sandbox_diagram/
+!packages/maf-sandbox-diagram/src/maf_sandbox_diagram/_graph.py
+!packages/maf-sandbox-diagram/src/maf_sandbox_diagram/_runner.py
+!packages/maf-sandbox-diagram/src/maf_sandbox_diagram/UPSTREAM-LICENSE

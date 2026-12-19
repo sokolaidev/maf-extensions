@@ -1,11 +1,11 @@
 {
   "source": "checkout",
-  "imageId": "sha256:41ec7dcd2a7a7953b0989476c8b69791a1a202c47dfee5501c72c9d1b5581f29",
+  "imageId": "sha256:6113f2e7d6ecdccea5063db619efe9493e5d285ab8ffbb5cafa54094103939e3",
   "docker": "29.10.1",
   "packages": {
     "maf-sandbox": "0.56.0",
     "maf-sandbox-docker": "0.32.0",
-    "maf-sandbox-azure-diagrams": "0.0.0"
+    "maf-sandbox-diagram": "0.0.0"
   },
   "runtime": {
     "files": {
@@ -67,7 +67,7 @@
     {
       "case": "web",
       "verdict": "created",
-      "seconds": 40.150734299997566,
+      "seconds": 9.887976500001969,
       "png": {
         "sha256": "902482aede9fc7ae5ded9202c3367bb6e708f20ee4d8125d4fb5c3b1f43c2880",
         "bytes": 76182,
@@ -78,7 +78,7 @@
     {
       "case": "nested",
       "verdict": "created",
-      "seconds": 29.27433060001931,
+      "seconds": 9.23092989998986,
       "png": {
         "sha256": "26681936006093b83ef6b246e83ef3cbcb868de1eec931625ff5ce5d3cd971e0",
         "bytes": 139425,
@@ -89,7 +89,7 @@
     {
       "case": "fanout",
       "verdict": "created",
-      "seconds": 34.467394099978264,
+      "seconds": 10.115494600002421,
       "png": {
         "sha256": "5230d1ced19b9636d4793e44408a9ba2e006dd0ac2ec2f801dbc9274136f216f",
         "bytes": 224258,
@@ -100,7 +100,7 @@
     {
       "case": "web-repeat",
       "verdict": "created",
-      "seconds": 26.43398270002217,
+      "seconds": 9.435475500009488,
       "png": {
         "sha256": "902482aede9fc7ae5ded9202c3367bb6e708f20ee4d8125d4fb5c3b1f43c2880",
         "bytes": 76182,
@@ -111,7 +111,7 @@
     {
       "case": "unsupported-glyph",
       "verdict": "refused",
-      "seconds": 26.974087299982784,
+      "seconds": 7.739921399974264,
       "png": null
     }
   ],
@@ -126,6 +126,6 @@
   "sourceFilesSha256": {
     "_runner.py": "bbfc0257707fbea137168d0387295ed5c2ff819423a2f35f231a16b8581a9b7d",
     "_graph.py": "a8cd3506b6d6ee9087f054413cebaa62d1c8e3bc71a79dc65996ce1c8c8841ea",
-    "_tool.py": "ba39c55c2a8a9b29cdba6899cc10c63491890a2c9da0fc32b19030e7e8c662d5"
+    "_tool.py": "4297c20a21ea598a615a6c4abb28ee1f5c1452a23d17f7a482f1ca793003ecef"
   }
 }

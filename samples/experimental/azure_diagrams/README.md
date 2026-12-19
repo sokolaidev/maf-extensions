@@ -1,6 +1,6 @@
 # Direct architecture PNG sample
 
-This checkout-only sample uses the unreleased `maf-sandbox-azure-diagrams` package. It supplies a structured graph directly to the tool, reads and verifies the stored PNG after guest disposal, and needs no model credentials. Move to published-package dependencies after the first release; this is not published-consumer qualification.
+This checkout-only sample uses the unreleased `maf-sandbox-diagram` package. It supplies a structured graph directly to the tool, reads and verifies the stored PNG after guest disposal, and needs no model credentials. Move to published-package dependencies after the first release; this is not published-consumer qualification.
 
 From the repository root:
 

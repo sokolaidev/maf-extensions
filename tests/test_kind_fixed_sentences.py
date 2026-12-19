@@ -20,7 +20,7 @@ from maf_sandbox.maf import COMPLETED_TEXT, NOT_COMPLETED_TEXT
 from maf_sandbox.testing import FAKE_BACKEND_DECLARATIONS, InMemoryStore, InProcessSandboxBackend
 
 _KINDS = (
-    "azure_diagrams",
+    "diagram",
     "azure_pricing",
     "bicep",
     "terraform",
@@ -208,7 +208,7 @@ def test_each_attached_kind_exposes_its_declared_text(kind, tmp_path):
         "flavor": "bash",
         "formatting": True,
     }
-    name = "make_azure_diagram_tools" if kind == "azure_diagrams" else f"make_{kind}_tools"
+    name = "make_azure_diagram_tools" if kind == "diagram" else f"make_{kind}_tools"
     factory = getattr(module, name)
     selected = {
         key: value

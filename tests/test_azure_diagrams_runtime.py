@@ -21,8 +21,8 @@ from maf_sandbox import (
 )
 from maf_sandbox.maf import list_no_files, make_caller_context
 from maf_sandbox.testing import FAKE_BACKEND_DECLARATIONS, InProcessSandboxBackend
-from maf_sandbox_azure_diagrams import _runner as runner
-from maf_sandbox_azure_diagrams import azure_diagram_sandbox_spec, make_azure_diagram_tools
+from maf_sandbox_diagram import _runner as runner
+from maf_sandbox_diagram import azure_diagram_sandbox_spec, make_azure_diagram_tools
 from maf_sandbox_drawio import drawio_sandbox_spec, make_drawio_tools
 from PIL import Image
 
@@ -63,9 +63,7 @@ def test_internal_html_is_escaped_and_icon_source_is_host_owned():
 @pytest.mark.parametrize("fixture", ["web", "nested", "fanout"])
 def test_packaged_fixtures_obey_the_public_contract(fixture):
     graph = json.loads(
-        files("maf_sandbox_azure_diagrams")
-        .joinpath("examples", fixture + ".json")
-        .read_text("utf-8")
+        files("maf_sandbox_diagram").joinpath("examples", fixture + ".json").read_text("utf-8")
     )
     runner._CONTRACT["validate_graph"](graph)
 

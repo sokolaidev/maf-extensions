@@ -1,15 +1,15 @@
-# maf-sandbox-azure-diagrams
+# maf-sandbox-diagram
 
-[![PyPI](https://img.shields.io/pypi/v/maf-sandbox-azure-diagrams)](https://pypi.org/project/maf-sandbox-azure-diagrams/) [![Python](https://img.shields.io/pypi/pyversions/maf-sandbox-azure-diagrams)](https://pypi.org/project/maf-sandbox-azure-diagrams/) [![License](https://img.shields.io/badge/license-MIT-green)](https://github.com/sokolaidev/maf-extensions/blob/main/packages/maf-sandbox-azure-diagrams/LICENSE)
+[![PyPI](https://img.shields.io/pypi/v/maf-sandbox-diagram)](https://pypi.org/project/maf-sandbox-diagram/) [![Python](https://img.shields.io/pypi/pyversions/maf-sandbox-diagram)](https://pypi.org/project/maf-sandbox-diagram/) [![License](https://img.shields.io/badge/license-MIT-green)](https://github.com/sokolaidev/maf-extensions/blob/main/packages/maf-sandbox-diagram/LICENSE)
 
-> **Experimental.** Not yet released. `maf_sandbox_azure_diagrams` may change or be removed without notice and emits `MafSandboxAzureDiagramsExperimentalWarning` on import.
+> **Experimental.** Not yet released. `maf_sandbox_diagram` may change or be removed without notice and emits `MafSandboxDiagramExperimentalWarning` on import.
 
 **Experimental, not yet released.** Create Azure architecture PNGs using the actual Python [Diagrams](https://github.com/mingrammer/diagrams) library and native Graphviz inside a sandbox. The host package supplies the graph contract, fixed guest runner and artifact integration; the guest runtime must already contain the renderer, local icons and fonts.
 
 ## Attach the tool
 
 ```python
-from maf_sandbox_azure_diagrams import make_azure_diagram_tools
+from maf_sandbox_diagram import make_azure_diagram_tools
 
 [create_azure_diagram] = make_azure_diagram_tools(
     router,

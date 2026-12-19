@@ -14,9 +14,9 @@ RUN apk upgrade --no-cache \
     && chmod 1777 /maf-sandbox/work \
     && apk info -v > /opt/maf-azure-diagrams/apk-packages.txt
 
-COPY packages/maf-sandbox-azure-diagrams/src/maf_sandbox_azure_diagrams/_graph.py /opt/maf-azure-diagrams/_graph.py
-COPY packages/maf-sandbox-azure-diagrams/src/maf_sandbox_azure_diagrams/_runner.py /opt/maf-azure-diagrams/runner.py
-COPY packages/maf-sandbox-azure-diagrams/src/maf_sandbox_azure_diagrams/UPSTREAM-LICENSE /usr/share/licenses/azure-diagrams/UPSTREAM-LICENSE
+COPY packages/maf-sandbox-diagram/src/maf_sandbox_diagram/_graph.py /opt/maf-azure-diagrams/_graph.py
+COPY packages/maf-sandbox-diagram/src/maf_sandbox_diagram/_runner.py /opt/maf-azure-diagrams/runner.py
+COPY packages/maf-sandbox-diagram/src/maf_sandbox_diagram/UPSTREAM-LICENSE /usr/share/licenses/azure-diagrams/UPSTREAM-LICENSE
 COPY images/azure-diagrams-sandbox/DEJAVU-LICENSE /usr/share/licenses/azure-diagrams/DEJAVU-LICENSE
 RUN python3 -I -c "import runpy; runpy.run_path('/opt/maf-azure-diagrams/runner.py')['prepare_manifest']()" \
     && cd /maf-sandbox/work \

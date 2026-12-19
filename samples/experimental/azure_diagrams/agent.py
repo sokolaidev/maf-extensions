@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from maf_sandbox import SandboxRouter, make_file_system_sink
 from maf_sandbox.maf import COMPLETED_TEXT, list_no_files, make_caller_context
-from maf_sandbox_azure_diagrams import make_azure_diagram_tools
+from maf_sandbox_diagram import make_azure_diagram_tools
 from PIL import Image
 
 
@@ -38,7 +38,7 @@ async def run(args: argparse.Namespace) -> None:
     output = args.output.resolve() / scope
     context = make_caller_context(list_no_files, lambda: scope, lambda: "sample")
     graph = json.loads(
-        files("maf_sandbox_azure_diagrams")
+        files("maf_sandbox_diagram")
         .joinpath("examples", args.fixture + ".json")
         .read_text(encoding="utf-8")
     )
