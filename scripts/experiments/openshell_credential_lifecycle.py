@@ -684,7 +684,7 @@ class HTTPSRefreshProfile(RefreshProfile):
 async def measure_credentials(fixture, ip, ca_file):
     """Retain propagation attempts and exact detach barriers without declaring attached identity."""
     evidence = fixture.report["credentials"] = {
-        "scope": "one synthetic OAuth provider; fresh HTTPS requests and a held response across a description edit",
+        "scope": "one synthetic OAuth provider; fresh and persistent HTTPS across detach and a description edit",
         "transport": [],
         "transport_qualification": {
             "authority_change": "unqualified",
@@ -700,7 +700,7 @@ async def measure_credentials(fixture, ip, ca_file):
         "qualification_passed": False,
         "provider_and_profile_cleanup_verified": False,
         "unqualified": [
-            "persistent connections and in-flight traffic across changes to credential authority",
+            "general revocation timing and transport across authority changes beyond provider detach",
             "changes to credential declarations, refresh settings, methods and hosts",
             "additional controllers and concurrent edits beyond two conditional path updates",
             "gateway/supervisor disconnect and restart",
@@ -979,13 +979,33 @@ async def measure_credentials(fixture, ip, ca_file):
                 source="current",
                 converge=True,
             )
+
+            async def detach():
+                unexpired(reconfigured)
+                receipt = await asyncio.to_thread(transitions.provider, False)
+                unexpired(reconfigured)
+                return receipt
+
             unexpired(reconfigured)
-            await asyncio.to_thread(transitions.provider, False)
-            await check(
+            detached = await measure_transport(
+                guest,
+                profile,
+                fixture.client,
+                reconfigured,
+                ip,
+                host,
+                reconcile,
+                record,
+                detach=detach,
+            )
+            detached["fresh_refusal_observed_ns"] = await check(
                 "installed_detach_revokes_current_reference",
                 source="current",
                 expected="credential_unavailable",
                 revoked=reconfigured,
+            )
+            detached["revoked_to_fresh_refusal_ns"] = (
+                detached["fresh_refusal_observed_ns"] - detached["revoked_observed_ns"]
             )
             unexpired(reconfigured)
             await check("base_route_remains_without_credential_after_detach", source="none")

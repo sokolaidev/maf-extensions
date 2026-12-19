@@ -350,7 +350,7 @@ def native_tls_servers(
         def do_GET(self):
             transport = (
                 re.fullmatch(
-                    r"/provider/(?:first|second)\?case=([0-9a-f]{32})&transport=(prime|held|reuse)",
+                    r"/provider/(?:ok|first|second)\?case=([0-9a-f]{32})&transport=(prime|held|reuse)",
                     self.path,
                 )
                 if held_response is not None and self.command == "GET"
