@@ -92,9 +92,9 @@ def _object(value: object, required: set[str], optional: set[str]) -> dict[str, 
 
 
 def _label(value: object) -> None:
-    if not isinstance(value, str) or not value.strip() or len(value) > 144:
-        raise GraphError("Labels must contain 1 to 144 characters")
-    lines = value.split("\n")
+    if not isinstance(value, str) or not value.strip():
+        raise GraphError("Labels must be nonblank strings")
+    lines = value.split("\n", 3)
     if len(lines) > 3 or any(len(line) > 48 for line in lines):
         raise GraphError("Labels allow at most three lines of 48 characters")
     if any((ord(char) < 32 and char != "\n") or 127 <= ord(char) <= 159 for char in value):

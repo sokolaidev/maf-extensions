@@ -1,6 +1,7 @@
 """Azure architecture PNGs using sandboxed Python Diagrams and native Graphviz."""
 
 import warnings as _warnings
+from contextlib import suppress as _suppress
 
 from ._graph import CATALOG, AzureDiagram, DiagramEdge, DiagramGroup, DiagramNode
 from ._tool import (
@@ -29,15 +30,14 @@ class MafSandboxAzureDiagramsExperimentalWarning(UserWarning):
 
 
 def _warn_experimental() -> None:
-    try:
+    # Hosts that promote warnings to errors must still be able to import the kind.
+    with _suppress(MafSandboxAzureDiagramsExperimentalWarning):
         _warnings.warn(
             "maf_sandbox_azure_diagrams is experimental and may change or be removed "
             "without notice.",
             category=MafSandboxAzureDiagramsExperimentalWarning,
             stacklevel=2,
         )
-    except MafSandboxAzureDiagramsExperimentalWarning:
-        pass
 
 
 _warn_experimental()

@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -42,10 +43,9 @@ def _run(command: list[str], deadline: float, limit: int = _MAX_CAPTURE) -> str:
         overflow = threading.Event()
 
         def terminate() -> None:
-            try:
+            # The process group can exit between draining a pipe and cleanup.
+            with suppress(ProcessLookupError):
                 getattr(os, "killpg")(process.pid, getattr(signal, "SIGKILL"))
-            except ProcessLookupError:
-                pass
 
         def drain(stream: Any, buffer: bytearray) -> None:
             while chunk := stream.read(4096):
@@ -241,7 +241,7 @@ def _source(graph: dict[str, Any], classes: dict[str, Any], direction: str) -> s
             "dpi": "144",
         },
         node_attr={"fontname": "DejaVu Sans", "fontsize": "11", "labelloc": "t"},
-        edge_attr={"fontname": "DejaVu Sans", "fontsize": "10", "color": "#526779"},
+        edge_attr={"color": "#526779"},
     )
     nodes: dict[str, Any] = {}
     diagrams.setdiagram(diagram)
@@ -281,6 +281,8 @@ def _source(graph: dict[str, Any], classes: dict[str, Any], direction: str) -> s
                 nodes[edge["target"]],
                 diagrams.Edge(
                     forward=True,
+                    fontname="DejaVu Sans",
+                    fontsize="10",
                     label=label(edge.get("label", "")),
                     style=edge.get("style", "solid"),
                 ),

@@ -1037,7 +1037,6 @@ def _smoke_maf_sandbox_azure_pricing() -> str:
 
 
 def _smoke_maf_sandbox_azure_diagrams() -> str:
-    import json
     import tempfile
     from importlib.resources import files
 

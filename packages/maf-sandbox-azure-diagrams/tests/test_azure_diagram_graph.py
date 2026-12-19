@@ -67,6 +67,12 @@ def test_invalid_graphs_are_rejected(change):
         validate_graph(graph)
 
 
+@pytest.mark.parametrize("last_width", [47, 48])
+def test_newlines_do_not_consume_the_label_character_budget(last_width):
+    label = "\n".join(["a" * 48, "b" * 48, "c" * last_width])
+    assert json.loads(encode_graph({**GRAPH, "title": label}))["title"] == label
+
+
 def test_cluster_depth_is_bounded_even_when_parents_appear_later():
     graph = copy.deepcopy(GRAPH)
     graph["groups"] = [

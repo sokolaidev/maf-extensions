@@ -12,9 +12,9 @@ The three PNGs below were inspected directly at their rendered resolution. They 
 
 | Fixture | Features | Dimensions |
 |---|---|---|
-| [web.png](web.png) | Gateway, grouped application and database, labeled connections | 1371 × 667 |
-| [nested.png](nested.png) | Nested groups, repeated Functions, directed retry cycle, multiline label and accented Unicode | 1581 × 1573 |
-| [fanout.png](fanout.png) | Seven services, eleven connections, repeated Container Apps and a long multiline label | 2297 × 1253 |
+| [web.png](web.png) | Gateway, grouped application and database, labeled connections | 1337 × 667 |
+| [nested.png](nested.png) | Nested groups, repeated Functions, directed retry cycle, multiline label and accented Unicode | 1527 × 1573 |
+| [fanout.png](fanout.png) | Seven services, eleven connections, repeated Container Apps and a long multiline label | 2243 × 1252 |
 
 ![Small web application](web.png)
 
@@ -22,7 +22,7 @@ The three PNGs below were inspected directly at their rendered resolution. They 
 
 ![Container application fan-out](fanout.png)
 
-Fixtures ship with the Python package under `maf_sandbox_azure_diagrams/examples`. The runner settings are left-to-right layout, 144 DPI, DejaVu Sans, half-inch outer padding, 0.9-inch node separation, 1.1-inch rank separation, spline edges and separate icon/label rows. The [Docker harness](../../../../scripts/check_azure_diagrams.py) and [native harness](../../../../scripts/check_azure_diagrams_native.py) reproduce the automated evidence; review images again after runtime or layout changes.
+Fixtures ship with the Python package under `maf_sandbox_azure_diagrams/examples`. The runner settings are left-to-right layout, 144 DPI, DejaVu Sans with 10-point edge labels, half-inch outer padding, 0.9-inch node separation, 1.1-inch rank separation, spline edges and separate icon/label rows. The [Docker harness](../../../../scripts/check_azure_diagrams.py) and [native harness](../../../../scripts/check_azure_diagrams_native.py) reproduce the automated evidence; review images again after runtime or layout changes.
 
 The native harness deliberately modifies a **disposable** runtime between calls and restores each file. It requires a `.maf-diagrams-qualification` marker in that root, plus an existing private state directory and cgroup delegation. Never mark a shared serving runtime disposable. It does not create host delegation or install dependencies.
 
