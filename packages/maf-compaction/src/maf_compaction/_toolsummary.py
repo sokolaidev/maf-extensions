@@ -1883,22 +1883,37 @@ def _dropped_record_text(message: Message) -> str:
 _BARE_CALL_IDENTITY: Final = "call:"
 
 
-def _drop_identity(message: Message, recalls: dict[int, str]) -> str:
-    """Name a record for an over-budget drop: its identity, and a written record's lineage too.
+def _drop_identity(members: Sequence[Message], recalls: dict[int, str]) -> str:
+    """Name a record group for an over-budget drop by every record it holds, in order.
 
-    A written record with no stand-in link is otherwise named by its text alone, which a later
-    record derived from other sources can repeat, and a recall record with neither an occurrence
-    nor a durable message id by its call id alone, which a later call can reuse.
+    A drop is put back on the whole group, so a group that has gained or lost a record since is
+    another name. Each recall result is named by its identity, and a written record by its
+    identity and lineage. A written record with no stand-in link is otherwise named by its text
+    alone, which a later record derived from other sources can repeat, and a recall record with
+    neither an occurrence nor a durable message id by its call id alone, which a later call can
+    reuse. A group holding a record that cannot be named has no name.
     """
-    identity = _record_identity(message, recalls)
-    if identity.startswith(_BARE_CALL_IDENTITY):
-        # A provider can reuse a call id, so the bare id is bound to what the record says.
-        digest = content_digest(message.contents)
-        return f"{identity}\ncontent:{digest}" if digest else ""
-    lineage = message.additional_properties.get(LINEAGE_KEY)
-    if identity and _is_written_record(message) and isinstance(lineage, str) and lineage:
-        return f"{identity}\nlineage:{lineage}"
-    return identity
+    parts: list[str] = []
+    for message in members:
+        if message.additional_properties.get(EXCLUDED_KEY, False):
+            continue
+        if _is_written_record(message):
+            identity = _record_identity(message, recalls)
+            lineage = message.additional_properties.get(LINEAGE_KEY)
+            if isinstance(lineage, str) and lineage:
+                identity = f"{identity}\nlineage:{lineage}"
+            parts.append(identity)
+            continue
+        for content in message.contents:
+            if id(content) not in recalls or RECORD_MARKER not in str(content.result):
+                continue
+            identity = recalls[id(content)]
+            if identity.startswith(_BARE_CALL_IDENTITY):
+                # A provider can reuse a call id, so the bare id is bound to what the record says.
+                digest = content_digest([content])
+                identity = f"{identity}\ncontent:{digest}" if digest else ""
+            parts.append(identity)
+    return "\n\n".join(parts) if parts and all(parts) else ""
 
 
 def droppable_records(
@@ -1923,17 +1938,7 @@ def droppable_records(
     eligible, recalls, active = _consolidatable_record_groups(messages, replay=replay)
     allowed = {id(group) for group in eligible}
     named = [
-        (
-            next(
-                (
-                    identity
-                    for message in messages[group["start_index"] : group["end_index"] + 1]
-                    if (identity := _drop_identity(message, recalls))
-                ),
-                "",
-            ),
-            group,
-        )
+        (_drop_identity(messages[group["start_index"] : group["end_index"] + 1], recalls), group)
         for group in active
     ]
     counts = Counter(identity for identity, _ in named)

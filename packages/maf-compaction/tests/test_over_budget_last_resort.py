@@ -539,3 +539,30 @@ def test_a_drop_named_by_a_bare_call_id_does_not_take_a_later_call_reusing_it() 
     bare(reused)
 
     assert drop_records(reused, {name}) == []
+
+
+def test_a_drop_put_back_leaves_a_record_round_that_has_gained_a_record() -> None:
+    def bare(messages: list[Message]) -> list[Message]:
+        for message in messages:
+            if str(message.message_id).startswith("rec"):
+                message.message_id = None
+        annotate_message_groups(messages)
+        return messages
+
+    decided = bare(_history(3))
+    names = {
+        identity for identity, group in droppable_records(decided) if group["start_index"] == 2
+    }
+    assert names, "the premise: the oldest record round was droppable"
+
+    # The stored round holds a second recall the model made alongside the first.
+    stored = _history(3)
+    added = _record_pair(9)
+    stored[2].contents = [*stored[2].contents, *added[0].contents]
+    stored.insert(4, added[1])
+    bare(stored)
+    (expanded,) = [group for _, group in droppable_records(stored) if group["start_index"] == 2]
+    assert expanded["end_index"] == 4, "the premise: both recalls are one group"
+
+    assert drop_records(stored, names) == []
+    assert not any(m.additional_properties.get(EXCLUDED_KEY) for m in stored)
