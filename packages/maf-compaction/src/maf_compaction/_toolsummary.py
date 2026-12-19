@@ -1881,7 +1881,9 @@ class _RecordCoverage:
     the model can read. Each record is tokenized and its tools counted once, and the dropped
     records are indexed once (each token by the latest dropped record quoting it, each tool by
     running totals from the end), so a group is read in time that depends on its own values and
-    tools, not on how many records or tools the conversation holds.
+    tools, not on how many records or tools the conversation holds. ``dropped`` is in index
+    order, and the groups between the same two dropped records share one text and one parse of
+    its table rows.
     """
 
     kept: list[_RecordStanding]
@@ -1891,9 +1893,16 @@ class _RecordCoverage:
     kept_accounts: Counter[str] = field(init=False)
     latest_drop: dict[str, int] = field(init=False)
     drop_totals: dict[str, tuple[list[int], list[int]]] = field(init=False)
+    drop_order: list[int] = field(init=False)
+    read_texts: dict[int, str] = field(init=False)
+    read_rows: dict[int, dict[int, tuple[str, str]]] = field(init=False)
 
     def __post_init__(self) -> None:
         set_ = object.__setattr__
+        # Groups between the same two drops read the same records: their text is built once.
+        set_(self, "drop_order", [record.index for record in self.dropped])
+        set_(self, "read_texts", {})
+        set_(self, "read_rows", {})
         set_(self, "kept_tokens", frozenset[str]().union(*(r.tokens for r in self.kept)))
         # Added in place: ``sum`` would copy the running total once per record.
         accounts = Counter[str]()
@@ -1941,9 +1950,19 @@ class _RecordCoverage:
 
     def text(self, group: dict[str, Any]) -> str:
         """Return the text of the records ``group`` is read against, in order."""
-        end = int(group["end_index"])
-        read = [*self.kept, *(record for record in self.dropped if record.index > end)]
-        return "\n".join(record.text for record in sorted(read, key=lambda record: record.index))
+        behind = bisect_right(self.drop_order, int(group["end_index"]))
+        if (text := self.read_texts.get(behind)) is None:
+            read = sorted([*self.kept, *self.dropped[behind:]], key=lambda record: record.index)
+            text = "\n".join(record.text for record in read)
+            self.read_texts[behind] = text
+        return text
+
+    def rows(self, group: dict[str, Any]) -> dict[int, tuple[str, str]]:
+        """Return the Markdown table rows of :meth:`text`, parsed once per text."""
+        behind = bisect_right(self.drop_order, int(group["end_index"]))
+        if (rows := self.read_rows.get(behind)) is None:
+            rows = self.read_rows[behind] = _table_rows(self.text(group))
+        return rows
 
 
 def _dropped_record_text(message: Message) -> str:
@@ -4190,9 +4209,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                         > self.record_target_tokens
                     ):
                         quoted_rows = {
-                            row
-                            for row in _table_rows(coverage.text(group)).values()
-                            if source_rows[row] == 1
+                            row for row in coverage.rows(group).values() if source_rows[row] == 1
                         }
                         if self._release_recorded_rows(members, quoted_rows):
                             changed = True

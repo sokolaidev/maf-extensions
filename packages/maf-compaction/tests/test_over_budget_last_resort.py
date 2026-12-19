@@ -878,3 +878,32 @@ def test_an_unlinked_written_record_with_no_durable_id_is_not_dropped() -> None:
     annotate_message_groups(messages)
 
     assert all(group["start_index"] != 2 for _, group in droppable_records(messages))
+
+
+def test_groups_reading_the_same_records_share_one_text_and_one_parse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def standing(index: int, text: str) -> _RecordStanding:
+        return _RecordStanding(index, text, frozenset(), Counter())
+
+    kept = [standing(100, "kept record")]
+    dropped = [standing(index, f"gone {index}") for index in (10, 20)]
+    parsed: list[str] = []
+
+    def counting(text: str) -> dict[int, tuple[str, str]]:
+        parsed.append(text)
+        return {}
+
+    monkeypatch.setattr("maf_compaction._toolsummary._table_rows", counting)
+    coverage = _RecordCoverage(kept, dropped, Counter())
+    ends = [0, 3, 5, 12, 15, 25, 30, 40]
+
+    texts = {end: coverage.text({"end_index": end}) for end in ends}
+    for end in ends:
+        coverage.rows({"end_index": end})
+
+    for end in ends:
+        read = sorted([*kept, *(r for r in dropped if r.index > end)], key=lambda r: r.index)
+        assert texts[end] == "\n".join(record.text for record in read)
+    # Three read sets: in front of both drops, between them, and behind both.
+    assert len(parsed) == len(set(texts.values())) == 3
