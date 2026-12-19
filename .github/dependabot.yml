@@ -101,6 +101,7 @@ updates:
   - package-ecosystem: "docker"
     open-pull-requests-limit: 0
     directories:
+      - "/images/azure-diagrams-sandbox"
       - "/images/azure-pricing-sandbox"
       - "/images/bicep-docker-sbx"
       - "/images/bicep-sandbox"

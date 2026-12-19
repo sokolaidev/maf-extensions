@@ -500,6 +500,60 @@ def test_layout_timeout_and_output_flood_are_bounded(monkeypatch: pytest.MonkeyP
             renderer._dot("", time.monotonic() + 5)
 
 
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        ("-V", "Provision native Graphviz"),
+        ("-Tpng", "Provision Graphviz PNG libraries/plugins"),
+        ("-Tplain", "Graphviz could not lay out this graph"),
+    ],
+)
+def test_nonzero_graphviz_exit_identifies_the_failed_phase(monkeypatch, failure, message):
+    popen = subprocess.Popen
+    commands = []
+
+    def launch(command, **kwargs):
+        flag = command[-1]
+        commands.append(flag)
+        code = {
+            "-V": "print('dot - graphviz version test')",
+            "-Tpng": r"import sys; sys.stdout.buffer.write(b'\x89PNG\r\n\x1a\ncontentIEND\xaeB`\x82')",
+        }
+        return popen([sys.executable, "-c", "exit(1)" if flag == failure else code[flag]], **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    with pytest.raises(renderer.ConversionError, match=message):
+        renderer._dot("digraph {}", time.monotonic() + 5)
+    assert commands[-1] == failure
+
+
+def test_graphviz_preflight_checks_native_png_before_layout(monkeypatch):
+    commands = []
+
+    def capture(descriptor, deadline, command):
+        commands.append(command)
+        if command[-1] == "-V":
+            return b"", b"dot - graphviz version test"
+        return b"\x89PNG\r\n\x1a\ncontentIEND\xaeB`\x82", b""
+
+    monkeypatch.setattr(renderer, "_capture_graphviz", capture)
+    renderer._probe_graphviz(time.monotonic() + 5)
+    assert commands == [["dot", "-V"], ["dot", "-Tpng"]]
+    monkeypatch.setattr(renderer, "_capture_graphviz", lambda *args: (b"", b"graphviz"))
+    with pytest.raises(renderer.ConversionError, match="PNG libraries/plugins"):
+        renderer._probe_graphviz(time.monotonic() + 5)
+    monkeypatch.setattr(
+        renderer,
+        "_capture_graphviz",
+        lambda *args: (
+            b"\x89PNG\r\n\x1a\ncontentIEND\xaeB`\x82",
+            b"graphviz: required plugin unavailable",
+        ),
+    )
+    with pytest.raises(renderer.ConversionError, match="PNG libraries/plugins"):
+        renderer._probe_graphviz(time.monotonic() + 5)
+
+
 def test_cli_never_writes_a_partial_file(tmp_path: Path):
     document = ET.Element("mxfile")
     ET.SubElement(document, "diagram", id="good").append(model(positioned=True))
