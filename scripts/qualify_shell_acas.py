@@ -100,51 +100,59 @@ async def qualify(report: dict[str, Any]) -> None:
             ]
             if len(set(matches)) != 1:
                 raise ValueError("Import the exact shell digest once into this sandbox group")
-            report.update(image=reference, diskImage=matches[0])
-            backend = ObservedBackend(config, client)
-            report["sandboxes"] = backend.observed
-            report["runtimeDevices"] = backend.runtime_devices
-            router = SandboxRouter([backend], min_isolation=backend.isolation)
-            scope = "shell-qualification-" + uuid.uuid4().hex
-            context = CallerContext(
-                current_scope=lambda: scope,
-                current_thread_id=lambda: "test",
-                list_files=InMemoryStore.list,
+            await qualify_snapshot(report, config, client, reference, matches[0])
+
+
+async def qualify_snapshot(
+    report: dict[str, Any],
+    config: AcasSandboxConfig,
+    client: SandboxGroupClient,
+    reference: str,
+    identity: str,
+) -> None:
+    """Exercise both analyzers on the selected snapshot before accepting its digest."""
+    report.update(image=reference, diskImage=identity)
+    backend = ObservedBackend(config, client)
+    report["sandboxes"] = backend.observed
+    report["runtimeDevices"] = backend.runtime_devices
+    router = SandboxRouter([backend], min_isolation=backend.isolation)
+    scope = "shell-qualification-" + uuid.uuid4().hex
+    context = CallerContext(
+        current_scope=lambda: scope,
+        current_thread_id=lambda: "test",
+        list_files=InMemoryStore.list,
+    )
+    try:
+        for name, flavor, path, code, expected in CASES:
+            before = len(backend.observed)
+            store = InMemoryStore({path: code})
+            [tool] = make_shell_tools(
+                router,
+                cast("AgentFileStore", store),
+                "shell-test",
+                context,
+                flavor=flavor,
+                image=reference,
+                image_id=identity,
             )
-            try:
-                for name, flavor, path, code, expected in CASES:
-                    before = len(backend.observed)
-                    store = InMemoryStore({path: code})
-                    [tool] = make_shell_tools(
-                        router,
-                        cast("AgentFileStore", store),
-                        "shell-test",
-                        context,
-                        flavor=flavor,
-                        image=reference,
-                        image_id=matches[0],
-                    )
-                    result = await tool.func(files=[path])
-                    rendered = "\n".join(str(item.text) for item in result)
-                    if (
-                        str(result[0].text) != COMPLETED_TEXT
-                        or f"Result: {expected}" not in rendered
-                    ):
-                        raise ValueError(f"{name}: unexpected tool result: {rendered}")
-                    if store.files != {path: code}:
-                        raise ValueError(f"{name}: source store changed")
-                    await require_absent(client, backend.observed[before:])
-                    report["cases"].append({"case": name, "result": expected, "disposed": True})
-            finally:
-                try:
-                    purge = await router.dispose_scope(scope, "test")
-                    if purge.undisposed is not None:
-                        raise ValueError(f"Shell scope purge incomplete: {purge.undisposed}")
-                    if backend.observed:
-                        await require_absent(client, backend.observed)
-                finally:
-                    await backend.aclose()
-            report["passed"] = True
+            result = await tool.func(files=[path])
+            rendered = "\n".join(str(item.text) for item in result)
+            if str(result[0].text) != COMPLETED_TEXT or f"Result: {expected}" not in rendered:
+                raise ValueError(f"{name}: unexpected tool result: {rendered}")
+            if store.files != {path: code}:
+                raise ValueError(f"{name}: source store changed")
+            await require_absent(client, backend.observed[before:])
+            report["cases"].append({"case": name, "result": expected, "disposed": True})
+    finally:
+        try:
+            purge = await router.dispose_scope(scope, "test")
+            if purge.undisposed is not None:
+                raise ValueError(f"Shell scope purge incomplete: {purge.undisposed}")
+            if backend.observed:
+                await require_absent(client, backend.observed)
+        finally:
+            await backend.aclose()
+    report["passed"] = True
 
 
 def main() -> None:

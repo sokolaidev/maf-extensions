@@ -1,4 +1,4 @@
-"""Import and qualify a published sample 20 image before changing live-verify."""
+"""Import and qualify a published sandbox image before changing live-verify."""
 
 from __future__ import annotations
 
@@ -8,26 +8,40 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+import qualify_shell_acas
 from acas_qualification import require_absent
 from azure.containerapps.sandbox.aio import SandboxGroupClient
 from azure.identity.aio import AzureCliCredential
+from check_drawio_docker import _input as drawio_input
 from container_release import PREFIX, ROOT, require_digest
 from container_release_history import GitHub, History
-from maf_sandbox import CallerContext, SandboxKey, SandboxRouter, SandboxSpec
+from drawio_qualification import geometry
+from maf_sandbox import (
+    CallerContext,
+    Egress,
+    SandboxKey,
+    SandboxRouter,
+    SandboxSpec,
+    make_file_system_sink,
+)
 from maf_sandbox.maf import COMPLETED_TEXT
 from maf_sandbox.testing import InMemoryStore
 from maf_sandbox_acas import AcasSandboxBackend, AcasSandboxConfig, disk_image_base
+from maf_sandbox_bicep import make_bicep_tools
+from maf_sandbox_drawio import make_drawio_tools
 from maf_sandbox_terraform import make_terraform_tools
-from pull_live_image import PROFILE_ENV, resolve, revision
+from pull_live_image import ACAS_PROFILE_ENV, resolve, revision
 
 if TYPE_CHECKING:
     from agent_framework import AgentFileStore
 
-PROFILES = ("terraform-random", "opentofu-random")
+PROFILES = tuple(ACAS_PROFILE_ENV)
 IMPORTER = ROOT / "packages/maf-sandbox-acas/scripts/import_disk_image.py"
 
 
@@ -95,12 +109,17 @@ async def ensure_snapshot(client: SandboxGroupClient, config: AcasSandboxConfig,
 class ObservedBackend(AcasSandboxBackend):
     """Record acquired sandbox IDs for independent deletion checks."""
 
-    def __init__(self, config: AcasSandboxConfig) -> None:
+    def __init__(self, config: AcasSandboxConfig, image: str, identity: str) -> None:
         super().__init__(config)
+        self.image = image
+        self.identity = identity
         self.observed: list[str] = []
 
     async def acquire(self, key: SandboxKey, spec: SandboxSpec) -> Any:
-        sandbox = await super().acquire(key, spec)
+        if spec.image != self.image or spec.image_id not in (None, self.identity):
+            raise ValueError("ACAS tool requested a different image")
+        # Draw.io takes only a registry reference. Pin the verified snapshot at acquisition.
+        sandbox = await super().acquire(key, replace(spec, image_id=self.identity))
         self.observed.append(sandbox.instance_id)
         return sandbox
 
@@ -123,8 +142,59 @@ def verify_result(rendered: list[str], engine: str, version: str) -> None:
         raise ValueError(f"ACAS failed the {engine} {version} random provider check")
 
 
-async def qualify(profile: str, image: str) -> None:
-    """Run the actual validation tool with the sample's provider pin, without a model."""
+def verify_bicep(rendered: list[str]) -> None:
+    """Check sample 01's missing SKU and the configured lint severity."""
+    summaries = [
+        json.loads(text) for text in rendered if text.startswith('{"type":"bicep_diagnostics"')
+    ]
+    if rendered[:2] != [COMPLETED_TEXT, "Result: invalid"] or len(summaries) != 1:
+        raise ValueError("ACAS did not return Bicep diagnostics")
+    diagnostics = summaries[0]["diagnostics"]
+    if not all(
+        {"file": "files[0]", "rule": rule, "severity": severity} in diagnostics
+        for rule, severity in (("BCP035", "warning"), ("no-unused-params", "error"))
+    ):
+        raise ValueError("ACAS failed the Bicep build and lint check")
+
+
+async def probe(
+    router: SandboxRouter, context: CallerContext, profile: str, image: str, identity: str
+) -> str:
+    """Require the workload's actual tool result without a model."""
+    if profile == "bicep":
+        store = InMemoryStore(
+            {"main.bicep": (ROOT / "samples/01_acas_bicep/main.bicep").read_text("utf-8")}
+        )
+        [tool] = make_bicep_tools(
+            router,
+            cast("AgentFileStore", store),
+            "check",
+            context,
+            image=image,
+            image_id=identity,
+            egress=Egress.CLOSED,
+        )
+        result = await tool.func(files=["main.bicep"])
+        verify_bicep([str(item.text) for item in result])
+        return "Bicep build and lint"
+    if profile == "drawio":
+        with tempfile.TemporaryDirectory() as output:
+            [tool] = make_drawio_tools(
+                router,
+                "check",
+                context,
+                make_file_system_sink(Path(output), existing="refuse"),
+                image=image,
+            )
+            result = await tool.func(xml=drawio_input(False))
+            if [item.text for item in result][:2] != [COMPLETED_TEXT, "Result: created"]:
+                raise ValueError("ACAS failed to create the editable draw.io diagram")
+            geometry(
+                (Path(output) / "diagram.drawio").read_bytes(), preserve=True, positioned=False
+            )
+        return "draw.io automatic layout"
+    if profile not in ("terraform-random", "opentofu-random"):
+        raise ValueError("Unsupported ACAS validation profile")
     engine: Literal["terraform", "opentofu"] = (
         "terraform" if profile == "terraform-random" else "opentofu"
     )
@@ -133,12 +203,22 @@ async def qualify(profile: str, image: str) -> None:
     store = InMemoryStore(
         {"main.tf": (ROOT / "samples/20_terraform_validation/main.tf").read_text("utf-8")}
     )
-    scope = "acas-image-" + uuid.uuid4().hex
-    context = CallerContext(
-        current_scope=lambda: scope,
-        current_thread_id=lambda: "check",
-        list_files=InMemoryStore.list,
+    [tool] = make_terraform_tools(
+        router,
+        cast("AgentFileStore", store),
+        "check",
+        context,
+        engine=engine,
+        image=image,
+        image_id=identity,
     )
+    result = await tool.func(files=["main.tf"])
+    verify_result([str(item.text) for item in result], engine, version)
+    return f"{engine} {version}, sample 20 provider validation"
+
+
+async def qualify(profile: str, image: str) -> None:
+    """Validate the selected snapshot and verify service-side cleanup before promotion."""
     config = AcasSandboxConfig(
         endpoint=os.environ["ACAS_SANDBOX_ENDPOINT"],
         subscription_id=os.environ["ACAS_SANDBOX_SUBSCRIPTION_ID"],
@@ -156,31 +236,33 @@ async def qualify(profile: str, image: str) -> None:
         ) as client,
     ):
         identity = await ensure_snapshot(client, config, image)
-        backend = ObservedBackend(config)
-        router = SandboxRouter([backend], min_isolation=backend.isolation)
-        try:
-            [tool] = make_terraform_tools(
-                router,
-                cast("AgentFileStore", store),
-                "check",
-                context,
-                engine=engine,
-                image=image,
-                image_id=identity,
+        if profile == "shell":
+            await qualify_shell_acas.qualify_snapshot(
+                {"cases": []}, config, client, image, identity
             )
-            result = await tool.func(files=["main.tf"])
-            verify_result([str(item.text) for item in result], engine, version)
-            await require_absent(client, backend.observed)
-        finally:
+            checked = "Bash and PowerShell analyzers"
+        else:
+            scope = "acas-image-" + uuid.uuid4().hex
+            context = CallerContext(
+                current_scope=lambda: scope,
+                current_thread_id=lambda: "check",
+                list_files=InMemoryStore.list,
+            )
+            backend = ObservedBackend(config, image, identity)
+            router = SandboxRouter([backend], min_isolation=backend.isolation)
             try:
-                purge = await router.dispose_scope(scope, "check")
-                if purge.undisposed is not None or purge.disposed:
-                    raise ValueError("ACAS per-call cleanup failed")
+                checked = await probe(router, context, profile, image, identity)
+                await require_absent(client, backend.observed)
             finally:
-                await backend.aclose()
+                try:
+                    purge = await router.dispose_scope(scope, "check")
+                    if purge.undisposed is not None or purge.disposed:
+                        raise ValueError("ACAS per-call cleanup failed")
+                finally:
+                    await backend.aclose()
         if await snapshot_id(client, image) != identity:
             raise ValueError("ACAS snapshot changed during validation")
-        print(f"Verified {engine} {version}, sample 20 provider validation and disposal")
+        print(f"Verified {checked} and disposal")
 
 
 def main() -> None:
@@ -189,7 +271,7 @@ def main() -> None:
     parser.add_argument("--profile", required=True, choices=PROFILES)
     parser.add_argument("--version", default="")
     args = parser.parse_args()
-    variable = PROFILE_ENV[args.profile]
+    variable = ACAS_PROFILE_ENV[args.profile]
     previous = os.environ[variable]
     if not previous or len(previous.splitlines()) != 1 or previous != previous.strip():
         raise ValueError(f"Invalid live-verify setting for {variable}")

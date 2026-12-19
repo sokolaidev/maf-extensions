@@ -5,11 +5,13 @@ import json
 import os
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import test_drawio_qualification as drawio_fixture
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,6 +24,13 @@ PROFILE = "opentofu-random"
 DIGEST = "sha256:" + "a" * 64
 IMAGE = f"{publish.PREFIX}/{PROFILE}@{DIGEST}"
 WORKFLOWS = ROOT / ".github/workflows"
+TARGETS = {
+    "bicep": ("sample-01", "BICEP_SANDBOX_IMAGE"),
+    "drawio": ("sample-18", "DRAWIO_SANDBOX_IMAGE"),
+    "shell": ("shell-acas", "MAF_SHELL_ACAS_IMAGE"),
+    "terraform-random": ("sample-20-acas-terraform", "TERRAFORM_SANDBOX_IMAGE"),
+    "opentofu-random": ("sample-20-acas-opentofu", "OPENTOFU_SANDBOX_IMAGE"),
+}
 
 
 def test_publication_requires_delivery_and_isolates_the_environment_writer():
@@ -42,9 +51,15 @@ def test_publication_requires_delivery_and_isolates_the_environment_writer():
     assert set(triggers["workflow_dispatch"]["inputs"]["profile"]["options"]) == set(
         publish.PROFILES
     )
-    assert all(f'"{profile}"' in job["if"] for profile in publish.PROFILES)
+    assert set(publish.PROFILES) == set(TARGETS)
+    assert set(json.loads(job["if"].split("fromJSON('")[1].split("')")[0])) == set(TARGETS)
     assert workflow["concurrency"]["cancel-in-progress"] is False
     qualify, promote = (workflow["jobs"][key] for key in ("qualify", "promote"))
+    for profile, (_, variable) in TARGETS.items():
+        assert images.ACAS_PROFILE_ENV[profile] == variable
+        kind = "terraform" if profile.endswith("-random") else profile
+        assert images.PROFILE_PACKAGE[profile] == f"maf-sandbox-{kind}"
+        assert qualify["steps"][-1]["env"][variable] == "${{ vars." + variable + " }}"
     assert "github.ref == 'refs/heads/main'" in qualify["if"]
     assert qualify["environment"] == promote["environment"] == "live-verify"
     assert (
@@ -67,12 +82,15 @@ def test_publication_requires_delivery_and_isolates_the_environment_writer():
 
 @pytest.mark.skipif(sys.platform != "linux", reason="production Bash integration runs on Linux")
 @pytest.mark.parametrize("case", ["changed", "same", "race", "readback", "misrouted", "tag"])
-def test_promotion_only_writes_verified_image(tmp_path, case):
+@pytest.mark.parametrize("profile", TARGETS)
+def test_promotion_only_writes_verified_image(tmp_path, case, profile):
+    _, variable = TARGETS[profile]
+    image = f"{publish.PREFIX}/{profile}@{DIGEST}"
     workflow = yaml.safe_load((WORKFLOWS / "publish-acas-image.yml").read_text())
     run = workflow["jobs"]["promote"]["steps"][-1]["run"]
     stub = """
     gh() {
-        [[ "$1" == api && "$2" == repos/sokolaidev/maf-extensions/environments/live-verify/variables/OPENTOFU_SANDBOX_IMAGE ]] || exit 2
+        [[ "$1" == api && "$2" == repos/sokolaidev/maf-extensions/environments/live-verify/variables/$EXPECTED ]] || exit 2
         if [[ "$3" == --jq ]]; then
             cat current
         else
@@ -82,7 +100,7 @@ def test_promotion_only_writes_verified_image(tmp_path, case):
         fi
     }
     """
-    current = {"same": IMAGE, "race": "another"}.get(case, "previous")
+    current = {"same": image, "race": "another"}.get(case, "previous")
     (tmp_path / "current").write_text(current)
     result = subprocess.run(
         ["bash", "--noprofile", "--norc", "-c", stub + run],
@@ -93,13 +111,12 @@ def test_promotion_only_writes_verified_image(tmp_path, case):
             "GITHUB_REPOSITORY": "sokolaidev/maf-extensions",
             "GITHUB_STEP_SUMMARY": "summary",
             "PREVIOUS": "previous",
-            "PROFILE": PROFILE,
-            "IMAGE": IMAGE
-            if case != "tag"
-            else "ghcr.io/sokolaidev/maf-extensions/opentofu-random:latest",
-            "VARIABLE": "TERRAFORM_SANDBOX_IMAGE"
+            "PROFILE": profile,
+            "EXPECTED": variable,
+            "IMAGE": image if case != "tag" else f"{publish.PREFIX}/{profile}:latest",
+            "VARIABLE": next(v for _, v in TARGETS.values() if v != variable)
             if case == "misrouted"
-            else "OPENTOFU_SANDBOX_IMAGE",
+            else variable,
         },
         capture_output=True,
     )
@@ -111,10 +128,18 @@ def test_promotion_only_writes_verified_image(tmp_path, case):
 @pytest.mark.parametrize("profile", publish.PROFILES)
 def test_published_sample_compares_authenticated_digest_before_login(profile, monkeypatch):
     workflow = yaml.safe_load((WORKFLOWS / "verify-live.yml").read_text())
-    job = workflow["jobs"]["sample-20-acas-" + profile.split("-")[0]]
+    name, variable = TARGETS[profile]
+    job = workflow["jobs"][name]
+    assert job["steps"][0]["with"]["fetch-depth"] == 0
     assert job["permissions"]["attestations"] == "read"
     steps = job["steps"]
     check = next(s for s in steps if "--check-acas" in s.get("run", ""))
+    harness = next(s for s in steps if s.get("with", {}).get("path") == ".harness")
+    assert steps.index(harness) < steps.index(check)
+    # Catalogue validation reads images/release-profiles.json beside the harness scripts.
+    if "sparse-checkout" in harness["with"]:
+        assert {"scripts", "images"} <= set(harness["with"]["sparse-checkout"].splitlines())
+    assert (job.get("env", {}) | check["env"])[variable] == "${{ vars." + variable + " }}"
     assert check["if"] == "env.SOURCE == 'published'"
     assert f"--profile {profile}" in check["run"]
     assert steps.index(check) < next(
@@ -125,9 +150,11 @@ def test_published_sample_compares_authenticated_digest_before_login(profile, mo
     image = f"{publish.PREFIX}/{profile}@{DIGEST}"
     monkeypatch.setattr(images, "resolve", lambda *_: {"image": image})
     monkeypatch.setattr(images, "pull_image", lambda *_: pytest.fail("Unexpected Docker pull"))
-    monkeypatch.setenv(images.PROFILE_ENV[profile], image)
+    monkeypatch.setenv(variable, image)
     images.main()
-    monkeypatch.setenv(images.PROFILE_ENV[profile], image[:-1] + "b")
+    if profile == "shell":
+        monkeypatch.setenv("SHELL_SANDBOX_IMAGE", image)
+    monkeypatch.setenv(variable, image[:-1] + "b")
     with pytest.raises(SystemExit):
         images.main()
 
@@ -169,15 +196,18 @@ def test_snapshot_is_unique_and_bound_to_the_import_result(monkeypatch, failure)
 
 
 @pytest.mark.parametrize("failure", [None, "older", "drift", "undelivered", "cleanup", "evidence"])
-def test_no_candidate_output_before_full_qualification(monkeypatch, tmp_path, failure):
-    key = f"{PROFILE}/0.4.2"
+@pytest.mark.parametrize("target", TARGETS)
+def test_no_candidate_output_before_full_qualification(monkeypatch, tmp_path, failure, target):
+    _, variable = TARGETS[target]
+    expected = f"{publish.PREFIX}/{target}@{DIGEST}"
+    key = f"{target}/0.4.2"
     record = {
-        "profile": PROFILE,
+        "profile": target,
         "registryDigest": DIGEST,
         "state": "completed",
         "delivery": "complete",
     }
-    catalogue = {"current": {PROFILE: key}, "releases": {key: record}}
+    catalogue = {"current": {target: key}, "releases": {key: record}}
     if failure == "undelivered":
         record["delivery"] = "pending"
     monkeypatch.setattr(
@@ -190,12 +220,12 @@ def test_no_candidate_output_before_full_qualification(monkeypatch, tmp_path, fa
     def select(*args):
         if failure == "evidence":
             raise ValueError("unverified")
-        return {"image": IMAGE}
+        return {"image": expected}
 
     monkeypatch.setattr(publish, "resolve", select)
 
     async def qualify(profile, image):
-        assert (profile, image) == (PROFILE, IMAGE)
+        assert (profile, image) == (target, expected)
         if failure == "drift":
             record["registryDigest"] = "sha256:" + "b" * 64
         if failure == "cleanup":
@@ -205,14 +235,14 @@ def test_no_candidate_output_before_full_qualification(monkeypatch, tmp_path, fa
     monkeypatch.setattr(publish, "qualify", check)
     output = tmp_path / "candidate"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
-    monkeypatch.setenv("OPENTOFU_SANDBOX_IMAGE", "previous")
+    monkeypatch.setenv(variable, "previous")
     monkeypatch.setattr(
         sys,
         "argv",
         [
             "publish_acas_image.py",
             "--profile",
-            PROFILE,
+            target,
             "--version",
             "0.1.0" if failure == "older" else "0.4.2",
         ],
@@ -223,10 +253,7 @@ def test_no_candidate_output_before_full_qualification(monkeypatch, tmp_path, fa
         assert not output.exists()
     else:
         publish.main()
-        assert (
-            output.read_text()
-            == f"variable=OPENTOFU_SANDBOX_IMAGE\nimage={IMAGE}\nprevious=previous\n"
-        )
+        assert output.read_text() == f"variable={variable}\nimage={expected}\nprevious=previous\n"
     assert check.await_count == int(failure not in ("older", "undelivered", "evidence"))
 
 
@@ -248,3 +275,117 @@ def test_engine_version_and_provider_error_both_matter():
         publish.verify_result(result, "opentofu", "1.13.1")
     with pytest.raises(ValueError):
         publish.verify_result(result[:-1], "opentofu", "1.13.11")
+
+
+@pytest.mark.parametrize("missing", [None, "no-unused-params", "BCP035"])
+def test_bicep_requires_build_and_lint_diagnostics(monkeypatch, missing):
+    diagnostics = [
+        {"file": "files[0]", "rule": rule, "severity": severity}
+        for rule, severity in (("BCP035", "warning"), ("no-unused-params", "error"))
+        if rule != missing
+    ]
+    reply = [
+        SimpleNamespace(text=t)
+        for t in (
+            publish.COMPLETED_TEXT,
+            "Result: invalid",
+            json.dumps(
+                {"type": "bicep_diagnostics", "diagnostics": diagnostics}, separators=(",", ":")
+            ),
+        )
+    ]
+    tool = AsyncMock(return_value=reply)
+    image = f"{publish.PREFIX}/bicep@{DIGEST}"
+
+    def build(router, store, agent, context, **options):
+        assert "storageAccount" in store.files["main.bicep"]
+        assert options == {"image": image, "image_id": "id", "egress": publish.Egress.CLOSED}
+        return [SimpleNamespace(func=tool)]
+
+    monkeypatch.setattr(publish, "make_bicep_tools", build)
+    probe = publish.probe(MagicMock(), MagicMock(), "bicep", image, "id")
+    if missing:
+        with pytest.raises(ValueError, match="build and lint"):
+            asyncio.run(probe)
+    else:
+        asyncio.run(probe)
+    tool.assert_awaited_once_with(files=["main.bicep"])
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_drawio_requires_actual_layout(monkeypatch, valid):
+    image = f"{publish.PREFIX}/drawio@{DIGEST}"
+    monkeypatch.setattr(publish, "make_file_system_sink", lambda directory, **_: directory)
+
+    def draw(router, agent, context, destination, **options):
+        assert options == {"image": image}
+
+        async def create(xml):
+            assert xml == publish.drawio_input(False)
+            if valid:
+                xml = ET.tostring(drawio_fixture.document(positioned=False), encoding="unicode")
+            (destination / "diagram.drawio").write_text(xml)
+            return [
+                SimpleNamespace(text=publish.COMPLETED_TEXT),
+                SimpleNamespace(text="Result: created"),
+            ]
+
+        return [SimpleNamespace(func=create)]
+
+    monkeypatch.setattr(publish, "make_drawio_tools", draw)
+    probe = publish.probe(MagicMock(), MagicMock(), "drawio", image, "id")
+    if valid:
+        asyncio.run(probe)
+    else:
+        with pytest.raises(ValueError, match="geometry"):
+            asyncio.run(probe)
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_shell_qualifies_candidate_and_rechecks_snapshot(monkeypatch, changed):
+    for key in ("ENDPOINT", "SUBSCRIPTION_ID", "RESOURCE_GROUP", "GROUP"):
+        monkeypatch.setenv("ACAS_SANDBOX_" + key, "test")
+    image = f"{publish.PREFIX}/shell@{DIGEST}"
+    monkeypatch.setenv("MAF_SHELL_ACAS_IMAGE", "previous")
+    monkeypatch.setattr(publish, "AzureCliCredential", MagicMock())
+    monkeypatch.setattr(publish, "SandboxGroupClient", MagicMock())
+    monkeypatch.setattr(publish, "ensure_snapshot", AsyncMock(return_value="id"))
+    monkeypatch.setattr(
+        publish, "snapshot_id", AsyncMock(return_value="different" if changed else "id")
+    )
+    check = AsyncMock()
+    monkeypatch.setattr(publish.qualify_shell_acas, "qualify_snapshot", check)
+    if changed:
+        with pytest.raises(ValueError, match="snapshot changed"):
+            asyncio.run(publish.qualify("shell", image))
+    else:
+        asyncio.run(publish.qualify("shell", image))
+    assert check.await_args.args[-2:] == (image, "id")
+
+
+@pytest.mark.parametrize("mismatch", [None, "image", "snapshot"])
+def test_acquisition_pins_only_the_selected_snapshot(monkeypatch, mismatch):
+    image = f"{publish.PREFIX}/drawio@{DIGEST}"
+    config = publish.AcasSandboxConfig(
+        endpoint="https://example.test",
+        subscription_id="sub",
+        resource_group="rg",
+        sandbox_group="group",
+    )
+    backend = publish.ObservedBackend(config, image, "id")
+    acquire = AsyncMock(return_value=SimpleNamespace(instance_id="physical"))
+    monkeypatch.setattr(publish.AcasSandboxBackend, "acquire", acquire)
+    spec = publish.SandboxSpec(
+        kind="drawio",
+        image=IMAGE if mismatch == "image" else image,
+        image_id="different" if mismatch == "snapshot" else None,
+    )
+    key = MagicMock()
+    if mismatch:
+        with pytest.raises(ValueError, match="different image"):
+            asyncio.run(backend.acquire(key, spec))
+        acquire.assert_not_awaited()
+    else:
+        asyncio.run(backend.acquire(key, spec))
+        assert acquire.await_args.args[1].image_id == "id"
+        assert backend.observed == ["physical"]
