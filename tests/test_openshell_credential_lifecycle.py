@@ -820,6 +820,8 @@ def test_persistent_control_session_requires_finite_budget(probe, seconds):
         "final",
         "expiry_before",
         "expiry_after",
+        "detach_expiry",
+        "detach_fresh_delivered",
         "profile_no_revocation",
         "profile_transport",
         "profile_expiry_before",
@@ -845,10 +847,21 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
     from collections import defaultdict
     from urllib.parse import urlsplit
 
-    async def transport(guest, profile, client, mint, ip, host, reconcile, record):
-        assert profile.endpoint_path in probe.PROFILE_EDIT_PATHS
+    async def transport(guest, profile, client, mint, ip, host, reconcile, record, *, detach=None):
         assert mint == state.issuer.latest
-        record("transport", {"complete": True, "guest_continuity_observed": True})
+        if detach is None:
+            assert profile.endpoint_path in probe.PROFILE_EDIT_PATHS
+            row = {"transition": "description_only"}
+        else:
+            assert state.attached and state.attaches == 1
+            receipt = await detach()
+            assert not state.attached and receipt.receipt_id == "detached"
+            row = {
+                "transition": "provider_detach",
+                "revoked_observed_ns": probe.time.monotonic_ns(),
+            }
+        record("transport", row)
+        return row
 
     monkeypatch.setattr(probe, "measure_transport", transport)
     origin, cleanup = [], []
@@ -1014,6 +1027,9 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
                     state.now = state.recovered["expires_at"] - 34
             else:
                 cleanup.append("detach")
+                if fault == "detach_expiry":
+                    state.now = state.issuer.latest["expires_at"] - 34
+                return NS(receipt_id="detached")
 
     class Guest:
         def __init__(self, *args, **kwargs):
@@ -1063,7 +1079,10 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
             ):
                 state.clock += 31
             if source != "none" and (
-                not state.attached or source == "original" and state.epoch > 1
+                not state.attached
+                and fault != "detach_fresh_delivered"
+                or source == "original"
+                and state.epoch > 1
             ):
                 if state.attaches == 2 and fault == "expiry_after":
                     state.now = state.recovered["expires_at"] - 34
@@ -1144,9 +1163,14 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
         assert state.requests == (24 if fault == "generation" else 25)
         result = fixture.report["credentials"]["barriers"][-1]
         assert result["winning_path"] == probe.PROFILE_EDIT_PATHS[0]
-        assert fixture.report["credentials"]["transport"] == [
-            {"complete": True, "guest_continuity_observed": True}
-        ]
+        detach, description = fixture.report["credentials"]["transport"]
+        assert detach["transition"] == "provider_detach"
+        assert (
+            detach["revoked_to_fresh_refusal_ns"]
+            == (detach["fresh_refusal_observed_ns"] - detach["revoked_observed_ns"])
+            >= 0
+        )
+        assert description["transition"] == "description_only"
         assert fixture.report["credentials"]["transport_qualification"] == {
             "authority_change": "unqualified",
             "edit_acknowledgement_guarantees_revocation": False,
@@ -1200,6 +1224,7 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
             if fault
             in (
                 "profile_no_revocation",
+                "detach_fresh_delivered",
                 "profile_retained_old_reference",
                 "restore_no_revive",
                 "restore_narrowed_reference",
