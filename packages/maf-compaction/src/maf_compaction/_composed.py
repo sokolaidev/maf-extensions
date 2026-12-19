@@ -2527,19 +2527,19 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             message; no message is changed. Default None: every mark holds.
         refetchable_tools: Names of tools whose older results can be fetched again, or a
             mapping from tool names to fixed notices. Mixed batches retain ordinary record behavior.
-            A prompt still over its budget at the end of a pass, after any shedding, gets a
+            A prompt still over its budget at the end of a pass, before any shedding, gets a
             notice in every qualifying group wherever it sits, oldest first, until it fits. The
             rounds the model has not answered are left, and so is everything at or before the
             last retained reasoning block unless ``overflow_policy`` is ``"shed"``.
         drop_records_over_budget: Off by default. On, a prompt still over its budget after
-            that excludes whole records, oldest first, until it fits, and their content is gone
-            for good: :attr:`records_dropped` counts them, each sends a ``records_dropped``
-            merge event, and their message IDs are logged at WARNING. Only a record a merge
-            could replace is taken, so never one held by the host or another strategy, and
-            never the newest record, a record in the fallback's head or tail, or, unless
-            ``overflow_policy`` is ``"shed"``, one at or before the last retained reasoning
-            block. The dropped records are kept in :meth:`decision_state` and stay dropped on
-            every later pass.
+            those notices and the shed excludes whole records, oldest first, until it fits, and
+            their content is gone for good: :attr:`records_dropped` counts them, each sends a
+            ``records_dropped`` merge event, and their message IDs are logged at WARNING. Only a
+            record a merge could replace is taken, so never one held by the host or another
+            strategy, and never the newest record, a record in the fallback's head or tail, or,
+            unless ``overflow_policy`` is ``"shed"``, one at or before the last retained
+            reasoning block. The dropped records are kept in :meth:`decision_state` and stay
+            dropped on every later pass.
         resource_tools: Tool specs for a
             :class:`~._superseded.SupersededResourceCompactionStrategy` stage. Empty, the
             default, switches it off unless a result hook is supplied. When enabled it runs as
@@ -5462,7 +5462,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             changed = later_edits = True
 
     def _enforce_budget(self, messages: list[Message], *, enforce: bool = True) -> bool:
-        """Shed unrecorded groups as a last resort, or refuse an oversized prompt.
+        """Fit an oversized prompt by its last resorts, in order, or refuse it.
+
+        Refetch notices wherever a group qualifies, then the shed of unrecorded groups, then,
+        when the host opts in, the oldest records, each only while the prompt is still over.
 
         Without ``enforce`` the list is left at its size: a stored pass that handed its chain
         to a worker sends nothing, and the next pass that sends enforces the budget.
