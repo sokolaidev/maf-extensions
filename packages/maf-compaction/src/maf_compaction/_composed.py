@@ -64,6 +64,7 @@ from agent_framework._compaction import (
     EXCLUDED_KEY,
     GROUP_ANNOTATION_KEY,
     annotate_message_groups,
+    group_messages,
     included_token_count,
     set_excluded,
 )
@@ -118,6 +119,7 @@ from ._preserve import (
     is_preserved,
     pending_result_messages,
     set_preserved,
+    stands_in,
     superseding,
 )
 from ._prompt_judging import (
@@ -243,6 +245,9 @@ from ._toolsummary import (
     build_record_message,
     consolidatable_record_groups,
     covered_tools,
+    drop_record_groups,
+    drop_records,
+    droppable_records,
     find_record_index,
     host_budget_limit,
     host_over_budget,
@@ -2302,6 +2307,10 @@ class _ChainStart:
 
 _RESOURCES_LATCHED_KEY: Final[str] = "resources_latched"
 REFETCHABLE_EDITS_KEY: Final[str] = "refetchable_edits"
+DROPPED_RECORDS_KEY: Final[str] = "dropped_records"
+#: The merge event sent once for each record an over-budget pass drops.
+RECORDS_DROPPED_EVENT: Final[str] = "records_dropped"
+_DROP_RECORDS_SETTING: Final[str] = "drop_records_over_budget"
 RESOURCE_EDITS_KEY: Final[str] = "resource_edits"
 
 
@@ -2330,6 +2339,9 @@ class ChainDecisions:
     resource_edits: tuple[tuple[str, str], ...] = ()
     refetchable_edits: tuple[str, ...] = ()
     host: HostDecisions = HostDecisions()
+    #: The records an over-budget pass dropped, each by identity with the count of record edits
+    #: accepted before it, so no later pass sends them again and each leaves where it left.
+    dropped_records: tuple[tuple[str, int], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Return the wait and record decisions as independent JSON-safe values."""
@@ -2346,6 +2358,8 @@ class ChainDecisions:
             data[_RESOURCES_LATCHED_KEY] = True
         if self.refetchable_edits:
             data[REFETCHABLE_EDITS_KEY] = list(self.refetchable_edits)
+        if self.dropped_records:
+            data[DROPPED_RECORDS_KEY] = [list(dropped) for dropped in self.dropped_records]
         if self.host.keys:
             data["host_exclusions"] = self.host.to_dict()
         if self.resource_edits:
@@ -2379,6 +2393,10 @@ class ChainDecisions:
             HostDecisions.from_dict(data["host_exclusions"])
             if "host_exclusions" in data
             else HostDecisions(),
+            tuple(
+                (str(identity), int(edits))
+                for identity, edits in cast(list[Any], data.get(DROPPED_RECORDS_KEY, []))
+            ),
         )
 
 
@@ -2420,7 +2438,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             resort and removes whole unrecorded groups, logging their message IDs at WARNING.
             ``"raise"`` retains those groups. Both raise :class:`CompactionBudgetExceeded`
             if the prompt still exceeds the budget; anchors, records and external holds
-            are never released. The budget measures messages with the supplied tokenizer;
+            are never released, except the records ``drop_records_over_budget`` drops. The
+            budget measures messages with the supplied tokenizer;
             :meth:`compact_before` also reserves the call's instructions and tool schemas.
         estimate_margin: Fraction of the sending budget left unused for tokenizer estimate
             error, in ``[0.0, 1.0)``. Direct history-storage passes do not apply this margin.
@@ -2508,6 +2527,19 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             message; no message is changed. Default None: every mark holds.
         refetchable_tools: Names of tools whose older results can be fetched again, or a
             mapping from tool names to fixed notices. Mixed batches retain ordinary record behavior.
+            A prompt still over its budget at the end of a pass, after any shedding, gets a
+            notice in every qualifying group wherever it sits, oldest first, until it fits. The
+            rounds the model has not answered are left, and so is everything at or before the
+            last retained reasoning block unless ``overflow_policy`` is ``"shed"``.
+        drop_records_over_budget: Off by default. On, a prompt still over its budget after
+            that excludes whole records, oldest first, until it fits, and their content is gone
+            for good: :attr:`records_dropped` counts them, each sends a ``records_dropped``
+            merge event, and their message IDs are logged at WARNING. Only a record a merge
+            could replace is taken, so never one held by the host or another strategy, and
+            never the newest record, a record in the fallback's head or tail, or, unless
+            ``overflow_policy`` is ``"shed"``, one at or before the last retained reasoning
+            block. The dropped records are kept in :meth:`decision_state` and stay dropped on
+            every later pass.
         resource_tools: Tool specs for a
             :class:`~._superseded.SupersededResourceCompactionStrategy` stage. Empty, the
             default, switches it off unless a result hook is supplied. When enabled it runs as
@@ -2581,6 +2613,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         merges_across_reasoning: bool = False,
         supersede_key: SupersedeKey | None = None,
         refetchable_tools: Sequence[str] | Mapping[str, str] = (),
+        drop_records_over_budget: bool = False,
         resource_tools: Sequence[ResourceTool] = (),
         resource_key: ResourceKey | None = None,
         resource_succeeded: ResourceSucceeded | None = None,
@@ -2621,6 +2654,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             raise ValueError("rewrite_gain_fraction must be in [0.0, 1.0).")
         if overflow_policy not in {"shed", "raise"}:
             raise ValueError("overflow_policy must be 'shed' or 'raise'.")
+        if type(drop_records_over_budget) is not bool:
+            raise ValueError("drop_records_over_budget must be a bool.")
         if isinstance(estimate_margin, bool) or not 0.0 <= estimate_margin < 1.0:
             raise ValueError("estimate_margin must be in [0.0, 1.0).")
         if record_budget_share is not None and (
@@ -2888,6 +2923,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self.tool_results.refetchable_tools = frozenset(self._refetch_notices)
         self._refetchable_edits: set[str] = set()
         self._refetchable_results = 0
+        # Private, so the configuration fingerprint names it only when it is on.
+        self._drop_records = drop_records_over_budget
+        self._dropped_records: dict[str, int] = {}
+        self._records_dropped = 0
         self._resources_latched = False
 
     def _merge_guard(self) -> AbstractContextManager[None]:
@@ -3435,6 +3474,20 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         return self._refetchable_results
 
     @property
+    def drop_records_over_budget(self) -> bool:
+        """Whether a prompt nothing else fits loses its oldest records."""
+        return self._drop_records
+
+    @property
+    def records_dropped(self) -> int:
+        """Records dropped to fit the budget, each counted on the pass that decided it.
+
+        Their content is no longer sent on any later call, so a count that grew over a pass is
+        the host's cue to tell the user that earlier context is gone.
+        """
+        return self._records_dropped
+
+    @property
     def resource_results_shortened(self) -> int:
         """Results the superseded-resource stage replaced with a stand-in."""
         return 0 if self._superseded is None else self._superseded.resource_results_shortened
@@ -3481,6 +3534,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             host=self._host_decisions,
             resources_latched=self._resources_latched,
             refetchable_edits=tuple(sorted(self._refetchable_edits)),
+            dropped_records=tuple(sorted(self._dropped_records.items())),
             resource_edits=()
             if self._superseded is None
             else tuple(sorted(self._superseded.accepted_edits.items())),
@@ -3507,6 +3561,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._quiet_through = decisions.quiet_through
         self._declined_behind = decisions.declined_behind
         self._refetchable_edits = set(decisions.refetchable_edits)
+        self._dropped_records = dict(decisions.dropped_records)
         self._resources_latched = decisions.resources_latched
         if self._superseded is not None:
             self._superseded.restore_accepted_edits(dict(decisions.resource_edits))
@@ -4315,6 +4370,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             composed = settings(self)
             if self._refetch_notices:
                 composed["refetchable_tools"] = self._refetch_notices
+            if self._drop_records:
+                composed[_DROP_RECORDS_SETTING] = True
             if self._host_strategies:
                 composed["host_strategies"] = list(self._host_strategies)
             if self.record_write_seconds == _DEFAULT_RECORD_WRITE_SECONDS:
@@ -5225,13 +5282,15 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """
         # First, so an edit that merged or rewrote one of these records finds it.
         replayed = self._replay_written_records(messages)
+        # Those dropped before any edit; a walk drops the rest where each edit found them.
+        dropped = self._keep_dropped(messages, before_edit=0)
         edited, settled = (
             self._walk_record_edits(messages)
             if _last_reasoning_index(messages) >= 0
             else (False, False)
         )
         shed = self._keep_shedding(messages)
-        replayed = replayed or edited or shed
+        replayed = replayed or edited or shed or dropped
         # Before the record phase counts records, so a stand-in and the pair it replaced are
         # never both counted. A walk of every edit that changed nothing, on a list nothing
         # has changed since, has already found no reshape to put back.
@@ -5411,6 +5470,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         changed = coalesce_shed_notes(messages)
         if not enforce:
             return changed
+        # A notice keeps the call to repeat, where the shed below loses the whole group.
+        if self._refetch_notices and self._over(messages):
+            changed = self._refetch_over_budget(messages) or changed
         if self._over(messages) and self.overflow_policy == "shed":
             included = [message for message in messages if not _is_excluded(message)]
             start = _ChainStart.take(messages)
@@ -5474,6 +5536,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     self._budget,
                     [message.message_id for message in lost],
                 )
+        if self._drop_records and self._over(messages):
+            changed = self._drop_oldest_records(messages) or changed
         if self._over(messages):
             self._pass_edited = self._pass_edited or changed
             if pending := pending_result_messages(messages):
@@ -5482,6 +5546,89 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 )
             raise CompactionBudgetExceeded(included_token_count(messages), self._budget)
         return changed
+
+    def _refetch_over_budget(self, messages: list[Message]) -> bool:
+        """Write refetch notices wherever a group qualifies, oldest first, until the prompt fits.
+
+        The record band is where a notice is cheap for the cache; over the budget the prompt
+        must shrink whatever the cache holds, and a result that can be fetched again is the
+        one thing here that loses nothing. Runs under either overflow policy, and only
+        ``"shed"`` lets it edit at or before the last retained reasoning block.
+        """
+        handed = self._pass_handed
+        before_edit = None if handed is None else handed.editing
+        _, fresh = notice_plan(
+            messages, self._refetch_notices, [], self._refetchable_edits, anywhere=True
+        )
+        with _yielding_when(over_budget=True, policy=self.overflow_policy):
+            barrier = _last_reasoning_index(messages)
+        excess = included_token_count(messages) - self._budget
+        written = 0
+        for edit in fresh:
+            if edit.start <= barrier or (saving := edit.saving(self.tokenizer)) <= 0:
+                continue
+            if not (results := edit.apply(before_edit)):
+                continue
+            self._refetchable_edits.add(edit.key)
+            written += results
+            excess -= saving
+            # The saving is priced on a preview, so the prompt is measured before stopping.
+            if excess <= 0 and (excess := self._remeasured(messages) - self._budget) <= 0:
+                break
+        if handed is not None:
+            handed.edited()
+        if not written:
+            return False
+        self._refetchable_results += written
+        self._remeasured(messages)
+        return True
+
+    def _drop_oldest_records(self, messages: list[Message]) -> bool:
+        """Exclude whole records, oldest first, until the prompt is within its budget.
+
+        Stops at the first record that brings the prompt to its budget: nothing is dropped for
+        headroom. What a record says is lost with it, so each is decided once, kept with the
+        count of record edits accepted before it, and dropped again on every later list.
+        """
+        spans = group_messages(messages)
+        band = self.tool_results.fallback._middle_band(messages, spans)  # pyright: ignore[reportPrivateUsage]
+        if not band:
+            return False
+        first, last = int(band[0]["start_index"]), int(band[-1]["end_index"])
+        # A reshaped record's stand-in sits behind the original that holds its place in the band.
+        for group in spans:
+            if int(group["start_index"]) == last + 1 and stands_in(
+                messages[group["start_index"] : group["end_index"] + 1]
+            ):
+                last = int(group["end_index"])
+        with _yielding_when(over_budget=True, policy=self.overflow_policy):
+            candidates = droppable_records(messages)
+        included = included_token_count(messages)
+        chosen: list[tuple[str, dict[str, Any]]] = []
+        for identity, group in candidates:
+            if included <= self._budget:
+                break
+            if int(group["start_index"]) < first or int(group["end_index"]) > last:
+                continue
+            included -= included_token_count(
+                messages[group["start_index"] : group["end_index"] + 1]
+            )
+            chosen.append((identity, group))
+        if not chosen:
+            return False
+        lost = drop_record_groups(messages, [group for _, group in chosen])
+        edits = len(self._record_order)
+        for identity, _ in chosen:
+            self._dropped_records[identity] = edits
+            self._merge_event(RECORDS_DROPPED_EVENT)
+        self._records_dropped += len(chosen)
+        logger.warning(
+            "Compaction dropped its oldest records to fit max_input_tokens=%s; "
+            "lost message IDs: %s",
+            self._budget,
+            [message.message_id for message in lost],
+        )
+        return True
 
     def _holds_for_record(
         self,
@@ -6299,6 +6446,23 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """
         return self._walk_record_edits(messages, reshape_only=reshape_only)[0]
 
+    def _keep_dropped(self, messages: list[Message], *, before_edit: int | None = None) -> bool:
+        """Drop again the records an over-budget pass dropped, found by identity.
+
+        ``before_edit`` limits it to the records dropped before that record edit was accepted:
+        an edit is put back on the records it was accepted on, so a record dropped after it
+        must still stand when it is matched, and one dropped before it must not.
+        """
+        identities = {
+            identity
+            for identity, edits in self._dropped_records.items()
+            if before_edit is None or edits <= before_edit
+        }
+        if not identities:
+            return False
+        annotate_message_groups(messages)
+        return bool(drop_records(messages, identities))
+
     def _walk_record_edits(
         self, messages: list[Message], *, reshape_only: bool = False
     ) -> tuple[bool, bool]:
@@ -6308,6 +6472,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         part of the way and taken back, and for one made on copies first: none of them says
         what a walk of fewer edits would do.
         """
+        changed, settled = self._walk_accepted_edits(messages, reshape_only=reshape_only)
+        # After the walk whatever it did: a refused one is taken back with its drops.
+        dropped = self._keep_dropped(messages)
+        return changed or dropped, settled and not dropped
+
+    def _walk_accepted_edits(
+        self, messages: list[Message], *, reshape_only: bool = False
+    ) -> tuple[bool, bool]:
         key_cache = MessageKeyCache()
         if not self._record_order or not any(replacement_identity(message) for message in messages):
             walked = self._replay_record_candidates(
@@ -6392,9 +6564,18 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         ] = {}
         restored_summaries: set[tuple[str, ...]] = set()
         applied_until = 0
+        drops_due = sorted(set(self._dropped_records.values()), reverse=True)
         for edit_index, edit in enumerate(self._record_order):
             if edit_index < applied_until or (reshape_only and edit.text is not None):
                 continue
+            if drops_due and drops_due[-1] <= edit_index:
+                while drops_due and drops_due[-1] <= edit_index:
+                    drops_due.pop()
+                if self._keep_dropped(messages, before_edit=edit_index):
+                    base.invalidate()
+                    candidates.clear()
+                    restored_summaries.clear()
+                    changed = True
             summaries = tuple(edit.summaries)
             if summaries not in restored_summaries:
                 restored = self.user_turns.replay_summaries(
@@ -6551,6 +6732,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             or self._background is not None
             or self._written_records
             or self._shed_groups
+            or self._dropped_records
             or self.tool_results.rewrite_result_text is not None
             or self.tool_results.tokenizer is not self.tokenizer
             or structural_counter(self.tokenizer) is not None
