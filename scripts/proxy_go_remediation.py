@@ -151,11 +151,36 @@ def verify_proxy(
         or {item["version"] for item in modules if item["name"] == "stdlib"} != {compiler}
     ):
         raise ValueError("Unexpected iron-proxy executable or compiler inventory")
-    pins = proxy_modules(payload.get(PROXY_MANIFEST) or (root / PROXY_MANIFEST).read_bytes())
-    for update in plan["updates"]:
-        name = update["module"]
-        if name != "stdlib" and (
-            build["modules"].get(name) != pins[name]
-            or {item["version"] for item in modules if item["name"] == name} != {pins[name]}
+    manifest = payload.get(PROXY_MANIFEST) or (root / PROXY_MANIFEST).read_bytes()
+    pins = proxy_modules(manifest)
+    targets = {update["module"] for update in plan["updates"]} - {"stdlib"}
+    if not targets <= pins.keys():
+        raise ValueError("Proxy module inventory lacks a target pin")
+
+    # go version -m records the original requirement, Syft the replacement.
+    replacements = {
+        name: (fork, version)
+        for name, old, fork, version in re.findall(
+            r"^(?:replace |\t)(\S+)(?: (v\S+))? => (\S+) (v\S+)", manifest.decode(), re.MULTILINE
+        )
+        if not old or pins.get(name) == old
+    }
+    inventory: dict[str, set[str]] = {}
+    for item in modules:
+        inventory.setdefault(item["name"], set()).add(item["version"])
+    for name, pin in pins.items():
+        binary_name, binary_pin = replacements.get(name, (name, pin))
+        # Test-only requirements can be absent from both inventories.
+        if (
+            name not in targets
+            and name not in build["modules"]
+            and binary_name not in inventory
+            and name not in inventory
+        ):
+            continue
+        if (
+            build["modules"].get(name) != pin
+            or inventory.get(binary_name) != {binary_pin}
+            or (binary_name != name and name in inventory)
         ):
             raise ValueError("Proxy module inventory differs from the proposed pin")

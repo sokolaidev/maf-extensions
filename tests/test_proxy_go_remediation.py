@@ -46,7 +46,9 @@ def mirrors(tmp_path):
         )
         (path / "dependencies/go.mod").write_bytes(
             b"module github.com/ironsh/iron-proxy\n\ngo 1.26.1\n\nrequire (\n"
-            b"\tgolang.org/x/net v0.62.0\n\tgolang.org/x/text v0.43.0 // indirect\n)\n"
+            b"\tgolang.org/x/net v0.62.0\n\tgolang.org/x/text v0.43.0 // indirect\n"
+            b"\texample.org/original v1.0.0\n)\n\n"
+            b"replace example.org/original => example.org/fork v1.1.0\n"
         )
     return root
 
@@ -155,9 +157,8 @@ def test_bot_defers_to_competing_pull(monkeypatch):
         client.request("graphql", method="POST")
 
 
-def test_proxy_qualification_requires_both_scans_and_exact_inventory(
-    mirrors, proposal, tmp_path, monkeypatch
-):
+@pytest.fixture
+def scans(mirrors, proposal, tmp_path, monkeypatch):
     results = tmp_path / "results"
     monkeypatch.setattr(remediation, "git", lambda *_: SOURCE)
     main = "github.com/ironsh/iron-proxy"
@@ -200,7 +201,7 @@ def test_proxy_qualification_requires_both_scans_and_exact_inventory(
                     "observation": {"proxyImageId": IMAGE},
                     "runtime": {
                         "goVersion": compiler,
-                        "modules": {MODULE: version},
+                        "modules": {MODULE: version, "example.org/original": "v1.0.0"},
                         "dependencyManifests": {
                             f"dependencies/{name}": hashes[
                                 f"{planner.PROXY_ROOTS[0]}/dependencies/{name}"
@@ -225,6 +226,15 @@ def test_proxy_qualification_requires_both_scans_and_exact_inventory(
                 "metadata": {"mainModule": main, "goCompiledVersion": compiler},
             }
         )
+        sbom["artifacts"].append(
+            {
+                "name": "example.org/fork",
+                "version": "v1.1.0",
+                "type": "go-module",
+                "id": "fork",
+                "locations": [{"path": GUEST}],
+            }
+        )
         report = read(evidence / "grype.json")
         if not baseline:
             report["matches"] = []
@@ -232,10 +242,46 @@ def test_proxy_qualification_requires_both_scans_and_exact_inventory(
         write(directory / "sbom.syft.json", sbom)
         write(directory / "assessment.json", scan_result(report, IMAGE, AT, sbom=sbom))
 
+    return results
+
+
+@pytest.mark.parametrize(
+    ("runtime_pin", "sbom_pin"),
+    [
+        ("v0.43.0", "v0.43.0"),
+        ("v0.43.0", "v0.44.0"),
+        ("v0.44.0", "v0.43.0"),
+        (None, "v0.44.0"),
+        ("v0.44.0", None),
+    ],
+)
+def test_inventoried_companions_must_match_both_sources(
+    mirrors, proposal, scans, runtime_pin, sbom_pin
+):
+    directory = scans / f"candidate-{PROFILE}"
+    runtime = read(directory / "runtime.json")
+    sbom = read(directory / "sbom.syft.json")
+    text = "golang.org/x/text"
+    if runtime_pin:
+        runtime["egressProxy"]["runtime"]["modules"][text] = runtime_pin
+    if sbom_pin:
+        sbom["artifacts"].append(
+            {"name": text, "version": sbom_pin, "type": "go-module", "locations": [{"path": GUEST}]}
+        )
+    payload = remediation.proposal_files(mirrors, proposal / "proposal")
+    hashes = read(directory / "qualification.json")["inputs"]
+    plan = read(proposal / "plan.json")
+    with pytest.raises(ValueError, match="module inventory"):
+        proxy.verify_proxy(mirrors, payload, hashes, runtime, sbom, plan)
+
+
+def test_proxy_qualification_requires_both_scans_and_exact_inventory(mirrors, proposal, scans):
+    results = scans
     result = remediation.qualify(mirrors, proposal, results)
     assert result["kind"] == PROFILE and result["status"] == "ready"
     assert [row["targetedFindings"] for row in result["scans"]] == [3, 0]
     candidate = results / f"candidate-{PROFILE}"
+    sbom = read(candidate / "sbom.syft.json")
     report = read(candidate / "grype.json")
     write(candidate / "grype.json", report | {"ignoredMatches": matches()})
     with pytest.raises(ValueError, match="filtered vulnerability report"):
@@ -254,7 +300,12 @@ def test_proxy_qualification_requires_both_scans_and_exact_inventory(
         remediation.qualify(mirrors, proposal, results)
     runtime["egressProxy"]["networksRemaining"] = []
     write(candidate / "runtime.json", runtime)
-    sbom = read(candidate / "sbom.syft.json")
+    fork = next(a for a in sbom["artifacts"] if a["name"] == "example.org/fork")
+    fork["version"] = "v1.0.0"
+    write(candidate / "sbom.syft.json", sbom)
+    with pytest.raises(ValueError, match="module inventory"):
+        remediation.qualify(mirrors, proposal, results)
+    fork["version"] = "v1.1.0"
     sbom["artifacts"] = [a for a in sbom["artifacts"] if a["name"] != MODULE]
     write(candidate / "sbom.syft.json", sbom)
     with pytest.raises(ValueError, match="module inventory"):
