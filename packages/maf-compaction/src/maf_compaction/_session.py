@@ -41,6 +41,7 @@ from ._carryover import (
 )
 from ._carryover import logger as _carryover_logger
 from ._composed import (
+    DROPPED_RECORDS_KEY,
     PASS_MODE_PERSISTED,
     REFETCHABLE_EDITS_KEY,
     RESOURCE_EDITS_KEY,
@@ -85,7 +86,8 @@ from ._view_digest import layout_text_digest
 #: Sessions whose strategy may keep the list its last per-call pass left.
 DEFAULT_MAX_CARRIED_VIEWS: Final[int] = 16
 #: The newest snapshot schema a stack writes. A reader accepts this one and every one before it.
-SNAPSHOT_VERSION: Final[int] = 16
+SNAPSHOT_VERSION: Final[int] = 17
+SNAPSHOT_VERSION_WITH_HOST_EXCLUSIONS: Final[int] = 16
 SNAPSHOT_VERSION_WITH_REFETCHABLE_EDITS: Final[int] = 15
 SNAPSHOT_VERSION_WITH_REPEATS: Final[int] = 14
 SNAPSHOT_VERSION_WITH_WRITTEN_RECORDS: Final[int] = 12
@@ -138,10 +140,13 @@ class CompactionStack:
         )
         decisions = strategy.get("decisions", {})
         records = decisions.get("records", {}) if composed else strategy
-        if "host_exclusions" in decisions or any(
+        if decisions.get(DROPPED_RECORDS_KEY):
+            # A reader that does not know the key would send the dropped records again.
+            version = SNAPSHOT_VERSION
+        elif "host_exclusions" in decisions or any(
             records.get(field) for field in ("value_sources", "source_coverage", "coverage_aliases")
         ):
-            version = SNAPSHOT_VERSION
+            version = SNAPSHOT_VERSION_WITH_HOST_EXCLUSIONS
         elif decisions.get(REFETCHABLE_EDITS_KEY):
             version = SNAPSHOT_VERSION_WITH_REFETCHABLE_EDITS
         elif any(is_repeat_key(key) for key, _ in decisions.get(RESOURCE_EDITS_KEY, ())):

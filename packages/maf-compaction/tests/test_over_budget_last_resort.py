@@ -1,0 +1,415 @@
+"""The last steps of an over-budget pass: refetch notices anywhere, then the oldest records.
+
+A prompt the chain and the shed leave over its budget still holds two things that can go. A
+result of a refetchable tool can be asked for again wherever it sits, and, where the host opts
+in, a record can be dropped for good. These tests drive the composed row to that point and read
+what each step took, what it left, and what a later pass over stored originals sends.
+"""
+
+from __future__ import annotations
+
+import copy
+import logging
+import re
+from typing import Any, Literal
+
+import pytest
+from agent_framework import Message
+from agent_framework._compaction import EXCLUDE_REASON_KEY, EXCLUDED_KEY
+from test_pending_record_relief import _middleware
+from test_record_budget import (
+    TOKENIZER,
+    _body,
+    _history,
+    _record_pair,
+    _sent,
+    _sent_values,
+    _size,
+    _Summarizer,
+    _tool_group,
+    _values,
+)
+from test_superseded import _exchange, _reasoning, _result_of
+
+from maf_compaction import (
+    CompactionBudgetExceeded,
+    CompactionStack,
+    RecallGate,
+    set_preserved,
+)
+from maf_compaction._composed import (
+    DROPPED_RECORDS_KEY,
+    RECORDS_DROPPED_EVENT,
+    ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
+)
+from maf_compaction._session import SNAPSHOT_VERSION
+from maf_compaction._toolsummary import (
+    RECORD_DROP_EXCLUDE_REASON,
+    REFETCHABLE_HOLD,
+    ToolResultAnchoredSummarizationCompactionStrategy,
+    active_record_groups,
+)
+from maf_compaction._usersummary import (
+    SUMMARY_MODE_BOUNDARY,
+    UserTurnAnchoredSummarizationCompactionStrategy,
+)
+
+pytestmark = pytest.mark.anyio
+
+_Composed = ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+_Policy = Literal["shed", "raise"]
+_POLICIES: list[_Policy] = ["raise", "shed"]
+
+NOTICE = "Search output removed. Repeat this search if needed."
+_SEARCHES = 5
+#: The newest search round, which no assistant message has answered.
+_UNANSWERED = "s4"
+_RECORDS = 8
+
+
+#: Every value a record of :func:`_recorded` must carry for a merge of it to be kept.
+_CARRIED = re.compile(r"VAL-\d{3}-\d|CODE-\d{4}")
+
+
+def _complete(body: str) -> str:
+    """A merge answer that keeps every value, so the batch is merged."""
+    return " ".join(sorted(set(_CARRIED.findall(body))))
+
+
+def _lossy(body: str) -> str:
+    """A merge answer that drops values, so every batch is refused and the records stand."""
+    return _values(0)[0]
+
+
+def _strategy(
+    budget: int, policy: _Policy = "raise", *, head: int = 1, tail: int = 1, **kwargs: Any
+) -> _Composed:
+    return _Composed(
+        tokenizer=TOKENIZER,
+        tool_results=ToolResultAnchoredSummarizationCompactionStrategy(
+            max_input_tokens=budget,
+            tokenizer=TOKENIZER,
+            keep_head_groups=head,
+            keep_tail_groups=tail,
+            trigger_fraction=0.01,
+            fallback_fraction=0.99,
+        ),
+        user_turns=UserTurnAnchoredSummarizationCompactionStrategy(
+            max_input_tokens=budget,
+            tokenizer=TOKENIZER,
+            client=_Summarizer(merge=_lossy),
+            trigger_fraction=0.01,
+            summary_mode=SUMMARY_MODE_BOUNDARY,
+            remembered_requests=2,
+        ),
+        overflow_policy=policy,
+        harder_attempts=0,
+        **kwargs,
+    )
+
+
+def _opening() -> list[Message]:
+    return [
+        Message(role="system", contents=["You are an assistant."], message_id="sys"),
+        Message(role="user", contents=["Look everything up."], message_id="task"),
+    ]
+
+
+def _searches() -> list[Message]:
+    """A record, then search rounds after it: two in the band and three in the tail."""
+    messages = [*_opening(), *_record_pair(0)]
+    for index in range(_SEARCHES):
+        messages += _exchange(f"s{index}", "search", {"query": index}, f"hit {index} " * 120)
+    return messages
+
+
+def _refetching(budget: int, policy: _Policy, **kwargs: Any) -> _Composed:
+    return _strategy(budget, policy, tail=3, refetchable_tools={"search": NOTICE}, **kwargs)
+
+
+def _noticed(messages: list[Message]) -> list[str]:
+    return [
+        f"s{index}"
+        for index in range(_SEARCHES)
+        if _result_of(messages, f"s{index}").result == NOTICE
+    ]
+
+
+async def _fits(strategy: _Composed, messages: list[Message], **options: Any) -> bool:
+    try:
+        await strategy.compact_before(messages, options=options)
+    except CompactionBudgetExceeded:
+        return False
+    return True
+
+
+@pytest.mark.parametrize("policy", _POLICIES)
+async def test_over_budget_a_held_group_after_the_newest_record_gets_a_notice(
+    policy: _Policy, caplog: pytest.LogCaptureFixture
+) -> None:
+    original = _searches()
+    budget = int(_size(copy.deepcopy(original)) * 0.25)
+    strategy = _refetching(budget, policy)
+    messages = copy.deepcopy(original)
+
+    with caplog.at_level(logging.INFO, logger="maf_compaction"):
+        await _fits(strategy, messages)
+
+    # The band's two were noticed before; the tail's two are what the budget step reaches.
+    assert _noticed(messages) == ["s0", "s1", "s2", "s3"]
+    assert strategy.refetchable_results_shortened == 4
+    (line,) = [
+        r.getMessage() for r in caplog.records if r.getMessage().startswith("Compaction pass")
+    ]
+    assert "refetchable=4" in line
+    for call_id in ("s2", "s3"):
+        held = next(m for m in messages if m.message_id == f"result-{call_id}")
+        assert not held.additional_properties.get(EXCLUDED_KEY)
+        assert held.additional_properties["_preserve_reason"] == REFETCHABLE_HOLD
+
+    # The notices are decisions: a restored strategy puts them back on stored originals.
+    restored = _refetching(budget, policy)
+    restored.restore_session_state(copy.deepcopy(strategy.session_state()))
+    stored = copy.deepcopy(original)
+    await _fits(restored, stored)
+    assert _sent(stored) == _sent(messages)
+
+
+@pytest.mark.parametrize("policy", _POLICIES)
+async def test_the_newest_unanswered_round_is_never_rewritten(policy: _Policy) -> None:
+    original = _searches()
+    whole = _result_of(original, _UNANSWERED).result
+    messages = copy.deepcopy(original)
+    strategy = _refetching(100, policy)
+
+    with pytest.raises(CompactionBudgetExceeded):
+        await strategy(messages)
+
+    assert _result_of(messages, _UNANSWERED).result == whole
+    assert _UNANSWERED not in _noticed(messages)
+
+    # Once the model has answered it, it is one more result that can be fetched again.
+    answered = [*copy.deepcopy(original), Message("assistant", ["Found it."], message_id="answer")]
+    with pytest.raises(CompactionBudgetExceeded):
+        await _refetching(100, policy)(answered)
+    assert _UNANSWERED in _noticed(answered)
+
+
+@pytest.mark.parametrize("policy", _POLICIES)
+async def test_within_budget_the_tail_is_left_alone(policy: _Policy) -> None:
+    messages = _searches()
+    budget = int(_size(copy.deepcopy(messages)) * 0.9)
+    strategy = _refetching(budget, policy, drop_records_over_budget=True)
+
+    assert await _fits(strategy, messages)
+
+    assert _noticed(messages) == ["s0", "s1"], "the band's notices alone, as before"
+    assert strategy.records_dropped == 0
+    assert DROPPED_RECORDS_KEY not in strategy.decision_state().to_dict()
+
+
+async def test_under_raise_notices_stay_behind_retained_reasoning() -> None:
+    def conversation() -> list[Message]:
+        messages = _searches()
+        messages.insert(len(messages) - 2, _reasoning("think"))
+        return messages
+
+    kept = conversation()
+    with pytest.raises(CompactionBudgetExceeded):
+        await _refetching(100, "raise")(kept)
+    assert _noticed(kept) == []
+
+    yielded = conversation()
+    with pytest.raises(CompactionBudgetExceeded):
+        await _refetching(100, "shed")(yielded)
+    assert _noticed(yielded) == ["s0", "s1", "s2", "s3"]
+
+
+def _recorded(records: int = _RECORDS) -> list[Message]:
+    """Tool groups, each with the record that covers it, so only records are left to send."""
+    messages = _opening()
+    for index in range(records):
+        messages += _tool_group(index)
+        messages += _record_pair(index, body=f"code=CODE-{index:04d} " + _body(index))
+    messages.append(Message(role="user", contents=["Now compare them."], message_id="last"))
+    return messages
+
+
+def _dropped(messages: list[Message]) -> list[Message]:
+    return [
+        message
+        for message in messages
+        if message.additional_properties.get(EXCLUDED_KEY)
+        and message.additional_properties.get(EXCLUDE_REASON_KEY) == RECORD_DROP_EXCLUDE_REASON
+    ]
+
+
+def _tokens(message: Message) -> int:
+    clone = copy.copy(message)
+    clone.additional_properties = {}
+    return _size([clone])
+
+
+async def _floor(conversation: list[Message], policy: _Policy) -> int:
+    """What the conversation costs once everything but dropping records has been done."""
+    with pytest.raises(CompactionBudgetExceeded) as refused:
+        await _strategy(1, policy)(copy.deepcopy(conversation))
+    return refused.value.tokens
+
+
+@pytest.mark.parametrize("policy", _POLICIES)
+async def test_records_are_dropped_only_with_the_option_on(policy: _Policy) -> None:
+    budget = await _floor(_recorded(), policy) - 400
+    messages = _recorded()
+    strategy = _strategy(budget, policy)
+
+    with pytest.raises(CompactionBudgetExceeded):
+        await strategy(messages)
+
+    assert not strategy.drop_records_over_budget
+    assert strategy.records_dropped == 0 and not _dropped(messages)
+    assert len(active_record_groups(messages)) == _RECORDS
+    assert DROPPED_RECORDS_KEY not in strategy.decision_state().to_dict()
+
+
+@pytest.mark.parametrize("policy", _POLICIES)
+async def test_exactly_the_oldest_records_needed_to_fit_are_dropped(
+    policy: _Policy, caplog: pytest.LogCaptureFixture
+) -> None:
+    budget = await _floor(_recorded(), policy) - 400
+    messages = _recorded()
+    strategy = _strategy(budget, policy, drop_records_over_budget=True)
+
+    with caplog.at_level(logging.INFO, logger="maf_compaction"):
+        assert await strategy.compact_before(messages, options={})
+
+    dropped = _dropped(messages)
+    count = len(dropped)
+    assert 1 < count < _RECORDS - 1, "the premise: several dropped and several droppable left"
+    assert strategy.records_dropped == count
+    # Oldest first: the dropped records are exactly the first ones, in order.
+    assert _sent_values(messages) == {
+        value for index in range(count, _RECORDS) for value in _values(index)
+    }
+    assert len(active_record_groups(messages)) == _RECORDS - count
+    # No headroom: the prompt fits, and with the last dropped record back it would not.
+    size = _size(messages)
+    assert size <= budget < size + _tokens(dropped[-1])
+
+    (line,) = [
+        r.getMessage() for r in caplog.records if r.getMessage().startswith("Compaction pass")
+    ]
+    assert f"{RECORDS_DROPPED_EVENT}={count}" in line
+    (warning,) = [r for r in caplog.records if "dropped its oldest records" in r.getMessage()]
+    assert warning.levelno == logging.WARNING
+    assert all(str(message.message_id) in warning.getMessage() for message in dropped)
+
+    # A prompt that fits loses nothing more.
+    assert not await strategy.compact_before(messages, options={})
+    assert strategy.records_dropped == count and _dropped(messages) == dropped
+
+
+@pytest.mark.parametrize("policy", _POLICIES)
+async def test_the_head_the_tail_the_newest_and_a_held_record_are_never_dropped(
+    policy: _Policy,
+) -> None:
+    messages = _history(_RECORDS)
+    set_preserved(messages[8], preserved=True, reason="host")
+    strategy = _strategy(1, policy, head=3, tail=2, drop_records_over_budget=True)
+
+    with pytest.raises(CompactionBudgetExceeded):
+        await strategy(messages)
+
+    kept = {0: "the head", 3: "the host's hold", _RECORDS - 1: "the newest, in the tail"}
+    assert _sent_values(messages) == {value for index in kept for value in _values(index)}
+    assert strategy.records_dropped == _RECORDS - len(kept)
+    assert not messages[0].additional_properties.get(EXCLUDED_KEY)
+    assert not messages[1].additional_properties.get(EXCLUDED_KEY)
+    assert not messages[-1].additional_properties.get(EXCLUDED_KEY)
+
+
+def _stack(budget: int, policy: _Policy) -> CompactionStack:
+    middleware = _middleware()
+    gate = RecallGate()
+    middleware.arm, middleware.disarm = gate.arm, gate.disarm
+    return CompactionStack(
+        _strategy(budget, policy, drop_records_over_budget=True), gate, middleware
+    )
+
+
+@pytest.mark.parametrize("policy", _POLICIES)
+async def test_dropped_records_stay_dropped_over_stored_originals_and_a_restore(
+    policy: _Policy,
+) -> None:
+    original = _recorded()
+    budget = await _floor(original, policy) - 400
+    first = _stack(budget, policy)
+    strategy = first.strategy
+    assert isinstance(strategy, _Composed)
+    messages = copy.deepcopy(original)
+    await strategy(messages)
+    count = strategy.records_dropped
+    assert count > 1
+    lost = {value for index in range(count) for value in _values(index)}
+
+    # The same strategy over the store's originals, as the live path's second list.
+    stored = copy.deepcopy(original)
+    await strategy(stored)
+    assert _sent(stored) == _sent(messages)
+    assert strategy.records_dropped == count, "decided once, then only put back"
+
+    snapshot = first.to_dict()
+    assert snapshot["version"] == SNAPSHOT_VERSION
+    assert len(snapshot["strategy"]["decisions"][DROPPED_RECORDS_KEY]) == count
+    restored = _stack(budget, policy)
+    restored.restore(copy.deepcopy(snapshot))
+    rebuilt = copy.deepcopy(original)
+    await restored.strategy(rebuilt)
+    assert _sent(rebuilt) == _sent(messages)
+    assert not lost & _sent_values(rebuilt)
+    # What the dropped records covered stays out with them.
+    included = {m.message_id for m in rebuilt if not m.additional_properties.get(EXCLUDED_KEY)}
+    assert not included & {f"c{index}" for index in range(_RECORDS)}
+    assert not included & {f"r{index}" for index in range(_RECORDS)}
+    assert isinstance(restored.strategy, _Composed) and restored.strategy.records_dropped == 0
+
+
+@pytest.mark.parametrize("policy", _POLICIES)
+async def test_a_later_merge_does_not_bring_dropped_content_back(policy: _Policy) -> None:
+    original = _recorded()
+    budget = await _floor(original, policy) - 400
+    strategy = _strategy(budget, policy, drop_records_over_budget=True)
+    messages = copy.deepcopy(original)
+    await strategy(messages)
+    count = strategy.records_dropped
+    lost = {value for index in range(count) for value in _values(index)}
+    surviving = {value for index in range(count, _RECORDS) for value in _values(index)}
+
+    # A narrower call, and a summarizer whose merges are now kept.
+    summarizer = _Summarizer(merge=_complete)
+    setattr(strategy.user_turns, "client", summarizer)
+    narrow = {"instructions": "a" * 4 * (budget // 2)}
+    assert await _fits(strategy, messages, **narrow)
+    assert strategy.records_merged > 0, "the premise: records were merged after the drop"
+    assert strategy.records_dropped == count
+    assert _sent_values(messages) == surviving
+    assert not any(value in body for value in lost for body in summarizer.merges)
+
+    restored = _strategy(budget, policy, drop_records_over_budget=True)
+    restored.restore_session_state(copy.deepcopy(strategy.session_state()))
+    stored = copy.deepcopy(original)
+    assert await _fits(restored, stored, **narrow)
+    assert _sent(stored) == _sent(messages)
+
+
+def test_the_option_is_validated_and_binds_views_only_when_on() -> None:
+    plain = _strategy(1_000)
+    off = _strategy(1_000, drop_records_over_budget=False)
+    on = _strategy(1_000, drop_records_over_budget=True)
+
+    assert plain.configuration_fingerprint() == off.configuration_fingerprint()
+    assert on.configuration_fingerprint() != plain.configuration_fingerprint()
+    assert on.configuration_fingerprint() and on.drop_records_over_budget
+    assert plain.session_state() == off.session_state() == on.session_state()
+    with pytest.raises(ValueError, match="drop_records_over_budget"):
+        _strategy(1_000, drop_records_over_budget=1)
