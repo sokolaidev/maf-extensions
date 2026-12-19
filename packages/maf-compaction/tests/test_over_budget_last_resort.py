@@ -36,7 +36,6 @@ from test_record_budget import (
 )
 from test_superseded import _exchange, _reasoning, _result_of
 
-import maf_compaction._toolsummary as toolsummary
 from maf_compaction import (
     CompactionBudgetExceeded,
     CompactionStack,
@@ -62,6 +61,7 @@ from maf_compaction._toolsummary import (
     drop_records,
     droppable_records,
 )
+from maf_compaction._toolsummary import _tokens as _record_tokens
 from maf_compaction._usersummary import (
     SUMMARY_MODE_BOUNDARY,
     UserTurnAnchoredSummarizationCompactionStrategy,
@@ -646,18 +646,18 @@ def test_coverage_reads_each_record_once_however_drops_and_groups_interleave(
     groups = [g for g in group_messages(messages) if g["kind"] == "tool_call"]
     record_text = sum(len(_body(index)) for index in range(rounds))
     read: list[int] = []
-    tokens = toolsummary._tokens
 
     def counting(text: str, *, fold_case: bool = True) -> list[str]:
         if not fold_case:
             read.append(len(text))
-        return tokens(text, fold_case=fold_case)
+        return _record_tokens(text, fold_case=fold_case)
 
-    monkeypatch.setattr(toolsummary, "_tokens", counting)
+    monkeypatch.setattr("maf_compaction._toolsummary._tokens", counting)
     verdicts = _strategy(100_000).tool_results.judge_record(
         messages, [g for g in groups if g not in records], "lookup returned nothing new."
     )
 
     assert len(verdicts) >= rounds, "the premise: every lookup between the drops is judged"
+    assert sum(read) >= record_text, "the premise: the patched tokenizer read every record"
     # Each record is read once, not once per boundary a group sits at between the drops.
     assert sum(read) < 2 * record_text
