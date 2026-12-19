@@ -255,6 +255,7 @@ from ._toolsummary import (
     merged_record_messages,
     record_anchor_position,
     record_bodies,
+    records_in,
     reshape_payloads,
     reshape_replacements,
     reshapeable_record_groups,
@@ -5628,12 +5629,15 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             chosen.append((identity, group))
         if not chosen:
             return False
+        # Counted before the drop excludes them: a round of parallel recalls loses each record.
+        records = sum(records_in(messages, group) for _, group in chosen)
         lost = drop_record_groups(messages, [group for _, group in chosen])
         edits = len(self._record_order)
         for identity, _ in chosen:
             self._dropped_records[identity] = edits
+        for _ in range(records):
             self._merge_event(RECORDS_DROPPED_EVENT)
-        self._records_dropped += len(chosen)
+        self._records_dropped += records
         logger.warning(
             "Compaction dropped its oldest records to fit max_input_tokens=%s; "
             "lost message IDs: %s",

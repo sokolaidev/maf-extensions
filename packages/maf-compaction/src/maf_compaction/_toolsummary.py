@@ -1978,17 +1978,8 @@ def _bound_to_content(identity: str, contents: Sequence[Content]) -> str:
     return f"{identity}\ncontent:{digest}" if digest else ""
 
 
-def _drop_identity(members: Sequence[Message], recalls: dict[int, str]) -> str:
-    """Name a record group for an over-budget drop by every record it holds, in order.
-
-    A drop is put back on the whole group, so a group that has gained or lost a record since is
-    another name. Each recall result is named by its identity, and a written record by its
-    identity and lineage. A written record with no stand-in link is otherwise named by its text
-    alone, which a later record derived from other sources can repeat, and a recall record, or a
-    written one standing in for it, with neither an occurrence nor a durable message id by its
-    call id alone, which a later call can reuse. A group holding a record that cannot be named
-    has no name.
-    """
+def _drop_parts(members: Sequence[Message], recalls: dict[int, str]) -> list[str]:
+    """Name each record ``members`` hold, in order; an empty name for one that cannot be named."""
     parts: list[str] = []
     for message in members:
         if message.additional_properties.get(EXCLUDED_KEY, False):
@@ -2005,6 +1996,27 @@ def _drop_identity(members: Sequence[Message], recalls: dict[int, str]) -> str:
             for content in message.contents
             if id(content) in recalls and RECORD_MARKER in str(content.result)
         )
+    return parts
+
+
+def records_in(messages: list[Message], group: dict[str, Any]) -> int:
+    """Return how many records ``group`` holds: a round of parallel recalls holds several."""
+    members = messages[group["start_index"] : group["end_index"] + 1]
+    return len(_drop_parts(members, _recall_results(messages)))
+
+
+def _drop_identity(members: Sequence[Message], recalls: dict[int, str]) -> str:
+    """Name a record group for an over-budget drop by every record it holds, in order.
+
+    A drop is put back on the whole group, so a group that has gained or lost a record since is
+    another name. Each recall result is named by its identity, and a written record by its
+    identity and lineage. A written record with no stand-in link is otherwise named by its text
+    alone, which a later record derived from other sources can repeat, and a recall record, or a
+    written one standing in for it, with neither an occurrence nor a durable message id by its
+    call id alone, which a later call can reuse. A group holding a record that cannot be named
+    has no name.
+    """
+    parts = _drop_parts(members, recalls)
     return "\n\n".join(parts) if parts and all(parts) else ""
 
 

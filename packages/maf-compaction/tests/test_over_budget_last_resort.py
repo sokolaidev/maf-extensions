@@ -733,3 +733,35 @@ def test_a_dropped_reshaped_record_does_not_block_recovering_its_sources(lost: s
 
     assert cold._replay_record_edits(rebuilt)
     assert _sent(rebuilt) == expected, "the source is excluded again and the record stays dropped"
+
+
+@pytest.mark.parametrize("policy", _POLICIES)
+async def test_a_dropped_round_of_parallel_recalls_counts_each_record(
+    policy: _Policy, caplog: pytest.LogCaptureFixture
+) -> None:
+    def parallel() -> list[Message]:
+        messages = _history(_RECORDS)
+        added = _record_pair(_RECORDS)
+        messages[2].contents = [*messages[2].contents, *added[0].contents]
+        messages.insert(4, added[1])
+        return messages
+
+    budget = await _floor(parallel(), policy) - 400
+    messages = parallel()
+    strategy = _strategy(budget, policy, drop_records_over_budget=True)
+
+    with caplog.at_level(logging.INFO, logger="maf_compaction"):
+        assert await strategy.compact_before(messages, options={})
+
+    lost = [
+        content
+        for message in _dropped(messages)
+        for content in message.contents
+        if content.type == "function_result"
+    ]
+    assert {"rec0", f"rec{_RECORDS}"} <= {c.call_id for c in lost}, "the premise: the round went"
+    assert strategy.records_dropped == len(lost)
+    (line,) = [
+        r.getMessage() for r in caplog.records if r.getMessage().startswith("Compaction pass")
+    ]
+    assert f"{RECORDS_DROPPED_EVENT}={len(lost)}" in line
