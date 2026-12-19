@@ -1,6 +1,6 @@
 {
   "source": "checkout",
-  "imageId": "sha256:6113f2e7d6ecdccea5063db619efe9493e5d285ab8ffbb5cafa54094103939e3",
+  "imageId": "sha256:dbc4ff4cc860d5001698d0d69979232df395305a4a8518ad77550fcfd6168206",
   "docker": "29.10.1",
   "packages": {
     "maf-sandbox": "0.56.0",
@@ -67,7 +67,7 @@
     {
       "case": "web",
       "verdict": "created",
-      "seconds": 9.887976500001969,
+      "seconds": 6.1854318999976385,
       "png": {
         "sha256": "902482aede9fc7ae5ded9202c3367bb6e708f20ee4d8125d4fb5c3b1f43c2880",
         "bytes": 76182,
@@ -78,7 +78,7 @@
     {
       "case": "nested",
       "verdict": "created",
-      "seconds": 9.23092989998986,
+      "seconds": 6.269728199986275,
       "png": {
         "sha256": "26681936006093b83ef6b246e83ef3cbcb868de1eec931625ff5ce5d3cd971e0",
         "bytes": 139425,
@@ -89,7 +89,7 @@
     {
       "case": "fanout",
       "verdict": "created",
-      "seconds": 10.115494600002421,
+      "seconds": 5.987646699999459,
       "png": {
         "sha256": "5230d1ced19b9636d4793e44408a9ba2e006dd0ac2ec2f801dbc9274136f216f",
         "bytes": 224258,
@@ -100,7 +100,7 @@
     {
       "case": "web-repeat",
       "verdict": "created",
-      "seconds": 9.435475500009488,
+      "seconds": 6.159257599996636,
       "png": {
         "sha256": "902482aede9fc7ae5ded9202c3367bb6e708f20ee4d8125d4fb5c3b1f43c2880",
         "bytes": 76182,
@@ -111,7 +111,7 @@
     {
       "case": "unsupported-glyph",
       "verdict": "refused",
-      "seconds": 7.739921399974264,
+      "seconds": 5.097381400002632,
       "png": null
     }
   ],

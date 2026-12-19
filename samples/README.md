@@ -38,6 +38,8 @@ The [local MXC CodeAct sample](experimental/local_mxc_codeact/) asks a local LLM
 
 The [experimental Hyperlight AKS CodeAct sample](experimental/hyperlight_aks_codeact/) runs a complete application inside a supervised AKS pod, with deterministic smoke mode, optional model inference, and a host launcher for confirmed cleanup and recovery.
 
+The [experimental Azure diagram sample](experimental/azure_diagrams/) renders a packaged graph directly to PNG on Docker or Azure Container Apps Sandboxes using the same Wolfi runtime. It checks disposal and decodes the stored artifact without a model. A prepared Linux Bubblewrap runtime also works.
+
 ## How these are meant to be read
 
 The [experimental Azure pricing sample](experimental/azure_pricing/) uses the existing pricing kind on Bubblewrap or Docker Sandboxes, checks actual returned prices and per-call disposal, and supplies opt-in live enforcement probes. It remains a workspace example until the required backend additions are published.

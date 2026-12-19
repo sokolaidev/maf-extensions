@@ -160,6 +160,7 @@ def test_native_minor_updates_do_not_widen_image_compatibility_lines():
 @pytest.mark.parametrize(
     "recipe",
     [
+        "azure-diagrams-sandbox/Dockerfile",
         "bicep-sandbox/Dockerfile",
         "bicep-sandbox/source.Dockerfile",
         "drawio-sandbox/Dockerfile",
@@ -181,6 +182,17 @@ def test_acas_runtime_layers_exclude_build_time_devices(recipe):
     assert "COPY --from=assembled --exclude=" not in source
     assert "ENV PATH=" in final[1]
     assert "SSL_CERT_FILE=" in final[1]
+
+
+def test_diagram_runtime_keeps_root_specific_to_acas_and_docker_nonroot_by_default():
+    source = (ROOT / "images/azure-diagrams-sandbox/Dockerfile").read_text()
+    targets = source.split("FROM scratch AS runtime", 1)[1]
+    assert [line for line in targets.splitlines() if line.startswith(("FROM ", "USER "))] == [
+        "FROM runtime AS acas",
+        "USER 0",
+        "FROM runtime AS docker",
+        "USER 10001:10001",
+    ]
 
 
 def test_document_export_omits_the_base_image_supervisor():
