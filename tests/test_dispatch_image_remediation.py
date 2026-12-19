@@ -29,7 +29,7 @@ ENV = {
 
 
 class RemediationDispatchTests(unittest.TestCase):
-    def test_each_worker_receives_one_explicit_main_dispatch(self):
+    def test_each_scope_receives_one_explicit_main_dispatch(self):
         for workflow in dispatch.WORKFLOWS:
             with self.subTest(workflow=workflow):
                 with (
@@ -37,7 +37,7 @@ class RemediationDispatchTests(unittest.TestCase):
                     patch.object(dispatch.subprocess, "run") as run,
                 ):
                     dispatch.dispatch(workflow)
-                command = run.call_args.args[0]
+                command = run.call_args_list[0].args[0]
                 self.assertEqual(
                     command[:8],
                     [
@@ -52,7 +52,13 @@ class RemediationDispatchTests(unittest.TestCase):
                     ],
                 )
                 self.assertEqual(command[8:10], ["--field", "monitor_run_id=123"])
-                run.assert_called_once()
+                if workflow == "image-remediation.yml":
+                    self.assertEqual(run.call_count, 2)
+                    self.assertEqual(
+                        run.call_args.args[0], [*command, "--field", "scope=egress-proxy"]
+                    )
+                else:
+                    run.assert_called_once()
                 self.assertTrue(run.call_args.kwargs["check"])
                 self.assertEqual(run.call_args.kwargs["timeout"], 60)
 
@@ -141,7 +147,7 @@ class RemediationDispatchTests(unittest.TestCase):
                 patch.object(dispatch.subprocess, "run") as run,
             ):
                 dispatch.dispatch(workflow)
-            run.assert_called_once()
+            self.assertEqual(run.call_count, 2 if workflow == "image-remediation.yml" else 1)
 
     def test_missing_or_invalid_current_attempt_refuses_dispatch(self):
         for attempt in ("", "0", "invalid"):

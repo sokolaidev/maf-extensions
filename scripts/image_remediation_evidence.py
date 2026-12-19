@@ -404,6 +404,8 @@ def acquire(
     if failed_release_run is not None:
         candidates = []
         for profile, run in release_runs(client, failed_release_run).items():
+            if profile not in selected:
+                continue
             restored_candidate = restore_candidate(client, root, source, restored, profile, run)
             if restored_candidate:
                 path, identity = restored_candidate

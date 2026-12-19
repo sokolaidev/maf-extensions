@@ -65,7 +65,9 @@ def test_cli_hands_the_acquired_plan_through_workers_and_assembly(
     else:
         monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
     monkeypatch.setattr(remediation, "ROOT", checkout)
-    monkeypatch.setattr(remediation, "acquire", lambda *_, failed_release_run: plan)
+    monkeypatch.setattr(
+        remediation, "acquire", lambda *_, failed_release_run, selected_profiles: plan
+    )
     monkeypatch.setattr(
         preparation, "resolve_engine", lambda _, config, __: config["source_build"]["modules"]
     )
@@ -820,7 +822,9 @@ def test_acquisition_does_not_retry_invalid_or_unavailable_evidence(tmp_path, mo
 @pytest.mark.parametrize("actions", [False, True])
 def test_deferred_cli_emits_no_build_or_source_outputs(tmp_path, monkeypatch, capsys, actions):
     work, output, summary = (tmp_path / name for name in ("work", "output", "summary"))
-    monkeypatch.setattr(remediation, "acquire", lambda *_, failed_release_run: None)
+    monkeypatch.setattr(
+        remediation, "acquire", lambda *_, failed_release_run, selected_profiles: None
+    )
     if actions:
         monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     else:
@@ -1205,6 +1209,21 @@ def publisher(monkeypatch):
         return publication.publish(client, {"source": report["source"]}, report, files, BOT, URL)
 
     return client, files, report, publish
+
+
+def test_proxy_pr_uses_the_package_release_title_and_its_own_branch(publisher):
+    client, files, report, publish = publisher
+    client.title = publication.ProxyGitHub.title
+    client.branch = publication.ProxyGitHub.branch
+    files.clear()
+    files.update({f"{prefix}/Dockerfile": b"patched" for prefix in planner.PROXY_ROOTS})
+    report["files"] = {name: hashlib.sha256(raw).hexdigest() for name, raw in files.items()}
+    report["kind"] = planner.PROXY
+    assert publish()["status"] == "created"
+    assert publish()["status"] == "unchanged"
+    assert client.pulls[0]["title"].startswith("fix:")
+    assert client.pulls[0]["head"]["ref"] == "bot/egress-proxy-remediation"
+    assert "Native Windows WSLC integration remains unverified" in client.pulls[0]["body"]
 
 
 def test_pr_create_retry_and_refresh_are_idempotent(publisher):
@@ -1940,6 +1959,12 @@ def test_workflow_keeps_writes_after_all_read_only_gates():
     workflow = yaml.safe_load((ROOT / ".github/workflows/image-remediation.yml").read_text())
     assert set(workflow["permissions"].values()) == {"read"}
     jobs = workflow["jobs"]
+    assert workflow["concurrency"]["group"] == "image-remediation-${{ inputs.scope }}"
+    assert jobs["report-failure"]["concurrency"] == {
+        "group": "image-remediation-failure-tracker",
+        "queue": "max",
+        "cancel-in-progress": False,
+    }
     assert jobs["publish"]["needs"] == ["prepare", "scan", "checks"]
     assert jobs["publish"]["permissions"] == {
         "contents": "read",
@@ -1948,7 +1973,15 @@ def test_workflow_keeps_writes_after_all_read_only_gates():
     }
     assert jobs["checks"]["permissions"] == {"contents": "read", "pull-requests": "read"}
     assert jobs["scan"]["strategy"]["matrix"]["variant"] == ["baseline", "candidate"]
-    assert set(jobs["scan"]["strategy"]["matrix"]["profile"]) == set(remediation.PROVIDER_MANIFESTS)
+    assert (
+        jobs["scan"]["strategy"]["matrix"]["profile"]
+        == "${{ fromJSON(needs.prepare.outputs.profiles) }}"
+    )
+    assert jobs["prepare"]["outputs"]["profiles"] == "${{ steps.prepare.outputs.profiles }}"
+    assert workflow[True]["workflow_dispatch"]["inputs"]["scope"]["options"] == [
+        "infrastructure",
+        "egress-proxy",
+    ]
     steps = jobs["publish"]["steps"]
     app = next(item for item in steps if item.get("id") == "app")
     retain = next(item for item in steps if item.get("id") == "retain")

@@ -21,6 +21,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from image_remediation import proposal_files, qualify
 from image_remediation_evidence import EvidenceChanging, current, deferred
+from plan_go_remediation import PROXY
 from plan_platform_remediation import NUGET, RUNTIME_RECIPES
 from platform_positive_replay import CASES as REPLAY_CASES
 from report_stuck_releases import as_code
@@ -62,6 +63,36 @@ class BotGitHub(GitHub):
                 os.environ.pop("GH_TOKEN", None)
             else:
                 os.environ["GH_TOKEN"] = previous
+
+
+def competing_source_pulls(client: GitHub, branch: str, paths: set[str]) -> list[int]:
+    """Defer to open source PRs, including Dependabot's native manifest updates."""
+    conflicts = []
+    for pull in client.pages(f"repos/{REPOSITORY}/pulls?state=open&base=main"):
+        if pull["head"]["ref"] == branch and pull["head"]["repo"]["full_name"] == REPOSITORY:
+            continue
+        number = positive_id(pull["number"])
+        files = client.pages(f"repos/{REPOSITORY}/pulls/{number}/files")
+        if paths & {item["filename"] for item in files}:
+            conflicts.append(number)
+    return sorted(conflicts)
+
+
+class ProxyGitHub(BotGitHub):
+    """Keep package fixes separate from non-releasing infrastructure proposals."""
+
+    branch = "bot/egress-proxy-remediation"
+    title = "fix: patch Go vulnerabilities in Docker and WSLC egress proxies"
+
+    def __init__(self, paths: set[str]) -> None:
+        super().__init__()
+        self.paths = paths
+
+    def request(self, endpoint: str, **kwargs: Any) -> bytes:
+        if kwargs.get("method", "GET") != "GET" and (endpoint == "graphql" or "/pulls" in endpoint):
+            if conflicts := competing_source_pulls(self, self.branch, self.paths):
+                raise EvidenceChanging(f"Competing proxy source PRs: {conflicts}")
+        return super().request(endpoint, **kwargs)
 
 
 def request(client: GitHub, path: str, **kwargs: Any) -> Any:
@@ -274,7 +305,14 @@ def body(state: dict[str, Any], report: dict[str, Any], evidence_url: str) -> st
         if platform
         else "Review the proposed Go builder pins, module overrides and regenerated provider locks."
     )
+    if report.get("kind") == PROXY:
+        description = "Update the mirrored Docker and WSLC egress proxy Go inputs."
+        changes = (
+            "Both mirrors use identical build inputs. The controlled Docker consumer exercised the proxy. "
+            "Native Windows WSLC integration remains unverified."
+        )
     issue = 2517 if platform else 2516
+    related = "Refs #3477." if report.get("kind") == PROXY else f"Refs #2514, #{issue}."
     vendor_note = (
         " Vendor-fixed stale NVD matches remain in raw assessments; "
         "vendorResolvedFindings records their exact package evidence."
@@ -288,7 +326,7 @@ def body(state: dict[str, Any], report: dict[str, Any], evidence_url: str) -> st
     )
     text = (
         f"## Summary\n\n{description} All affected profiles passed ordinary builds, runtime checks, "
-        f"inventory checks and rescans.\n\n## Related issue\n\nRefs #2514, #{issue}.\n\n"
+        f"inventory checks and rescans.\n\n## Related issue\n\n{related}\n\n"
         f"## Changes\n\n{changes}\n\n"
         f"## Verification\n\nQualified commit: `{state['current']['head']}`. "
         f"Base: `{report['source']}`. [Retained qualification]({evidence_url}).\n\n"
@@ -680,8 +718,9 @@ def main() -> None:
     if report != read(args.work / "qualified.json"):
         raise ValueError("Qualified report changed")
     try:
+        client = ProxyGitHub(set(report["files"])) if report.get("kind") == PROXY else BotGitHub()
         result = publish(
-            BotGitHub(),
+            client,
             read(args.work / "receipt.json"),
             report,
             proposal_files(ROOT, args.work / "proposal"),

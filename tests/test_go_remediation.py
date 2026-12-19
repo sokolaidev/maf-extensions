@@ -215,8 +215,9 @@ def test_failed_release_selection_ignores_forks_and_superseded_failures(monkeypa
     }
     newer = row | {"id": 124, "run_number": 11, "conclusion": "success"}
     fork = row | {"id": 125, "run_number": 12, "head_repository": {"full_name": "other/repo"}}
-    monkeypatch.setattr(failed, "action_listing", lambda *_: [fork, newer, row])
-    assert failed.release_runs(failed.GitHub()) == {"opentofu-avm": newer}
+    proxy = row | {"id": 126, "display_title": "Publish egress-proxy:0.2.3 to public GHCR"}
+    monkeypatch.setattr(failed, "action_listing", lambda *_: [fork, newer, row, proxy])
+    assert failed.release_runs(failed.GitHub()) == {"opentofu-avm": newer, "egress-proxy": proxy}
 
 
 def test_a_recent_rerun_cannot_supersede_a_later_dispatch_outside_the_lookback(monkeypatch):

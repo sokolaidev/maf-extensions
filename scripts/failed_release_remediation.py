@@ -14,7 +14,7 @@ from container_release import REPOSITORY, decode, now, timestamp, validate_ident
 from container_release_history import MAX_BYTES, GitHub, positive_id
 from image_release_needed import action_listing, changed_inputs, run_artifacts
 from image_security_evidence import PROVIDER_MANIFESTS
-from plan_go_remediation import evidence
+from plan_go_remediation import PROXY, evidence
 
 WORKFLOW = "container-image-release.yml"
 MEMBERS = {"manifest.json", "candidate.json", "assessment.json", "sbom.syft.json", "grype.json"}
@@ -40,7 +40,7 @@ def release_runs(client: GitHub, *triggers: str) -> dict[str, dict[str, Any]]:
         ):
             continue
         title = re.fullmatch(r"Publish ([a-z0-9-]+):([0-9.]+) to public GHCR", run["display_title"])
-        if title and title[1] in PROVIDER_MANIFESTS:
+        if title and (title[1] in PROVIDER_MANIFESTS or title[1] == PROXY):
             latest[title[1]] = run
     return latest
 

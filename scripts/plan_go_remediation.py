@@ -26,9 +26,20 @@ ENGINE_BUILD = f"{CONTEXT}/Dockerfile"
 PROVIDER_BUILD = f"{CONTEXT}/prepared.Dockerfile"
 # A scan can select a reviewed compiler, never supply a container reference.
 GO_BUILDERS = {
+    "1.26.12": "4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe",
     "1.27.5": "5f45016684b61f62471a0fb44e9f5db16a4583df2cd2897c8e601123415c124d",
 }
+PROXY = "egress-proxy"
+PROXY_BINARY = "/usr/local/bin/iron-proxy"
+PROXY_ROOTS = tuple(
+    f"packages/maf-sandbox-{backend}/src/maf_sandbox_{backend}/_proxy"
+    for backend in ("docker", "wslc")
+)
+PROXY_MANIFEST = f"{PROXY_ROOTS[0]}/dependencies/go.mod"
+PROXY_BUILD = f"{PROXY_ROOTS[0]}/Dockerfile"
+PROXY_DEPENDENCIES = ("go.mod", "go.sum", "imports.go")
 TOOLING = (
+    "scripts/proxy_go_remediation.py",
     "scripts/plan_go_remediation.py",
     "scripts/prepare_go_remediation.py",
     "scripts/go_remediation_worker.py",
@@ -82,6 +93,36 @@ def fixed_version(installed: str, fix: dict[str, Any]) -> str | None:
         if parsed[0] == current[0] and parsed > current:
             candidates.append(parsed)
     return "v" + ".".join(map(str, max(candidates))) if candidates else None
+
+
+def proxy_modules(raw: bytes) -> dict[str, str]:
+    """Only existing requirements in the mirrored module graph can be upgraded."""
+    return dict(re.findall(r"^\t(\S+) (v\S+)(?: // indirect)?$", raw.decode(), re.MULTILINE))
+
+
+def proxy_inputs(root: Path) -> tuple[dict[str, Any], dict[str, str]]:
+    """One Docker build qualifies both recipes only while their source bytes agree."""
+    hashes = {}
+    modules = {}
+    for name in (
+        "Dockerfile",
+        *(f"dependencies/{name}" for name in PROXY_DEPENDENCIES),
+        "iron.patch",
+        "entrypoint.sh",
+        "credential_gate.go",
+        "credential_gate_test.go",
+    ):
+        for prefix in PROXY_ROOTS:
+            path = root / prefix / name
+            if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
+                raise ValueError("Proxy input escapes the checkout")
+            raw = path.read_bytes()
+            hashes[f"{prefix}/{name}"] = hashlib.sha256(raw).hexdigest()
+            if f"{prefix}/{name}" == PROXY_MANIFEST:
+                modules = proxy_modules(raw)
+        if len({hashes[f"{prefix}/{name}"] for prefix in PROXY_ROOTS}) != 1:
+            raise ValueError(f"Proxy mirrors differ for {name}")
+    return {PROXY_MANIFEST: {"modules": modules}}, hashes
 
 
 def inputs(root: Path) -> tuple[dict[str, Any], dict[str, str]]:
@@ -166,7 +207,9 @@ def evidence(directory: Path) -> tuple[dict[str, Any], list[dict[str, Any]], dic
 def owners(
     documents: dict[str, Any], profile: str, guest_path: str
 ) -> list[tuple[str, str, dict[str, Any]]]:
-    """Map only known engine paths or exact provider identities in the selected profile."""
+    """Map only known executable paths and exact provider identities in the selected profile."""
+    if profile == PROXY and guest_path == PROXY_BINARY:
+        return [(PROXY_MANIFEST, PROXY, documents[PROXY_MANIFEST])]
     if profile not in PROVIDER_MANIFESTS:
         return []
     engine = profile.split("-", 1)[0]
@@ -252,7 +295,9 @@ def plan_compiler(
             continue
         name, owner, _ = mapped[0]
         path, stage = (
-            (ENGINE_BUILD, f"{owner}-build")
+            (PROXY_BUILD, "build")
+            if name == PROXY_MANIFEST
+            else (ENGINE_BUILD, f"{owner}-build")
             if name == RECIPE
             else (PROVIDER_BUILD, "provider-toolchain")
         )
@@ -280,14 +325,15 @@ def plan_compiler(
 
 def plan(root: Path, directories: list[Path]) -> dict[str, Any]:
     """Produce deterministic proposals without writing source files or resolving dependencies."""
-    documents, hashes = inputs(root)
+    observations = [evidence(directory) for directory in directories]
+    profiles = {identity["profile"] for identity, _, _ in observations}
+    if PROXY in profiles and profiles != {PROXY}:
+        raise ValueError("Proxy remediation requires an independent proposal")
+    documents, hashes = proxy_inputs(root) if PROXY in profiles else inputs(root)
     records, findings = [], []
     updates: dict[tuple[str, str, str], dict[str, Any]] = {}
-    profiles = set()
-    for directory in directories:
-        identity, matches, evidence_hashes = evidence(directory)
+    for identity, matches, evidence_hashes in observations:
         records.append({**identity, "files": evidence_hashes})
-        profiles.add(identity["profile"])
         for match in matches:
             artifact, vulnerability = match["artifact"], match["vulnerability"]
             row = {
@@ -333,6 +379,9 @@ def plan(root: Path, directories: list[Path]) -> dict[str, Any]:
                 for path, owner, source in mapped:
                     previous = source["modules"].get(artifact["name"])
                     decision = {"path": path, "owner": owner, "target": target}
+                    if path == PROXY_MANIFEST and previous is None:
+                        decisions.append({**decision, "status": "unsupported-component"})
+                        continue
                     try:
                         if previous is not None and semver(previous)[0] != semver(target)[0]:
                             raise ValueError("Different major")
@@ -370,7 +419,9 @@ def plan(root: Path, directories: list[Path]) -> dict[str, Any]:
         "findings": sorted({stable(row): row for row in findings}.values(), key=stable),
         "updates": [updates[key] for key in sorted(updates)],
         "profiles": sorted(profiles),
-        "affectedProfiles": sorted(PROVIDER_MANIFESTS) if updates else [],
+        "affectedProfiles": ([PROXY] if PROXY in profiles else sorted(PROVIDER_MANIFESTS))
+        if updates
+        else [],
     }
 
 
