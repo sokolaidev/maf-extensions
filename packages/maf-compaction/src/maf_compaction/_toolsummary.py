@@ -117,7 +117,7 @@ from ._tool_result import (
     repair_compacted_items,
 )
 from ._value_free import active_measurement
-from ._view_digest import occurrence_slot
+from ._view_digest import content_digest, occurrence_slot
 
 if TYPE_CHECKING:
     from agent_framework import TokenizerProtocol
@@ -1879,13 +1879,22 @@ def _dropped_record_text(message: Message) -> str:
     )
 
 
+#: The form :func:`_call_identity` gives a call with neither an occurrence nor a durable message id.
+_BARE_CALL_IDENTITY: Final = "call:"
+
+
 def _drop_identity(message: Message, recalls: dict[int, str]) -> str:
     """Name a record for an over-budget drop: its identity, and a written record's lineage too.
 
     A written record with no stand-in link is otherwise named by its text alone, which a later
-    record derived from other sources can repeat.
+    record derived from other sources can repeat, and a recall record with neither an occurrence
+    nor a durable message id by its call id alone, which a later call can reuse.
     """
     identity = _record_identity(message, recalls)
+    if identity.startswith(_BARE_CALL_IDENTITY):
+        # A provider can reuse a call id, so the bare id is bound to what the record says.
+        digest = content_digest(message.contents)
+        return f"{identity}\ncontent:{digest}" if digest else ""
     lineage = message.additional_properties.get(LINEAGE_KEY)
     if identity and _is_written_record(message) and isinstance(lineage, str) and lineage:
         return f"{identity}\nlineage:{lineage}"
@@ -1935,7 +1944,12 @@ def droppable_records(
     ]
 
 
-def drop_records(messages: list[Message], identities: Collection[str]) -> list[Message]:
+def drop_records(
+    messages: list[Message],
+    identities: Collection[str],
+    *,
+    within: tuple[int, int] | None = None,
+) -> list[Message]:
     """Exclude each record named in ``identities``, and return the messages excluded.
 
     Puts back a drop decided on another list, judged as :func:`droppable_records` judged it: a
@@ -1945,15 +1959,21 @@ def drop_records(messages: list[Message], identities: Collection[str]) -> list[M
     Args:
         messages: The conversation, mutated in place. Already grouped.
         identities: The names :func:`droppable_records` gave the dropped records.
+
+    Keyword Args:
+        within: The first and last index a drop may reach, as the drop's decision bounded it.
     """
     if not identities:
         return []
+    first, last = within if within is not None else (0, len(messages) - 1)
     return drop_record_groups(
         messages,
         [
             group
             for identity, group in droppable_records(messages, replay=True)
             if identity in identities
+            and int(group["start_index"]) >= first
+            and int(group["end_index"]) <= last
         ],
     )
 

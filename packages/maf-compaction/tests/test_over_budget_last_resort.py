@@ -496,3 +496,46 @@ def test_a_drop_put_back_leaves_a_record_whose_call_and_result_no_longer_leave_t
 
     assert drop_records(stored, names) == []
     assert not any(m.additional_properties.get(EXCLUDED_KEY) for m in stored)
+
+
+@pytest.mark.parametrize("policy", _POLICIES)
+async def test_a_drop_put_back_leaves_a_record_pruning_has_moved_into_the_head(
+    policy: _Policy,
+) -> None:
+    original = _history(_RECORDS)
+    budget = await _floor(original, policy) - 400
+    strategy = _strategy(budget, policy, head=3, drop_records_over_budget=True)
+    await strategy(copy.deepcopy(original))
+    assert strategy.records_dropped > 1, "the premise: the oldest middle records were dropped"
+
+    # The host has since pruned the two oldest records, so record 2 is now in the head.
+    pruned = [*_opening(), *copy.deepcopy(original)[2 + 2 * 2 :]]
+    assert pruned[2].message_id == "rec2_call"
+    await _fits(strategy, pruned)
+
+    assert not any(m.message_id in {"rec2_call", "rec2_res"} for m in _dropped(pruned))
+
+
+def test_a_drop_named_by_a_bare_call_id_does_not_take_a_later_call_reusing_it() -> None:
+    def bare(messages: list[Message]) -> list[Message]:
+        for message in messages:
+            if str(message.message_id).startswith("rec"):
+                message.message_id = None
+        annotate_message_groups(messages)
+        return messages
+
+    decided = bare(_history(3))
+    (name,) = [
+        identity for identity, group in droppable_records(decided) if group["start_index"] == 2
+    ]
+    assert name.startswith("call:rec0"), "the premise: the record has only its call id"
+
+    # Record 0 is gone, and the provider has reused its call id for another record.
+    reused = _history(3)
+    del reused[2:4]
+    for message in reused[2:4]:
+        for content in message.contents:
+            content.call_id = "rec0"
+    bare(reused)
+
+    assert drop_records(reused, {name}) == []

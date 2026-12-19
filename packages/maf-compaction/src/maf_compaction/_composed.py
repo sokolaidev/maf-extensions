@@ -5583,17 +5583,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._remeasured(messages)
         return True
 
-    def _drop_oldest_records(self, messages: list[Message]) -> bool:
-        """Exclude whole records, oldest first, until the prompt is within its budget.
-
-        Stops at the first record that brings the prompt to its budget: nothing is dropped for
-        headroom. What a record says is lost with it, so each is decided once, kept with the
-        count of record edits accepted before it, and dropped again on every later list.
-        """
+    def _record_drop_bounds(self, messages: list[Message]) -> tuple[int, int] | None:
+        """Return the first and last index a record drop may reach: the fallback's middle band."""
         spans = group_messages(messages)
         band = self.tool_results.fallback._middle_band(messages, spans)  # pyright: ignore[reportPrivateUsage]
         if not band:
-            return False
+            return None
         first, last = int(band[0]["start_index"]), int(band[-1]["end_index"])
         # A reshaped record's stand-in sits behind the original that holds its place in the band.
         for group in spans:
@@ -5601,6 +5596,19 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 messages[group["start_index"] : group["end_index"] + 1]
             ):
                 last = int(group["end_index"])
+        return first, last
+
+    def _drop_oldest_records(self, messages: list[Message]) -> bool:
+        """Exclude whole records, oldest first, until the prompt is within its budget.
+
+        Stops at the first record that brings the prompt to its budget: nothing is dropped for
+        headroom. What a record says is lost with it, so each is decided once, kept with the
+        count of record edits accepted before it, and dropped again on every later list.
+        """
+        bounds = self._record_drop_bounds(messages)
+        if bounds is None:
+            return False
+        first, last = bounds
         with _yielding_when(over_budget=True, policy=self.overflow_policy):
             candidates = droppable_records(messages)
         included = included_token_count(messages)
@@ -6461,7 +6469,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if not identities:
             return False
         annotate_message_groups(messages)
-        return bool(drop_records(messages, identities))
+        # A list pruned since can bring a dropped record into the head or tail, which keep it.
+        bounds = self._record_drop_bounds(messages)
+        return bounds is not None and bool(drop_records(messages, identities, within=bounds))
 
     def _walk_record_edits(
         self, messages: list[Message], *, reshape_only: bool = False
