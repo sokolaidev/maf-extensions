@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.14.2](https://github.com/sokolaidev/maf-extensions/compare/maf-cachebench-v0.14.1...maf-cachebench-v0.14.2) (2026-12-19)
+
+
+### Fixes
+
+* require maf-compaction 0.40.0 in the dependents, and admit the 0.40 line ([#3547](https://github.com/sokolaidev/maf-extensions/issues/3547)) ([c4fa1cf](https://github.com/sokolaidev/maf-extensions/commit/c4fa1cf9a9b277e2705fafe1abe5b3512c48ead0))
+* use POSIX pax tar headers in source distributions ([#3550](https://github.com/sokolaidev/maf-extensions/issues/3550)) ([38961a3](https://github.com/sokolaidev/maf-extensions/commit/38961a31e07445364fb95aad4172d22d480fc9a4))
+
 ## [0.14.1](https://github.com/sokolaidev/maf-extensions/compare/maf-cachebench-v0.14.0...maf-cachebench-v0.14.1) (2026-12-18)
 
 
