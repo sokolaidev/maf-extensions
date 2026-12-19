@@ -10,7 +10,12 @@ from agent_framework import Content, Message, TokenizerProtocol
 from agent_framework._compaction import EXCLUDED_KEY, group_messages
 
 from ._media import MediaTokenEstimator
-from ._preserve import PRESERVE_REASON_KEY, removable_spans, set_preserved
+from ._preserve import (
+    PRESERVE_REASON_KEY,
+    pending_result_messages,
+    removable_spans,
+    set_preserved,
+)
 from ._preserve import _marked as _host_preserved  # pyright: ignore[reportPrivateUsage]
 from ._shed import durable_message_id
 from ._superseded import has_resource_edit
@@ -52,6 +57,9 @@ class NoticeEdit:
     results: list[tuple[Message, Content, str]]
 
     def shrinks(self, tokenizer: TokenizerProtocol) -> bool:
+        return self.saving(tokenizer) > 0
+
+    def saving(self, tokenizer: TokenizerProtocol) -> int:
         """Price the complete replacement with the same message counter as the sending budget."""
         estimator = (
             tokenizer
@@ -72,7 +80,7 @@ class NoticeEdit:
             set_preserved(preview, preserved=True, reason=REFETCHABLE_HOLD)
             before += estimator.count_message_tokens(member)
             after += estimator.count_message_tokens(preview)
-        return after < before
+        return before - after
 
     def apply(self, before_edit: Callable[[Message], None] | None) -> int:
         written = 0
@@ -90,15 +98,57 @@ class NoticeEdit:
         return written
 
 
+def _unanswered_starts(messages: list[Message], groups: list[dict[str, Any]]) -> set[int]:
+    """Return where the tool rounds start whose results the model has not answered.
+
+    The newest included round with no assistant message behind it, and any round holding a
+    result the current call carries in: a notice there asks the model to repeat a call whose
+    answer it has yet to read.
+    """
+    pending = {id(message) for message in pending_result_messages(messages)}
+    starts = {
+        int(group["start_index"])
+        for group in groups
+        if any(
+            id(message) in pending
+            for message in messages[group["start_index"] : group["end_index"] + 1]
+        )
+    }
+    for group in reversed(groups):
+        members = [
+            message
+            for message in messages[group["start_index"] : group["end_index"] + 1]
+            if not message.additional_properties.get(EXCLUDED_KEY)
+        ]
+        if not members:
+            continue
+        if group.get("kind") == "tool_call":
+            starts.add(int(group["start_index"]))
+            break
+        if any(message.role == "assistant" for message in members):
+            break
+    return starts
+
+
 def notice_plan(
     messages: list[Message],
     notices: Mapping[str, str],
     band: list[dict[str, Any]],
     accepted: set[str],
+    *,
+    anywhere: bool = False,
 ) -> tuple[list[NoticeEdit], list[NoticeEdit]]:
-    """Locate accepted edits anywhere and new ones only in the record band."""
-    eligible = {group["start_index"] for group in band}
+    """Locate accepted edits anywhere and new ones only in the record band.
+
+    With ``anywhere``, for a prompt nothing else has brought within its budget, new ones are
+    planned in every group but the rounds the model has not answered.
+    """
     groups = group_messages(messages)
+    eligible = (
+        {int(group["start_index"]) for group in groups} - _unanswered_starts(messages, groups)
+        if anywhere
+        else {group["start_index"] for group in band}
+    )
     removable = removable_spans(messages, groups)
     plans: list[NoticeEdit] = []
     for group in groups:

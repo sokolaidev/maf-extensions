@@ -59,6 +59,7 @@ from agent_framework import (
     get_namespaced_value,
 )
 from agent_framework._compaction import (
+    EXCLUDE_REASON_KEY,
     EXCLUDED_KEY,
     annotate_message_groups,
     group_messages,
@@ -146,6 +147,7 @@ __all__ = [
     "PRESERVE_REASON_UNCOVERED",
     "PRESERVE_REASON_UNRECORDED",
     "RECALL_TOOL_NAME",
+    "RECORD_DROP_EXCLUDE_REASON",
     "RECORD_MARKER",
     "ForcedRecordRejected",
     "RecallGate",
@@ -201,6 +203,9 @@ _ROWS_OMITTED: Final[str] = "[Rows quoted verbatim in compaction records are omi
 
 #: Reason recorded on a record's messages when a consolidated record replaced it.
 CONSOLIDATE_EXCLUDE_REASON: Final[str] = "tool_summary_consolidated"
+
+#: Reason recorded on a record's messages when the composed row dropped it to fit its budget.
+RECORD_DROP_EXCLUDE_REASON: Final[str] = "tool_summary_record_dropped"
 
 #: Metadata on a consolidated record: the tools whose results its sources covered, sorted.
 RECORD_TOOLS_KEY: Final[str] = "maf_compaction_record_tools"
@@ -1849,6 +1854,107 @@ def merged_record_messages(text: RecordText, lineage: str | None) -> list[Messag
             )
         records.append(identify_record(record))
     return records
+
+
+def _dropped_record_text(message: Message) -> str:
+    """Return the text of a record an over-budget drop took out of the prompt.
+
+    The drop loses the record, not the decision it licensed: what the record covered was
+    removed behind it, and reading its text here keeps that removal on a later pass over
+    stored originals, where the covered groups would otherwise come back larger than the
+    record that was dropped to make room.
+    """
+    properties = message.additional_properties
+    if (
+        not properties.get(EXCLUDED_KEY, False)
+        or properties.get(EXCLUDE_REASON_KEY) != RECORD_DROP_EXCLUDE_REASON
+    ):
+        return ""
+    if _is_written_record(message):
+        return message.text
+    return "\n".join(
+        str(content.result)
+        for content in message.contents
+        if content.type == "function_result" and RECORD_MARKER in str(content.result)
+    )
+
+
+def droppable_records(messages: list[Message]) -> list[tuple[str, dict[str, Any]]]:
+    """Return the identity and span of each record an over-budget drop may take, oldest first.
+
+    The records a merge could replace (:func:`consolidatable_record_groups`), so never one
+    another strategy or the host holds, one sharing its span with other content, or one whose
+    call and result would not leave together. The newest record stays as well: it is the anchor
+    the record phase drops covered groups behind. A record is named by what both the copies of
+    a call and the store carry (:func:`_record_identity`), and one whose name another active
+    record shares is left, because the drop is put back by that name.
+
+    Args:
+        messages: The conversation, already grouped.
+    """
+    eligible, recalls, active = _consolidatable_record_groups(messages)
+    allowed = {id(group) for group in eligible}
+    named = [
+        (
+            next(
+                (
+                    identity
+                    for message in messages[group["start_index"] : group["end_index"] + 1]
+                    if (identity := _record_identity(message, recalls))
+                ),
+                "",
+            ),
+            group,
+        )
+        for group in active
+    ]
+    counts = Counter(identity for identity, _ in named)
+    return [
+        (identity, group)
+        for identity, group in named[:-1]
+        if identity and counts[identity] == 1 and id(group) in allowed
+    ]
+
+
+def drop_records(messages: list[Message], identities: Collection[str]) -> list[Message]:
+    """Exclude each active record named in ``identities``, and return the messages excluded.
+
+    Puts back a drop decided on another list. A record another strategy or the host has come
+    to hold since is left in place.
+
+    Args:
+        messages: The conversation, mutated in place. Already grouped.
+        identities: The names :func:`droppable_records` gave the dropped records.
+    """
+    if not identities:
+        return []
+    recalls = _recall_results(messages)
+    dropped: list[Message] = []
+    for group in _active_record_groups(messages, group_messages(messages), recalls):
+        members = messages[group["start_index"] : group["end_index"] + 1]
+        if any(_record_has_external_hold(message) for message in members) or not any(
+            _record_identity(message, recalls) in identities for message in members
+        ):
+            continue
+        dropped.extend(_drop_record(members))
+    return dropped
+
+
+def _drop_record(members: list[Message]) -> list[Message]:
+    for message in members:
+        # Released first, as a consolidated record is: "preserved" means "included".
+        set_preserved(message, preserved=False)
+        set_excluded(message, excluded=True, reason=RECORD_DROP_EXCLUDE_REASON)
+    return members
+
+
+def drop_record_groups(messages: list[Message], groups: list[dict[str, Any]]) -> list[Message]:
+    """Exclude the records ``groups`` span, from :func:`droppable_records`."""
+    return [
+        message
+        for group in groups
+        for message in _drop_record(messages[group["start_index"] : group["end_index"] + 1])
+    ]
 
 
 def _exclude_record(messages: list[Message], group: dict[str, Any]) -> None:
@@ -3743,10 +3849,11 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             neither, whether or not both are candidates, and a mark is for a group in front of the
             record that carries it.
         """
+        # A dropped record still answers for what it covered.
         standing = [
             (index, message, text)
             for index, message in enumerate(messages[: anchor + 1])
-            if (text := _record_text(message, recall_results))
+            if (text := _record_text(message, recall_results) or _dropped_record_text(message))
         ]
         record = "\n".join(text for _, _, text in standing)
         quoted = set(_tokens(record, fold_case=False))
