@@ -55,6 +55,8 @@ def test_publication_requires_delivery_and_isolates_the_environment_writer():
     assert qualify["steps"][0]["with"]["fetch-depth"] == 0
     assert promote["needs"] == "qualify" and "if" not in promote and promote["permissions"] == {}
     mint, write = promote["steps"]
+    assert mint["with"]["client-id"] == "${{ secrets.ACAS_PUBLISH_APP_CLIENT_ID }}"
+    assert mint["with"]["private-key"] == "${{ secrets.ACAS_PUBLISH_APP_PRIVATE_KEY }}"
     assert mint["with"]["permission-environments"] == "write"
     assert mint["with"]["repositories"] == "maf-extensions"
     assert "CONTAINER_RELEASE" not in str(workflow)
