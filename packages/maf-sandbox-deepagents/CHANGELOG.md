@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.1](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-deepagents-v0.9.0...maf-sandbox-deepagents-v0.9.1) (2026-12-19)
+
+
+### Fixes
+
+* use POSIX pax tar headers in source distributions ([#3550](https://github.com/sokolaidev/maf-extensions/issues/3550)) ([38961a3](https://github.com/sokolaidev/maf-extensions/commit/38961a31e07445364fb95aad4172d22d480fc9a4))
+
 ## [0.9.0](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-deepagents-v0.8.0...maf-sandbox-deepagents-v0.9.0) (2026-12-16)
 
 
