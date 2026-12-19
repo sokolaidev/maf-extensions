@@ -280,7 +280,12 @@ def test_failure_opens_or_comments_on_its_own_tracker_across_all_pages(
             "sbx-live.yml": {"maf-sandbox", "maf-sandbox-docker-sbx"},
             "lock-drift.yml": {"maf-sandbox-bicep", "maf-sandbox-codeact"},
             "terraform-live.yml": {"maf-sandbox", "maf-sandbox-docker", "maf-sandbox-terraform"},
-            "image-remediation.yml": {"maf-sandbox", "maf-sandbox-docker", "maf-sandbox-terraform"},
+            "image-remediation.yml": {
+                "maf-sandbox",
+                "maf-sandbox-docker",
+                "maf-sandbox-wslc",
+                "maf-sandbox-terraform",
+            },
             "platform-image-remediation.yml": {"maf-sandbox", "maf-sandbox-bicep"},
             "chrome-image-update.yml": {"maf-sandbox", "maf-sandbox-document"},
             "image-security.yml": {
