@@ -87,7 +87,7 @@ Setting it up is a one-time job. The variables below all point at Azure resource
 
 1. **A subscription enrolled in the [Container Apps Sandboxes](https://learn.microsoft.com/azure/container-apps/sandboxes-overview) preview**, and a resource group to hold the rest (→ `ACAS_SANDBOX_RESOURCE_GROUP`, `ACAS_SANDBOX_SUBSCRIPTION_ID`).
 2. **A sandbox group** in it (→ `ACAS_SANDBOX_GROUP`), created and managed at the [Sandboxes portal](https://sandboxes.azure.com/), whose data-plane endpoint (`https://management.<region>.azuredevcompute.io`) is `ACAS_SANDBOX_ENDPOINT`. This is what the sample creates its sandbox in.
-3. **A container registry** serving the pinned Bicep sandbox image (→ `ACAS_SANDBOX_REGISTRY`, its **login server FQDN** `<name>.azurecr.io`, not the bare name — it prefixes the bare `repository:tag` to form the pull reference), with that image **imported into the sandbox group as a disk image** (→ `BICEP_SANDBOX_IMAGE`, a bare `repository:tag`). A sandbox boots from a disk image, not from the registry it was pushed to; [`packages/maf-sandbox-acas/scripts/import_disk_image.py`](../packages/maf-sandbox-acas/scripts/import_disk_image.py) does the import, and the image itself is built outside this repository.
+3. **An imported Bicep disk image** (→ `BICEP_SANDBOX_IMAGE`). Use [Publish ACAS image](#publishing-acas-images) to import the public GHCR digest. The sample still requires `ACAS_SANDBOX_REGISTRY` for bare references. The backend leaves a fully qualified GHCR reference unchanged.
 4. **The CodeAct sandbox image imported into the same sandbox group as a disk image**, for [`samples/14_acas_codeact_files`](../samples/14_acas_codeact_files/) and [`samples/15_acas_codeact_host_tools`](../samples/15_acas_codeact_host_tools/) — one import serves both, since they name the same reference: `mcr.microsoft.com/devcontainers/python:3.13-bookworm`. [`samples/03_acas_codeact`](../samples/03_acas_codeact/) no longer needs it: it names the service-provided prebuilt image `python-3.13`, which the group resolves from its catalogue, so nothing is imported for it. No environment variable accompanies this one — the samples name the fully-qualified MCR reference themselves (`CODEACT_IMAGE` in `agent.py`), and it is passed through to the backend untouched rather than qualified against a registry, so there is nothing here for the workflow to set beyond the import having already happened. Same idea as item 3, a public image needing no registry credential:
 
    ```bash
@@ -116,8 +116,9 @@ Set the first table under *Environment secrets* and the second under *Environmen
    |---|---|
    | `ACAS_SANDBOX_ENDPOINT` | the ACAS control plane. Microsoft-owned and the same for every tenant, so it names nothing of yours |
    | `AZURE_OPENAI_CHAT_MODEL` | the deployment name (Azure 5). A public model name — as a secret it would redact itself out of every sample's own output |
-   | `DRAWIO_SANDBOX_IMAGE` | Reference of the imported [draw.io image](../images/drawio-sandbox/Dockerfile), with Python and Graphviz preinstalled. Sample 18 uses closed guest egress. |
-   | `BICEP_SANDBOX_IMAGE` | `repository:tag` of the imported Bicep image (Azure 3) |
+   | `DRAWIO_SANDBOX_IMAGE` | Full GHCR digest of the imported [editable draw.io image](../images/drawio-sandbox/Dockerfile) for sample 18. |
+   | `BICEP_SANDBOX_IMAGE` | Full GHCR digest of the imported Bicep image for sample 01 and ACAS end-to-end checks. |
+   | `MAF_SHELL_ACAS_IMAGE` | Full GHCR digest of the imported Shell image for the [Shell ACAS job](#shell-acas-qualification). |
    | `TERRAFORM_SANDBOX_IMAGE`, `OPENTOFU_SANDBOX_IMAGE` | Full GHCR digest references for the two imported sample 20 images. See [Terraform and OpenTofu images](#terraform-and-opentofu-images). |
    | `ACAS_SANDBOX_NONROOT_IMAGE` | **optional.** `repository:tag` of an imported image whose `USER` is not root. Nothing else in the live suites needs one, and unset is a supported state: the leg that measures the acquire-time non-root gate skips and names itself in the `-ra` summary. Set it and that leg costs two more billable sandboxes per run — the class fixture's, and one the cold-refusal test creates and deletes to prove a refused acquire leaks nothing |
 
@@ -137,18 +138,31 @@ The checker reads `CODEACT_IMAGE` from each sample under test and the prebuilt d
 
 [Sample 20](../samples/20_terraform_validation/) adds four jobs: Terraform and OpenTofu on Docker and ACAS. Each requires the pinned engine's failed validation of a random-provider module, plus per-call disposal. The two ACAS jobs each create at least one billable sandbox, one per tool call. Their `random` profiles contain provider schemas; the AVM catalog image is not required.
 
-After delivery of a `terraform-random` or `opentofu-random` release, [Publish ACAS image](../.github/workflows/publish-acas-image.yml) authenticates the current image and consumer evidence. It imports the public GHCR digest into the live sandbox group when absent and reuses a unique existing snapshot. One billable sandbox runs the validation tool on the sample module without calling a model. The probe checks the engine version from [image.json](../images/terraform-sandbox/image.json), the pinned provider's missing `length` diagnostic, formatting and service-confirmed deletion.
+### Publishing ACAS images
 
-Configure a GitHub App installed on this repository with **Environments** write permission. Store both `ACAS_PUBLISH_APP_CLIENT_ID` and `ACAS_PUBLISH_APP_PRIVATE_KEY` as environment secrets in `live-verify`. The Azure OIDC identity needs permission to import images and run sandboxes. Both image variables must already exist. For initial setup, create them with a placeholder such as `unconfigured` and run the workflow for each profile before enabling the live samples.
+After delivery of a supported container release, [Publish ACAS image](../.github/workflows/publish-acas-image.yml) authenticates the current image and consumer evidence. It imports the public GHCR digest into the live sandbox group when absent and reuses a unique existing snapshot. Each probe runs without a model and requires service-confirmed sandbox deletion. Each tool call creates one billable sandbox.
+
+| Profile | Variable in `live-verify` | Probe |
+| --- | --- | --- |
+| `bicep` | `BICEP_SANDBOX_IMAGE` | Compile and lint sample 01. Require the missing SKU diagnostic and the configured unused-parameter error. |
+| `drawio` | `DRAWIO_SANDBOX_IMAGE` | Lay out an editable diagram and check its graph, labels and geometry. |
+| `shell` | `MAF_SHELL_ACAS_IMAGE` | Run all five Bash and PowerShell cases, including device checks and unchanged inputs. |
+| `terraform-random` | `TERRAFORM_SANDBOX_IMAGE` | Check sample 20 against the [pinned Terraform version](../images/terraform-sandbox/image.json), the missing `length` diagnostic and formatting. |
+| `opentofu-random` | `OPENTOFU_SANDBOX_IMAGE` | Run the same sample 20 check with the pinned OpenTofu version. |
+
+Configure a GitHub App installed on this repository with **Environments** write permission. Store both `ACAS_PUBLISH_APP_CLIENT_ID` and `ACAS_PUBLISH_APP_PRIVATE_KEY` as environment secrets in `live-verify`. The Azure OIDC identity needs permission to import images and run sandboxes. The selected image variable must already exist. For initial setup, create it with a placeholder such as `unconfigured` and run the workflow for that profile before enabling its live checks.
 
 Only after qualification does a separate job mint a repository-scoped App token, check the previous setting, update the corresponding image variable and read it back. The job summary records the previous reference. Older snapshots remain available. A failed ACAS job leaves the delivered container release intact. Check the current setting after a write or readback failure. To retry without republishing, dispatch the affected profile on `main`.
 
 ```bash
+gh workflow run publish-acas-image.yml --ref main -f profile=bicep
+gh workflow run publish-acas-image.yml --ref main -f profile=drawio
+gh workflow run publish-acas-image.yml --ref main -f profile=shell
 gh workflow run publish-acas-image.yml --ref main -f profile=opentofu-random
 gh workflow run publish-acas-image.yml --ref main -f profile=terraform-random
 ```
 
-The shared ACAS preflight checks presence. In published mode each sample 20 ACAS job also authenticates the current release for the sample commit and requires the configured digest to match before signing in to Azure. Docker pulls the qualified digest directly. Branch mode keeps its configured ACAS snapshot and local Docker build. Restoring an older reference preserves access for diagnosis but published verification rejects it while the catalogue points elsewhere.
+The shared ACAS preflight checks presence. In published mode, samples 01, 18 and 20 and the Shell ACAS job also authenticate the current release for the source commit and require the configured digest to match before their Azure sign-in. Branch mode keeps its configured snapshot for diagnosis. The optional non-root fixture remains independent of publication.
 
 Dispatch `verify-live.yml` with `package: maf-sandbox-terraform` and `source: published`, then dispatch with an empty package for all samples. Retain both run URLs when recording measurements in the [kind guide](sandbox/kinds/terraform.md). The publish workflow dispatches the four jobs after a Terraform-kind release.
 
@@ -162,7 +176,7 @@ The live sample scans the exact Word fixture, converts it in a closed-egress san
 
 The `shell-acas` job in `Verify (live)` runs for `maf-sandbox-shell`, `maf-sandbox`, `maf-sandbox-acas` and manual all-package verification. It supplements sample 21's Docker/model path with five deterministic ACAS calls, one billable sandbox per case, executed sequentially. It needs no model credentials. These five sandboxes are additional to the existing ACAS sample and conformance counts.
 
-Before dispatch, authenticate the shell release evidence and import its immutable GHCR digest into the configured sandbox group with `packages/maf-sandbox-acas/scripts/import_disk_image.py`. Set `MAF_SHELL_ACAS_IMAGE` in the `live-verify` environment to the fully qualified digest reference, not a tag or disk-image ID. The normal ACAS scope secrets and endpoint apply; public GHCR needs no registry credentials. The independent `shell-acas` job requires that digest's unique import before running any cases. The shared `acas-images` job and daily conformance do not require the shell image, so an unavailable shell import cannot block their existing coverage. The checks do not create or import resources. For first-time setup, a manual `Verify (live)` dispatch with `package=maf-sandbox-shell` and `import_shell_image=true` imports the configured digest using the existing OIDC credentials before the read-only preflight. This option defaults off and is unavailable to automatic release calls; an existing import is refused rather than replaced. Sources predating the shell package do not acquire this prerequisite.
+Use [Publish ACAS image](#publishing-acas-images) with `profile=shell` to populate `MAF_SHELL_ACAS_IMAGE`. The independent `shell-acas` job requires a unique import. The shared `acas-images` job and daily conformance do not require the Shell image. To restore a missing import for an already configured digest, a manual `Verify (live)` dispatch with `package=maf-sandbox-shell` and `import_shell_image=true` imports it before the read-only preflight. This option defaults off, is unavailable to automatic release calls and refuses to replace an existing import.
 
 Run `Verify (live)` with `package=maf-sandbox-shell`, `version=0.1.1` (or the release being qualified), and `source=published`. The shell ACAS harness resolves index packages in an isolated PEP 723 environment and checks the requested installed version. `source=branch` explicitly substitutes the three checkout packages and does not claim published-wheel qualification. The workflow retains logs and a JSON report for 14 days, including partial results on failure. A pass requires both flavors, unchanged input, and service-observed disappearance of each acquired sandbox before the final purge; it does not independently characterize ACAS egress enforcement. See the [shell image guide](../images/shell-sandbox/README.md#published-image-and-acas-verification) for the published digest and local command.
 

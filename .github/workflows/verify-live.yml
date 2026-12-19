@@ -265,9 +265,11 @@ jobs:
       # Mints the OIDC token azure/login exchanges. No secret is involved.
       id-token: write
       contents: read
+      attestations: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       # Only when `HARNESS` points at it — see the `env` block above for why the checks come
@@ -327,6 +329,12 @@ jobs:
           # the release before this one 0.7s later on the same runner (#595).
           python3 "$HARNESS"/scripts/await_live_version.py "$PACKAGE" "$VERSION"
 
+      - name: Check the ACAS digest against the qualified published image
+        if: env.SOURCE == 'published'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BICEP_SANDBOX_IMAGE: ${{ vars.BICEP_SANDBOX_IMAGE }}
+        run: python3 "$HARNESS"/scripts/pull_live_image.py --check-acas --profile bicep --root "$GITHUB_WORKSPACE"
       - name: Sign in to Azure with OIDC
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
@@ -2490,6 +2498,7 @@ jobs:
     environment: live-verify
     permissions:
       contents: read
+      attestations: read
       id-token: write
     env:
       ACAS_SANDBOX_ENDPOINT: ${{ vars.ACAS_SANDBOX_ENDPOINT }}
@@ -2504,6 +2513,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: Check out the checks from the default branch
         if: startsWith(github.ref, 'refs/tags/')
@@ -2542,6 +2552,11 @@ jobs:
         run: |
           set -euo pipefail
           python3 "$HARNESS"/scripts/await_live_version.py "$PACKAGE" "$VERSION"
+      - name: Check the ACAS digest against the qualified published image
+        if: env.SOURCE == 'published'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 "$HARNESS"/scripts/pull_live_image.py --check-acas --profile drawio --root "$GITHUB_WORKSPACE"
       - name: Sign in to Azure with OIDC
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
@@ -3335,6 +3350,7 @@ jobs:
     environment: live-verify
     permissions:
       contents: read
+      attestations: read
       id-token: write
     env:
       ACAS_SANDBOX_ENDPOINT: ${{ vars.ACAS_SANDBOX_ENDPOINT }}
@@ -3346,6 +3362,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: Check out the checks from the default branch
         if: startsWith(github.ref, 'refs/tags/')
@@ -3357,6 +3374,11 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           save-cache: false
+      - name: Check the ACAS digest against the qualified published image
+        if: env.SOURCE == 'published'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 "$HARNESS"/scripts/pull_live_image.py --check-acas --profile shell --root "$GITHUB_WORKSPACE"
       - name: Sign in to Azure with OIDC
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:

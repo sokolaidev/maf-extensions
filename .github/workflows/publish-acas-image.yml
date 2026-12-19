@@ -8,7 +8,7 @@ on:
         description: Current qualified image to import and validate
         required: true
         type: choice
-        options: [opentofu-random, terraform-random]
+        options: [bicep, drawio, shell, opentofu-random, terraform-random]
   workflow_call:
     inputs:
       profile:
@@ -53,12 +53,15 @@ jobs:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-      - name: Verify release evidence, import once and validate sample 20
+      - name: Verify release evidence, import once and validate the workload
         id: verify
         env:
           GH_TOKEN: ${{ github.token }}
           PROFILE: ${{ inputs.profile }}
           VERSION: ${{ inputs.version }}
+          BICEP_SANDBOX_IMAGE: ${{ vars.BICEP_SANDBOX_IMAGE }}
+          DRAWIO_SANDBOX_IMAGE: ${{ vars.DRAWIO_SANDBOX_IMAGE }}
+          MAF_SHELL_ACAS_IMAGE: ${{ vars.MAF_SHELL_ACAS_IMAGE }}
           TERRAFORM_SANDBOX_IMAGE: ${{ vars.TERRAFORM_SANDBOX_IMAGE }}
           OPENTOFU_SANDBOX_IMAGE: ${{ vars.OPENTOFU_SANDBOX_IMAGE }}
           ACAS_SANDBOX_ENDPOINT: ${{ vars.ACAS_SANDBOX_ENDPOINT }}
@@ -93,6 +96,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$PROFILE:$VARIABLE" in
+            bicep:BICEP_SANDBOX_IMAGE|drawio:DRAWIO_SANDBOX_IMAGE|shell:MAF_SHELL_ACAS_IMAGE) ;;
             terraform-random:TERRAFORM_SANDBOX_IMAGE|opentofu-random:OPENTOFU_SANDBOX_IMAGE) ;;
             *) exit 1 ;;
           esac

@@ -22,11 +22,18 @@ PROFILE_ENV = {
     "terraform-random": "TERRAFORM_SANDBOX_IMAGE",
     "opentofu-random": "OPENTOFU_SANDBOX_IMAGE",
 }
+ACAS_PROFILE_ENV = {
+    "bicep": "BICEP_SANDBOX_IMAGE",
+    "drawio": "DRAWIO_SANDBOX_IMAGE",
+    "shell": "MAF_SHELL_ACAS_IMAGE",
+    "terraform-random": PROFILE_ENV["terraform-random"],
+    "opentofu-random": PROFILE_ENV["opentofu-random"],
+}
 PROFILE_PACKAGE = {
     profile: package
     for package, profiles in KIND_IMAGES.items()
     for profile in profiles
-    if profile in PROFILE_ENV
+    if profile in PROFILE_ENV or profile in ACAS_PROFILE_ENV
 }
 
 
@@ -68,16 +75,19 @@ def resolve(root: Path, head: str, profile: str) -> dict[str, Any]:
 def main() -> None:
     """Compare an ACAS pin or export an authenticated image after a successful Docker pull."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", choices=PROFILE_ENV, required=True)
+    parser.add_argument("--profile", choices=PROFILE_PACKAGE, required=True)
     parser.add_argument("--root", type=Path, default=Path.cwd())
     parser.add_argument("--head", default="HEAD")
     parser.add_argument("--check-acas", action="store_true")
     args = parser.parse_args()
+    variables = ACAS_PROFILE_ENV if args.check_acas else PROFILE_ENV
+    if args.profile not in variables:
+        parser.error("Unsupported image profile for this target")
     try:
         selected = resolve(args.root, revision(args.root, args.head), args.profile)
         print(json.dumps(selected, indent=2), flush=True)
         if args.check_acas:
-            variable = PROFILE_ENV[args.profile]
+            variable = variables[args.profile]
             if os.environ.get(variable) != selected["image"]:
                 raise ValueError(
                     f"{variable} is stale. Run Publish ACAS image for {args.profile} on main."
