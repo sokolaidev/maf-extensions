@@ -108,6 +108,7 @@ from ._request import (
     recall_checkpoint,
     request_tools,
 )
+from ._shed import durable_message_id
 from ._summary_links import has_summary_links
 from ._tool_result import (
     ResultTextRewriter,
@@ -671,6 +672,10 @@ def _newest_record_identity(messages: list[Message]) -> str:
     return _record_identity(messages[index], _recall_results(messages))
 
 
+#: The form :func:`_record_identity` gives a written record with no stand-in link.
+_TEXT_IDENTITY: Final = "text:"
+
+
 def _record_identity(message: Message, recall_results: dict[int, str]) -> str:
     """Identify a record using matches already established for its history."""
     if message.additional_properties.get(EXCLUDED_KEY, False):
@@ -681,7 +686,7 @@ def _record_identity(message: Message, recall_results: dict[int, str]) -> str:
     if not _is_written_record(message):
         return ""
     carried = message.additional_properties.get(STANDS_IN_KEY)
-    return carried if isinstance(carried, str) and carried else f"text:{message.text}"
+    return carried if isinstance(carried, str) and carried else f"{_TEXT_IDENTITY}{message.text}"
 
 
 def record_anchor_position(messages: list[Message], identity: str) -> ContentPosition | None:
@@ -694,7 +699,8 @@ def record_anchor_position(messages: list[Message], identity: str) -> ContentPos
         (index, len(message.contents) - 1)
         for index, message in enumerate(messages)
         if _is_written_record(message)
-        and identity in (f"text:{message.text}", message.additional_properties.get(STANDS_IN_KEY))
+        and identity
+        in (f"{_TEXT_IDENTITY}{message.text}", message.additional_properties.get(STANDS_IN_KEY))
     ]
     for (index, position), candidates in function_result_candidates(messages).items():
         if len(candidates) != 1:
@@ -1989,6 +1995,10 @@ def _drop_parts(members: Sequence[Message], recalls: dict[int, str]) -> list[str
             lineage = message.additional_properties.get(LINEAGE_KEY)
             if identity and isinstance(lineage, str) and lineage:
                 identity = f"{identity}\nlineage:{lineage}"
+            elif identity.startswith(_TEXT_IDENTITY):
+                # Text alone names another record that repeats it once this one is pruned.
+                durable = durable_message_id(message.message_id)
+                identity = f"{identity}\nid:{message.message_id}" if durable else ""
             parts.append(identity)
             continue
         parts.extend(
@@ -2013,11 +2023,12 @@ def _drop_identity(members: Sequence[Message], recalls: dict[int, str]) -> str:
 
     A drop is put back on the whole group, so a group that has gained or lost a record since is
     another name. Each recall result is named by its identity, and a written record by its
-    identity and lineage. A written record with no stand-in link is otherwise named by its text
-    alone, which a later record derived from other sources can repeat, and a recall record, or a
-    written one standing in for it, with neither an occurrence nor a durable message id by its
-    call id alone, which a later call can reuse. A group holding a record that cannot be named
-    has no name.
+    identity and lineage. A written record with neither a stand-in link nor lineage is named by
+    its text and its durable message id, since another record can repeat its text once it is
+    pruned, and has no name without that id. A recall record, or a written one standing in for
+    it, with neither an occurrence nor a durable message id is named by its call id and what it
+    says, since a later call can reuse the id. A group holding a record that cannot be named has
+    no name.
     """
     parts = _drop_parts(members, recalls)
     return "\n\n".join(parts) if parts and all(parts) else ""

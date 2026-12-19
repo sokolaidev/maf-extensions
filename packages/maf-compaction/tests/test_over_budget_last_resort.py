@@ -835,3 +835,46 @@ def test_a_dropped_record_leaves_the_older_group_judged_as_if_it_stood(
 
     # A later call raises the count the older group needs whether or not its record stands.
     assert judged(drop=True)[2] == judged(drop=False)[2]
+
+
+def _unlinked(text: str, message_id: str | None) -> Message:
+    record = build_record_message(text)
+    record.message_id = message_id
+    return record
+
+
+def test_a_drop_names_an_unlinked_written_record_by_its_durable_id_not_its_text() -> None:
+    text = "code=CODE-0007 " + _body(7)
+
+    def listed(record: Message) -> list[Message]:
+        messages = [
+            *_opening(),
+            record,
+            *_record_pair(1),
+            Message(role="user", contents=["Now compare them."], message_id="last"),
+        ]
+        annotate_message_groups(messages)
+        return messages
+
+    decided = listed(_unlinked(text, "written-a"))
+    (name,) = [
+        identity for identity, group in droppable_records(decided) if group["start_index"] == 2
+    ]
+
+    # The decided record is pruned; another with the same text and no link stands in its place.
+    stored = listed(_unlinked(text, "written-b"))
+
+    assert drop_records(stored, {name}) == []
+    assert not stored[2].additional_properties.get(EXCLUDED_KEY)
+
+
+def test_an_unlinked_written_record_with_no_durable_id_is_not_dropped() -> None:
+    messages = [
+        *_opening(),
+        _unlinked("code=CODE-0007 " + _body(7), None),
+        *_record_pair(1),
+        Message(role="user", contents=["Now compare them."], message_id="last"),
+    ]
+    annotate_message_groups(messages)
+
+    assert all(group["start_index"] != 2 for _, group in droppable_records(messages))
