@@ -19,6 +19,7 @@ from agent_framework._compaction import (
     EXCLUDE_REASON_KEY,
     EXCLUDED_KEY,
     annotate_message_groups,
+    group_messages,
 )
 from test_pending_record_relief import _middleware
 from test_record_budget import (
@@ -52,9 +53,11 @@ from maf_compaction._session import SNAPSHOT_VERSION
 from maf_compaction._toolsummary import (
     RECORD_DROP_EXCLUDE_REASON,
     REFETCHABLE_HOLD,
+    RecordGap,
     ToolResultAnchoredSummarizationCompactionStrategy,
     active_record_groups,
     build_record_message,
+    drop_record_groups,
     drop_records,
     droppable_records,
 )
@@ -592,3 +595,38 @@ def test_a_drop_named_by_a_stand_in_call_id_does_not_take_another_record_reusing
     assert any(group["start_index"] == 2 for _, group in droppable_records(stored))
 
     assert drop_records(stored, names) == []
+
+
+def test_a_dropped_record_covers_only_the_groups_in_front_of_it() -> None:
+    def lookup(name: str, result: str) -> list[Message]:
+        return [
+            Message(
+                role="assistant",
+                contents=[
+                    {"type": "function_call", "call_id": name, "name": "lookup", "arguments": "{}"}
+                ],
+                message_id=f"{name}_call",
+            ),
+            Message(
+                role="tool",
+                contents=[{"type": "function_result", "call_id": name, "result": result}],
+                message_id=f"{name}_res",
+            ),
+        ]
+
+    # The same values come back after the record that quoted them was dropped.
+    messages = [*_opening(), *lookup("before", _body(0)), *_record_pair(0)]
+    messages += [*lookup("after", _body(0)), *_record_pair(1)]
+    annotate_message_groups(messages)
+    drop_record_groups(messages, [{"start_index": 4, "end_index": 5}])
+    tool_calls = [g for g in group_messages(messages) if g["kind"] == "tool_call"]
+    groups = [g for g in tool_calls if g["start_index"] in (2, 6)]
+    half = _strategy(100_000).tool_results
+
+    verdicts = {
+        int(v.group["start_index"]): v.gap
+        for v in half.judge_record(messages, groups, "lookup returned nothing new.")
+    }
+
+    assert verdicts[2] is None, "what the dropped record covered stays covered"
+    assert verdicts[6] is RecordGap.VALUES, "a later group's values are quoted nowhere"
