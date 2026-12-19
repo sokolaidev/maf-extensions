@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import test_drawio_qualification as drawio_fixture
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -317,13 +318,7 @@ def test_drawio_requires_actual_layout(monkeypatch, valid):
         async def create(xml):
             assert xml == publish.drawio_input(False)
             if valid:
-                vertex = '<mxGeometry as="geometry" x="1" y="2" width="3" height="4" />'
-                document = ET.fromstring(xml)
-                for cell in document.findall(".//mxCell[@vertex]") + document.findall(
-                    ".//mxCell[@edge]"
-                ):
-                    cell.append(ET.fromstring(vertex))
-                xml = ET.tostring(document, encoding="unicode")
+                xml = ET.tostring(drawio_fixture.document(positioned=False), encoding="unicode")
             (destination / "diagram.drawio").write_text(xml)
             return [
                 SimpleNamespace(text=publish.COMPLETED_TEXT),
