@@ -20,10 +20,10 @@ from container_release_history import GitHub, encode  # noqa: E402
 
 pytestmark = pytest.mark.workflow
 BUILD = {
-    "id": int(runtime.FIRST_BUILD),
-    "head_sha": runtime.FIRST_SOURCE,
-    "head_branch": "antsok-mxc-3339-build",
-    "event": "push",
+    "id": int(runtime.PINNED_BUILD),
+    "head_sha": runtime.PINNED_SOURCE,
+    "head_branch": "main",
+    "event": "workflow_dispatch",
     "path": runtime.WORKFLOW,
     "head_repository": {"full_name": runtime.REPOSITORY},
     "status": "completed",
@@ -37,6 +37,8 @@ BUILD = {
         {"id": 42},
         {"conclusion": "failure"},
         {"head_sha": "f" * 40},
+        {"head_branch": "other"},
+        {"event": "push"},
         {"path": ".github/workflows/other.yml"},
         {"head_repository": {"full_name": "other/repo"}},
         {"status": "in_progress"},
@@ -46,15 +48,12 @@ def test_candidate_provenance(change):
     github = Mock(spec=GitHub)
     github.request.return_value = encode(BUILD | change)
     with pytest.raises(ValueError, match="successful MXC bundle build"):
-        runtime.select_build(github, runtime.FIRST_BUILD)
+        runtime.select_build(github, runtime.PINNED_BUILD)
 
 
 def test_main_build_is_eligible():
     github = Mock(spec=GitHub)
-    github.request.return_value = encode(
-        BUILD
-        | {"id": 42, "head_branch": "main", "event": "workflow_dispatch", "head_sha": "a" * 40}
-    )
+    github.request.return_value = encode(BUILD | {"id": 42, "head_sha": "a" * 40})
     assert runtime.select_build(github, "42") == "a" * 40
 
 
@@ -123,7 +122,7 @@ class Release(GitHub):
 
 
 def publish(github, candidate):
-    runtime.promote(github, runtime.FIRST_BUILD, runtime.FIRST_SOURCE, candidate)
+    runtime.promote(github, runtime.PINNED_BUILD, runtime.PINNED_SOURCE, candidate)
 
 
 def test_publish_resume_and_recheck(candidate):

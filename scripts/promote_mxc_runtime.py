@@ -15,19 +15,17 @@ from container_release_history import GitHub, encode, positive_id
 from maf_sandbox_mxc import _setup
 
 WORKFLOW = ".github/workflows/mxc-runtime-bundle.yml"
-FIRST_BUILD = "48676789379"
-FIRST_SOURCE = "ee6b85b65bfdece0aa90e04783423256ded70642"
+PINNED_BUILD = "50549161338"
+PINNED_SOURCE = "2ee824071d6949e39b564f60adabac6296c7ceb9"
 TAG = _setup.RELEASE.rsplit("/", 1)[1]
 
 
 def select_build(github: GitHub, run_id: str) -> str:
-    """Identify a successful main build or the original pinned pre-merge build."""
+    """Identify a successful main build and check the pinned candidate's source."""
     if not re.fullmatch(r"[1-9][0-9]*", run_id):
         raise ValueError("Expected a numeric build run ID")
     run = decode(github.request(f"repos/{REPOSITORY}/actions/runs/{run_id}"))
     source = run["head_sha"]
-    original = run_id == FIRST_BUILD and source == FIRST_SOURCE and run["event"] == "push"
-    main = run["head_branch"] == "main" and run["event"] == "workflow_dispatch"
     if (
         run["id"] != int(run_id)
         or run["path"] != WORKFLOW
@@ -35,7 +33,9 @@ def select_build(github: GitHub, run_id: str) -> str:
         or run["status"] != "completed"
         or run["conclusion"] != "success"
         or not re.fullmatch(r"[0-9a-f]{40}", source)
-        or not (original or main)
+        or run["head_branch"] != "main"
+        or run["event"] != "workflow_dispatch"
+        or (run_id == PINNED_BUILD and source != PINNED_SOURCE)
     ):
         raise ValueError("Expected a successful MXC bundle build from this repository")
     return source
@@ -161,7 +161,7 @@ def main() -> None:
     if args.command == "verify-public":
         asyncio.run(verify_public(args.directory))
     elif args.command == "select":
-        run_id = args.run_id or FIRST_BUILD
+        run_id = args.run_id or PINNED_BUILD
         source = select_build(GitHub(), run_id)
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as out:
             print(f"run_id={run_id}\nsource={source}", file=out)
