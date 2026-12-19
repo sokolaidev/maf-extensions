@@ -4,6 +4,13 @@ All notable changes to `maf-sandbox-acas` are documented here. The format follow
 
 Releases up to and including `0.2.3` were published as **`maf-sandbox-aca`**, and the entries below name it as it was — their tags and compare links point at real history and are left as they were written. `maf-sandbox-aca` is not maintained past `0.2.3`; PyPI names cannot be reused, so the rename is a new distribution rather than a continuation of that one.
 
+## [0.34.1](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-acas-v0.34.0...maf-sandbox-acas-v0.34.1) (2026-12-19)
+
+
+### Fixes
+
+* use POSIX pax tar headers in source distributions ([#3550](https://github.com/sokolaidev/maf-extensions/issues/3550)) ([38961a3](https://github.com/sokolaidev/maf-extensions/commit/38961a31e07445364fb95aad4172d22d480fc9a4))
+
 ## [0.34.0](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-acas-v0.33.0...maf-sandbox-acas-v0.34.0) (2026-12-15)
 
 
