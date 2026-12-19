@@ -785,3 +785,53 @@ def test_counting_the_records_of_a_batch_matches_recalls_once(
 
     assert records_in(messages, groups) == len(groups)
     assert len(built) == 1
+
+
+@pytest.mark.parametrize("newest_accounts", [False, True])
+def test_a_dropped_record_leaves_the_older_group_judged_as_if_it_stood(
+    newest_accounts: bool,
+) -> None:
+    def lookup(name: str) -> list[Message]:
+        return [
+            Message(
+                role="assistant",
+                contents=[
+                    {"type": "function_call", "call_id": name, "name": "lookup", "arguments": "{}"}
+                ],
+                message_id=f"{name}_call",
+            ),
+            Message(
+                role="tool",
+                contents=[
+                    {
+                        "type": "function_result",
+                        "call_id": name,
+                        "result": "The service answered normally and nothing looked unusual.",
+                    }
+                ],
+                message_id=f"{name}_res",
+            ),
+        ]
+
+    newest = "lookup: answered normally again." if newest_accounts else "Nothing else to add."
+
+    def judged(*, drop: bool) -> dict[int, RecordGap | None]:
+        # Prose results: only the count of accounts can cover them, against a later call.
+        messages = [*_opening(), *lookup("before")]
+        messages += _record_pair(0, body="lookup: the service answered normally.")
+        messages += [*lookup("after"), *_record_pair(1, body=newest)]
+        annotate_message_groups(messages)
+        if drop:
+            drop_record_groups(messages, [{"start_index": 4, "end_index": 5}])
+        groups = [
+            g
+            for g in group_messages(messages)
+            if g["kind"] == "tool_call" and g["start_index"] in (2, 6)
+        ]
+        return {
+            int(v.group["start_index"]): v.gap
+            for v in _strategy(100_000).tool_results.judge_record(messages, groups, "")
+        }
+
+    # A later call raises the count the older group needs whether or not its record stands.
+    assert judged(drop=True)[2] == judged(drop=False)[2]
