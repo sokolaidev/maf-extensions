@@ -2030,7 +2030,7 @@ requires-dist = [
 
 [[package]]
 name = "maf-sandbox-mxc"
-version = "0.5.0"
+version = "0.5.1"
 source = { editable = "packages/maf-sandbox-mxc" }
 dependencies = [
     { name = "httpx" },

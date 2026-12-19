@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.1](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-mxc-v0.5.0...maf-sandbox-mxc-v0.5.1) (2026-12-19)
+
+
+### Fixes
+
+* use POSIX pax tar headers in source distributions ([#3550](https://github.com/sokolaidev/maf-extensions/issues/3550)) ([38961a3](https://github.com/sokolaidev/maf-extensions/commit/38961a31e07445364fb95aad4172d22d480fc9a4))
+
 ## [0.5.0](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-mxc-v0.4.0...maf-sandbox-mxc-v0.5.0) (2026-12-16)
 
 
