@@ -49,6 +49,7 @@ Representative retained artifacts cover a small application, nested clusters, la
 
 | Work | State | Tracking |
 |---|---|---|
-| Python Diagrams/Graphviz PNG kind | Implemented; qualification continues | [#1658](https://github.com/sokolaidev/maf-extensions/issues/1658) (open), [#1659](https://github.com/sokolaidev/maf-extensions/issues/1659) (open) |
-| Prepared offline runtime | Local image and native preparation contract implemented; publication separate | [#1660](https://github.com/sokolaidev/maf-extensions/issues/1660) (open) |
+| Azure diagrams milestone | Open; qualification continues | [#1658](https://github.com/sokolaidev/maf-extensions/issues/1658) (open) |
+| Python Diagrams/Graphviz PNG kind | Shipped | [#1659](https://github.com/sokolaidev/maf-extensions/issues/1659) (closed) by [#3574](https://github.com/sokolaidev/maf-extensions/pull/3574) (merged) |
+| Prepared offline runtime | Shipped; local image and native preparation contract, publication separate | [#1660](https://github.com/sokolaidev/maf-extensions/issues/1660) (closed) by [#3574](https://github.com/sokolaidev/maf-extensions/pull/3574) (merged) |
 | Backend, visual and model-selection qualification | Partial; declared evidence only | [#1661](https://github.com/sokolaidev/maf-extensions/issues/1661) (open) |
