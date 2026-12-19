@@ -1889,7 +1889,11 @@ class _RecordCoverage:
     def __post_init__(self) -> None:
         set_ = object.__setattr__
         set_(self, "kept_tokens", frozenset[str]().union(*(r.tokens for r in self.kept)))
-        set_(self, "kept_accounts", sum((r.accounts for r in self.kept), Counter[str]()))
+        # Added in place: ``sum`` would copy the running total once per record.
+        accounts = Counter[str]()
+        for record in self.kept:
+            accounts.update(record.accounts)
+        set_(self, "kept_accounts", accounts)
         latest: dict[str, int] = {}
         found: dict[str, list[tuple[int, int]]] = {}
         for record in self.dropped:
