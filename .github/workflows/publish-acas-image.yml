@@ -78,7 +78,7 @@ jobs:
         id: publisher
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          client-id: ${{ vars.ACAS_PUBLISH_APP_CLIENT_ID }}
+          client-id: ${{ secrets.ACAS_PUBLISH_APP_CLIENT_ID }}
           private-key: ${{ secrets.ACAS_PUBLISH_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: maf-extensions
