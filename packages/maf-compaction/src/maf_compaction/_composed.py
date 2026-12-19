@@ -5630,8 +5630,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if not chosen:
             return False
         # Counted before the drop excludes them: a round of parallel recalls loses each record.
-        records = sum(records_in(messages, group) for _, group in chosen)
-        lost = drop_record_groups(messages, [group for _, group in chosen])
+        groups = [group for _, group in chosen]
+        records = records_in(messages, groups)
+        lost = drop_record_groups(messages, groups)
         edits = len(self._record_order)
         for identity, _ in chosen:
             self._dropped_records[identity] = edits

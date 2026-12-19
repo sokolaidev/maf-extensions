@@ -64,6 +64,7 @@ from maf_compaction._toolsummary import (
     drop_record_groups,
     drop_records,
     droppable_records,
+    records_in,
 )
 from maf_compaction._toolsummary import _tokens as _record_tokens
 from maf_compaction._usersummary import (
@@ -765,3 +766,24 @@ async def test_a_dropped_round_of_parallel_recalls_counts_each_record(
         r.getMessage() for r in caplog.records if r.getMessage().startswith("Compaction pass")
     ]
     assert f"{RECORDS_DROPPED_EVENT}={len(lost)}" in line
+
+
+def test_counting_the_records_of_a_batch_matches_recalls_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import maf_compaction._toolsummary as toolsummary
+
+    messages = _history(_RECORDS)
+    groups = [group for _, group in droppable_records(messages)]
+    assert len(groups) > 1, "the premise: several records to count"
+    built: list[int] = []
+    match = toolsummary._recall_results
+
+    def counted(*args: Any, **kwargs: Any) -> dict[int, str]:
+        built.append(1)
+        return match(*args, **kwargs)
+
+    monkeypatch.setattr(toolsummary, "_recall_results", counted)
+
+    assert records_in(messages, groups) == len(groups)
+    assert len(built) == 1

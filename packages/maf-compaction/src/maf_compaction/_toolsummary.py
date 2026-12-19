@@ -1999,10 +1999,13 @@ def _drop_parts(members: Sequence[Message], recalls: dict[int, str]) -> list[str
     return parts
 
 
-def records_in(messages: list[Message], group: dict[str, Any]) -> int:
-    """Return how many records ``group`` holds: a round of parallel recalls holds several."""
-    members = messages[group["start_index"] : group["end_index"] + 1]
-    return len(_drop_parts(members, _recall_results(messages)))
+def records_in(messages: list[Message], groups: Sequence[dict[str, Any]]) -> int:
+    """Return how many records ``groups`` hold: a round of parallel recalls holds several."""
+    recalls = _recall_results(messages)
+    return sum(
+        len(_drop_parts(messages[group["start_index"] : group["end_index"] + 1], recalls))
+        for group in groups
+    )
 
 
 def _drop_identity(members: Sequence[Message], recalls: dict[int, str]) -> str:
