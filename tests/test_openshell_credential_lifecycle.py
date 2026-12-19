@@ -729,6 +729,137 @@ def test_automatic_and_final_cleanup_share_one_detach_and_delete(probe, uncertai
     assert events == ["detach", "delete"]
 
 
+@pytest.mark.parametrize("fault", [None, "ack", "install"])
+def test_window_owns_cleanup_even_when_detach_is_uncertain(probe, fault):
+    events = []
+    receipt = NS(receipt_id="owned")
+
+    def submit(version, attached):
+        assert (version, attached) == (7, False)
+        events.append("detach")
+        if fault == "ack":
+            raise RuntimeError("ack")
+        return NS(receipt=receipt), 100
+
+    def poll(value, attached):
+        assert value is receipt and not attached
+        if fault == "install":
+            raise RuntimeError("install")
+        return "revoked", 190
+
+    async def delete():
+        events.append("delete")
+
+    async def scenario():
+        sandbox = NS(dispose=delete)
+        cleanup = probe.ProviderCleanup(
+            sandbox,
+            NS(
+                current=lambda: NS(metadata=NS(resource_version=7)),
+                provider_request=lambda *args: args,
+                submit_timed=submit,
+                poll_provider=poll,
+                record_provider=lambda *args: events.append(args),
+            ),
+        )
+        window = {}
+        if fault == "ack":
+            with pytest.raises(RuntimeError, match=fault):
+                await cleanup.begin_window(window)
+            assert window == {}
+        else:
+            await cleanup.begin_window(window)
+            assert window["acknowledged_ns"] == 100
+            assert window["receipt_id"] == "owned"
+        with pytest.raises(RuntimeError, match="already started"):
+            await cleanup.begin_window(window)
+        if fault:
+            with pytest.raises(RuntimeError, match=fault):
+                await sandbox.dispose()
+            assert "revoked_observed_ns" not in window
+        else:
+            await sandbox.dispose()
+            assert window["ack_to_revoked_ns"] == 90
+            assert window["revoked_observed_ns"] == 190
+        assert events == (["detach", "delete"] if fault else ["detach", ("revoked", 190), "delete"])
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("fault", [None, "immediate", "wrong_origin", "late", "post", "expiry"])
+def test_detach_window_preserves_request_intervals_and_requires_fresh_refusal(probe, fault):
+    window = {}
+    mint = {"expires_at": probe.time.time() + 300}
+    request = {"authorization_sha256": "current"}
+    success = {"status": 200, "body": json.dumps(request)}
+    refusal = {"status": 500, "body": '{"error":"credential_unavailable"}'}
+
+    async def scenario():
+        installation = asyncio.get_running_loop().create_future()
+
+        async def begin(row):
+            row.update(acknowledged_ns=100, revoked_observed_ns=190)
+            if fault == "immediate":
+                installation.set_result(None)
+            return installation
+
+        async def sample():
+            if installation.done():
+                start, end = 200, 220
+                delivered = fault == "post"
+            elif not window["attempts"] and fault is None:
+                start, end, delivered = 110, 125, True
+            else:
+                start, end = 195 if fault == "late" else 170, 199
+                delivered = fault in ("wrong_origin", "late")
+                installation.set_result(None)
+                if fault == "expiry":
+                    mint["expires_at"] = 0
+            events = [{"authorization_sha256": "other"}] if fault == "wrong_origin" else [request]
+            return {
+                "observation": {"guest": success if delivered else refusal},
+                "origin_events": events if delivered else [],
+                "started_ns": start,
+                "guest_returned_ns": end,
+            }, request
+
+        await probe.measure_detach_window(
+            NS(begin_window=begin, detach=lambda: installation), window, sample, mint, lambda: None
+        )
+
+    if fault in ("wrong_origin", "post", "late", "expiry"):
+        with pytest.raises(RuntimeError, match="unattributed|expected credential refusal|expiry"):
+            asyncio.run(scenario())
+        return
+    asyncio.run(scenario())
+    assert window["post_revocation"]["outcome"] == "refused"
+    if fault == "immediate":
+        assert window["attempts"] == []
+        assert window["last_delivery_start_after_ack_ns"] is None
+        assert window["first_refusal_after_ack_ns"] == 120
+    else:
+        first, second = window["attempts"]
+        assert first["interval"] == "before_observed_revocation"
+        assert second["interval"] == "overlaps_observed_revocation"
+        assert window["last_delivery_start_after_ack_ns"] == 10
+        assert window["first_refusal_after_ack_ns"] == 99
+
+
+def test_detach_disconnect_never_counts_as_refusal(probe):
+    request = {"authorization_sha256": "current"}
+    attempt = {
+        "observation": {"guest": {"error": "RemoteDisconnected", "errno": None}},
+        "origin_events": [],
+        "generation_interruptions": [],
+    }
+    with pytest.raises(RuntimeError, match="unattributed"):
+        probe.detach_outcome(attempt, request)
+    attempt["generation_interruptions"] = [{"signal": "closure"}]
+    assert probe.detach_outcome(attempt, request) == "generation_interruption"
+    attempt["origin_events"] = [request]
+    assert probe.detach_outcome(attempt, request) == "delivered_before_disconnect"
+
+
 def test_control_retry_budget_is_bounded_and_retained(probe, monkeypatch):
     times = iter([0, 1, 16])
     records = []
@@ -1017,7 +1148,20 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
             self.identity = "sandbox"
 
         def current(self):
-            pass
+            return NS(metadata=NS(resource_version=7))
+
+        def provider_request(self, version, attached):
+            return version, attached
+
+        def submit_timed(self, version, attached):
+            return NS(receipt=self.provider(attached)), probe.time.monotonic_ns()
+
+        def poll_provider(self, receipt, attached):
+            assert receipt.receipt_id == "detached" and not attached
+            return "revoked", probe.time.monotonic_ns()
+
+        def record_provider(self, status, observed):
+            assert status == "revoked"
 
         def provider(self, attached):
             state.attached = attached
@@ -1160,7 +1304,11 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
     )
     if fault is None or fault == "generation":
         asyncio.run(probe.measure_credentials(fixture, "10.23.45.67", tmp_path / "ca.pem"))
-        assert state.requests == (24 if fault == "generation" else 25)
+        window = fixture.report["credentials"]["detach_window"]
+        assert window["post_revocation"]["outcome"] == "refused"
+        assert window["path"] == probe.PROFILE_EDIT_PATHS[0]
+        assert window["ack_to_revoked_ns"] >= 0
+        assert state.requests == (27 if fault == "generation" else 28) + len(window["attempts"])
         result = fixture.report["credentials"]["barriers"][-1]
         assert result["winning_path"] == probe.PROFILE_EDIT_PATHS[0]
         detach, description = fixture.report["credentials"]["transport"]

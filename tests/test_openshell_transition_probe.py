@@ -171,6 +171,40 @@ def test_provider_receipt_cannot_cross_identity_boundary(probe, field, attached)
         transition.wait_provider(value, attached)
 
 
+def test_detach_timestamps_precede_report_writes_and_require_exact_install(probe, monkeypatch):
+    value = receipt(False)
+    times = iter([100, 160, 190])
+    monkeypatch.setattr(
+        probe,
+        "time",
+        NS(monotonic_ns=lambda: next(times), monotonic=lambda: 0, sleep=lambda _: None),
+    )
+    polls = iter([Message(state=5, exact=False), Message(state=5, exact=True)])
+
+    def rpc(method, request):
+        if method == "DetachSandboxProvider":
+            return Message(receipt=value)
+        if method == "GetSandbox":
+            return NS(sandbox=NS(metadata=NS(id="physical")))
+        assert method == "GetSandboxProviderStatus" and request.receipt_id == value.receipt_id
+        return NS(status=next(polls))
+
+    def installed(status, target, expected):
+        assert target is value and expected == 5
+        return status.exact
+
+    monkeypatch.setattr(probe, "receipt_installed", installed)
+    transition, rows = make_transitions(probe, rpc)
+    transition.client.pb.ProviderReadinessState = NS(Name=lambda state: "REVOKED")
+    response, ack = transition.submit_timed("DetachSandboxProvider", Message())
+    assert ack == rows[0][1]["acknowledged_ns"] == 100
+    status, observed = transition.poll_provider(response.receipt, False)
+    assert status.exact and observed == 190
+    assert len(rows) == 1
+    transition.record_provider(status, observed)
+    assert rows[-1][1]["observed_ns"] == observed
+
+
 @pytest.mark.parametrize("barrier", ["policy", "provider"])
 def test_replacement_is_rejected_before_readiness_poll(probe, barrier):
     calls = []
