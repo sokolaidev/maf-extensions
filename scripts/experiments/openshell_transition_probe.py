@@ -200,6 +200,10 @@ class Transitions:
         return method, request
 
     def submit(self, method, request):
+        response, _ = self.submit_timed(method, request)
+        return response
+
+    def submit_timed(self, method, request):
         row = {
             "method": method,
             "request_hex": request.SerializeToString().hex(),
@@ -207,9 +211,14 @@ class Transitions:
         }
         self.record("mutations", row)
         response = self.client.rpc(method, request)
-        row.update(state="acknowledged", response_hex=response.SerializeToString().hex())
+        acknowledged = time.monotonic_ns()
+        row.update(
+            state="acknowledged",
+            acknowledged_ns=acknowledged,
+            response_hex=response.SerializeToString().hex(),
+        )
         self.fixture.save()
-        return response
+        return response, acknowledged
 
     def wait_policy(self, response):
         client = self.client
@@ -236,6 +245,22 @@ class Transitions:
             time.sleep(0.1)
 
     def wait_provider(self, receipt, attached):
+        status, observed = self.poll_provider(receipt, attached)
+        self.record_provider(status, observed)
+        return status
+
+    def record_provider(self, status, observed):
+        self.record(
+            "barriers",
+            {
+                "provider_state": self.client.pb.ProviderReadinessState.Name(status.state),
+                "observed_ns": observed,
+                "status_hex": status.SerializeToString().hex(),
+            },
+        )
+
+    def poll_provider(self, receipt, attached):
+        """Poll without touching the report so guest traffic can be recorded concurrently."""
         client, profile = self.client, self.profile
         kind = (
             client.pb.PROVIDER_MUTATION_KIND_ATTACH
@@ -269,15 +294,9 @@ class Transitions:
                     receipt_id=receipt.receipt_id,
                 ),
             ).status
+            observed = time.monotonic_ns()
             if receipt_installed(status, receipt, expected):
-                self.record(
-                    "barriers",
-                    {
-                        "provider_state": client.pb.ProviderReadinessState.Name(status.state),
-                        "status_hex": status.SerializeToString().hex(),
-                    },
-                )
-                return status
+                return status, observed
             if time.monotonic() >= deadline:
                 raise RuntimeError("exact provider installation unconfirmed: " + str(status))
             time.sleep(0.1)

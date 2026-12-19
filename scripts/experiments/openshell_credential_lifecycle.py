@@ -140,6 +140,30 @@ class ProviderCleanup:
             )
         return await asyncio.shield(self.detachment)
 
+    async def begin_window(self, window):
+        """Return at acknowledgement while cleanup still waits for the same installed receipt."""
+        if self.detachment is not None:
+            raise RuntimeError("cleanup detach already started")
+        transitions = self.transitions
+
+        def submit():
+            version = transitions.current().metadata.resource_version
+            return transitions.submit_timed(*transitions.provider_request(version, False))
+
+        async def finish():
+            response, acknowledged = await submission
+            receipt = response.receipt
+            status, observed = await asyncio.to_thread(transitions.poll_provider, receipt, False)
+            window.update(revoked_observed_ns=observed, ack_to_revoked_ns=observed - acknowledged)
+            transitions.record_provider(status, observed)
+            return receipt
+
+        submission = asyncio.create_task(asyncio.to_thread(submit))
+        self.detachment = asyncio.create_task(finish())
+        response, acknowledged = await asyncio.shield(submission)
+        window.update(receipt_id=response.receipt.receipt_id, acknowledged_ns=acknowledged)
+        return self.detachment
+
     async def dispose(self):
         async def ordered():
             try:
@@ -156,6 +180,64 @@ def unexpired(mint, *, now=None):
     """Leave a full observation budget before expiry when attributing revocation."""
     if mint.get("expires_at", 0) <= (time.time() if now is None else now) + 35:
         raise RuntimeError("revocation observation is too close to token expiry")
+
+
+def detach_outcome(attempt, request):
+    """Distinguish origin delivery, explicit credential refusal and an interrupted request."""
+    observed = attempt["observation"]["guest"]
+    events = attempt["origin_events"]
+    if credential_observation(observed, events, 200, request):
+        return "delivered"
+    if credential_observation(observed, events, "credential_unavailable", request):
+        return "refused"
+    if observed == {"error": "RemoteDisconnected", "errno": None}:
+        if events == [request]:
+            return "delivered_before_disconnect"
+        if not events and len(attempt["generation_interruptions"]) == 1:
+            return "generation_interruption"
+    raise RuntimeError("unattributed detach window traffic")
+
+
+async def measure_detach_window(cleanup, window, sample, mint, save):
+    """Bracket fresh HTTPS attempts with controller timestamps and an independent status poll."""
+    attempts = window["attempts"] = []
+    unexpired(mint)
+    installation = await cleanup.begin_window(window)
+    acknowledged = window["acknowledged_ns"]
+    try:
+        while not installation.done() and len(attempts) < 48:
+            attempt, request = await sample()
+            attempts.append(attempt)
+            attempt["outcome"] = detach_outcome(attempt, request)
+            save()
+            await asyncio.wait({installation}, timeout=0.2)
+    finally:
+        await cleanup.detach()
+    unexpired(mint)
+    revoked = window["revoked_observed_ns"]
+    window.update(last_delivery_start_after_ack_ns=None, first_refusal_after_ack_ns=None)
+    for attempt in attempts:
+        start, end = attempt["started_ns"], attempt["guest_returned_ns"]
+        if end <= revoked:
+            attempt["interval"] = "before_observed_revocation"
+        elif start < revoked:
+            attempt["interval"] = "overlaps_observed_revocation"
+        else:
+            attempt["interval"] = "after_observed_revocation"
+            if attempt["outcome"] != "refused":
+                raise RuntimeError("expected credential refusal after observed revocation")
+        if attempt["origin_events"]:
+            window["last_delivery_start_after_ack_ns"] = start - acknowledged
+        if attempt["outcome"] == "refused" and window["first_refusal_after_ack_ns"] is None:
+            window["first_refusal_after_ack_ns"] = end - acknowledged
+    post, request = await sample()
+    window["post_revocation"] = post
+    post["outcome"] = detach_outcome(post, request)
+    if post["outcome"] != "refused":
+        raise RuntimeError("expected credential refusal after observed revocation")
+    if window["first_refusal_after_ack_ns"] is None:
+        window["first_refusal_after_ack_ns"] = post["guest_returned_ns"] - acknowledged
+    save()
 
 
 def protobuf_evidence(message, label):
@@ -800,6 +882,53 @@ async def measure_credentials(fixture, ip, ca_file):
                     await asyncio.sleep(0.2)
                 raise RuntimeError("issuer mint and owned refresh status did not converge")
 
+            async def sample(mint, source, path, revoked, *, track_interruptions):
+                assert guest is not None
+                if revoked is not None:
+                    unexpired(revoked)
+                await asyncio.to_thread(transitions.current)
+                marker = uuid.uuid4().hex
+                target = path + "?case=" + marker
+                await reconcile(expected=[])
+                started = time.monotonic_ns()
+                started_unix = time.time_ns()
+                observed = await guest.request(f"https://{host}:8443{target}", source)
+                ended_unix = time.time_ns()
+                guest_returned = time.monotonic_ns()
+                events = await reconcile()
+                interruptions = []
+                if (
+                    track_interruptions
+                    and not events
+                    and observed["guest"] == {"error": "RemoteDisconnected", "errno": None}
+                ):
+                    interruptions = await asyncio.to_thread(
+                        generation_interruption,
+                        sandbox.owner,
+                        host,
+                        started_unix,
+                        ended_unix,
+                    )
+                if revoked is not None:
+                    unexpired(revoked)
+                request = {
+                    "method": "GET",
+                    "path": target,
+                    "host": host + ":8443",
+                    "port": 8443,
+                    "authorization_sha256": mint["authorization_sha256"] if mint else None,
+                }
+                return {
+                    "observation": observed,
+                    "origin_events": events,
+                    "started_ns": started,
+                    "ended_ns": time.monotonic_ns(),
+                    "guest_returned_ns": guest_returned,
+                    "started_unix_ns": started_unix,
+                    "ended_unix_ns": ended_unix,
+                    "generation_interruptions": interruptions,
+                }, request
+
             async def check(
                 label,
                 mint=None,
@@ -811,57 +940,19 @@ async def measure_credentials(fixture, ip, ca_file):
                 revoked=None,
                 prior_refusal=None,
             ):
-                assert guest is not None
                 row = {"case": label, "attempts": [], "passed": False}
                 record("cases", row)
                 deadline = time.monotonic() + (30 if converge else 0)
                 while True:
-                    if revoked is not None:
-                        unexpired(revoked)
-                    await asyncio.to_thread(transitions.current)
-                    marker = uuid.uuid4().hex
-                    target = path + "?case=" + marker
-                    await reconcile(expected=[])
-                    started = time.monotonic_ns()
-                    started_unix = time.time_ns()
-                    observed = await guest.request(f"https://{host}:8443{target}", source)
-                    ended_unix = time.time_ns()
-                    events = await reconcile()
-                    interruptions = []
-                    if (
-                        converge
-                        and not events
-                        and observed["guest"] == {"error": "RemoteDisconnected", "errno": None}
-                    ):
-                        interruptions = await asyncio.to_thread(
-                            generation_interruption,
-                            sandbox.owner,
-                            host,
-                            started_unix,
-                            ended_unix,
-                        )
-                    if revoked is not None:
-                        unexpired(revoked)
-                    request = {
-                        "method": "GET",
-                        "path": target,
-                        "host": host + ":8443",
-                        "port": 8443,
-                        "authorization_sha256": mint["authorization_sha256"] if mint else None,
-                    }
-                    passed = credential_observation(observed["guest"], events, expected, request)
-                    row["attempts"].append(
-                        {
-                            "observation": observed,
-                            "origin_events": events,
-                            "matched": passed,
-                            "started_ns": started,
-                            "ended_ns": time.monotonic_ns(),
-                            "started_unix_ns": started_unix,
-                            "ended_unix_ns": ended_unix,
-                            "generation_interruptions": interruptions,
-                        }
+                    attempt, request = await sample(
+                        mint, source, path, revoked, track_interruptions=converge
                     )
+                    observed = attempt["observation"]
+                    events = attempt["origin_events"]
+                    interruptions = attempt["generation_interruptions"]
+                    passed = credential_observation(observed["guest"], events, expected, request)
+                    attempt["matched"] = passed
+                    row["attempts"].append(attempt)
                     timely = not converge or time.monotonic() < deadline
                     row["passed"] = passed and timely
                     fixture.save()
@@ -1131,6 +1222,23 @@ async def measure_credentials(fixture, ip, ca_file):
             await measure_transport(
                 guest, profile, fixture.client, reconfigured, ip, host, reconcile, record
             )
+            path = profile.endpoint_path
+            await check(
+                "winning_reference_before_cleanup_detach",
+                reconfigured,
+                source="edited",
+                path=path,
+                revoked=reconfigured,
+            )
+
+            async def sample_winner():
+                return await sample(
+                    reconfigured, "edited", path, reconfigured, track_interruptions=True
+                )
+
+            window = evidence["detach_window"] = {"path": path}
+            await measure_detach_window(cleanup, window, sample_winner, reconfigured, fixture.save)
+            await check("winning_route_after_cleanup_detach", source="none", path=path)
             unexpired(reconfigured)
             await guest.close()
             guest = None
