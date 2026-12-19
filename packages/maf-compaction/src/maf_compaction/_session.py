@@ -54,7 +54,7 @@ from ._composed import (
     _RecordMergeWork,  # pyright: ignore[reportPrivateUsage]
     log_view_release,
 )
-from ._maf_persistence import current_run_identity
+from ._maf_persistence import current_run_identity, identify_run_inputs
 from ._offload import off_loop
 from ._pass_seconds import format_seconds
 from ._persisted_view import (
@@ -862,6 +862,7 @@ class SessionCompactionProvider(CompactionProvider):
     async def before_run(
         self, *, agent: Any, session: Any, context: Any, state: dict[str, Any]
     ) -> None:
+        identify_run_inputs(agent, context)
         with self.registry.activate(session):
             await super().before_run(agent=agent, session=session, context=context, state=state)
 

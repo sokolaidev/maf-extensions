@@ -210,6 +210,7 @@ from ._summary_input import (
     versioned_prompt,
 )
 from ._summary_limiter import SummaryRateLimited
+from ._summary_links import bind_record
 from ._superseded import (
     ResourceKey,
     ResourceResultKeys,
@@ -6115,6 +6116,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             )
         self._written_records[record.anchor] = record
         self._records_written += 1
+        bind_record(message, messages, batch)
         self.tool_results.insert_record(messages, anchor, message)
         return len(covered), saved
 

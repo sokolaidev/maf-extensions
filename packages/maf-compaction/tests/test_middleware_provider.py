@@ -1,5 +1,6 @@
 """Recall retries share loaded history and persist only their accepted response."""
 
+import json
 from copy import deepcopy
 
 import pytest
@@ -558,3 +559,81 @@ async def test_per_call_gate_already_persisted_the_exchange():
     )
     await agent.run("query", session=AgentSession())
     assert [len(request) for request in client.requests] == [1, 3, 5]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("reload", [False, True])
+@pytest.mark.parametrize("recall_enabled", [False, True])
+@pytest.mark.parametrize("input_kind", ["text", "anonymous", "identified"])
+async def test_failed_followup_replays_one_complete_exchange(
+    stream, reload, recall_enabled, input_kind
+):
+    class Client(LookupClient):
+        def _inner_get_response(self, **kwargs):
+            if len(self.requests) == 1:
+                self.requests.append([])
+                raise ChatClientException("model unavailable")
+            return super()._inner_get_response(**kwargs)
+
+    calls = []
+
+    def lookup() -> str:
+        calls.append(True)
+        return "value"
+
+    async def unchanged(messages):
+        return False
+
+    client = Client()
+    gate = RecallGate()
+    recall = ToolResultRecallMiddleware(
+        max_input_tokens=100_000,
+        tokenizer=CharacterEstimatorTokenizer(),
+        arm=gate.arm,
+        disarm=gate.disarm,
+    )
+    if not recall_enabled:
+        client.compaction_strategy = unchanged
+    agent = Agent(
+        client=client,
+        tools=[lookup, make_recall_tool(gate)],
+        context_providers=[
+            InMemoryHistoryProvider(),
+            CompactionMiddlewareProvider([recall] if recall_enabled else []),
+        ],
+        require_per_service_call_history_persistence=True,
+    )
+    session = AgentSession()
+
+    supplied_id = "caller" if input_kind == "identified" else None
+    request = "query" if input_kind == "text" else Message("user", "query", message_id=supplied_id)
+
+    async def turn():
+        if stream:
+            return await agent.run(request, session=session, stream=True).get_final_response()
+        return await agent.run(request, session=session)
+
+    with pytest.raises(ChatClientException, match="model unavailable"):
+        await turn()
+    if reload:
+        session = AgentSession.from_dict(json.loads(json.dumps(session.to_dict())))
+    assert (await turn()).text == "done"
+    assert calls == [True]
+    assert client.requests[-1] == [
+        ("user", "text", "query"),
+        ("assistant", "function_call", "call-1"),
+        ("tool", "function_result", "call-1"),
+    ]
+    stored = session.state["in_memory"]["messages"]
+    assert [m.role for m in stored] == ["user", "assistant", "tool", "assistant"]
+    assert stored[0].message_id
+    if isinstance(request, Message):
+        assert request.message_id == supplied_id
+    if supplied_id:
+        assert stored[0].message_id == supplied_id
+    else:
+        await turn()
+        stored = session.state["in_memory"]["messages"]
+        assert [m.text for m in stored if m.role == "user"] == ["query", "query"]
+        assert stored[0].message_id != stored[-2].message_id

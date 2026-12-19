@@ -109,7 +109,7 @@ from ._request import (
     request_tools,
 )
 from ._shed import durable_message_id
-from ._summary_links import has_summary_links
+from ._summary_links import bind_record, has_summary_links
 from ._tool_result import (
     ResultTextRewriter,
     can_shorten_result,
@@ -3503,6 +3503,8 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 )
             elif cites:
                 logger.info(MERGE_DROPPED_MARKS_LOG, len(groups), len(replacements), len(cites))
+            for replacement in replacements:
+                bind_record(replacement, messages, groups)
             for group in groups:
                 _exclude_record(messages, group)
         # Insert newest first so the spans still index the unshifted sources.
@@ -3573,6 +3575,8 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         for group, replacement in sorted(
             plans, key=lambda plan: plan[0]["start_index"], reverse=True
         ):
+            # Exclusion replaces the originals with copies that carry no provider identity.
+            bind_record(replacement, messages, [group])
             _exclude_record(messages, group)
             key = (replacement.additional_properties.get(STANDS_IN_KEY), replacement.text)
             if key in standing:

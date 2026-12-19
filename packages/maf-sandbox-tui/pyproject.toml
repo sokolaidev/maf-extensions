@@ -27,7 +27,7 @@ classifiers = [
     "Topic :: System :: Monitoring",
 ]
 dependencies = [
-    "maf-sandbox>=0.56.0,<0.57",
+    "maf-sandbox>=0.57.0,<0.58",
     "packaging>=24,<27",
     "textual>=6,<8",
 ]

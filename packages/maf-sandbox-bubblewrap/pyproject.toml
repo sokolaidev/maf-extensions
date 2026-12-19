@@ -15,7 +15,7 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
     "Operating System :: POSIX :: Linux",
 ]
-dependencies = ["maf-sandbox>=0.56.0,<0.57"]
+dependencies = ["maf-sandbox>=0.57.0,<0.58"]
 
 [project.urls]
 Homepage = "https://www.sokol.ai"

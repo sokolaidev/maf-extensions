@@ -1,13 +1,32 @@
-"""Recognize persisted links from generated summaries to their source material."""
+"""Bind live summary inputs separately from serialized source links."""
 
-from typing import cast
+from collections.abc import Iterable
+from typing import Any, cast
 
 from agent_framework import Message
 from agent_framework._compaction import (
     GROUP_ANNOTATION_KEY,
     SUMMARY_OF_GROUP_IDS_KEY,
     SUMMARY_OF_MESSAGE_IDS_KEY,
+    _record_summary_inputs,  # pyright: ignore[reportPrivateUsage]
 )
+
+
+def bind_summary(summary: Message, inputs: Iterable[Message]) -> None:
+    """Let MAF combine provider labels from live objects, never serialized IDs."""
+    _record_summary_inputs(summary, inputs)
+
+
+def bind_record(record: Message, messages: list[Message], groups: Iterable[dict[str, Any]]) -> None:
+    """Include the entire source batch even when only some groups were covered."""
+    bind_summary(
+        record,
+        (
+            messages[i]
+            for group in groups
+            for i in range(group["start_index"], group["end_index"] + 1)
+        ),
+    )
 
 
 def has_summary_links(message: Message) -> bool:

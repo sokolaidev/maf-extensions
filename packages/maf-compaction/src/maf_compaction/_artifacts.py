@@ -16,7 +16,7 @@ from agent_framework._compaction import (
 )
 
 from ._preserve import is_preserved
-from ._summary_links import has_summary_links
+from ._summary_links import bind_summary, has_summary_links
 
 #: Prefix of the ``message_id`` given to every note this strategy leaves behind.
 MARKER_ID_PREFIX: Final[str] = "anchored_"
@@ -205,6 +205,7 @@ def coalesce_shed_notes(messages: list[Message]) -> bool:
             GROUP_ANNOTATION_KEY: links,
             NOTE_PARTS_KEY: [part for note in notes for part in note_parts(note)],
         }
+        bind_summary(merged, notes)
         replacements[run[0]] = merged
         removed.update(run[1:])
     if not removed:

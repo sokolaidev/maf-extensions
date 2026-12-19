@@ -1,25 +1,33 @@
 # Release compatibility
 
-Every dependent declares a range on `maf-sandbox` — `>=0.22.0,<0.24` today — and that range is a promise about artifacts nobody can edit afterwards. PyPI wheels are immutable, so a range published once is a claim this repository has to keep for as long as that wheel is installable. This document is what proves the claim, and where each proof runs.
+Every sandbox dependent declares a range on `maf-sandbox` and that range is a promise about artifacts nobody can edit afterwards. PyPI wheels are immutable, so a range published once is a claim this repository has to keep for as long as that wheel is installable. This document is what proves the claim, and where each proof runs.
 
 The suite's design question is not "does the code work together" — the ordinary test suite answers that on every pull request. It is **"does the code work together in the shapes people actually install"**, which is a different pairing and, until recently, a much less examined one.
 
 ## The framework range
 
-The compatibility gates below vary `maf-sandbox`, not `agent-framework-core`. The framework's own range is a separate promise. All twelve direct consumers require Core `>=1.27.0,<1.28`. Applications staying on an earlier framework minor need the corresponding suite releases. The earlier measurements on 1.18 remain evidence about that source revision, not continuing coverage of an admitted floor. Revisit the floor whenever the framework lock moves: retaining an older floor needs an explicit run on that version, and retaining another minor needs assertions and CI coverage for both contracts.
+The compatibility gates below vary `maf-sandbox`, not `agent-framework-core`. The framework's own range is a separate promise. All thirteen direct consumers require Core `>=1.29.0,<1.30`. Applications staying on an earlier framework minor need the corresponding suite releases. The earlier measurements on 1.18 remain evidence about that source revision, not continuing coverage of an admitted floor. Revisit the floor whenever the framework lock moves: retaining an older floor needs an explicit run on that version, and retaining another minor needs assertions and CI coverage for both contracts.
 
-**Retain `<1.28`.** The measured-minor policy from [#1343](https://github.com/sokolaidev/maf-extensions/issues/1343) remains in force after adopting 1.27.0. Framework 1.19 changed per-item label precedence: committed guidance became hidden until the wrapper expressed its labels as restrictions ([#1316](https://github.com/sokolaidev/maf-extensions/pull/1316)). A resolution refusal before adoption is preferable to a consumer silently losing the guidance its tool promised. The ceiling holds the next minor out until that boundary has been measured.
+**Retain `<1.30`.** The measured-minor policy from [#1343](https://github.com/sokolaidev/maf-extensions/issues/1343) remains in force after adopting 1.29.0. Framework 1.19 changed per-item label precedence: committed guidance became hidden until the wrapper expressed its labels as restrictions ([#1316](https://github.com/sokolaidev/maf-extensions/pull/1316)). A resolution refusal before adoption is preferable to a consumer silently losing the guidance its tool promised. The ceiling holds the next minor out until that boundary has been measured.
 
 [#1321](https://github.com/sokolaidev/maf-extensions/pull/1321) removes the discovery gap: [`check_framework_ceiling.py`](../scripts/check_framework_ceiling.py), run by [`lock-drift.yml`](../.github/workflows/lock-drift.yml), announces a published release above the ceiling even while the lock refresh stays inside it. That announcement proves availability, not compatibility. Removing the ceiling would let consumers install the new minor before either the scheduled announcement or an adoption measurement; the ordinary locked suite would still exercise the old core.
 
-The cost is deliberate: each adoption changes twelve direct framework declarations and requires their package releases, with the remaining packages receiving the framework transitively through `maf-sandbox`. Those releases take maintainer time and may delay consumers who need a newer framework. Widen only after an adoption records:
+The cost is deliberate: each adoption changes thirteen direct framework declarations and requires their package releases, with the remaining packages receiving the framework transitively through `maf-sandbox`. Those releases take maintainer time and may delay consumers who need a newer framework. Widen only after an adoption records:
 
 - The exact installed framework and adapter versions, verified from the running environment rather than inferred from an overlay command or matching test totals.
 - The framework changes at the label and argument-provenance boundaries, and the real-middleware alarms and kind suites that establish guidance remains readable, derived items remain restricted, confidentiality is not lowered, and rewritten arguments remain identified or refused.
 - The complete offline-suite result on the candidate, adaptations and regression coverage for changed behavior, the chosen floor, and any retained floor's separate measurement. Record skipped and unverified paths explicitly.
 - A lockfile update and consistent declarations in every package naming the framework, followed by the ordinary wheel and release gates.
 
-A scheduled drift failure starts that work; it does not justify widening on its own. This policy does not prove every future 1.27 patch compatible: the range still admits patches newer than the lock, and the within-range drift check reports those separately. Reconsider the ceiling if the label and provenance contracts become stable public APIs, with evidence that automatic admission preserves them. Until then, the release cost buys a measured adoption boundary.
+A scheduled drift failure starts that work; it does not justify widening on its own. This policy does not prove every future 1.29 patch compatible: the range still admits patches newer than the lock, and the within-range drift check reports those separately. Reconsider the ceiling if the label and provenance contracts become stable public APIs, with evidence that automatic admission preserves them. Until then, the release cost buys a measured adoption boundary.
+
+## MAF 1.29 adoption
+
+[#3587](https://github.com/sokolaidev/maf-extensions/issues/3587) skips 1.28 and adopts Core 1.29.0, OpenAI 1.19.1 and Foundry 2.1.0. Mistral and Ollama remain at their latest releases, both 1.0.0b261112. MCP remains 2.2.0. The Foundry extra also sets the OpenAI floor so installing it alone includes the native search replay changes. The [release assessment](sandbox/research/maf-1.26-assessment.md#maf-129-adoption) covers both upstream releases.
+
+With per-service-call persistence, use `CompactionMiddlewareProvider` or `SessionCompactionProvider` to identify inputs before history preparation. Bare MAF clients with a compaction strategy and ID-less input can duplicate a question and call on recovery. Provider summaries must supply verified inputs for source-aware labeling. See the [host setup](../packages/maf-compaction/README.md#serving-many-sessions).
+
+Publish sandbox 0.57 before its dependents and compaction 0.41 before Cachebench. MCP admits Bicep 0.30 and Docker 0.33. Publish those before MCP, then move sample floors separately once the dependents are available. The [1.27 live results](#published-wheel-qualification) apply to the older cohort only.
 
 ## MAF 1.27 adoption
 

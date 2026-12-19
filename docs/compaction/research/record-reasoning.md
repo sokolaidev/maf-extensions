@@ -54,12 +54,12 @@ Set `QUALIFICATION_MODEL_NAME` and `QUALIFICATION_MODEL_VERSION` to the public m
 
 For Gemini, set `GEMINI_ENDPOINT=https://generativelanguage.googleapis.com`, `GEMINI_MODEL=gemini-flash-latest` and supply `GEMINI_API_KEY` through the process environment. Set the qualification model version to the actual resolved version; the probe refuses a response from a different version. A moving model alias requires fresh qualification when its resolution changes.
 
-Run from the repository root, choosing an output directory outside tracked files:
+For a fresh run on Core 1.29, choose an output directory outside tracked files and run the following commands from the repository root. The earlier measurements above apply only to their recorded adapter versions.
 
 ```bash
 uv run python scripts/experiments/qualify_record_reasoning.py --provider openai --output .local-evidence/record-reasoning
-uv run --with agent-framework-anthropic==1.0.0b261022 --with agent-framework-core==1.24.0 python scripts/experiments/qualify_record_reasoning.py --provider anthropic --output .local-evidence/record-reasoning
-uv run --with agent-framework-gemini==1.0.0b261106 --with agent-framework-core==1.24.0 python scripts/experiments/qualify_record_reasoning.py --provider gemini --output .local-evidence/record-reasoning
+uv run --with agent-framework-anthropic==1.0.0b261215 --with agent-framework-core==1.29.0 python scripts/experiments/qualify_record_reasoning.py --provider anthropic --output .local-evidence/record-reasoning
+uv run --with agent-framework-gemini==1.0.0b261112 --with agent-framework-core==1.29.0 python scripts/experiments/qualify_record_reasoning.py --provider gemini --output .local-evidence/record-reasoning
 ```
 
 Each run writes only a public metrics report: request/response digests, history/tool counts, service status, usage, checks, and failure type/stage. Raw provider bodies stay in memory for wire comparisons; no raw payload file or exception traceback is written. Provider transformation details are counted without persisting or printing their contents. The adapters' private serialization helpers are version-specific; the report records the installed versions so a later adapter update requires fresh qualification.
