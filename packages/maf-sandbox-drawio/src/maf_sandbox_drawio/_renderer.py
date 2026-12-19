@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import runpy
 import subprocess
@@ -234,6 +235,7 @@ def _has_layout(cells: dict[str, ET.Element]) -> bool:
 def _dot(source: str, deadline: float) -> str:
     if deadline <= time.monotonic():
         raise ConversionError("Automatic layout timed out")
+    _probe_graphviz(deadline)
     # Only generated identifiers and validated dimensions enter DOT, never labels or styles.
     # A seekable input avoids a blocked pipe write spending the supervision deadline.
     with tempfile.TemporaryFile() as dot_input:
@@ -243,8 +245,36 @@ def _dot(source: str, deadline: float) -> str:
 
 
 def _capture_dot(input_descriptor: int, deadline: float) -> str:
+    stdout, _ = _capture_graphviz(input_descriptor, deadline, ["dot", "-Tplain"])
+    try:
+        return stdout.decode("ascii")
+    except UnicodeError as exc:
+        raise ConversionError("Graphviz returned non-ASCII output") from exc
+
+
+def _probe_graphviz(deadline: float) -> None:
+    # Probe the guest runtime, including native PNG plugins, without user diagram content.
+    with tempfile.TemporaryFile() as source:
+        source.write(b"digraph probe { ready -> png }")
+        source.seek(0)
+        stdout, stderr = _capture_graphviz(source.fileno(), deadline, ["dot", "-V"])
+        if b"graphviz" not in (stdout + stderr).lower():
+            raise ConversionError("Provision native Graphviz in the sandbox before diagram calls")
+        source.seek(0)
+        png, diagnostic = _capture_graphviz(source.fileno(), deadline, ["dot", "-Tpng"])
+        if (
+            diagnostic.strip()
+            or not png.startswith(b"\x89PNG\r\n\x1a\n")
+            or not png.endswith(b"IEND\xaeB`\x82")
+        ):
+            raise ConversionError("Provision Graphviz PNG libraries/plugins in the sandbox")
+
+
+def _capture_graphviz(
+    input_descriptor: int, deadline: float, command: list[str]
+) -> tuple[bytes, bytes]:
     with subprocess.Popen(
-        ["dot", "-Tplain"], stdin=input_descriptor, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        command, stdin=input_descriptor, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     ) as process:
         assert process.stdout is not None and process.stderr is not None
         buffers = [bytearray(), bytearray()]
@@ -281,10 +311,7 @@ def _capture_dot(input_descriptor: int, deadline: float) -> str:
             raise ConversionError("Graphviz exceeded its output limit")
         if process.returncode != 0:
             raise ConversionError("Graphviz could not lay out this graph")
-        try:
-            return buffers[0].decode("ascii")
-        except UnicodeError as exc:
-            raise ConversionError("Graphviz returned non-ASCII output") from exc
+        return bytes(buffers[0]), bytes(buffers[1])
 
 
 def _style_without(style: str, keys: set[str]) -> str:
@@ -481,6 +508,10 @@ def main() -> int:
     parser.add_argument("--require-layout", action="store_true")
     args = parser.parse_args()
     try:
+        # Fontconfig must remain writable when the prepared root filesystem is read-only.
+        cache = Path.cwd() / ".graphviz-cache"
+        cache.mkdir(exist_ok=True)
+        os.environ["XDG_CACHE_HOME"] = str(cache)
         with Path("input.xml").open("rb") as source:
             data = source.read(MAX_INPUT_BYTES + 1)
         if len(data) > MAX_INPUT_BYTES:

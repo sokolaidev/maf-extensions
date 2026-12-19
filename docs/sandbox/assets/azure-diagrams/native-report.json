@@ -1,0 +1,187 @@
+{
+  "backend": "bubblewrap",
+  "backendVersion": "0.7.0",
+  "hostPython": "3.13.15",
+  "kernel": "6.18.58.1-microsoft-standard-WSL2",
+  "runtime": {
+    "files": {
+      "/usr/bin/dot": "15cc07f6ad33421ebbcf791fba410d9a9754dc831147cf58b974b9dc9304f0fb",
+      "/usr/lib/python3.14/site-packages/resources/azure/compute/app-services.png": "4699e5b3e8150ee16189f8afcafbaa33eb1ebf4050156cb5dcee9614f041d105",
+      "/usr/lib/python3.14/site-packages/resources/azure/compute/container-apps.png": "3b21d64442e6b42332f184ed9408cad1adcca0d074f77425ae368dd7836b426f",
+      "/usr/lib/python3.14/site-packages/resources/azure/compute/container-registries.png": "407f0bbda0d27e033c5e35f1493c78dbaa0e6f8dd239912347910d832de2ff9d",
+      "/usr/lib/python3.14/site-packages/resources/azure/compute/function-apps.png": "2bb03af56a57e85b3562bb855bcbd5c88f261e46c5b33168cafed4d862395130",
+      "/usr/lib/python3.14/site-packages/resources/azure/compute/kubernetes-services.png": "6ffa41da74ea0555af6abca839aefd33f1105748f0fb4e2d54df95c1f471b62f",
+      "/usr/lib/python3.14/site-packages/resources/azure/compute/virtual-machine.png": "aa47b24d66a78103b885f72dc202fa27fefd91cd3e58e0dfd77e6444bcdbef9c",
+      "/usr/lib/python3.14/site-packages/resources/azure/database/cache-for-redis.png": "49d680ded4b540fcca85893cc7ce89e93d814a167236a6aaedac17132c191d37",
+      "/usr/lib/python3.14/site-packages/resources/azure/database/cosmos-db.png": "29ba9ce680c1d9a5f707c9dfd8a7daf304ee1896fba3fde5ea3cfaca299e0dd1",
+      "/usr/lib/python3.14/site-packages/resources/azure/database/database-for-postgresql-servers.png": "ab532e54d18eb6bd952ea18eefa80bd0c12888c94bfde0cb2c550ba9d5f9da2e",
+      "/usr/lib/python3.14/site-packages/resources/azure/database/sql-databases.png": "b059f09b6c970719f841695ac64d2eeb196a4543aa27ee68465e66e27ba55ed3",
+      "/usr/lib/python3.14/site-packages/resources/azure/identity/azure-active-directory.png": "03c7829eb750e3249811fd7de3bf325f9f7f2c3bae3eb39b14e7f87e4be246a5",
+      "/usr/lib/python3.14/site-packages/resources/azure/integration/api-management.png": "3f3ceb9c9e736f350a0e3470e181fedab7662ae31fc14d51f6e348da49c1b702",
+      "/usr/lib/python3.14/site-packages/resources/azure/integration/event-grid-topics.png": "d2ba151bc1081cc2bb362a5837624a3a740e33b9de4236cecf566be76f989466",
+      "/usr/lib/python3.14/site-packages/resources/azure/integration/logic-apps.png": "0c01a994eda07d9b2d9af519b1a53cdb52c356474758fb43bcc9a43de7183057",
+      "/usr/lib/python3.14/site-packages/resources/azure/integration/service-bus.png": "91c2d9e295aa0b4d95cb572a030611568b5ff37164993e2f55a6d14d275ee0f2",
+      "/usr/lib/python3.14/site-packages/resources/azure/network/application-gateway.png": "d9413d3fed4f2702586b57177ef8075915a053f9c0a90d37f0d4f0d03a461838",
+      "/usr/lib/python3.14/site-packages/resources/azure/network/firewall.png": "f69b214ed10d61bd931a866dd563e8102424521d07745bb99b7b4e495d9dc909",
+      "/usr/lib/python3.14/site-packages/resources/azure/network/front-doors.png": "b019eb82c57207e9feb4e54b49085462d2051c74387ecc861b2fe4e29c6aadcd",
+      "/usr/lib/python3.14/site-packages/resources/azure/network/load-balancers.png": "422f4b1064330cfd0301b080a4d796030258f3743de84f5dbf034cb09279fefc",
+      "/usr/lib/python3.14/site-packages/resources/azure/network/private-endpoint.png": "a6936e8f6b5f263ebfb047c32930ad393319b5eb48b5fd0f4412fdbb23216863",
+      "/usr/lib/python3.14/site-packages/resources/azure/network/virtual-networks.png": "238bfbf760f16262d26b17cfaac82f34f0aa2321e72fde8559c0d4ebd65d52e9",
+      "/usr/lib/python3.14/site-packages/resources/azure/security/key-vaults.png": "55d3a5884810ba1c33c66f68ce282f32ee794a329b13d4b9c832c54bdac13269",
+      "/usr/lib/python3.14/site-packages/resources/azure/storage/blob-storage.png": "375264b1418547dc9e454a41c9ea98adea419d63a61a3090b016980d9b310f28",
+      "/usr/lib/python3.14/site-packages/resources/azure/storage/data-lake-storage.png": "00c5154d224cca380974eaf85d8035c93b751f31b346f2891f5eeaf214533713",
+      "/usr/share/fonts/ttf-dejavu/DejaVuSans.ttf": "2e7666eb3c7d249e02a9c427e088d5ead6244be0700000567e6af010edb392b6"
+    },
+    "font": {
+      "charset": "20-7e a0-2e9 2ec-2ee 2f3 2f7 300-34f 351-353 357-358 35a 35c-362 370-377 37a-37f 384-38a 38c 38e-3a1 3a3-525 531-556 559-55f 561-587 589-58a 5b0-5c3 5c6-5c7 5d0-5ea 5f0-5f4 606-607 609-60a 60c 615 61b 61f 621-63a 640-655 657 65a 660-670 674 679-6bf 6c6-6c8 6cb-6cc 6ce 6d0 6d5 6f0-6f9 7c0-7e7 7eb-7f5 7f8-7fa e3f e81-e82 e84 e87-e88 e8a e8d e94-e97 e99-e9f ea1-ea3 ea5 ea7 eaa-eab ead-eb9 ebb-ebd ec0-ec4 ec6 ec8-ecd ed0-ed9 edc-edd 10a0-10c5 10d0-10fc 1401-1407 1409-141b 141d-1435 1437-144a 144c-1452 1454-14bd 14c0-14ea 14ec-1507 1510-153e 1540-1550 1552-156a 1574-1585 158a-1596 15a0-15af 15de 15e1 1646-1647 166e-1676 1680-169c 1d00-1d14 1d16-1d23 1d26-1d2e 1d30-1d5b 1d5d-1d6a 1d77-1d78 1d7b 1d7d 1d85 1d9b-1dbf 1dc4-1dc9 1e00-1efb 1f00-1f15 1f18-1f1d 1f20-1f45 1f48-1f4d 1f50-1f57 1f59 1f5b 1f5d 1f5f-1f7d 1f80-1fb4 1fb6-1fc4 1fc6-1fd3 1fd6-1fdb 1fdd-1fef 1ff2-1ff4 1ff6-1ffe 2000-2064 206a-2071 2074-208e 2090-209c 20a0-20b5 20b8-20ba 20bd 20d0-20d1 20d6-20d7 20db-20dc 20e1 2100-2109 210b-2149 214b 214e 2150-2185 2189 2190-2311 2318-2319 231c-2321 2324-2328 232b-232c 2373-2375 237a 237d 2387 2394 239b-23ae 23ce-23cf 23e3 23e5 23e8 2422-2423 2460-2469 2500-269c 269e-26b8 26c0-26c3 26e2 2701-2704 2706-2709 270c-2727 2729-274b 274d 274f-2752 2756 2758-275e 2761-2794 2798-27af 27b1-27be 27c5-27c6 27e0 27e6-27eb 27f0-28ff 2906-2907 290a-290b 2940-2941 2983-2984 29ce-29d5 29eb 29fa-29fb 2a00-2a02 2a0c-2a1c 2a2f 2a6a-2a6b 2a7d-2aa0 2aae-2aba 2af9-2afa 2b00-2b1a 2b1f-2b24 2b53-2b54 2c60-2c77 2c79-2c7f 2d00-2d25 2d30-2d65 2d6f 2e18 2e1f 2e22-2e25 2e2e 4dc0-4dff a4d0-a4ff a644-a647 a64c-a64d a650-a651 a654-a657 a662-a66e a68a-a68d a694-a695 a698-a699 a708-a716 a71b-a71f a722-a72b a730-a741 a746-a74b a74e-a753 a756-a757 a764-a767 a780-a783 a789-a78e a790-a791 a7a0-a7aa a7f8-a7ff ef00-ef19 f000-f003 f400-f426 f428-f441 f6c5 fb00-fb06 fb13-fb17 fb1d-fb36 fb38-fb3c fb3e fb40-fb41 fb43-fb44 fb46-fb4f fb52-fba3 fbaa-fbad fbd3-fbdc fbde-fbdf fbe4-fbe9 fbfc-fbff fe00-fe0f fe20-fe23 fe70-fe74 fe76-fefc feff fff9-fffd 10300-1031e 10320-10323 1d300-1d356 1d538-1d539 1d53b-1d53e 1d540-1d544 1d546 1d54a-1d550 1d552-1d56b 1d5a0-1d5d3 1d7d8-1d7eb 1ee00-1ee03 1ee05-1ee1f 1ee21-1ee22 1ee24 1ee27 1ee29-1ee32 1ee34-1ee37 1ee39 1ee3b 1ee61-1ee62 1ee64 1ee67-1ee6a 1ee6c-1ee72 1ee74-1ee77 1ee79-1ee7c 1ee7e 1f030-1f093 1f0a0-1f0ae 1f0b1-1f0be 1f0c1-1f0cf 1f0d1-1f0df 1f311-1f318 1f42d-1f42e 1f431 1f435 1f600-1f623 1f625-1f62b 1f62d-1f640 1f643",
+      "family": "DejaVu Sans",
+      "file": "/usr/share/fonts/ttf-dejavu/DejaVuSans.ttf"
+    },
+    "graphviz": "dot - graphviz version 16.1.3 (20261206.1658)",
+    "packages": {
+      "Jinja2": "3.1.6",
+      "MarkupSafe": "3.0.3",
+      "PyYAML": "6.0.3",
+      "cfgv": "3.5.0",
+      "diagrams": "0.25.1",
+      "distlib": "0.4.3",
+      "filelock": "4.3.0",
+      "graphviz": "0.20.3",
+      "identify": "2.6.20",
+      "nodeenv": "1.11.0",
+      "packaging": "26.3",
+      "pillow": "13.0.0",
+      "platformdirs": "4.13.0",
+      "pre_commit": "4.6.2",
+      "python-discovery": "1.6.2",
+      "virtualenv": "21.14.13"
+    },
+    "python": "3.14.11",
+    "schema": 1
+  },
+  "outerHostDotPresent": false,
+  "cases": [
+    {
+      "case": "prepared",
+      "result": "created",
+      "pngSha256": "7e46ed1ad077804362e6758e0df534a9ff8fc83ff832433c3ea4e6319a6f23d1",
+      "cleanup": "complete"
+    },
+    {
+      "case": "missing-dot",
+      "result": "incomplete",
+      "pngSha256": null,
+      "cleanup": "complete"
+    },
+    {
+      "case": "non-executable-dot",
+      "result": "incomplete",
+      "pngSha256": null,
+      "cleanup": "complete"
+    },
+    {
+      "case": "missing-icon",
+      "result": "incomplete",
+      "pngSha256": null,
+      "cleanup": "complete"
+    },
+    {
+      "case": "missing-font",
+      "result": "incomplete",
+      "pngSha256": null,
+      "cleanup": "complete"
+    },
+    {
+      "case": "missing-import",
+      "result": "incomplete",
+      "pngSha256": null,
+      "cleanup": "complete"
+    },
+    {
+      "case": "missing-manifest",
+      "result": "incomplete",
+      "pngSha256": null,
+      "cleanup": "complete"
+    },
+    {
+      "case": "corrupt-manifest",
+      "result": "incomplete",
+      "pngSha256": null,
+      "cleanup": "complete"
+    },
+    {
+      "case": "missing-png-plugin",
+      "result": "incomplete",
+      "pngSha256": null,
+      "cleanup": "complete"
+    },
+    {
+      "case": "probe-timeout",
+      "result": "incomplete",
+      "pngSha256": null,
+      "cleanup": "complete"
+    },
+    {
+      "case": "probe-flood",
+      "result": "incomplete",
+      "pngSha256": null,
+      "cleanup": "complete"
+    },
+    {
+      "case": "restored",
+      "result": "created",
+      "pngSha256": "7e46ed1ad077804362e6758e0df534a9ff8fc83ff832433c3ea4e6319a6f23d1",
+      "cleanup": "complete"
+    }
+  ],
+  "reachableHostLoopbackControl": true,
+  "guestLoopbackDeniedCalls": 19,
+  "networkLimits": "loopback isolation only; other bypass surfaces not qualified",
+  "drawioNativeFaultMatrix": [
+    {
+      "case": "prepared",
+      "result": "created",
+      "cleanup": "complete"
+    },
+    {
+      "case": "missing-dot",
+      "result": "incomplete",
+      "cleanup": "complete"
+    },
+    {
+      "case": "non-executable-dot",
+      "result": "incomplete",
+      "cleanup": "complete"
+    },
+    {
+      "case": "missing-png-plugin",
+      "result": "incomplete",
+      "cleanup": "complete"
+    },
+    {
+      "case": "probe-timeout",
+      "result": "incomplete",
+      "cleanup": "complete"
+    },
+    {
+      "case": "probe-flood",
+      "result": "incomplete",
+      "cleanup": "complete"
+    },
+    {
+      "case": "restored",
+      "result": "created",
+      "cleanup": "complete"
+    }
+  ],
+  "modelSelection": "not run",
+  "sourceFilesSha256": {
+    "_runner.py": "43a5ee2d7f9083b09b9c5ad38d48f16447381e61fe8804788f70f852502668da",
+    "_graph.py": "38c1f32df8fa7226f4ae136a6d86c00eaabfad360500d7f7609b37a7700b88dc",
+    "_tool.py": "ba39c55c2a8a9b29cdba6899cc10c63491890a2c9da0fc32b19030e7e8c662d5"
+  },
+  "frameworkInvocation": "FunctionTool.invoke with raw graph validation",
+  "visualReview": "Inspected web, nested and fanout PNGs on 2026-12-19; see README.md",
+  "bubblewrapExecutableVersion": "0.11.1",
+  "runtimeArchiveSha256": "51569d915b270ca5733c454e804f04b7350991aa1dd5fef184e927a854227df7"
+}

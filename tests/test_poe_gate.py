@@ -88,6 +88,7 @@ class TestTheGate:
             "maf-sandbox",
             "maf-sandbox-acas",
             "maf-sandbox-antivirus",
+            "maf-sandbox-azure-diagrams",
             "maf-sandbox-azure-pricing",
             "maf-sandbox-bicep",
             "maf-sandbox-bubblewrap",

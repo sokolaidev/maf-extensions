@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "title": "Container application platform",
+  "nodes": [
+    {"id": "api", "service": "api-management", "label": "Public API"},
+    {"id": "orders", "service": "container-apps", "label": "Customer order processing\nProduction deployment"},
+    {"id": "catalog", "service": "container-apps", "label": "Product catalog"},
+    {"id": "billing", "service": "container-apps", "label": "Billing"},
+    {"id": "database", "service": "cosmos-db", "label": "Operational data"},
+    {"id": "cache", "service": "redis", "label": "Shared cache"},
+    {"id": "bus", "service": "service-bus", "label": "Order events"}
+  ],
+  "edges": [
+    {"source": "api", "target": "orders"},
+    {"source": "api", "target": "catalog"},
+    {"source": "api", "target": "billing"},
+    {"source": "orders", "target": "database"},
+    {"source": "catalog", "target": "database"},
+    {"source": "billing", "target": "database"},
+    {"source": "orders", "target": "cache"},
+    {"source": "catalog", "target": "cache"},
+    {"source": "billing", "target": "cache"},
+    {"source": "orders", "target": "bus", "label": "Publish"},
+    {"source": "bus", "target": "billing", "label": "Consume"}
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "title": "Web application",
+  "nodes": [
+    {"id": "gateway", "service": "application-gateway", "label": "HTTPS gateway"},
+    {"id": "web", "service": "app-service", "label": "Web application", "group": "app"},
+    {"id": "sql", "service": "sql-database", "label": "Customer data", "group": "app"}
+  ],
+  "groups": [{"id": "app", "label": "Application"}],
+  "edges": [
+    {"source": "gateway", "target": "web", "label": "HTTPS"},
+    {"source": "web", "target": "sql", "label": "SQL"}
+  ]
+}
