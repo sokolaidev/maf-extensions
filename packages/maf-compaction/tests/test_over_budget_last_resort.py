@@ -59,6 +59,7 @@ from maf_compaction._toolsummary import (
     ToolResultAnchoredSummarizationCompactionStrategy,
     _RecordCoverage,
     _RecordStanding,
+    _table_rows,
     active_record_groups,
     build_record_message,
     drop_record_groups,
@@ -880,30 +881,39 @@ def test_an_unlinked_written_record_with_no_durable_id_is_not_dropped() -> None:
     assert all(group["start_index"] != 2 for _, group in droppable_records(messages))
 
 
-def test_groups_reading_the_same_records_share_one_text_and_one_parse(
+def test_interleaved_drops_parse_each_record_once_and_keep_one_text(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def standing(index: int, text: str) -> _RecordStanding:
-        return _RecordStanding(index, text, frozenset(), Counter())
+    def table(name: str) -> str:
+        return f"| name | value |\n| --- | --- |\n| {name} | {name}-1 |"
 
-    kept = [standing(100, "kept record")]
-    dropped = [standing(index, f"gone {index}") for index in (10, 20)]
+    def standing(index: int, name: str) -> _RecordStanding:
+        return _RecordStanding(index, table(name), frozenset(), Counter())
+
+    drops = 30
+    kept = [standing(1000, "kept")]
+    dropped = [standing(10 * index, f"gone{index}") for index in range(drops)]
+    every_row = {
+        ("| name | value |", f"| {n} | {n}-1 |")
+        for n in ["kept"] + [f"gone{i}" for i in range(drops)]
+    }
     parsed: list[str] = []
+    parse = _table_rows
 
     def counting(text: str) -> dict[int, tuple[str, str]]:
         parsed.append(text)
-        return {}
+        return parse(text)
 
     monkeypatch.setattr("maf_compaction._toolsummary._table_rows", counting)
     coverage = _RecordCoverage(kept, dropped, Counter())
-    ends = [0, 3, 5, 12, 15, 25, 30, 40]
 
-    texts = {end: coverage.text({"end_index": end}) for end in ends}
-    for end in ends:
-        coverage.rows({"end_index": end})
-
-    for end in ends:
+    # An oversized group at every boundary between the drops.
+    for end in range(-5, 10 * drops, 10):
+        group = {"end_index": end}
         read = sorted([*kept, *(r for r in dropped if r.index > end)], key=lambda r: r.index)
-        assert texts[end] == "\n".join(record.text for record in read)
-    # Three read sets: in front of both drops, between them, and behind both.
-    assert len(parsed) == len(set(texts.values())) == 3
+        expected = {row for record in read for row in parse(record.text).values()}
+        assert coverage.quoted_rows(group, every_row) == expected
+        assert coverage.text(group) == "\n".join(record.text for record in read)
+        assert len(coverage.read_text) == 1
+
+    assert len(parsed) == drops + 1, "each record's table is parsed once, not once per boundary"

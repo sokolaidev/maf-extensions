@@ -1882,8 +1882,9 @@ class _RecordCoverage:
     records are indexed once (each token by the latest dropped record quoting it, each tool by
     running totals from the end), so a group is read in time that depends on its own values and
     tools, not on how many records or tools the conversation holds. ``dropped`` is in index
-    order, and the groups between the same two dropped records share one text and one parse of
-    its table rows.
+    order. Table rows are indexed the same way, each record parsed once and only when a group
+    asks, and only the latest text built is kept, so memory stays linear however drops and
+    groups interleave.
     """
 
     kept: list[_RecordStanding]
@@ -1894,15 +1895,16 @@ class _RecordCoverage:
     latest_drop: dict[str, int] = field(init=False)
     drop_totals: dict[str, tuple[list[int], list[int]]] = field(init=False)
     drop_order: list[int] = field(init=False)
-    read_texts: dict[int, str] = field(init=False)
-    read_rows: dict[int, dict[int, tuple[str, str]]] = field(init=False)
+    read_text: dict[int, str] = field(init=False)
+    row_index: list[tuple[frozenset[tuple[str, str]], dict[tuple[str, str], int]]] = field(
+        init=False
+    )
 
     def __post_init__(self) -> None:
         set_ = object.__setattr__
-        # Groups between the same two drops read the same records: their text is built once.
         set_(self, "drop_order", [record.index for record in self.dropped])
-        set_(self, "read_texts", {})
-        set_(self, "read_rows", {})
+        set_(self, "read_text", {})
+        set_(self, "row_index", [])
         set_(self, "kept_tokens", frozenset[str]().union(*(r.tokens for r in self.kept)))
         # Added in place: ``sum`` would copy the running total once per record.
         accounts = Counter[str]()
@@ -1951,18 +1953,30 @@ class _RecordCoverage:
     def text(self, group: dict[str, Any]) -> str:
         """Return the text of the records ``group`` is read against, in order."""
         behind = bisect_right(self.drop_order, int(group["end_index"]))
-        if (text := self.read_texts.get(behind)) is None:
+        # Only the latest is kept: groups are read in order, so neighbours share it.
+        if (text := self.read_text.get(behind)) is None:
             read = sorted([*self.kept, *self.dropped[behind:]], key=lambda record: record.index)
             text = "\n".join(record.text for record in read)
-            self.read_texts[behind] = text
+            self.read_text.clear()
+            self.read_text[behind] = text
         return text
 
-    def rows(self, group: dict[str, Any]) -> dict[int, tuple[str, str]]:
-        """Return the Markdown table rows of :meth:`text`, parsed once per text."""
-        behind = bisect_right(self.drop_order, int(group["end_index"]))
-        if (rows := self.read_rows.get(behind)) is None:
-            rows = self.read_rows[behind] = _table_rows(self.text(group))
-        return rows
+    def quoted_rows(
+        self, group: dict[str, Any], rows: Iterable[tuple[str, str]]
+    ) -> set[tuple[str, str]]:
+        """Return which Markdown table ``rows`` the records ``group`` is read against carry."""
+        if not self.row_index:
+            latest: dict[tuple[str, str], int] = {}
+            for record in self.dropped:
+                for row in _table_rows(record.text).values():
+                    latest[row] = max(latest.get(row, -1), record.index)
+            kept = frozenset(
+                row for record in self.kept for row in _table_rows(record.text).values()
+            )
+            self.row_index.append((kept, latest))
+        kept, latest = self.row_index[0]
+        end = int(group["end_index"])
+        return {row for row in rows if row in kept or latest.get(row, -1) > end}
 
 
 def _dropped_record_text(message: Message) -> str:
@@ -4208,9 +4222,15 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                         self.tokenizer.count_tokens(_group_result_text(messages, group))
                         > self.record_target_tokens
                     ):
-                        quoted_rows = {
-                            row for row in coverage.rows(group).values() if source_rows[row] == 1
+                        own_rows = {
+                            row
+                            for message in members
+                            for content in message.contents
+                            if content.type == "function_result" and isinstance(content.result, str)
+                            for row in _table_rows(content.result).values()
+                            if source_rows[row] == 1
                         }
+                        quoted_rows = coverage.quoted_rows(group, own_rows)
                         if self._release_recorded_rows(members, quoted_rows):
                             changed = True
                             if self._track_host_targets:
