@@ -254,14 +254,17 @@ def test_identical_positional_group_cannot_inherit_an_older_notice(ids):
     group = _exchange("reused", "search", {"query": 1}, "long result " * 120)
     for m, message_id in zip(group, ids, strict=True):
         m.message_id = message_id
-    _size(group)
+    # Answered, so the round is not one the band leaves for the model to read first. The
+    # answer is outside the group, so the key below is the one the group's own plan would carry.
+    messages = [*group, Message(role="assistant", contents=["Found it."], message_id="answer")]
+    _size(messages)
     old_key = json_digest(
         [[None, None], [content_digest(m.contents) for m in group], {"reused": NOTICE}]
     )
-    replay, _ = notice_plan(group, {"search": NOTICE}, [], {old_key})
+    replay, _ = notice_plan(messages, {"search": NOTICE}, [], {old_key})
     assert not replay
-    _, fresh = notice_plan(group, {"search": NOTICE}, [{"start_index": 0}], set())
+    _, fresh = notice_plan(messages, {"search": NOTICE}, [{"start_index": 0}], set())
     assert not fresh
     group[0].message_id = "durable-call"
-    _, fresh = notice_plan(group, {"search": NOTICE}, [{"start_index": 0}], set())
+    _, fresh = notice_plan(messages, {"search": NOTICE}, [{"start_index": 0}], set())
     assert len(fresh) == 1
