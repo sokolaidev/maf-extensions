@@ -30,13 +30,13 @@ import json
 import logging
 import re
 import string
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter, OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from itertools import islice
 from math import ceil, isfinite
@@ -1872,45 +1872,68 @@ class _RecordCoverage:
 
     A record an over-budget drop took is read only for the groups in front of it, which it
     covered before it was dropped: a later group whose values only it quotes is quoted nowhere
-    the model can read. Each record is tokenized once, and a group is read by checking its own
-    values and tools against the retained records and the dropped ones behind it, so nothing
-    the size of the records is built per group.
+    the model can read. Each record is tokenized and its tools counted once, and the dropped
+    records are indexed once (each token by the latest dropped record quoting it, each tool by
+    running totals from the end), so a group is read in time that depends on its own values and
+    tools, not on how many records or tools the conversation holds.
     """
 
     kept: list[_RecordStanding]
     dropped: list[_RecordStanding]
-    kept_tokens: frozenset[str]
-    kept_accounts: Counter[str]
     demand: Counter[str]
+    kept_tokens: frozenset[str] = field(init=False)
+    kept_accounts: Counter[str] = field(init=False)
+    latest_drop: dict[str, int] = field(init=False)
+    drop_totals: dict[str, tuple[list[int], list[int]]] = field(init=False)
 
-    def _reach(self, group: dict[str, Any]) -> list[_RecordStanding]:
-        end = int(group["end_index"])
-        return [record for record in self.dropped if record.index > end]
+    def __post_init__(self) -> None:
+        set_ = object.__setattr__
+        set_(self, "kept_tokens", frozenset[str]().union(*(r.tokens for r in self.kept)))
+        set_(self, "kept_accounts", sum((r.accounts for r in self.kept), Counter[str]()))
+        latest: dict[str, int] = {}
+        found: dict[str, list[tuple[int, int]]] = {}
+        for record in self.dropped:
+            for token in record.tokens:
+                latest[token] = max(latest.get(token, -1), record.index)
+            for name, count in record.accounts.items():
+                found.setdefault(name, []).append((record.index, count))
+        totals: dict[str, tuple[list[int], list[int]]] = {}
+        for name, entries in found.items():
+            entries.sort()
+            suffix = [0] * (len(entries) + 1)
+            for position in range(len(entries) - 1, -1, -1):
+                suffix[position] = suffix[position + 1] + entries[position][1]
+            totals[name] = ([index for index, _ in entries], suffix)
+        set_(self, "latest_drop", latest)
+        set_(self, "drop_totals", totals)
 
     def quoted(self, group: dict[str, Any], values: frozenset[str]) -> set[str]:
         """Return the values of ``group`` the records it is read against quote."""
-        found = set(values & self.kept_tokens)
-        for record in self._reach(group):
-            found |= values & record.tokens
-        return found
-
-    def named(self, group: dict[str, Any]) -> set[str]:
-        """Return the tools they account for as often as the candidates call them."""
-        reach = self._reach(group)
+        end = int(group["end_index"])
         return {
-            name
-            for name, needed in self.demand.items()
-            if self.kept_accounts[name] + sum(record.accounts[name] for record in reach) >= needed
+            value
+            for value in values
+            if value in self.kept_tokens or self.latest_drop.get(value, -1) > end
         }
+
+    def named(self, group: dict[str, Any], names: Iterable[str]) -> set[str]:
+        """Return which of ``names`` they account for as often as the candidates call them."""
+        end = int(group["end_index"])
+        named: set[str] = set()
+        for name in set(names):
+            behind = 0
+            if name in self.drop_totals:
+                indices, suffix = self.drop_totals[name]
+                behind = suffix[bisect_right(indices, end)]
+            if self.kept_accounts[name] + behind >= self.demand[name]:
+                named.add(name)
+        return named
 
     def text(self, group: dict[str, Any]) -> str:
         """Return the text of the records ``group`` is read against, in order."""
-        reach = {record.index for record in self._reach(group)}
-        return "\n".join(
-            record.text
-            for record in sorted([*self.kept, *self.dropped], key=lambda record: record.index)
-            if record in self.kept or record.index in reach
-        )
+        end = int(group["end_index"])
+        read = [*self.kept, *(record for record in self.dropped if record.index > end)]
+        return "\n".join(record.text for record in sorted(read, key=lambda record: record.index))
 
 
 def _dropped_record_text(message: Message) -> str:
@@ -3601,7 +3624,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                         quoted,
                         names=names,
                         values=values,
-                        named=coverage.named(group),
+                        named=coverage.named(group, names),
                         cited=int(group["start_index"]) in cited,
                     ),
                     len(values),
@@ -3848,7 +3871,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                     coverage.quoted(group, values),
                     names=names,
                     values=values,
-                    named=coverage.named(group),
+                    named=coverage.named(group, names),
                     cited=int(group["start_index"]) in cited,
                 )
             ]
@@ -3981,13 +4004,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                     ),
                 )
             )
-        coverage = _RecordCoverage(
-            kept,
-            dropped,
-            frozenset[str]().union(*(record.tokens for record in kept)),
-            sum((record.accounts for record in kept), Counter[str]()),
-            demand,
-        )
+        coverage = _RecordCoverage(kept, dropped, demand)
         # Each key under the newest record that carries it: a mark is for a group in front
         # of its record, so a later call that reuses the key is not the one it was made for.
         cites: dict[str, int] = {}
@@ -4128,7 +4145,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 coverage.quoted(group, values),
                 names=names,
                 values=values,
-                named=coverage.named(group),
+                named=coverage.named(group, names),
                 cited=int(group["start_index"]) in cited,
             ):
                 group_id = keys.get(group["start_index"], str(group["group_id"]))

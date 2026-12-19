@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import logging
 import re
+from collections import Counter
 from typing import Any, Literal
 
 import pytest
@@ -55,6 +56,8 @@ from maf_compaction._toolsummary import (
     REFETCHABLE_HOLD,
     RecordGap,
     ToolResultAnchoredSummarizationCompactionStrategy,
+    _RecordCoverage,
+    _RecordStanding,
     active_record_groups,
     build_record_message,
     drop_record_groups,
@@ -661,3 +664,34 @@ def test_coverage_reads_each_record_once_however_drops_and_groups_interleave(
     assert sum(read) >= record_text, "the premise: the patched tokenizer read every record"
     # Each record is read once, not once per boundary a group sits at between the drops.
     assert sum(read) < 2 * record_text
+
+
+class _Unwalkable(list[_RecordStanding]):
+    def __iter__(self):  # type: ignore[override]
+        raise AssertionError("a group was read by walking the dropped records")
+
+
+def test_a_group_is_read_without_walking_the_dropped_records() -> None:
+    def standing(index: int, text: str, accounts: dict[str, int]) -> _RecordStanding:
+        return _RecordStanding(
+            index, text, frozenset(_record_tokens(text, fold_case=False)), Counter(accounts)
+        )
+
+    kept = [standing(100, "kept KEEP-1", {"lookup": 1})]
+    dropped = [
+        standing(index, f"gone GONE-{index}", {"lookup": 1, f"tool_{index}": 1})
+        for index in range(0, 40, 4)
+    ]
+    demand = Counter({"lookup": 6, **{f"tool_{index}": 1 for index in range(0, 40, 4)}})
+    coverage = _RecordCoverage(kept, dropped, demand)
+    object.__setattr__(coverage, "dropped", _Unwalkable(dropped))
+
+    for end in range(-1, 41):
+        group = {"end_index": end}
+        behind = [record for record in dropped if record.index > end]
+        values = frozenset({"KEEP-1", *(f"GONE-{index}" for index in range(0, 40, 4))})
+        tokens = set(kept[0].tokens).union(*(record.tokens for record in behind))
+        assert coverage.quoted(group, values) == values & tokens
+        accounts = kept[0].accounts + sum((record.accounts for record in behind), Counter())
+        names = list(demand)
+        assert coverage.named(group, names) == {n for n in names if accounts[n] >= demand[n]}
