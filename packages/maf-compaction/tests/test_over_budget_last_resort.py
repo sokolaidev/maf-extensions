@@ -9,6 +9,7 @@ what each step took, what it left, and what a later pass over stored originals s
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import re
 from collections import Counter
@@ -695,3 +696,40 @@ def test_a_group_is_read_without_walking_the_dropped_records() -> None:
         accounts = kept[0].accounts + sum((record.accounts for record in behind), Counter())
         names = list(demand)
         assert coverage.named(group, names) == {n for n in names if accounts[n] >= demand[n]}
+
+
+@pytest.mark.parametrize("lost", ["function_call", "function_result"])
+def test_a_dropped_reshaped_record_does_not_block_recovering_its_sources(lost: str) -> None:
+    from test_record_budget import _strategy as _record_strategy
+    from test_record_reasoning import _retain_later_reasoning
+
+    from maf_compaction._toolsummary import _is_written_record, reshapeable_record_groups
+
+    messages = _history(3)
+    strategy = _record_strategy(_Summarizer(), budget=100_000, cap=None)
+    first = reshapeable_record_groups(messages)[0]
+    sources = {m.message_id for m in messages[first["start_index"] : first["end_index"] + 1]}
+    assert strategy._reshape_records(messages)
+    annotate_message_groups(messages)
+    written = [
+        (identity, group)
+        for identity, group in droppable_records(messages)
+        if any(map(_is_written_record, messages[group["start_index"] : group["end_index"] + 1]))
+    ]
+    identity, group = written[0]
+    drop_record_groups(messages, [group])
+    strategy._dropped_records[identity] = len(strategy._record_order)
+    _retain_later_reasoning(messages)
+    expected = _sent(messages)
+
+    # Stored, one source of that record has lost its exclusion and the other has not.
+    rebuilt = copy.deepcopy(messages)
+    for message in rebuilt:
+        if message.message_id in sources and any(c.type == lost for c in message.contents):
+            message.additional_properties.pop(EXCLUDED_KEY, None)
+    annotate_message_groups(rebuilt)
+    cold = _record_strategy(_Summarizer(), budget=100_000, cap=None)
+    cold.restore_session_state(json.loads(json.dumps(strategy.session_state())))
+
+    assert cold._replay_record_edits(rebuilt)
+    assert _sent(rebuilt) == expected, "the source is excluded again and the record stays dropped"

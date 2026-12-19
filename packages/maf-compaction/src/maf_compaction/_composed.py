@@ -225,6 +225,7 @@ from ._toolsummary import (
     REASONING_PREFIX_EXCLUSION,
     RECALL_TOOL_NAME,
     RECORD_CITES_KEY,
+    RECORD_DROP_EXCLUDE_REASON,
     REFETCHABLE_HOLD,
     HostBudget,
     RecordDecisions,
@@ -7038,8 +7039,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 or not base.matches_replacement(index, replacement)
                 or (
                     _is_excluded(message)
+                    # A dropped output is still this edit's: the drop is put back after it.
                     and message.additional_properties.get(EXCLUDE_REASON_KEY)
-                    != CONSOLIDATE_EXCLUDE_REASON
+                    not in (CONSOLIDATE_EXCLUDE_REASON, RECORD_DROP_EXCLUDE_REASON)
                 )
             ):
                 return None
