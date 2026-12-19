@@ -20,14 +20,19 @@ from plan_go_remediation import (
     ENGINE_BUILD,
     GO_BUILDERS,
     PROVIDER_BUILD,
+    PROXY,
+    PROXY_BUILD,
+    PROXY_ROOTS,
     RECIPE,
     TOOLING,
     builder_stage,
     digest,
     inputs,
     plan,
+    proxy_inputs,
     semver,
 )
+from proxy_go_remediation import module_files
 from terraform_dependencies import load_manifest, verify_built_provider
 from terraform_manifest import render
 
@@ -182,7 +187,7 @@ def resolve_engine(engine: str, config: dict[str, Any], checkout: Path) -> dict[
 
 
 def builder_files(root: Path, expected: dict[str, Any]) -> dict[str, bytes]:
-    """Reconstruct only the reviewed FROM substitutions from the bound input bytes."""
+    """Reconstruct the reviewed builder substitutions and any mirrored proxy graph."""
     files: dict[str, bytes] = {}
     for update in expected["updates"]:
         if update["module"] != "stdlib":
@@ -191,6 +196,7 @@ def builder_files(root: Path, expected: dict[str, Any]) -> dict[str, bytes]:
         stages = {
             ENGINE_BUILD: {"terraform-build", "opentofu-build"},
             PROVIDER_BUILD: {"provider-toolchain"},
+            PROXY_BUILD: {"build"},
         }
         if stage not in stages.get(path, set()):
             raise ValueError("Unplanned Go builder stage")
@@ -211,6 +217,13 @@ def builder_files(root: Path, expected: dict[str, Any]) -> dict[str, bytes]:
             raise ValueError("Unapproved Go compiler change")
         line = f"FROM golang:{after}-alpine@sha256:{GO_BUILDERS[after]} AS {stage}"
         files[path] = raw[: match.start()] + line.encode() + raw[match.end() :]
+    if expected["profiles"] == [PROXY]:
+        if files.keys() - {PROXY_BUILD}:
+            raise ValueError("Unexpected proxy builder path")
+        if PROXY_BUILD in files:
+            for prefix in PROXY_ROOTS:
+                files[f"{prefix}/Dockerfile"] = files[PROXY_BUILD]
+        files.update(module_files(root, expected))
     return files
 
 
@@ -218,6 +231,10 @@ def proposed_inputs(
     root: Path, expected: dict[str, Any]
 ) -> tuple[dict[str, Any], set[tuple[str, int]], set[str]]:
     """Apply planned pins to a copy, preserving every shared provider declaration."""
+    if expected["profiles"] == [PROXY]:
+        if proxy_inputs(root)[1] != expected["inputs"]:
+            raise ValueError("Proxy source snapshot differs from the plan")
+        return {}, set(), set()
     documents, hashes = inputs(root)
     if hashes != expected["inputs"]:
         raise ValueError("Remediation source snapshot differs from the plan")

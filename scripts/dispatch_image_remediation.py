@@ -58,6 +58,8 @@ def dispatch(workflow: str) -> None:
             raise ValueError("Invalid failed release run ID")
         command += ["--field", f"failed_release_run_id={release}"]
     subprocess.run(command, check=True, timeout=60)
+    if workflow == "image-remediation.yml":
+        subprocess.run([*command, "--field", "scope=egress-proxy"], check=True, timeout=60)
     print(f"Dispatched {workflow} on main.")
 
 

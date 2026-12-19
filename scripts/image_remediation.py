@@ -20,11 +20,13 @@ from image_security_evidence import PROVIDER_MANIFESTS, record, verify_inventory
 from plan_go_remediation import (
     CONTEXT,
     ENGINE_BUILD,
+    PROXY,
     RECIPE,
     digest,
     inputs,
     locations,
     owners,
+    proxy_inputs,
     semver,
 )
 from plan_go_remediation import plan as make_plan
@@ -36,6 +38,7 @@ from prepare_go_remediation import (
     proposed_inputs,
     provider_requests,
 )
+from proxy_go_remediation import verify_proxy
 from terraform_dependencies import load_manifest, verify_built_provider
 
 
@@ -82,7 +85,7 @@ def proposal_files(root: Path, directory: Path) -> dict[str, bytes]:
         payload[name] = path.read_bytes()
         if name in builders:
             if payload[name] != builders[name]:
-                raise ValueError("Unexpected Go builder edits")
+                raise ValueError("Unexpected Go builder edits or proxy dependency changes")
         else:
             parsed[name] = read(path) if name == RECIPE else load_manifest(payload[name])
     for item in proposal["providers"]:
@@ -223,7 +226,13 @@ def verify_engine(sbom: dict[str, Any], profile: str, recipe: dict[str, Any]) ->
 
 def scan(root: Path, work: Path, profile: str, variant: str, output: Path) -> None:
     """Build ordinary recipes on a fresh runner, then test and scan the exact local image ID."""
-    if profile not in PROVIDER_MANIFESTS or variant not in {"baseline", "candidate"}:
+    plan = read(work / "plan.json")
+    source_inputs = proxy_inputs if profile == PROXY else inputs
+    if (
+        profile not in {*PROVIDER_MANIFESTS, PROXY}
+        or profile not in plan["affectedProfiles"]
+        or variant not in {"baseline", "candidate"}
+    ):
         raise ValueError("Unsupported qualification target")
     receipt = read(work / "receipt.json")
     if git(root, "rev-parse", "HEAD").strip() != receipt["source"]:
@@ -231,7 +240,7 @@ def scan(root: Path, work: Path, profile: str, variant: str, output: Path) -> No
     if variant == "candidate":
         validate_plan(root, work)
         apply(root, work / "proposal")
-    elif inputs(root)[1] != read(work / "plan.json")["inputs"]:
+    elif source_inputs(root)[1] != plan["inputs"]:
         raise ValueError("Baseline inputs changed")
     # A supplied provider context would bypass the ordinary builder's lock replay.
     environment = {key: value for key, value in os.environ.items() if key != "MAF_PROVIDER_BUILDS"}
@@ -253,7 +262,8 @@ def scan(root: Path, work: Path, profile: str, variant: str, output: Path) -> No
     image = build["local_image_id"]
     write(output / "runtime.json", check(profile, image, output))
     assess(output, image, require_clean=False)
-    verify_engine(read(output / "sbom.syft.json"), profile, read(root / RECIPE))
+    if profile != PROXY:
+        verify_engine(read(output / "sbom.syft.json"), profile, read(root / RECIPE))
     write(
         output / "qualification.json",
         {
@@ -262,7 +272,7 @@ def scan(root: Path, work: Path, profile: str, variant: str, output: Path) -> No
             "profile": profile,
             "variant": variant,
             "plan": digest(work / "plan.json"),
-            "inputs": inputs(root)[1],
+            "inputs": source_inputs(root)[1],
         },
     )
 
@@ -275,20 +285,24 @@ def qualify(root: Path, work: Path, results: Path) -> dict[str, Any]:
         raise ValueError("Qualification base changed")
     validate_plan(root, work)
     payload = proposal_files(root, work / "proposal")
-    original, baseline_hashes = inputs(root)
+    proxy = plan["profiles"] == [PROXY]
+    original, baseline_hashes = proxy_inputs(root) if proxy else inputs(root)
     proposed = {
         **original,
-        **{name: json.loads(raw) for name, raw in payload.items() if name in original},
+        **{
+            name: json.loads(raw) for name, raw in payload.items() if name in original and not proxy
+        },
     }
     candidate_hashes = {**baseline_hashes, **read(work / "proposal/proposal.json")["files"]}
     wanted = targets(plan)
-    if not wanted or plan["affectedProfiles"] != sorted(PROVIDER_MANIFESTS):
+    profiles = [PROXY] if proxy else sorted(PROVIDER_MANIFESTS)
+    if not wanted or plan["affectedProfiles"] != profiles:
         raise ValueError("Incomplete qualification profile set")
     baseline_findings = []
     scans = []
     for variant in ("baseline", "candidate"):
         documents = original if variant == "baseline" else proposed
-        for profile in sorted(PROVIDER_MANIFESTS):
+        for profile in profiles:
             directory = results / f"{variant}-{profile}"
             identity = read(directory / "qualification.json")
             if identity != {
@@ -317,15 +331,26 @@ def qualify(root: Path, work: Path, results: Path) -> dict[str, Any]:
                 for name in ("sbom.syft.json", "grype.json", "assessment.json")
             )
             verify_inventory(sbom, image)
-            verify_engine(sbom, profile, documents[RECIPE])
-            verify_providers(sbom, documents[f"{CONTEXT}/{PROVIDER_MANIFESTS[profile]}"])
+            if proxy:
+                verify_proxy(
+                    root,
+                    payload if variant == "candidate" else {},
+                    identity["inputs"],
+                    runtime,
+                    sbom,
+                    plan,
+                )
+            else:
+                verify_engine(sbom, profile, documents[RECIPE])
+                verify_providers(sbom, documents[f"{CONTEXT}/{PROVIDER_MANIFESTS[profile]}"])
             if scan_result(report, image, assessment["assessedAt"], sbom=sbom) != assessment:
                 raise ValueError("Assessment differs from retained scan bytes")
             found = remaining(report, wanted)
             if variant == "candidate":
                 if found:
                     raise ValueError("Targeted findings remain in a rebuilt candidate")
-                verify_modules(documents, sbom, profile, plan)
+                if not proxy:
+                    verify_modules(documents, sbom, profile, plan)
             else:
                 baseline_findings.extend(found)
             scans.append(
@@ -344,6 +369,7 @@ def qualify(root: Path, work: Path, results: Path) -> dict[str, Any]:
         "plan": digest(work / "plan.json"),
         "files": read(work / "proposal/proposal.json")["files"],
         "scans": scans,
+        **({"kind": PROXY} if proxy else {}),
     }
 
 
@@ -412,7 +438,8 @@ def main() -> None:
         "command", choices=("acquire", "provider", "prepare", "apply", "scan", "qualify")
     )
     parser.add_argument("--work", type=Path, required=True)
-    parser.add_argument("--profile", choices=sorted(PROVIDER_MANIFESTS))
+    parser.add_argument("--profile", choices=[*PROVIDER_MANIFESTS, PROXY])
+    parser.add_argument("--scope", choices=("infrastructure", PROXY), default="infrastructure")
     parser.add_argument("--variant", choices=("baseline", "candidate"))
     parser.add_argument("--results", type=Path)
     parser.add_argument("--shard")
@@ -420,7 +447,11 @@ def main() -> None:
     work = args.work.resolve()
     if args.command == "acquire":
         result = acquire(
-            GitHub(), ROOT, work, failed_release_run=os.environ.get("FAILED_RELEASE_RUN_ID", "")
+            GitHub(),
+            ROOT,
+            work,
+            failed_release_run=os.environ.get("FAILED_RELEASE_RUN_ID", ""),
+            selected_profiles=[PROXY] if args.scope == PROXY else PROVIDER_MANIFESTS,
         )
         status = acquisition_summary(work, result)
         if result is None:
@@ -463,7 +494,12 @@ def main() -> None:
             deferred(work, error, "prepare")
             outputs({"updates": "false", "status": "deferred"})
             return
-        outputs({"updates": "true"})
+        outputs(
+            {
+                "updates": "true",
+                "profiles": json.dumps(read(work / "plan.json")["affectedProfiles"]),
+            }
+        )
     elif args.command == "apply":
         validate_plan(ROOT, work)
         apply(ROOT, work / "proposal")

@@ -1,8 +1,14 @@
 name: Image remediation
+run-name: Image remediation (${{ inputs.scope }})
 
 on:
   workflow_dispatch:
     inputs:
+      scope:
+        description: Go build inputs to qualify
+        type: choice
+        options: [infrastructure, egress-proxy]
+        default: infrastructure
       monitor_run_id:
         description: Triggering monitor to await before evidence acquisition (empty for manual runs)
         type: string
@@ -16,7 +22,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: image-remediation
+  group: image-remediation-${{ inputs.scope }}
   queue: max
   cancel-in-progress: false
 
@@ -54,8 +60,9 @@ jobs:
         id: acquire
         env:
           GH_TOKEN: ${{ github.token }}
+          SCOPE: ${{ inputs.scope }}
           FAILED_RELEASE_RUN_ID: ${{ inputs.failed_release_run_id }}
-        run: uv run --locked python scripts/image_remediation.py acquire --work "$RUNNER_TEMP/remediation"
+        run: uv run --locked python scripts/image_remediation.py acquire --scope "$SCOPE" --work "$RUNNER_TEMP/remediation"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -121,6 +128,7 @@ jobs:
     outputs:
       source: ${{ needs.acquire.outputs.source }}
       updates: ${{ steps.prepare.outputs.updates }}
+      profiles: ${{ steps.prepare.outputs.profiles }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -143,7 +151,7 @@ jobs:
         with:
           go-version: '1.27.5'
           cache: false
-      - name: Assemble verified provider results
+      - name: Prepare verified Go inputs
         id: prepare
         env:
           GH_TOKEN: ${{ github.token }}
@@ -179,7 +187,7 @@ jobs:
       max-parallel: 4
       matrix:
         variant: [baseline, candidate]
-        profile: [terraform-random, opentofu-random, terraform-avm, opentofu-avm]
+        profile: ${{ fromJSON(needs.prepare.outputs.profiles) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -197,6 +205,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/install_container_scanners.py --directory "$RUNNER_TEMP/scan-tools"
+      - name: Replay proxy module resolution
+        if: inputs.scope == 'egress-proxy'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.5'
+          cache: false
       - name: Build ordinary recipes, qualify runtime and rescan
         env:
           PROFILE: ${{ matrix.profile }}
@@ -231,6 +245,12 @@ jobs:
         with:
           name: remediation-inputs
           path: ${{ runner.temp }}/remediation
+      - name: Replay proxy module resolution
+        if: inputs.scope == 'egress-proxy'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.5'
+          cache: false
       - name: Validate and apply the bounded proposal
         run: uv run --locked python scripts/image_remediation.py apply --work "$RUNNER_TEMP/remediation"
       - name: Run the source gate
@@ -275,6 +295,12 @@ jobs:
           pattern: remediation-candidate-*
           merge-multiple: true
           path: ${{ runner.temp }}/results
+      - name: Replay proxy module resolution
+        if: inputs.scope == 'egress-proxy'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.5'
+          cache: false
       - name: Verify all evidence and reject stale main
         id: qualify
         env:
@@ -383,4 +409,4 @@ jobs:
           --reproduce 'Inspect the retained remediation inputs and baseline/candidate reports. Dispatch image-remediation.yml from current main for fresh evidence; retry interrupted PR delivery only while its recorded source and monitoring remain current.'
           --expected 'Every affected profile has complete build, runtime, inventory and rescan evidence, targeted findings are removed, and an owned PR can be delivered without changing human commits or published-image release requests.'
           --context 'Inspect the failed job and retained acquisition or qualification evidence. Changing monitoring snapshots are retried and reported as deferred; invalid evidence and failed qualification require investigation. Source remediation does not publish replacement images.'
-          --packages maf-sandbox maf-sandbox-docker maf-sandbox-terraform
+          --packages maf-sandbox maf-sandbox-docker maf-sandbox-wslc maf-sandbox-terraform

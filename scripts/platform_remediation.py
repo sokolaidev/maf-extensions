@@ -32,7 +32,7 @@ from image_remediation_evidence import (
     require_image_scope,
 )
 from image_remediation_evidence import acquire_with_retry as acquire
-from image_remediation_pr import BotGitHub, publish
+from image_remediation_pr import BotGitHub, competing_source_pulls, publish
 from image_scan_policy import BICEP_ROUTES, evidence_route, scan_route
 from image_security_evidence import PROVIDER_MANIFESTS, record, verify_inventory, verify_providers
 from plan_go_remediation import CONTEXT, RECIPE, digest, locations
@@ -77,18 +77,7 @@ class PlatformGitHub(BotGitHub):
 
 def competing_pulls(client: GitHub, paths: set[str]) -> list[int]:
     """Defer to existing source proposals, including Dependabot's native manifest updates."""
-    conflicts = []
-    for pull in client.pages(f"repos/{REPOSITORY}/pulls?state=open&base=main"):
-        if (
-            pull["head"]["ref"] == getattr(client, "branch", PlatformGitHub.branch)
-            and pull["head"]["repo"]["full_name"] == REPOSITORY
-        ):
-            continue
-        number = positive_id(pull["number"])
-        files = client.pages(f"repos/{REPOSITORY}/pulls/{number}/files")
-        if paths & {item["filename"] for item in files}:
-            conflicts.append(number)
-    return sorted(conflicts)
+    return competing_source_pulls(client, getattr(client, "branch", PlatformGitHub.branch), paths)
 
 
 def refresh_plan(result: dict[str, Any], profile: str) -> dict[str, Any]:
