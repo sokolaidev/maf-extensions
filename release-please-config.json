@@ -119,6 +119,17 @@
         }
       ]
     },
+    "packages/maf-sandbox-diagram": {
+      "package-name": "maf-sandbox-diagram",
+      "exclude-paths": ["packages/maf-sandbox-diagram/tests"],
+      "extra-files": [
+        {
+          "type": "toml",
+          "path": "/uv.lock",
+          "jsonpath": "$.package[?(@.name.value=='maf-sandbox-diagram')].version"
+        }
+      ]
+    },
     "packages/maf-sandbox-drawio": {
       "package-name": "maf-sandbox-drawio",
       "exclude-paths": ["packages/maf-sandbox-drawio/tests"],

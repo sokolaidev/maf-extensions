@@ -5,14 +5,17 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import runpy
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
+import zlib
 from collections import defaultdict, deque
 from collections.abc import Iterator
 from pathlib import Path
@@ -25,6 +28,8 @@ _MAX_CELLS = 1000
 _MAX_PAGES = 8
 _PIXELS_PER_INCH = 96
 _MARGIN = 40
+_NEEDS_DOT = "Provision native Graphviz dot in the sandbox and ensure it is executable"
+_NEEDS_PNG = "Provision Graphviz PNG libraries/plugins in the sandbox"
 _DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 _GEOMETRY_ATTRIBUTES = {
     "mxGeometry": {"as", "x", "y", "width", "height", "relative"},
@@ -234,6 +239,7 @@ def _has_layout(cells: dict[str, ET.Element]) -> bool:
 def _dot(source: str, deadline: float) -> str:
     if deadline <= time.monotonic():
         raise ConversionError("Automatic layout timed out")
+    _probe_graphviz(deadline)
     # Only generated identifiers and validated dimensions enter DOT, never labels or styles.
     # A seekable input avoids a blocked pipe write spending the supervision deadline.
     with tempfile.TemporaryFile() as dot_input:
@@ -243,9 +249,89 @@ def _dot(source: str, deadline: float) -> str:
 
 
 def _capture_dot(input_descriptor: int, deadline: float) -> str:
-    with subprocess.Popen(
-        ["dot", "-Tplain"], stdin=input_descriptor, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-    ) as process:
+    stdout, _ = _capture_graphviz(input_descriptor, deadline, ["dot", "-Tplain"])
+    try:
+        return stdout.decode("ascii")
+    except UnicodeError as exc:
+        raise ConversionError("Graphviz returned non-ASCII output") from exc
+
+
+def _valid_probe_png(png: bytes) -> bool:
+    """Check the small, non-interlaced RGB/RGBA output of the fixed Graphviz probe."""
+    if not png.startswith(b"\x89PNG\r\n\x1a\n"):
+        return False
+    offset = 8
+    stride = height = 0
+    compressed = bytearray()
+    ended_data = False
+    while offset + 12 <= len(png):
+        length, kind = struct.unpack_from(">I4s", png, offset)
+        end = offset + 8 + length
+        if end + 4 > len(png) or zlib.crc32(png[offset + 4 : end]) != int.from_bytes(
+            png[end : end + 4]
+        ):
+            return False
+        data = png[offset + 8 : end]
+        offset = end + 4
+        if not stride:
+            if kind != b"IHDR" or length != 13:
+                return False
+            width, height, depth, color, compression, filtering, interlace = struct.unpack(
+                ">IIBBBBB", data
+            )
+            if not (0 < width <= 512 and 0 < height <= 512):
+                return False
+            if depth != 8 or color not in (2, 6) or compression or filtering or interlace:
+                return False
+            stride = 1 + width * (4 if color == 6 else 3)
+        elif kind == b"IDAT" and not ended_data:
+            compressed.extend(data)
+        elif kind == b"IEND":
+            if length or offset != len(png) or not compressed:
+                return False
+            expected = height * stride
+            stream = zlib.decompressobj()
+            try:
+                rows = stream.decompress(compressed, expected + 1)
+            except zlib.error:
+                return False
+            return (
+                stream.eof
+                and not stream.unused_data
+                and len(rows) == expected
+                and all(f <= 4 for f in rows[::stride])
+            )
+        elif kind.isalpha() and kind[:1].islower():
+            ended_data = bool(compressed)
+        else:
+            return False
+    return False
+
+
+def _probe_graphviz(deadline: float) -> None:
+    # Probe the guest runtime, including native PNG plugins, without user diagram content.
+    with tempfile.TemporaryFile() as source:
+        source.write(b"digraph probe { ready -> png }")
+        source.seek(0)
+        stdout, stderr = _capture_graphviz(source.fileno(), deadline, ["dot", "-V"])
+        if b"graphviz" not in (stdout + stderr).lower():
+            raise ConversionError(_NEEDS_DOT)
+        source.seek(0)
+        png, diagnostic = _capture_graphviz(source.fileno(), deadline, ["dot", "-Tpng"])
+        if diagnostic.strip() or not _valid_probe_png(png):
+            raise ConversionError(_NEEDS_PNG)
+
+
+def _capture_graphviz(
+    input_descriptor: int, deadline: float, command: list[str]
+) -> tuple[bytes, bytes]:
+    try:
+        process = subprocess.Popen(
+            command, stdin=input_descriptor, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+    except OSError as exc:
+        raise ConversionError(_NEEDS_DOT) from exc
+    with process:
         assert process.stdout is not None and process.stderr is not None
         buffers = [bytearray(), bytearray()]
         overflow = threading.Event()
@@ -280,11 +366,12 @@ def _capture_dot(input_descriptor: int, deadline: float) -> str:
         if overflow.is_set() or any(thread.is_alive() for thread in threads):
             raise ConversionError("Graphviz exceeded its output limit")
         if process.returncode != 0:
+            if command[-1] == "-V":
+                raise ConversionError(_NEEDS_DOT)
+            if command[-1] == "-Tpng":
+                raise ConversionError(_NEEDS_PNG)
             raise ConversionError("Graphviz could not lay out this graph")
-        try:
-            return buffers[0].decode("ascii")
-        except UnicodeError as exc:
-            raise ConversionError("Graphviz returned non-ASCII output") from exc
+        return bytes(buffers[0]), bytes(buffers[1])
 
 
 def _style_without(style: str, keys: set[str]) -> str:
@@ -481,6 +568,10 @@ def main() -> int:
     parser.add_argument("--require-layout", action="store_true")
     args = parser.parse_args()
     try:
+        # Fontconfig must remain writable when the prepared root filesystem is read-only.
+        cache = Path.cwd() / ".graphviz-cache"
+        cache.mkdir(exist_ok=True)
+        os.environ["XDG_CACHE_HOME"] = str(cache)
         with Path("input.xml").open("rb") as source:
             data = source.read(MAX_INPUT_BYTES + 1)
         if len(data) > MAX_INPUT_BYTES:

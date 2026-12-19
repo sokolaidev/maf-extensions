@@ -378,6 +378,7 @@ _ADMITTING_AT_BUILD: list[tuple[str, str]] = [
     ("maf-sandbox-bubblewrap", "0.6.0"),
     ("maf-sandbox-codeact", "0.6.0"),
     ("maf-sandbox-deepagents", "0.6.0"),
+    ("maf-sandbox-diagram", "0.6.0"),
     ("maf-sandbox-docker", "0.2.0"),
     ("maf-sandbox-docker", "0.6.0"),
     ("maf-sandbox-docker-sbx", "0.6.0"),

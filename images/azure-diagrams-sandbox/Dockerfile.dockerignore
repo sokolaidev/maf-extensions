@@ -1,0 +1,12 @@
+**
+!images/
+!images/azure-diagrams-sandbox/
+!images/azure-diagrams-sandbox/requirements.txt
+!images/azure-diagrams-sandbox/DEJAVU-LICENSE
+!packages/
+!packages/maf-sandbox-diagram/
+!packages/maf-sandbox-diagram/src/
+!packages/maf-sandbox-diagram/src/maf_sandbox_diagram/
+!packages/maf-sandbox-diagram/src/maf_sandbox_diagram/_graph.py
+!packages/maf-sandbox-diagram/src/maf_sandbox_diagram/_runner.py
+!packages/maf-sandbox-diagram/src/maf_sandbox_diagram/UPSTREAM-LICENSE

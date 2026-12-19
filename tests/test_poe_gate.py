@@ -93,6 +93,7 @@ class TestTheGate:
             "maf-sandbox-bubblewrap",
             "maf-sandbox-codeact",
             "maf-sandbox-deepagents",
+            "maf-sandbox-diagram",
             "maf-sandbox-docker",
             "maf-sandbox-docker-sbx",
             "maf-sandbox-document",
