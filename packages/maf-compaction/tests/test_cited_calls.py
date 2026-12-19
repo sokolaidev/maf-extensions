@@ -323,7 +323,7 @@ def test_a_key_two_groups_share_marks_neither() -> None:
         anchor = int(groups[-1]["end_index"]) + 1
         messages.insert(anchor, record)
         candidates = [(group, {_TOOL}, frozenset[str]()) for group in groups[:held]]
-        return _half(messages)._record_coverage(messages, anchor, candidates, {})[3]
+        return _half(messages)._record_coverage(messages, anchor, candidates, {})[1]
 
     assert marked(1) == {2}, "the premise: a key one group holds marks it"
     assert marked(0) == set(), "two groups with one key cannot say which was meant"

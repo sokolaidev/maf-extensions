@@ -43,6 +43,7 @@ _RELEASES = {
     "maf-sandbox-bubblewrap": "0.1.0",
     "maf-sandbox-codeact": "0.7.4",
     "maf-sandbox-deepagents": "0.1.0",
+    "maf-sandbox-diagram": "0.1.0",
     "maf-sandbox-docker": "0.8.1",
     "maf-sandbox-docker-sbx": "0.1.0",
     "maf-sandbox-document": "0.1.0",

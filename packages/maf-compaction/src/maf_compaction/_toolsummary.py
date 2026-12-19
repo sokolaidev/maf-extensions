@@ -30,13 +30,13 @@ import json
 import logging
 import re
 import string
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter, OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from itertools import islice
 from math import ceil, isfinite
@@ -59,6 +59,7 @@ from agent_framework import (
     get_namespaced_value,
 )
 from agent_framework._compaction import (
+    EXCLUDE_REASON_KEY,
     EXCLUDED_KEY,
     annotate_message_groups,
     group_messages,
@@ -107,6 +108,7 @@ from ._request import (
     recall_checkpoint,
     request_tools,
 )
+from ._shed import durable_message_id
 from ._summary_links import has_summary_links
 from ._tool_result import (
     ResultTextRewriter,
@@ -116,7 +118,7 @@ from ._tool_result import (
     repair_compacted_items,
 )
 from ._value_free import active_measurement
-from ._view_digest import occurrence_slot
+from ._view_digest import content_digest, occurrence_slot
 
 if TYPE_CHECKING:
     from agent_framework import TokenizerProtocol
@@ -146,6 +148,7 @@ __all__ = [
     "PRESERVE_REASON_UNCOVERED",
     "PRESERVE_REASON_UNRECORDED",
     "RECALL_TOOL_NAME",
+    "RECORD_DROP_EXCLUDE_REASON",
     "RECORD_MARKER",
     "ForcedRecordRejected",
     "RecallGate",
@@ -201,6 +204,9 @@ _ROWS_OMITTED: Final[str] = "[Rows quoted verbatim in compaction records are omi
 
 #: Reason recorded on a record's messages when a consolidated record replaced it.
 CONSOLIDATE_EXCLUDE_REASON: Final[str] = "tool_summary_consolidated"
+
+#: Reason recorded on a record's messages when the composed row dropped it to fit its budget.
+RECORD_DROP_EXCLUDE_REASON: Final[str] = "tool_summary_record_dropped"
 
 #: Metadata on a consolidated record: the tools whose results its sources covered, sorted.
 RECORD_TOOLS_KEY: Final[str] = "maf_compaction_record_tools"
@@ -666,6 +672,10 @@ def _newest_record_identity(messages: list[Message]) -> str:
     return _record_identity(messages[index], _recall_results(messages))
 
 
+#: The form :func:`_record_identity` gives a written record with no stand-in link.
+_TEXT_IDENTITY: Final = "text:"
+
+
 def _record_identity(message: Message, recall_results: dict[int, str]) -> str:
     """Identify a record using matches already established for its history."""
     if message.additional_properties.get(EXCLUDED_KEY, False):
@@ -676,7 +686,7 @@ def _record_identity(message: Message, recall_results: dict[int, str]) -> str:
     if not _is_written_record(message):
         return ""
     carried = message.additional_properties.get(STANDS_IN_KEY)
-    return carried if isinstance(carried, str) and carried else f"text:{message.text}"
+    return carried if isinstance(carried, str) and carried else f"{_TEXT_IDENTITY}{message.text}"
 
 
 def record_anchor_position(messages: list[Message], identity: str) -> ContentPosition | None:
@@ -689,7 +699,8 @@ def record_anchor_position(messages: list[Message], identity: str) -> ContentPos
         (index, len(message.contents) - 1)
         for index, message in enumerate(messages)
         if _is_written_record(message)
-        and identity in (f"text:{message.text}", message.additional_properties.get(STANDS_IN_KEY))
+        and identity
+        in (f"{_TEXT_IDENTITY}{message.text}", message.additional_properties.get(STANDS_IN_KEY))
     ]
     for (index, position), candidates in function_result_candidates(messages).items():
         if len(candidates) != 1:
@@ -1849,6 +1860,295 @@ def merged_record_messages(text: RecordText, lineage: str | None) -> list[Messag
             )
         records.append(identify_record(record))
     return records
+
+
+@dataclass(frozen=True)
+class _RecordStanding:
+    """One standing record as coverage reads it: where it sits, its text, tokens and accounts."""
+
+    index: int
+    text: str
+    tokens: frozenset[str]
+    accounts: Counter[str]
+
+
+@dataclass(frozen=True)
+class _RecordCoverage:
+    """What the standing records quote and account for, read per candidate group.
+
+    A record an over-budget drop took is read only for the groups in front of it, which it
+    covered before it was dropped: a later group whose values only it quotes is quoted nowhere
+    the model can read. Each record is tokenized and its tools counted once, and the dropped
+    records are indexed once (each token by the latest dropped record quoting it, each tool by
+    running totals from the end), so a group is read in time that depends on its own values and
+    tools, not on how many records or tools the conversation holds. ``dropped`` is in index
+    order. Table rows are indexed the same way, each record parsed once and only when a group
+    asks, and only the latest text built is kept, so memory stays linear however drops and
+    groups interleave.
+    """
+
+    kept: list[_RecordStanding]
+    dropped: list[_RecordStanding]
+    demand: Counter[str]
+    kept_tokens: frozenset[str] = field(init=False)
+    kept_accounts: Counter[str] = field(init=False)
+    latest_drop: dict[str, int] = field(init=False)
+    drop_totals: dict[str, tuple[list[int], list[int]]] = field(init=False)
+    drop_order: list[int] = field(init=False)
+    read_text: dict[int, str] = field(init=False)
+    row_index: list[tuple[frozenset[tuple[str, str]], dict[tuple[str, str], int]]] = field(
+        init=False
+    )
+
+    def __post_init__(self) -> None:
+        set_ = object.__setattr__
+        set_(self, "drop_order", [record.index for record in self.dropped])
+        set_(self, "read_text", {})
+        set_(self, "row_index", [])
+        set_(self, "kept_tokens", frozenset[str]().union(*(r.tokens for r in self.kept)))
+        # Added in place: ``sum`` would copy the running total once per record.
+        accounts = Counter[str]()
+        for record in self.kept:
+            accounts.update(record.accounts)
+        set_(self, "kept_accounts", accounts)
+        latest: dict[str, int] = {}
+        found: dict[str, list[tuple[int, int]]] = {}
+        for record in self.dropped:
+            for token in record.tokens:
+                latest[token] = max(latest.get(token, -1), record.index)
+            for name, count in record.accounts.items():
+                found.setdefault(name, []).append((record.index, count))
+        totals: dict[str, tuple[list[int], list[int]]] = {}
+        for name, entries in found.items():
+            entries.sort()
+            suffix = [0] * (len(entries) + 1)
+            for position in range(len(entries) - 1, -1, -1):
+                suffix[position] = suffix[position + 1] + entries[position][1]
+            totals[name] = ([index for index, _ in entries], suffix)
+        set_(self, "latest_drop", latest)
+        set_(self, "drop_totals", totals)
+
+    def quoted(self, group: dict[str, Any], values: frozenset[str]) -> set[str]:
+        """Return the values of ``group`` the records it is read against quote."""
+        end = int(group["end_index"])
+        return {
+            value
+            for value in values
+            if value in self.kept_tokens or self.latest_drop.get(value, -1) > end
+        }
+
+    def named(self, group: dict[str, Any], names: Iterable[str]) -> set[str]:
+        """Return which of ``names`` they account for as often as the candidates call them."""
+        end = int(group["end_index"])
+        named: set[str] = set()
+        for name in set(names):
+            behind = 0
+            if name in self.drop_totals:
+                indices, suffix = self.drop_totals[name]
+                behind = suffix[bisect_right(indices, end)]
+            if self.kept_accounts[name] + behind >= self.demand[name]:
+                named.add(name)
+        return named
+
+    def text(self, group: dict[str, Any]) -> str:
+        """Return the text of the records ``group`` is read against, in order."""
+        behind = bisect_right(self.drop_order, int(group["end_index"]))
+        # Only the latest is kept: groups are read in order, so neighbours share it.
+        if (text := self.read_text.get(behind)) is None:
+            read = sorted([*self.kept, *self.dropped[behind:]], key=lambda record: record.index)
+            text = "\n".join(record.text for record in read)
+            self.read_text.clear()
+            self.read_text[behind] = text
+        return text
+
+    def quoted_rows(
+        self, group: dict[str, Any], rows: Iterable[tuple[str, str]]
+    ) -> set[tuple[str, str]]:
+        """Return which Markdown table ``rows`` the records ``group`` is read against carry."""
+        if not self.row_index:
+            latest: dict[tuple[str, str], int] = {}
+            for record in self.dropped:
+                for row in _table_rows(record.text).values():
+                    latest[row] = max(latest.get(row, -1), record.index)
+            kept = frozenset(
+                row for record in self.kept for row in _table_rows(record.text).values()
+            )
+            self.row_index.append((kept, latest))
+        kept, latest = self.row_index[0]
+        end = int(group["end_index"])
+        return {row for row in rows if row in kept or latest.get(row, -1) > end}
+
+
+def _dropped_record_text(message: Message) -> str:
+    """Return the text of a record an over-budget drop took out of the prompt.
+
+    The drop loses the record, not the decision it licensed: what the record covered was
+    removed behind it, and reading its text here keeps that removal on a later pass over
+    stored originals, where the covered groups would otherwise come back larger than the
+    record that was dropped to make room.
+    """
+    properties = message.additional_properties
+    if (
+        not properties.get(EXCLUDED_KEY, False)
+        or properties.get(EXCLUDE_REASON_KEY) != RECORD_DROP_EXCLUDE_REASON
+    ):
+        return ""
+    if _is_written_record(message):
+        return message.text
+    return "\n".join(
+        str(content.result)
+        for content in message.contents
+        if content.type == "function_result" and RECORD_MARKER in str(content.result)
+    )
+
+
+#: The form :func:`_call_identity` gives a call with neither an occurrence nor a durable message id.
+_BARE_CALL_IDENTITY: Final = "call:"
+
+
+def _bound_to_content(identity: str, contents: Sequence[Content]) -> str:
+    """Bind a bare call identity to what the record says; a provider can reuse a call id.
+
+    Empty when the contents have no digest, so a record that cannot be told apart is not named.
+    """
+    if not identity.startswith(_BARE_CALL_IDENTITY):
+        return identity
+    digest = content_digest(contents)
+    return f"{identity}\ncontent:{digest}" if digest else ""
+
+
+def _drop_parts(members: Sequence[Message], recalls: dict[int, str]) -> list[str]:
+    """Name each record ``members`` hold, in order; an empty name for one that cannot be named."""
+    parts: list[str] = []
+    for message in members:
+        if message.additional_properties.get(EXCLUDED_KEY, False):
+            continue
+        if _is_written_record(message):
+            identity = _bound_to_content(_record_identity(message, recalls), message.contents)
+            lineage = message.additional_properties.get(LINEAGE_KEY)
+            if identity and isinstance(lineage, str) and lineage:
+                identity = f"{identity}\nlineage:{lineage}"
+            elif identity.startswith(_TEXT_IDENTITY):
+                # Text alone names another record that repeats it once this one is pruned.
+                durable = durable_message_id(message.message_id)
+                identity = f"{identity}\nid:{message.message_id}" if durable else ""
+            parts.append(identity)
+            continue
+        parts.extend(
+            _bound_to_content(recalls[id(content)], [content])
+            for content in message.contents
+            if id(content) in recalls and RECORD_MARKER in str(content.result)
+        )
+    return parts
+
+
+def records_in(messages: list[Message], groups: Sequence[dict[str, Any]]) -> int:
+    """Return how many records ``groups`` hold: a round of parallel recalls holds several."""
+    recalls = _recall_results(messages)
+    return sum(
+        len(_drop_parts(messages[group["start_index"] : group["end_index"] + 1], recalls))
+        for group in groups
+    )
+
+
+def _drop_identity(members: Sequence[Message], recalls: dict[int, str]) -> str:
+    """Name a record group for an over-budget drop by every record it holds, in order.
+
+    A drop is put back on the whole group, so a group that has gained or lost a record since is
+    another name. Each recall result is named by its identity, and a written record by its
+    identity and lineage. A written record with neither a stand-in link nor lineage is named by
+    its text and its durable message id, since another record can repeat its text once it is
+    pruned, and has no name without that id. A recall record, or a written one standing in for
+    it, with neither an occurrence nor a durable message id is named by its call id and what it
+    says, since a later call can reuse the id. A group holding a record that cannot be named has
+    no name.
+    """
+    parts = _drop_parts(members, recalls)
+    return "\n\n".join(parts) if parts and all(parts) else ""
+
+
+def droppable_records(
+    messages: list[Message], *, replay: bool = False
+) -> list[tuple[str, dict[str, Any]]]:
+    """Return the identity and span of each record an over-budget drop may take, oldest first.
+
+    The records a merge could replace (:func:`consolidatable_record_groups`), so never one
+    another strategy or the host holds, one sharing its span with other content, or one whose
+    call and result would not leave together. The newest record stays as well: it is the anchor
+    the record phase drops covered groups behind. A record is named by what both the copies of
+    a call and the store carry (:func:`_drop_identity`), and one whose name another active
+    record shares is left, because the drop is put back by that name.
+
+    Args:
+        messages: The conversation, already grouped.
+
+    Keyword Args:
+        replay: Judge as :func:`consolidatable_record_groups` does when it puts an accepted
+            edit back.
+    """
+    eligible, recalls, active = _consolidatable_record_groups(messages, replay=replay)
+    allowed = {id(group) for group in eligible}
+    named = [
+        (_drop_identity(messages[group["start_index"] : group["end_index"] + 1], recalls), group)
+        for group in active
+    ]
+    counts = Counter(identity for identity, _ in named)
+    return [
+        (identity, group)
+        for identity, group in named[:-1]
+        if identity and counts[identity] == 1 and id(group) in allowed
+    ]
+
+
+def drop_records(
+    messages: list[Message],
+    identities: Collection[str],
+    *,
+    within: tuple[int, int] | None = None,
+) -> list[Message]:
+    """Exclude each record named in ``identities``, and return the messages excluded.
+
+    Puts back a drop decided on another list, judged as :func:`droppable_records` judged it: a
+    record that has since come to be held, to share its span, to be the newest, or to share its
+    name with another active record is left in place.
+
+    Args:
+        messages: The conversation, mutated in place. Already grouped.
+        identities: The names :func:`droppable_records` gave the dropped records.
+
+    Keyword Args:
+        within: The first and last index a drop may reach, as the drop's decision bounded it.
+    """
+    if not identities:
+        return []
+    first, last = within if within is not None else (0, len(messages) - 1)
+    return drop_record_groups(
+        messages,
+        [
+            group
+            for identity, group in droppable_records(messages, replay=True)
+            if identity in identities
+            and int(group["start_index"]) >= first
+            and int(group["end_index"]) <= last
+        ],
+    )
+
+
+def _drop_record(members: list[Message]) -> list[Message]:
+    for message in members:
+        # Released first, as a consolidated record is: "preserved" means "included".
+        set_preserved(message, preserved=False)
+        set_excluded(message, excluded=True, reason=RECORD_DROP_EXCLUDE_REASON)
+    return members
+
+
+def drop_record_groups(messages: list[Message], groups: list[dict[str, Any]]) -> list[Message]:
+    """Exclude the records ``groups`` span, from :func:`droppable_records`."""
+    return [
+        message
+        for group in groups
+        for message in _drop_record(messages[group["start_index"] : group["end_index"] + 1])
+    ]
 
 
 def _exclude_record(messages: list[Message], group: dict[str, Any]) -> None:
@@ -3379,9 +3679,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 return []
             recall_results = _recall_results(messages)
             candidates = self._record_candidates(messages, anchor, recall_results)
-            _, quoted, named, cited = self._record_coverage(
-                messages, anchor, candidates, recall_results
-            )
+            coverage, cited = self._record_coverage(messages, anchor, candidates, recall_results)
             verdicts = [
                 RecordVerdict(
                     group,
@@ -3389,15 +3687,16 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                         quoted,
                         names=names,
                         values=values,
-                        named=named,
+                        named=coverage.named(group, names),
                         cited=int(group["start_index"]) in cited,
                     ),
                     len(values),
-                    len(values & quoted),
+                    len(quoted),
                     self._values_needed(values),
                 )
                 for group, names, values in candidates
                 if (int(group["start_index"]), int(group["end_index"])) in wanted
+                for quoted in (coverage.quoted(group, values),)
             ]
             judged = {
                 (int(verdict.group["start_index"]), int(verdict.group["end_index"]))
@@ -3624,7 +3923,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         record_index = find_record_index(messages)
         if record_index is not None:
             preceding = [item for item in candidates if item[0]["end_index"] < record_index]
-            _, quoted, named, cited = self._record_coverage(
+            coverage, cited = self._record_coverage(
                 messages, record_index, preceding, recall_results
             )
             candidates = [
@@ -3632,10 +3931,10 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 for group, names, values in candidates
                 if group["end_index"] >= record_index
                 or not self._is_covered(
-                    quoted,
+                    coverage.quoted(group, values),
                     names=names,
                     values=values,
-                    named=named,
+                    named=coverage.named(group, names),
                     cited=int(group["start_index"]) in cited,
                 )
             ]
@@ -3732,34 +4031,47 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         anchor: int,
         candidates: list[_RecordCandidate],
         recall_results: dict[int, str],
-    ) -> tuple[str, set[str], set[str], set[int]]:
+    ) -> tuple[_RecordCoverage, set[int]]:
         """Read standing records against only the candidates that precede their anchor.
 
         Returns:
-            The records' text, its tokens, the tools it accounts for as often as the candidates call
-            them, and the start of each candidate a record carries as marked call by call
-            (:data:`RECORD_CITES_KEY`). Only a record whose text is read is asked for its marks, so
-            one a pass has excluded marks nothing. A key two tool groups of the list share marks
-            neither, whether or not both are candidates, and a mark is for a group in front of the
-            record that carries it.
+            What the records quote and account for, read per candidate group
+            (:class:`_RecordCoverage`), and the start of each candidate a record carries as
+            marked call by call (:data:`RECORD_CITES_KEY`). Only a record whose text is read is
+            asked for its marks, so one a pass has excluded marks nothing. A key two tool groups
+            of the list share marks neither, whether or not both are candidates, and a mark is
+            for a group in front of the record that carries it.
         """
-        standing = [
-            (index, message, text)
-            for index, message in enumerate(messages[: anchor + 1])
-            if (text := _record_text(message, recall_results))
-        ]
-        record = "\n".join(text for _, _, text in standing)
-        quoted = set(_tokens(record, fold_case=False))
         demand = Counter(name for _, names, _ in candidates for name in names)
         tools = ToolAccounts(demand)
-        accounts = Counter(
-            name for body in _record_parts(record) for name in tools.names_with_content(body)
-        )
-        named = {name for name, needed in demand.items() if accounts[name] >= needed}
+        kept: list[_RecordStanding] = []
+        dropped: list[_RecordStanding] = []
+        standing: list[tuple[int, Message]] = []
+        for index, message in enumerate(messages[: anchor + 1]):
+            text = _record_text(message, recall_results)
+            into = kept
+            if not text:
+                text, into = _dropped_record_text(message), dropped
+            if not text:
+                continue
+            standing.append((index, message))
+            into.append(
+                _RecordStanding(
+                    index,
+                    text,
+                    frozenset(_tokens(text, fold_case=False)),
+                    Counter(
+                        name
+                        for body in _record_parts(text)
+                        for name in tools.names_with_content(body)
+                    ),
+                )
+            )
+        coverage = _RecordCoverage(kept, dropped, demand)
         # Each key under the newest record that carries it: a mark is for a group in front
         # of its record, so a later call that reuses the key is not the one it was made for.
         cites: dict[str, int] = {}
-        for index, message, _ in standing:
+        for index, message in standing:
             for key in message.additional_properties.get(RECORD_CITES_KEY, ()):
                 cites[str(key)] = index
         cited: set[int] = set()
@@ -3771,7 +4083,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 for key, group in keyed
                 if key in markable and int(group["end_index"]) < cites.get(key, -1)
             }
-        return record, quoted, named, cited
+        return coverage, cited
 
     def _drop_before(self, messages: list[Message], anchor: int) -> bool:
         """Exclude the tool groups the record demonstrably covers, and only those.
@@ -3865,9 +4177,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         """
         recall_results = _recall_results(messages)
         candidates = self._record_candidates(messages, anchor, recall_results)
-        record, quoted, named, cited = self._record_coverage(
-            messages, anchor, candidates, recall_results
-        )
+        coverage, cited = self._record_coverage(messages, anchor, candidates, recall_results)
         source_rows = Counter(
             row
             for message in messages
@@ -3877,7 +4187,6 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             and RECORD_MARKER not in content.result
             for row in _table_rows(content.result).values()
         )
-        quoted_rows = {row for row in _table_rows(record).values() if source_rows[row] == 1}
         self._observe_values(messages, anchor, candidates, recall_results)
         measurement = active_measurement(self)
 
@@ -3896,10 +4205,10 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         for group, names, values in candidates:
             members = messages[group["start_index"] : group["end_index"] + 1]
             if not self._is_covered(
-                quoted,
+                coverage.quoted(group, values),
                 names=names,
                 values=values,
-                named=named,
+                named=coverage.named(group, names),
                 cited=int(group["start_index"]) in cited,
             ):
                 group_id = keys.get(group["start_index"], str(group["group_id"]))
@@ -3913,6 +4222,15 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                         self.tokenizer.count_tokens(_group_result_text(messages, group))
                         > self.record_target_tokens
                     ):
+                        own_rows = {
+                            row
+                            for message in members
+                            for content in message.contents
+                            if content.type == "function_result" and isinstance(content.result, str)
+                            for row in _table_rows(content.result).values()
+                            if source_rows[row] == 1
+                        }
+                        quoted_rows = coverage.quoted_rows(group, own_rows)
                         if self._release_recorded_rows(members, quoted_rows):
                             changed = True
                             if self._track_host_targets:
@@ -3931,7 +4249,9 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 and not values
                 and any(not member.additional_properties.get(EXCLUDED_KEY) for member in members)
             ):
-                measurement.observe(members, record, marked=int(group["start_index"]) in cited)
+                measurement.observe(
+                    members, coverage.text(group), marked=int(group["start_index"]) in cited
+                )
             for message in members:
                 # A hold of ours, if any -- anything else's was skipped above. Released before
                 # the exclusion, so a covered group leaves no protection behind it for another

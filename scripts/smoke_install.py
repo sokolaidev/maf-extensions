@@ -42,6 +42,7 @@ _PACKAGES = {
     "maf-sandbox-terraform": "maf_sandbox_terraform",
     "maf-sandbox-shell": "maf_sandbox_shell",
     "maf-sandbox-azure-pricing": "maf_sandbox_azure_pricing",
+    "maf-sandbox-diagram": "maf_sandbox_diagram",
     "maf-sandbox-mcp": "maf_sandbox_mcp",
     "maf-sandbox-mxc": "maf_sandbox_mxc",
     "maf-sandbox-tui": "maf_sandbox_tui",
@@ -1035,7 +1036,70 @@ def _smoke_maf_sandbox_azure_pricing() -> str:
     return "pricing tool executes fixed argv, projects a bounded report and disposes its sandbox"
 
 
+def _smoke_maf_sandbox_diagram() -> str:
+    import tempfile
+    from importlib.resources import files
+
+    from maf_sandbox import (
+        Capability,
+        Isolation,
+        IsolationScope,
+        OsFamily,
+        SandboxRouter,
+        make_file_system_sink,
+    )
+    from maf_sandbox.maf import COMPLETED_TEXT, list_no_files, make_caller_context
+    from maf_sandbox.testing import (
+        FAKE_BACKEND_DECLARATIONS,
+        InProcessSandbox,
+        InProcessSandboxBackend,
+    )
+    from maf_sandbox_diagram import make_azure_diagram_tools
+
+    root = files("maf_sandbox_diagram")
+    for name in ("_runner.py", "_graph.py"):
+        compile(root.joinpath(name).read_text(encoding="utf-8"), name, "exec")
+    assert "MIT" in root.joinpath("UPSTREAM-LICENSE").read_text(encoding="utf-8")
+    graph = json.loads(root.joinpath("examples", "web.json").read_text(encoding="utf-8"))
+
+    class Producing(InProcessSandbox):
+        async def exec(self, command, *, working_directory, timeout):
+            result = await super().exec(
+                command, working_directory=working_directory, timeout=timeout
+            )
+            if command[3] == "render":
+                await self.write_file(
+                    "azure-diagram.png", b"protocol smoke", working_directory=working_directory
+                )
+            return result
+
+    sandbox = Producing()
+    backend = InProcessSandboxBackend(
+        sandbox,
+        declarations=dataclasses.replace(
+            FAKE_BACKEND_DECLARATIONS,
+            capabilities=FAKE_BACKEND_DECLARATIONS.capabilities | {Capability.FILES_OUT},
+            os_families=frozenset({OsFamily.POSIX}),
+            isolation_scopes=frozenset(IsolationScope),
+        ),
+    )
+    with tempfile.TemporaryDirectory() as directory:
+        [tool] = make_azure_diagram_tools(
+            SandboxRouter([backend], min_isolation=Isolation.NONE),
+            "smoke",
+            make_caller_context(list_no_files, lambda: "s", lambda: "t"),
+            make_file_system_sink(pathlib.Path(directory)),
+        )
+        assert tool.name == "create_azure_diagram"
+        result = asyncio.run(tool.invoke(arguments={"graph": graph}))
+        assert [item.text for item in result[:2]] == [COMPLETED_TEXT, "Result: created"]
+        assert (pathlib.Path(directory) / "azure-diagram.png").read_bytes() == b"protocol smoke"
+    assert len(sandbox.commands) == 2 and len(backend.disposed) == 1
+    return "packaged graph, runner and notices; two-phase protocol execution, delivery and disposal (no native rendering)"
+
+
 _SMOKES = {
+    "maf-sandbox-diagram": _smoke_maf_sandbox_diagram,
     "maf-sandbox-azure-pricing": _smoke_maf_sandbox_azure_pricing,
     "maf-sandbox": _smoke_maf_sandbox,
     "maf-sandbox-acas": _smoke_maf_sandbox_acas,

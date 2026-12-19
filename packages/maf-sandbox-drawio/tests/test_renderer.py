@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import shutil
+import struct
 import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+import zlib
 from math import cos, radians, sin
 from pathlib import Path
 
@@ -498,6 +500,113 @@ def test_layout_timeout_and_output_flood_are_bounded(monkeypatch: pytest.MonkeyP
         process_for(f"import sys; sys.{stream}.buffer.write(b'x' * 4000000)")
         with pytest.raises(renderer.ConversionError, match="output limit"):
             renderer._dot("", time.monotonic() + 5)
+
+
+def _probe_png(data: bytes = zlib.compress(b"\0\xff\xff\xff\xff")) -> bytes:
+    def chunk(name: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload))
+            + name
+            + payload
+            + struct.pack(">I", zlib.crc32(name + payload))
+        )
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
+        + chunk(b"IDAT", data)
+        + chunk(b"IEND", b"")
+    )
+
+
+@pytest.mark.parametrize(
+    "png",
+    [
+        b"\x89PNG\r\n\x1a\ncontentIEND\xaeB`\x82",
+        _probe_png().replace(b"IDAT", b"IdAT"),
+        _probe_png(b"invalid"),
+        _probe_png(zlib.compress(b"\0" * 5)[:-1]),
+        _probe_png(zlib.compress(b"\0" * 5) + b"extra"),
+        _probe_png(zlib.compress(b"\0" * 4)),
+        _probe_png(zlib.compress(b"\0" * 1000000)),
+        _probe_png(zlib.compress(b"\5" * 5)),
+    ],
+)
+def test_undecodable_png_stops_before_layout(monkeypatch, png):
+    commands = []
+
+    def capture(descriptor, deadline, command):
+        commands.append(command[-1])
+        return (b"", b"graphviz") if command[-1] == "-V" else (png, b"")
+
+    monkeypatch.setattr(renderer, "_capture_graphviz", capture)
+    with pytest.raises(renderer.ConversionError, match="PNG libraries/plugins"):
+        renderer._dot("digraph {}", time.monotonic() + 5)
+    assert commands == ["-V", "-Tpng"]
+
+
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        ("-V", "Provision native Graphviz"),
+        ("-Tpng", "Provision Graphviz PNG libraries/plugins"),
+        ("-Tplain", "Graphviz could not lay out this graph"),
+    ],
+)
+def test_nonzero_graphviz_exit_identifies_the_failed_phase(monkeypatch, failure, message):
+    popen = subprocess.Popen
+    commands = []
+
+    def launch(command, **kwargs):
+        flag = command[-1]
+        commands.append(flag)
+        code = {
+            "-V": "print('dot - graphviz version test')",
+            "-Tpng": f"import sys; sys.stdout.buffer.write({_probe_png()!r})",
+        }
+        return popen([sys.executable, "-c", "exit(1)" if flag == failure else code[flag]], **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    with pytest.raises(renderer.ConversionError, match=message):
+        renderer._dot("digraph {}", time.monotonic() + 5)
+    assert commands[-1] == failure
+
+
+@pytest.mark.parametrize("error", [PermissionError, FileNotFoundError, OSError])
+def test_graphviz_launch_failure_names_the_missing_prerequisite(monkeypatch, error):
+    def unavailable(*args, **kwargs):
+        raise error("dot")
+
+    monkeypatch.setattr(subprocess, "Popen", unavailable)
+    with pytest.raises(renderer.ConversionError, match="Provision native Graphviz"):
+        renderer._probe_graphviz(time.monotonic() + 5)
+
+
+def test_graphviz_preflight_checks_native_png_before_layout(monkeypatch):
+    commands = []
+
+    def capture(descriptor, deadline, command):
+        commands.append(command)
+        if command[-1] == "-V":
+            return b"", b"dot - graphviz version test"
+        return _probe_png(), b""
+
+    monkeypatch.setattr(renderer, "_capture_graphviz", capture)
+    renderer._probe_graphviz(time.monotonic() + 5)
+    assert commands == [["dot", "-V"], ["dot", "-Tpng"]]
+    monkeypatch.setattr(renderer, "_capture_graphviz", lambda *args: (b"", b"graphviz"))
+    with pytest.raises(renderer.ConversionError, match="PNG libraries/plugins"):
+        renderer._probe_graphviz(time.monotonic() + 5)
+    monkeypatch.setattr(
+        renderer,
+        "_capture_graphviz",
+        lambda *args: (
+            _probe_png(),
+            b"graphviz: required plugin unavailable",
+        ),
+    )
+    with pytest.raises(renderer.ConversionError, match="PNG libraries/plugins"):
+        renderer._probe_graphviz(time.monotonic() + 5)
 
 
 def test_cli_never_writes_a_partial_file(tmp_path: Path):
