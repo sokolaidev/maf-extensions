@@ -140,15 +140,15 @@ def notice_plan(
 ) -> tuple[list[NoticeEdit], list[NoticeEdit]]:
     """Locate accepted edits anywhere and new ones only in the record band.
 
-    With ``anywhere``, for a prompt nothing else has brought within its budget, new ones are
-    planned in every group but the rounds the model has not answered.
+    New ones never land on a round the model has not answered. With ``anywhere``, for a prompt
+    nothing else has brought within its budget, they are planned in every other group.
     """
     groups = group_messages(messages)
     eligible = (
-        {int(group["start_index"]) for group in groups} - _unanswered_starts(messages, groups)
+        {int(group["start_index"]) for group in groups}
         if anywhere
-        else {group["start_index"] for group in band}
-    )
+        else {int(group["start_index"]) for group in band}
+    ) - _unanswered_starts(messages, groups)
     removable = removable_spans(messages, groups)
     plans: list[NoticeEdit] = []
     for group in groups:

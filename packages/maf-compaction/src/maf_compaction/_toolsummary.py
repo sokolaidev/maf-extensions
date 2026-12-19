@@ -1879,20 +1879,39 @@ def _dropped_record_text(message: Message) -> str:
     )
 
 
-def droppable_records(messages: list[Message]) -> list[tuple[str, dict[str, Any]]]:
+def _drop_identity(message: Message, recalls: dict[int, str]) -> str:
+    """Name a record for an over-budget drop: its identity, and a written record's lineage too.
+
+    A written record with no stand-in link is otherwise named by its text alone, which a later
+    record derived from other sources can repeat.
+    """
+    identity = _record_identity(message, recalls)
+    lineage = message.additional_properties.get(LINEAGE_KEY)
+    if identity and _is_written_record(message) and isinstance(lineage, str) and lineage:
+        return f"{identity}\nlineage:{lineage}"
+    return identity
+
+
+def droppable_records(
+    messages: list[Message], *, replay: bool = False
+) -> list[tuple[str, dict[str, Any]]]:
     """Return the identity and span of each record an over-budget drop may take, oldest first.
 
     The records a merge could replace (:func:`consolidatable_record_groups`), so never one
     another strategy or the host holds, one sharing its span with other content, or one whose
     call and result would not leave together. The newest record stays as well: it is the anchor
     the record phase drops covered groups behind. A record is named by what both the copies of
-    a call and the store carry (:func:`_record_identity`), and one whose name another active
+    a call and the store carry (:func:`_drop_identity`), and one whose name another active
     record shares is left, because the drop is put back by that name.
 
     Args:
         messages: The conversation, already grouped.
+
+    Keyword Args:
+        replay: Judge as :func:`consolidatable_record_groups` does when it puts an accepted
+            edit back.
     """
-    eligible, recalls, active = _consolidatable_record_groups(messages)
+    eligible, recalls, active = _consolidatable_record_groups(messages, replay=replay)
     allowed = {id(group) for group in eligible}
     named = [
         (
@@ -1900,7 +1919,7 @@ def droppable_records(messages: list[Message]) -> list[tuple[str, dict[str, Any]
                 (
                     identity
                     for message in messages[group["start_index"] : group["end_index"] + 1]
-                    if (identity := _record_identity(message, recalls))
+                    if (identity := _drop_identity(message, recalls))
                 ),
                 "",
             ),
@@ -1917,10 +1936,11 @@ def droppable_records(messages: list[Message]) -> list[tuple[str, dict[str, Any]
 
 
 def drop_records(messages: list[Message], identities: Collection[str]) -> list[Message]:
-    """Exclude each active record named in ``identities``, and return the messages excluded.
+    """Exclude each record named in ``identities``, and return the messages excluded.
 
-    Puts back a drop decided on another list. A record another strategy or the host has come
-    to hold since is left in place.
+    Puts back a drop decided on another list, judged as :func:`droppable_records` judged it: a
+    record that has since come to be held, to share its span, to be the newest, or to share its
+    name with another active record is left in place.
 
     Args:
         messages: The conversation, mutated in place. Already grouped.
@@ -1928,16 +1948,14 @@ def drop_records(messages: list[Message], identities: Collection[str]) -> list[M
     """
     if not identities:
         return []
-    recalls = _recall_results(messages)
-    dropped: list[Message] = []
-    for group in _active_record_groups(messages, group_messages(messages), recalls):
-        members = messages[group["start_index"] : group["end_index"] + 1]
-        if any(_record_has_external_hold(message) for message in members) or not any(
-            _record_identity(message, recalls) in identities for message in members
-        ):
-            continue
-        dropped.extend(_drop_record(members))
-    return dropped
+    return drop_record_groups(
+        messages,
+        [
+            group
+            for identity, group in droppable_records(messages, replay=True)
+            if identity in identities
+        ],
+    )
 
 
 def _drop_record(members: list[Message]) -> list[Message]:

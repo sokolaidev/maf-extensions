@@ -15,7 +15,11 @@ from typing import Any, Literal
 
 import pytest
 from agent_framework import Message
-from agent_framework._compaction import EXCLUDE_REASON_KEY, EXCLUDED_KEY
+from agent_framework._compaction import (
+    EXCLUDE_REASON_KEY,
+    EXCLUDED_KEY,
+    annotate_message_groups,
+)
 from test_pending_record_relief import _middleware
 from test_record_budget import (
     TOKENIZER,
@@ -42,12 +46,16 @@ from maf_compaction._composed import (
     RECORDS_DROPPED_EVENT,
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
 )
+from maf_compaction._record_replay import LINEAGE_KEY
 from maf_compaction._session import SNAPSHOT_VERSION
 from maf_compaction._toolsummary import (
     RECORD_DROP_EXCLUDE_REASON,
     REFETCHABLE_HOLD,
     ToolResultAnchoredSummarizationCompactionStrategy,
     active_record_groups,
+    build_record_message,
+    drop_records,
+    droppable_records,
 )
 from maf_compaction._usersummary import (
     SUMMARY_MODE_BOUNDARY,
@@ -214,6 +222,18 @@ async def test_the_newest_unanswered_round_is_never_rewritten(policy: _Policy) -
     with pytest.raises(CompactionBudgetExceeded):
         await _refetching(100, policy)(answered)
     assert _UNANSWERED in _noticed(answered)
+
+
+@pytest.mark.parametrize("policy", _POLICIES)
+async def test_with_no_tail_the_band_still_leaves_the_unanswered_round(policy: _Policy) -> None:
+    messages = _searches()
+    budget = int(_size(copy.deepcopy(messages)) * 0.9)
+    strategy = _strategy(budget, policy, tail=0, refetchable_tools={"search": NOTICE})
+
+    assert await _fits(strategy, messages)
+
+    assert _noticed(messages) == ["s0", "s1", "s2", "s3"]
+    assert _UNANSWERED not in _noticed(messages)
 
 
 @pytest.mark.parametrize("policy", _POLICIES)
@@ -434,3 +454,45 @@ def test_the_option_is_validated_and_binds_views_only_when_on() -> None:
     assert plain.session_state() == off.session_state() == on.session_state()
     with pytest.raises(ValueError, match="drop_records_over_budget"):
         _strategy(1_000, drop_records_over_budget=1)
+
+
+def _written(text: str, lineage: str) -> Message:
+    record = build_record_message(text)
+    record.additional_properties[LINEAGE_KEY] = lineage
+    return record
+
+
+def test_a_drop_names_a_written_record_by_its_lineage_not_its_text_alone() -> None:
+    text = "code=CODE-0007 " + _body(7)
+    messages = [
+        *_opening(),
+        _written(text, "merge-a"),
+        *_record_pair(1),
+        _written(text, "merge-b"),
+        Message(role="user", contents=["Now compare them."], message_id="last"),
+    ]
+    annotate_message_groups(messages)
+    names = [identity for identity, _ in droppable_records(messages)]
+    (older,) = [identity for identity in names if "merge-a" in identity]
+
+    dropped = drop_records(messages, {older})
+
+    assert dropped == [messages[2]]
+    assert not messages[-2].additional_properties.get(EXCLUDED_KEY), "the newer, same text, stays"
+
+
+def test_a_drop_put_back_leaves_a_record_whose_call_and_result_no_longer_leave_together() -> None:
+    decided = _history(3)
+    annotate_message_groups(decided)
+    names = {
+        identity for identity, group in droppable_records(decided) if group["start_index"] == 2
+    }
+    assert names, "the premise: the oldest record was droppable"
+
+    # The stored list has something else between that record's call and its result.
+    stored = _history(3)
+    stored.insert(3, Message(role="user", contents=["Also this."], message_id="aside"))
+    annotate_message_groups(stored)
+
+    assert drop_records(stored, names) == []
+    assert not any(m.additional_properties.get(EXCLUDED_KEY) for m in stored)

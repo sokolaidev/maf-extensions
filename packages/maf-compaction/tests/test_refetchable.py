@@ -254,6 +254,8 @@ def test_identical_positional_group_cannot_inherit_an_older_notice(ids):
     group = _exchange("reused", "search", {"query": 1}, "long result " * 120)
     for m, message_id in zip(group, ids, strict=True):
         m.message_id = message_id
+    # Answered, so the round is not one the band leaves for the model to read first.
+    group.append(Message(role="assistant", contents=["Found it."], message_id="answer"))
     _size(group)
     old_key = json_digest(
         [[None, None], [content_digest(m.contents) for m in group], {"reused": NOTICE}]
