@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.12, <3.15"
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'win32'",
@@ -16,6 +16,7 @@ members = [
     "maf-sandbox",
     "maf-sandbox-acas",
     "maf-sandbox-antivirus",
+    "maf-sandbox-azure-diagrams",
     "maf-sandbox-azure-pricing",
     "maf-sandbox-bicep",
     "maf-sandbox-bubblewrap",
@@ -1681,6 +1682,7 @@ dependencies = [
     { name = "maf-sandbox" },
     { name = "maf-sandbox-acas" },
     { name = "maf-sandbox-antivirus" },
+    { name = "maf-sandbox-azure-diagrams" },
     { name = "maf-sandbox-azure-pricing" },
     { name = "maf-sandbox-bicep" },
     { name = "maf-sandbox-bubblewrap" },
@@ -1749,6 +1751,7 @@ requires-dist = [
     { name = "maf-sandbox", editable = "packages/maf-sandbox" },
     { name = "maf-sandbox-acas", editable = "packages/maf-sandbox-acas" },
     { name = "maf-sandbox-antivirus", editable = "packages/maf-sandbox-antivirus" },
+    { name = "maf-sandbox-azure-diagrams", editable = "packages/maf-sandbox-azure-diagrams" },
     { name = "maf-sandbox-azure-pricing", editable = "packages/maf-sandbox-azure-pricing" },
     { name = "maf-sandbox-bicep", editable = "packages/maf-sandbox-bicep" },
     { name = "maf-sandbox-bubblewrap", editable = "packages/maf-sandbox-bubblewrap" },
@@ -1853,6 +1856,23 @@ dependencies = [
 requires-dist = [
     { name = "agent-framework-core", specifier = ">=1.27.0,<1.28" },
     { name = "maf-sandbox", editable = "packages/maf-sandbox" },
+]
+
+[[package]]
+name = "maf-sandbox-azure-diagrams"
+version = "0.0.0"
+source = { editable = "packages/maf-sandbox-azure-diagrams" }
+dependencies = [
+    { name = "agent-framework-core" },
+    { name = "maf-sandbox" },
+    { name = "pydantic" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "agent-framework-core", specifier = ">=1.27.0,<1.28" },
+    { name = "maf-sandbox", editable = "packages/maf-sandbox" },
+    { name = "pydantic", specifier = ">=2.12,<3" },
 ]
 
 [[package]]

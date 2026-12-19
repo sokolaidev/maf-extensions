@@ -500,6 +500,33 @@ def test_layout_timeout_and_output_flood_are_bounded(monkeypatch: pytest.MonkeyP
             renderer._dot("", time.monotonic() + 5)
 
 
+def test_graphviz_preflight_checks_native_png_before_layout(monkeypatch):
+    commands = []
+
+    def capture(descriptor, deadline, command):
+        commands.append(command)
+        if command[-1] == "-V":
+            return b"", b"dot - graphviz version test"
+        return b"\x89PNG\r\n\x1a\ncontentIEND\xaeB`\x82", b""
+
+    monkeypatch.setattr(renderer, "_capture_graphviz", capture)
+    renderer._probe_graphviz(time.monotonic() + 5)
+    assert commands == [["dot", "-V"], ["dot", "-Tpng"]]
+    monkeypatch.setattr(renderer, "_capture_graphviz", lambda *args: (b"", b"graphviz"))
+    with pytest.raises(renderer.ConversionError, match="PNG libraries/plugins"):
+        renderer._probe_graphviz(time.monotonic() + 5)
+    monkeypatch.setattr(
+        renderer,
+        "_capture_graphviz",
+        lambda *args: (
+            b"\x89PNG\r\n\x1a\ncontentIEND\xaeB`\x82",
+            b"graphviz: required plugin unavailable",
+        ),
+    )
+    with pytest.raises(renderer.ConversionError, match="PNG libraries/plugins"):
+        renderer._probe_graphviz(time.monotonic() + 5)
+
+
 def test_cli_never_writes_a_partial_file(tmp_path: Path):
     document = ET.Element("mxfile")
     ET.SubElement(document, "diagram", id="good").append(model(positioned=True))

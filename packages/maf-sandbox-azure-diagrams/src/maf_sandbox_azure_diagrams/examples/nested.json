@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "title": "Event processing — résumé",
+  "groups": [
+    {"id": "platform", "label": "Platform"},
+    {"id": "workers", "label": "Worker services", "parent": "platform"},
+    {"id": "data", "label": "Data services", "parent": "platform"}
+  ],
+  "nodes": [
+    {"id": "events", "service": "event-grid", "label": "Business events"},
+    {"id": "worker", "service": "functions", "label": "Validate\nand process", "group": "workers"},
+    {"id": "audit", "service": "functions", "label": "Audit events", "group": "workers"},
+    {"id": "queue", "service": "service-bus", "label": "Delivery queue", "group": "data"},
+    {"id": "store", "service": "blob-storage", "label": "Audit archive", "group": "data"},
+    {"id": "vault", "service": "key-vault", "label": "Secrets", "group": "platform"}
+  ],
+  "edges": [
+    {"source": "events", "target": "worker", "label": "Validate"},
+    {"source": "events", "target": "audit", "label": "Audit"},
+    {"source": "worker", "target": "queue", "label": "Publish"},
+    {"source": "queue", "target": "worker", "label": "Retry", "style": "dashed"},
+    {"source": "audit", "target": "store", "label": "Archive"},
+    {"source": "vault", "target": "worker", "label": "Secrets", "style": "dotted"}
+  ]
+}

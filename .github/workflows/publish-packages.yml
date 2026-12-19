@@ -34,6 +34,7 @@ on:
       - "maf-sandbox-terraform-v*"
       - "maf-sandbox-shell-v*"
       - "maf-sandbox-azure-pricing-v*"
+      - "maf-sandbox-azure-diagrams-v*"
       - "maf-sandbox-mcp-v*"
       - "maf-sandbox-mxc-v*"
       - "maf-sandbox-tui-v*"
@@ -53,6 +54,7 @@ on:
           - maf-sandbox
           - maf-sandbox-acas
           - maf-sandbox-antivirus
+          - maf-sandbox-azure-diagrams
           - maf-sandbox-azure-pricing
           - maf-sandbox-bicep
           - maf-sandbox-bubblewrap

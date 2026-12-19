@@ -119,6 +119,17 @@
         }
       ]
     },
+    "packages/maf-sandbox-azure-diagrams": {
+      "package-name": "maf-sandbox-azure-diagrams",
+      "exclude-paths": ["packages/maf-sandbox-azure-diagrams/tests"],
+      "extra-files": [
+        {
+          "type": "toml",
+          "path": "/uv.lock",
+          "jsonpath": "$.package[?(@.name.value=='maf-sandbox-azure-diagrams')].version"
+        }
+      ]
+    },
     "packages/maf-sandbox-drawio": {
       "package-name": "maf-sandbox-drawio",
       "exclude-paths": ["packages/maf-sandbox-drawio/tests"],

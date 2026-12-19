@@ -16,6 +16,7 @@ dependencies = [
     "maf-sandbox",
     "maf-sandbox-acas",
     "maf-sandbox-antivirus",
+    "maf-sandbox-azure-diagrams",
     "maf-sandbox-azure-pricing",
     "maf-sandbox-bicep",
     "maf-sandbox-bubblewrap",
@@ -47,6 +48,7 @@ maf-compaction = { workspace = true }
 maf-sandbox = { workspace = true }
 maf-sandbox-acas = { workspace = true }
 maf-sandbox-antivirus = { workspace = true }
+maf-sandbox-azure-diagrams = { workspace = true }
 maf-sandbox-azure-pricing = { workspace = true }
 maf-sandbox-bicep = { workspace = true }
 maf-sandbox-bubblewrap = { workspace = true }
@@ -217,6 +219,7 @@ executionEnvironments = [
   { root = "packages/maf-sandbox-docker/tests", reportArgumentType = "warning", reportOptionalMemberAccess = "warning", reportIncompatibleMethodOverride = "warning", reportOperatorIssue = "warning" },
   { root = "packages/maf-sandbox-docker-sbx/tests", reportArgumentType = "warning", reportOptionalMemberAccess = "warning", reportIncompatibleMethodOverride = "warning", reportOperatorIssue = "warning" },
   { root = "packages/maf-sandbox-hyperlight/tests", reportArgumentType = "warning", reportOptionalMemberAccess = "warning", reportIncompatibleMethodOverride = "warning", reportOperatorIssue = "warning" },
+  { root = "packages/maf-sandbox-azure-diagrams/tests", reportArgumentType = "warning", reportOptionalMemberAccess = "warning", reportIncompatibleMethodOverride = "warning", reportOperatorIssue = "warning" },
   { root = "packages/maf-sandbox-drawio/tests", reportArgumentType = "warning", reportOptionalMemberAccess = "warning", reportIncompatibleMethodOverride = "warning", reportOperatorIssue = "warning" },
   { root = "packages/maf-sandbox-otel/tests", reportArgumentType = "warning", reportOptionalMemberAccess = "warning", reportIncompatibleMethodOverride = "warning", reportOperatorIssue = "warning" },
   { root = "packages/maf-sandbox-mxc/tests", reportArgumentType = "warning", reportOptionalMemberAccess = "warning", reportIncompatibleMethodOverride = "warning", reportOperatorIssue = "warning" },
@@ -247,6 +250,7 @@ testpaths = [
     "packages/maf-sandbox-bicep/tests",
     "packages/maf-sandbox-terraform/tests",
     "packages/maf-sandbox-shell/tests",
+    "packages/maf-sandbox-azure-diagrams/tests",
     "packages/maf-sandbox-azure-pricing/tests",
     "packages/maf-sandbox-codeact/tests",
     "packages/maf-sandbox-deepagents/tests",
@@ -287,7 +291,7 @@ env.PYTHONPATH = "scripts"
 
 [tool.poe.tasks.md-blocks]
 help = "Lint the python blocks in the markdown against the installed packages (report-only in CI)"
-cmd = "python scripts/check_md_code_blocks.py README.md 'packages/*/README.md' 'samples/**/*.md' RELEASING.md 'docs/*.md' 'docs/security/*.md' 'docs/sandbox/*.md' 'docs/sandbox/backends/*.md' 'docs/sandbox/kinds/*.md' 'docs/compaction/*.md' 'docs/compaction/research/*.md'"
+cmd = "python scripts/check_md_code_blocks.py README.md 'packages/*/README.md' 'samples/**/*.md' RELEASING.md 'docs/*.md' 'docs/security/*.md' 'docs/sandbox/*.md' 'docs/sandbox/backends/*.md' 'docs/sandbox/kinds/*.md' 'docs/sandbox/assets/**/*.md' 'docs/compaction/*.md' 'docs/compaction/research/*.md'"
 
 [tool.poe.tasks.legacy-mcp-types]
 help = "Check the historical MCP sample against its published dependency pins"
