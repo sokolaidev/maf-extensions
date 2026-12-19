@@ -102,6 +102,9 @@ def projection_observation(projected: Any) -> dict[str, str]:
         ),
         ("http_404", ("404",)),
         ("connection", ("econnrefused", "connection refused", "not connected", "fetch failed")),
+        ("refused", ("econnrefused", "connection refused")),
+        ("not_connected", ("not connected",)),
+        ("fetch_failed", ("fetch failed",)),
         ("catalog", ("unknown tool", "tool not found", "not in the catalog")),
     ):
         observed["error_" + name] = "present" if any(p in message for p in fragments) else "absent"
