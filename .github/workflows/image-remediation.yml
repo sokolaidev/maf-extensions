@@ -387,6 +387,10 @@ jobs:
         run: python3 scripts/report_remediation_attention.py --kind go
 
   report-failure:
+    concurrency:
+      group: image-remediation-failure-tracker
+      queue: max
+      cancel-in-progress: false
     needs: [acquire, providers, prepare, scan, checks, publish]
     if: always() && (needs.acquire.result == 'failure' || needs.providers.result == 'failure' || needs.prepare.result == 'failure' || needs.scan.result == 'failure' || needs.checks.result == 'failure' || needs.publish.result == 'failure')
     runs-on: ubuntu-latest
