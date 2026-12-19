@@ -43,7 +43,7 @@ from math import ceil, isfinite
 from threading import Lock
 from time import monotonic
 from types import MethodType
-from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Protocol, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
 from agent_framework import (
     ChatContext,
@@ -1856,12 +1856,61 @@ def merged_record_messages(text: RecordText, lineage: str | None) -> list[Messag
     return records
 
 
-class _RecordReading(NamedTuple):
-    """What the records a candidate group is read against say: their text, tokens and tools."""
+@dataclass(frozen=True)
+class _RecordStanding:
+    """One standing record as coverage reads it: where it sits, its text, tokens and accounts."""
 
+    index: int
     text: str
-    quoted: set[str]
-    named: set[str]
+    tokens: frozenset[str]
+    accounts: Counter[str]
+
+
+@dataclass(frozen=True)
+class _RecordCoverage:
+    """What the standing records quote and account for, read per candidate group.
+
+    A record an over-budget drop took is read only for the groups in front of it, which it
+    covered before it was dropped: a later group whose values only it quotes is quoted nowhere
+    the model can read. Each record is tokenized once, and a group is read by checking its own
+    values and tools against the retained records and the dropped ones behind it, so nothing
+    the size of the records is built per group.
+    """
+
+    kept: list[_RecordStanding]
+    dropped: list[_RecordStanding]
+    kept_tokens: frozenset[str]
+    kept_accounts: Counter[str]
+    demand: Counter[str]
+
+    def _reach(self, group: dict[str, Any]) -> list[_RecordStanding]:
+        end = int(group["end_index"])
+        return [record for record in self.dropped if record.index > end]
+
+    def quoted(self, group: dict[str, Any], values: frozenset[str]) -> set[str]:
+        """Return the values of ``group`` the records it is read against quote."""
+        found = set(values & self.kept_tokens)
+        for record in self._reach(group):
+            found |= values & record.tokens
+        return found
+
+    def named(self, group: dict[str, Any]) -> set[str]:
+        """Return the tools they account for as often as the candidates call them."""
+        reach = self._reach(group)
+        return {
+            name
+            for name, needed in self.demand.items()
+            if self.kept_accounts[name] + sum(record.accounts[name] for record in reach) >= needed
+        }
+
+    def text(self, group: dict[str, Any]) -> str:
+        """Return the text of the records ``group`` is read against, in order."""
+        reach = {record.index for record in self._reach(group)}
+        return "\n".join(
+            record.text
+            for record in sorted([*self.kept, *self.dropped], key=lambda record: record.index)
+            if record in self.kept or record.index in reach
+        )
 
 
 def _dropped_record_text(message: Message) -> str:
@@ -3544,7 +3593,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 return []
             recall_results = _recall_results(messages)
             candidates = self._record_candidates(messages, anchor, recall_results)
-            _, reading, cited = self._record_coverage(messages, anchor, candidates, recall_results)
+            coverage, cited = self._record_coverage(messages, anchor, candidates, recall_results)
             verdicts = [
                 RecordVerdict(
                     group,
@@ -3552,16 +3601,16 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                         quoted,
                         names=names,
                         values=values,
-                        named=named,
+                        named=coverage.named(group),
                         cited=int(group["start_index"]) in cited,
                     ),
                     len(values),
-                    len(values & quoted),
+                    len(quoted),
                     self._values_needed(values),
                 )
                 for group, names, values in candidates
                 if (int(group["start_index"]), int(group["end_index"])) in wanted
-                for _, quoted, named in (reading(group),)
+                for quoted in (coverage.quoted(group, values),)
             ]
             judged = {
                 (int(verdict.group["start_index"]), int(verdict.group["end_index"]))
@@ -3788,7 +3837,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         record_index = find_record_index(messages)
         if record_index is not None:
             preceding = [item for item in candidates if item[0]["end_index"] < record_index]
-            _, reading, cited = self._record_coverage(
+            coverage, cited = self._record_coverage(
                 messages, record_index, preceding, recall_results
             )
             candidates = [
@@ -3796,10 +3845,10 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 for group, names, values in candidates
                 if group["end_index"] >= record_index
                 or not self._is_covered(
-                    reading(group).quoted,
+                    coverage.quoted(group, values),
                     names=names,
                     values=values,
-                    named=reading(group).named,
+                    named=coverage.named(group),
                     cited=int(group["start_index"]) in cited,
                 )
             ]
@@ -3896,55 +3945,53 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         anchor: int,
         candidates: list[_RecordCandidate],
         recall_results: dict[int, str],
-    ) -> tuple[str, Callable[[dict[str, Any]], _RecordReading], set[int]]:
+    ) -> tuple[_RecordCoverage, set[int]]:
         """Read standing records against only the candidates that precede their anchor.
 
         Returns:
-            The records' text; for a candidate group, the text of the records it is read against,
-            the tokens they quote and the tools they account for as often as the candidates call
-            them; and the
-            start of each candidate a record carries as marked call by call
-            (:data:`RECORD_CITES_KEY`). Only a record whose text is read is asked for its marks, so
-            one a pass has excluded marks nothing. A key two tool groups of the list share marks
-            neither, whether or not both are candidates, and a mark is for a group in front of the
-            record that carries it. A record an over-budget drop took is read only for the groups
-            in front of it, which it covered before it was dropped: a later group whose values
-            only it quotes is quoted nowhere the model can read.
+            What the records quote and account for, read per candidate group
+            (:class:`_RecordCoverage`), and the start of each candidate a record carries as
+            marked call by call (:data:`RECORD_CITES_KEY`). Only a record whose text is read is
+            asked for its marks, so one a pass has excluded marks nothing. A key two tool groups
+            of the list share marks neither, whether or not both are candidates, and a mark is
+            for a group in front of the record that carries it.
         """
-        kept: list[tuple[int, Message, str]] = []
-        dropped: list[tuple[int, Message, str]] = []
-        for index, message in enumerate(messages[: anchor + 1]):
-            if text := _record_text(message, recall_results):
-                kept.append((index, message, text))
-            elif text := _dropped_record_text(message):
-                dropped.append((index, message, text))
-        standing = sorted([*kept, *dropped], key=lambda item: item[0])
-        record = "\n".join(text for _, _, text in standing)
         demand = Counter(name for _, names, _ in candidates for name in names)
         tools = ToolAccounts(demand)
-        gone = {index for index, _, _ in dropped}
-        readings: dict[tuple[int, ...], _RecordReading] = {}
-
-        def reading(group: dict[str, Any]) -> _RecordReading:
-            reach = tuple(index for index in sorted(gone) if index > int(group["end_index"]))
-            if reach not in readings:
-                text = "\n".join(
-                    text for index, _, text in standing if index not in gone or index in reach
-                )
-                accounts = Counter(
-                    name for body in _record_parts(text) for name in tools.names_with_content(body)
-                )
-                readings[reach] = _RecordReading(
+        kept: list[_RecordStanding] = []
+        dropped: list[_RecordStanding] = []
+        standing: list[tuple[int, Message]] = []
+        for index, message in enumerate(messages[: anchor + 1]):
+            text = _record_text(message, recall_results)
+            into = kept
+            if not text:
+                text, into = _dropped_record_text(message), dropped
+            if not text:
+                continue
+            standing.append((index, message))
+            into.append(
+                _RecordStanding(
+                    index,
                     text,
-                    set(_tokens(text, fold_case=False)),
-                    {name for name, needed in demand.items() if accounts[name] >= needed},
+                    frozenset(_tokens(text, fold_case=False)),
+                    Counter(
+                        name
+                        for body in _record_parts(text)
+                        for name in tools.names_with_content(body)
+                    ),
                 )
-            return readings[reach]
-
+            )
+        coverage = _RecordCoverage(
+            kept,
+            dropped,
+            frozenset[str]().union(*(record.tokens for record in kept)),
+            sum((record.accounts for record in kept), Counter[str]()),
+            demand,
+        )
         # Each key under the newest record that carries it: a mark is for a group in front
         # of its record, so a later call that reuses the key is not the one it was made for.
         cites: dict[str, int] = {}
-        for index, message, _ in standing:
+        for index, message in standing:
             for key in message.additional_properties.get(RECORD_CITES_KEY, ()):
                 cites[str(key)] = index
         cited: set[int] = set()
@@ -3956,7 +4003,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 for key, group in keyed
                 if key in markable and int(group["end_index"]) < cites.get(key, -1)
             }
-        return record, reading, cited
+        return coverage, cited
 
     def _drop_before(self, messages: list[Message], anchor: int) -> bool:
         """Exclude the tool groups the record demonstrably covers, and only those.
@@ -4050,7 +4097,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         """
         recall_results = _recall_results(messages)
         candidates = self._record_candidates(messages, anchor, recall_results)
-        _, reading, cited = self._record_coverage(messages, anchor, candidates, recall_results)
+        coverage, cited = self._record_coverage(messages, anchor, candidates, recall_results)
         source_rows = Counter(
             row
             for message in messages
@@ -4077,12 +4124,11 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         )
         for group, names, values in candidates:
             members = messages[group["start_index"] : group["end_index"] + 1]
-            record, quoted, named = reading(group)
             if not self._is_covered(
-                quoted,
+                coverage.quoted(group, values),
                 names=names,
                 values=values,
-                named=named,
+                named=coverage.named(group),
                 cited=int(group["start_index"]) in cited,
             ):
                 group_id = keys.get(group["start_index"], str(group["group_id"]))
@@ -4097,7 +4143,9 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                         > self.record_target_tokens
                     ):
                         quoted_rows = {
-                            row for row in _table_rows(record).values() if source_rows[row] == 1
+                            row
+                            for row in _table_rows(coverage.text(group)).values()
+                            if source_rows[row] == 1
                         }
                         if self._release_recorded_rows(members, quoted_rows):
                             changed = True
@@ -4117,7 +4165,9 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 and not values
                 and any(not member.additional_properties.get(EXCLUDED_KEY) for member in members)
             ):
-                measurement.observe(members, record, marked=int(group["start_index"]) in cited)
+                measurement.observe(
+                    members, coverage.text(group), marked=int(group["start_index"]) in cited
+                )
             for message in members:
                 # A hold of ours, if any -- anything else's was skipped above. Released before
                 # the exclusion, so a covered group leaves no protection behind it for another

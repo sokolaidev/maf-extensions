@@ -36,6 +36,7 @@ from test_record_budget import (
 )
 from test_superseded import _exchange, _reasoning, _result_of
 
+import maf_compaction._toolsummary as toolsummary
 from maf_compaction import (
     CompactionBudgetExceeded,
     CompactionStack,
@@ -630,3 +631,33 @@ def test_a_dropped_record_covers_only_the_groups_in_front_of_it() -> None:
 
     assert verdicts[2] is None, "what the dropped record covered stays covered"
     assert verdicts[6] is RecordGap.VALUES, "a later group's values are quoted nowhere"
+
+
+def test_coverage_reads_each_record_once_however_drops_and_groups_interleave(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rounds = 12
+    messages = _opening()
+    for index in range(rounds):
+        messages += [*_tool_group(index), *_record_pair(index)]
+    annotate_message_groups(messages)
+    records = active_record_groups(messages)
+    drop_record_groups(messages, records[:-1])
+    groups = [g for g in group_messages(messages) if g["kind"] == "tool_call"]
+    record_text = sum(len(_body(index)) for index in range(rounds))
+    read: list[int] = []
+    tokens = toolsummary._tokens
+
+    def counting(text: str, *, fold_case: bool = True) -> list[str]:
+        if not fold_case:
+            read.append(len(text))
+        return tokens(text, fold_case=fold_case)
+
+    monkeypatch.setattr(toolsummary, "_tokens", counting)
+    verdicts = _strategy(100_000).tool_results.judge_record(
+        messages, [g for g in groups if g not in records], "lookup returned nothing new."
+    )
+
+    assert len(verdicts) >= rounds, "the premise: every lookup between the drops is judged"
+    # Each record is read once, not once per boundary a group sits at between the drops.
+    assert sum(read) < 2 * record_text
