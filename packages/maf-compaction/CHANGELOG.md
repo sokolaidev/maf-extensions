@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.41.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.40.0...maf-compaction-v0.41.0) (2026-12-19)
+
+
+### Features
+
+* **maf-compaction:** refetch anywhere and drop the oldest records before refusing an over-budget prompt ([#3576](https://github.com/sokolaidev/maf-extensions/issues/3576)) ([2ee8240](https://github.com/sokolaidev/maf-extensions/commit/2ee824071d6949e39b564f60adabac6296c7ceb9))
+
+
+### Fixes
+
+* **compaction:** name the changed message and field when a kept view is declined ([#3551](https://github.com/sokolaidev/maf-extensions/issues/3551)) ([14badaa](https://github.com/sokolaidev/maf-extensions/commit/14badaa72e4bb09841ee70c4b407de1484d9dd10))
+* use POSIX pax tar headers in source distributions ([#3550](https://github.com/sokolaidev/maf-extensions/issues/3550)) ([38961a3](https://github.com/sokolaidev/maf-extensions/commit/38961a31e07445364fb95aad4172d22d480fc9a4))
+
 ## [0.40.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.39.0...maf-compaction-v0.40.0) (2026-12-18)
 
 
