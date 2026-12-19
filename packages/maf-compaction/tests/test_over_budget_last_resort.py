@@ -175,6 +175,27 @@ async def test_over_budget_a_held_group_after_the_newest_record_gets_a_notice(
     assert _sent(stored) == _sent(messages)
 
 
+async def test_notices_come_before_the_shed_so_a_group_they_fit_keeps_its_call() -> None:
+    """A notice keeps the call to repeat; the shed loses the whole group, so it goes second."""
+    original = _searches()
+    noticed = copy.deepcopy(original)
+    for index in range(_SEARCHES - 1):
+        _result_of(noticed, f"s{index}").result = NOTICE
+    messages = copy.deepcopy(original)
+
+    assert await _fits(_refetching(_size(noticed), "shed"), messages)
+
+    # The step stops at the first notice that fits, which reaches past the band into the tail.
+    assert _noticed(messages)[:3] == ["s0", "s1", "s2"]
+    searches = {f"result-s{index}" for index in range(_SEARCHES)}
+    shed = [
+        m.message_id
+        for m in messages
+        if m.message_id in searches and m.additional_properties.get(EXCLUDED_KEY)
+    ]
+    assert shed == [], "no search was shed once the notices fit the prompt"
+
+
 @pytest.mark.parametrize("policy", _POLICIES)
 async def test_the_newest_unanswered_round_is_never_rewritten(policy: _Policy) -> None:
     original = _searches()

@@ -5470,6 +5470,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         changed = coalesce_shed_notes(messages)
         if not enforce:
             return changed
+        # A notice keeps the call to repeat, where the shed below loses the whole group.
+        if self._refetch_notices and self._over(messages):
+            changed = self._refetch_over_budget(messages) or changed
         if self._over(messages) and self.overflow_policy == "shed":
             included = [message for message in messages if not _is_excluded(message)]
             start = _ChainStart.take(messages)
@@ -5533,8 +5536,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     self._budget,
                     [message.message_id for message in lost],
                 )
-        if self._refetch_notices and self._over(messages):
-            changed = self._refetch_over_budget(messages) or changed
         if self._drop_records and self._over(messages):
             changed = self._drop_oldest_records(messages) or changed
         if self._over(messages):
