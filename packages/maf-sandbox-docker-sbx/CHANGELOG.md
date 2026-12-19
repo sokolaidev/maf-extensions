@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.1](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-docker-sbx-v0.11.0...maf-sandbox-docker-sbx-v0.11.1) (2026-12-19)
+
+
+### Fixes
+
+* use POSIX pax tar headers in source distributions ([#3550](https://github.com/sokolaidev/maf-extensions/issues/3550)) ([38961a3](https://github.com/sokolaidev/maf-extensions/commit/38961a31e07445364fb95aad4172d22d480fc9a4))
+
 ## [0.11.0](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-docker-sbx-v0.10.1...maf-sandbox-docker-sbx-v0.11.0) (2026-12-16)
 
 
