@@ -8,12 +8,14 @@ import math
 import os
 import re
 import runpy
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
+import zlib
 from collections import defaultdict, deque
 from collections.abc import Iterator
 from pathlib import Path
@@ -254,6 +256,58 @@ def _capture_dot(input_descriptor: int, deadline: float) -> str:
         raise ConversionError("Graphviz returned non-ASCII output") from exc
 
 
+def _valid_probe_png(png: bytes) -> bool:
+    """Check the small, non-interlaced RGB/RGBA output of the fixed Graphviz probe."""
+    if not png.startswith(b"\x89PNG\r\n\x1a\n"):
+        return False
+    offset = 8
+    stride = height = 0
+    compressed = bytearray()
+    ended_data = False
+    while offset + 12 <= len(png):
+        length, kind = struct.unpack_from(">I4s", png, offset)
+        end = offset + 8 + length
+        if end + 4 > len(png) or zlib.crc32(png[offset + 4 : end]) != int.from_bytes(
+            png[end : end + 4]
+        ):
+            return False
+        data = png[offset + 8 : end]
+        offset = end + 4
+        if not stride:
+            if kind != b"IHDR" or length != 13:
+                return False
+            width, height, depth, color, compression, filtering, interlace = struct.unpack(
+                ">IIBBBBB", data
+            )
+            if not (0 < width <= 512 and 0 < height <= 512):
+                return False
+            if depth != 8 or color not in (2, 6) or compression or filtering or interlace:
+                return False
+            stride = 1 + width * (4 if color == 6 else 3)
+        elif kind == b"IDAT" and not ended_data:
+            compressed.extend(data)
+        elif kind == b"IEND":
+            if length or offset != len(png) or not compressed:
+                return False
+            expected = height * stride
+            stream = zlib.decompressobj()
+            try:
+                rows = stream.decompress(compressed, expected + 1)
+            except zlib.error:
+                return False
+            return (
+                stream.eof
+                and not stream.unused_data
+                and len(rows) == expected
+                and all(f <= 4 for f in rows[::stride])
+            )
+        elif kind.isalpha() and kind[:1].islower():
+            ended_data = bool(compressed)
+        else:
+            return False
+    return False
+
+
 def _probe_graphviz(deadline: float) -> None:
     # Probe the guest runtime, including native PNG plugins, without user diagram content.
     with tempfile.TemporaryFile() as source:
@@ -264,11 +318,7 @@ def _probe_graphviz(deadline: float) -> None:
             raise ConversionError(_NEEDS_DOT)
         source.seek(0)
         png, diagnostic = _capture_graphviz(source.fileno(), deadline, ["dot", "-Tpng"])
-        if (
-            diagnostic.strip()
-            or not png.startswith(b"\x89PNG\r\n\x1a\n")
-            or not png.endswith(b"IEND\xaeB`\x82")
-        ):
+        if diagnostic.strip() or not _valid_probe_png(png):
             raise ConversionError(_NEEDS_PNG)
 
 

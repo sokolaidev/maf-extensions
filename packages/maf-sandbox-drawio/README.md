@@ -105,6 +105,8 @@ Automatic layout handles flat flowcharts and component graphs, including cycles 
 
 Graphviz chooses positions and connector paths. Supplied dimensions and rotation are retained; missing dimensions use 160 by 80. Automatic layout replaces routing hints while keeping appearance styles.
 
+Automatic layout checks the guest's native `dot` executable and PNG plugins before laying out the requested graph. The fixed smoke graph must produce a non-interlaced 8-bit RGB or RGBA PNG within 512 pixels per axis. The standard-library probe checks chunk integrity and bounded scanline decompression. Preserving complete geometry skips Graphviz.
+
 Nested groups, relative ports, edge-label vertices, collapsed cells and detached edges require complete geometry with preservation enabled. They are refused when automatic layout is needed.
 
 The tool provides no sequence, BPMN or ER-specific layout, automatic label fitting or guarantee against every overlap. Give large labels explicit dimensions. Preserved geometry keeps its values, not byte-for-byte XML formatting.
