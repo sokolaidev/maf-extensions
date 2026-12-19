@@ -527,6 +527,16 @@ def test_nonzero_graphviz_exit_identifies_the_failed_phase(monkeypatch, failure,
     assert commands[-1] == failure
 
 
+@pytest.mark.parametrize("error", [PermissionError, FileNotFoundError, OSError])
+def test_graphviz_launch_failure_names_the_missing_prerequisite(monkeypatch, error):
+    def unavailable(*args, **kwargs):
+        raise error("dot")
+
+    monkeypatch.setattr(subprocess, "Popen", unavailable)
+    with pytest.raises(renderer.ConversionError, match="Provision native Graphviz"):
+        renderer._probe_graphviz(time.monotonic() + 5)
+
+
 def test_graphviz_preflight_checks_native_png_before_layout(monkeypatch):
     commands = []
 

@@ -1,6 +1,6 @@
 {
   "source": "checkout",
-  "imageId": "sha256:f4f74a0c8e083ece72ec3b0a1d7a2b7cc6add04452258a334ce54adcf2e52156",
+  "imageId": "sha256:f675b77f0e4fd1904d6b4fb6c4eae7c5ad369ceccb51cf2ba9d8727ffd3c7e9f",
   "docker": "29.10.1",
   "packages": {
     "maf-sandbox": "0.56.0",
@@ -67,7 +67,7 @@
     {
       "case": "web",
       "verdict": "created",
-      "seconds": 18.962980099982815,
+      "seconds": 36.09351000000606,
       "png": {
         "sha256": "902482aede9fc7ae5ded9202c3367bb6e708f20ee4d8125d4fb5c3b1f43c2880",
         "bytes": 76182,
@@ -78,7 +78,7 @@
     {
       "case": "nested",
       "verdict": "created",
-      "seconds": 12.710699199989904,
+      "seconds": 24.791029399988474,
       "png": {
         "sha256": "26681936006093b83ef6b246e83ef3cbcb868de1eec931625ff5ce5d3cd971e0",
         "bytes": 139425,
@@ -89,7 +89,7 @@
     {
       "case": "fanout",
       "verdict": "created",
-      "seconds": 10.590921399998479,
+      "seconds": 12.757863400009228,
       "png": {
         "sha256": "5230d1ced19b9636d4793e44408a9ba2e006dd0ac2ec2f801dbc9274136f216f",
         "bytes": 224258,
@@ -100,7 +100,7 @@
     {
       "case": "web-repeat",
       "verdict": "created",
-      "seconds": 9.491819099988788,
+      "seconds": 11.862168499996187,
       "png": {
         "sha256": "902482aede9fc7ae5ded9202c3367bb6e708f20ee4d8125d4fb5c3b1f43c2880",
         "bytes": 76182,
@@ -111,7 +111,7 @@
     {
       "case": "unsupported-glyph",
       "verdict": "refused",
-      "seconds": 10.067493100010324,
+      "seconds": 9.63617690000683,
       "png": null
     }
   ],
@@ -124,7 +124,7 @@
   "nativeBackends": "See separate native-report.json",
   "frameworkInvocation": "FunctionTool.invoke with raw graph validation",
   "sourceFilesSha256": {
-    "_runner.py": "a2c9bde073a21fbe032b552e2eca22c2829c34084821cefb9d7759e68d9204ec",
+    "_runner.py": "e05b5d5748d310e2c68b3438d622e1609d27f7eaf754ecfa2aafd0312e2bc2b3",
     "_graph.py": "a8cd3506b6d6ee9087f054413cebaa62d1c8e3bc71a79dc65996ce1c8c8841ea",
     "_tool.py": "ba39c55c2a8a9b29cdba6899cc10c63491890a2c9da0fc32b19030e7e8c662d5"
   }

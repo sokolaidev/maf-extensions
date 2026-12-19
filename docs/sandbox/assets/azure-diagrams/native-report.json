@@ -110,6 +110,24 @@
       "cleanup": "complete"
     },
     {
+      "case": "empty-charset",
+      "result": "incomplete",
+      "pngSha256": null,
+      "cleanup": "complete"
+    },
+    {
+      "case": "malformed-charset",
+      "result": "incomplete",
+      "pngSha256": null,
+      "cleanup": "complete"
+    },
+    {
+      "case": "mismatched-charset",
+      "result": "incomplete",
+      "pngSha256": null,
+      "cleanup": "complete"
+    },
+    {
       "case": "missing-png-plugin",
       "result": "incomplete",
       "pngSha256": null,
@@ -135,7 +153,7 @@
     }
   ],
   "reachableHostLoopbackControl": true,
-  "guestLoopbackDeniedCalls": 19,
+  "guestLoopbackDeniedCalls": 22,
   "networkLimits": "loopback isolation only; other bypass surfaces not qualified",
   "drawioNativeFaultMatrix": [
     {
@@ -179,9 +197,9 @@
   "visualReview": "Inspected web, nested and fanout PNGs on 2026-12-19; see README.md",
   "bubblewrapExecutableVersion": "0.11.1",
   "sourceFilesSha256": {
-    "_runner.py": "a2c9bde073a21fbe032b552e2eca22c2829c34084821cefb9d7759e68d9204ec",
+    "_runner.py": "e05b5d5748d310e2c68b3438d622e1609d27f7eaf754ecfa2aafd0312e2bc2b3",
     "_graph.py": "a8cd3506b6d6ee9087f054413cebaa62d1c8e3bc71a79dc65996ce1c8c8841ea",
     "_tool.py": "ba39c55c2a8a9b29cdba6899cc10c63491890a2c9da0fc32b19030e7e8c662d5"
   },
-  "runtimeArchiveSha256": "9069ad8b5ce3856958681b128ec4107ed5c36b02a256d02c2e91b6a6463bcaa9"
+  "runtimeArchiveSha256": "38c546c22f710869683e0e0db6e77c84aa9febdb05410b68db047cc52a5385e3"
 }

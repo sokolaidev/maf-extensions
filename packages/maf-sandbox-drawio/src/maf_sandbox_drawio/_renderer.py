@@ -26,7 +26,7 @@ _MAX_CELLS = 1000
 _MAX_PAGES = 8
 _PIXELS_PER_INCH = 96
 _MARGIN = 40
-_NEEDS_DOT = "Provision native Graphviz in the sandbox before diagram calls"
+_NEEDS_DOT = "Provision native Graphviz dot in the sandbox and ensure it is executable"
 _NEEDS_PNG = "Provision Graphviz PNG libraries/plugins in the sandbox"
 _DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 _GEOMETRY_ATTRIBUTES = {
@@ -275,9 +275,13 @@ def _probe_graphviz(deadline: float) -> None:
 def _capture_graphviz(
     input_descriptor: int, deadline: float, command: list[str]
 ) -> tuple[bytes, bytes]:
-    with subprocess.Popen(
-        command, stdin=input_descriptor, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-    ) as process:
+    try:
+        process = subprocess.Popen(
+            command, stdin=input_descriptor, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+    except OSError as exc:
+        raise ConversionError(_NEEDS_DOT) from exc
+    with process:
         assert process.stdout is not None and process.stderr is not None
         buffers = [bytearray(), bytearray()]
         overflow = threading.Event()

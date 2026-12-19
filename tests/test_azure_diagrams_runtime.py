@@ -111,7 +111,7 @@ def test_runtime_requires_guest_dot_and_detects_asset_replacement(tmp_path, monk
         "schema": 1,
         "python": sys.version.split()[0],
         "packages": {name: "test" for name in ("diagrams", "graphviz", "pillow")},
-        "font": {"file": str(font)},
+        "font": {"file": str(font), "family": "DejaVu Sans", "charset": "20-7e a0"},
         "files": {str(path.resolve()): runner._sha(path) for path in (font, dot)},
     }
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
@@ -119,14 +119,22 @@ def test_runtime_requires_guest_dot_and_detects_asset_replacement(tmp_path, monk
     monkeypatch.setattr(importlib.metadata, "version", lambda name: "test")
     monkeypatch.setattr(runner, "_classes", lambda: {})
     monkeypatch.setattr(runner, "_assets", lambda classes: [])
+    monkeypatch.setattr(runner, "_run", lambda *args: "20-7e a0")
     monkeypatch.setattr(shutil, "which", lambda name: None)
     with pytest.raises(runner.RuntimeFailure, match="sandbox PATH"):
-        runner._runtime()
+        runner._runtime(30)
     monkeypatch.setattr(shutil, "which", lambda name: str(dot))
-    runner._runtime()
+    runner._runtime(30)
+    for charset in ("", " ", None, "20-7e", "7e-20", "20-21-22", "110000", "xyz"):
+        manifest["font"]["charset"] = charset
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with pytest.raises(runner.RuntimeFailure, match="charset"):
+            runner._runtime(30)
+    manifest["font"]["charset"] = "20-7e a0"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     dot.write_bytes(b"replacement")
     with pytest.raises(runner.RuntimeFailure, match="differs"):
-        runner._runtime()
+        runner._runtime(30)
     font.unlink()
     with pytest.raises(runner.RuntimeFailure, match="missing"):
-        runner._runtime()
+        runner._runtime(30)

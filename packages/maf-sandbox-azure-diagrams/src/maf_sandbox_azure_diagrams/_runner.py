@@ -10,6 +10,7 @@ import importlib.metadata
 import json
 import math
 import os
+import re
 import runpy
 import shutil
 import signal
@@ -118,6 +119,21 @@ def _assets(classes: dict[str, Any]) -> list[Path]:
     return assets
 
 
+def _coverage(charset: object) -> list[tuple[int, int]]:
+    if not isinstance(charset, str) or not charset.strip():
+        raise RuntimeFailure("The font charset is empty or missing")
+    ranges: list[tuple[int, int]] = []
+    for entry in charset.split():
+        if not re.fullmatch(r"[0-9a-fA-F]{1,6}(-[0-9a-fA-F]{1,6})?", entry):
+            raise RuntimeFailure("Invalid Fontconfig charset entry")
+        first, _, last = entry.partition("-")
+        low, high = int(first, 16), int(last or first, 16)
+        if low > high or high > 0x10FFFF or (ranges and low <= ranges[-1][1]):
+            raise RuntimeFailure("Invalid Fontconfig charset range")
+        ranges.append((low, high))
+    return ranges
+
+
 def prepare_manifest(destination: Path = _MANIFEST) -> None:
     """Record provisioned dependencies and assets during image/native-runtime preparation."""
     classes = _classes()
@@ -130,6 +146,7 @@ def prepare_manifest(destination: Path = _MANIFEST) -> None:
     if "DejaVu Sans" not in family:
         raise RuntimeFailure("Provision the DejaVu Sans font")
     charset = _run(["fc-query", "--format", "%{charset}", font], deadline).strip()
+    _coverage(charset)
     assets = [*_assets(classes), Path(font), Path(dot)]
     manifest = {
         "schema": 1,
@@ -146,7 +163,7 @@ def prepare_manifest(destination: Path = _MANIFEST) -> None:
     destination.write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8")
 
 
-def _runtime() -> tuple[dict[str, Any], dict[str, Any]]:
+def _runtime(deadline: float) -> tuple[dict[str, Any], dict[str, Any], list[tuple[int, int]]]:
     if _MANIFEST.stat().st_size > 64 * 1024:
         raise RuntimeFailure("Runtime manifest exceeds its limit")
     manifest = json.loads(_MANIFEST.read_text(encoding="utf-8"))
@@ -165,7 +182,14 @@ def _runtime() -> tuple[dict[str, Any], dict[str, Any]]:
     for path in required:
         if _sha(path) != manifest["files"].get(str(path.resolve())):
             raise RuntimeFailure("Runtime asset differs from the prepared manifest")
-    return manifest, classes
+    font = manifest["font"]
+    if font.get("family") != "DejaVu Sans":
+        raise RuntimeFailure("Provision the DejaVu Sans font")
+    coverage = _coverage(font.get("charset"))
+    actual = _run(["fc-query", "--format", "%{charset}", font["file"]], deadline)
+    if coverage != _coverage(actual):
+        raise RuntimeFailure("Font charset differs from the prepared runtime")
+    return manifest, classes, coverage
 
 
 def _png(path: Path) -> tuple[int, int]:
@@ -189,16 +213,13 @@ def _png(path: Path) -> tuple[int, int]:
     return width, height
 
 
-def _check_glyphs(graph: dict[str, Any], manifest: dict[str, Any]) -> None:
-    ranges = [
-        tuple(int(n, 16) for n in entry.split("-")) for entry in manifest["font"]["charset"].split()
-    ]
+def _check_glyphs(graph: dict[str, Any], ranges: list[tuple[int, int]]) -> None:
     labels = [graph["title"], *(node["label"] for node in graph["nodes"])]
     labels.extend(group["label"] for group in graph.get("groups", []))
     labels.extend(edge["label"] for edge in graph["edges"] if "label" in edge)
     for character in set("".join(labels)) - {"\n"}:
         code = ord(character)
-        if not any(bounds[0] <= code <= bounds[-1] for bounds in ranges):
+        if not any(low <= code <= high for low, high in ranges):
             raise _CONTRACT["GraphError"](f"The provisioned font lacks U+{code:04X}")
 
 
@@ -329,7 +350,7 @@ def main() -> int:
         cache.mkdir(exist_ok=True)
         os.environ["XDG_CACHE_HOME"] = str(cache)
         deadline = time.monotonic() + args.timeout
-        manifest, classes = _runtime()
+        manifest, classes, coverage = _runtime(deadline)
         if args.phase == "probe":
             if _run(["dot", "-V"], deadline, 4096) != manifest["graphviz"]:
                 raise RuntimeFailure("Graphviz version differs from the prepared runtime")
@@ -352,7 +373,7 @@ def main() -> int:
             if len(data) > _CONTRACT["MAX_INPUT_BYTES"]:
                 raise _CONTRACT["GraphError"]("Graph exceeds the input limit")
             graph = _CONTRACT["validate_graph"](json.loads(data))
-            _check_glyphs(graph, manifest)
+            _check_glyphs(graph, coverage)
             render(graph, classes, args.direction, deadline)
             os.replace("render.png", "azure-diagram.png")
     except _CONTRACT["GraphError"] as exc:

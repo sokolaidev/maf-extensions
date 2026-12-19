@@ -103,6 +103,9 @@ async def check(args: argparse.Namespace) -> dict[str, Any]:
             "missing-import",
             "missing-manifest",
             "corrupt-manifest",
+            "empty-charset",
+            "malformed-charset",
+            "mismatched-charset",
             "missing-png-plugin",
             "probe-timeout",
             "probe-flood",
@@ -115,6 +118,9 @@ async def check(args: argparse.Namespace) -> dict[str, Any]:
                 "missing-import": dependency,
                 "missing-manifest": manifest_path,
                 "corrupt-manifest": manifest_path,
+                "empty-charset": manifest_path,
+                "malformed-charset": manifest_path,
+                "mismatched-charset": manifest_path,
             }.get(case, dot)
             require(
                 path.resolve().is_relative_to(root) and not path.is_symlink(),
@@ -126,6 +132,13 @@ async def check(args: argparse.Namespace) -> dict[str, Any]:
                     path.unlink()
                 elif case == "corrupt-manifest":
                     path.write_bytes(b"not JSON")
+                elif case.endswith("-charset"):
+                    manifest["font"]["charset"] = {
+                        "empty-charset": "",
+                        "malformed-charset": "7e-20",
+                        "mismatched-charset": "20-7e",
+                    }[case]
+                    path.write_text(json.dumps(manifest), encoding="utf-8")
                 elif case == "non-executable-dot":
                     path.chmod(0o644)
                 elif case in {"probe-timeout", "probe-flood"}:
@@ -158,6 +171,8 @@ async def check(args: argparse.Namespace) -> dict[str, Any]:
                     require(
                         text[0] != COMPLETED_TEXT, "Prerequisite failure became a content refusal"
                     )
+                if case.endswith("-charset"):
+                    require("charset" in " ".join(text), "Missing font provisioning diagnostic")
                 artifact = output / "azure-diagram.png"
                 require(artifact.exists() == success, "Unexpected artifact")
                 require(not list(args.state.glob("*.json")), "Sandbox ownership survived the call")
@@ -201,6 +216,13 @@ async def check(args: argparse.Namespace) -> dict[str, Any]:
                         "</mxCell></root></mxGraphModel>"
                     )
                     answer = await editable.invoke(arguments={"xml": xml})
+                    if case in {"missing-dot", "non-executable-dot"}:
+                        require(
+                            any(
+                                "Provision native Graphviz" in (item.text or "") for item in answer
+                            ),
+                            "Missing Graphviz provisioning diagnostic",
+                        )
                     require(
                         (answer[0].text == COMPLETED_TEXT) == success,
                         f"{case}: " + "\n".join(item.text or "" for item in answer),
