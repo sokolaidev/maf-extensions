@@ -121,6 +121,31 @@ def test_a_declined_resume_keeps_the_gap_the_kept_view_already_had(change: str) 
     )
 
 
+def test_a_kept_view_change_names_the_first_changed_message_and_its_fields() -> None:
+    strategy, messages, record, _ = _view(rich=False)
+    carried = strategy._carried
+    assert carried is not None
+    changed = carried.view[1]
+    position = f"kept message 1 of {len(carried.view)}"
+    changed.additional_properties[EXCLUDED_KEY] = True
+    changed.additional_properties["host_mark"] = "private value"
+    later = [*messages[:2], record, messages[2], Message("user", ["Next."], message_id="u-next")]
+    current = Handed.take(later)
+
+    assert carried.resume(later, current) is None
+    assert current.declined is CarryDecline.KEPT_VIEW_CHANGED
+    assert current.declined_at == f"{position}: property {EXCLUDED_KEY}, property host_mark"
+
+    changed.additional_properties.pop("host_mark")
+    changed.additional_properties.pop(EXCLUDED_KEY)
+    changed.role, changed.author_name, changed.message_id = "tool", "other", "renamed"
+    assert carried.completed_view_change() == f"{position}: id, role, author"
+
+    carried.view.pop()
+    kept = len(carried.view)
+    assert carried.completed_view_change() == f"{kept} kept messages, {kept + 1} recorded"
+
+
 @pytest.mark.parametrize(
     ("change", "gap"),
     [

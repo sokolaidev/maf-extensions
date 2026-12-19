@@ -83,6 +83,14 @@ _PER_CALL_ANNOTATIONS: Final[frozenset[str]] = frozenset(
 )
 
 
+_FIELD_ID: Final[str] = "id"
+_FIELD_ROLE: Final[str] = "role"
+_FIELD_AUTHOR: Final[str] = "author"
+_FIELD_PROPERTY: Final[str] = "property"
+_FIELD_LINKS: Final[str] = "links"
+_FIELD_CONTENTS: Final[str] = "contents"
+
+
 def _frozen(value: Any) -> Any:
     """Return a value that later in-place edits of ``value`` cannot change."""
     if isinstance(value, dict):
@@ -474,6 +482,17 @@ class CarriedView:
             for i in range(start, len(self.view))
         )
 
+    def completed_view_change(self) -> str:
+        """Where the kept messages first differ from that layout: a position and field names."""
+        kept, recorded = len(self.view), len(self.completed)
+        if kept != recorded:
+            return f"{kept} kept messages, {recorded} recorded"
+        for index, (message, then) in enumerate(zip(self.view, self.completed, strict=True)):
+            now = self._member_state(message)
+            if now != then:
+                return f"kept message {index} of {kept}: {', '.join(_changed_fields(now, then))}"
+        return ""
+
     def _member(self, standing: Message | None, by_contents: dict[int, Message]) -> Message | None:
         if standing is None or id(standing) in self._members:
             return standing
@@ -519,7 +538,7 @@ class CarriedView:
         if not self.matches_completed_view():
             if begins:
                 current.unportable = self.unportable or LayoutGap.KEPT_VIEW_CHANGED
-            _departed(current, CarryDecline.KEPT_VIEW_CHANGED)
+            _departed(current, CarryDecline.KEPT_VIEW_CHANGED, self.completed_view_change())
             return None
         if begins:
             # As this call was handed them: a host rewrite inside the call is no edit between calls.
@@ -629,6 +648,32 @@ class CarriedView:
     def _left_staged(self, position: int, digest: str | None) -> bool:
         """Whether a source is handed as the package's own edit left it, so in a form known."""
         return digest is not None and self.staged.get(position) == digest
+
+
+def _changed_fields(now: tuple[Any, ...], then: tuple[Any, ...]) -> list[str]:
+    """Name what differs between two member states, never a value."""
+    (now_id, now_host, now_links, now_inserted) = now
+    (then_id, then_host, then_links, then_inserted) = then
+    (now_role, now_author, now_durable, now_properties) = now_host
+    (then_role, then_author, then_durable, then_properties) = then_host
+    fields: list[str] = []
+    if now_id != then_id or now_durable != then_durable:
+        fields.append(_FIELD_ID)
+    if now_role != then_role:
+        fields.append(_FIELD_ROLE)
+    if now_author != then_author:
+        fields.append(_FIELD_AUTHOR)
+    before, after = dict(then_properties), dict(now_properties)
+    fields.extend(
+        f"{_FIELD_PROPERTY} {key}"
+        for key in sorted(before.keys() | after.keys())
+        if (key in before) != (key in after) or before.get(key) != after.get(key)
+    )
+    if now_links != then_links:
+        fields.append(_FIELD_LINKS)
+    if now_inserted != then_inserted:
+        fields.append(_FIELD_CONTENTS)
+    return fields
 
 
 def _departed(current: Handed, reason: CarryDecline, at: str = "") -> None:
