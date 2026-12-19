@@ -1883,36 +1883,44 @@ def _dropped_record_text(message: Message) -> str:
 _BARE_CALL_IDENTITY: Final = "call:"
 
 
+def _bound_to_content(identity: str, contents: Sequence[Content]) -> str:
+    """Bind a bare call identity to what the record says; a provider can reuse a call id.
+
+    Empty when the contents have no digest, so a record that cannot be told apart is not named.
+    """
+    if not identity.startswith(_BARE_CALL_IDENTITY):
+        return identity
+    digest = content_digest(contents)
+    return f"{identity}\ncontent:{digest}" if digest else ""
+
+
 def _drop_identity(members: Sequence[Message], recalls: dict[int, str]) -> str:
     """Name a record group for an over-budget drop by every record it holds, in order.
 
     A drop is put back on the whole group, so a group that has gained or lost a record since is
     another name. Each recall result is named by its identity, and a written record by its
     identity and lineage. A written record with no stand-in link is otherwise named by its text
-    alone, which a later record derived from other sources can repeat, and a recall record with
-    neither an occurrence nor a durable message id by its call id alone, which a later call can
-    reuse. A group holding a record that cannot be named has no name.
+    alone, which a later record derived from other sources can repeat, and a recall record, or a
+    written one standing in for it, with neither an occurrence nor a durable message id by its
+    call id alone, which a later call can reuse. A group holding a record that cannot be named
+    has no name.
     """
     parts: list[str] = []
     for message in members:
         if message.additional_properties.get(EXCLUDED_KEY, False):
             continue
         if _is_written_record(message):
-            identity = _record_identity(message, recalls)
+            identity = _bound_to_content(_record_identity(message, recalls), message.contents)
             lineage = message.additional_properties.get(LINEAGE_KEY)
-            if isinstance(lineage, str) and lineage:
+            if identity and isinstance(lineage, str) and lineage:
                 identity = f"{identity}\nlineage:{lineage}"
             parts.append(identity)
             continue
-        for content in message.contents:
-            if id(content) not in recalls or RECORD_MARKER not in str(content.result):
-                continue
-            identity = recalls[id(content)]
-            if identity.startswith(_BARE_CALL_IDENTITY):
-                # A provider can reuse a call id, so the bare id is bound to what the record says.
-                digest = content_digest([content])
-                identity = f"{identity}\ncontent:{digest}" if digest else ""
-            parts.append(identity)
+        parts.extend(
+            _bound_to_content(recalls[id(content)], [content])
+            for content in message.contents
+            if id(content) in recalls and RECORD_MARKER in str(content.result)
+        )
     return "\n\n".join(parts) if parts and all(parts) else ""
 
 

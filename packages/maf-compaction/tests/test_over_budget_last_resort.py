@@ -46,6 +46,7 @@ from maf_compaction._composed import (
     RECORDS_DROPPED_EVENT,
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
 )
+from maf_compaction._preserve import STANDS_IN_KEY
 from maf_compaction._record_replay import LINEAGE_KEY
 from maf_compaction._session import SNAPSHOT_VERSION
 from maf_compaction._toolsummary import (
@@ -566,3 +567,28 @@ def test_a_drop_put_back_leaves_a_record_round_that_has_gained_a_record() -> Non
 
     assert drop_records(stored, names) == []
     assert not any(m.additional_properties.get(EXCLUDED_KEY) for m in stored)
+
+
+def test_a_drop_named_by_a_stand_in_call_id_does_not_take_another_record_reusing_it() -> None:
+    def stand_in(text: str) -> Message:
+        record = build_record_message(text)
+        record.additional_properties[STANDS_IN_KEY] = "call:reused"
+        return record
+
+    def conversation(text: str) -> list[Message]:
+        messages = [*_opening(), stand_in(text), *_record_pair(1), *_record_pair(2)]
+        messages.append(Message(role="user", contents=["Now compare them."], message_id="last"))
+        annotate_message_groups(messages)
+        return messages
+
+    decided = conversation("code=CODE-0007 " + _body(7))
+    names = {
+        identity for identity, group in droppable_records(decided) if group["start_index"] == 2
+    }
+    assert names, "the premise: the stand-in record was droppable"
+
+    # That record is gone, and another one stands in for a call reusing the same id.
+    stored = conversation("code=CODE-0008 " + _body(8))
+    assert any(group["start_index"] == 2 for _, group in droppable_records(stored))
+
+    assert drop_records(stored, names) == []
