@@ -1812,7 +1812,7 @@ dev = [
 
 [[package]]
 name = "maf-sandbox"
-version = "0.56.0"
+version = "0.56.1"
 source = { editable = "packages/maf-sandbox" }
 dependencies = [
     { name = "agent-framework-core" },
