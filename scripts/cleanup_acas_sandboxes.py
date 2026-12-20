@@ -1,7 +1,7 @@
 # /// script
-# requires-python = ">=3.12"
+# requires-python = ">=3.13"
 # dependencies = [
-#     "azure-containerapps-sandbox==0.1.0b4",
+#     "azure-containerapps-sandbox==1.0.0b3",
 #     "azure-core>=1.30,<2",
 #     "azure-identity>=1.25.1,<2",
 # ]
@@ -52,7 +52,9 @@ def _stopped_at(sandbox: Sandbox) -> datetime | None:
         return None
     if not sandbox.state_details or not sandbox.state_details.stopped_at:
         raise ValueError("Stopped sandbox is missing stateDetails.stoppedAt")
-    stopped = datetime.fromisoformat(sandbox.state_details.stopped_at)
+    stopped = sandbox.state_details.stopped_at
+    if not isinstance(stopped, datetime):
+        raise ValueError("invalid stoppedAt")
     if stopped.utcoffset() is None:
         raise ValueError("stoppedAt has no timezone")
     return stopped.astimezone(UTC)

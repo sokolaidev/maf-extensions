@@ -32,7 +32,7 @@ explains it and the teardown disposes them.
 """
 
 # /// script
-# requires-python = ">=3.12"
+# requires-python = ">=3.13"
 # dependencies = [
 #     "agent-framework-openai",
 #     "azure-core[aio]",

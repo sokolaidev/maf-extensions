@@ -10,7 +10,7 @@ import platform
 import shlex
 import uuid
 from collections import Counter
-from dataclasses import asdict, replace
+from dataclasses import replace
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from azure.containerapps.sandbox import (
-    EgressHostRule,
+    DATA_PLANE_API_VERSION,
     EgressPolicy,
     EgressRule,
     EgressRuleAction,
@@ -80,6 +80,7 @@ for item in requests:
 def rule(host: str, methods: list[str] | None, action: str = "Allow") -> EgressRule:
     """Build one advanced rule without a host-wide allow alongside it."""
     return EgressRule(
+        name=f"probe-{uuid.uuid4().hex}",
         match=EgressRuleMatch(host=host, methods=methods),
         action=EgressRuleAction(type=action),  # pyright: ignore[reportArgumentType]
     )
@@ -104,21 +105,15 @@ def policies(hosts: list[str]) -> dict[str, EgressPolicy]:
         "deny-first": [rule(a, ["POST"], "Deny"), rule(a, None)],
         "deny-last": [rule(a, None), rule(a, ["POST"], "Deny")],
         "connect": [rule(a, ["CONNECT"])],
+        "host-control": [rule(a, None), rule(b, None)],
+        "mixed": [rule(a, ["GET"]), rule(b, None)],
+        "mixed-wildcard": [rule(a, ["GET"]), rule(wildcard, None)],
+        "mixed-exact": [rule(wildcard, ["GET"]), rule(b, None)],
     }
-    result = {
+    return {
         name: EgressPolicy(default_action="Deny", traffic_inspection="Full", rules=rules)
         for name, rules in rows.items()
     }
-    for name, host_rules, advanced in (
-        ("host-control", [EgressHostRule(pattern=a), EgressHostRule(pattern=b)], []),
-        ("mixed", [EgressHostRule(pattern=b)], [rule(a, ["GET"])]),
-        ("mixed-wildcard", [EgressHostRule(pattern=wildcard)], [rule(a, ["GET"])]),
-        ("mixed-exact", [EgressHostRule(pattern=b)], [rule(wildcard, ["GET"])]),
-    ):
-        result[name] = EgressPolicy(
-            default_action="Deny", traffic_inspection="Full", host_rules=host_rules, rules=advanced
-        )
-    return result
 
 
 def requests_for(hosts: list[str], name: str) -> list[dict[str, Any]]:
@@ -178,14 +173,12 @@ def verify_case(case: dict[str, Any], policy: EgressPolicy, hosts: list[str]) ->
         return host.endswith(pattern[1:]) if pattern.startswith("*.") else host == pattern
 
     def allows(host: str, method: str) -> bool:
-        for entry in policy.rules:
+        for entry in policy.rules or ():
             match = entry.match
             assert match is not None and entry.action is not None
             if matches(match.host, host) and (match.methods is None or method in match.methods):
                 return entry.action.type == "Allow"
-        return any(
-            matches(entry.pattern, host) and entry.action == "Allow" for entry in policy.host_rules
-        )
+        return False
 
     results = {row["id"]: row for row in case["results"]}
     assert len(results) == len(case["requests"]), "missing or duplicate guest results"
@@ -235,7 +228,7 @@ async def measure(config: dict[str, Any], output: Path, selected: set[str]) -> N
     report: dict[str, Any] = {
         "sdk": version("azure-containerapps-sandbox"),
         "python": platform.python_version(),
-        "api": "2026-02-01-preview",
+        "api": DATA_PLANE_API_VERSION,
         "image": "python-3.13",
         "cases": [],
         "cleanup": False,
@@ -263,7 +256,7 @@ async def measure(config: dict[str, Any], output: Path, selected: set[str]) -> N
                 if selected and name not in selected:
                     continue
                 print(f"Creating {name}", flush=True)
-                case: dict[str, Any] = {"name": name, "policy": asdict(policy)}
+                case: dict[str, Any] = {"name": name, "policy": policy.as_dict()}
                 report["cases"].append(case)
                 save()
                 poller = await group.begin_create_sandbox(
@@ -271,7 +264,7 @@ async def measure(config: dict[str, Any], output: Path, selected: set[str]) -> N
                 )
                 sandbox = await poller.result()
                 try:
-                    case["effective_policy"] = asdict(await sandbox.get_egress_policy())
+                    case["effective_policy"] = (await sandbox.get_egress_policy()).as_dict()
                     inputs = requests_for(config["hosts"], name)
                     case["requests"] = inputs
                     program = GUEST.replace("PAYLOAD", repr(json.dumps(inputs)))
@@ -330,6 +323,7 @@ async def measure_adapter(config: dict[str, Any], output: Path, selected: set[st
     report: dict[str, Any] = {
         "sdk": version("azure-containerapps-sandbox"),
         "adapter": version("maf-sandbox-acas"),
+        "api": DATA_PLANE_API_VERSION,
         "cases": [],
         "cleanup": False,
     }
@@ -353,8 +347,8 @@ async def measure_adapter(config: dict[str, Any], output: Path, selected: set[st
         for name, policy in policies(config["hosts"]).items():
             if name in {"deny-first", "deny-last", "connect"} or selected and name not in selected:
                 continue
-            entries: list[str | CoreEgressRule] = [entry.pattern for entry in policy.host_rules]
-            for entry in policy.rules:
+            entries: list[str | CoreEgressRule] = []
+            for entry in policy.rules or ():
                 assert entry.match is not None
                 methods = tuple(entry.match.methods) if entry.match.methods is not None else None
                 entries.append(CoreEgressRule(entry.match.host, methods))

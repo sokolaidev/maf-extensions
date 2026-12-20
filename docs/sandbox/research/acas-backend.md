@@ -10,6 +10,52 @@
 - ACAS working-directory preparation preserves existing directories and creates missing directories with guest authority, refusing if that creation fails. The service stat exposes no ownership, so the host-authority file plane — which mints root-owned directories — cannot be bounded by an ownership check and is not used for preparation.
 - ACAS remains the reference `MICROVM` backend and the only shipped backend that declares directory listing. It is a remote, billable service: live evidence is separate from offline tests and must be run with disposable groups and explicit cleanup.
 
+## SDK 1.0.0b3 and non-root files
+
+On 2026-12-20, [#3592](https://github.com/sokolaidev/maf-extensions/issues/3592) exercised Azure Container Apps Sandboxes in Sweden Central using host Python 3.13.12, `azure-containerapps-sandbox==1.0.0b3` and API `2026-09-01-preview`. The imported controls were the public Bicep image at `sha256:5cbc92f215bec46238ffa5e61f720b9c5a0f414a610d84807f2fef93d2e49f6c` and `python-nonroot:3.13`. The separate egress tests used `mcr.microsoft.com/devcontainers/python:3.13-bookworm` because the Bicep runtime has no `curl`.
+
+### Effective identity
+
+The commands measured `id -u`, `id -g` and `id -G` inside the guest. The SDK's generated operations expose the process settings and directory options missing from the convenience helpers. The adapter continues to use the image default.
+
+| Setting | UID | GID | Groups | Outcome |
+|---|---:|---:|---|---|
+| Bicep default | 0 | 0 | 0 | Root control |
+| Python non-root default | 10001 | 10001 | 10001 | Image user |
+| Command user `nobody` on either image | 65534 | 65534 | 65534 | Applied |
+| Command user `10001` or `10002` on either image | — | — | — | HTTP 500, user lookup failed in the container's passwd database |
+| Container security context on Bicep, user 10001 and group 10002 | 10001 | 10002 | 10002 | Applied |
+| Pod security context on Bicep, same user and group plus supplemental group 10003 | 10001 | 10002 | 10002, 10003 | Applied |
+
+Both security contexts requested `runAsNonRoot`. The pod source required top-level CPU and memory even with container resources specified. Omitting them returned HTTP 400 for the plain pod control too. No successful identity request silently retained the root default. The numeric command-user failures were repeatable, so the probe disables retries on these requests. With default retries the sandbox could auto-suspend before the last attempt and return HTTP 409 instead.
+
+### File authority
+
+Guest `stat` measured the following paths. Each row tested creating a sibling, appending to an input and removing that input. Root succeeded throughout. The non-root results below describe the same operations in a separate sandbox.
+
+| Creation method | Owner and group under the non-root image | Mode | UID 10001 |
+|---|---|---|---|
+| Guest creates the work directory below `/tmp` and a staging directory inside it | 10001:10001 | 0755 | All three succeeded |
+| Guest stages the input and produces the artifact | 10001:10001 | 0644 | Writable and removable |
+| Native `write_file(create_dirs=True)` inside the work directory or directly below `/` | 0:0 | Parent 0755, file 0644 | All three denied |
+| Native `create_directory(create_parents=True, mode=0o751)` | 0:0 | Both new directories 0751 | All three denied |
+
+The explicit mode lets the guest traverse the parent to measure the child. At 0750 the non-root guest could not stat the child. The service honored the requested directory mode without transferring ownership. The root control's guest-created directories and files were 0:0 with modes 0755 and 0644 respectively.
+
+With HTTP egress set to deny by default and no allow rules, both SDK clients staged `input` through guest execution, generated `input-output`, checked the size and streamed back exactly 12 bytes on first use and after reopening the same sandbox. The adapter's root control returned the same bytes through bounded `read_file`. UID 10001 failed the service-owned removal probe and the adapter refused `FILES_OUT` on cold acquisition and warm reuse. With only `EXEC` and `FILES_IN`, guest staging and bounded stdout returned the expected bytes both times. This does not qualify adapter file retrieval for that user. No imported Wolfi diagram image was available, so PNG retrieval remains unverified.
+
+**Recommendation for [#3588](https://github.com/sokolaidev/maf-extensions/issues/3588).** Qualify output collection in the prepared working directory on the actual sandbox, with guest creation, a bounded read and verified cleanup. A failed removal under a root-owned parent predicted the native staging failure but did not predict the guest-owned result. Keep deletion and host-tool checks independent. Retain the root diagram target pending a live non-root PNG test.
+
+### Migration checks and reproduction
+
+The SDK's public stat and list methods expose the symlink, directory, target and integer mode fields tracked in [#136](https://github.com/sokolaidev/maf-extensions/issues/136). The adapter checks the models' mapping values before coercion and suppresses the listing callback that supplies an empty list for missing entries. Generated-client tests reject missing or malformed type flags and missing or null listings. The native path race and special-file limits in the [ACAS guide](../backends/acas.md#native-reads-retain-a-confinement-residual) remain. Bounded execution still streams through the shared pipeline because the SDK may buffer HTTP errors. The retry observer still distinguishes an interrupted 429 sleep from a guest deadline. The disabled-state test uses a simulated service response.
+
+All 63 live ACAS tests passed with no skips, including stopped-sandbox resume, lifecycle recovery, egress, symlinks and byte capture. Both permission cases passed again with randomized guest paths. The final group inventory contained zero sandboxes, matching the initial inventory.
+
+The separate [exec research probe](../../../scripts/probe_acas_exec_bytes.py) again exited 1 because the experimental single-response base64 envelope truncated at 1,048,576 bytes with guest exit 137. The 65,536-byte case, direct binary files and concurrent FIFO readers at 1 MiB per stream returned exact bytes. The probe found no capture directories or sandboxes left in its scope. The production adapter continues to use chunked retrieval.
+
+Configure the [live suite](../../../packages/maf-sandbox-acas/tests/test_acas_e2e.py) with the sandbox group settings, `MAF_SANDBOX_ACAS_E2E_IMAGE`, `MAF_SANDBOX_ACAS_E2E_NONROOT_IMAGE` and a curl-capable `MAF_SANDBOX_ACAS_E2E_EGRESS_IMAGE`. Set `MAF_SANDBOX_ACAS_E2E_QUALIFY=1` and run `uv run --locked pytest packages/maf-sandbox-acas/tests/test_acas_e2e.py packages/maf-sandbox-acas/tests/test_acas_exec_bytes_e2e.py -s -ra`. This creates billable resources. The permissions cases require both imported images and verify an empty label-scoped inventory after disposal.
+
 ## Group identity declaration proposal for #1170
 
 The separate description model was adopted for implementation. The operational API and its limits live in [configured group identity](../backends/acas.md#report-configured-group-identity) and [host-configured identity descriptions](../hosts.md#host-configured-identity-descriptions). The proposal below records the decision and alternatives.

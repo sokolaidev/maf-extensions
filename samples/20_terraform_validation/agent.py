@@ -1,7 +1,7 @@
 """Validate one deliberately invalid module with either engine on Docker or ACAS."""
 
 # /// script
-# requires-python = ">=3.12"
+# requires-python = ">=3.13"
 # dependencies = [
 #     "agent-framework-openai",
 #     "azure-core[aio]",
