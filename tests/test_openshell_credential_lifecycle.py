@@ -577,6 +577,54 @@ def test_issuer_journal_is_an_independent_copy(probe):
         assert issuer.journal() == [{"mode": "ok", "generation": 1}]
 
 
+@pytest.mark.parametrize(
+    "fault", ["action", "code", "retry", "missing_error", "wrong_grant", "duplicate"]
+)
+def test_terminal_grant_requires_correlated_issuer_and_parked_status(probe, fault):
+    client = NS(pb=NS(PROVIDER_CREDENTIAL_REFRESH_RECOVERY_ACTION_REAUTHORIZE=2))
+    initial = dict(mode="ok", valid_material=True, grant_number=1)
+    rejected = dict(mode="invalid_grant", valid_material=True, grant_number=1)
+    events = [initial, rejected]
+    fields = {"last_error_time"}
+    status = NS(
+        status="reauthorization_required",
+        failure_code="oauth_invalid_grant",
+        recovery_action=2,
+        HasField=fields.__contains__,
+    )
+    probe.require_reauthorization(client, status, events, initial)
+    if fault == "action":
+        status.recovery_action = 1
+    elif fault == "code":
+        status.failure_code = "oauth_invalid_client"
+    elif fault == "retry":
+        fields.add("next_refresh_time")
+    elif fault == "missing_error":
+        fields.clear()
+    elif fault == "wrong_grant":
+        rejected["grant_number"] = 2
+    else:
+        events.append(rejected)
+    with pytest.raises(RuntimeError, match="invalid_grant"):
+        probe.require_reauthorization(client, status, events, initial)
+
+
+def test_grant_profiles_require_continuous_origin_history(probe, monkeypatch):
+    calls = []
+
+    async def measure(fixture, ip, ca_file, *, origin, reauthorize=False):
+        calls.append(reauthorize)
+        if reauthorize:
+            origin.advance([{"path": "/first"}])
+        else:
+            origin.advance([], expected=[])
+
+    monkeypatch.setattr(probe, "measure_credentials", measure)
+    with pytest.raises(RuntimeError, match="continuity"):
+        asyncio.run(probe.measure_credential_profiles(None, "127.0.0.1", None))
+    assert calls == [True, False]
+
+
 @pytest.mark.parametrize("lost_detach_ack", [False, True])
 def test_transition_journal_and_cleanup_survive_guest_start_failure(
     probe, monkeypatch, tmp_path, lost_detach_ack
@@ -970,6 +1018,14 @@ def test_persistent_control_session_requires_finite_budget(probe, seconds):
         "generation_timeout",
         "generation_late_success",
         "generation_expiry",
+        "grant_delivered",
+        "grant_refused",
+        "grant_expiry",
+        "grant_retry",
+        "grant_reused",
+        "grant_same_reference",
+        "grant_old_uses_new",
+        "grant_disconnected",
     ],
 )
 def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
@@ -977,6 +1033,8 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
 ):
     from collections import defaultdict
     from urllib.parse import urlsplit
+
+    reauthorize = str(fault).startswith("grant_")
 
     async def transport(guest, profile, client, mint, ip, host, reconcile, record, *, detach=None):
         assert mint == state.issuer.latest
@@ -1059,11 +1117,19 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
 
     class Retryable(Exception):
         def code(self):
-            return "unavailable"
+            return "precondition" if reauthorize else "unavailable"
 
     class Issuer:
-        def __init__(self):
+        def __init__(self, *, refresh_token=False):
+            assert refresh_token == reauthorize
+            self.grant = 1
             self.events, self.latest, self.mode = [], {}, "ok"
+
+        def replace_grant(self):
+            assert self.mode == "invalid_grant"
+            self.mode = "ok"
+            if fault != "grant_reused":
+                self.grant += 1
 
         def __enter__(self):
             return self
@@ -1079,6 +1145,8 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
             self.latest = dict(
                 generation=generation,
                 mode="ok",
+                valid_material=True,
+                grant_number=self.grant,
                 at=state.now + generation,
                 expires_at=state.now + 300,
                 authorization_sha256=str(generation),
@@ -1097,7 +1165,7 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
 
     class Profile:
         def __init__(self, issuer):
-            state.issuer = issuer
+            self.token_issuer = state.issuer = issuer
             self.profile_id, self.provider, self.provider_id, self.env_key = (
                 "profile",
                 "provider",
@@ -1116,10 +1184,27 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
 
         def rotate(self, client):
             if state.issuer.mode != "ok":
-                state.issuer.events.append(dict(mode=state.issuer.mode, at=state.now))
+                state.issuer.events.append(
+                    dict(mode=state.issuer.mode, at=state.now, valid_material=True, grant_number=1)
+                )
                 raise Retryable()
 
         def refresh_status(self, client):
+            if reauthorize:
+                rejected = state.issuer.mode == "invalid_grant"
+                configured = state.epoch > state.issuer.latest["generation"]
+                return NS(
+                    status="reauthorization_required"
+                    if rejected
+                    else "configured"
+                    if configured
+                    else "refreshed",
+                    expiration_time=NS(seconds=state.issuer.latest["expires_at"], nanos=0),
+                    failure_code="oauth_invalid_grant" if rejected else "",
+                    recovery_action=2 if rejected else 0,
+                    HasField=lambda name: rejected and name == "last_error_time",
+                    SerializeToString=lambda: b"synthetic-grant-material",
+                )
             return NS(
                 status="refreshed",
                 expiration_time=NS(seconds=state.issuer.latest["expires_at"], nanos=0),
@@ -1183,6 +1268,8 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
             return self.ready
 
         async def capture_current(self, slot="current"):
+            if fault == "grant_same_reference":
+                return "original"
             if state.path in probe.PROFILE_EDIT_PATHS:
                 if fault == "winner_old_reference":
                     state.winner_captures += 1
@@ -1197,6 +1284,15 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
         async def request(self, url, source):
             state.requests += 1
             target = urlsplit(url)
+            if state.issuer.mode == "invalid_grant":
+                if fault == "grant_expiry":
+                    state.now = state.issuer.latest["expires_at"] - 34
+                if fault == "grant_retry":
+                    state.issuer.events.append(dict(mode="invalid_grant"))
+                if source == "original" and fault == "grant_disconnected":
+                    return dict(guest={"error": "RemoteDisconnected", "errno": None})
+                if source == "original" and fault == "grant_refused":
+                    return dict(guest=dict(status=500, body='{"error":"credential_unavailable"}'))
             narrowing = state.path == "/provider/other" and target.path == "/provider/ok"
             restoring = state.restoring
             delayed = state.pending
@@ -1227,6 +1323,7 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
                 and fault != "detach_fresh_delivered"
                 or source == "original"
                 and state.epoch > 1
+                and fault != "grant_old_uses_new"
             ):
                 if state.attaches == 2 and fault == "expiry_after":
                     state.now = state.recovered["expires_at"] - 34
@@ -1295,13 +1392,50 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
         report={},
         save=lambda: None,
         client=NS(
-            image="image", grpc=NS(RpcError=Retryable, StatusCode=NS(UNAVAILABLE="unavailable"))
+            image="image",
+            pb=NS(PROVIDER_CREDENTIAL_REFRESH_RECOVERY_ACTION_REAUTHORIZE=2),
+            grpc=NS(
+                RpcError=Retryable,
+                StatusCode=NS(UNAVAILABLE="unavailable", FAILED_PRECONDITION="precondition"),
+            ),
         ),
         owners=[owner],
         disposed=set(),
         acquire=acquire,
         dispose=dispose,
     )
+    if reauthorize:
+        trial = probe.measure_credentials(
+            fixture, "10.23.45.67", tmp_path / "ca.pem", reauthorize=True
+        )
+        failures = {
+            "grant_expiry": "expiry",
+            "grant_retry": "unexpected issuer request",
+            "grant_reused": "distinct bearer",
+            "grant_same_reference": "launch reference",
+            "grant_old_uses_new": "unattributed credential propagation",
+            "grant_disconnected": "unattributed guest traffic",
+        }
+        if fault in failures:
+            with pytest.raises(RuntimeError, match=failures[fault]):
+                asyncio.run(trial)
+        else:
+            asyncio.run(trial)
+            cases = {row["case"]: row for row in fixture.report["reauthorization"]["cases"]}
+            assert len(cases) == 11 and all(row["passed"] for row in cases.values())
+            assert cases["saved_reference_after_invalid_grant"]["outcome"] == (
+                "credential_unavailable"
+                if fault == "grant_refused"
+                else "original_bearer_delivered"
+            )
+            assert state.epoch == 2
+        evidence = fixture.report["reauthorization"]
+        assert evidence["characterization_completed"] == (fault not in failures)
+        assert not evidence["qualification_passed"]
+        assert evidence["provider_and_profile_cleanup_verified"]
+        assert "synthetic-grant-material" not in json.dumps(evidence)
+        assert cleanup == ["detach", "guest", "sandbox", "profile"]
+        return
     if fault is None or fault == "generation":
         asyncio.run(probe.measure_credentials(fixture, "10.23.45.67", tmp_path / "ca.pem"))
         window = fixture.report["credentials"]["detach_window"]

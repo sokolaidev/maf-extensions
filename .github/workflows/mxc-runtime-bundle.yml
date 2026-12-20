@@ -7,7 +7,7 @@ on:
         required: false
         type: string
       promote:
-        description: "Promote verified ZIPs after reviewing provenance and redistribution notices (blank run uses the pinned v1 build)"
+        description: "Promote verified ZIPs after reviewing provenance and redistribution notices (blank run uses the pinned build)"
         type: boolean
         default: false
 

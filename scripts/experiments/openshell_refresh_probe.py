@@ -44,8 +44,10 @@ def select_refresh_status(response, provider, provider_id, key, strategy):
 class TokenIssuer:
     """Serve synthetic OAuth tokens on loopback and retain only digest evidence."""
 
-    def __init__(self):
+    def __init__(self, *, refresh_token=False):
         self.client_secret = secrets.token_hex(24)
+        self.refresh_token = secrets.token_hex(24) if refresh_token else None
+        self.grant_number = 1 if refresh_token else 0
         self.lock = threading.Lock()
         self.mode = "ok"
         self.ttl = 90
@@ -63,18 +65,18 @@ class TokenIssuer:
                 if self.path != "/token" or not 0 < length <= 4096:
                     self.send_error(400)
                     return
-                fields = parse_qs(self.rfile.read(length).decode())
-                valid = fields == {
-                    "grant_type": ["client_credentials"],
-                    "client_id": ["spike1797"],
-                    "client_secret": [issuer.client_secret],
-                }
+                fields = parse_qs(self.rfile.read(length).decode(), keep_blank_values=True)
                 with issuer.lock:
                     if len(issuer.events) >= 512:
                         self.send_error(503)
                         return
+                    grant = "refresh_token" if issuer.refresh_token else "client_credentials"
+                    expected = {"grant_type": grant, **issuer.material()}
+                    valid = fields == {key: [value] for key, value in expected.items()}
                     mode = issuer.mode if valid else "invalid_client"
                     event = {"mode": mode, "valid_material": valid, "at": time.time()}
+                    if issuer.refresh_token:
+                        event["grant_number"] = issuer.grant_number if valid else None
                     if mode == "ok":
                         issuer.generation += 1
                         token = "spike-only-" + secrets.token_hex(24)
@@ -123,6 +125,25 @@ class TokenIssuer:
         with self.lock:
             self.mode, self.ttl = mode, ttl
 
+    def material(self):
+        """Return only the material declared for this synthetic grant."""
+        if self.refresh_token:
+            return {"client_id": "spike1797", "refresh_token": self.refresh_token}
+        return {"client_id": "spike1797", "client_secret": self.client_secret}
+
+    def replace_grant(self):
+        """Accept only a new synthetic grant after the previous one was rejected."""
+        with self.lock:
+            if (
+                not self.refresh_token
+                or not self.events
+                or self.events[-1]["mode"] != "invalid_grant"
+            ):
+                raise RuntimeError("no rejected refresh grant to replace")
+            self.refresh_token = secrets.token_hex(24)
+            self.grant_number += 1
+            self.mode = "ok"
+
     def snapshot(self):
         with self.lock:
             return dict(self.latest)
@@ -143,16 +164,22 @@ class RefreshProfile(CredentialProfile):
     def __init__(self, token_issuer):
         super().__init__()
         self.token_issuer = token_issuer
+        self.secret_key = "refresh_token" if token_issuer.refresh_token else "client_secret"
+
+    def strategy(self, client):
+        if self.secret_key == "refresh_token":
+            return client.pb.PROVIDER_CREDENTIAL_REFRESH_STRATEGY_OAUTH2_REFRESH_TOKEN
+        return client.pb.PROVIDER_CREDENTIAL_REFRESH_STRATEGY_OAUTH2_CLIENT_CREDENTIALS
 
     def build_profile(self, client):
         profile = super().build_profile(client)
         refresh = profile.credentials[0].refresh
-        refresh.strategy = client.pb.PROVIDER_CREDENTIAL_REFRESH_STRATEGY_OAUTH2_CLIENT_CREDENTIALS
+        refresh.strategy = self.strategy(client)
         refresh.token_url = self.token_issuer.url
         refresh.refresh_before.seconds = 75
         refresh.max_lifetime.seconds = 300
         refresh.material.add(name="client_id", required=True)
-        refresh.material.add(name="client_secret", required=True, secret=True)
+        refresh.material.add(name=self.secret_key, required=True, secret=True)
         return profile
 
     def configure_refresh(self, client):
@@ -162,12 +189,9 @@ class RefreshProfile(CredentialProfile):
                 provider=self.provider,
                 credential_key=self.env_key,
                 workspace_scope=client.scope,
-                strategy=client.pb.PROVIDER_CREDENTIAL_REFRESH_STRATEGY_OAUTH2_CLIENT_CREDENTIALS,
-                material={
-                    "client_id": "spike1797",
-                    "client_secret": self.token_issuer.client_secret,
-                },
-                secret_material_keys=["client_secret"],
+                strategy=self.strategy(client),
+                material=self.token_issuer.material(),
+                secret_material_keys=[self.secret_key],
                 request_id=str(uuid.uuid4()),
             ),
         )
@@ -195,7 +219,7 @@ class RefreshProfile(CredentialProfile):
             self.provider,
             self.provider_id,
             self.env_key,
-            client.pb.PROVIDER_CREDENTIAL_REFRESH_STRATEGY_OAUTH2_CLIENT_CREDENTIALS,
+            self.strategy(client),
         )
 
     def prepare_workspace(self, client):

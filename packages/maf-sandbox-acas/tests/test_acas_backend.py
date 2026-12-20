@@ -1111,6 +1111,23 @@ class _GuestSandboxClient(_FakeSandboxClient):
     async def exec(self, command: str, *, working_directory: str):
         if shlex.split(command)[:2] == ["sh", "-c"]:
             return SimpleNamespace(exit_code=0, stdout="", stderr="")
+        if command.startswith("umask 077; mkdir -- "):
+            parts = shlex.split(command)
+            directory = parts[4]
+            marker, redirect, path = parts[parts.index("printf") + 2 :][:3]
+            assert redirect == ">"
+            assert working_directory == "/" and path == directory + "/probe"
+            assert posixpath.dirname(directory) in self.files
+            assert directory not in self.files
+            self.files[directory] = None
+            self.files[path] = marker.encode("ascii")
+            return _GuestAnswer()
+        if command.startswith("rm -f -- ") and ".maf-output-" in command:
+            parts = shlex.split(command)
+            assert parts[4:7] == ["&&", "rmdir", "--"]
+            del self.files[parts[3]]
+            del self.files[parts[7]]
+            return _GuestAnswer()
         tokens = shlex.split(command)
         if len(tokens) == 6 and tokens[2:5] == ["mkdir", "-p", "--"]:
             # Guest-authority working-directory preparation (#1339): the exact
@@ -1280,8 +1297,98 @@ class TestImageCommandProbes:
         asyncio.run(scenario())
 
 
+class TestGuestOutputs:
+    @pytest.mark.parametrize("required", [Capability.HOST_TOOLS, Capability.FILES_DELETE])
+    def test_removal_refusal_does_not_veto_cold_or_warm_outputs(self, required):
+        client = _GuestGroupClient(_guest_removing(False))
+        backend = _backend_with(client)
+        key = SandboxKey("outputs", "thread", "agent")
+        spec = replace(
+            _spec_requiring(Capability.EXEC, Capability.FILES_IN, Capability.FILES_OUT),
+            work_dir="/workspace/user's work",
+        )
+        mixed = replace(spec, requires=spec.requires | {required})
+
+        async def scenario():
+            with pytest.raises(SandboxCapabilityNotSupported, match=str(required)):
+                await backend.acquire(key, mixed)
+            first = await backend.acquire(key, spec)
+            again = await backend.acquire(key, spec)
+            assert first.instance_id == again.instance_id
+            assert client.create_calls == 2 and len(client.probes) == 1
+            assert not any(".maf-output-" in p for p in client.files[first.sandbox_id])
+            with pytest.raises(SandboxCapabilityNotSupported, match=str(required)):
+                await backend.acquire(key, mixed)
+            assert len(client.probes) == 2
+
+        asyncio.run(scenario())
+
+    @pytest.mark.parametrize("warm", [False, True])
+    def test_read_only_base_refuses_outputs_without_poisoning_the_image(
+        self, monkeypatch, warm, caplog
+    ):
+        client = _GuestGroupClient(_guest_removing(True))
+        backend = _backend_with(client)
+        key = SandboxKey("outputs", "thread", "agent")
+        spec = _spec_requiring(Capability.FILES_OUT)
+        original = _GuestSandboxClient.exec
+
+        async def refuse(self, command, *, working_directory):
+            if ".maf-output-" in command:
+                return _GuestAnswer(exit_code=10)
+            return await original(self, command, working_directory=working_directory)
+
+        async def scenario():
+            if warm:
+                await backend.acquire(key, spec)
+            with monkeypatch.context() as patch:
+                patch.setattr(_GuestSandboxClient, "exec", refuse)
+                with caplog.at_level(logging.INFO, logger="maf_sandbox_acas"):
+                    with pytest.raises(SandboxCapabilityNotSupported, match="guest-writable"):
+                        await backend.acquire(key, spec)
+                assert "sandbox reused" not in caplog.text
+            assert client.deleted == ([] if warm else ["sbx-1"])
+            await backend.acquire(key, spec)
+            assert client.create_calls == (1 if warm else 2)
+
+        asyncio.run(scenario())
+
+    @pytest.mark.parametrize("fault", ["wrong", "oversize", "timeout", "cancel", "cleanup"])
+    def test_incomplete_probe_invalidates_warm_sandbox(self, monkeypatch, fault):
+        client = _GuestGroupClient(_guest_removing(True))
+        backend = _backend_with(client)
+        key = SandboxKey("outputs", "thread", "agent")
+        spec = _spec_requiring(Capability.FILES_OUT)
+        original = _GuestSandboxClient.exec
+
+        async def corrupt(self, path):
+            if fault == "timeout":
+                raise TimeoutError
+            if fault == "cancel":
+                raise asyncio.CancelledError
+            return b"x" * (33 if fault == "oversize" else 32)
+
+        async def leave_directory(self, command, *, working_directory):
+            if command.startswith("rm -f -- "):
+                return _GuestAnswer()
+            return await original(self, command, working_directory=working_directory)
+
+        async def scenario():
+            await backend.acquire(key, spec)
+            if fault == "cleanup":
+                monkeypatch.setattr(_GuestSandboxClient, "exec", leave_directory)
+            else:
+                monkeypatch.setattr(_GuestSandboxClient, "read_file", corrupt)
+            error = asyncio.CancelledError if fault == "cancel" else SandboxCapabilityNotSupported
+            with pytest.raises(error):
+                await backend.acquire(key, spec)
+            assert client.deleted == ["sbx-1"]
+
+        asyncio.run(scenario())
+
+
 class TestAnImageWhoseGuestIsNotRoot:
-    """Acquisition checks guest removal compatibility before serving writing workloads."""
+    """The service-owned removal check gates host tools and deletion."""
 
     @staticmethod
     def _key(scope: str = "scope-a") -> SandboxKey:
@@ -1290,7 +1397,6 @@ class TestAnImageWhoseGuestIsNotRoot:
     @pytest.mark.parametrize(
         "capability,answer",
         [
-            (Capability.FILES_OUT, _guest_removing(False)),
             (Capability.HOST_TOOLS, _guest_removing(False)),
             (Capability.FILES_DELETE, _guest_removing(False)),
             (Capability.FILES_DELETE, _GuestAnswer(exit_code=127)),
@@ -1563,23 +1669,6 @@ class TestAnImageWhoseGuestIsNotRoot:
         assert backend._guest_removals == {}
         assert not next(iter(backend._registry.values())).probed
 
-    def test_a_workload_collecting_outputs_is_refused(self):
-        from maf_sandbox import SandboxCapabilityNotSupported
-
-        client = _GuestGroupClient(_guest_removing(False))
-        backend = _backend_with(client)
-
-        with pytest.raises(SandboxCapabilityNotSupported) as refusal:
-            asyncio.run(
-                backend.acquire(self._key(), _spec_requiring(Capability.EXEC, Capability.FILES_OUT))
-            )
-
-        message = str(refusal.value)
-        assert "files_out" in message
-        assert "could not remove the file plane's probe file" in message
-        assert "python-nonroot:3.13" in message
-        assert "USER is root" in message
-
     def test_a_refusal_names_the_artefact_that_booted(self):
         """`image_id` wins at create, so a message naming `image` alone sends an operator to
         an artefact that was never run."""
@@ -1590,7 +1679,9 @@ class TestAnImageWhoseGuestIsNotRoot:
 
         with pytest.raises(SandboxCapabilityNotSupported) as refusal:
             asyncio.run(
-                backend.acquire(self._key(), _spec_requiring(Capability.EXEC, Capability.FILES_OUT))
+                backend.acquire(
+                    self._key(), _spec_requiring(Capability.EXEC, Capability.HOST_TOOLS)
+                )
             )
 
         assert "pinned-id" in str(refusal.value), str(refusal.value)
@@ -1659,7 +1750,7 @@ class TestAnImageWhoseGuestIsNotRoot:
         ), "a spec requiring only FILES_DELETE never probed"
 
     def test_both_reasons_are_named_when_a_spec_asks_for_both(self):
-        """One message rather than two acquires: a caller that drops `FILES_OUT` on the strength
+        """One message rather than two acquires: a caller that drops `HOST_TOOLS` on the strength
         of the first refusal would otherwise meet the second on the next call."""
         from maf_sandbox import SandboxCapabilityNotSupported
 
@@ -1670,13 +1761,15 @@ class TestAnImageWhoseGuestIsNotRoot:
             asyncio.run(
                 backend.acquire(
                     self._key(),
-                    _spec_requiring(Capability.EXEC, Capability.FILES_OUT, Capability.FILES_DELETE),
+                    _spec_requiring(
+                        Capability.EXEC, Capability.HOST_TOOLS, Capability.FILES_DELETE
+                    ),
                 )
             )
 
         message = str(refusal.value)
-        assert "files_delete" in message and "files_out" in message, message
-        assert "Permission denied" in message, message
+        assert "files_delete" in message and "host_tools" in message, message
+        assert "writable transport markers" in message, message
         assert "did not demonstrate removal" in message, message
 
     def test_a_root_guest_is_served(self):
@@ -1684,7 +1777,7 @@ class TestAnImageWhoseGuestIsNotRoot:
         backend = _backend_with(client)
 
         sandbox = asyncio.run(
-            backend.acquire(self._key(), _spec_requiring(Capability.EXEC, Capability.FILES_OUT))
+            backend.acquire(self._key(), _spec_requiring(Capability.EXEC, Capability.HOST_TOOLS))
         )
 
         assert sandbox.sandbox_id == "sbx-1"
@@ -1764,7 +1857,7 @@ class TestAnImageWhoseGuestIsNotRoot:
         backend = _backend_with(client)
 
         sandbox = asyncio.run(
-            backend.acquire(self._key(), _spec_requiring(Capability.EXEC, Capability.FILES_OUT))
+            backend.acquire(self._key(), _spec_requiring(Capability.EXEC, Capability.HOST_TOOLS))
         )
 
         assert sandbox.sandbox_id == "sbx-1"
@@ -1815,7 +1908,7 @@ class TestAnImageWhoseGuestIsNotRoot:
 
     def test_an_unreadable_probe_refuses_only_deletion(self):
         """One refusal names both sets, and an unknown removal still splits them: the spec keeps
-        `FILES_OUT`, which is served on no evidence, and loses only `FILES_DELETE`."""
+        `HOST_TOOLS`, which is served on no evidence, and loses only `FILES_DELETE`."""
         from maf_sandbox import SandboxCapabilityNotSupported
 
         client = _GuestGroupClient(RuntimeError("no shell in this image"))
@@ -1825,13 +1918,15 @@ class TestAnImageWhoseGuestIsNotRoot:
             asyncio.run(
                 backend.acquire(
                     self._key(),
-                    _spec_requiring(Capability.EXEC, Capability.FILES_OUT, Capability.FILES_DELETE),
+                    _spec_requiring(
+                        Capability.EXEC, Capability.HOST_TOOLS, Capability.FILES_DELETE
+                    ),
                 )
             )
 
         message = str(refusal.value)
         assert "files_delete" in message
-        assert "files_out" not in message, message
+        assert "host_tools" not in message, message
         assert "Permission denied" not in message, message
 
     def test_an_unreadable_probe_warns_about_nothing(self, caplog):
@@ -1850,7 +1945,7 @@ class TestAnImageWhoseGuestIsNotRoot:
         backend = _backend_with(client)
 
         assert asyncio.run(
-            backend.acquire(self._key(), _spec_requiring(Capability.EXEC, Capability.FILES_OUT))
+            backend.acquire(self._key(), _spec_requiring(Capability.EXEC, Capability.HOST_TOOLS))
         )
 
     def test_stdout_without_a_removal_is_inconclusive(self):
@@ -1858,7 +1953,7 @@ class TestAnImageWhoseGuestIsNotRoot:
         backend = _backend_with(client)
 
         assert asyncio.run(
-            backend.acquire(self._key(), _spec_requiring(Capability.EXEC, Capability.FILES_OUT))
+            backend.acquire(self._key(), _spec_requiring(Capability.EXEC, Capability.HOST_TOOLS))
         )
 
     def test_a_completed_inconclusive_probe_is_asked_only_once(self):
@@ -1871,7 +1966,7 @@ class TestAnImageWhoseGuestIsNotRoot:
         """
         client = _GuestGroupClient(_GuestAnswer(stdout="", stderr="not found", exit_code=127))
         backend = _backend_with(client)
-        spec = _spec_requiring(Capability.EXEC, Capability.FILES_OUT)
+        spec = _spec_requiring(Capability.EXEC, Capability.HOST_TOOLS)
 
         asyncio.run(backend.acquire(self._key(), spec))  # cold: probes and records
         asyncio.run(backend.acquire(self._key(), spec))  # warm: the memo answers
@@ -1883,7 +1978,7 @@ class TestAnImageWhoseGuestIsNotRoot:
         """A transport failure records no verdict, so a warm acquire retries immediately."""
         client = _GuestGroupClient(RuntimeError("transport dropped"))
         backend = _backend_with(client)
-        spec = _spec_requiring(Capability.EXEC, Capability.FILES_OUT)
+        spec = _spec_requiring(Capability.EXEC, Capability.HOST_TOOLS)
 
         asyncio.run(backend.acquire(self._key(), spec))
         asyncio.run(backend.acquire(self._key(), spec))
@@ -1897,7 +1992,7 @@ class TestAnImageWhoseGuestIsNotRoot:
         reference is the service's to repoint, so the memo describes the previous one."""
         client = _GuestGroupClient(_guest_removing(True))
         backend = _backend_with(client)
-        spec = _spec_requiring(Capability.EXEC, Capability.FILES_OUT)
+        spec = _spec_requiring(Capability.EXEC, Capability.HOST_TOOLS)
 
         asyncio.run(backend.acquire(self._key("scope-a"), spec))
         asyncio.run(backend.acquire(self._key("scope-a"), spec))  # warm: the memo answers
@@ -2392,10 +2487,10 @@ class TestAnImageWhoseGuestIsNotRoot:
 
         assert answered is False, "the losing probe reported its failure over the measurement"
         assert backend._guest_removals[identity].removal is False
-        with pytest.raises(SandboxCapabilityNotSupported, match="files_out"):
+        with pytest.raises(SandboxCapabilityNotSupported, match="host_tools"):
             asyncio.run(
                 backend.acquire(
-                    self._key("scope-b"), _spec_requiring(Capability.EXEC, Capability.FILES_OUT)
+                    self._key("scope-b"), _spec_requiring(Capability.EXEC, Capability.HOST_TOOLS)
                 )
             )
 
@@ -2424,7 +2519,7 @@ class TestAnImageWhoseGuestIsNotRoot:
 
         client = _GuestGroupClient(_guest_removing(False))
         backend = _backend_with(client)
-        spec = _spec_requiring(Capability.EXEC, Capability.FILES_OUT)
+        spec = _spec_requiring(Capability.EXEC, Capability.HOST_TOOLS)
 
         for scope in ("scope-a", "scope-b"):
             with pytest.raises(SandboxCapabilityNotSupported):
@@ -2446,7 +2541,7 @@ class TestAnImageWhoseGuestIsNotRoot:
 
         with pytest.raises(SandboxCapabilityNotSupported):
             asyncio.run(
-                backend.acquire(key, _spec_requiring(Capability.EXEC, Capability.FILES_OUT))
+                backend.acquire(key, _spec_requiring(Capability.EXEC, Capability.HOST_TOOLS))
             )
 
         assert client.create_calls == 0
@@ -2462,7 +2557,9 @@ class TestAnImageWhoseGuestIsNotRoot:
 
         with pytest.raises(SandboxCapabilityNotSupported):
             asyncio.run(
-                backend.acquire(self._key(), _spec_requiring(Capability.EXEC, Capability.FILES_OUT))
+                backend.acquire(
+                    self._key(), _spec_requiring(Capability.EXEC, Capability.HOST_TOOLS)
+                )
             )
 
         assert client.deleted == ["sbx-1"]
@@ -2480,7 +2577,7 @@ class TestAnImageWhoseGuestIsNotRoot:
 
         with pytest.raises(SandboxCapabilityNotSupported):
             asyncio.run(
-                backend.acquire(key, _spec_requiring(Capability.EXEC, Capability.FILES_OUT))
+                backend.acquire(key, _spec_requiring(Capability.EXEC, Capability.HOST_TOOLS))
             )
 
         assert client.deleted == []
@@ -2519,7 +2616,7 @@ class TestAnImageWhoseGuestIsNotRoot:
 
         async def scenario():
             acquire = asyncio.create_task(
-                backend.acquire(key, _spec_requiring(Capability.EXEC, Capability.FILES_OUT))
+                backend.acquire(key, _spec_requiring(Capability.EXEC, Capability.HOST_TOOLS))
             )
             await entered.wait()
             assert await backend.dispose(key) is None
@@ -2548,7 +2645,7 @@ class TestAnImageWhoseGuestIsNotRoot:
 
         with pytest.raises(SandboxCapabilityNotSupported):
             asyncio.run(
-                backend.acquire(key, _spec_requiring(Capability.EXEC, Capability.FILES_OUT))
+                backend.acquire(key, _spec_requiring(Capability.EXEC, Capability.HOST_TOOLS))
             )
 
         assert backend._registry == {
@@ -2573,7 +2670,7 @@ class TestAnImageWhoseGuestIsNotRoot:
         with caplog.at_level(logging.INFO, logger="maf_sandbox_acas"):
             with pytest.raises(SandboxCapabilityNotSupported):
                 asyncio.run(
-                    backend.acquire(key, _spec_requiring(Capability.EXEC, Capability.FILES_OUT))
+                    backend.acquire(key, _spec_requiring(Capability.EXEC, Capability.HOST_TOOLS))
                 )
 
         assert not [r for r in caplog.records if "sandbox reused" in r.getMessage()], caplog.text

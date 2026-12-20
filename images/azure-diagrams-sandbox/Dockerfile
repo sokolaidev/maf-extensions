@@ -18,11 +18,14 @@ COPY packages/maf-sandbox-diagram/src/maf_sandbox_diagram/_graph.py /opt/maf-azu
 COPY packages/maf-sandbox-diagram/src/maf_sandbox_diagram/_runner.py /opt/maf-azure-diagrams/runner.py
 COPY packages/maf-sandbox-diagram/src/maf_sandbox_diagram/UPSTREAM-LICENSE /usr/share/licenses/azure-diagrams/UPSTREAM-LICENSE
 COPY images/azure-diagrams-sandbox/DEJAVU-LICENSE /usr/share/licenses/azure-diagrams/DEJAVU-LICENSE
-RUN python3 -I -c "import runpy; runpy.run_path('/opt/maf-azure-diagrams/runner.py')['prepare_manifest']()" \
-    && cd /maf-sandbox/work \
-    && python3 -I /opt/maf-azure-diagrams/runner.py probe --timeout 15
+RUN python3 -I -c "import runpy; runpy.run_path('/opt/maf-azure-diagrams/runner.py')['prepare_manifest']()"
+# Keep the build probe's font cache out of the guest work directory.
+USER 10001:10001
+RUN --mount=type=tmpfs,target=/tmp \
+    cd "$(mktemp -d)" && python3 -I /opt/maf-azure-diagrams/runner.py probe --timeout 15
 
 FROM assembled AS flattened
+USER 0
 RUN --mount=type=bind,from=assembled,target=/source \
     set -o pipefail && mkdir /rootfs \
     && tar -C /source --exclude='./dev/*' -cf - . | tar -C /rootfs -xf -

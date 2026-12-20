@@ -26,9 +26,19 @@ from .shared_store import Limits, ScratchLimits
 from .workspaces import MxcWorkspaces, temporary_workspace
 
 PROFILE = "mxc-1.0.1-directory-closed-v1"
-RELEASE = "https://github.com/sokolaidev/maf-extensions/releases/download/mxc-runtime-files-v1"
+RELEASE = "https://github.com/sokolaidev/maf-extensions/releases/download/mxc-runtime-files-v2"
 # Immutable archive and executable identities, in that order.
 PINS = {
+    "linux-x86_64": (
+        "08729900827b9d95337456cd6f7502c5685d743049dcea1a91eea88c0a6f1258",
+        "efe0351faf2c75b9fe1127f501cfcddb71adb11629ea7aee1762eefda651b149",
+    ),
+    "windows-x86_64": (
+        "a59e1c8148f4781a15748d5046f5825e688c31d624c1fefc4ce9f7231c30700d",
+        "9cf1243e48d6a4dbba60309185dc8f706a240486c3f59c88906375e87bb090fb",
+    ),
+}
+V1_PINS = {
     "linux-x86_64": (
         "c6496f461e1db271bb23328e4b35d3ec19dc15227b823ba27756c1c9800ea7e7",
         "f63afaf85a7b3020c4555e053db5bda5c754370f4a83e8fa05cea34fc5b9df2f",
@@ -40,6 +50,7 @@ PINS = {
 }
 INITRD = "0fe48a092e5d7810ad883c204786270ba49e15058451e0871d5d1075102a80cd"
 MAX_ARCHIVE = 512 * 1024**2
+MAX_HELPER = 256 * 1024**2
 DEFAULT_LIMITS = Limits(32 * 1024**3, 64 * 1024**3, result_bytes=32 * 1024**2)
 DEFAULT_SCRATCH = ScratchLimits(6 * 1024**3, 100_000, 12 * 1024**3)
 
@@ -132,8 +143,11 @@ def _bootstrap(
             raise Refused("expected an offline MXC bundle file")
         with bundle.open("rb") as source:
             _copy(source, archive, MAX_ARCHIVE, deadline)
+    archive_hash = digest(archive)
     bundle_hash, helper_hash = PINS[platform_id]
-    if digest(archive) != bundle_hash:
+    if bundle is not None and archive_hash == V1_PINS[platform_id][0]:
+        bundle_hash, helper_hash = V1_PINS[platform_id]
+    if archive_hash != bundle_hash:
         raise Refused("MXC runtime bundle checksum differs")
     agent = stage / "agent"
     agent.mkdir(mode=0o700)
@@ -143,7 +157,7 @@ def _bootstrap(
         if sorted(zip_file.namelist()) != ["helper", "initrd.cpio"]:
             raise Refused("unexpected runtime bundle inventory")
         for member, target, maximum in (
-            ("helper", executable, 256 * 1024**2),
+            ("helper", executable, MAX_HELPER),
             ("initrd.cpio", initrd, 419319296),
         ):
             with zip_file.open(member) as stream:
@@ -194,6 +208,12 @@ def _config(
     receipt = root / "startup.sha256"
     private_root.check_file(executable)
     private_root.check_file(receipt)
+    if not executable.is_file() or executable.stat().st_size > MAX_HELPER:
+        raise Refused("invalid MXC helper")
+    # SQLite binds the journal to exactly one of the platform's pinned helpers.
+    helper_hash = digest(executable)
+    if helper_hash not in (PINS[platform_id][1], V1_PINS[platform_id][1]):
+        raise Refused("helper identity differs from configuration")
     if receipt.stat().st_size != 64:
         raise Refused("invalid MXC startup identity")
     return MxcSandboxConfig(
@@ -201,7 +221,7 @@ def _config(
         startup,
         root / "journal",
         PROFILE,
-        PINS[platform_id][1],
+        helper_hash,
         receipt.read_text(encoding="ascii"),
         limits,
         scratch,
