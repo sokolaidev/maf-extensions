@@ -925,7 +925,11 @@ class FakeController(HyperlightPodController):
             assert body is not None
             if "/pods/" in arguments[2]:
                 assert body["preconditions"]["uid"] == "pod-uid"
-                self.pod = {}
+                metadata = self.pod["metadata"]
+                if metadata.get("finalizers"):
+                    metadata.setdefault("deletionTimestamp", "2026-09-23T06:00:00Z")
+                else:
+                    self.pod = {}
             else:
                 assert self.ledger["data"]["state"] in {"stopped", "rejected"}
                 assert body["preconditions"]["uid"] == "ledger-uid"
@@ -1260,6 +1264,119 @@ def test_cleanup_persists_proof_before_deleting_the_pod_and_reservation():
     assert mutations[0][0] == "replace"
     assert mutations[0][1]["data"]["state"] == "stopped"
     assert [op for op, _ in mutations] == ["replace", "replace", "delete", "delete"]
+
+
+def finalizer_conflict():
+    name = ownership_name(KEY, KIND)
+    return subprocess.CalledProcessError(
+        1,
+        ["kubectl", "replace"],
+        stderr=(
+            'Warning: test warning\nError from server (Conflict): error when replacing "STDIN": '
+            f'Operation cannot be fulfilled on pods "{name}": the object has been modified; '
+            "please apply your changes to the latest version and try again\n"
+        ),
+    )
+
+
+class ConflictingController(FakeController):
+    def __init__(self):
+        super().__init__()
+        self.writes: list[dict[str, Any]] = []
+        self.failures = [finalizer_conflict()]
+
+    def _replace(self, resource):
+        if "data" not in resource:
+            self.writes.append(resource["metadata"])
+            if self.failures:
+                self.pod["metadata"]["resourceVersion"] = "3"
+                raise self.failures.pop(0)
+        return super()._replace(resource)
+
+
+def test_finalizer_conflict_uses_fresh_pod_and_finishes_cleanup():
+    controller = ConflictingController()
+    assert controller.recover(KEY, KIND) == 0
+    assert [m["resourceVersion"] for m in controller.writes] == ["2", "3"]
+    assert not controller.ledger and not controller.pod
+
+
+@pytest.mark.parametrize("deleting", [False, True])
+def test_finalizer_conflict_keeps_receipt_while_another_finalizer_holds_pod(deleting):
+    controller = ConflictingController()
+    metadata = controller.pod["metadata"]
+    metadata["finalizers"].append("other.example/cleanup")
+    if deleting:
+        metadata["deletionTimestamp"] = "2026-09-23T06:00:00Z"
+
+    with pytest.raises(HyperlightPodCleanupPending, match="pod deletion is pending"):
+        controller.recover(KEY, KIND)
+
+    assert [m["resourceVersion"] for m in controller.writes] == ["2", "3"]
+    assert controller.pod["metadata"]["finalizers"] == ["other.example/cleanup"]
+    assert controller.pod["metadata"]["deletionTimestamp"]
+    receipt = controller.ledger["data"]
+    assert receipt["state"] == "stopped" and receipt["exit_code"] == "0"
+    assert receipt["pod_uid"] == controller.pod["metadata"]["uid"]
+
+
+@pytest.mark.parametrize("change", ["pod-uid", "generation", "ledger-uid", "receipt", "version"])
+def test_finalizer_conflict_refuses_unsafe_retry(monkeypatch, change):
+    controller = ConflictingController()
+    replace = controller._replace
+
+    def change_identity(resource):
+        try:
+            return replace(resource)
+        except subprocess.CalledProcessError:
+            if change == "pod-uid":
+                controller.pod["metadata"]["uid"] = "replacement"
+            elif change == "generation":
+                controller.pod["metadata"]["annotations"]["sandbox.sokol.ai/generation"] = "other"
+            elif change == "ledger-uid":
+                controller.ledger["metadata"]["uid"] = "replacement"
+            elif change == "version":
+                del controller.pod["metadata"]["resourceVersion"]
+            else:
+                controller.ledger["data"]["exit_code"] = "70"
+            raise
+
+    monkeypatch.setattr(controller, "_replace", change_identity)
+    with pytest.raises(HyperlightPodCleanupPending, match="differs|missing pod resource version"):
+        controller.recover(KEY, KIND)
+    assert len(controller.writes) == 1
+    assert controller.pod["metadata"]["finalizers"] and controller.ledger
+    assert not any(args[0] == "delete" for args, _ in controller.calls)
+
+
+def test_finalizer_conflict_retries_only_once_and_preserves_receipt():
+    controller = ConflictingController()
+    controller.failures.append(finalizer_conflict())
+    with pytest.raises(HyperlightPodCleanupPending, match="Conflict"):
+        controller.recover(KEY, KIND)
+    assert len(controller.writes) == 2
+    assert controller.ledger["data"]["state"] == "stopped"
+    assert controller.pod["metadata"]["finalizers"]
+    assert controller.recover(KEY, KIND) == 0
+
+
+@pytest.mark.parametrize(
+    ("stderr", "reason"),
+    [
+        ('Error from server (Forbidden): error when replacing "STDIN": private', "Forbidden"),
+        ('Error from server (Conflict): error when replacing "STDIN": private', "Conflict"),
+        ("connection lost: private", "kubectl"),
+    ],
+)
+def test_finalizer_failure_reports_only_safe_reason_without_retry(stderr, reason):
+    controller = ConflictingController()
+    controller.failures[0].stderr = stderr
+    with pytest.raises(HyperlightPodCleanupPending, match=reason) as raised:
+        controller.recover(KEY, KIND)
+    assert "private" not in str(raised.value)
+    assert len(controller.writes) == 1
+    assert controller.ledger["data"]["state"] == "stopped"
+    assert controller.pod["metadata"]["finalizers"]
 
 
 def test_disappeared_pod_is_not_success_and_keeps_the_reservation():
