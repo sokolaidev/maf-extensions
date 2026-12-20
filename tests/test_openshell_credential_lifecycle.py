@@ -470,6 +470,7 @@ def test_failure_correlates_each_generation_without_disclosing_guest_data(probe)
     }
     details = probe.credential_failure_details(attempt, request, issuer)
     assert details["sequence"] == 7
+    assert details["latest_minted_generation"] == 2
     assert details["body_sha256"] == hashlib.sha256(body.encode()).hexdigest()
     assert details["response"] == {"target_matches": True, "generation": 2}
     assert not details["echo_matches_origin"]
@@ -1666,7 +1667,12 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
         with pytest.raises(RuntimeError, match=match):
             asyncio.run(probe.measure_credentials(fixture, "10.23.45.67", tmp_path / "ca.pem"))
         assert not fixture.report["credentials"]["characterization_completed"]
-        if fault in ("rotation_disconnected", "retry_bad_echo", "generation_timeout"):
+        if fault in (
+            "rotation_disconnected",
+            "retry_bad_echo",
+            "generation_timeout",
+            "generation_missing",
+        ):
             row = fixture.report["credentials"]["cases"][-1]
             output = capsys.readouterr().out
             assert "private-response" not in output
@@ -1675,6 +1681,7 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
             assert failure["section"] == "credentials"
             assert failure["case"] == row["case"]
             assert failure["attempt"] == len(row["attempts"]) == 1
+            assert failure["latest_minted_generation"] == state.issuer.latest["generation"]
             assert not row["passed"]
             if fault == "rotation_disconnected":
                 assert failure["case"] == "forced_rotation_preserves_launch_reference"
@@ -1687,6 +1694,12 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
                 assert failure["status"] == 200 and failure["response"] == "invalid_json"
                 assert failure["origin"] == [{"target_matches": True, "generation": 4}]
                 assert row["attempts"][0]["observation"]["guest"]["body"] == "private-response"
+            elif fault == "generation_missing":
+                assert failure["case"] == "profile_narrowing_revokes_removed_path"
+                assert failure["expected_generation"] is None
+                assert failure["latest_minted_generation"] == 5
+                assert failure["transport_error"] == "RemoteDisconnected"
+                assert failure["origin_count"] == failure["relay_closures"] == 0
             else:
                 assert failure["reason"] == "unexpected continuous credential observation"
                 assert failure["relay_closures"] == 1

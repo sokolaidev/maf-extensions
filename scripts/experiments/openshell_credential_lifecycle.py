@@ -390,6 +390,10 @@ def credential_failure_details(attempt, request, issuer_events):
 
     result = {
         "sequence": observed.get("sequence"),
+        "latest_minted_generation": next(
+            (event["generation"] for event in reversed(issuer_events) if event["mode"] == "ok"),
+            None,
+        ),
         "started_unix_ns": attempt["started_unix_ns"],
         "ended_unix_ns": attempt["ended_unix_ns"],
         "relay_closures": len(attempt["generation_interruptions"]),
