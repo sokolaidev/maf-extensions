@@ -34,6 +34,7 @@ def test_byte_capture_and_failure_disposal(image):
                 subscription_id=os.environ["ACAS_SANDBOX_SUBSCRIPTION_ID"],
                 resource_group=os.environ["ACAS_SANDBOX_RESOURCE_GROUP"],
                 sandbox_group=os.environ["ACAS_SANDBOX_GROUP"],
+                registry=os.environ.get("ACAS_SANDBOX_REGISTRY", ""),
                 exec_output_limit_bytes=65536,
             )
         )

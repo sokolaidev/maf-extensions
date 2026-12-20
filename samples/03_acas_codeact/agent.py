@@ -20,7 +20,7 @@ see this directory's README for the prerequisites and the environment variables.
 """
 
 # /// script
-# requires-python = ">=3.12"
+# requires-python = ">=3.13"
 # dependencies = [
 #     "agent-framework-openai",
 #     "maf-sandbox-acas>=0.10.0",

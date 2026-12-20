@@ -115,7 +115,7 @@ jobs:
         if: needs.changes.outputs.code == 'true'
         with:
           save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-          python-version: '3.12'
+          python-version: '3.13'
       - name: Sync workspace
         if: needs.changes.outputs.code == 'true'
         run: |

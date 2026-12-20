@@ -31,9 +31,9 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           save-cache: false
-          python-version: "3.12"
+          python-version: "3.13"
       - name: Build pinned experimental kernel
-        run: uv run --frozen --package maf-sandbox-mxc --no-default-groups --python 3.12 python -m scripts.experiments.mxc_files_patch.build_kernel --root "$RUNNER_TEMP/mxc-file-kernel"
+        run: uv run --frozen --package maf-sandbox-mxc --no-default-groups --python 3.13 python -m scripts.experiments.mxc_files_patch.build_kernel --root "$RUNNER_TEMP/mxc-file-kernel"
       - name: Retain kernel identity and diagnostics
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -68,7 +68,7 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           save-cache: false
-          python-version: "3.12"
+          python-version: "3.13"
       - name: Install Linux build prerequisites
         if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev libclang-dev
@@ -83,7 +83,7 @@ jobs:
         env:
           BUNDLE_PLATFORM: ${{ matrix.platform }}
         run: |
-          uv run --frozen --package maf-sandbox-mxc --no-default-groups --python 3.12 python -m scripts.experiments.mxc_files_patch.build_bundle \
+          uv run --frozen --package maf-sandbox-mxc --no-default-groups --python 3.13 python -m scripts.experiments.mxc_files_patch.build_bundle \
             --root "$RUNNER_TEMP/mxc-build" --kernel-dir "$RUNNER_TEMP/mxc-file-kernel" --output "$RUNNER_TEMP/mxc-${BUNDLE_PLATFORM}.zip"
           sha256sum "$RUNNER_TEMP/mxc-${BUNDLE_PLATFORM}.zip"
           python - "$RUNNER_TEMP/mxc-${BUNDLE_PLATFORM}.zip" <<'PY'

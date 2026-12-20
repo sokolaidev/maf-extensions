@@ -1,6 +1,6 @@
 [project]
 name = "maf-cachebench"
-version = "0.14.2"
+version = "0.14.3"
 description = "Benchmark for Microsoft Agent Framework compaction strategies: what each one costs in prompt-cache hits and what it loses, measured on a replayed conversation or a live agent."
 readme = "README.md"
 requires-python = ">=3.12,<3.15"
@@ -29,7 +29,7 @@ dependencies = [
     # read; the same minor as maf-compaction pins, for the same reason.
     "agent-framework-core>=1.27.0,<1.28",
     # The compaction release qualified against the same framework minor.
-    "maf-compaction>=0.40.0,<0.41",
+    "maf-compaction>=0.41.0,<0.42",
     # Model prices are fetched from OpenRouter for the advisor's cost table.
     "httpx>=0.27,<1",
 ]

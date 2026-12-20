@@ -6,7 +6,7 @@ One agent turn calls `terraform_validate` or `opentofu_validate` on [main.tf](ma
 
 ## Prerequisites
 
-Install Python 3.12+, [uv](https://docs.astral.sh/uv/) and the Azure CLI, then sign in with `az login`. Configure `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_CHAT_MODEL` for an Azure OpenAI deployment accessible to that identity. All runtime dependencies come from the agent's PEP 723 metadata and published wheels.
+Install Python 3.13 or 3.14, [uv](https://docs.astral.sh/uv/) and the Azure CLI, then sign in with `az login`. Configure `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_CHAT_MODEL` for an Azure OpenAI deployment accessible to that identity. All runtime dependencies come from the agent's PEP 723 metadata and published wheels.
 
 Docker needs a Linux amd64 Docker engine and the selected `random` image. From the repository root:
 

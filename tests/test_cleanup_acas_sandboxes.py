@@ -6,7 +6,7 @@ import importlib.util
 import json
 import sys
 from contextlib import nullcontext
-from dataclasses import replace
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -25,14 +25,25 @@ sys.modules[_SPEC.name] = cleanup
 _SPEC.loader.exec_module(cleanup)
 
 _NOW = datetime(2026, 9, 8, 12, tzinfo=UTC)
+
+
+def _updated(sandbox, **changes):
+    updated = deepcopy(sandbox)
+    for name, value in changes.items():
+        setattr(updated, name, value)
+    return updated
+
+
 _OLD = Sandbox(
-    id="old",
-    created_at="2026-09-01T00:00:00Z",
-    state="Stopped",
-    state_details=SandboxStateDetails(stopped_at="2026-09-07T11:59:59Z"),
+    {
+        "id": "old",
+        "createdAt": "2026-09-01T00:00:00Z",
+        "state": "Stopped",
+        "stateDetails": {"stoppedAt": "2026-09-07T11:59:59Z"},
+    }
 )
-_FRESH = replace(
-    _OLD, id="fresh", state_details=SandboxStateDetails(stopped_at="2026-09-08T10:00:00Z")
+_FRESH = _updated(
+    _OLD, id="fresh", state_details=SandboxStateDetails({"stoppedAt": "2026-09-08T10:00:00Z"})
 )
 
 
@@ -68,18 +79,18 @@ class _Group:
 
 
 def test_stopped_duration_is_strict_and_timezone_aware():
-    boundary = replace(
+    boundary = _updated(
         _OLD,
         id="boundary",
-        state_details=SandboxStateDetails(stopped_at="2026-09-07T14:00:00+02:00"),
+        state_details=SandboxStateDetails({"stoppedAt": "2026-09-07T14:00:00+02:00"}),
     )
-    fractional = replace(
+    fractional = _updated(
         _OLD,
         id="fractional",
-        state_details=SandboxStateDetails(stopped_at="2026-09-07T13:59:59.9999999+02:00"),
+        state_details=SandboxStateDetails({"stoppedAt": "2026-09-07T13:59:59.9999999+02:00"}),
     )
-    future = replace(
-        _OLD, id="future", state_details=SandboxStateDetails(stopped_at="2026-09-09T00:00:00Z")
+    future = _updated(
+        _OLD, id="future", state_details=SandboxStateDetails({"stoppedAt": "2026-09-09T00:00:00Z"})
     )
     group = _Group(_OLD, _FRESH, boundary, fractional, future)
 
@@ -95,13 +106,13 @@ def test_stopped_duration_is_strict_and_timezone_aware():
 )
 @pytest.mark.parametrize("details", [None, _OLD.state_details])
 def test_only_stopped_state_qualifies_even_with_an_old_stop_timestamp(state, details):
-    group = _Group(replace(_OLD, state=state, state_details=details))
+    group = _Group(_updated(_OLD, state=state, state_details=details))
     result = cleanup.cleanup(group, now=_NOW, apply=True)
     assert result.eligible == result.failures == group.requested == []
 
 
 def test_creation_time_is_not_required_and_labels_do_not_limit_the_group():
-    group = _Group(replace(_OLD, created_at=None, labels={"arbitrary": "label"}))
+    group = _Group(_updated(_OLD, created_at=None, labels={"arbitrary": "label"}))
     result = cleanup.cleanup(group, now=_NOW, apply=True)
     assert result.deleted == ["old"]
     assert result.failures == []
@@ -134,20 +145,20 @@ def test_failure_after_an_inventory_page_prevents_every_delete():
     "details",
     [
         None,
-        SandboxStateDetails(),
-        SandboxStateDetails(stopped_at="yesterday"),
-        SandboxStateDetails(stopped_at="2026-09-07T10:00:00"),
+        SandboxStateDetails({}),
+        SandboxStateDetails({"stoppedAt": "yesterday"}),
+        SandboxStateDetails({"stoppedAt": "2026-09-07T10:00:00"}),
     ],
 )
 def test_unknown_stop_time_is_retained_and_reported_without_blocking_valid_candidates(details):
-    group = _Group(_OLD, replace(_OLD, id="unknown", state_details=details))
+    group = _Group(_OLD, _updated(_OLD, id="unknown", state_details=details))
     result = cleanup.cleanup(group, now=_NOW, apply=True)
     assert result.failures
     assert result.deleted == ["old"]
     assert "unknown" in group.current
 
 
-@pytest.mark.parametrize("invalid", [replace(_OLD, id=""), _OLD])
+@pytest.mark.parametrize("invalid", [_updated(_OLD, id=""), _OLD])
 def test_missing_or_duplicate_ids_prevent_every_delete(invalid):
     group = _Group(_OLD, invalid)
     result = cleanup.cleanup(group, now=_NOW, apply=True)
@@ -158,9 +169,9 @@ def test_missing_or_duplicate_ids_prevent_every_delete(invalid):
 @pytest.mark.parametrize(
     "replacement",
     [
-        replace(_OLD, state="Running", state_details=None),
-        replace(_OLD, state="Resuming"),
-        replace(_OLD, state_details=_FRESH.state_details),
+        _updated(_OLD, state="Running", state_details=None),
+        _updated(_OLD, state="Resuming"),
+        _updated(_OLD, state_details=_FRESH.state_details),
     ],
 )
 def test_a_resumed_or_re_stopped_candidate_is_retained(replacement):
@@ -173,7 +184,7 @@ def test_a_resumed_or_re_stopped_candidate_is_retained(replacement):
 
 def test_a_changed_identity_is_not_deleted():
     group = _Group(_OLD)
-    group.current["old"] = replace(_OLD, id="different")
+    group.current["old"] = _updated(_OLD, id="different")
     result = cleanup.cleanup(group, now=_NOW, apply=True)
     assert "changed since inventory" in result.failures[0]
     assert group.requested == []
@@ -181,7 +192,7 @@ def test_a_changed_identity_is_not_deleted():
 
 def test_a_candidate_that_loses_its_stop_timestamp_is_not_deleted():
     group = _Group(_OLD)
-    group.current["old"] = replace(_OLD, state_details=None)
+    group.current["old"] = _updated(_OLD, state_details=None)
     result = cleanup.cleanup(group, now=_NOW, apply=True)
     assert "missing stateDetails.stoppedAt" in result.failures[0]
     assert group.requested == []
@@ -200,7 +211,7 @@ def test_concurrent_removal_is_success(during_delete):
 
 
 def test_a_failed_deletion_does_not_block_others_and_can_be_retried():
-    second = replace(_OLD, id="second")
+    second = _updated(_OLD, id="second")
     group = _Group(_OLD, second)
     group.delete_errors["old"] = TimeoutError("deletion not confirmed")
     result = cleanup.cleanup(group, now=_NOW, apply=True)
