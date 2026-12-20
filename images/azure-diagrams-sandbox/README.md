@@ -16,7 +16,9 @@ The build requires registry, APK and PyPI access. The qualification harness uses
 
 The Dockerfile pins the base digest, Python, Graphviz, Fontconfig and font packages. `requirements.txt` pins every Python distribution and wheel hash for CPython 3.14 on Linux/amd64. Transitive APK security dependencies come from the build-time repository; `/opt/maf-azure-diagrams/apk-packages.txt` records the installed versions. An image digest identifies that assembled runtime; the recipe alone is not a byte-for-byte rebuild guarantee. Pin an approved digest in production host configuration.
 
-The final image runs as UID/GID 10001, uses local font caches inside the writable call directory and carries no installer workflow. `/opt/maf-azure-diagrams/runtime.json` records Python and distribution versions, Graphviz identity, font coverage and hashes of required icons, font and executable. Every call verifies the manifest and performs a small native PNG render before graph data is staged.
+Docker and ACAS share one runtime with UID/GID 10001. The image provides a writable `/maf-sandbox/work` for guest staging and output. See the [ACAS import and sample instructions](../../samples/experimental/azure_diagrams/README.md#azure-container-apps-sandboxes-acas).
+
+The build probe runs as UID 10001 with a temporary font cache. Each call uses a cache inside its own writable directory. `/opt/maf-azure-diagrams/runtime.json` records Python and distribution versions, Graphviz identity, font coverage and hashes of required icons, font and executable. Every call verifies the manifest and performs a small native PNG render before graph data is staged.
 
 ## Native runtime preparation
 

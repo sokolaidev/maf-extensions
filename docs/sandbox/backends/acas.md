@@ -16,7 +16,7 @@ Use the [package README](../../../packages/maf-sandbox-acas/README.md) for insta
 | Transfers | 32 MiB per file, 128 MiB total, 128 files in each direction |
 | Cleanup | Disposal; no `RECLAIM` or `SNAPSHOT` |
 
-Capabilities are a ceiling for compatible images. Acquisition checks the commands needed by the requested capabilities. It also checks removal compatibility before serving some workloads, as described below.
+Capabilities are a ceiling for compatible images. Acquisition checks the commands needed by the requested capabilities. Output collection and removal have separate acquisition checks.
 
 `run_code` raises `NotImplementedError`. A kind that needs an interpreter invokes it through `exec` and owns the image requirement. `HOST_TOOLS` supports guest processes that outlive the launching exec; the image still needs the launcher's commands and a writable run directory.
 
@@ -70,9 +70,13 @@ Every removal uses guest authority. Passing the acquisition probe does not autho
 
 Command checks run for the requested capabilities and are cached only after success for that physical sandbox. Exec capture also requires writable `/tmp` and `sh`, `mkdir`, `mkfifo`, `head`, `cat`, `wc`, `dd`, `base64`, `rm` and `rmdir`.
 
+For `FILES_OUT`, each cold or warm acquisition checks the prepared working directory. The guest creates a unique private subdirectory and writes a random marker. The backend reads the exact bytes with the normal bounded file API. The guest removes the file and directory, and the backend verifies the directory is absent. This requires `mkdir`, `printf`, `rm` and `rmdir`. The check has a 30-second ceiling and also respects a shorter configured read timeout. An incomplete check invalidates the sandbox if scratch state may remain.
+
+A non-root guest can collect outputs under a guest-writable base even when the image has a cached removal failure. This check establishes compatibility at the prepared base only. Actual reads still have the [native read limitations](#native-reads-retain-a-confinement-residual) above. A workload also requesting `HOST_TOOLS` or `FILES_DELETE` must independently pass the applicable checks below.
+
 The removal probe creates a file through the service in a fresh root-owned directory under `/`. It then runs guest `rm`. The backend checks that the file existed, that it disappeared, and that the directory remains. It ignores stdout. Work and probe cleanup each have a 30-second bound.
 
-| Probe result | `FILES_OUT` and `HOST_TOOLS` | `FILES_DELETE` | `EXEC` |
+| Probe result | `HOST_TOOLS` | `FILES_DELETE` | `EXEC` without `FILES_OUT` |
 |---|---|---|---|
 | Removal observed; exit 0 | Allowed | Allowed | Allowed |
 | File remains; exit 1 | Refused | Refused | Allowed with warning |
@@ -80,7 +84,7 @@ The removal probe creates a file through the service in a fresh root-owned direc
 
 The probe measures compatibility, not uid or a security boundary. A privileged image wrapper can pass while ordinary guest code has less authority. Each operation still uses its own checks and permissions.
 
-It runs for specs requiring `EXEC`, `FILES_OUT`, `HOST_TOOLS` or `FILES_DELETE`. Warm sandboxes use their own completed verdict. Inconclusive results are retried. An image-level refusal hint can avoid a cold create for 60 seconds; it never proves a new sandbox is compatible.
+The removal probe runs for `HOST_TOOLS`, `FILES_DELETE` or `EXEC` without `FILES_OUT`. Warm sandboxes use their own completed verdict. Inconclusive results are retried. An image-level refusal hint can avoid a cold create for 60 seconds; it never proves a new sandbox is compatible.
 
 ## Execution and failure
 

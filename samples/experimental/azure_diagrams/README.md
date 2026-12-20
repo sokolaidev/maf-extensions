@@ -1,19 +1,63 @@
-# Direct architecture PNG sample
+# Render an Azure architecture PNG with Docker or ACAS
 
-This checkout-only sample uses the unreleased `maf-sandbox-diagram` package. It supplies a structured graph directly to the tool, reads and verifies the stored PNG after guest disposal, and needs no model credentials. Move to published-package dependencies after the first release; this is not published-consumer qualification.
+Run the same graph through `create_azure_diagram` on either backend. The [Wolfi recipe](../../../images/azure-diagrams-sandbox/README.md) includes Python Diagrams, native Graphviz, Azure icons and fonts. The host chooses the backend, prepared image and output directory. The tool receives only a graph. No model credentials are needed.
 
-From the repository root:
+Use Python 3.13 or 3.14 and run from the checkout root with `uv sync --locked`. The workspace supplies the unreleased `maf-sandbox-diagram` package and Pillow for host-side verification.
+
+## Docker
+
+Use Docker with Linux/amd64 containers. The default target runs as UID/GID 10001, with container isolation, one CPU and 512 MiB of memory in this sample.
 
 ```bash
-uv sync --locked
 docker build --platform linux/amd64 -t maf-azure-diagrams:local -f images/azure-diagrams-sandbox/Dockerfile .
-uv run python samples/experimental/azure_diagrams/agent.py --image maf-azure-diagrams:local --fixture nested
+uv run --locked python samples/experimental/azure_diagrams/agent.py --backend docker --image maf-azure-diagrams:local --fixture nested
 ```
 
-Choose `web`, `nested` or `fanout`. Each run writes into a unique directory below `out/azure-diagrams-sample` and prints its artifact reference and SHA-256. The host owns the image and output destination. The model-facing input contains only the graph.
+## Azure Container Apps Sandboxes (ACAS)
 
-For Linux Bubblewrap, first provide a prepared immutable runtime root and the backend's required private cgroup delegation, then supply `--backend bubblewrap --runtime /path/to/runtime --state /path/to/private/state --cgroup /sys/fs/cgroup/your-delegation --image your-runtime-id`. The sample does not create delegation, install runtime packages or relax backend policy. Read the [backend prerequisites](../../../packages/maf-sandbox-bubblewrap/README.md) and [runtime preparation](../../../images/azure-diagrams-sandbox/README.md).
+Use an existing sandbox group and an authorized host identity through `DefaultAzureCredential`, for example an Azure CLI login. Running the sample creates a billable microVM. The host needs these settings.
 
-For a fresh Azure architecture PNG, `create_azure_diagram` performs graph-to-layout-to-PNG in one call. Use `create_drawio` for editable `.drawio` output or precise native geometry/styles; use `export_drawio` for an existing stored document. Draw.io also has Azure icons and PNG export. This sample demonstrates the simpler fresh-PNG workflow, not a performance comparison or an evaluation of a model's choice.
+| Variable | Value |
+|---|---|
+| `ACAS_SANDBOX_ENDPOINT` | Group management endpoint |
+| `ACAS_SANDBOX_SUBSCRIPTION_ID` | Subscription containing the group |
+| `ACAS_SANDBOX_RESOURCE_GROUP` | Resource group containing the sandbox group |
+| `ACAS_SANDBOX_GROUP` | Sandbox group name |
+| `ACAS_SANDBOX_REGISTRY` | Optional registry host for a short `repository:tag` reference |
 
-The [Docker qualification harness](../../../scripts/check_azure_diagrams.py) additionally retains controlled network-denial and per-call lifecycle evidence. Build/provisioning downloads happen outside tool calls. Guest egress stays closed; any model/control-plane access and host artifact storage are separately owned by the host.
+Use the same Wolfi image as Docker. It runs as UID/GID 10001 and includes a writable `/maf-sandbox/work`. The workspace ACAS backend checks that the guest can create a file there and the service can read it back. Older backends that require removal from a root-owned directory will refuse `FILES_OUT` on this image.
+
+If the image is already imported, set `DIAGRAM_IMAGE` to its exact imported reference and skip preparation. Otherwise, an operator with registry and group permissions can prepare it as follows. Set `REGISTRY` to the registry host and `REVISION` to a new, unused revision. Check the [image notices](../../../images/azure-diagrams-sandbox/README.md#notices-and-support) before distributing it.
+
+```bash
+export DIAGRAM_IMAGE="${REGISTRY:?}/azure-diagrams:${REVISION:?}"
+docker build --platform linux/amd64 --provenance=false -t "$DIAGRAM_IMAGE" -f images/azure-diagrams-sandbox/Dockerfile .
+docker push "$DIAGRAM_IMAGE"
+```
+
+[Import the disk image](../../../packages/maf-sandbox-acas/scripts/README.md#import-a-disk-image) into the same group using `--image "$DIAGRAM_IMAGE"` and the group's settings. An import snapshots the image. Never reuse an imported tag for a different build. If you import by digest, supply that exact digest reference to the sample.
+
+```bash
+uv run --locked python samples/experimental/azure_diagrams/agent.py --backend acas --image "$DIAGRAM_IMAGE" --fixture nested
+```
+
+The sample never pushes, imports or replaces an image. A missing import fails the ACAS call. There is no fallback to Docker.
+
+## Output and cleanup
+
+Choose `web`, `nested` or `fanout`. Each call saves `azure-diagram.png` under a unique directory beneath `out/azure-diagrams-sample` or the root selected by `--output`. The sample checks the tool verdict and per-call disposal, purges the scope, closes ACAS clients and then decodes the saved PNG. The JSON result includes the path, call ID, backend, dimensions, byte count and SHA-256. A disposal outcome of `gone` is the backend's report. The sample does not query Azure independently to verify deletion.
+
+Both backends request closed guest egress with an empty allowlist. Image preparation, Azure authentication, control-plane traffic and host artifact storage happen outside the guest. The [Docker qualification harness](../../../scripts/check_azure_diagrams.py) separately checks a controlled TCP destination. An ACAS sample run alone does not establish network isolation. See the [backend evidence](../../../docs/sandbox/kinds/azure-diagrams.md#runtime-and-qualification).
+
+For Linux Bubblewrap, first provide a prepared immutable runtime root and the backend's required private cgroup delegation, then supply `--backend bubblewrap --runtime /path/to/runtime --state /path/to/private/state --cgroup /sys/fs/cgroup/your-delegation --image your-runtime-id`. Read the [backend prerequisites](../../../packages/maf-sandbox-bubblewrap/README.md) and [runtime preparation](../../../images/azure-diagrams-sandbox/README.md#native-runtime-preparation).
+
+For a fresh Azure PNG, one graph call handles layout and rendering. Choose `create_drawio` for editable documents or precise draw.io geometry, and `export_drawio` for an existing stored document.
+
+## Tests
+
+Run `uv run --locked pytest -q tests/test_sample_azure_diagrams.py` for offline checks. The two live cases require explicit opt-in and verify UID/GID 10001 in the sandbox that renders the PNG. The ACAS case uses the same group settings and incurs the same costs as the sample.
+
+```bash
+MAF_DOCKER_DIAGRAM_LIVE=1 MAF_DOCKER_DIAGRAM_IMAGE=maf-azure-diagrams:local uv run --locked pytest -q tests/test_sample_azure_diagrams.py -k docker
+MAF_ACAS_DIAGRAM_LIVE=1 MAF_ACAS_DIAGRAM_IMAGE="$DIAGRAM_IMAGE" uv run --locked pytest -q tests/test_sample_azure_diagrams.py -k acas
+```

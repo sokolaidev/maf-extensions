@@ -74,7 +74,7 @@ A command probe establishes invocation compatibility. It cannot prove every futu
 
 ACAS's removal probe checks through the file API that the planted file disappeared and its directory remains. A successful exit or printed marker alone is insufficient. Each actual removal still runs as the guest and has its own absence check.
 
-An inconclusive ACAS removal probe permits `FILES_OUT` and `HOST_TOOLS`, but refuses `FILES_DELETE`. Incomplete probes can be retried. Image hints expire after 60 seconds; each sandbox retains its own measured result. The [ACAS guide](backends/acas.md) owns the detailed cache and lifecycle rules.
+ACAS checks `FILES_OUT` by reading back a guest-created file under the prepared base and verifying cleanup on each acquisition. An inconclusive removal probe permits `HOST_TOOLS` but refuses `FILES_DELETE`. Incomplete probes can be retried. Image hints expire after 60 seconds; each sandbox retains its own measured result. The [ACAS guide](backends/acas.md) owns the detailed cache and lifecycle rules.
 
 `RECLAIM` is separate from these workload-requested checks. The router selects cleanup from static declarations. A probe must not change a shared backend declaration to represent one image's result.
 

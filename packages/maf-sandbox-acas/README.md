@@ -55,7 +55,7 @@ Unknown bare names are refused. Tagged references must be imported before use. T
 | Transfer ceiling | 32 MiB per file, 128 MiB total, 128 files in each direction |
 | Cleanup | Disposal; no reclaim or snapshot reset |
 
-Capabilities also depend on the image. Acquisition checks byte-capture utilities and guest removal behavior. Missing prerequisites refuse the requested capability. Output collection and host tools can be refused when the guest cannot remove a probe file beside uploaded files.
+Capabilities also depend on the image. Acquisition checks byte-capture utilities and guest removal behavior. Missing prerequisites refuse the requested capability. For `FILES_OUT`, every acquisition verifies guest file creation, bounded read-back and cleanup under the prepared base. A non-root guest can use a writable base even when it cannot remove service-owned files. The separate removal probe still applies to host tools and deletion.
 
 Command capture needs `sh`, `mkdir`, `mkfifo`, `head`, `cat`, `wc`, `dd`, `base64`, `rm`, `rmdir` and writable `/tmp`. Host tools also need `mv` and `nohup`. The workload supplies its own interpreter or compiler.
 
