@@ -157,6 +157,8 @@ Effective state serializes the description with `provenance="host_configuration"
 
 ## Verification
 
+The backend requires Python 3.13 or 3.14 and `azure-containerapps-sandbox==1.0.0b3`. The [SDK migration and permissions matrix](../research/acas-backend.md#sdk-100b3-and-non-root-files) records the live controls and reproduction steps.
+
 Offline tests cover request construction, capability checks, file handling and failure cleanup. The live ACAS suite checks the service, including detachment, call scope, file behavior and allowed/denied hosts. It requires Azure credentials and suitable images.
 
 The broader metadata, private-network, host-path and host-socket isolation probes are not established by that suite. See the [microVM standard](../policy-isolation.md) and [ACAS evidence](../research/acas-backend.md).
@@ -169,7 +171,7 @@ The broader metadata, private-network, host-path and host-socket isolation probe
 | Group-configured identity | Supported through trusted host configuration | [#1170](https://github.com/sokolaidev/maf-extensions/issues/1170) (closed) by [#1528](https://github.com/sokolaidev/maf-extensions/pull/1528) (merged) |
 | Configured identity description | Implemented; reports sharing and guest token access, with acquisition scope checks | [#1170](https://github.com/sokolaidev/maf-extensions/issues/1170) (closed) by [#1528](https://github.com/sokolaidev/maf-extensions/pull/1528) (merged) |
 | Native read/stat/list path race | Open; no atomic service primitive | [#1336](https://github.com/sokolaidev/maf-extensions/issues/1336) (open), waiting on [microsoft/azure-container-apps#1831](https://github.com/microsoft/azure-container-apps/issues/1831) (open) |
-| Typed SDK file metadata | Open; adapter requires raw flags | [#136](https://github.com/sokolaidev/maf-extensions/issues/136) (open) |
+| Typed SDK file metadata | Implemented with strict checks for missing fields | [#136](https://github.com/sokolaidev/maf-extensions/issues/136) (closed) by [#3595](https://github.com/sokolaidev/maf-extensions/pull/3595) (merged) |
 | Special-file classification | Open; regular files cannot be distinguished reliably | [microsoft/azure-container-apps#1807](https://github.com/microsoft/azure-container-apps/issues/1807) (open) |
 | Working-directory preparation authority | Bounded; setup creates missing directories as the guest and refuses if that creation fails | [#1339](https://github.com/sokolaidev/maf-extensions/issues/1339) (closed) by [#1379](https://github.com/sokolaidev/maf-extensions/pull/1379) (merged) |
 | Method-level network policy | Qualified HTTPS subset implemented and validated through the adapter; other tokens, plaintext HTTP and nonstandard ports remain unqualified | [#1507](https://github.com/sokolaidev/maf-extensions/issues/1507) (closed) by [#1520](https://github.com/sokolaidev/maf-extensions/pull/1520) (merged); [#1508](https://github.com/sokolaidev/maf-extensions/issues/1508) (closed) by [#1520](https://github.com/sokolaidev/maf-extensions/pull/1520) (merged); [#377](https://github.com/sokolaidev/maf-extensions/issues/377) (closed) by [#1615](https://github.com/sokolaidev/maf-extensions/pull/1615) (merged) |

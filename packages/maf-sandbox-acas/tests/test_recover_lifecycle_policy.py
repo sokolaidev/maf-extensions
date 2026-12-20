@@ -153,10 +153,12 @@ def test_successfully_installed_policy_is_retained():
 @pytest.mark.parametrize("wire", [True, False])
 def test_sdk_lifecycle_metadata_is_recognized(enabled, wire):
     sandbox = Sandbox(
-        id="sdk",
-        created_at=_OLD,
-        labels=_LABELS,
-        lifecycle=LifecyclePolicy(auto_delete=AutoDeletePolicy(enabled=enabled)),
+        {
+            "id": "sdk",
+            "createdAt": _OLD,
+            "labels": _LABELS,
+            "lifecycle": LifecyclePolicy(auto_delete=AutoDeletePolicy(enabled=enabled)),
+        }
     )
     payload = {"lifecycle": {"autoDeletePolicy": {"enabled": enabled}}}
 
@@ -173,7 +175,7 @@ def test_verification_waits_for_sdk_lifecycle_visibility(monkeypatch, stale_read
     missing = _sandbox("delayed")
     group = _Group(missing)
     group.verification_reads = [missing] * stale_reads + [
-        Sandbox(lifecycle=LifecyclePolicy(auto_delete=AutoDeletePolicy(enabled=True)))
+        Sandbox({"lifecycle": LifecyclePolicy(auto_delete=AutoDeletePolicy(enabled=True))})
     ]
     sleep = AsyncMock()
     monkeypatch.setattr(recovery.asyncio, "sleep", sleep)

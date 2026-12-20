@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
-from azure.containerapps.sandbox import DiskImage, DiskImageSpec, PublicDiskImage
+from azure.containerapps.sandbox import DiskImage, PublicDiskImage
 
 _ROOT = Path(__file__).resolve().parent.parent
 _SPEC = importlib.util.spec_from_file_location(
@@ -60,7 +60,7 @@ class _Group:
 
 
 def _disk(reference, id="disk"):
-    return DiskImage(id=id, image=DiskImageSpec(base=reference))
+    return DiskImage({"id": id, "image": {"base": reference}})
 
 
 def test_all_images_are_collected_with_shared_consumers_and_an_optional_skip():
@@ -125,7 +125,7 @@ def test_shared_preflight_does_not_depend_on_shell_import(package, shell_referen
     required, _ = check.required_images(_ROOT, package, env)
     client = _Group(
         [_disk(image) for image in (_BICEP, _DRAWIO, _TERRAFORM, _OPENTOFU, _CODEACT)],
-        [PublicDiskImage(name="python-3.13")],
+        [PublicDiskImage({"name": "python-3.13"})],
     )
     assert _SHELL not in required
     assert check.check_images(client, required)[1] == []
@@ -207,7 +207,7 @@ def test_inventory_reads_once_per_namespace_and_matches_spec_base():
     required, _ = check.required_images(_ROOT, "", _ENV)
     client = _Group(
         [_disk(image) for image in (_BICEP, _DRAWIO, _TERRAFORM, _OPENTOFU, _CODEACT)],
-        [PublicDiskImage(name="python-3.13")],
+        [PublicDiskImage({"name": "python-3.13"})],
     )
     present, failures = check.check_images(client, required)
     assert len(present) == 6
@@ -217,7 +217,9 @@ def test_inventory_reads_once_per_namespace_and_matches_spec_base():
 
 def test_all_missing_assets_report_consumers_import_command_or_catalogue():
     required, _ = check.required_images(_ROOT, "", _ENV)
-    _, failures = check.check_images(_Group(prebuilt=[PublicDiskImage(name="ubuntu")]), required)
+    _, failures = check.check_images(
+        _Group(prebuilt=[PublicDiskImage({"name": "ubuntu"})]), required
+    )
     assert len(failures) == 6
     imported = next(failure for failure in failures if _CODEACT in failure)
     assert "14_acas_codeact_files, 15_acas_codeact_host_tools" in imported
@@ -230,7 +232,7 @@ def test_all_missing_assets_report_consumers_import_command_or_catalogue():
 
 
 def test_identical_names_in_wrong_namespaces_do_not_satisfy_requirements():
-    client = _Group([_disk("python-3.13")], [PublicDiskImage(name=_CODEACT)])
+    client = _Group([_disk("python-3.13")], [PublicDiskImage({"name": _CODEACT})])
     _, failures = check.check_images(client, {_CODEACT: ["files"], "python-3.13": ["prebuilt"]})
     assert len(failures) == 2
 
@@ -266,7 +268,7 @@ def cli(monkeypatch):
     monkeypatch.delenv("MAF_SANDBOX_ACAS_E2E_PREBUILT", raising=False)
     client = _Group(
         [_disk(image) for image in (_BICEP, _DRAWIO, _TERRAFORM, _OPENTOFU, _CODEACT)],
-        [PublicDiskImage(name="python-3.13")],
+        [PublicDiskImage({"name": "python-3.13"})],
     )
     events = []
 

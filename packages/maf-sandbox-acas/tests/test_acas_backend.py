@@ -1,7 +1,7 @@
 """Offline tests for the ACA Sandboxes backend.
 
 No live sandbox group and no host application: the group client is replaced by a fake, and
-the disk-image tests build the **real** SDK dataclasses so the shape they assert is the
+the disk-image tests build the **real** SDK models so the shape they assert is the
 SDK's rather than one the code and the fake happen to agree on.
 """
 
@@ -56,15 +56,15 @@ def _config(**overrides) -> AcasSandboxConfig:
 
 
 def _disk_image(image_id: str, reference: str):
-    """A listed disk image, built from the real SDK dataclasses.
+    """A listed disk image, built from the real SDK models.
 
     Deliberately not hand-rolled: ``DiskImage.image`` is a ``DiskImageSpec`` whose ``base``
     carries the reference, and an earlier fake that set ``.image`` to a plain string made
     every resolution test pass against a resolver that could never match a real listing.
     """
-    from azure.containerapps.sandbox import DiskImage, DiskImageSpec
+    from azure.containerapps.sandbox import DiskImage
 
-    return DiskImage(id=image_id, image=DiskImageSpec(base=reference))
+    return DiskImage({"id": image_id, "image": {"base": reference}})
 
 
 def test_acquire_creates_and_repairs_the_base_as_the_guest():
@@ -167,8 +167,6 @@ class _PrepClient:
 
     def __init__(self, *, exit_code: int = 0, stderr: str = "") -> None:
         self.sandbox_id = "sbx-1"
-        self._sbx_path = ""
-        self._api_version = ""
         self.execs: list[tuple[str, str]] = []
         self.host_mkdirs: list[str] = []
         self._exit_code = exit_code
@@ -407,10 +405,8 @@ class _FakeSandboxClient:
         self.sandbox_id = sandbox_id
         self.deleted = False
         self.resumed = False
-        self._sbx_path = "/sandboxes/" + sandbox_id
-        self._api_version = "test"
 
-    async def _dp_get(self, route, *, params):
+    async def stat_file(self, path):
         return {"isDir": True, "isSymlink": False}
 
     async def begin_delete(self) -> _CompletedDeletion:
@@ -678,10 +674,10 @@ class TestDiskImageBase:
         assert disk_image_base(_Flattened()) == "acr.io/x:1"
 
     def test_returns_none_when_absent_or_empty(self):
-        from azure.containerapps.sandbox import DiskImage, DiskImageSpec
+        from azure.containerapps.sandbox import DiskImage
 
-        assert disk_image_base(DiskImage(id="i")) is None
-        assert disk_image_base(DiskImage(id="i", image=DiskImageSpec(base=""))) is None
+        assert disk_image_base(DiskImage({"id": "i"})) is None
+        assert disk_image_base(DiskImage({"id": "i", "image": {"base": ""}})) is None
         assert disk_image_base(object()) is None
 
 
@@ -809,7 +805,7 @@ class TestResolveDiskImageId:
 def _catalogue_entry(name: str):
     from azure.containerapps.sandbox import PublicDiskImage
 
-    return PublicDiskImage(name=name)
+    return PublicDiskImage({"name": name})
 
 
 class _CataloguedGroupClient:
@@ -1050,8 +1046,6 @@ class _GuestSandboxClient(_FakeSandboxClient):
         self._answer = answer
         self._owner = owner
         self.execs: list[tuple[str, str]] = []
-        self._sbx_path = "/sandboxes/" + sandbox_id
-        self._api_version = "test"
         self.files = owner.files.setdefault(sandbox_id, {})
         self.cleanups = owner.cleanups
 
@@ -1064,33 +1058,34 @@ class _GuestSandboxClient(_FakeSandboxClient):
         self.files[posixpath.dirname(path)] = None
         self.files[path] = content
 
-    async def _dp_get(self, route, *, params):
+    async def stat_file(self, path):
         from azure.core.exceptions import ResourceNotFoundError
 
-        path = params["path"]
         if path == "/":
             return {"isDir": True, "isSymlink": False}
-        if route.endswith("/list"):
-            return {
-                "path": path,
-                "entries": [
-                    {
-                        "path": child,
-                        "name": posixpath.basename(child),
-                        "isDir": value is None,
-                        "isSymlink": False,
-                        "size": len(value or b""),
-                    }
-                    for child, value in self.files.items()
-                    if posixpath.dirname(child) == path
-                ],
-            }
         if path not in self.files:
             raise ResourceNotFoundError("missing")
         return {
             "isDir": self.files[path] is None,
             "isSymlink": False,
             "size": len(self.files[path] or b""),
+        }
+
+    async def list_files(self, path, *, cls):
+        assert cls is None
+        return {
+            "path": path,
+            "entries": [
+                {
+                    "path": child,
+                    "name": posixpath.basename(child),
+                    "isDir": value is None,
+                    "isSymlink": False,
+                    "size": len(value or b""),
+                }
+                for child, value in self.files.items()
+                if posixpath.dirname(child) == path
+            ],
         }
 
     async def read_file(self, path):
@@ -1516,7 +1511,7 @@ class TestAnImageWhoseGuestIsNotRoot:
         with pytest.raises(SandboxCapabilityNotSupported, match="files_delete"):
             asyncio.run(backend.acquire(self._key(), _spec_requiring(Capability.FILES_DELETE)))
 
-    @pytest.mark.parametrize("phase", ["write_file", "_dp_get", "exec", "delete_file"])
+    @pytest.mark.parametrize("phase", ["write_file", "stat_file", "exec", "delete_file"])
     @pytest.mark.parametrize("hang", [False, True])
     def test_an_incomplete_probe_refuses_delete_and_is_retried(self, monkeypatch, phase, hang):
         from maf_sandbox import SandboxCapabilityNotSupported
@@ -2708,14 +2703,12 @@ class _WriteRoadClient:
 
     def __init__(self) -> None:
         self.sandbox_id = "sbx-1"
-        self._sbx_path = ""
-        self._api_version = ""
         self.written: list[tuple[str, object, dict]] = []
 
     async def write_file(self, path, content, **kwargs) -> None:
         self.written.append((path, content, kwargs))
 
-    async def _dp_get(self, path, *, params=None):
+    async def stat_file(self, path):
         return {"isSymlink": False, "isDir": True}
 
 
@@ -4914,16 +4907,25 @@ class TestEgressPolicy:
         )
         SandboxRouter([backend]).ensure_can_serve(spec)
         policy = backend._egress_policy(spec)
-        assert policy._to_dict() == {
+        assert policy.as_dict() == {
             "defaultAction": "Deny",
             "trafficInspection": "Full",
-            "hostRules": [{"pattern": "other.example", "action": "Allow"}],
             "rules": [
                 {
+                    "name": "allow-0",
+                    "match": {"host": "other.example"},
+                    "action": {"type": "Allow"},
+                },
+                {
+                    "name": "allow-1",
                     "match": {"host": "api.example", "methods": ["GET", "POST"]},
                     "action": {"type": "Allow"},
                 },
-                {"match": {"host": "*.example", "methods": ["*"]}, "action": {"type": "Allow"}},
+                {
+                    "name": "allow-2",
+                    "match": {"host": "*.example", "methods": ["*"]},
+                    "action": {"type": "Allow"},
+                },
             ],
         }
 
@@ -5096,11 +5098,15 @@ class TestEgressPolicy:
         )
 
         assert policy.default_action == "Deny"
-        assert [r.pattern for r in policy.host_rules] == [
+        from azure.containerapps.sandbox import validate_egress_policy
+
+        validate_egress_policy(policy)
+        assert [r.match.host for r in policy.rules] == [
             "mcr.microsoft.com",
             "*.data.mcr.microsoft.com",
         ]
-        assert [r.action for r in policy.host_rules] == ["Allow", "Allow"]
+        assert all(r.match.methods is None for r in policy.rules)
+        assert [r.action.type for r in policy.rules] == ["Allow", "Allow"]
 
     def test_an_empty_allowlist_means_no_network(self):
         from maf_sandbox import SandboxSpec
@@ -5109,7 +5115,7 @@ class TestEgressPolicy:
         policy = backend._egress_policy(SandboxSpec(kind="t"))
 
         assert policy.default_action == "Deny"
-        assert policy.host_rules == []
+        assert not policy.host_rules and policy.rules == []
 
 
 # ---------------------------------------------------------------------------
@@ -5117,20 +5123,13 @@ class TestEgressPolicy:
 # ---------------------------------------------------------------------------
 
 _WORK_DIR = "/maf-sandbox/work"
-_SBX_PATH = "/subscriptions/sub/resourceGroups/rg/sandboxGroups/grp/sandboxes/sbx-1"
-_API_VERSION = "2026-02-01-preview"
 
 #: What `/etc/hostname` holds inside the guest — the file a symlink out of the working
 #: directory reaches, and the bytes no read may ever return.
 _HOSTNAME = b"a-real-host\n"
 _REAL_CONTENT = b"hello world\n"
 
-# The stat payloads a live sandbox group answered with, verbatim, on
-# `azure-containerapps-sandbox` 0.1.0b4. Copied rather than constructed because this backend
-# reads these fields itself instead of through the SDK's `FileInfo` (#136): a preview SDK or a
-# service that renames one has to fail against these rather than silently degrade the
-# confinement rule to nothing. Note `size` on the symlink — 13 is the length of
-# `/etc/hostname`, the target *string*, not of anything readable.
+# Captured on 0.1.0b4. The symlink size measures its target string, not file contents.
 _LIVE_REGULAR = {
     "name": "real.txt",
     "path": "/maf-sandbox/work/real.txt",
@@ -5246,45 +5245,43 @@ class _FakeDataPlaneClient:
 
     def __init__(self, entries=None, contents=None) -> None:
         self.sandbox_id = "sbx-1"
-        self._sbx_path = _SBX_PATH
-        self._api_version = _API_VERSION
         self._entries = dict(entries if entries is not None else _GUEST_FILESYSTEM)
         self._contents = dict(contents if contents is not None else _GUEST_CONTENTS)
-        self.gets: list[tuple[str, dict]] = []
+        self.gets: list[tuple[str, str]] = []
         self.reads: list[str] = []
         self.deletes: list[tuple[str, bool]] = []
 
     async def delete_file(self, path, *, recursive: bool = False) -> None:
         self.deletes.append((path, recursive))
 
-    async def _dp_get(self, path, *, params=None):
+    async def stat_file(self, requested):
         from azure.core.exceptions import ResourceNotFoundError
 
-        params = dict(params or {})
-        self.gets.append((path, params))
-        requested = params["path"]
-        if path == f"{_SBX_PATH}/files/stat":
-            resolved = self._follow(requested, follow_last=False)
-            entry = self._entries.get(resolved)
-            if entry is None:
-                raise ResourceNotFoundError(message=f"no such path: {requested}")
-            # Live-verified: the service echoes the path that was asked for, so following a
-            # symlinked component is invisible in the answer. Only rewritten where a follow
-            # actually happened, so a test can still inject a hostile `path` of its own.
-            return {**entry, "path": requested} if resolved != requested else dict(entry)
-        if path == f"{_SBX_PATH}/files/list":
-            target = self._follow(requested, follow_last=True)
-            entry = self._entries.get(target)
-            if entry is None or not entry.get("isDir"):
-                raise ResourceNotFoundError(message=f"no such directory: {requested}")
-            children = self._children(target)
-            if target != requested:
-                children = [
-                    {**child, "path": posixpath.join(requested, child["name"])}
-                    for child in children
-                ]
-            return {"path": requested, "entries": children}
-        raise AssertionError(f"unexpected data-plane GET: {path}")
+        self.gets.append(("stat", requested))
+        resolved = self._follow(requested, follow_last=False)
+        entry = self._entries.get(resolved)
+        if entry is None:
+            raise ResourceNotFoundError(message=f"no such path: {requested}")
+        # Live-verified: the service echoes the path that was asked for, so following a
+        # symlinked component is invisible in the answer. Only rewritten where a follow
+        # actually happened, so a test can still inject a hostile `path` of its own.
+        return {**entry, "path": requested} if resolved != requested else dict(entry)
+
+    async def list_files(self, requested, *, cls):
+        from azure.core.exceptions import ResourceNotFoundError
+
+        assert cls is None
+        self.gets.append(("list", requested))
+        target = self._follow(requested, follow_last=True)
+        entry = self._entries.get(target)
+        if entry is None or not entry.get("isDir"):
+            raise ResourceNotFoundError(message=f"no such directory: {requested}")
+        children = self._children(target)
+        if target != requested:
+            children = [
+                {**child, "path": posixpath.join(requested, child["name"])} for child in children
+            ]
+        return {"path": requested, "entries": children}
 
     async def read_file(self, path):
         from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
@@ -5339,16 +5336,36 @@ def _stat(sandbox, path, working_directory=_WORK_DIR):
     return asyncio.run(sandbox.stat_file(path, working_directory=working_directory))
 
 
+def test_sdk_disabled_sandbox_cannot_be_auto_resumed(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from azure.containerapps.sandbox import DATA_PLANE_API_VERSION, Sandbox
+
+    assert DATA_PLANE_API_VERSION == "2026-09-01-preview"
+    backend = AcasSandboxBackend(
+        _config(subscription_id="sub", resource_group="rg", sandbox_group="group")
+    )
+
+    async def scenario():
+        group = backend._group_client(AsyncMock())
+        try:
+            client = group.get_sandbox_client("disabled")
+            assert client._pipeline is group._pipeline
+            stopped = Sandbox({"state": "Stopped", "stateDetails": {"stoppedReason": "Disabled"}})
+            monkeypatch.setattr(client, "get", AsyncMock(return_value=stopped))
+            resume = AsyncMock()
+            monkeypatch.setattr(client, "resume", resume)
+            with pytest.raises(RuntimeError, match="administratively disabled"):
+                await client.ensure_running(timeout=1)
+            resume.assert_not_awaited()
+        finally:
+            await group.close()
+            await backend.aclose()
+
+    asyncio.run(scenario())
+
+
 class TestTheWireShape:
-    """The payload this backend depends on, pinned so a change to it fails here.
-
-    The backend reads the raw data-plane JSON because the SDK's `FileInfo` drops the fields
-    the confinement rule needs (#136, upstream microsoft/azure-container-apps#1806). That is a
-    dependency on an undocumented preview shape, and the point of these assertions is that the
-    day it moves, the failure is a red test rather than a symlink quietly typing as a regular
-    file.
-    """
-
     def test_the_backend_maps_what_the_service_actually_sends(self):
         from maf_sandbox import EntryKind
 
@@ -5357,16 +5374,76 @@ class TestTheWireShape:
         assert _stat(sandbox, "link-out.txt").kind is EntryKind.SYMLINK
         assert _stat(sandbox, "sub").kind is EntryKind.DIRECTORY
 
-    def test_the_typed_fileinfo_cannot_serve_the_confinement_rule(self):
-        """#136's removal gate: when this fails, go back to the typed surface and delete the raw read."""
-        from azure.containerapps.sandbox import FileInfo
+    def test_typed_metadata_preserves_links_directories_and_missing_flags(self):
+        from azure.containerapps.sandbox import DirListing, FileInfo
 
-        symlink = FileInfo._from_dict(dict(_LIVE_SYMLINK))
-        assert not hasattr(symlink, "is_symlink")
-        assert not hasattr(symlink, "symlink_target")
-        # `_from_dict` reads `isDirectory`, a key the service does not send, so even a
-        # directory comes back through the typed surface looking like a regular file.
-        assert FileInfo._from_dict(dict(_LIVE_DIRECTORY)).is_directory is False
+        link = FileInfo(_LIVE_SYMLINK)
+        assert link.is_symbolic_link and link.symbolic_link_target == "/etc/hostname"
+        assert link.mode == 0o777
+        listing = DirListing({"entries": [_LIVE_DIRECTORY, _LIVE_SYMLINK, {}]})
+        assert listing.entries[0].is_directory
+        assert listing.entries[1].is_symbolic_link
+        assert listing.entries[2].is_symbolic_link is None
+        assert "entries" not in DirListing({})
+
+    @pytest.mark.parametrize("operation", ["stat", "list"])
+    @pytest.mark.parametrize("field", ["isDir", "isSymlink"])
+    @pytest.mark.parametrize("invalid", [None, 0, "false"])
+    def test_sdk_decode_cannot_turn_an_unknown_type_into_a_file(
+        self, operation, field, invalid, monkeypatch
+    ):
+        payload = dict(_LIVE_REGULAR)
+        if invalid is None:
+            del payload[field]
+        else:
+            payload[field] = invalid
+        self._check_sdk_metadata(
+            operation,
+            payload if operation == "stat" else {"entries": [payload]},
+            field,
+            monkeypatch,
+        )
+
+    @pytest.mark.parametrize("listing", [{}, {"entries": None}])
+    def test_sdk_cannot_normalize_incomplete_listings_to_empty(self, listing, monkeypatch):
+        self._check_sdk_metadata("list", listing, "entries", monkeypatch)
+
+    @staticmethod
+    def _check_sdk_metadata(operation, payload, field, monkeypatch):
+        from unittest.mock import AsyncMock
+
+        async def send(request, **kwargs):
+            from urllib.parse import parse_qs, urlsplit
+
+            url = urlsplit(request.url)
+            query = parse_qs(url.query)
+            assert query["api-version"] == ["2026-09-01-preview"]
+            if url.path.endswith("/files/list") or query["path"] == [_LIVE_REGULAR["path"]]:
+                data = payload
+            else:
+                data = _LIVE_WORK_DIR
+            return SimpleNamespace(
+                http_response=SimpleNamespace(status_code=200, json=lambda: data)
+            )
+
+        async def scenario():
+            backend = AcasSandboxBackend(
+                _config(subscription_id="sub", resource_group="rg", sandbox_group="group")
+            )
+            group = backend._group_client(AsyncMock())
+            try:
+                monkeypatch.setattr(group._pipeline, "run", send)
+                sandbox = _sandbox(group.get_sandbox_client("metadata"))
+                with pytest.raises(AcasEntryPayloadIncomplete, match=field):
+                    if operation == "stat":
+                        await sandbox.stat_file("real.txt", working_directory=_WORK_DIR)
+                    else:
+                        await sandbox.list_dir(".", working_directory=_WORK_DIR)
+            finally:
+                await group.close()
+                await backend.aclose()
+
+        asyncio.run(scenario())
 
     def test_mode_carries_permission_bits_only(self):
         """Which is why nothing parses it for a type: 0o777 is a symlink and a loose file alike."""
@@ -5375,19 +5452,13 @@ class TestTheWireShape:
         for payload in (_LIVE_REGULAR, _LIVE_SYMLINK, _LIVE_DIRECTORY):
             assert stat.S_IFMT(payload["mode"]) == 0
 
-    def test_the_route_and_query_are_the_ones_the_service_answers(self):
+    def test_stat_checks_all_ancestors_before_the_file(self):
         client = _FakeDataPlaneClient()
         _stat(_sandbox(client), "real.txt")
-
-        # `/maf-sandbox` then `/maf-sandbox/work` first: a stat walks every parent of the working
-        # directory before describing the entry itself.
         assert client.gets == [
-            (f"{_SBX_PATH}/files/stat", {"path": "/maf-sandbox", "api-version": _API_VERSION}),
-            (f"{_SBX_PATH}/files/stat", {"path": _WORK_DIR, "api-version": _API_VERSION}),
-            (
-                f"{_SBX_PATH}/files/stat",
-                {"path": "/maf-sandbox/work/real.txt", "api-version": _API_VERSION},
-            ),
+            ("stat", "/maf-sandbox"),
+            ("stat", _WORK_DIR),
+            ("stat", "/maf-sandbox/work/real.txt"),
         ]
 
 
@@ -5500,14 +5571,9 @@ class TestReadSurfaceResidual:
         class SwappingClient(_FakeDataPlaneClient):
             swapped = False
 
-            async def _dp_get(self, path, *, params=None):
-                payload = await super()._dp_get(path, params=params)
-                assert params is not None
-                if (
-                    not self.swapped
-                    and path.endswith("/files/stat")
-                    and params["path"] == f"{_WORK_DIR}/{checked}"
-                ):
+            async def stat_file(self, path):
+                payload = await super().stat_file(path)
+                if not self.swapped and path == f"{_WORK_DIR}/{checked}":
                     self._entries[f"{_WORK_DIR}/{link}"] = {
                         **_LIVE_SYMLINK,
                         "path": f"{_WORK_DIR}/{link}",
@@ -5673,7 +5739,7 @@ class TestASymlinkedParentEscapesLexicalConfinement:
 
     @staticmethod
     def _stat_route(path):
-        return (f"{_SBX_PATH}/files/stat", {"path": path, "api-version": _API_VERSION})
+        return ("stat", path)
 
     def test_the_service_answers_from_outside_the_working_directory(self):
         """The premise of every refusal below: the path through the link resolves service-side.
@@ -5692,12 +5758,7 @@ class TestASymlinkedParentEscapesLexicalConfinement:
         assert through.size_bytes == len(_HOSTNAME)
         assert asyncio.run(client.read_file("/maf-sandbox/work/out/hostname")) == _HOSTNAME
 
-        listed = asyncio.run(
-            client._dp_get(
-                f"{_SBX_PATH}/files/list",
-                params={"path": "/maf-sandbox/work/out", "api-version": _API_VERSION},
-            )
-        )
+        listed = asyncio.run(client.list_files("/maf-sandbox/work/out", cls=None))
         # Live-verified: the service echoes the REQUESTED prefix, so every escaped entry looks
         # like it sits under the working directory. The per-entry check cannot fire on these —
         # the component walk is the only thing standing between a kind and /etc.
@@ -5886,11 +5947,9 @@ class _Relisting(_FakeDataPlaneClient):
         super().__init__()
         self._listed = entry
 
-    async def _dp_get(self, path, *, params=None):
-        payload = await super()._dp_get(path, params=params)
-        if path.endswith("files/list"):
-            return {**payload, "entries": [dict(self._listed)]}
-        return payload
+    async def list_files(self, path, *, cls):
+        payload = await super().list_files(path, cls=cls)
+        return {**payload, "entries": [dict(self._listed)]}
 
 
 class TestListDir:
@@ -5943,22 +6002,18 @@ class TestListDir:
         """
 
         class _NoEntries(_FakeDataPlaneClient):
-            async def _dp_get(self, path, *, params=None):
-                payload = await super()._dp_get(path, params=params)
-                if path.endswith("files/list"):
-                    return {k: v for k, v in payload.items() if k != "entries"}
-                return payload
+            async def list_files(self, path, *, cls):
+                payload = await super().list_files(path, cls=cls)
+                return {k: v for k, v in payload.items() if k != "entries"}
 
         with pytest.raises(AcasEntryPayloadIncomplete, match="entries"):
             asyncio.run(_sandbox(_NoEntries()).list_dir(".", working_directory=_WORK_DIR))
 
     def test_a_listed_entry_that_is_not_an_object_is_refused(self):
         class _Scalar(_FakeDataPlaneClient):
-            async def _dp_get(self, path, *, params=None):
-                payload = await super()._dp_get(path, params=params)
-                if path.endswith("files/list"):
-                    return {**payload, "entries": ["real.txt"]}
-                return payload
+            async def list_files(self, path, *, cls):
+                payload = await super().list_files(path, cls=cls)
+                return {**payload, "entries": ["real.txt"]}
 
         with pytest.raises(AcasEntryPayloadIncomplete, match="not an"):
             asyncio.run(_sandbox(_Scalar()).list_dir(".", working_directory=_WORK_DIR))
@@ -6305,19 +6360,19 @@ class TestRemove:
         from azure.core.exceptions import HttpResponseError, ServiceRequestError
 
         client = _GuestRemovalClient()
-        original = client._dp_get
+        original = client.stat_file
         provider_failure = (
             HttpResponseError("stat refused")
             if failure_kind == "service"
             else ServiceRequestError("stat connection failed")
         )
 
-        async def stat(path, *, params):
-            if params["path"] == failed_path:
+        async def stat(path):
+            if path == failed_path:
                 raise provider_failure
-            return await original(path, params=params)
+            return await original(path)
 
-        monkeypatch.setattr(client, "_dp_get", stat)
+        monkeypatch.setattr(client, "stat_file", stat)
         with pytest.raises(OSError) as failure:
             asyncio.run(_sandbox(client).remove("real.txt", working_directory=_WORK_DIR))
         assert failure.value.__cause__ is provider_failure
@@ -6342,7 +6397,7 @@ class TestRemove:
     @pytest.mark.parametrize("phase", ["exec", "observation"])
     def test_the_command_and_its_observation_are_bounded(self, monkeypatch, phase):
         client = _GuestRemovalClient()
-        original = client._dp_get
+        original = client.stat_file
 
         async def hang(*args, **kwargs):
             await asyncio.Event().wait()
@@ -6353,7 +6408,7 @@ class TestRemove:
             return await original(*args, **kwargs)
 
         monkeypatch.setattr(
-            client, "exec" if phase == "exec" else "_dp_get", hang if phase == "exec" else observe
+            client, "exec" if phase == "exec" else "stat_file", hang if phase == "exec" else observe
         )
         with pytest.raises(TimeoutError):
             asyncio.run(
@@ -6363,14 +6418,14 @@ class TestRemove:
 
     def test_an_unreadable_observation_is_not_success(self, monkeypatch):
         client = _GuestRemovalClient()
-        original = client._dp_get
+        original = client.stat_file
 
         async def observe(*args, **kwargs):
             if client.commands:
                 raise _HttpError()
             return await original(*args, **kwargs)
 
-        monkeypatch.setattr(client, "_dp_get", observe)
+        monkeypatch.setattr(client, "stat_file", observe)
         with pytest.raises(OSError):
             asyncio.run(_sandbox(client).remove("real.txt", working_directory=_WORK_DIR))
         assert client.deletes == []

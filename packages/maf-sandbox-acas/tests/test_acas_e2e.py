@@ -15,8 +15,7 @@ gating a backend (#306). A sample proves a happy path; it cannot cover a refusal
 exercised the symlinked-parent walk, the cap refusal, the stat-then-read contract, or teardown
 against the service rather than against this process's memory. This is also the backend where a
 mocked test is least likely to match reality: #139 and #142 both turned on the difference
-between what the SDK reports and what the payload actually carries, and ``_files_payload``
-still reaches past the typed ``FileInfo`` for exactly that reason (#136).
+between what the SDK reports and what the payload actually carries, so the suite checks typed metadata against real links and directories (#136).
 
 **It is the first exercise of four probes against the service.** ``maf_sandbox.conformance``
 holds the pull surface to one shared set, four of which require
@@ -115,6 +114,12 @@ _ENDPOINT = os.environ.get("ACAS_SANDBOX_ENDPOINT")
 #: environment rather than written down here so a local tag never becomes a committed one; any
 #: Linux image with `sh`, `ln`, `cat`, `mkfifo` and — for the egress leg — `curl` will do.
 _IMAGE = os.environ.get("MAF_SANDBOX_ACAS_E2E_IMAGE")
+
+_QUALIFY = os.environ.get("MAF_SANDBOX_ACAS_E2E_QUALIFY") == "1"
+if _QUALIFY and not (_ENDPOINT and _IMAGE and os.environ.get("MAF_SANDBOX_ACAS_E2E_NONROOT_IMAGE")):
+    raise pytest.UsageError(
+        "ACAS qualification requires the endpoint and both root and non-root images"
+    )
 
 pytestmark = pytest.mark.skipif(
     not _ENDPOINT,
@@ -1105,7 +1110,7 @@ class TestReadSurfaceResidual:
         )
         checked = f"{working}/plain.txt" if operation == "read-final" else f"{working}/sub"
         target = f"{outside}/child.txt" if operation == "read-final" else outside
-        original = sandbox._files_payload
+        original = sandbox._stat_guest
         swapped = False
 
         async def command(script):
@@ -1113,10 +1118,10 @@ class TestReadSurfaceResidual:
             assert result.exit_code == 0, result.stderr
             return result
 
-        async def swap_after_stat(route, guest_path):
+        async def swap_after_stat(guest_path, relative):
             nonlocal swapped
-            payload = await original(route, guest_path)
-            if route == "files/stat" and guest_path == checked and not swapped:
+            payload = await original(guest_path, relative)
+            if guest_path == checked and not swapped:
                 await command(
                     f"mv -- {shlex.quote(checked)} {shlex.quote(checked + '-saved')} && "
                     f"ln -s -- {shlex.quote(target)} {shlex.quote(checked)}"
@@ -1129,7 +1134,7 @@ class TestReadSurfaceResidual:
             async with sandbox.client_lease():
                 await sandbox._sc.write_file(f"{working}/sub/child.txt", b"in")
                 await sandbox._sc.write_file(f"{working}/plain.txt", b"in")
-                await sandbox._sc.write_file(f"{outside}/child.txt", foreign, mode="384")
+                await sandbox._sc.write_file(f"{outside}/child.txt", foreign, mode="600")
             guest_read = await sandbox.exec(
                 ["cat", f"{outside}/child.txt"], working_directory="/", timeout=30
             )
@@ -1137,7 +1142,7 @@ class TestReadSurfaceResidual:
                 assert guest_read.exit_code != 0 and not guest_read.stdout_bytes
             else:
                 assert guest_read.exit_code == 0 and guest_read.stdout_bytes == foreign
-            monkeypatch.setattr(sandbox, "_files_payload", swap_after_stat)
+            monkeypatch.setattr(sandbox, "_stat_guest", swap_after_stat)
             if operation.startswith("read"):
                 assert (
                     await sandbox.read_file(path, working_directory=working, max_bytes=100)
@@ -1154,7 +1159,7 @@ class TestReadSurfaceResidual:
                 ]
             assert swapped
             if operation.startswith("read"):
-                monkeypatch.setattr(sandbox, "_files_payload", original)
+                monkeypatch.setattr(sandbox, "_stat_guest", original)
                 with pytest.raises(SandboxTransferCapExceeded):
                     await sandbox.read_file(
                         f"{outside}/child.txt", working_directory=outside, max_bytes=2
@@ -1590,7 +1595,7 @@ class TestComingBackToTheSharedSandbox:
             # way to stop a sandbox, and the code under test must not set up its own probe.
             async with live.sandbox.client_lease():
                 client = live.sandbox._sc
-                state = str((await client.get()).state or "")
+                state = (await client.get()).state or ""
                 if state.lower() != "running":
                     return state
                 poller = await client.begin_stop()
@@ -1598,7 +1603,7 @@ class TestComingBackToTheSharedSandbox:
                 # Read back rather than taken from the poller: what the calls below run into is the
                 # service's own answer about this sandbox, and a poller that resolved to nothing
                 # would let the rest of this test pass having stopped nothing.
-                return str((await client.get()).state or "")
+                return (await client.get()).state or ""
 
         state = loop.run_until_complete(the_state_the_calls_below_meet())
         assert state.lower() in _STOPPED_STATES, f"the sandbox is not stopped: {state!r}"
@@ -1684,6 +1689,15 @@ class TestExecAgainstTheRealService:
         assert not skipped, f"probes skipped against a backend that declares EXEC: {skipped}"
 
 
+def _egress_spec():
+    spec = _spec(
+        requires=frozenset({Capability.EXEC}),
+        egress=Egress.ALLOWLIST,
+        egress_allow=(_EGRESS_ALLOWED_HOST,),
+    )
+    return replace(spec, image=os.environ.get("MAF_SANDBOX_ACAS_E2E_EGRESS_IMAGE") or spec.image)
+
+
 @pytest.fixture(scope="module")
 def live_allowlist(loop):
     """The module's fourth billable sandbox, with an allowlist, for the egress probe (#402).
@@ -1692,12 +1706,10 @@ def live_allowlist(loop):
     one it may not, which only an `ALLOWLIST` sandbox provides. The image the group imports must
     carry `curl`. Disposed by label in the `finally`, for the reason `live` documents.
     """
-    if not _IMAGE:
-        pytest.skip("needs MAF_SANDBOX_ACAS_E2E_IMAGE (with curl) for the egress probe")
     backend = AcasSandboxBackend(_config())
     scope = f"e2e-egress-{uuid.uuid4()}"
     key = _key(scope)
-    spec = _spec(egress=Egress.ALLOWLIST, egress_allow=(_EGRESS_ALLOWED_HOST,))
+    spec = _egress_spec()
     try:
         sandbox = loop.run_until_complete(backend.acquire(key, spec))
         yield _Live(loop, backend, key, spec, sandbox)
@@ -1733,11 +1745,7 @@ class TestEgressAgainstTheRealService:
         backend = AcasSandboxBackend(_config())
         router = SandboxRouter([backend])
         key = _key(f"e2e-egress-reuse-{uuid.uuid4()}")
-        spec = _spec(
-            requires=frozenset({Capability.EXEC}),
-            egress=Egress.ALLOWLIST,
-            egress_allow=(_EGRESS_ALLOWED_HOST,),
-        )
+        spec = _egress_spec()
         closed = replace(spec, egress=Egress.CLOSED, egress_allow=())
 
         async def request(sandbox):
@@ -1905,3 +1913,251 @@ class TestTheCallScopeAgainstTheService:
         finally:
             loop.run_until_complete(backend.dispose_scope(scope, "thread-1"))
             loop.run_until_complete(backend.aclose())
+
+
+@pytest.mark.skipif(
+    not _QUALIFY,
+    reason="opt in to the additional ACAS identity and permissions matrix",
+)
+@pytest.mark.parametrize("principal", ["root", "nonroot"])
+def test_file_authority(loop, principal):
+    """Compare service writes, guest permissions and acquisition for the same image."""
+    image = _IMAGE if principal == "root" else _NONROOT_IMAGE
+    assert image, f"qualification requires the {principal} image"
+    backend = AcasSandboxBackend(_config())
+    key = _key(f"e2e-permissions-{uuid.uuid4().hex}")
+    spec = SandboxSpec(
+        kind="permissions",
+        image=image,
+        # The guest path is private to this disposable sandbox.
+        work_dir=f"/tmp/guest-work-{uuid.uuid4().hex}",  # nosec B108
+        requires=frozenset({Capability.EXEC, Capability.FILES_IN}),
+        egress=Egress.CLOSED,
+    )
+
+    async def scenario():
+        from maf_sandbox_acas._images import qualify_image_reference, resolve_disk_image_id
+
+        async with backend._client_pool.lease(default_binding()) as group:
+            reference = qualify_image_reference(_config().registry, image)
+            disk_id = await resolve_disk_image_id(group, None, reference)
+            await _service_permissions(backend, group, key, spec, disk_id, principal)
+            await _adapter_permissions(backend, key, spec, principal)
+
+    async def verify_cleanup():
+        await _drains_to_empty(backend, key.scope)
+        async with backend._client_pool.lease(default_binding()) as group:
+            assert await backend._list_thread_sandbox_ids(group, key.scope, key.thread_id) == []
+
+    try:
+        loop.run_until_complete(asyncio.wait_for(scenario(), 420))
+    finally:
+        try:
+            loop.run_until_complete(verify_cleanup())
+        finally:
+            loop.run_until_complete(backend.aclose())
+
+
+_IDENTITY = "id -u && id -g && id -G"
+_ARTIFACT = b"input-output"
+
+
+async def _service_permissions(backend, group, key, spec, disk_id, principal):
+    from azure.containerapps.sandbox import models
+    from azure.core.exceptions import HttpResponseError
+
+    from maf_sandbox_acas._backend import _sandbox_labels
+
+    labels = _sandbox_labels(key, spec)
+    policy = backend._egress_policy(spec)
+    poller = await group.begin_create_sandbox(disk_id=disk_id, labels=labels, egress_policy=policy)
+    client = await poller.result()
+    await backend._configure(client)
+    effective = await client.get_egress_policy()
+    http = effective.http or effective
+    assert http.default_action == "Deny" and not http.host_rules and not http.rules
+    identity = await client.exec(_IDENTITY)
+    assert identity.exit_code == 0
+    uid, gid, groups = identity.stdout.splitlines()
+    print(principal, "default", uid, gid, groups)
+    assert (uid == "0") == (principal == "root")
+
+    # The high-level helpers omit user, createParents and securityContext.
+    operations = group._generated.sandboxes
+    for user in ("10001", "10002", "nobody"):
+        try:
+            explicit = await operations.execute_shell_command(
+                client.sandbox_id,
+                models.ExecuteSandboxShellCommandContent(command=_IDENTITY, user=user),
+                retry_total=0,
+            )
+        except HttpResponseError as error:
+            if error.status_code == 500 and "failed to resolve user" in str(error):
+                print(principal, "command user", user, "unresolved", error.status_code)
+            else:
+                _setting_rejected(f"command user {user}", error)
+        else:
+            print(principal, "command user", user, explicit.exit_code, explicit.stdout.splitlines())
+
+    work = spec.work_dir
+    protected = "/protected-probe"
+    await client.write_file(f"{protected}/input", b"input", create_dirs=True)
+    assert (await client.exec(f"mkdir {work}")).exit_code == 0
+    await client.write_file(f"{work}/native/input", b"input", create_dirs=True)
+    try:
+        await operations.create_directory(
+            client.sandbox_id,
+            models.MkDirContent(path=f"{work}/parents/mode", create_parents=True, mode=0o751),
+        )
+    except HttpResponseError as error:
+        _setting_rejected("mkdir", error)
+    else:
+        await client.write_file(f"{work}/parents/mode/input", b"input", create_dirs=False)
+        await _exercise_directory(client, f"{work}/parents/mode", "mode")
+        await _metadata(client, f"{work}/parents")
+    assert (
+        await client.exec(f"mkdir {work}/guest && printf input > {work}/guest/input")
+    ).exit_code == 0
+    await _metadata(client, work)
+    await _exercise_directory(client, f"{work}/native", "native")
+    for directory, label, writable in (
+        (protected, "protected", principal == "root"),
+        (f"{work}/guest", "guest", True),
+    ):
+        result = await _exercise_directory(client, directory, label)
+        assert result == [writable] * 3
+
+    for phase in ("cold", "warm"):
+        if phase == "warm":
+            client = group.get_sandbox_client(client.sandbox_id)
+            await client.ensure_running(timeout=60)
+        result = await client.exec(
+            f"printf input > {phase}.in && (cat {phase}.in && printf '%s' -output) > {phase}.out",
+            working_directory=work,
+        )
+        assert result.exit_code == 0
+        path = f"{work}/{phase}.out"
+        info = await client.stat_file(path)
+        assert (
+            info.size == len(_ARTIFACT)
+            and info.is_symbolic_link is False
+            and info.is_directory is False
+        )
+        data = bytearray()
+        async for chunk in await operations.read_file(client.sandbox_id, path=path):
+            assert len(data) + len(chunk) <= len(_ARTIFACT)
+            data.extend(chunk)
+        assert data == _ARTIFACT
+        await _metadata(client, path)
+    await (await client.begin_delete()).result()
+
+    if principal == "root":
+        for level in ("container", "pod"):
+            await _explicit_identity(group, disk_id, labels, policy, level)
+
+
+def _setting_rejected(setting, error):
+    if error.status_code not in (400, 422):
+        raise error
+    print(setting, "rejected", error.status_code, getattr(error.error, "code", None))
+
+
+async def _explicit_identity(group, disk_id, labels, policy, level):
+    from azure.containerapps.sandbox import models
+    from azure.core.exceptions import HttpResponseError
+
+    context = {"runAsUser": 10001, "runAsGroup": 10002, "runAsNonRoot": True}
+    container: dict[str, Any] = {
+        "name": "main",
+        "diskImage": {"id": disk_id},
+        "resources": {"cpu": "1000m", "memory": "2048Mi"},
+    }
+    pod: dict[str, Any] = {"containers": [container]}
+    if level == "container":
+        container["securityContext"] = context
+    else:
+        pod["securityContext"] = {**context, "supplementalGroups": [10003]}
+    body = models.CreateSandboxContent(
+        {
+            "labels": labels,
+            "sourcesRef": {"pod": pod},
+            "resources": {"cpu": "1000m", "memory": "2048Mi"},
+            "egressPolicy": policy,
+            "lifecycle": {
+                "autoSuspendPolicy": {"enabled": True, "interval": 300, "mode": "Memory"}
+            },
+        }
+    )
+    try:
+        created = await group._generated.sandboxes.create(body, retry_total=0)
+    except HttpResponseError as error:
+        _setting_rejected(level, error)
+        return
+    client = group.get_sandbox_client(created.id)
+    try:
+        async with asyncio.timeout(90):
+            while (state := (await client.get()).state) != "Running":
+                assert state not in ("Failed", "Deleting", "Stopped"), state
+                await asyncio.sleep(2)
+        identity = await client.exec(_IDENTITY)
+        assert identity.exit_code == 0
+        print(level, "requested 10001:10002", identity.stdout.splitlines())
+    finally:
+        await (await client.begin_delete()).result()
+
+
+async def _metadata(client, path):
+    result = await client.exec(f"stat -c '%u:%g %a' {shlex.quote(path)}")
+    assert result.exit_code == 0
+    print(path, result.stdout.strip())
+
+
+async def _exercise_directory(client, directory, label):
+    await _metadata(client, directory)
+    await _metadata(client, f"{directory}/input")
+    results = []
+    for command in ("printf x > new", "printf y >> input", "rm input"):
+        result = await client.exec(command, working_directory=directory)
+        results.append(result.exit_code == 0)
+    print(label, "create modify remove", results)
+    return results
+
+
+async def _adapter_permissions(backend, key, spec, principal):
+    outputs = replace(spec, requires=spec.requires | {Capability.FILES_OUT})
+    work = spec.work_dir
+    first = None
+    for phase in ("cold", "warm"):
+        try:
+            sandbox = await backend.acquire(key, outputs)
+        except SandboxCapabilityNotSupported as error:
+            assert principal == "nonroot" and "files_out" in str(error)
+            print(principal, phase, "FILES_OUT refused")
+            sandbox = await backend.acquire(key, spec)
+            granted = False
+        else:
+            granted = True
+        if phase == "cold":
+            first = sandbox.instance_id
+        else:
+            assert sandbox.instance_id == first
+        removal = await sandbox.probe_guest_removal()
+        assert removal is not None
+        print(principal, phase, "removal", removal, "FILES_OUT", granted)
+        identity = await sandbox.exec(_IDENTITY, working_directory=work, timeout=30)
+        assert identity.exit_code == 0
+        assert (identity.stdout.splitlines()[0] == "0") == (principal == "root")
+        await sandbox.write_file(f"{phase}.in", b"input", working_directory=work)
+        result = await sandbox.exec(
+            f"(cat {phase}.in && printf -- -output) > {phase}.out && cat {phase}.out",
+            working_directory=work,
+            timeout=30,
+        )
+        assert result.exit_code == 0 and result.stdout_bytes == _ARTIFACT
+        if granted:
+            assert (
+                await sandbox.read_file(
+                    f"{phase}.out", working_directory=work, max_bytes=len(_ARTIFACT)
+                )
+                == _ARTIFACT
+            )

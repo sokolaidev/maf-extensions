@@ -34,7 +34,7 @@ async def _read_control_response(response, bounded):
     async def execute(command, **kwargs):
         from azure.containerapps.sandbox import ExecResult as SdkExecResult
 
-        return SdkExecResult._from_dict(response.payload)
+        return SdkExecResult(response.payload)
 
     client = SimpleNamespace(
         _endpoint="https://sandbox.example",

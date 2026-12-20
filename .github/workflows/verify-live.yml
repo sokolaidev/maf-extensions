@@ -2432,10 +2432,7 @@ jobs:
         with:
           save-cache: false
 
-      # The five the suite reads plus the three azure/login consumes. No model variables: this
-      # job calls no model. BICEP_SANDBOX_IMAGE is here because it supplies the guest below —
-      # any Linux image in the registry with sh, ln, cat, mkfifo and, for the egress leg, curl
-      # would do, and this is the one already known to pull.
+      # Bicep supplies the file and lifecycle probes. The egress probes need curl.
       - name: Check the live configuration is present
         env:
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
@@ -2484,6 +2481,8 @@ jobs:
           ACAS_SANDBOX_GROUP: ${{ secrets.ACAS_SANDBOX_GROUP }}
           ACAS_SANDBOX_REGISTRY: ${{ secrets.ACAS_SANDBOX_REGISTRY }}
           MAF_SANDBOX_ACAS_E2E_IMAGE: ${{ vars.BICEP_SANDBOX_IMAGE }}
+          # The CodeAct import carries curl, which the Bicep runtime omits.
+          MAF_SANDBOX_ACAS_E2E_EGRESS_IMAGE: mcr.microsoft.com/devcontainers/python:3.13-bookworm
           MAF_SANDBOX_ACAS_E2E_NONROOT_IMAGE: ${{ vars.ACAS_SANDBOX_NONROOT_IMAGE }}
         run: |
           set -euo pipefail

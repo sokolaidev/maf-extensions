@@ -475,7 +475,7 @@ def test_acas_attachment_and_service_policy_have_no_allowed_egress(sample):
             spec = sample.drawio_sandbox_spec("drawio:revision")
             assert spec.egress == Egress.CLOSED and spec.egress_allow == ()
             policy = backend._egress_policy(spec)
-            assert policy.default_action == "Deny" and policy.host_rules == []
+            assert policy.default_action == "Deny" and not policy.host_rules and policy.rules == []
         finally:
             await backend.aclose()
 

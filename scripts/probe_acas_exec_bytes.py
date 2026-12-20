@@ -19,7 +19,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from azure.core.rest import HttpRequest
 from maf_sandbox import Capability, ExecResult, SandboxKey, SandboxSpec
 from maf_sandbox_acas import AcasCredentialRequest, AcasSandboxBackend, AcasSandboxConfig
 
@@ -186,17 +185,12 @@ async def measure(output: Path) -> dict[str, Any]:
         work = "/tmp/exec-bytes-work"
         async with sandbox.client_lease():
             sc = sandbox._sc
-            # Inspect the actual HTTP payload before the SDK builds its typed ExecResult.
-            request = HttpRequest(
-                "POST",
-                f"{sc._endpoint}{sc._sbx_path}/executeShellCommand",
-                json={
-                    "command": shlex.join(_program(b"ok\xff\xfe", b"err\xff\xfe")),
-                    "workingDirectory": work,
-                },
-                params={"api-version": sc._api_version},
+            # Inspect the original bytes alongside the decoded output.
+            response = await sc.exec(
+                shlex.join(_program(b"ok\xff\xfe", b"err\xff\xfe")),
+                working_directory=work,
+                cls=lambda pipeline, *_: pipeline.http_response,
             )
-            response = await sc._send_request(request)
             response.raise_for_status()
             raw = response.json()
             report["service_baseline"] = {
