@@ -210,7 +210,7 @@ from ._summary_input import (
     versioned_prompt,
 )
 from ._summary_limiter import SummaryRateLimited
-from ._summary_links import bind_record
+from ._summary_links import bind_record, bind_summary, replay_copy
 from ._superseded import (
     ResourceKey,
     ResourceResultKeys,
@@ -5963,10 +5963,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             for message in messages
             if message.message_id and RECORD_CITES_KEY in message.additional_properties
         }
+        # All batch spans still index the original list until the first insertion.
+        outputs: list[tuple[int, Message]] = []
         for index, record in insertions:
             checked = set(record.marks_on(messages)) if record.cites else set[str]()
             marks = [key for key, _ in record.cites if key in waiting or key in checked]
-            messages.insert(index, record.message(marks))
+            output = record.message(marks)
+            bind_summary(output, record.verified_inputs(messages, groups))
+            outputs.append((index, output))
+        for index, output in outputs:
+            messages.insert(index, output)
         self._marks_due = [record for _, record in insertions if record.cites] if waiting else []
         self._marks_standing = standing if self._marks_due else set()
         if insertions:
@@ -6114,6 +6120,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._unwritten_groups.update(
                 key for place, key in passed.items() if place not in recorded
             )
+        record.remember_inputs(messages, batch)
         self._written_records[record.anchor] = record
         self._records_written += 1
         bind_record(message, messages, batch)
@@ -7180,7 +7187,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self.user_turns.invalid_replay_summaries(base.messages, cache=base.summary_cache)
             | base.invalid_summary_ids
         )
-        messages = [copy(message) for message in base.messages]
+        messages = [replay_copy(message) for message in base.messages]
         for message in messages:
             message.additional_properties = dict(message.additional_properties)
             annotation = message.additional_properties.get(GROUP_ANNOTATION_KEY)

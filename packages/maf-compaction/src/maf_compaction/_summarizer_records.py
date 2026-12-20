@@ -34,7 +34,7 @@ from ._toolsummary import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Iterator
 
     from agent_framework import TokenizerProtocol
 
@@ -385,6 +385,8 @@ class SummarizerRecord:
         cites: Each group it covers that its answer marked call by call: the group's
             :func:`tool_group_key`, and its :func:`marked_occurrence_key` when the record
             was accepted, which tells that occurrence from a later call reusing its ids.
+        source_calls: Ordered keys of every group shown to the summarizer.
+        source_digest: Fingerprint of the accepted answer and its complete input batch.
         record_id: The id of the message it is inserted as.
         lineage: That message's lineage, which no other record's anchor gives.
     """
@@ -394,12 +396,41 @@ class SummarizerRecord:
     tools: tuple[str, ...] = ()
     shared: tuple[str, ...] = ()
     cites: tuple[tuple[str, str], ...] = ()
+    source_calls: tuple[str, ...] = ()
+    source_digest: str = ""
     record_id: str = field(init=False, compare=False)
     lineage: str = field(init=False, compare=False)
 
     def __post_init__(self) -> None:
         self.lineage = f"{_LINEAGE_PREFIX}{self.anchor}"
         self.record_id = str(self.message().message_id)
+
+    def _digest(self, messages: list[Message], batch: list[dict[str, Any]]) -> str:
+        members = PreparedWrite.source_members(messages, batch)
+        payload = json.dumps([self.anchor, self.text, self.source_calls, members])
+        return hashlib.sha256(payload.encode()).hexdigest()
+
+    def remember_inputs(self, messages: list[Message], batch: list[dict[str, Any]]) -> None:
+        """Keep evidence for uncovered groups too, without storing their result text."""
+        self.source_calls = tuple(str(tool_group_key(messages, group)) for group in batch)
+        self.source_digest = self._digest(messages, batch)
+
+    def verified_inputs(
+        self, messages: list[Message], groups: dict[str, dict[str, Any]]
+    ) -> Iterator[Message]:
+        """Yield live inputs only for an intact batch in its original order."""
+        if not self.source_digest or self.anchor not in self.source_calls:
+            return
+        batch: list[dict[str, Any]] = []
+        for key in self.source_calls:
+            group = groups.get(key)
+            if group is None or (batch and group["start_index"] <= batch[-1]["end_index"]):
+                return
+            batch.append(group)
+        if self._digest(messages, batch) != self.source_digest:
+            return
+        for group in batch:
+            yield from messages[group["start_index"] : group["end_index"] + 1]
 
     def marks_on(self, messages: list[Message]) -> list[str]:
         """Return the marked groups ``messages`` still holds as the occurrences that were marked.
@@ -436,6 +467,9 @@ class SummarizerRecord:
             "text": self.text,
             "tools": list(self.tools),
         }
+        if self.source_digest:
+            data["source_calls"] = list(self.source_calls)
+            data["source_digest"] = self.source_digest
         if self.shared:
             data[_SHARED_FIELD] = list(self.shared)
         if self.cites:
@@ -451,4 +485,6 @@ class SummarizerRecord:
             tuple(str(name) for name in data["tools"]),
             tuple(str(value) for value in data.get(_SHARED_FIELD, ())),
             tuple((str(key), str(occurrence)) for key, occurrence in data.get(_CITES_FIELD, ())),
+            tuple(str(key) for key in data.get("source_calls", ())),
+            str(data.get("source_digest", "")),
         )

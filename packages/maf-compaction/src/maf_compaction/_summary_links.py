@@ -1,6 +1,7 @@
 """Bind live summary inputs separately from serialized source links."""
 
 from collections.abc import Iterable
+from copy import copy
 from typing import Any, cast
 
 from agent_framework import Message
@@ -15,6 +16,13 @@ from agent_framework._compaction import (
 def bind_summary(summary: Message, inputs: Iterable[Message]) -> None:
     """Let MAF combine provider labels from live objects, never serialized IDs."""
     _record_summary_inputs(summary, inputs)
+
+
+def replay_copy(message: Message) -> Message:
+    """Keep staged copies traceable to their live provider input for this pass."""
+    staged = copy(message)
+    bind_summary(staged, (message,))
+    return staged
 
 
 def bind_record(record: Message, messages: list[Message], groups: Iterable[dict[str, Any]]) -> None:

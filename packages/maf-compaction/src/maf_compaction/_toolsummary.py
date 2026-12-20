@@ -35,7 +35,6 @@ from collections import Counter, OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from copy import copy
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from itertools import islice
@@ -109,7 +108,7 @@ from ._request import (
     request_tools,
 )
 from ._shed import durable_message_id
-from ._summary_links import bind_record, has_summary_links
+from ._summary_links import bind_record, has_summary_links, replay_copy
 from ._tool_result import (
     ResultTextRewriter,
     can_shorten_result,
@@ -2155,7 +2154,7 @@ def _exclude_record(messages: list[Message], group: dict[str, Any]) -> None:
     """Exclude a replaced record only in the list that also receives its replacement."""
     for index in range(group["start_index"], group["end_index"] + 1):
         # Carried-in objects outlive this list; keep them available for the next call's replay.
-        message = copy(messages[index])
+        message = replay_copy(messages[index])
         message.additional_properties = dict(message.additional_properties)
         messages[index] = message
         # Released before the exclusion, as ``_drop_before`` releases a hold: the promise the
