@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.42.1](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.42.0...maf-compaction-v0.42.1) (2026-12-20)
+
+
+### Fixes
+
+* **maf-compaction:** continue the carried view when the framework reconciled the list before the pass ([#3610](https://github.com/sokolaidev/maf-extensions/issues/3610)) ([9ebb8c2](https://github.com/sokolaidev/maf-extensions/commit/9ebb8c2fba16bffc4771b6dc4d2b862ad12bc371))
+
 ## [0.42.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.41.0...maf-compaction-v0.42.0) (2026-12-20)
 
 
