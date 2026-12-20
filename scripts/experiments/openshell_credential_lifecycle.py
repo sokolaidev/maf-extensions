@@ -763,15 +763,143 @@ class HTTPSRefreshProfile(RefreshProfile):
         return outcomes[winner]["ended_ns"]
 
 
-async def measure_credentials(fixture, ip, ca_file):
-    """Retain propagation attempts and exact detach barriers without declaring attached identity."""
-    evidence = fixture.report["credentials"] = {
-        "scope": "one synthetic OAuth provider; fresh and persistent HTTPS across detach and a description edit",
-        "transport": [],
-        "transport_qualification": {
-            "authority_change": "unqualified",
-            "edit_acknowledgement_guarantees_revocation": False,
+def require_reauthorization(client, status, events, initial):
+    """Match the terminal status to one rejected exchange of the original grant."""
+    if (
+        len(events) != 2
+        or events[0] != initial
+        or initial.get("grant_number") != 1
+        or initial["mode"] != "ok"
+        or not initial["valid_material"]
+        or events[1].get("grant_number") != 1
+        or not events[1]["valid_material"]
+        or events[1]["mode"] != "invalid_grant"
+        or status.status != "reauthorization_required"
+        or status.failure_code != "oauth_invalid_grant"
+        or status.recovery_action
+        != client.pb.PROVIDER_CREDENTIAL_REFRESH_RECOVERY_ACTION_REAUTHORIZE
+        or not status.HasField("last_error_time")
+        or status.HasField("next_refresh_time")
+    ):
+        raise RuntimeError("expected an owned invalid_grant without a scheduled retry")
+
+
+async def measure_reauthorization(
+    client, profile, guest, initial, *, minted, sample, check, record
+):
+    """Track the original guest and unexpired bearer through explicit grant replacement."""
+    issuer = profile.token_issuer
+    unexpired(initial)
+    issuer.configure(mode="invalid_grant")
+    try:
+        await asyncio.to_thread(profile.rotate, client)
+    except client.grpc.RpcError as exc:
+        if exc.code() != client.grpc.StatusCode.FAILED_PRECONDITION:
+            raise
+    else:
+        raise RuntimeError("rejected refresh grant did not fail rotation")
+
+    status = await asyncio.to_thread(profile.refresh_status, client)
+    failed = issuer.journal()
+    require_reauthorization(client, status, failed, initial)
+    record(
+        "barriers",
+        {
+            "failure_code": status.failure_code,
+            "refresh_status": status.status,
+            "recovery_action": "reauthorize",
+            "retry_scheduled": False,
+            "issuer_rejection": failed[-1],
+            **protobuf_evidence(status, "status"),
         },
+    )
+    attempt, request = await sample(
+        initial, "original", "/provider/ok", initial, track_interruptions=False
+    )
+    row = {"case": "saved_reference_after_invalid_grant", "attempts": [attempt], "passed": False}
+    record("cases", row)
+    observed, events = attempt["observation"]["guest"], attempt["origin_events"]
+    if credential_observation(observed, events, 200, request):
+        row["outcome"] = "original_bearer_delivered"
+    elif credential_observation(observed, events, "credential_unavailable", request):
+        row["outcome"] = "credential_unavailable"
+    else:
+        raise RuntimeError("unattributed guest traffic after invalid_grant")
+    attempt["matched"] = row["passed"] = True
+    await check("anonymous_route_after_invalid_grant", source="none")
+    if issuer.journal() != failed:
+        raise RuntimeError("unexpected issuer request before reauthorization")
+
+    unexpired(initial)
+    issuer.replace_grant()
+    await asyncio.to_thread(profile.configure_refresh, client)
+    configured = await asyncio.to_thread(profile.refresh_status, client)
+    if (
+        configured.status != "configured"
+        or configured.failure_code
+        or configured.recovery_action
+        or configured.HasField("last_error_time")
+        or issuer.journal() != failed
+    ):
+        raise RuntimeError("replacement grant configuration not confirmed")
+    record("barriers", {"grant_configured": 2, **protobuf_evidence(configured, "status")})
+    await asyncio.to_thread(profile.rotate, client)
+    replacement = await minted(initial["generation"])
+    if (
+        issuer.journal() != [*failed, replacement]
+        or replacement.get("grant_number") != 2
+        or replacement["mode"] != "ok"
+        or not replacement["valid_material"]
+        or replacement["authorization_sha256"] == initial["authorization_sha256"]
+    ):
+        raise RuntimeError("replacement grant did not mint a distinct bearer")
+
+    await check(
+        "reauthorization_revokes_saved_reference",
+        expected="credential_unavailable",
+        revoked=initial,
+        converge=True,
+        prior_mints=[initial],
+    )
+    fresh = await guest.capture_current()
+    if fresh == guest.ready["reference_sha256"]:
+        raise RuntimeError("reauthorization did not replace the launch reference")
+    await check(
+        "replacement_grant_reaches_origin",
+        replacement,
+        source="current",
+        revoked=replacement,
+        converge=True,
+        prior_mints=[],
+    )
+    await check(
+        "replacement_grant_confined_to_profile",
+        source="current",
+        path="/outside",
+        expected="credential_endpoint_mismatch",
+        revoked=replacement,
+    )
+    await check(
+        "saved_reference_still_refused_after_replacement_delivery",
+        expected="credential_unavailable",
+        revoked=initial,
+    )
+    if issuer.journal() != [*failed, replacement]:
+        raise RuntimeError("unexpected issuer request after reauthorization")
+    return replacement
+
+
+async def measure_credential_profiles(fixture, ip, ca_file):
+    """Use a separate provider, sandbox and guest per grant, sharing one gap-free origin journal."""
+    origin = OriginJournal()
+    await measure_credentials(fixture, ip, ca_file, origin=origin, reauthorize=True)
+    await measure_credentials(fixture, ip, ca_file, origin=origin)
+
+
+async def measure_credentials(fixture, ip, ca_file, *, origin=None, reauthorize=False):
+    """Retain propagation attempts and exact detach barriers without declaring attached identity."""
+    section = "reauthorization" if reauthorize else "credentials"
+    evidence = fixture.report[section] = {
         "cases": [],
         "barriers": [],
         "mutations": [],
@@ -786,22 +914,35 @@ async def measure_credentials(fixture, ip, ca_file):
             "changes to credential declarations, refresh settings, methods and hosts",
             "additional controllers and concurrent edits beyond two conditional path updates",
             "gateway/supervisor disconnect and restart",
-            "refresh-token reauthorization",
+            "interactive sign-in and real provider refresh grants",
             "co-minted credentials and non-bearer rewrites",
             "production identity and backend adoption",
         ],
     }
+    if reauthorize:
+        evidence["scope"] = "synthetic OAuth refresh grant replacement on one continuous guest"
+    else:
+        evidence.update(
+            scope="one synthetic OAuth provider; fresh and persistent HTTPS across detach and a description edit",
+            transport=[],
+            transport_qualification={
+                "authority_change": "unqualified",
+                "edit_acknowledgement_guarantees_revocation": False,
+            },
+        )
     fixture.save()
     host = "allowed." + ip + ".nip.io"
     addresses = await asyncio.to_thread(socket.getaddrinfo, host, 8443, socket.AF_INET)
     if {address[4][0] for address in addresses} != {ip}:
         raise RuntimeError("credential origin DNS did not resolve to the owned origin")
     context = ssl.create_default_context(cafile=str(ca_file))
-    origin = OriginJournal()
+    if origin is None:
+        origin = OriginJournal()
+    offset = len(origin.events)
 
     async def reconcile(*, expected=None):
         snapshot = await asyncio.to_thread(origin_get, ip, "/__tls_events")
-        evidence["origin_journal"] = snapshot
+        evidence["origin_journal"] = snapshot[offset:]
         fixture.save()
         return origin.advance(snapshot, expected=expected)
 
@@ -823,7 +964,8 @@ async def measure_credentials(fixture, ip, ca_file):
         evidence[kind].append(row)
         fixture.save()
 
-    with TokenIssuer() as issuer:
+    token_issuer = TokenIssuer(refresh_token=True) if reauthorize else TokenIssuer()
+    with token_issuer as issuer:
         profile = HTTPSRefreshProfile(issuer)
         profile.ip, profile.provider_host = ip, host
         profile.endpoint_path = "/provider/**"
@@ -874,6 +1016,12 @@ async def measure_credentials(fixture, ip, ca_file):
                         and status.status == "refreshed"
                         and abs(expiration - latest["expires_at"]) < 2
                     ):
+                        if reauthorize and (
+                            status.failure_code
+                            or status.recovery_action
+                            or status.HasField("last_error_time")
+                        ):
+                            raise RuntimeError("successful refresh retained terminal failure state")
                         record(
                             "barriers",
                             {"mint": latest, **protobuf_evidence(status, "status")},
@@ -939,6 +1087,7 @@ async def measure_credentials(fixture, ip, ca_file):
                 converge=False,
                 revoked=None,
                 prior_refusal=None,
+                prior_mints=None,
             ):
                 row = {"case": label, "attempts": [], "passed": False}
                 record("cases", row)
@@ -962,7 +1111,10 @@ async def measure_credentials(fixture, ip, ca_file):
                         return row["attempts"][-1]["ended_ns"]
                     if not (
                         propagation_observation(
-                            observed["guest"], events, request, issuer.journal()
+                            observed["guest"],
+                            events,
+                            request,
+                            issuer.journal() if prior_mints is None else prior_mints,
                         )
                         or len(interruptions) == 1
                         or prior_refusal is not None
@@ -985,6 +1137,30 @@ async def measure_credentials(fixture, ip, ca_file):
                 expected="credential_endpoint_mismatch",
                 path="/outside",
             )
+            if reauthorize:
+                replacement = await measure_reauthorization(
+                    fixture.client,
+                    profile,
+                    guest,
+                    initial,
+                    minted=minted,
+                    sample=sample,
+                    check=check,
+                    record=record,
+                )
+                await cleanup.detach()
+                await check(
+                    "installed_detach_refuses_replacement_grant",
+                    source="current",
+                    expected="credential_unavailable",
+                    revoked=replacement,
+                )
+                await check("anonymous_route_after_replacement_detach", source="none")
+                await guest.close()
+                guest = None
+                await reconcile(expected=[])
+                evidence["characterization_completed"] = True
+                return
             issuer.configure(ttl=90)
             await asyncio.to_thread(profile.rotate, fixture.client)
             short = await minted(initial["generation"])

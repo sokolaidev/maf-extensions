@@ -105,3 +105,90 @@ def test_wrong_client_material_never_mints_a_token(probe):
         assert exc.value.code == 400
         assert issuer.snapshot() == {}
         assert issuer.events[-1]["valid_material"] is False
+
+
+def test_refresh_grant_replacement_rejects_stale_material_and_redacts_evidence(probe, capsys):
+    with probe.TokenIssuer(refresh_token=True) as issuer:
+
+        def exchange(token):
+            body = urlencode(
+                {"grant_type": "refresh_token", "client_id": "spike1797", "refresh_token": token}
+            ).encode()
+            with build_opener(ProxyHandler({})).open(
+                Request(issuer.url, data=body), timeout=3
+            ) as response:
+                return json.load(response)["access_token"]
+
+        original = issuer.refresh_token
+        first = exchange(original)
+        with pytest.raises(RuntimeError, match="no rejected"):
+            issuer.replace_grant()
+        issuer.configure(mode="invalid_grant")
+        with pytest.raises(HTTPError) as rejected:
+            exchange(original)
+        assert rejected.value.code == 400
+        assert json.load(rejected.value) == {"error": "invalid_grant"}
+        assert issuer.snapshot()["generation"] == 1
+        issuer.replace_grant()
+        replacement = issuer.refresh_token
+        assert replacement != original
+        with pytest.raises(HTTPError) as stale:
+            exchange(original)
+        assert json.load(stale.value) == {"error": "invalid_client"}
+        with pytest.raises(HTTPError):
+            request_token(issuer)
+        second = exchange(replacement)
+        assert first != second
+        assert [row["grant_number"] for row in issuer.journal()] == [1, 1, None, None, 2]
+        assert issuer.snapshot()["generation"] == 2
+    evidence = json.dumps(issuer.journal()) + capsys.readouterr().out
+    for secret in (original, replacement, first, second, issuer.client_secret):
+        assert secret and secret not in evidence
+
+
+@pytest.mark.parametrize("refresh_token", [False, True])
+def test_refresh_profile_binds_declaration_configuration_and_status(
+    probe, monkeypatch, refresh_token
+):
+    declared = []
+    refresh = NS(
+        material=NS(add=lambda **kwargs: declared.append(kwargs)),
+        refresh_before=NS(),
+        max_lifetime=NS(),
+    )
+    monkeypatch.setattr(
+        probe.CredentialProfile,
+        "build_profile",
+        lambda *_: NS(credentials=[NS(refresh=refresh)]),
+    )
+    client = NS(
+        scope="owned",
+        pb=NS(
+            PROVIDER_CREDENTIAL_REFRESH_STRATEGY_OAUTH2_REFRESH_TOKEN=3,
+            PROVIDER_CREDENTIAL_REFRESH_STRATEGY_OAUTH2_CLIENT_CREDENTIALS=4,
+            ConfigureProviderRefreshRequest=NS,
+            GetProviderRefreshStatusRequest=NS,
+        ),
+    )
+    monkeypatch.setattr(probe.CredentialProfile, "__init__", lambda self: None)
+    with probe.TokenIssuer(refresh_token=refresh_token) as issuer:
+        profile = probe.RefreshProfile(issuer)
+        profile.provider, profile.provider_id, profile.env_key = "provider", "physical-id", "TOKEN"
+        profile.build_profile(client)
+        client.rpc = lambda method, request: request
+        configured = profile.configure_refresh(client)
+        key = "refresh_token" if refresh_token else "client_secret"
+        assert declared == [
+            {"name": "client_id", "required": True},
+            {"name": key, "required": True, "secret": True},
+        ]
+        assert configured.secret_material_keys == [key]
+        assert configured.material == {"client_id": "spike1797", key: getattr(issuer, key)}
+        assert refresh.strategy == configured.strategy == (3 if refresh_token else 4)
+        status = status_fixture()
+        status.strategy = configured.strategy
+        client.rpc = lambda *_: NS(credentials=[status])
+        assert profile.refresh_status(client) is status
+        status.strategy = 4 if refresh_token else 3
+        with pytest.raises(RuntimeError, match="identity mismatch"):
+            profile.refresh_status(client)

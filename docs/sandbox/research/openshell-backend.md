@@ -4,9 +4,17 @@
 
 ## Restricted HTTPS credential profile
 
-The continuous-guest and gateway-recovery experiments use one required bearer credential in the Authorization header. OAuth client credentials are the only refresh strategy for this fixture. Before configuring refresh or submitting a profile edit, the probe reads the workspace catalogue and compares the complete profile with the definition it builds for the owned issuer, HTTPS endpoint and current path. It requires a user profile in the owned workspace with a nonzero revision. The revision and description can vary between reads.
+The continuous-guest and gateway-recovery experiments use one required bearer credential in the Authorization header. The original lifecycle and recovery profiles use OAuth client credentials. A separate continuous guest exercises the refresh token grant with a synthetic client ID and a secret supplied only to the gateway. Before configuring refresh or submitting a profile edit, the probe reads the workspace catalogue and compares the complete profile with the definition it builds for the owned issuer, HTTPS endpoint and current path. It requires a user profile in the owned workspace with a nonzero revision. The revision and description can vary between reads.
 
 A different credential count, authentication style, header, token URL, refresh strategy, material declaration or lifetime stops the operation before submission. The error omits the returned profile. Path and description edits also carry the observed revision and require exact readback. The preflight check gives no guarantee about later changes to the profile or when guest traffic reflects a change. Attached identity and broader credential profiles remain unqualified under [#1835](https://github.com/sokolaidev/maf-extensions/issues/1835).
+
+## Synthetic refresh grant replacement
+
+The native credential job runs the refresh token and client credentials profiles in separate owned sandboxes. They share one HTTPS origin journal. The controller checks the journal across the boundary and records each profile's own events in `credentials.json`. The `reauthorization` section tracks one guest process across both refresh grants. The issuer accepts only the expected grant type, client ID and current synthetic refresh token. It records grant numbers and bearer digests without retaining either token value.
+
+After proving delivery of the original bearer, the controller forces a rotation that the issuer rejects with `invalid_grant`. The probe requires `FAILED_PRECONDITION`, the owned credential's `reauthorization_required` status, the `reauthorize` action, an error timestamp and no scheduled retry. A fresh request using the saved reference distinguishes continued delivery of the original unexpired bearer from an explicit refusal. The issuer journal detects extra exchanges during this interval. Absence of a scheduled retry alone cannot prove future worker behavior.
+
+The controller then replaces the synthetic grant, checks the configured state and forces a new mint. The original guest must observe refusal of the saved reference while the old token is still unexpired. It must deliver the replacement bearer through a distinct reference, stay confined to the declared path and receive another refusal on the saved reference. Installed detach must block the replacement reference while the anonymous route remains available. This fixture leaves interactive sign-in, real provider grants, permanent revocation and attached identity unqualified.
 
 ## Fresh HTTPS between detach acknowledgement and observed revocation
 
