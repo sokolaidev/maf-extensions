@@ -1028,7 +1028,9 @@ def test_a_record_reading_like_another_is_still_put_back() -> None:
     assert not strategy._replay_written_records(messages)
 
 
-async def test_a_snapshot_holding_a_written_record_takes_the_newer_version() -> None:
+async def test_a_snapshot_holding_a_written_record_takes_the_newer_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A release that cannot read the records refuses the snapshot rather than dropping them."""
     budget = _budget()
 
@@ -1048,12 +1050,23 @@ async def test_a_snapshot_holding_a_written_record_takes_the_newer_version() -> 
 
     await first.strategy(_history())
     snapshot = copy.deepcopy(first.to_dict())
-    assert snapshot["version"] == 12
+    assert snapshot["version"] == 18
     assert snapshot["strategy"]["written_records"]
 
     second = stack(_Summarizer())
-    second.restore(snapshot)
+    with monkeypatch.context() as patch:
+        patch.setattr("maf_compaction._session.SNAPSHOT_VERSION", 17)
+        with pytest.raises(ValueError, match="Unsupported compaction state"):
+            second.restore(snapshot)
+    second.restore(json.loads(json.dumps(snapshot)))
     assert second.to_dict() == snapshot
+
+    legacy = copy.deepcopy(snapshot)
+    legacy["version"] = 12
+    for record in legacy["strategy"]["written_records"]:
+        del record["source_calls"], record["source_digest"]
+    second.restore(legacy)
+    assert second.to_dict() == legacy
 
 
 def _identified_group(index: int, call_id: str, code: str) -> list[Message]:

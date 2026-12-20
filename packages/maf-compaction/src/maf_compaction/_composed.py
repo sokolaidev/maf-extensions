@@ -210,7 +210,13 @@ from ._summary_input import (
     versioned_prompt,
 )
 from ._summary_limiter import SummaryRateLimited
-from ._summary_links import bind_record, bind_summary, replay_copy
+from ._summary_links import (
+    StagedBindings,
+    bind_record,
+    bind_summary,
+    collecting_inputs,
+    replay_copy,
+)
 from ._superseded import (
     ResourceKey,
     ResourceResultKeys,
@@ -468,6 +474,7 @@ def log_view_release(
 
 
 type _PassResult = tuple[bool, list[tuple[str, list[Message]]], int]
+type _ReplayedRecords = list[tuple[Message, SummarizerRecord]]
 
 
 def _preserved_reshape(message: Message) -> bool:
@@ -5117,6 +5124,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """Apply all phases within the caller's replay-refusal scope."""
         self._refused = None
         decisions_kept = self._decisions_kept
+        written: _ReplayedRecords = []
         if stored is not None or steady is not None:
             self._marks_due, self._marks_standing = [], set()
         if stored is not None:
@@ -5125,7 +5133,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             entry_tokens = included_token_count(messages)
         elif steady is None:
             with self._stage(PassStage.REPLAY):
-                replayed, shed_sources, entry_tokens = await off_loop(self._enter_pass, messages)
+                replayed, shed_sources, entry_tokens, written = await off_loop(
+                    self._enter_pass, messages
+                )
         else:
             replayed, entry_tokens = False, tokens
             with self._stage(PassStage.RECORDS):
@@ -5162,6 +5172,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if superseded:
                 # A new change can retire a read anywhere in the measured prefix.
                 steady = None
+        if written and collecting_inputs():
+            # The writer saw the results after refetch and resource edits.
+            await off_loop(self._bind_replayed_records, messages, written)
         if self._marks_due:
             with self._stage(PassStage.RECORDS):
                 await off_loop(self._check_replayed_marks, messages)
@@ -5292,14 +5305,15 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             entry_tokens,
         )
 
-    def _enter_pass(self, messages: list[Message]) -> _PassResult:
+    def _enter_pass(self, messages: list[Message]) -> tuple[*_PassResult, _ReplayedRecords]:
         """Put back earlier passes' decisions and measure the entry, off the loop.
 
         Returns whether anything was put back, the shed groups this pass may lose, and the
-        prompt's size as the pass began.
+        prompt's size as the pass began and the records awaiting verification.
         """
         # First, so an edit that merged or rewrote one of these records finds it.
-        replayed = self._replay_written_records(messages)
+        written = self._replay_written_records(messages)
+        replayed = bool(written)
         # Those dropped before any edit; a walk drops the rest where each edit found them.
         dropped = self._keep_dropped(messages, before_edit=0)
         edited, settled = (
@@ -5315,7 +5329,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         replayed = (
             self._reshape_records(messages, replay=True, walked=settled and not shed) or replayed
         )
-        return replayed, positional_shed_sources(messages), included_token_count(messages)
+        return replayed, positional_shed_sources(messages), included_token_count(messages), written
 
     def _apply_refetchable(
         self,
@@ -5910,7 +5924,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         reason = "over_budget" if warm else "no_call" if self.last_call_at is None else "cold_cache"
         return await background.apply_ready(messages, reason=reason, over=over)
 
-    def _replay_written_records(self, messages: list[Message]) -> bool:
+    @staticmethod
+    def _bind_replayed_records(messages: list[Message], written: _ReplayedRecords) -> None:
+        groups = unique_tool_groups(messages)
+        for output, record in written:
+            bind_summary(output, record.verified_inputs(messages, groups))
+
+    def _replay_written_records(self, messages: list[Message]) -> _ReplayedRecords:
         """Put back each summarizer-written record a list lacks, behind the group it follows.
 
         The chain writes one on the list a call sends, and the stored history is then passed
@@ -5921,7 +5941,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """
         self._marks_due, self._marks_standing = [], set()
         if not self._written_records:
-            return False
+            return []
         # By its lineage as well, for a host that stores a record without the id it was given.
         # Never by its text: two batches can be answered alike.
         present = {message.message_id for message in messages} | {
@@ -5935,7 +5955,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if record.record_id not in present and record.lineage not in present
         ]
         if not missing:
-            return False
+            return []
         groups = unique_tool_groups(messages)
         # A later call can carry the calls of a group this list no longer holds. A group the
         # record does not quote, counting the values others quoted for its anchor when it was
@@ -5963,22 +5983,19 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             for message in messages
             if message.message_id and RECORD_CITES_KEY in message.additional_properties
         }
-        # All batch spans still index the original list until the first insertion.
-        outputs: list[tuple[int, Message]] = []
+        outputs: _ReplayedRecords = []
         for index, record in insertions:
             checked = set(record.marks_on(messages)) if record.cites else set[str]()
             marks = [key for key, _ in record.cites if key in waiting or key in checked]
             output = record.message(marks)
-            bind_summary(output, record.verified_inputs(messages, groups))
-            outputs.append((index, output))
-        for index, output in outputs:
+            outputs.append((output, record))
             messages.insert(index, output)
         self._marks_due = [record for _, record in insertions if record.cites] if waiting else []
         self._marks_standing = standing if self._marks_due else set()
         if insertions:
             annotate_message_groups(messages)
             annotate_token_counts(messages, tokenizer=self.tokenizer)
-        return bool(insertions)
+        return outputs
 
     def _unrecorded_batch(
         self, messages: list[Message], pending: set[str]
@@ -6533,17 +6550,21 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         state = self._replay_state()
         if undo is None or state is None:
             return self._replay_record_edits_previewed(messages, reshape_only, key_cache), False
-        try:
-            committed = self._replay_record_candidates(
-                messages, reshape_only=reshape_only, required_outputs=set(), key_cache=key_cache
-            )
-        except BaseException:
-            undo.restore()
-            state()
-            raise
+        bindings = StagedBindings()
+        with bindings.capture():
+            try:
+                committed = self._replay_record_candidates(
+                    messages, reshape_only=reshape_only, required_outputs=set(), key_cache=key_cache
+                )
+            except BaseException:
+                undo.restore()
+                state()
+                raise
         if not committed:
             undo.restore()
             state()
+        else:
+            bindings.commit()
         return bool(committed), committed is False
 
     def _replay_record_edits_previewed(
@@ -6555,11 +6576,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         preview.tool_results = copy(self.tool_results)
         preview.tool_results.restore_decisions(self.tool_results.decision_state())
         # The preview's copies share their contents with the history, and so its fingerprints.
-        candidate = ReplayView(messages).fork().messages
-        if not preview._replay_record_candidates(
-            candidate, reshape_only=reshape_only, required_outputs=set(), key_cache=key_cache
-        ):
-            return False
+        with StagedBindings().capture():
+            candidate = ReplayView(messages).fork().messages
+            if not preview._replay_record_candidates(
+                candidate, reshape_only=reshape_only, required_outputs=set(), key_cache=key_cache
+            ):
+                return False
         return bool(
             self._replay_record_candidates(messages, reshape_only=reshape_only, key_cache=key_cache)
         )
@@ -6659,17 +6681,18 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     del candidates[staged]
                 view = self._record_replay_view(base, edit, record_indices)
                 candidates[prerequisites] = view
-            if self._keep_shedding(
-                view.messages,
-                edit=edit,
-                group_lookup=view.shed_lookup() if edit.shed_groups else None,
-                view=view,
-            ):
-                view.invalidate()
-                if view is base:
-                    candidates.clear()
-                    restored_summaries.clear()
-                    changed = True
+            with view.bindings.capture() if view is not base else nullcontext():
+                if self._keep_shedding(
+                    view.messages,
+                    edit=edit,
+                    group_lookup=view.shed_lookup() if edit.shed_groups else None,
+                    view=view,
+                ):
+                    view.invalidate()
+                    if view is base:
+                        candidates.clear()
+                        restored_summaries.clear()
+                        changed = True
             matched = self._match_record_edit(view, edit)
             if matched is None:
                 continue
@@ -7187,7 +7210,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self.user_turns.invalid_replay_summaries(base.messages, cache=base.summary_cache)
             | base.invalid_summary_ids
         )
-        messages = [replay_copy(message) for message in base.messages]
+        bindings = base.bindings.fork()
+        with bindings.capture():
+            messages = [replay_copy(message) for message in base.messages]
         for message in messages:
             message.additional_properties = dict(message.additional_properties)
             annotation = message.additional_properties.get(GROUP_ANNOTATION_KEY)
@@ -7219,16 +7244,18 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         preview = copy(self.user_turns)
         held_summary_ids = {message.message_id for message in messages}
         summary_cache = base.summary_cache.fork()
-        restored = preview.replay_summaries(
-            messages,
-            summary_ids=edit.summaries,
-            restore_held_sources=True,
-            invalid_summary_ids=invalid_summaries,
-            cache=summary_cache,
-        ).changed
+        with bindings.capture():
+            restored = preview.replay_summaries(
+                messages,
+                summary_ids=edit.summaries,
+                restore_held_sources=True,
+                invalid_summary_ids=invalid_summaries,
+                cache=summary_cache,
+            ).changed
         return ReplayView(
             messages,
             summary_cache=summary_cache,
+            bindings=bindings,
             shed_groups=base.shed_groups if not staged_indices and not restored else None,
             exclusions=exclusions,
             deferred=deferred,

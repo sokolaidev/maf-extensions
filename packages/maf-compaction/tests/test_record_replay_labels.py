@@ -1,6 +1,8 @@
 """Compacted records must trace back to the current providers across replay."""
 
+import gc
 import json
+import weakref
 
 import pytest
 from agent_framework import Agent, AgentSession, CompactionProvider, ContextProvider, Message
@@ -67,7 +69,7 @@ async def test_written_record_replay_verifies_even_the_uncovered_group(restore):
 
     async def replay(messages):
         _size(messages)
-        assert strategy._replay_written_records(messages)
+        await strategy(messages)
         messages[:] = _written(messages)
         assert len(messages) == 1
         return True
@@ -126,3 +128,23 @@ async def test_staged_record_replay_labels_both_held_output_and_regenerated_sour
         return True
 
     await _check_labels([*sources(), Message.from_json(held.to_json())], replay)
+
+
+async def test_discarded_replay_views_release_their_copies_during_compaction():
+    strategy = _stopped(_Summarizer(), budget=5000)
+
+    async def stage(messages):
+        _size(messages)
+        base = ReplayView(messages)
+        edit = RecordEdit("staged", 1, "CODE-123", [], [], [])
+        copies = []
+        for _ in range(3):
+            view = strategy._record_replay_view(base, edit, {2})
+            fork = view.fork()
+            copies.extend(weakref.ref(m) for m in [*view.messages, *fork.messages])
+            del view, fork
+        gc.collect()
+        assert all(ref() is None for ref in copies)
+        return False
+
+    await _check_labels([call("a"), result("a"), Message("user", "later")], stage)

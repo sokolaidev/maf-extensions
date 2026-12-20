@@ -25,7 +25,7 @@ from ._artifacts import USER_FOLD_EXCLUDE_REASON, USER_SUMMARY_EXCLUDE_REASON, i
 from ._media import TokenCounts, media_identity
 from ._preserve import HOST_EXCLUSION, STANDS_IN_KEY
 from ._shed import ShedGroupKeys, durable_message_id, unique_shed_groups
-from ._summary_links import bind_summary, replay_copy
+from ._summary_links import StagedBindings, bind_summary, replay_copy
 
 if TYPE_CHECKING:
     from ._usersummary import UserTurnAnchoredSummarizationCompactionStrategy
@@ -492,6 +492,7 @@ class ReplayView:
 
     messages: list[Message]
     summary_cache: SummaryReplayCache = field(default_factory=SummaryReplayCache)
+    bindings: StagedBindings = field(default_factory=StagedBindings)
     message_keys: dict[int, str] = field(default_factory=dict[int, str])
     shed_groups: dict[str, set[str]] | None = None
     exclusions: list[tuple[Message, dict[str, Any]]] = field(
@@ -526,7 +527,9 @@ class ReplayView:
     def fork(self) -> ReplayView:
         """Copy mutable history annotations while retaining deferred-message relationships."""
         originals = self.messages + [message for message, _ in self.deferred]
-        copies = {id(message): replay_copy(message) for message in originals}
+        bindings = self.bindings.fork()
+        with bindings.capture():
+            copies = {id(message): replay_copy(message) for message in originals}
         for message in copies.values():
             message.additional_properties = dict(message.additional_properties)
             annotation = message.additional_properties.get(GROUP_ANNOTATION_KEY)
@@ -537,6 +540,7 @@ class ReplayView:
         return replace(
             self,
             messages=[copies[id(message)] for message in self.messages],
+            bindings=bindings,
             message_keys=dict(self.message_keys),
             replacement_keys=dict(self.replacement_keys),
             exclusions=[
@@ -616,6 +620,7 @@ class ReplayView:
             self._scan_for_deferred()
         annotate_message_groups(self.messages)
         self.invalidate()
+        self.bindings.commit()
 
     def _scan_for_deferred(self) -> None:
         """Put each deferred message back by reading the history for where it goes."""

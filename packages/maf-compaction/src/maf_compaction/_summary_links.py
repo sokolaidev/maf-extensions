@@ -1,16 +1,51 @@
 """Bind live summary inputs separately from serialized source links."""
 
-from collections.abc import Iterable
+from collections.abc import Generator, Iterable
+from contextlib import contextmanager
 from copy import copy
 from typing import Any, cast
 
 from agent_framework import Message
 from agent_framework._compaction import (
+    _SUMMARY_INPUTS,  # pyright: ignore[reportPrivateUsage]
     GROUP_ANNOTATION_KEY,
     SUMMARY_OF_GROUP_IDS_KEY,
     SUMMARY_OF_MESSAGE_IDS_KEY,
     _record_summary_inputs,  # pyright: ignore[reportPrivateUsage]
 )
+
+
+def collecting_inputs() -> bool:
+    """Only provider compaction consumes run-scoped input bindings."""
+    return _SUMMARY_INPUTS.get() is not None
+
+
+class StagedBindings:
+    """Keep speculative sources out of the provider until their history is accepted."""
+
+    def __init__(self) -> None:
+        self._inputs: dict[int, tuple[Message, tuple[Message, ...]]] = {}
+
+    def fork(self) -> "StagedBindings":
+        child = StagedBindings()
+        child._inputs.update(self._inputs)
+        return child
+
+    @contextmanager
+    def capture(self) -> Generator[None]:
+        if not collecting_inputs():
+            yield
+            return
+        token = _SUMMARY_INPUTS.set(self._inputs)
+        try:
+            yield
+        finally:
+            _SUMMARY_INPUTS.reset(token)
+
+    def commit(self) -> None:
+        if (parent := _SUMMARY_INPUTS.get()) is not None:
+            parent.update(self._inputs)
+        self._inputs.clear()
 
 
 def bind_summary(summary: Message, inputs: Iterable[Message]) -> None:
