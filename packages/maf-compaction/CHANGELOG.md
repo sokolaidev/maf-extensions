@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.42.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.41.0...maf-compaction-v0.42.0) (2026-12-20)
+
+
+### Features
+
+* **maf-compaction:** add a records_drop_allowed() host seam for drop_records_over_budget ([#3597](https://github.com/sokolaidev/maf-extensions/issues/3597)) ([fa5ab73](https://github.com/sokolaidev/maf-extensions/commit/fa5ab73098170675a318a9848b5bba722424d114))
+
+
+### Fixes
+
+* **compaction:** keep a kept view whose summarized-by links changed through a shared annotation ([#3599](https://github.com/sokolaidev/maf-extensions/issues/3599)) ([4c9c12d](https://github.com/sokolaidev/maf-extensions/commit/4c9c12d7e3e69f3013314564991c218118530c10))
+
 ## [0.41.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.40.0...maf-compaction-v0.41.0) (2026-12-19)
 
 
