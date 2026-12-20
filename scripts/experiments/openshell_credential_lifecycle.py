@@ -362,6 +362,79 @@ def propagation_observation(observed, events, request, minted):
     )
 
 
+def credential_failure_details(attempt, request, issuer_events):
+    """Correlate the guest and origin without copying response text or credentials to CI."""
+    observed = attempt["observation"]
+    guest = observed["guest"]
+    events = attempt["origin_events"]
+
+    def summarize(event):
+        if not isinstance(event, dict) or "authorization_sha256" not in event:
+            return {"target_matches": False, "generation": "missing"}
+        digest = event["authorization_sha256"]
+        generations = [
+            mint["generation"]
+            for mint in issuer_events
+            if mint["mode"] == "ok" and mint["authorization_sha256"] == digest
+        ]
+        if digest is None:
+            generation = "anonymous"
+        elif len(generations) == 1:
+            generation = generations[0]
+        else:
+            generation = "ambiguous" if generations else "unknown"
+        return {
+            "target_matches": event == {**request, "authorization_sha256": digest},
+            "generation": generation,
+        }
+
+    result = {
+        "sequence": observed.get("sequence"),
+        "started_unix_ns": attempt["started_unix_ns"],
+        "ended_unix_ns": attempt["ended_unix_ns"],
+        "relay_closures": len(attempt["generation_interruptions"]),
+        "origin_count": len(events),
+        "origin": [summarize(event) for event in events[:4]],
+    }
+    if "error" in guest:
+        known = (
+            "RemoteDisconnected",
+            "URLError",
+            "ConnectionResetError",
+            "ConnectionAbortedError",
+            "BrokenPipeError",
+            "TimeoutError",
+            "IncompleteRead",
+            "BadStatusLine",
+            "SSLError",
+            "SSLEOFError",
+            "SSLCertVerificationError",
+            "UnicodeDecodeError",
+        )
+        result["transport_error"] = guest["error"] if guest["error"] in known else "other"
+        result["errno"] = guest.get("errno") if type(guest.get("errno")) is int else None
+        return result
+    result["status"] = guest.get("status") if type(guest.get("status")) is int else None
+    body = guest.get("body", "")
+    if not isinstance(body, str):
+        result["response"] = "invalid_body"
+        return result
+    result["body_sha256"] = hashlib.sha256(body.encode(errors="surrogatepass")).hexdigest()
+    try:
+        echo = json.loads(body)
+    except (ValueError, RecursionError):
+        result["response"] = "invalid_json"
+    else:
+        if isinstance(echo, dict) and "authorization_sha256" in echo:
+            result["response"] = summarize(echo)
+            result["echo_matches_origin"] = events == [echo]
+        else:
+            error = echo.get("error") if isinstance(echo, dict) else None
+            refusals = ("credential_unavailable", "credential_endpoint_mismatch", "policy_denied")
+            result["response"] = error if error in refusals else "other"
+    return result
+
+
 def generation_closures(log, sandbox_id, host, started, ended):
     """Extract only exact, owned OCSF relay closures within one serial request interval."""
     signals = []
@@ -1168,6 +1241,28 @@ async def measure_credentials(fixture, ip, ca_file, *, origin=None, section="cre
             ):
                 row = {"case": label, "attempts": [], "passed": False}
                 record("cases", row)
+
+                def failure(message, request):
+                    # The complete report is printed only on a successful run.
+                    row["failure"] = {
+                        "section": section,
+                        "case": label,
+                        "reason": message,
+                        "attempt": len(row["attempts"]),
+                        "matched": row["attempts"][-1]["matched"],
+                        "source": source,
+                        "expected": expected,
+                        "expected_generation": mint["generation"] if mint else None,
+                        **credential_failure_details(
+                            row["attempts"][-1], request, issuer.journal()
+                        ),
+                    }
+                    print(
+                        json.dumps({"credential_observation_failure": row["failure"]}), flush=True
+                    )
+                    fixture.save()
+                    return RuntimeError(message + ": " + label)
+
                 deadline = time.monotonic() + (30 if converge else 0)
                 while True:
                     attempt, request = await sample(
@@ -1183,7 +1278,7 @@ async def measure_credentials(fixture, ip, ca_file, *, origin=None, section="cre
                     row["passed"] = passed and timely
                     fixture.save()
                     if not timely:
-                        raise RuntimeError("unexpected continuous credential observation: " + label)
+                        raise failure("unexpected continuous credential observation", request)
                     if passed:
                         return row["attempts"][-1]["ended_ns"]
                     if not (
@@ -1199,11 +1294,9 @@ async def measure_credentials(fixture, ip, ca_file, *, origin=None, section="cre
                             observed["guest"], events, prior_refusal, request
                         )
                     ):
-                        raise RuntimeError(
-                            "unattributed credential propagation observation: " + label
-                        )
+                        raise failure("unattributed credential propagation observation", request)
                     if time.monotonic() >= deadline:
-                        raise RuntimeError("unexpected continuous credential observation: " + label)
+                        raise failure("unexpected continuous credential observation", request)
                     await asyncio.sleep(0.2)
 
             initial = await minted()

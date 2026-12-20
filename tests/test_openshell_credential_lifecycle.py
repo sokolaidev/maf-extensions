@@ -440,6 +440,79 @@ def test_propagation_only_accepts_attributed_issuer_generations(probe):
     assert not probe.propagation_observation({"error": "TimeoutError"}, [], request, minted)
 
 
+def test_failure_correlates_each_generation_without_disclosing_guest_data(probe):
+    request = dict(
+        method="GET",
+        path="/private?case=one",
+        host="private",
+        port=8443,
+        authorization_sha256="secret-new",
+    )
+    old = {**request, "authorization_sha256": "secret-old"}
+    issuer = [
+        dict(mode="ok", generation=1, authorization_sha256="secret-old"),
+        dict(mode="temporarily_unavailable"),
+        dict(mode="ok", generation=2, authorization_sha256="secret-new"),
+    ]
+    body = json.dumps(request)
+    attempt = {
+        "started_unix_ns": 10,
+        "ended_unix_ns": 20,
+        "observation": {"sequence": 7, "guest": {"status": 200, "body": body}},
+        "origin_events": [
+            old,
+            {**old, "path": "/wrong"},
+            {**old, "authorization_sha256": "secret-unknown"},
+            {**old, "authorization_sha256": None},
+            request,
+        ],
+        "generation_interruptions": [],
+    }
+    details = probe.credential_failure_details(attempt, request, issuer)
+    assert details["sequence"] == 7
+    assert details["body_sha256"] == hashlib.sha256(body.encode()).hexdigest()
+    assert details["response"] == {"target_matches": True, "generation": 2}
+    assert not details["echo_matches_origin"]
+    assert details["origin_count"] == 5
+    assert details["origin"] == [
+        {"target_matches": True, "generation": 1},
+        {"target_matches": False, "generation": 1},
+        {"target_matches": True, "generation": "unknown"},
+        {"target_matches": True, "generation": "anonymous"},
+    ]
+    assert "secret" not in json.dumps(details)
+    assert "private" not in json.dumps(details)
+    attempt["origin_events"] = [request]
+    details = probe.credential_failure_details(attempt, request, issuer + [issuer[-1]])
+    assert details["echo_matches_origin"]
+    assert details["response"]["generation"] == "ambiguous"
+
+
+@pytest.mark.parametrize(
+    ("guest", "expected"),
+    [
+        ({"error": "URLError", "errno": -5}, {"transport_error": "URLError", "errno": -5}),
+        ({"error": "secret", "errno": "secret"}, {"transport_error": "other", "errno": None}),
+        ({"status": 500, "body": '{"error":"secret"}'}, {"status": 500, "response": "other"}),
+        (
+            {"status": 500, "body": '{"error":"credential_unavailable","message":"secret"}'},
+            {"status": 500, "response": "credential_unavailable"},
+        ),
+    ],
+)
+def test_failure_logs_only_known_errors(probe, guest, expected):
+    attempt = {
+        "started_unix_ns": 10,
+        "ended_unix_ns": 20,
+        "observation": {"sequence": 3, "guest": guest},
+        "origin_events": [],
+        "generation_interruptions": [],
+    }
+    details = probe.credential_failure_details(attempt, {}, [])
+    assert {key: details[key] for key in expected} == expected
+    assert "secret" not in json.dumps(details)
+
+
 @pytest.mark.parametrize("uncertain_write", [False, True])
 def test_real_guest_keeps_launch_reference_across_new_launches(probe, tmp_path, uncertain_write):
     """Exercise generated guest code and file controls in a real subprocess, without OpenShell."""
@@ -1018,6 +1091,8 @@ def test_persistent_control_session_requires_finite_budget(probe, seconds):
         "generation_timeout",
         "generation_late_success",
         "generation_expiry",
+        "rotation_disconnected",
+        "retry_bad_echo",
         "grant_delivered",
         "grant_refused",
         "grant_expiry",
@@ -1038,7 +1113,7 @@ def test_persistent_control_session_requires_finite_budget(probe, seconds):
     ],
 )
 def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
-    probe, monkeypatch, tmp_path, fault
+    probe, monkeypatch, tmp_path, fault, capsys
 ):
     from collections import defaultdict
     from urllib.parse import urlsplit
@@ -1105,7 +1180,7 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
             state.now = state.issuer.latest["expires_at"] - 34
         return (
             []
-            if fault == "generation_missing"
+            if fault in ("generation_missing", "rotation_disconnected")
             else [{"signal": "closure"}] * (2 if fault == "generation_multiple" else 1)
         )
 
@@ -1319,6 +1394,10 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
         async def request(self, url, source):
             state.requests += 1
             target = urlsplit(url)
+            if fault == "rotation_disconnected" and state.issuer.latest["generation"] == 2:
+                return dict(
+                    sequence=state.requests, guest={"error": "RemoteDisconnected", "errno": None}
+                )
             if state.issuer.mode == "invalid_grant":
                 if fault == "grant_expiry":
                     state.now = state.issuer.latest["expires_at"] - 34
@@ -1406,6 +1485,8 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
                     else row
                 )
                 response = dict(status=200, body=json.dumps(row))
+                if fault == "retry_bad_echo" and state.issuer.latest["generation"] == 4:
+                    response["body"] = "private-response"
             return dict(guest=response)
 
         async def close(self):
@@ -1504,6 +1585,7 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
         return
     if fault is None or fault == "generation":
         asyncio.run(probe.measure_credentials(fixture, "10.23.45.67", tmp_path / "ca.pem"))
+        assert "credential_observation_failure" not in capsys.readouterr().out
         window = fixture.report["credentials"]["detach_window"]
         assert window["post_revocation"]["outcome"] == "refused"
         assert window["path"] == probe.PROFILE_EDIT_PATHS[0]
@@ -1584,6 +1666,30 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
         with pytest.raises(RuntimeError, match=match):
             asyncio.run(probe.measure_credentials(fixture, "10.23.45.67", tmp_path / "ca.pem"))
         assert not fixture.report["credentials"]["characterization_completed"]
+        if fault in ("rotation_disconnected", "retry_bad_echo", "generation_timeout"):
+            row = fixture.report["credentials"]["cases"][-1]
+            output = capsys.readouterr().out
+            assert "private-response" not in output
+            failure = json.loads(output)["credential_observation_failure"]
+            assert failure == row["failure"]
+            assert failure["section"] == "credentials"
+            assert failure["case"] == row["case"]
+            assert failure["attempt"] == len(row["attempts"]) == 1
+            assert not row["passed"]
+            if fault == "rotation_disconnected":
+                assert failure["case"] == "forced_rotation_preserves_launch_reference"
+                assert failure["expected_generation"] == 2
+                assert failure["transport_error"] == "RemoteDisconnected"
+                assert failure["origin_count"] == failure["relay_closures"] == 0
+            elif fault == "retry_bad_echo":
+                assert failure["case"] == "automatic_retry_recovers_without_rotate"
+                assert failure["expected_generation"] == 4
+                assert failure["status"] == 200 and failure["response"] == "invalid_json"
+                assert failure["origin"] == [{"target_matches": True, "generation": 4}]
+                assert row["attempts"][0]["observation"]["guest"]["body"] == "private-response"
+            else:
+                assert failure["reason"] == "unexpected continuous credential observation"
+                assert failure["relay_closures"] == 1
         if fault == "expiry_before":
             assert state.requests == 11
         elif fault == "expiry_after":
