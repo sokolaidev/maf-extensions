@@ -30,16 +30,10 @@ RUN --mount=type=bind,from=assembled,target=/source \
     set -o pipefail && mkdir /rootfs \
     && tar -C /source --exclude='./dev/*' -cf - . | tar -C /rootfs -xf -
 
-FROM scratch AS runtime
+FROM scratch
 COPY --from=flattened /rootfs/ /
 ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/sbin:/bin \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 LABEL org.opencontainers.image.description="Azure architecture PNG runtime using Python Diagrams and native Graphviz. https://github.com/sokolaidev/maf-extensions/blob/main/images/azure-diagrams-sandbox/README.md"
-CMD ["sleep", "infinity"]
-
-# ACAS checks that the guest can remove files in root-owned file-plane directories.
-FROM runtime AS acas
-USER 0
-
-FROM runtime AS docker
 USER 10001:10001
+CMD ["sleep", "infinity"]

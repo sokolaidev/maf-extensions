@@ -2,7 +2,7 @@
 
 Run the same graph through `create_azure_diagram` on either backend. The [Wolfi recipe](../../../images/azure-diagrams-sandbox/README.md) includes Python Diagrams, native Graphviz, Azure icons and fonts. The host chooses the backend, prepared image and output directory. The tool receives only a graph. No model credentials are needed.
 
-Run from the checkout root with `uv sync --locked`. The workspace supplies the unreleased `maf-sandbox-diagram` package and Pillow for host-side verification.
+Use Python 3.13 or 3.14 and run from the checkout root with `uv sync --locked`. The workspace supplies the unreleased `maf-sandbox-diagram` package and Pillow for host-side verification.
 
 ## Docker
 
@@ -25,13 +25,13 @@ Use an existing sandbox group and an authorized host identity through `DefaultAz
 | `ACAS_SANDBOX_GROUP` | Sandbox group name |
 | `ACAS_SANDBOX_REGISTRY` | Optional registry host for a short `repository:tag` reference |
 
-Use the **`acas` build target** for this group. It has the Docker target's filesystem and runs as UID 0 inside the microVM so the guest can remove the file plane's root-owned probe file. The backend checks that ability before serving file output. Keep the default non-root target for Docker.
+Use the same Wolfi image as Docker. It runs as UID/GID 10001 and includes a writable `/maf-sandbox/work`. The workspace ACAS backend checks that the guest can create a file there and the service can read it back. Older backends that require removal from a root-owned directory will refuse `FILES_OUT` on this image.
 
 If the image is already imported, set `DIAGRAM_IMAGE` to its exact imported reference and skip preparation. Otherwise, an operator with registry and group permissions can prepare it as follows. Set `REGISTRY` to the registry host and `REVISION` to a new, unused revision. Check the [image notices](../../../images/azure-diagrams-sandbox/README.md#notices-and-support) before distributing it.
 
 ```bash
 export DIAGRAM_IMAGE="${REGISTRY:?}/azure-diagrams:${REVISION:?}"
-docker build --platform linux/amd64 --target acas --provenance=false -t "$DIAGRAM_IMAGE" -f images/azure-diagrams-sandbox/Dockerfile .
+docker build --platform linux/amd64 --provenance=false -t "$DIAGRAM_IMAGE" -f images/azure-diagrams-sandbox/Dockerfile .
 docker push "$DIAGRAM_IMAGE"
 ```
 
@@ -55,7 +55,7 @@ For a fresh Azure PNG, one graph call handles layout and rendering. Choose `crea
 
 ## Tests
 
-Run `uv run --locked pytest -q tests/test_sample_azure_diagrams.py` for offline checks. The two live cases require explicit opt-in. The ACAS case uses the same group settings and incurs the same costs as the sample.
+Run `uv run --locked pytest -q tests/test_sample_azure_diagrams.py` for offline checks. The two live cases require explicit opt-in and verify UID/GID 10001 in the sandbox that renders the PNG. The ACAS case uses the same group settings and incurs the same costs as the sample.
 
 ```bash
 MAF_DOCKER_DIAGRAM_LIVE=1 MAF_DOCKER_DIAGRAM_IMAGE=maf-azure-diagrams:local uv run --locked pytest -q tests/test_sample_azure_diagrams.py -k docker

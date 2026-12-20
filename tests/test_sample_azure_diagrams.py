@@ -65,7 +65,7 @@ def test_acas_policy_and_client_cleanup(sample, acas, monkeypatch):
             assert backend.isolation == Isolation.MICROVM
             assert backend._config.registry == "registry.example.invalid"
             policy = backend._egress_policy(azure_diagram_sandbox_spec(acas.image))
-            assert policy.default_action == "Deny" and policy.host_rules == []
+            assert policy.default_action == "Deny" and not policy.host_rules and policy.rules == []
             closed.assert_not_awaited()
         closed.assert_awaited_once()
 
@@ -130,16 +130,32 @@ def test_acas_call_and_cleanup(sample, acas, tmp_path, monkeypatch, capsys, fail
 
 
 @pytest.mark.parametrize("backend", ["docker", "acas"])
-def test_live_diagram_sample(sample, tmp_path, capsys, backend):
+def test_live_diagram_sample(sample, tmp_path, capsys, backend, monkeypatch):
     prefix = f"MAF_{backend.upper()}_DIAGRAM"
     if os.getenv(f"{prefix}_LIVE") != "1":
         pytest.skip(f"Set {prefix}_LIVE=1 to opt in to a real {backend} call")
+    from maf_sandbox_docker import DockerSandboxBackend
+
+    backend_type = (
+        maf_sandbox_acas.AcasSandboxBackend if backend == "acas" else DockerSandboxBackend
+    )
+    acquired = backend_type.acquire
+    identities = []
+
+    async def check_identity(instance, *args, **kwargs):
+        sandbox = await acquired(instance, *args, **kwargs)
+        identity = await sandbox.exec("id -u && id -g", working_directory="/", timeout=15)
+        identities.append((identity.exit_code, identity.stdout.splitlines()))
+        return sandbox
+
+    monkeypatch.setattr(backend_type, "acquire", check_identity)
     key = f"{prefix}_IMAGE"
     args = sample.parse_args(
         ["--backend", backend, "--image", os.environ[key], "--output", str(tmp_path)]
     )
     asyncio.run(sample.run(args))
     report = json.loads(capsys.readouterr().out)
+    assert identities == [(0, ["10001", "10001"])]
     assert report["backend"] == backend and report["disposal"] == "gone"
     assert report["call"] and report["readAfterDisposal"]
     [artifact] = tmp_path.glob("*/azure-diagram.png")

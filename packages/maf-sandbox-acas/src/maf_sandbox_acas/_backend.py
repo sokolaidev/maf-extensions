@@ -238,16 +238,10 @@ _LABEL_CALL = "call"
 # saying why. Waiting longer costs only the wait.
 _RESUME_TIMEOUT_S = 120
 
-#: What no guest that cannot write is able to back. `FILES_OUT` because a declared output is
-#: created by the program that ran, `HOST_TOOLS` because the transport's launcher writes its own
-#: pid, exit and session markers into a directory the file plane made.
-_NEEDS_A_WRITING_GUEST = frozenset({Capability.FILES_OUT, Capability.HOST_TOOLS})
-
-#: Deletion requires a completed compatibility check even when output collection fails open.
+# Host-tool transport still requires compatibility with service-owned directories.
+_NEEDS_A_WRITING_GUEST = frozenset({Capability.HOST_TOOLS})
 _NEEDS_OBSERVED_REMOVAL = frozenset({Capability.FILES_DELETE})
-
-#: EXEC earns a warning rather than a refusal: stdout-only commands need no writing guest.
-_PROBE_WHEN_REQUIRED = _NEEDS_A_WRITING_GUEST | _NEEDS_OBSERVED_REMOVAL | {Capability.EXEC}
+_REMOVAL_REQUIRED = _NEEDS_A_WRITING_GUEST | _NEEDS_OBSERVED_REMOVAL
 
 #: Where this backend's own guest commands run. Never a workload's working directory: that may
 #: be a link, may be one the confinement check refused, or may not exist at acquire, and a shell
@@ -350,8 +344,8 @@ _EgressKey = tuple[Egress, frozenset[tuple[str, frozenset[str] | None]]]
 # does. That gap is #111's axis, and it is the same gap `EXEC` already has: a kind execing
 # `python3` against an image without Python fails inside the sandbox today.
 #
-# Three capabilities are a ceiling: acquire checks removal from a file-plane directory before
-# serving FILES_DELETE and conservatively refuses writing workloads on a completed failure.
+# FILES_OUT checks the prepared base. Removal from a service-owned directory only
+# gates FILES_DELETE and HOST_TOOLS.
 # FILES_IN is never withheld — it is this backend's only in-door. Writes always run as the
 # guest and require a writable destination and transfer utilities. See `_AcasSandbox.write_file`.
 # FILES_OUT and FILES_LIST retain native host-authority reads with a check-then-act residual:
@@ -696,6 +690,50 @@ class _AcasSandbox:
             resolve=posix_work_dir_ancestors,
             base=self._work_dir,
         )
+
+    async def probe_output(self) -> None:
+        """Check guest output and bounded read-back in this acquire's prepared base."""
+        directory = posixpath.join(self._work_dir, f".maf-output-{uuid4().hex}")
+        path = posixpath.join(directory, "probe")
+        marker = uuid4().hex
+        timeout = min(_PROBE_TIMEOUT_S, self._read_timeout)
+        # Exclusive mkdir avoids pre-existing paths. All mutations run as the guest.
+        create = (
+            f"umask 077; mkdir -- {shlex.quote(directory)} || exit 10; "
+            f"printf %s {marker} > {shlex.quote(path)} || exit 11"
+        )
+        cleanup = f"rm -f -- {shlex.quote(path)} && rmdir -- {shlex.quote(directory)}"
+        try:
+            async with asyncio.timeout(timeout):
+                result = await self._exec_text(create, working_directory="/", timeout=timeout)
+                if result.exit_code == 10:
+                    raise SandboxCapabilityNotSupported(
+                        f"acas cannot serve files_out under {self._work_dir!r}. "
+                        "Provide a guest-writable work_dir and mkdir."
+                    )
+                if result.exit_code:
+                    raise OSError("the guest could not write the output probe")
+                data = await self.read_file(
+                    path, working_directory=self._work_dir, max_bytes=len(marker)
+                )
+                if data != marker.encode("ascii"):
+                    raise OSError("the output probe returned different bytes")
+                removed = await self._exec_text(cleanup, working_directory="/", timeout=timeout)
+                if removed.exit_code or await self.stat_file(
+                    directory, working_directory=self._work_dir
+                ):
+                    raise OSError("the output probe directory was not removed")
+        except SandboxCapabilityNotSupported:
+            raise
+        except BaseException as failure:
+            # Lost replies, cancellation and partial probes may leave guest state behind.
+            await self.invalidate(failure)
+            if not isinstance(failure, Exception) or _authority_failure(failure):
+                raise
+            raise SandboxCapabilityNotSupported(
+                f"acas could not verify files_out under {self._work_dir!r}. "
+                "Check guest write permissions, rm, rmdir and service file access."
+            ) from failure
 
     async def _create_directories(
         self, directories: tuple[str, ...], *, timeout: float | None = None
@@ -1390,12 +1428,10 @@ class AcasSandboxBackend:
         billable sandbox, of which only one stays registered.
 
         Raises:
-            SandboxCapabilityNotSupported: when the spec requires ``FILES_OUT`` or
-                ``HOST_TOOLS`` and the removal compatibility probe completed with failure,
-                or ``FILES_DELETE`` without a successful removal observation. An inconclusive
-                probe serves the writing capabilities but refuses deletion; a successful
-                probe does not establish that the guest is root. Unqualified egress methods,
-                path rules and authority rules are also refused.
+            SandboxCapabilityNotSupported: when output verification fails in the prepared
+                base, host tools fail removal compatibility, or deletion lacks a positive
+                removal observation. Unqualified egress methods, path rules and authority
+                rules are also refused.
             AcasEgressPolicyConflict: when this key and kind hold a usable sandbox with a
                 different egress policy. Dispose it before changing policy, or use another
                 key. Capture-invalidated instances are deleted before replacement.
@@ -1420,11 +1456,21 @@ class AcasSandboxBackend:
                 )
                 try:
                     await sandbox.prepare_work_dir(spec)
+                    if Capability.FILES_OUT in spec.required_capabilities:
+                        await sandbox.probe_output()
                     sandbox.check_usable()
                 except BaseException as failure:
                     if freshly_created:
                         await sandbox.invalidate(failure)
                     raise
+                if not freshly_created:
+                    logger.info(
+                        "sandbox reused: id=%s kind=%s thread=%s agent=%s",
+                        sandbox.sandbox_id,
+                        spec.kind,
+                        key.thread_id,
+                        key.agent_id,
+                    )
                 return sandbox
 
     @asynccontextmanager
@@ -1571,17 +1617,9 @@ class AcasSandboxBackend:
                     raise ValueError("a held sandbox cannot change its storage base")
                 # Outside the `try`, because a refusal is this acquire's answer rather than a
                 # sandbox that failed to resume, and the handler above would swallow it into a
-                # replacement create. Before the log, so a refused acquire does not report one
-                # of the three outcomes `acquire` promises to name.
+                # replacement create.
                 await self._refuse_or_warn_on_guest_removal(spec, reused, held=held)
                 await self._probe_commands(spec, reused, held)
-                logger.info(
-                    "sandbox reused: id=%s kind=%s thread=%s agent=%s",
-                    sandbox_id,
-                    spec.kind,
-                    key.thread_id,
-                    key.agent_id,
-                )
                 return reused, False
             with held.invalidation_guard:
                 if held.unusable:
@@ -1762,10 +1800,11 @@ class AcasSandboxBackend:
     ) -> None:
         """Require observed removal compatibility for deletes; warn an exec-only workload.
 
-        A completed removal failure also refuses workloads that need a writing guest.
-        An inconclusive probe serves that functional set, but never FILES_DELETE.
+        Output collection has its own check after the guest prepares the base.
         """
-        if not spec.requires & _PROBE_WHEN_REQUIRED:
+        required = spec.required_capabilities
+        warn_on_failure = Capability.EXEC in required and Capability.FILES_OUT not in required
+        if not (required & _REMOVAL_REQUIRED or warn_on_failure):
             return
         identity = _image_identity(spec)
         if sandbox is None or held is None:
@@ -1786,19 +1825,16 @@ class AcasSandboxBackend:
 
         image = _image_label(spec)
         unbackable: frozenset[Capability] = (
-            spec.requires & _NEEDS_A_WRITING_GUEST if removal is not None else frozenset()
+            required & _NEEDS_A_WRITING_GUEST if removal is not None else frozenset()
         )
-        unproven = spec.requires & _NEEDS_OBSERVED_REMOVAL
+        unproven = required & _NEEDS_OBSERVED_REMOVAL
         refused = unbackable | unproven
         if refused:
             reasons: list[str] = []
             if unbackable:
                 reasons.append(
-                    f"{', '.join(sorted(unbackable))} because every directory this backend's file "
-                    "plane creates belongs to root and is writable by nobody else, so the guest "
-                    "program can create neither a declared output beside the files it was given "
-                    "nor the host-tool transport's own markers — inside the tool call that "
-                    "arrives as a shell's 'Permission denied'"
+                    "host_tools because the launcher needs writable transport markers "
+                    "and the guest could not remove the service-owned probe file"
                 )
             if unproven:
                 reasons.append(

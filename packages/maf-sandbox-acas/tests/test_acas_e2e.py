@@ -1048,8 +1048,7 @@ class TestMissingLifecycleRecovery:
 # ---------------------------------------------------------------------------
 
 #: A `repository:tag` imported into the group whose `USER` is not root. Unset for almost every
-#: deployment, and the leg skips: every sample and every other sandbox in this module runs a
-#: root image, which is why nothing surfaced #722 until a probe went looking for it.
+#: deployment. The non-root tests require an independent control image.
 _NONROOT_IMAGE = os.environ.get("MAF_SANDBOX_ACAS_E2E_NONROOT_IMAGE")
 
 
@@ -1082,16 +1081,12 @@ class TestReadSurfaceResidual:
             finally:
                 loop.run_until_complete(backend.aclose())
 
-    def test_the_nonroot_output_gate_is_functional_not_a_read_authority_proof(self, read_surface):
-        live, principal = read_surface
+    def test_writable_base_supports_outputs_for_both_principals(self, read_surface):
+        live, _ = read_surface
         collecting = replace(live.spec, requires=frozenset({Capability.EXEC, Capability.FILES_OUT}))
-        if principal == "nonroot":
-            with pytest.raises(SandboxCapabilityNotSupported):
-                live.run(live.backend.acquire(live.key, collecting))
-        else:
-            assert live.run(live.backend.acquire(live.key, collecting)).instance_id == (
-                live.sandbox.instance_id
-            )
+        assert live.run(live.backend.acquire(live.key, collecting)).instance_id == (
+            live.sandbox.instance_id
+        )
 
     @pytest.mark.parametrize("operation", ["read-parent", "read-final", "stat", "list"])
     def test_the_native_operation_can_return_a_target_outside_the_checked_directory(
@@ -1230,13 +1225,7 @@ class TestAnImageWhoseGuestIsNotRoot:
     The fixture uses a missing base beneath ``/tmp`` to exercise guest-authority creation
     under a writable parent. A separate acquire checks refusal under a root-owned parent.
 
-    Costs **two more billable sandboxes** when the environment names such an image, and nothing
-    otherwise: the fixture's, and one `test_a_cold_refusal_deletes_the_sandbox_it_had_to_create`
-    creates on a backend of its own. The refusals below pay for neither, because the fixture's
-    acquire already left an image-level hint and that is what the refusal running before a
-    create reads — which is why the cold path, on a backend with no hint yet, cannot borrow
-    the fixture's sandbox. The compatibility result is per sandbox; the hint is only what
-    spares a second workload a create.
+    This class uses one shared sandbox and one separate cold host-tool refusal.
     """
 
     @pytest.fixture(scope="class")
@@ -1307,19 +1296,18 @@ class TestAnImageWhoseGuestIsNotRoot:
         )
         assert absent.exit_code == 0, "the guest created the directory after all"
 
-    def test_a_workload_collecting_outputs_is_refused_at_acquire(self, nonroot: _Live):
-        """The fixture's failed removal compatibility result refuses before another create."""
-        from maf_sandbox import SandboxCapabilityNotSupported
-
-        collecting = SandboxSpec(
-            kind="e2e-nonroot-outputs",
-            image=_NONROOT_IMAGE,
-            work_dir=_WORK,
-            requires=frozenset({Capability.EXEC, Capability.FILES_OUT}),
+    def test_guest_output_survives_a_negative_removal_hint(self, nonroot: _Live):
+        spec = replace(nonroot.spec, requires=nonroot.spec.requires | {Capability.FILES_OUT})
+        guest = nonroot.run(nonroot.backend.acquire(nonroot.key, spec))
+        assert guest.instance_id == nonroot.sandbox.instance_id
+        result = nonroot.run(
+            guest.exec("printf output > artifact", working_directory=".", timeout=_EXEC_TIMEOUT)
         )
-
-        with pytest.raises(SandboxCapabilityNotSupported, match="files_out"):
-            nonroot.run(nonroot.backend.acquire(nonroot.key, collecting))
+        assert result.exit_code == 0
+        assert (
+            nonroot.run(guest.read_file("artifact", working_directory=".", max_bytes=6))
+            == b"output"
+        )
 
     def test_a_workload_that_deletes_is_refused_at_acquire(self, nonroot: _Live):
         """A failed removal check refuses deletion before the workload runs."""
@@ -1351,16 +1339,16 @@ class TestAnImageWhoseGuestIsNotRoot:
         cold = AcasSandboxBackend(_config())
         scope = f"e2e-nonroot-cold-{uuid.uuid4()}"
         key = _key(scope)
-        collecting = SandboxSpec(
+        launching = SandboxSpec(
             kind="e2e-nonroot-cold",
             image=_NONROOT_IMAGE,
             work_dir=_WORK,
-            requires=frozenset({Capability.EXEC, Capability.FILES_OUT}),
+            requires=frozenset({Capability.EXEC, Capability.HOST_TOOLS}),
         )
 
         async def scenario() -> None:
-            with pytest.raises(SandboxCapabilityNotSupported, match="files_out"):
-                await cold.acquire(key, collecting)
+            with pytest.raises(SandboxCapabilityNotSupported, match="host_tools"):
+                await cold.acquire(key, launching)
 
             # The service accepted the delete: `_undeleted` is where an id whose delete failed
             # is kept, so an empty record is the backend saying the removal landed. Asserted
@@ -2128,22 +2116,14 @@ async def _adapter_permissions(backend, key, spec, principal):
     work = spec.work_dir
     first = None
     for phase in ("cold", "warm"):
-        try:
-            sandbox = await backend.acquire(key, outputs)
-        except SandboxCapabilityNotSupported as error:
-            assert principal == "nonroot" and "files_out" in str(error)
-            print(principal, phase, "FILES_OUT refused")
-            sandbox = await backend.acquire(key, spec)
-            granted = False
-        else:
-            granted = True
+        sandbox = await backend.acquire(key, outputs)
         if phase == "cold":
             first = sandbox.instance_id
         else:
             assert sandbox.instance_id == first
         removal = await sandbox.probe_guest_removal()
         assert removal is not None
-        print(principal, phase, "removal", removal, "FILES_OUT", granted)
+        print(principal, phase, "removal", removal, "FILES_OUT granted")
         identity = await sandbox.exec(_IDENTITY, working_directory=work, timeout=30)
         assert identity.exit_code == 0
         assert (identity.stdout.splitlines()[0] == "0") == (principal == "root")
@@ -2154,10 +2134,9 @@ async def _adapter_permissions(backend, key, spec, principal):
             timeout=30,
         )
         assert result.exit_code == 0 and result.stdout_bytes == _ARTIFACT
-        if granted:
-            assert (
-                await sandbox.read_file(
-                    f"{phase}.out", working_directory=work, max_bytes=len(_ARTIFACT)
-                )
-                == _ARTIFACT
+        assert (
+            await sandbox.read_file(
+                f"{phase}.out", working_directory=work, max_bytes=len(_ARTIFACT)
             )
+            == _ARTIFACT
+        )

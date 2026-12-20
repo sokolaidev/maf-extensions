@@ -184,13 +184,10 @@ def test_acas_runtime_layers_exclude_build_time_devices(recipe):
     assert "SSL_CERT_FILE=" in final[1]
 
 
-def test_diagram_runtime_keeps_root_specific_to_acas_and_docker_nonroot_by_default():
+def test_diagram_runtime_is_nonroot_on_both_backends():
     source = (ROOT / "images/azure-diagrams-sandbox/Dockerfile").read_text()
-    targets = source.split("FROM scratch AS runtime", 1)[1]
-    assert [line for line in targets.splitlines() if line.startswith(("FROM ", "USER "))] == [
-        "FROM runtime AS acas",
-        "USER 0",
-        "FROM runtime AS docker",
+    runtime = source.split("FROM scratch", 1)[1]
+    assert [line for line in runtime.splitlines() if line.startswith(("FROM ", "USER "))] == [
         "USER 10001:10001",
     ]
 
