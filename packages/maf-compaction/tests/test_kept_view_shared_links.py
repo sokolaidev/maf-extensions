@@ -78,7 +78,7 @@ def test_a_retargeted_link_is_put_back() -> None:
         _OTHER_RECORD
     )
 
-    assert carried.restore_shared_links() == 1
+    assert len(carried.restore_shared_links()) == 1
     assert _link(messages[1]) == _RECORD
     assert carried.matches_completed_view()
 
@@ -89,9 +89,9 @@ def test_a_link_added_to_a_message_the_pass_left_unlinked_is_removed() -> None:
         SUMMARIZED_BY_SUMMARY_ID_KEY: _OTHER_RECORD
     }
 
-    assert carried.restore_shared_links() == 1
+    assert len(carried.restore_shared_links()) == 1
     assert carried.matches_completed_view()
-    assert carried.restore_shared_links() == 0
+    assert carried.restore_shared_links() == []
 
 
 @pytest.mark.parametrize("change", ["other link", "flag with the link"])
@@ -107,6 +107,32 @@ def test_any_other_change_still_declines(change: str) -> None:
 
     assert carried.resume(later, current) is None
     assert current.declined is CarryDecline.KEPT_VIEW_CHANGED
+    assert SUMMARIZED_BY_SUMMARY_ID_KEY not in annotation
+    assert messages[1].additional_properties[GROUP_ANNOTATION_KEY] is annotation
+
+
+def test_a_later_decline_leaves_the_kept_objects_handed_back_as_they_were() -> None:
+    carried, messages = _kept()
+    annotation = messages[1].additional_properties[GROUP_ANNOTATION_KEY]
+    del annotation[SUMMARIZED_BY_SUMMARY_ID_KEY]
+    messages[0].contents[0].text = "Edited"
+    later = [*messages, Message("user", ["More."], message_id="more")]
+    current = Handed.take(later)
+
+    assert carried.resume(later, current) is None
+    assert current.declined is CarryDecline.KEPT_SOURCE_EDITED
+    assert messages[1].additional_properties[GROUP_ANNOTATION_KEY] is annotation
+    assert SUMMARIZED_BY_SUMMARY_ID_KEY not in annotation
+
+
+def test_one_unmendable_message_leaves_every_link_as_it_was() -> None:
+    carried, messages = _kept()
+    annotation = messages[1].additional_properties[GROUP_ANNOTATION_KEY]
+    del annotation[SUMMARIZED_BY_SUMMARY_ID_KEY]
+    messages[2].message_id = "renamed"
+
+    assert carried.restore_shared_links() == []
+    assert SUMMARIZED_BY_SUMMARY_ID_KEY not in annotation
 
 
 def test_an_unchanged_view_keeps_sharing_its_annotations() -> None:
