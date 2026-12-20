@@ -648,9 +648,11 @@ def main() -> int:
                     )
                 )
             elif args.credential_lifecycle:
-                from openshell_credential_lifecycle import measure_credentials
+                from openshell_credential_lifecycle import measure_credential_profiles
 
-                asyncio.run(measure_credentials(fixture, args.egress_origin_ip, args.https_ca))
+                asyncio.run(
+                    measure_credential_profiles(fixture, args.egress_origin_ip, args.https_ca)
+                )
             elif args.egress_restart:
                 from openshell_restart_probe import measure_restart_authority
 
