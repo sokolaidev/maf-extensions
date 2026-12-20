@@ -1,6 +1,6 @@
 [project]
 name = "maf-sandbox-diagram"
-version = "0.0.0"
+version = "0.1.0"
 description = "Render Azure architecture PNGs using sandboxed Python Diagrams and native Graphviz."
 readme = "README.md"
 requires-python = ">=3.12,<3.15"
