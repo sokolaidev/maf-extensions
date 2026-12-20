@@ -462,12 +462,18 @@ async def test_a_later_merge_does_not_bring_dropped_content_back(policy: _Policy
 
 
 class _Gated(_Composed):
-    """A host that lets only the passes it chooses drop records."""
+    """A host that lets only the passes it chooses drop records.
 
-    allowed = False
+    Its state is private: a public attribute is a setting the configuration fingerprint reads.
+    """
+
+    _allowed = False
+
+    def allow(self, allowed: bool) -> None:
+        self._allowed = allowed
 
     def records_drop_allowed(self) -> bool:
-        return self.allowed
+        return self._allowed
 
 
 def test_a_host_gating_drops_keeps_the_stock_phases_and_the_fingerprint() -> None:
@@ -486,19 +492,23 @@ async def test_a_declined_pass_drops_nothing_and_still_replays_earlier_drops(
     budget = await _floor(original, policy) - 400
     strategy = _strategy(budget, policy, kind=_Gated, drop_records_over_budget=True)
     assert isinstance(strategy, _Gated)
+    fingerprint = strategy.configuration_fingerprint()
+    assert fingerprint
 
     declined = copy.deepcopy(original)
     with pytest.raises(CompactionBudgetExceeded):
         await strategy(declined)
     assert strategy.records_dropped == 0 and not _dropped(declined)
 
-    strategy.allowed = True
+    strategy.allow(True)
+    assert strategy.configuration_fingerprint() == fingerprint
     messages = copy.deepcopy(original)
     await strategy(messages)
     count = strategy.records_dropped
     assert count > 1
 
-    strategy.allowed = False
+    strategy.allow(False)
+    assert strategy.configuration_fingerprint() == fingerprint
     stored = copy.deepcopy(original)
     await strategy(stored)
     assert _sent(stored) == _sent(messages)

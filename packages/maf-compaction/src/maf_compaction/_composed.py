@@ -4570,9 +4570,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """Whether this pass may drop records under ``drop_records_over_budget``; always, here.
 
         A host overrides it to choose the passes that may, such as the last of its own rounds
-        over budget, without replacing a phase or changing :meth:`configuration_fingerprint`.
-        A pass it declines sheds and then raises :class:`CompactionBudgetExceeded` as without
-        the setting. Drops already decided are replayed whatever it returns.
+        over budget, without replacing a phase or changing :meth:`configuration_fingerprint`,
+        as long as the state it reads is held in private attributes: a public one is a setting
+        the fingerprint reads. A pass it declines sheds and then raises
+        :class:`CompactionBudgetExceeded` as without the setting. Drops already decided are
+        replayed whatever it returns.
         """
         return True
 
