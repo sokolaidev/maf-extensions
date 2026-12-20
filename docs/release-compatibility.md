@@ -27,7 +27,7 @@ A scheduled drift failure starts that work; it does not justify widening on its 
 
 With per-service-call persistence, use `CompactionMiddlewareProvider` or `SessionCompactionProvider` to identify inputs before history preparation. Bare MAF clients with a compaction strategy and ID-less input can duplicate a question and call on recovery. Provider summaries must supply verified inputs for source-aware labeling. See the [host setup](../packages/maf-compaction/README.md#serving-many-sessions).
 
-Publish sandbox 0.57 before its dependents and compaction 0.42 before Cachebench. Compaction 0.41 requires Core below 1.28. MCP admits Bicep 0.30 and Docker 0.33. Publish those before MCP, then move sample floors separately once the dependents are available. The [1.27 live results](#published-wheel-qualification) apply to the older cohort only.
+Publish sandbox 0.57 before its dependents and compaction 0.43 before Cachebench. Compaction 0.41 and 0.42 require Core below 1.28. MCP admits Bicep 0.30 and Docker 0.33. Publish those before MCP, then move sample floors separately once the dependents are available. The [1.27 live results](#published-wheel-qualification) apply to the older cohort only.
 
 ## MAF 1.27 adoption
 
