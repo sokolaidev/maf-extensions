@@ -1570,6 +1570,150 @@ def test_unowned_marker_issue_is_never_used_or_modified(reporter, author):
     assert len(client.items) == 2
 
 
+@pytest.mark.parametrize("applied", [True, False])
+def test_uncertain_update_reads_back_before_retry_without_repeating_notice(
+    reporter, monkeypatch, applied
+):
+    client, current = reporter
+    tracker.main()
+    current["record"]["latestAttempt"]["findings"].append(FINDING | {"id": "CVE-new"})
+    original = client.request
+    calls = []
+
+    def request(endpoint, **kwargs):
+        method = kwargs.get("method", "GET")
+        calls.append(method)
+        if method == "POST":
+            return original(endpoint, **kwargs)
+        assert endpoint == f"repos/{tracker.REPOSITORY}/issues/1"
+        if method == "GET":
+            return encode(client.items[0] | {"updated_at": "2026-01-03T00:00:00Z"})
+        if calls.count("PATCH") == 1:
+            if applied:
+                original(endpoint, **kwargs)
+            raise subprocess.CalledProcessError(1, "gh", stderr=b"unexpected end of JSON input")
+        return original(endpoint, **kwargs)
+
+    monkeypatch.setattr(client, "request", request)
+    monkeypatch.setattr(tracker.time, "sleep", lambda _: None)
+    tracker.main()
+    assert calls == ["POST", "PATCH", "GET"] + ([] if applied else ["PATCH"])
+    assert len(client.comments) == 1
+    assert "CVE-new" in client.items[0]["body"]
+
+
+@pytest.fixture
+def issue_patch(monkeypatch):
+    issue = {
+        "number": 7,
+        "id": 123,
+        "user": {"login": "github-actions[bot]"},
+        "state": "open",
+        "state_reason": None,
+        "title": "Image security needs attention: graphviz",
+        "body": "<!-- image-security-issue:graphviz -->",
+    }
+    calls = []
+    sleeps = []
+    monkeypatch.setattr(tracker.time, "sleep", sleeps.append)
+    monkeypatch.setattr("container_release_history.secrets.randbelow", lambda _: 0)
+
+    def simulate(headers, readback):
+        def run(command, **kwargs):
+            assert command[4] == f"repos/{tracker.REPOSITORY}/issues/7"
+            assert "--include" in command
+            method = command[command.index("--method") + 1]
+            calls.append(method)
+            if method == "PATCH":
+                if headers is None:
+                    raise subprocess.TimeoutExpired(command, 600)
+                raise subprocess.CalledProcessError(
+                    1, command, output=headers + b"\r\n\r\n", stderr=b"unexpected end of JSON input"
+                )
+            return subprocess.CompletedProcess(command, 0, stdout=b"HTTP/2 200\r\n\r\n" + readback)
+
+        monkeypatch.setattr(subprocess, "run", run)
+
+    return issue, simulate, calls, sleeps
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"body": "another reporter's update"},
+        {"body": "new", "state": "closed"},
+        {"user": None},
+        {"title": "maintainer edit"},
+        {"state": "closed"},
+        {"state_reason": "reopened"},
+        {"number": 8},
+        {"id": 124},
+        {"user": {"login": "someone"}},
+        {"pull_request": {}},
+    ],
+)
+def test_uncertain_patch_preserves_conflicting_or_untrusted_readback(issue_patch, change):
+    issue, simulate, calls, sleeps = issue_patch
+    simulate(b"HTTP/2 503\r\nRetry-After: 6", encode(issue | change))
+    with pytest.raises(ValueError, match="#7"):
+        tracker.patch_issue(GitHub(), issue, {"body": "new"})
+    assert calls == ["PATCH", "GET"]
+    assert sleeps == [6]
+
+
+@pytest.mark.parametrize("status", [b"403", b"404", b"422", b"429\r\nRetry-After: 301"])
+def test_issue_patch_respects_refusals_and_wait_budget(issue_patch, status):
+    issue, simulate, calls, sleeps = issue_patch
+    simulate(b"HTTP/2 " + status, encode(issue))
+    with pytest.raises(subprocess.CalledProcessError):
+        tracker.patch_issue(GitHub(), issue, {"body": "new"})
+    assert calls == ["PATCH"]
+    assert not sleeps
+
+
+def test_unverified_patch_readback_stops_writes(issue_patch):
+    issue, simulate, calls, _ = issue_patch
+    simulate(None, b"{")
+    with pytest.raises(ValueError):
+        tracker.patch_issue(GitHub(), issue, {"body": "new"})
+    assert calls == ["PATCH", "GET"]
+
+
+def test_unchanged_issue_patch_exhausts_retries_and_checks_final_timeout(issue_patch):
+    issue, simulate, calls, sleeps = issue_patch
+    simulate(None, encode(issue))
+    with pytest.raises(subprocess.TimeoutExpired):
+        tracker.patch_issue(GitHub(), issue, {"body": "new"})
+    assert calls == ["PATCH", "GET"] * 3
+    assert sleeps == [1, 2, 4]
+
+
+@pytest.mark.parametrize("reason", ["not_planned", "completed"])
+def test_uncertain_duplicate_retirement_requires_exact_closure(issue_patch, reason):
+    issue, simulate, calls, _ = issue_patch
+    state = desired(record=vulnerable_record())
+    canonical = (
+        issue
+        | tracker.image_issue.update(
+            None,
+            "graphviz",
+            "release",
+            tracker.body("graphviz", state),
+            tracker.image_issue.release_signals(state),
+            related=[issue],
+        )
+        | {"number": 8}
+    )
+    retired = tracker.image_issue.retirement(issue, canonical, "graphviz")
+    simulate(None, encode(issue | retired | {"state_reason": reason}))
+    if reason == "not_planned":
+        tracker.reconcile(GitHub(), "graphviz", state, canonical, [issue])
+    else:
+        with pytest.raises(ValueError, match="changed"):
+            tracker.reconcile(GitHub(), "graphviz", state, canonical, [issue])
+    assert calls == ["PATCH", "GET"]
+
+
 @pytest.mark.parametrize("closed_predecessor", [False, True])
 def test_uncertain_issue_creation_is_reconciled_without_duplicate(
     reporter, monkeypatch, closed_predecessor
