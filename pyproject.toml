@@ -8,7 +8,7 @@
 name = "maf-extensions"
 version = "0.0.0"
 # Dependabot reads the root project to select its Python interpreter.
-requires-python = ">=3.12,<3.15"
+requires-python = ">=3.13,<3.15"
 # Install all members during a default workspace sync.
 dependencies = [
     "maf-cachebench",

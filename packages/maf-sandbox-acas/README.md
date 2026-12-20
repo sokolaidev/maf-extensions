@@ -32,7 +32,7 @@ router = SandboxRouter([backend])
 
 The backend meets the router's default microVM minimum. The isolation boundary is provided by the Azure service.
 
-Authentication defaults to `DefaultAzureCredential`. The SDK is pinned to `azure-containerapps-sandbox==0.1.0b4`; the adapter needs its tested byte-capture and file-metadata interfaces.
+The backend requires Python 3.13 or 3.14. Authentication defaults to `DefaultAzureCredential`. The SDK is pinned to `azure-containerapps-sandbox==1.0.0b3`; the adapter needs its tested byte-capture and file-metadata interfaces.
 
 See the [Bicep sample](https://github.com/sokolaidev/maf-extensions/tree/main/samples/01_acas_bicep) or [CodeAct sample](https://github.com/sokolaidev/maf-extensions/tree/main/samples/03_acas_codeact) for caller context, tool wiring and teardown.
 

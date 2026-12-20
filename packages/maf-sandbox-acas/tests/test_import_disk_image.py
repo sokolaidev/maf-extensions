@@ -6,9 +6,10 @@ import importlib.util
 import io
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from azure.containerapps.sandbox import DiskImage
 from azure.containerapps.sandbox.aio import SandboxGroupClient
 
 _SPEC = importlib.util.spec_from_file_location(
@@ -31,6 +32,7 @@ _ARGS = [
     "--image",
     _REFERENCE,
 ]
+_IDENTITY = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/pull"
 _TOKEN = "test-registry-token"
 
 
@@ -45,11 +47,16 @@ def sdk(monkeypatch):
         sandbox_group="group",
     )
     inventory = []
-    request = AsyncMock(return_value=SimpleNamespace(json=lambda: {"value": inventory}))
+
+    async def images(**kwargs):
+        for item in inventory:
+            yield DiskImage(item)
+
+    request = Mock(side_effect=images)
     created = {"id": "img-new", "image": {"base": _REFERENCE}, "status": {"state": "Ready"}}
-    put = AsyncMock(return_value=created)
-    monkeypatch.setattr(client, "_send_request", request)
-    monkeypatch.setattr(client, "_dp_put", put)
+    put = AsyncMock(return_value=DiskImage(created))
+    monkeypatch.setattr(client._generated.disk_images, "list", request)
+    monkeypatch.setattr(client._generated.disk_images, "create", put)
     monkeypatch.setattr(client, "close", AsyncMock())
     monkeypatch.setattr("azure.identity.aio.DefaultAzureCredential", lambda: credential)
     monkeypatch.setattr("azure.containerapps.sandbox.aio.SandboxGroupClient", lambda **_: client)
@@ -71,11 +78,16 @@ def test_registry_credentials_reach_the_sdk_request(sdk, monkeypatch, capsys, st
     monkeypatch.setattr("sys.stdin", io.StringIO(_TOKEN + "\n"))
     token_args = ["--token-stdin"] if stdin else ["--token", _TOKEN]
     assert importer.main([*_ARGS, "--username", "registry-user", *token_args]) == 0
-    body = sdk.put.await_args.args[1]
+    body = sdk.put.await_args.args[0]
     assert body == {
-        "image": {"base": _REFERENCE},
         "labels": {"name": "bicep-sandbox-0.46.1-2"},
-        "registryCredentials": {"username": "registry-user", "token": _TOKEN},
+        "source": {
+            "kind": "registry",
+            "imageUrl": _REFERENCE,
+            "authentication": {
+                "registryCredentials": {"username": "registry-user", "token": _TOKEN}
+            },
+        },
     }
     captured = capsys.readouterr()
     assert captured.out == "img-new\n"
@@ -84,16 +96,17 @@ def test_registry_credentials_reach_the_sdk_request(sdk, monkeypatch, capsys, st
     sdk.credential.close.assert_awaited_once()
 
 
-@pytest.mark.parametrize("auth", [[], ["--identity", "/identities/pull"]])
+@pytest.mark.parametrize("auth", [[], ["--identity", _IDENTITY]])
 def test_public_and_managed_identity_imports(sdk, auth):
     assert importer.main([*_ARGS, "--name", "chosen-name", *auth]) == 0
-    body = sdk.put.await_args.args[1]
+    body = sdk.put.await_args.args[0]
     assert body["labels"] == {"name": "chosen-name"}
-    assert "registryCredentials" not in body
     if auth:
-        assert body["managedIdentityResourceId"] == "/identities/pull"
+        assert body["source"]["authentication"] == {
+            "identity": {"type": "UserAssigned", "identityResourceId": auth[1]}
+        }
     else:
-        assert "managedIdentityResourceId" not in body
+        assert "authentication" not in body["source"]
 
 
 @pytest.mark.parametrize("reference", [_REFERENCE, "acr.azurecr.io/bicep@sha256:" + "a" * 64])
@@ -124,8 +137,19 @@ def test_existing_reference_is_refused_without_an_import(sdk, capsys, reference)
         ["--username", "", "--token", _TOKEN],
         ["--username", "registry-user", "--token", " "],
         ["--username", "registry-user", "--token-stdin"],
-        ["--identity", "/identities/pull", "--username", "registry-user", "--token", _TOKEN],
-        ["--identity", "/identities/pull", "--token-stdin"],
+        [
+            "--identity",
+            _IDENTITY,
+            "--username",
+            "registry-user",
+            "--token",
+            _TOKEN,
+        ],
+        [
+            "--identity",
+            _IDENTITY,
+            "--token-stdin",
+        ],
         ["--username", "registry-user", "--token", _TOKEN, "--token-stdin"],
     ],
 )
@@ -134,7 +158,7 @@ def test_invalid_authentication_is_rejected_before_contacting_azure(sdk, monkeyp
     with pytest.raises(SystemExit) as raised:
         importer.main([*_ARGS, *auth])
     assert raised.value.code == 2
-    sdk.request.assert_not_awaited()
+    sdk.request.assert_not_called()
     sdk.put.assert_not_awaited()
     captured = capsys.readouterr()
     assert _TOKEN not in captured.out + captured.err

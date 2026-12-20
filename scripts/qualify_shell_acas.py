@@ -1,7 +1,7 @@
 """Qualify the published shell image through ACAS with service-observed disposal."""
 
 # /// script
-# requires-python = ">=3.12,<3.15"
+# requires-python = ">=3.13,<3.15"
 # dependencies = [
 #   "maf-sandbox>=0.56",
 #   "maf-sandbox-acas>=0.31.1",

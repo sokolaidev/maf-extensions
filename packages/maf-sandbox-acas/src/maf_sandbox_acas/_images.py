@@ -42,8 +42,8 @@ _prebuilt_name_cache: set[str] = set()
 def disk_image_base(image: Any) -> str | None:
     """Return the OCI reference a listed disk image was built from, or ``None``.
 
-    ``DiskImage.image`` is a :class:`~azure.containerapps.sandbox.DiskImageSpec` dataclass
-    (``base`` / ``entrypoint`` / ``cmd``), **not** the reference string.  Comparing the
+    ``DiskImage.image`` is a :class:`~azure.containerapps.sandbox.DiskImageSpec` model
+    with a ``base`` field, **not** the reference string.  Comparing the
     object itself to a reference silently never matches, which would make every
     resolve-by-reference lookup fail with "no disk image was built from …" even directly
     after a successful import.  A plain string is tolerated too, in case a future SDK

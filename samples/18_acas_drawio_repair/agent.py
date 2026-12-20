@@ -4,7 +4,7 @@ See README.md for the prebuilt image and host credentials; the guest has no allo
 """
 
 # /// script
-# requires-python = ">=3.12"
+# requires-python = ">=3.13"
 # dependencies = [
 #     "agent-framework-openai",
 #     "azure-core[aio]",

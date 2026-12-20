@@ -383,11 +383,6 @@ _DECLARATIONS = BackendDeclarations(
     isolation_scopes=frozenset({IsolationScope.CONVERSATION, IsolationScope.CALL}),
 )
 
-# The data-plane routes and payload fields the pull surface reads for itself, rather than
-# through the SDK's typed models — see `_AcasSandbox._files_payload`.
-_STAT_ROUTE = "files/stat"
-_LIST_ROUTE = "files/list"
-_QUERY_PATH = "path"
 _QUERY_API_VERSION = "api-version"
 _FIELD_PATH = "path"
 _FIELD_ENTRIES = "entries"
@@ -929,6 +924,14 @@ class _AcasSandbox:
         # Retry observations must reach the task that owns the deadline.
         async with asyncio.timeout(timeout):
             result = await self._sc.exec(cmd, working_directory=working_directory)
+        # Generated properties coerce malformed values (e.g. false to exit code 0).
+        if isinstance(result, Mapping):
+            fields = cast("Mapping[str, Any]", result)
+            return _control_result(
+                stdout=fields.get("stdout", ""),
+                stderr=fields.get("stderr", ""),
+                exit_code=fields.get("exitCode", 0),
+            )
         return _control_result(
             stdout=getattr(result, "stdout", ""),
             stderr=getattr(result, "stderr", ""),
@@ -1067,22 +1070,6 @@ class _AcasSandbox:
     # -- the pull surface ---------------------------------------------------------
 
     @_with_client
-    async def _files_payload(self, route: str, guest_path: str) -> Mapping[str, Any]:
-        """One ``files/`` data-plane GET, as the **raw** payload the service sent.
-
-        The only place that reaches past the SDK's typed ``FileInfo``, which cannot express an
-        entry's type at all: no ``isSymlink``, and an ``isDirectory`` the service never sends.
-        Removal gate — this helper and the field constants go when the typed surface carries the
-        type: `#136 <https://github.com/sokolaidev/maf-extensions/issues/136>`_.
-        """
-        sc = self._sc
-        payload: Mapping[str, Any] = await sc._dp_get(
-            f"{sc._sbx_path}/{route}",
-            params={_QUERY_PATH: guest_path, _QUERY_API_VERSION: sc._api_version},
-        )
-        return payload
-
-    @_with_client
     async def stat_file(self, path: str, *, working_directory: str) -> SandboxEntry | None:
         """Describe ``path``, or return ``None`` when nothing is there.
 
@@ -1170,6 +1157,7 @@ class _AcasSandbox:
             "Dispose the sandbox instead."
         )
 
+    @_with_client
     async def _stat_guest(self, guest: str, relative: str) -> SandboxEntry | None:
         """Stat an absolute guest path, with no confinement check of its own.
 
@@ -1180,7 +1168,7 @@ class _AcasSandbox:
         from azure.core.exceptions import ResourceNotFoundError
 
         try:
-            payload = await self._files_payload(_STAT_ROUTE, guest)
+            payload = await self._sc.stat_file(guest)
         except ResourceNotFoundError:
             return None
         return _stat_from_payload(payload, relative)
@@ -1275,7 +1263,8 @@ class _AcasSandbox:
             self._unconfined_stat, path, working_directory
         )
         try:
-            payload = await self._files_payload(_LIST_ROUTE, guest)
+            # The SDK's default callback turns missing entries into an empty listing.
+            payload = await self._sc.list_files(guest, cls=None)
         except ResourceNotFoundError as exc:
             # Translated out of the SDK's vocabulary: a kind catching this would otherwise have
             # to import azure-core to name what it caught.
@@ -2173,7 +2162,6 @@ class AcasSandboxBackend:
     def _egress_policy(self, spec: SandboxSpec) -> Any:
         """Preserve host-wide rules and translate method restrictions without widening them."""
         from azure.containerapps.sandbox import (
-            EgressHostRule,
             EgressPolicy,
             EgressRuleAction,
             EgressRuleMatch,
@@ -2181,26 +2169,20 @@ class AcasSandboxBackend:
         from azure.containerapps.sandbox import EgressRule as AcasEgressRule
 
         _egress_key(spec)
-        hosts: list[EgressHostRule] = []
         rules: list[AcasEgressRule] = []
-        for entry in spec.egress_allow:
-            if isinstance(entry, EgressRule) and entry.methods is not None:
-                rules.append(
-                    AcasEgressRule(
-                        match=EgressRuleMatch(
-                            host=entry.host.lower(), methods=sorted(entry.methods)
-                        ),
-                        action=EgressRuleAction(type="Allow"),
-                    )
+        for index, entry in enumerate(spec.egress_allow):
+            host = entry.host if isinstance(entry, EgressRule) else entry
+            methods = entry.methods if isinstance(entry, EgressRule) else None
+            rules.append(
+                AcasEgressRule(
+                    name=f"allow-{index}",
+                    match=EgressRuleMatch(
+                        host=host.lower(), methods=sorted(methods) if methods is not None else None
+                    ),
+                    action=EgressRuleAction(type="Allow"),
                 )
-            else:
-                hosts.append(EgressHostRule(pattern=str(entry).lower(), action="Allow"))
-        return EgressPolicy(
-            default_action="Deny",
-            traffic_inspection="Full",
-            host_rules=hosts,
-            rules=rules,
-        )
+            )
+        return EgressPolicy(default_action="Deny", traffic_inspection="Full", rules=rules)
 
     async def _configure(self, sandbox_client: Any) -> None:
         """Apply the lifecycle policy to a freshly created sandbox."""

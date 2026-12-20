@@ -22,7 +22,7 @@ this directory's README for the prerequisites and the environment variables.
 """
 
 # /// script
-# requires-python = ">=3.12"
+# requires-python = ">=3.13"
 # dependencies = [
 #     "agent-framework-openai",
 #     # Both named because this file imports `azure.identity.aio.DefaultAzureCredential`

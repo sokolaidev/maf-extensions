@@ -125,7 +125,7 @@ class _RetryAfterClient(_StalledClient):
         super().__init__()
         self._pipeline = pipeline
 
-    async def _dp_get(self, path, *, params=None):
+    async def stat_file(self, path):
         return {"isDir": True, "isSymlink": False}
 
 
@@ -246,14 +246,14 @@ def test_preparation_retains_only_a_completed_throttle_wait(status_code, cancel,
         held = _Held(client.sandbox_id, egress=(Egress.CLOSED, frozenset()))
         sandbox = _AcasSandbox(client, 0.1, held=held)
 
-        async def missing(path, *, params):
+        async def missing(path):
             raise ResourceNotFoundError("missing")
 
         async def execute(command, *, working_directory):
             await client._pipeline.run(HttpRequest("POST", client._endpoint))
             raise AssertionError("the retry sleep should consume the preparation deadline")
 
-        monkeypatch.setattr(client, "_dp_get", missing)
+        monkeypatch.setattr(client, "stat_file", missing)
         monkeypatch.setattr(client, "exec", execute)
         spec = SandboxSpec(kind="test", requires=frozenset({Capability.EXEC}))
         attempt = asyncio.create_task(sandbox.prepare_work_dir(spec))

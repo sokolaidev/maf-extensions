@@ -26,7 +26,7 @@ The MAF integration exposes kinds as ordinary tools, keeping the outer tool call
 
 ### Packages
 
-All packages require Python 3.12–3.14. Install the backend and workload or framework adapter your application needs; each package README documents its configuration and runtime requirements.
+The suite supports Python 3.12–3.14. The ACAS backend and the full development workspace require Python 3.13 or 3.14. Install the backend and workload or framework adapter your application needs; each package README documents its configuration and runtime requirements.
 
 | Package | Released | What it is | Depends on |
 |---|---|---|---|
