@@ -142,3 +142,60 @@ def test_an_unchanged_view_keeps_sharing_its_annotations() -> None:
 
     assert carried.resume(later, current) is not None
     assert messages[1].additional_properties[GROUP_ANNOTATION_KEY] is stored
+
+
+def _reconciled_call(messages: list[Message]) -> tuple[list[Message], Handed]:
+    """The next call's list after the framework reconciled it, which it does ahead of the pass."""
+    later = [*_loaded(messages), Message("user", ["More."], message_id="more")]
+    _reconcile_compaction_summaries(later, later, {id(message) for message in later})
+    return later, Handed.take(later)
+
+
+def test_a_list_the_framework_reconciled_before_the_pass_continues_the_view() -> None:
+    carried, messages = _kept()
+
+    later, current = _reconciled_call(messages)
+
+    assert EXCLUDED_KEY not in later[1].additional_properties
+    assert EXCLUDE_REASON_KEY not in later[1].additional_properties
+    resumed = carried.resume(later, current)
+    assert resumed is not None
+    assert current.declined is None
+    assert _link(messages[1]) == _RECORD
+    assert [m.message_id for m in later if m.additional_properties.get(EXCLUDED_KEY)] == ["answer"]
+
+
+def test_a_handed_copy_with_its_own_annotation_reconciled_before_the_pass_continues() -> None:
+    carried, messages = _kept()
+    later = [*_loaded(messages), Message("user", ["More."], message_id="more")]
+    later[1].additional_properties[GROUP_ANNOTATION_KEY] = dict(
+        later[1].additional_properties[GROUP_ANNOTATION_KEY]
+    )
+    _reconcile_compaction_summaries(later, later, {id(message) for message in later})
+
+    assert carried.resume(later, Handed.take(later)) is not None
+    assert _link(messages[1]) == _RECORD
+
+
+@pytest.mark.parametrize("left", [EXCLUDED_KEY, EXCLUDE_REASON_KEY])
+def test_a_flag_lifted_without_its_reason_still_declines(left: str) -> None:
+    carried, messages = _kept()
+    later, _ = _reconciled_call(messages)
+    later[1].additional_properties[left] = messages[1].additional_properties[left]
+    current = Handed.take(later)
+
+    assert carried.resume(later, current) is None
+    assert current.declined is CarryDecline.STORED_CHANGED
+
+
+def test_a_flag_lifted_from_a_message_no_summary_covers_still_declines() -> None:
+    carried, messages = _kept()
+    del messages[1].additional_properties[GROUP_ANNOTATION_KEY][SUMMARIZED_BY_SUMMARY_ID_KEY]
+    carried = CarriedView(Handed.take(messages), list(messages))
+    later = [*_loaded(messages), Message("user", ["More."], message_id="more")]
+    del later[1].additional_properties[EXCLUDED_KEY]
+    del later[1].additional_properties[EXCLUDE_REASON_KEY]
+    current = Handed.take(later)
+
+    assert carried.resume(later, current) is None
+    assert current.declined is CarryDecline.STORED_CHANGED

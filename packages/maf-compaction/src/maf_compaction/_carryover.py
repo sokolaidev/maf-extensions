@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 
 from agent_framework import Content, Message
 from agent_framework._compaction import (
+    EXCLUDE_REASON_KEY,
     EXCLUDED_KEY,
     GROUP_ANNOTATION_KEY,
     GROUP_HAS_REASONING_KEY,
@@ -65,6 +66,7 @@ logger = logging.getLogger(__name__)
 _PER_CALL_PROPERTIES: Final[frozenset[str]] = frozenset(
     {GROUP_ANNOTATION_KEY, _ATTRIBUTION_KEY, HOST_CLAIM_KEY, MESSAGE_COUNTED}
 )
+_EXCLUSION_PROPERTIES: Final[frozenset[str]] = frozenset({EXCLUDED_KEY, EXCLUDE_REASON_KEY})
 #: On a tool message: the call ids whose results the superseded-resource stage replaced with a
 #: stand-in. Message-level, as the package's other markers are, and never part of what a provider
 #: is sent.
@@ -112,17 +114,19 @@ def _annotation(message: Message) -> dict[str, Any] | None:
     return cast(dict[str, Any], annotation) if isinstance(annotation, dict) else None
 
 
-def _host_state(message: Message) -> tuple[Any, ...]:
+def _host_state(message: Message, *, lifted: bool = False) -> tuple[Any, ...]:
     """Return what a host can change on a message between calls, besides its contents.
 
     A positional ``msg_N`` id is assigned afresh to each list and is no part of it. Neither is
     the group annotation: see :func:`_links`. A pass writes an included message's flag out as
-    false, which says no more than its absence.
+    false, which says no more than its absence. ``lifted`` leaves out the exclusion flag and
+    its reason, as the framework's summary reconciliation leaves a message.
     """
+    left_out = _PER_CALL_PROPERTIES | _EXCLUSION_PROPERTIES if lifted else _PER_CALL_PROPERTIES
     properties = {
         key: item
         for key, item in message.additional_properties.items()
-        if key not in _PER_CALL_PROPERTIES and (key != EXCLUDED_KEY or item)
+        if key not in left_out and (key != EXCLUDED_KEY or item)
     }
     return (
         message.role,
@@ -561,7 +565,25 @@ class CarriedView:
         # The host stores the very message the view holds, changed by a pass or by the host.
         if standing is not None and state == _host_state(standing):
             return True
+        if standing is not None and self._lifted_by_reconciliation(standing, state):
+            return True
         return state == self.replaced.get(position)
+
+    @staticmethod
+    def _lifted_by_reconciliation(standing: Message, state: tuple[Any, ...]) -> bool:
+        """Whether a handed copy is the kept message with only its exclusion taken off.
+
+        The framework reconciles a call's list ahead of the pass, and takes the flag, its reason
+        and the link off every message whose summary that list does not hold. A summary the
+        package wrote is in the view alone, so each message it covers is handed that way when a
+        call is handed the stored list, as a run restarted after an approval is. The view stands
+        in for the handed list either way, so the copy is the message the view excluded.
+        """
+        return (
+            standing.additional_properties.get(EXCLUDED_KEY) is True
+            and isinstance((_annotation(standing) or {}).get(SUMMARIZED_BY_SUMMARY_ID_KEY), str)
+            and state == _host_state(standing, lifted=True)
+        )
 
     def begins(self, messages: list[Message]) -> bool:
         """Return whether a list is handed back as the pass left it, with or without more."""
