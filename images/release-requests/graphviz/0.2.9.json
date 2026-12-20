@@ -1,0 +1,19 @@
+{
+  "bicepRoute": "upstream",
+  "fixes": [
+    {
+      "component": "glibc-2.44-iconv-common",
+      "id": "CVE-2026-136270",
+      "severity": "High"
+    },
+    {
+      "component": "glibc-2.44-iconv-common",
+      "id": "CVE-2026-146838",
+      "severity": "High"
+    }
+  ],
+  "profile": "graphviz",
+  "publishedDigest": "sha256:0740eb1c34d660cf4cf1afb0fb35b86854a5c73541c51c34254f2060c323d1a5",
+  "publishedVersion": "0.2.9",
+  "version": "0.2.10"
+}

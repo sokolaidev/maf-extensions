@@ -593,6 +593,8 @@ class ContinuousGuest:
 class HTTPSRefreshProfile(RefreshProfile):
     """Restrict this experiment to one bearer credential and one verified TLS endpoint."""
 
+    initial_ttl = 300
+
     def endpoint(self, target, host, path, methods=("GET",)):
         endpoint = target.endpoints.add(
             host=host,
@@ -605,7 +607,7 @@ class HTTPSRefreshProfile(RefreshProfile):
             endpoint.rules.add().allow.CopyFrom(self.pb.L7Allow(method=method, path=path))
 
     def prepare_workspace(self, client):
-        self.token_issuer.configure(ttl=300)
+        self.token_issuer.configure(ttl=self.initial_ttl)
         CompositionProfile.prepare_workspace(self, client)
         self.configure_refresh(client)
         self.rotate(client)
@@ -784,10 +786,66 @@ def require_reauthorization(client, status, events, initial):
         raise RuntimeError("expected an owned invalid_grant without a scheduled retry")
 
 
+async def observe_grant_expiry(client, profile, initial, failed, status, *, check, record):
+    """Keep the original grant installed across the refresh window and both expiry clocks."""
+    issuer = profile.token_issuer
+    gateway = status.expiration_time.seconds + status.expiration_time.nanos / 1e9
+    expiry = initial["expires_at"]
+    if not status.HasField("expiration_time") or not abs(gateway - expiry) < 2:
+        raise RuntimeError("terminal refresh expiry disagrees with issuer")
+    started = time.time()
+    start_clock = time.monotonic()
+    earlier, later = sorted((gateway, expiry))
+    if not 75 < earlier - started <= profile.initial_ttl + 2:
+        raise RuntimeError("missed the start of the refresh window")
+
+    async def wait_until(target):
+        while True:
+            if issuer.journal() != failed:
+                raise RuntimeError("unexpected issuer request while awaiting grant expiry")
+            elapsed = time.monotonic() - start_clock
+            now = time.time()
+            if abs(now - started - elapsed) > 2 or elapsed > profile.initial_ttl + 10:
+                raise RuntimeError("unreliable grant expiry observation clock")
+            remaining = target - now
+            if remaining <= 0:
+                return now
+            await asyncio.sleep(min(2, remaining))
+
+    # The worker would normally refresh 75 seconds before expiry.
+    await wait_until(earlier - 20)
+    await check("saved_reference_in_refresh_window", initial)
+    if time.time() >= earlier:
+        raise RuntimeError("pre-expiry request exceeded the original lifetime")
+    observed = await wait_until(later + 2)
+    await check(
+        "expired_reference_refused_before_reauthorization", expected="credential_unavailable"
+    )
+    await check("anonymous_route_after_grant_expiry", source="none")
+    parked = await asyncio.to_thread(profile.refresh_status, client)
+    events = issuer.journal()
+    require_reauthorization(client, parked, events, initial)
+    if events != failed or time.time() <= later:
+        raise RuntimeError("grant expiry interval could not be confirmed")
+    record(
+        "barriers",
+        {
+            "issuer_expires_at": expiry,
+            "gateway_expires_at": gateway,
+            "wait_started_at": started,
+            "expiry_observed_at": observed,
+            "issuer_requests_before_reauthorization": len(events),
+            "refresh_status": parked.status,
+            "retry_scheduled": False,
+            **protobuf_evidence(parked, "status"),
+        },
+    )
+
+
 async def measure_reauthorization(
-    client, profile, guest, initial, *, minted, sample, check, record
+    client, profile, guest, initial, *, after_expiry, minted, sample, check, record
 ):
-    """Track the original guest and unexpired bearer through explicit grant replacement."""
+    """Track the original guest across explicit grant replacement before or after expiry."""
     issuer = profile.token_issuer
     unexpired(initial)
     issuer.configure(mode="invalid_grant")
@@ -830,7 +888,14 @@ async def measure_reauthorization(
     if issuer.journal() != failed:
         raise RuntimeError("unexpected issuer request before reauthorization")
 
-    unexpired(initial)
+    if after_expiry:
+        if row["outcome"] != "original_bearer_delivered":
+            raise RuntimeError("missing unexpired bearer control after invalid_grant")
+        await observe_grant_expiry(
+            client, profile, initial, failed, status, check=check, record=record
+        )
+    else:
+        unexpired(initial)
     issuer.replace_grant()
     await asyncio.to_thread(profile.configure_refresh, client)
     configured = await asyncio.to_thread(profile.refresh_status, client)
@@ -854,16 +919,23 @@ async def measure_reauthorization(
     ):
         raise RuntimeError("replacement grant did not mint a distinct bearer")
 
-    await check(
-        "reauthorization_revokes_saved_reference",
-        expected="credential_unavailable",
-        revoked=initial,
-        converge=True,
-        prior_mints=[initial],
-    )
-    fresh = await guest.capture_current()
-    if fresh == guest.ready["reference_sha256"]:
-        raise RuntimeError("reauthorization did not replace the launch reference")
+    if not after_expiry:
+        await check(
+            "reauthorization_revokes_saved_reference",
+            expected="credential_unavailable",
+            revoked=initial,
+            converge=True,
+            prior_mints=[initial],
+        )
+    # An expired reference is already refused, so only a new launch can show propagation.
+    deadline = time.monotonic() + 30
+    while True:
+        fresh = await guest.capture_current()
+        if fresh != guest.ready["reference_sha256"] and time.monotonic() < deadline:
+            break
+        if not after_expiry or time.monotonic() >= deadline:
+            raise RuntimeError("reauthorization did not replace the launch reference")
+        await asyncio.sleep(0.2)
     await check(
         "replacement_grant_reaches_origin",
         replacement,
@@ -880,9 +952,11 @@ async def measure_reauthorization(
         revoked=replacement,
     )
     await check(
-        "saved_reference_still_refused_after_replacement_delivery",
+        "expired_reference_still_refused_after_replacement_delivery"
+        if after_expiry
+        else "saved_reference_still_refused_after_replacement_delivery",
         expected="credential_unavailable",
-        revoked=initial,
+        revoked=None if after_expiry else initial,
     )
     if issuer.journal() != [*failed, replacement]:
         raise RuntimeError("unexpected issuer request after reauthorization")
@@ -892,13 +966,14 @@ async def measure_reauthorization(
 async def measure_credential_profiles(fixture, ip, ca_file):
     """Use a separate provider, sandbox and guest per grant, sharing one gap-free origin journal."""
     origin = OriginJournal()
-    await measure_credentials(fixture, ip, ca_file, origin=origin, reauthorize=True)
-    await measure_credentials(fixture, ip, ca_file, origin=origin)
+    for section in ("reauthorization", "reauthorization_after_expiry", "credentials"):
+        await measure_credentials(fixture, ip, ca_file, origin=origin, section=section)
 
 
-async def measure_credentials(fixture, ip, ca_file, *, origin=None, reauthorize=False):
+async def measure_credentials(fixture, ip, ca_file, *, origin=None, section="credentials"):
     """Retain propagation attempts and exact detach barriers without declaring attached identity."""
-    section = "reauthorization" if reauthorize else "credentials"
+    reauthorize = section != "credentials"
+    after_expiry = section == "reauthorization_after_expiry"
     evidence = fixture.report[section] = {
         "cases": [],
         "barriers": [],
@@ -967,6 +1042,8 @@ async def measure_credentials(fixture, ip, ca_file, *, origin=None, reauthorize=
     token_issuer = TokenIssuer(refresh_token=True) if reauthorize else TokenIssuer()
     with token_issuer as issuer:
         profile = HTTPSRefreshProfile(issuer)
+        if after_expiry:
+            profile.initial_ttl = 120
         profile.ip, profile.provider_host = ip, host
         profile.endpoint_path = "/provider/**"
         guest = None
@@ -1143,6 +1220,7 @@ async def measure_credentials(fixture, ip, ca_file, *, origin=None, reauthorize=
                     profile,
                     guest,
                     initial,
+                    after_expiry=after_expiry,
                     minted=minted,
                     sample=sample,
                     check=check,
