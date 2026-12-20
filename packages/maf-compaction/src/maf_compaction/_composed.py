@@ -477,16 +477,18 @@ def _preserved_reshape(message: Message) -> bool:
     )
 
 
+#: Methods a host may override without replacing a phase: they wrap or advise a pass.
+_HOST_SEAMS: Final = frozenset({"compact_before", "sending_budget", "records_drop_allowed"})
+
+
 def _inherits_phases(part: object, stock: type) -> bool:
-    """A host can specialize construction or wrap the call without replacing a phase."""
+    """A host can specialize construction, wrap the call or use a seam without replacing a phase."""
     for cls in type(part).__mro__:
         if cls is stock:
             return True
         for name in vars(cls):
             if name in {"__call__", "__getattribute__"} or (
-                not name.startswith("__")
-                and name not in {"compact_before", "sending_budget"}
-                and name in vars(stock)
+                not name.startswith("__") and name not in _HOST_SEAMS and name in vars(stock)
             ):
                 return False
     return False
@@ -2541,7 +2543,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             strategy, and never the newest record, a record in the fallback's head or tail, or,
             unless ``overflow_policy`` is ``"shed"``, one at or before the last retained
             reasoning block. The dropped records are kept in :meth:`decision_state` and stay
-            dropped on every later pass.
+            dropped on every later pass. :meth:`records_drop_allowed` lets a host choose the
+            passes that may drop.
         resource_tools: Tool specs for a
             :class:`~._superseded.SupersededResourceCompactionStrategy` stage. Empty, the
             default, switches it off unless a result hook is supplied. When enabled it runs as
@@ -4563,6 +4566,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             raise CompactionBudgetExceeded(overhead, available)
         return available - overhead
 
+    def records_drop_allowed(self) -> bool:
+        """Whether this pass may drop records under ``drop_records_over_budget``; always, here.
+
+        A host overrides it to choose the passes that may, such as the last of its own rounds
+        over budget, without replacing a phase or changing :meth:`configuration_fingerprint`.
+        A pass it declines sheds and then raises :class:`CompactionBudgetExceeded` as without
+        the setting. Drops already decided are replayed whatever it returns.
+        """
+        return True
+
     @prompt_pass
     async def compact_before(self, messages: list[Message], *, options: Mapping[str, Any]) -> bool:
         """Compact outgoing messages, optionally starting a turn from a previously saved view.
@@ -5541,7 +5554,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     self._budget,
                     [message.message_id for message in lost],
                 )
-        if self._drop_records and self._over(messages):
+        if self._drop_records and self._over(messages) and self.records_drop_allowed():
             changed = self._drop_oldest_records(messages) or changed
         if self._over(messages):
             self._pass_edited = self._pass_edited or changed

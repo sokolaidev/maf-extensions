@@ -102,9 +102,15 @@ def _lossy(body: str) -> str:
 
 
 def _strategy(
-    budget: int, policy: _Policy = "raise", *, head: int = 1, tail: int = 1, **kwargs: Any
+    budget: int,
+    policy: _Policy = "raise",
+    *,
+    head: int = 1,
+    tail: int = 1,
+    kind: type[_Composed] = _Composed,
+    **kwargs: Any,
 ) -> _Composed:
-    return _Composed(
+    return kind(
         tokenizer=TOKENIZER,
         tool_results=ToolResultAnchoredSummarizationCompactionStrategy(
             max_input_tokens=budget,
@@ -453,6 +459,50 @@ async def test_a_later_merge_does_not_bring_dropped_content_back(policy: _Policy
     stored = copy.deepcopy(original)
     assert await _fits(restored, stored, **narrow)
     assert _sent(stored) == _sent(messages)
+
+
+class _Gated(_Composed):
+    """A host that lets only the passes it chooses drop records."""
+
+    allowed = False
+
+    def records_drop_allowed(self) -> bool:
+        return self.allowed
+
+
+def test_a_host_gating_drops_keeps_the_stock_phases_and_the_fingerprint() -> None:
+    gated = _strategy(1_000, kind=_Gated, drop_records_over_budget=True)
+    stock = _strategy(1_000, drop_records_over_budget=True)
+
+    assert gated._stock_phases()
+    assert gated.configuration_fingerprint() == stock.configuration_fingerprint()
+
+
+@pytest.mark.parametrize("policy", _POLICIES)
+async def test_a_declined_pass_drops_nothing_and_still_replays_earlier_drops(
+    policy: _Policy,
+) -> None:
+    original = _recorded()
+    budget = await _floor(original, policy) - 400
+    strategy = _strategy(budget, policy, kind=_Gated, drop_records_over_budget=True)
+    assert isinstance(strategy, _Gated)
+
+    declined = copy.deepcopy(original)
+    with pytest.raises(CompactionBudgetExceeded):
+        await strategy(declined)
+    assert strategy.records_dropped == 0 and not _dropped(declined)
+
+    strategy.allowed = True
+    messages = copy.deepcopy(original)
+    await strategy(messages)
+    count = strategy.records_dropped
+    assert count > 1
+
+    strategy.allowed = False
+    stored = copy.deepcopy(original)
+    await strategy(stored)
+    assert _sent(stored) == _sent(messages)
+    assert strategy.records_dropped == count
 
 
 def test_the_option_is_validated_and_binds_views_only_when_on() -> None:
