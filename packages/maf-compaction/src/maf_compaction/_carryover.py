@@ -482,6 +482,39 @@ class CarriedView:
             for i in range(start, len(self.view))
         )
 
+    def restore_shared_links(self) -> int:
+        """Put back each kept message's summarized-by link that changed since the pass.
+
+        A loaded message shares its annotation with the stored one (:func:`_links`), so the
+        framework's summary reconciliation, run on a loaded copy, removes or retargets the link
+        on the kept message too while the copy alone loses its flag. The pass's own link is put
+        back on an annotation the kept message then owns, so the stored one stays as it is.
+        Any other difference is left for the caller to decline on.
+
+        Returns:
+            How many kept messages had the link put back.
+        """
+        if len(self.view) != len(self.completed):
+            return 0
+        restored = 0
+        for message, (_, _, then, _) in zip(self.view, self.completed, strict=True):
+            now = _links(message)
+            if now == then:
+                continue
+            kept, held = dict(then), dict(now)
+            link = kept.pop(SUMMARIZED_BY_SUMMARY_ID_KEY, None)
+            held.pop(SUMMARIZED_BY_SUMMARY_ID_KEY, None)
+            if kept != held or not (link is None or isinstance(link, str)):
+                continue
+            annotation = dict(_annotation(message) or {})
+            if link is None:
+                annotation.pop(SUMMARIZED_BY_SUMMARY_ID_KEY, None)
+            else:
+                annotation[SUMMARIZED_BY_SUMMARY_ID_KEY] = link
+            message.additional_properties[GROUP_ANNOTATION_KEY] = annotation
+            restored += 1
+        return restored
+
     def completed_view_change(self) -> str:
         """Where the kept messages first differ from that layout: a position and field names."""
         kept, recorded = len(self.view), len(self.completed)
@@ -535,7 +568,7 @@ class CarriedView:
             case nothing was changed.
         """
         begins = self.begins(messages)
-        if not self.matches_completed_view():
+        if not self.matches_completed_view() and not self._links_restored():
             if begins:
                 current.unportable = self.unportable or LayoutGap.KEPT_VIEW_CHANGED
             _departed(current, CarryDecline.KEPT_VIEW_CHANGED, self.completed_view_change())
@@ -644,6 +677,18 @@ class CarriedView:
         current.unportable = unportable
         current.adopt(adopted)
         return resumed
+
+    def _links_restored(self) -> bool:
+        """Whether putting back the links changed through shared annotations mended the view."""
+        restored = self.restore_shared_links()
+        if not restored:
+            return False
+        logger.info(
+            "Compaction put back the summarized-by link of %d kept message(s), changed through "
+            "an annotation shared with a loaded copy.",
+            restored,
+        )
+        return self.matches_completed_view()
 
     def _left_staged(self, position: int, digest: str | None) -> bool:
         """Whether a source is handed as the package's own edit left it, so in a form known."""
