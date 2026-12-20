@@ -83,6 +83,9 @@ _PER_CALL_ANNOTATIONS: Final[frozenset[str]] = frozenset(
 )
 
 
+#: Where a member state (:meth:`CarriedView._member_state`) holds the message's links.
+_LINKS_AT: Final[int] = 2
+_NO_ANNOTATION: Final[object] = object()
 _FIELD_ID: Final[str] = "id"
 _FIELD_ROLE: Final[str] = "role"
 _FIELD_AUTHOR: Final[str] = "author"
@@ -482,6 +485,58 @@ class CarriedView:
             for i in range(start, len(self.view))
         )
 
+    def restore_shared_links(self) -> list[tuple[Message, Any]]:
+        """Put back each kept message's summarized-by link that changed since the pass.
+
+        A loaded message shares its annotation with the stored one (:func:`_links`), so the
+        framework's summary reconciliation, run on a loaded copy, removes or retargets the link
+        on the kept message too while the copy alone loses its flag. The pass's own link is put
+        back on an annotation the kept message then owns, so the stored one stays as it is.
+        All or nothing: where any kept message differs in something else, none is touched.
+
+        Returns:
+            Each kept message given an annotation of its own, with what it held before, for
+            :meth:`return_links`.
+        """
+        if len(self.view) != len(self.completed):
+            return []
+        mended: list[tuple[Message, dict[str, Any]]] = []
+        for message, then in zip(self.view, self.completed, strict=True):
+            now = self._member_state(message)
+            if now == then:
+                continue
+            kept, held = dict(then[_LINKS_AT]), dict(now[_LINKS_AT])
+            link = kept.pop(SUMMARIZED_BY_SUMMARY_ID_KEY, None)
+            held.pop(SUMMARIZED_BY_SUMMARY_ID_KEY, None)
+            if (
+                kept != held
+                or not (link is None or isinstance(link, str))
+                or (*now[:_LINKS_AT], *now[_LINKS_AT + 1 :])
+                != (*then[:_LINKS_AT], *then[_LINKS_AT + 1 :])
+            ):
+                return []
+            annotation = dict(_annotation(message) or {})
+            if link is None:
+                annotation.pop(SUMMARIZED_BY_SUMMARY_ID_KEY, None)
+            else:
+                annotation[SUMMARIZED_BY_SUMMARY_ID_KEY] = link
+            mended.append((message, annotation))
+        replaced: list[tuple[Message, Any]] = []
+        for message, annotation in mended:
+            properties = message.additional_properties
+            replaced.append((message, properties.get(GROUP_ANNOTATION_KEY, _NO_ANNOTATION)))
+            properties[GROUP_ANNOTATION_KEY] = annotation
+        return replaced
+
+    @staticmethod
+    def return_links(replaced: list[tuple[Message, Any]]) -> None:
+        """Give each message back the annotation :meth:`restore_shared_links` took from it."""
+        for message, annotation in replaced:
+            if annotation is _NO_ANNOTATION:
+                message.additional_properties.pop(GROUP_ANNOTATION_KEY, None)
+            else:
+                message.additional_properties[GROUP_ANNOTATION_KEY] = annotation
+
     def completed_view_change(self) -> str:
         """Where the kept messages first differ from that layout: a position and field names."""
         kept, recorded = len(self.view), len(self.completed)
@@ -534,8 +589,22 @@ class CarriedView:
             None when the list does not continue the one this view was built from, in which
             case nothing was changed.
         """
+        matches = self.matches_completed_view()
+        restored = [] if matches else self.restore_shared_links()
+        resumed = self._resume(messages, current, matches=matches or bool(restored))
+        if resumed is None:
+            self.return_links(restored)
+        elif restored:
+            logger.info(
+                "Compaction put back the summarized-by link of %d kept message(s), changed "
+                "through an annotation shared with a loaded copy.",
+                len(restored),
+            )
+        return resumed
+
+    def _resume(self, messages: list[Message], current: Handed, *, matches: bool) -> Resumed | None:
         begins = self.begins(messages)
-        if not self.matches_completed_view():
+        if not matches:
             if begins:
                 current.unportable = self.unportable or LayoutGap.KEPT_VIEW_CHANGED
             _departed(current, CarryDecline.KEPT_VIEW_CHANGED, self.completed_view_change())
