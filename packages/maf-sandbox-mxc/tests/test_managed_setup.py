@@ -100,6 +100,79 @@ def test_cache_tampering_refused(tmp_path, prepared_assets, file):
     asyncio.run(verify())
 
 
+def test_upgrade_preserves_the_journal_helper_binding(tmp_path, prepared_assets, monkeypatch):
+    async def verify():
+        workspaces = LocalMxcWorkspaces()
+        backend = await MxcSandboxBackend.prepare(root=tmp_path, workspaces=workspaces)
+        await backend.aclose()
+        platform_id = _setup._platform()
+        monkeypatch.setitem(_setup.V1_PINS, platform_id, _setup.PINS[platform_id])
+        updated = b"new platform helper"
+        monkeypatch.setitem(
+            _setup.PINS, platform_id, ("1" * 64, hashlib.sha256(updated).hexdigest())
+        )
+        reopened = await MxcSandboxBackend.prepare(root=tmp_path, workspaces=workspaces)
+        await reopened.aclose()
+        assert reopened.config.identity() == backend.config.identity()
+        backend.config.helper.write_bytes(updated)
+        with pytest.raises(Refused, match="session profile"):
+            await MxcSandboxBackend.prepare(root=tmp_path, workspaces=workspaces)
+        assert len(prepared_assets) == 1
+
+    asyncio.run(verify())
+
+
+@pytest.mark.parametrize("source", ["offline", "online", "mismatched"])
+def test_v1_archive_requires_offline_input_and_its_own_helper(tmp_path, monkeypatch, source):
+    platform_id = "windows-x86_64" if sys.platform == "win32" else "linux-x86_64"
+    monkeypatch.setattr(_setup, "_platform", lambda: platform_id)
+    bundle = tmp_path / "v1.zip"
+    with zipfile.ZipFile(bundle, "x") as archive:
+        archive.writestr("helper", b"legacy")
+        archive.writestr("initrd.cpio", b"rootfs")
+    helper = hashlib.sha256(b"legacy").hexdigest()
+    monkeypatch.setitem(
+        _setup.V1_PINS,
+        platform_id,
+        (
+            hashlib.sha256(bundle.read_bytes()).hexdigest(),
+            "0" * 64 if source == "mismatched" else helper,
+        ),
+    )
+    if source == "mismatched":
+        monkeypatch.setitem(_setup.PINS, platform_id, ("1" * 64, helper))
+    monkeypatch.setattr(_setup, "INITRD", hashlib.sha256(b"rootfs").hexdigest())
+
+    async def download(url, dest, deadline):
+        dest.write_bytes(bundle.read_bytes())
+
+    def initialize(args, *, env, **kwargs):
+        assert source == "offline"
+        snapshot = Path(env["MXC_HYPERLIGHT_HOME"]) / "agent/snapshot"
+        snapshot.mkdir()
+        (snapshot / "index").write_bytes(b"baseline")
+
+    monkeypatch.setattr(_setup, "_download", download)
+    monkeypatch.setattr(subprocess, "run", initialize)
+    root = tmp_path / "state"
+
+    async def verify():
+        backend = await MxcSandboxBackend.prepare(
+            root=root,
+            workspaces=LocalMxcWorkspaces(),
+            bundle=None if source == "online" else bundle,
+        )
+        await backend.aclose()
+        assert backend.config.helper_sha256 == helper
+
+    if source == "offline":
+        asyncio.run(verify())
+    else:
+        with pytest.raises(Refused, match="checksum differs"):
+            asyncio.run(verify())
+        assert not (root / "fresh").exists()
+
+
 def test_untrusted_bundle_never_starts_helper_or_creates_journal(tmp_path, monkeypatch):
     monkeypatch.setattr(_setup, "_platform", lambda: "linux-x86_64")
     bundle = tmp_path / "substituted.zip"

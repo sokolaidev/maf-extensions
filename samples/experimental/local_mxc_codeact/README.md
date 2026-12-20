@@ -7,21 +7,21 @@ A one-turn Microsoft Agent Framework agent receives three sales rows and a reque
 - An x86-64 Linux host with read/write access to `/dev/kvm`, or x64 Windows with Windows Hypervisor Platform enabled.
 - Python 3.13, `uv`, and the repository checkout containing this experimental sample. It uses the workspace version of `maf-sandbox-mxc` with `prepare` and `LocalMxcWorkspaces`. Allow several GiB of private local disk space for the runtime and model.
 - A running tool-capable chat model. For the default local setup, start Ollama and run `ollama pull qwen3:4b-instruct-2507-q4_K_M`. The host connects at `http://127.0.0.1:11434/v1`. [Ollama model](https://ollama.com/library/qwen3:4b-instruct-2507-q4_K_M)
-- The pinned MXC native ZIP for your platform. The following commands download it from the [candidate build](https://github.com/sokolaidev/maf-extensions/actions/runs/48676789379) using a GitHub CLI account with artifact read access.
+- The pinned MXC native ZIP for your platform. The following commands download it from the [candidate build](https://github.com/sokolaidev/maf-extensions/actions/runs/50549161338) using a GitHub CLI account with artifact read access.
 
 ## Run from the repository root
 
 **Linux**
 
 ```bash
-gh run download 48676789379 --repo sokolaidev/maf-extensions --name mxc-linux-x86_64 --dir "$HOME/mxc-bundles"
+gh run download 50549161338 --repo sokolaidev/maf-extensions --name mxc-linux-x86_64 --dir "$HOME/mxc-bundles"
 uv run --locked --python 3.13 python samples/experimental/local_mxc_codeact/agent.py --root "$HOME/.mxc-codeact" --bundle "$HOME/mxc-bundles/mxc-linux-x86_64.zip"
 ```
 
 **Windows PowerShell**
 
 ```powershell
-gh run download 48676789379 --repo sokolaidev/maf-extensions --name mxc-windows-x86_64 --dir "$HOME/mxc-bundles"
+gh run download 50549161338 --repo sokolaidev/maf-extensions --name mxc-windows-x86_64 --dir "$HOME/mxc-bundles"
 uv run --locked --python 3.13 python samples/experimental/local_mxc_codeact/agent.py --root "$HOME/.mxc-codeact" --bundle "$HOME/mxc-bundles/mxc-windows-x86_64.zip"
 ```
 
