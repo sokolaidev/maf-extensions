@@ -45,7 +45,7 @@ _DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 
 
 class HyperlightPodCleanupPending(HyperlightWorkerError):
-    """The ownership record remains reserved because workload termination is unconfirmed."""
+    """The ownership record remains reserved until termination and cleanup are confirmed."""
 
 
 class HyperlightPodPlatformError(HyperlightWorkerError):
@@ -1002,23 +1002,53 @@ class HyperlightPodController:
                 "rejected allocation cleanup is incomplete; allocation retained"
             ) from error
 
+    def _remove_finalizer(self, name: str, ledger: dict[str, object]) -> dict[str, object]:
+        """A status update can race the finalizer write. Retry once against the same receipt."""
+        data = cast("dict[str, str]", ledger["data"])
+        ledger_uid = cast("dict[str, object]", ledger["metadata"])["uid"]
+        retried = False
+        while True:
+            pod = self.api("get", "pod", name, "-o", "json", "--ignore-not-found=true")
+            if not pod:
+                return {}
+            metadata = cast("dict[str, object]", pod["metadata"])
+            if metadata.get("uid") != data["pod_uid"]:
+                raise HyperlightPodCleanupPending("replacement UID differs; allocation retained")
+            annotations = cast("dict[str, str]", metadata.get("annotations", {}))
+            if annotations.get(_GENERATION) != data["generation"]:
+                raise HyperlightPodCleanupPending("pod generation differs; allocation retained")
+            finalizers = cast("list[str]", metadata.get("finalizers", []))
+            if _FINALIZER not in finalizers:
+                return metadata
+            if not metadata.get("resourceVersion"):
+                raise HyperlightPodCleanupPending("missing pod resource version; receipt retained")
+            metadata["finalizers"] = [item for item in finalizers if item != _FINALIZER]
+            try:
+                self._replace(pod)
+                return metadata
+            except subprocess.CalledProcessError as error:
+                message = _server_refusal(error)
+                if retried or not _finalizer_conflict(message, name):
+                    detail = _server_reason(message)
+                    raise HyperlightPodCleanupPending(
+                        f"pod finalizer update failed ({detail}); termination receipt retained"
+                    ) from error
+            fresh = self.api("get", "configmap", name, "-o", "json")
+            if (
+                cast("dict[str, object]", fresh["metadata"]).get("uid") != ledger_uid
+                or fresh.get("data") != data
+            ):
+                raise HyperlightPodCleanupPending(
+                    "termination receipt differs; allocation retained"
+                )
+            retried = True
+
     def _finish_cleanup(self, name: str, ledger: dict[str, object]) -> None:
         """A durable termination receipt permits retry after API deletion or controller death."""
         data = cast("dict[str, str]", ledger["data"])
         try:
-            pod = self.api("get", "pod", name, "-o", "json", "--ignore-not-found=true")
-            if pod:
-                metadata = cast("dict[str, object]", pod["metadata"])
-                if metadata.get("uid") != data["pod_uid"]:
-                    raise HyperlightPodCleanupPending(
-                        "replacement UID differs; allocation retained"
-                    )
-                metadata["finalizers"] = [
-                    item
-                    for item in cast("list[str]", metadata.get("finalizers", []))
-                    if item != _FINALIZER
-                ]
-                self._replace(pod)
+            metadata = self._remove_finalizer(name, ledger)
+            if metadata:
                 if not metadata.get("deletionTimestamp"):
                     self._delete("pods", name, data["pod_uid"])
                 if self.api("get", "pod", name, "-o", "json", "--ignore-not-found=true"):
@@ -1066,6 +1096,22 @@ def _server_refusal(error: subprocess.CalledProcessError) -> str:
     while lines and lines[0].startswith("Warning: "):
         lines.pop(0)
     return "\n".join(lines)
+
+
+def _finalizer_conflict(message: str, name: str) -> bool:
+    return message.startswith(
+        'Error from server (Conflict): error when replacing "STDIN": '
+        f'Operation cannot be fulfilled on pods "{name}": the object has been modified;'
+    )
+
+
+def _server_reason(message: str) -> str:
+    """Only expose known reason codes, since stderr can include the submitted manifest."""
+    match = re.match(
+        r"Error from server \((Conflict|Forbidden|Unauthorized|Invalid|NotFound|BadRequest)\):",
+        message,
+    )
+    return match[1] if match else "kubectl error"
 
 
 def _ledger_exists(error: subprocess.CalledProcessError, name: str) -> bool:
