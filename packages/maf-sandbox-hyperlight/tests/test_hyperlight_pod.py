@@ -925,7 +925,11 @@ class FakeController(HyperlightPodController):
             assert body is not None
             if "/pods/" in arguments[2]:
                 assert body["preconditions"]["uid"] == "pod-uid"
-                self.pod = {}
+                metadata = self.pod["metadata"]
+                if metadata.get("finalizers"):
+                    metadata.setdefault("deletionTimestamp", "2026-09-23T06:00:00Z")
+                else:
+                    self.pod = {}
             else:
                 assert self.ledger["data"]["state"] in {"stopped", "rejected"}
                 assert body["preconditions"]["uid"] == "ledger-uid"
@@ -1290,13 +1294,30 @@ class ConflictingController(FakeController):
         return super()._replace(resource)
 
 
-def test_finalizer_conflict_uses_fresh_pod_and_keeps_other_finalizers():
+def test_finalizer_conflict_uses_fresh_pod_and_finishes_cleanup():
     controller = ConflictingController()
-    controller.pod["metadata"]["finalizers"].append("other.example/cleanup")
     assert controller.recover(KEY, KIND) == 0
     assert [m["resourceVersion"] for m in controller.writes] == ["2", "3"]
-    assert controller.writes[-1]["finalizers"] == ["other.example/cleanup"]
     assert not controller.ledger and not controller.pod
+
+
+@pytest.mark.parametrize("deleting", [False, True])
+def test_finalizer_conflict_keeps_receipt_while_another_finalizer_holds_pod(deleting):
+    controller = ConflictingController()
+    metadata = controller.pod["metadata"]
+    metadata["finalizers"].append("other.example/cleanup")
+    if deleting:
+        metadata["deletionTimestamp"] = "2026-09-23T06:00:00Z"
+
+    with pytest.raises(HyperlightPodCleanupPending, match="pod deletion is pending"):
+        controller.recover(KEY, KIND)
+
+    assert [m["resourceVersion"] for m in controller.writes] == ["2", "3"]
+    assert controller.pod["metadata"]["finalizers"] == ["other.example/cleanup"]
+    assert controller.pod["metadata"]["deletionTimestamp"]
+    receipt = controller.ledger["data"]
+    assert receipt["state"] == "stopped" and receipt["exit_code"] == "0"
+    assert receipt["pod_uid"] == controller.pod["metadata"]["uid"]
 
 
 @pytest.mark.parametrize("change", ["pod-uid", "generation", "ledger-uid", "receipt", "version"])
