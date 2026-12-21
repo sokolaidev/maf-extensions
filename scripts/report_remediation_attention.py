@@ -649,19 +649,18 @@ def notify(
             for profile, key in snapshot.catalogue["current"].items()
         }
     endpoint = f"repos/{repo}/issues"
+
+    def list_issues(query: str) -> list[dict]:
+        pages = json.loads(gh(f"{query}&per_page=100", "--paginate", "--slurp"))
+        return [issue for page in pages for issue in page]
+
+    trackers = image_issue.TrackerIssues(repo, list_issues)
     for profile, findings in sorted(grouped.items()):
         if not re.fullmatch(r"[a-z0-9-]+", profile):
             raise ValueError("Invalid image profile")
         marker = f"<!-- image-remediation-attention:{profile} -->"
         lane = f"<!-- image-remediation-workflow:{kind} -->"
-        pages = json.loads(
-            gh(
-                f"{endpoint}?state=all&sort=created&direction=asc&per_page=100",
-                "--paginate",
-                "--slurp",
-            )
-        )
-        issues = [issue for page in pages for issue in page]
+        issues = trackers.refresh()
         tracker = image_issue.select(issues, profile)
         related = image_issue.matches(issues, profile)
         images = []

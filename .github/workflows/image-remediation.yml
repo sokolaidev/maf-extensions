@@ -22,8 +22,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: image-remediation-${{ inputs.scope }}
-  queue: max
+  group: >-
+    image-remediation-${{ inputs.scope }}-${{ github.ref == 'refs/heads/main' &&
+    github.actor == 'github-actions[bot]' && inputs.monitor_run_id &&
+    !inputs.failed_release_run_id && 'monitor' || github.run_id }}
+  queue: single
   cancel-in-progress: false
 
 jobs:
@@ -263,6 +266,10 @@ jobs:
           uv run --locked poe doc-trackers
 
   publish:
+    concurrency:
+      group: go-remediation-publish-${{ inputs.scope }}
+      queue: max
+      cancel-in-progress: false
     needs: [prepare, scan, checks]
     if: >-
       !cancelled() && needs.prepare.result == 'success' && needs.scan.result == 'success' &&
@@ -363,7 +370,7 @@ jobs:
     name: Report findings requiring maintainer action
     needs: [acquire, providers, prepare, scan, checks, publish]
     if: >-
-      always() && needs.acquire.result != 'skipped' &&
+      !cancelled() && needs.acquire.result != 'skipped' &&
       github.repository == 'sokolaidev/maf-extensions' &&
       github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     concurrency:

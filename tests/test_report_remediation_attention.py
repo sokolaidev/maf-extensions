@@ -615,8 +615,11 @@ def test_notifications_create_or_update_only_the_owned_profile_tracker(monkeypat
 @pytest.mark.parametrize("source_pr", [False, True])
 def test_replacement_request_is_reported_only_for_its_image(monkeypatch, source_pr):
     bodies = {}
+    listings = []
 
     def gh(*args, body=None):
+        if "?state=all" in args[0]:
+            listings.append(args[0])
         if body:
             bodies[body["title"]] = body["body"]
         return "[]"
@@ -638,6 +641,8 @@ def test_replacement_request_is_reported_only_for_its_image(monkeypatch, source_
 
     report.notify("platform", source_run(), values, "example/repo", "123", "1")
 
+    assert len(listings) == 2
+    assert "&since=" not in listings[0] and "&since=" in listings[1]
     antivirus = bodies["Image security needs attention: antivirus"]
     assert "unsupported-component" in antivirus and "/runs/123/attempts/1" in antivirus
     assert probe not in antivirus and "already-requested" not in antivirus
@@ -682,7 +687,9 @@ def test_attention_runs_after_all_evidence_jobs_even_when_they_succeed(kind, fil
     workflow = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text(encoding="utf-8"))
     job = workflow["jobs"]["report-attention"]
     assert (
-        "always()" in job["if"] and "pull_request" in job["if"] and "refs/heads/main" in job["if"]
+        ("always()" if kind == "scan" else "!cancelled()") in job["if"]
+        and "pull_request" in job["if"]
+        and "refs/heads/main" in job["if"]
     )
     assert "failure" not in job["if"]
     assert job["permissions"] == {"contents": "read", "actions": "read", "issues": "write"}

@@ -12,45 +12,83 @@ permissions:
   actions: read
 
 concurrency:
-  group: image-remediation-attention
-  queue: max
+  # Source scans carry run-specific candidate artifacts. Catalogue refreshes share one slot.
+  group: >-
+    image-release-tracking-${{ github.event_name == 'workflow_run' &&
+    github.event.workflow_run.head_repository.full_name == github.repository &&
+    (github.event.workflow_run.path == '.github/workflows/container-image-release.yml' ||
+    (github.event.workflow_run.path == '.github/workflows/container-image-monitor.yml' &&
+    github.event.workflow_run.conclusion != 'cancelled' && vars.CONTAINER_IMAGE_MONITOR_ENABLED == 'true'))
+    && 'catalogue' || github.run_id }}
+  queue: single
   cancel-in-progress: false
 
 jobs:
-  reconcile:
+  prepare:
     if: >-
       github.repository == 'sokolaidev/maf-extensions' &&
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
        (github.event.workflow_run.head_repository.full_name == github.repository &&
         (github.event.workflow_run.path != '.github/workflows/container-image-monitor.yml' ||
-         vars.CONTAINER_IMAGE_MONITOR_ENABLED == 'true')))
+         (vars.CONTAINER_IMAGE_MONITOR_ENABLED == 'true' &&
+          github.event.workflow_run.conclusion != 'cancelled'))))
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      evidence: ${{ steps.retain.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: false
+      - name: Verify immutable release baselines
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: uv run --locked python scripts/image_release_needed.py --prepare "$RUNNER_TEMP/baselines.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: retain
+        with:
+          name: release-baselines-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/baselines.json
+          if-no-files-found: error
+          retention-days: 7
+
+  reconcile:
+    needs: prepare
     concurrency:
-      group: container-security-catalogue
+      group: image-remediation-attention
       queue: max
       cancel-in-progress: false
     permissions:
       contents: read
       actions: read
       issues: write
+    uses: ./.github/workflows/reconcile-image-requests.yml
+    with:
+      evidence: ${{ needs.prepare.outputs.evidence }}
+
+  report-failure:
+    needs: [prepare, reconcile]
+    if: failure()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: image-release-tracking-failure
+      queue: max
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
-          fetch-depth: 0
           persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          save-cache: false
-      - name: Reconcile per-profile release requests
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TRIGGER_RUN_ID: ${{ github.event.workflow_run.id }}
-        run: uv run --locked python scripts/image_release_needed.py
       - name: Report unavailable release tracking
-        if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
         run: >-

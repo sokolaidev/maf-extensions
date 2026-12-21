@@ -589,7 +589,7 @@ def test_workflow_qualifies_and_retains_before_minting_write_identity():
         "artifact-ids": "${{ needs.update.outputs.artifact_id }}",
         "path": "${{ runner.temp }}/chrome-update",
     }
-    assert workflow["concurrency"]["queue"] == "max"
+    assert workflow["concurrency"]["queue"] == "single"
     assert set(workflow[True]) == {"workflow_dispatch"}
     assert "pull_request" not in workflow[True]
     assert "github.repository == 'sokolaidev/maf-extensions'" in job["if"]

@@ -25,8 +25,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: chrome-image-update
-  queue: max
+  group: >-
+    chrome-image-update-${{ github.ref == 'refs/heads/main' &&
+    github.actor == 'github-actions[bot]' && inputs.monitor_run_id &&
+    inputs.deliver && inputs.reason == 'security' && !inputs.justification && 'monitor' || github.run_id }}
+  queue: single
   cancel-in-progress: false
 
 jobs:
@@ -196,7 +199,7 @@ jobs:
     name: Report findings requiring maintainer action
     needs: [update, delivery]
     if: >-
-      always() && needs.update.result != 'skipped' &&
+      !cancelled() && needs.update.result != 'skipped' &&
       github.repository == 'sokolaidev/maf-extensions' &&
       github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     concurrency:
@@ -220,6 +223,10 @@ jobs:
         run: python3 scripts/report_remediation_attention.py --kind chrome
 
   report-failure:
+    concurrency:
+      group: chrome-image-update-failure-tracker
+      queue: max
+      cancel-in-progress: false
     needs: [update, delivery]
     if: always() && (needs.update.result == 'failure' || needs.delivery.result == 'failure')
     runs-on: ubuntu-latest

@@ -1959,7 +1959,7 @@ def test_workflow_keeps_writes_after_all_read_only_gates():
     workflow = yaml.safe_load((ROOT / ".github/workflows/image-remediation.yml").read_text())
     assert set(workflow["permissions"].values()) == {"read"}
     jobs = workflow["jobs"]
-    assert workflow["concurrency"]["group"] == "image-remediation-${{ inputs.scope }}"
+    assert workflow["concurrency"]["group"].startswith("image-remediation-${{ inputs.scope }}-")
     assert jobs["report-failure"]["concurrency"] == {
         "group": "image-remediation-failure-tracker",
         "queue": "max",
