@@ -1678,7 +1678,22 @@ def test_platform_delivery_defers_regressing_or_dropped_pins(monkeypatch, path, 
     monkeypatch.setattr(publication, "current", lambda *_: None)
     client = Client()
 
-    def deliver(revision):
+    missing_base = "c" * 40
+    newer_base = "d" * 40
+    client.commits[newer_base] = {"tree": {"sha": "new-tree"}, "committer": {"date": AT}}
+
+    def inherited(root, command, spec):
+        assert root == ROOT and command == "show"
+        if spec == f"{missing_base}:{path}":
+            raise subprocess.CalledProcessError(128, ["git", command, spec])
+        return {
+            f"{SOURCE}:{path}": template.format(9),
+            f"{newer_base}:{path}": template.format(12),
+        }[spec]
+
+    monkeypatch.setattr(publication, "git", inherited)
+
+    def deliver(revision, source=SOURCE):
         files = (
             {path: template.format(revision).encode()}
             if revision
@@ -1686,12 +1701,12 @@ def test_platform_delivery_defers_regressing_or_dropped_pins(monkeypatch, path, 
         )
         report = {
             "kind": "platform",
-            "source": SOURCE,
+            "source": source,
             "status": "ready",
             "scans": [],
             "files": planner.file_hashes(files),
         }
-        return publication.publish(client, {"source": SOURCE}, report, files, BOT, URL)
+        return publication.publish(client, {"source": source}, report, files, BOT, URL)
 
     if orphan:
         client.fail_before = "pulls"
@@ -1700,14 +1715,15 @@ def test_platform_delivery_defers_regressing_or_dropped_pins(monkeypatch, path, 
     else:
         assert deliver(10)["status"] == "created"
     writes = list(client.writes)
-    for older in (9, None):
+    for older, base in ((9, SOURCE), (None, SOURCE), (None, missing_base)):
         with pytest.raises(acquisition.EvidenceChanging, match="platform"):
-            deliver(older)
+            deliver(older, base)
         assert client.writes == writes
     assert deliver(11)["status"] == ("created" if orphan else "updated")
     assert deliver(11)["status"] == "unchanged"
+    assert deliver(None, newer_base)["status"] == "updated"
     client.pulls[0].update(state="closed", merged_at=AT)
-    assert deliver(None)["status"] == "created"
+    assert deliver(13, newer_base)["status"] == "created"
 
 
 def test_platform_branch_and_title_survive_create_retry_and_refresh(monkeypatch):

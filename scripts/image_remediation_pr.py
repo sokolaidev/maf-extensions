@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from container_release_history import GitHub, HistoryAdvanced, decode, encode, p
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from image_release_needed import git
 from image_remediation import proposal_files, qualify
 from image_remediation_evidence import EvidenceChanging, current, deferred
 from plan_go_remediation import PROXY
@@ -352,7 +354,7 @@ def owned(
     head: str,
     state: dict[str, Any],
     bot: str,
-    proposed: dict[str, bytes] | None = None,
+    proposed: Callable[[str], bytes] | None = None,
 ) -> None:
     """Refuse changes outside the last recorded bot commit and its bounded file set."""
     if head != state.get("head"):
@@ -387,7 +389,7 @@ def owned(
         path = item["filename"]
         if branch == "bot/platform-image-remediation":
             previous = package_pins(path, raw)
-            following = package_pins(path, proposed[path]) if path in proposed else {}
+            following = package_pins(path, proposed(path))
             if any(
                 name not in following or following[name] < pin for name, pin in previous.items()
             ):
@@ -396,7 +398,7 @@ def owned(
                 )
         if branch == "bot/chrome-image-update":
             current_pin = chrome.pin(raw.decode())
-            next_pin = chrome.pin(proposed[path].decode())
+            next_pin = chrome.pin(proposed(path).decode())
             if chrome.version(next_pin["version"]) < chrome.version(current_pin["version"]):
                 raise EvidenceChanging("The owned branch already proposes a newer Chrome package")
             if (
@@ -450,7 +452,7 @@ def commit_message(client: GitHub, state: dict[str, Any]) -> str:
 
 
 def orphan(
-    client: GitHub, head: str, bot: str, proposed: dict[str, bytes] | None = None
+    client: GitHub, head: str, bot: str, proposed: Callable[[str], bytes] | None = None
 ) -> dict[str, Any]:
     """Admit only a marked bot commit with unchanged parents and bounded file contents."""
     commit = request(client, f"git/commits/{head}")
@@ -593,6 +595,21 @@ def publish(
                 "Chrome delivery requires its isolated branch, recipe and freshness check"
             )
     checked_base = check_current(client, receipt)
+    base = (
+        checked_base
+        if report.get("kind") == "replacement-release" and checked_base
+        else receipt["source"]
+    )
+
+    def proposed_file(path: str) -> bytes:
+        if path in files:
+            return files[path]
+        # The proposed tree inherits omitted files from the exact qualified base.
+        try:
+            return git(ROOT, "show", f"{base}:{path}").encode()
+        except subprocess.CalledProcessError as error:
+            raise EvidenceChanging(f"Cannot verify inherited platform pins in {path}") from error
+
     pull = latest_pull(client)
     ownership_pull = pull
     ownership_state = None
@@ -627,18 +644,13 @@ def publish(
                 raise ValueError("Remediation branch was modified by another writer")
             # A merged proposal is history, but its pending successor still owns the branch.
             active = pull["state"] == "open" or previous == state.get("pending")
-            owned(client, head, previous, bot, files if active else None)
+            owned(client, head, previous, bot, proposed_file if active else None)
         elif pull["state"] == "open":
             raise ValueError("Open remediation pull request lost its branch")
         if pull["state"] == "closed":
             pull = None
     elif head is not None:
-        previous = orphan(client, head, bot, files)
-    base = (
-        checked_base
-        if report.get("kind") == "replacement-release" and checked_base
-        else receipt["source"]
-    )
+        previous = orphan(client, head, bot, proposed_file)
     base_commit = request(client, f"git/commits/{base}")
     entries = []
     for name, raw in sorted(files.items()):
