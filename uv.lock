@@ -1706,7 +1706,7 @@ requires-dist = [{ name = "agent-framework-core", specifier = ">=1.29.0,<1.30" }
 
 [[package]]
 name = "maf-sandbox-acas"
-version = "0.34.0"
+version = "0.35.0"
 source = { editable = "packages/maf-sandbox-acas" }
 dependencies = [
     { name = "azure-containerapps-sandbox" },
