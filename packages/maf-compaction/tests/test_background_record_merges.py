@@ -6,6 +6,7 @@ from contextlib import suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 from agent_framework import (
@@ -1595,7 +1596,7 @@ async def test_a_worker_that_finishes_during_the_lookup_still_holds_its_records(
             finished.append(True)
             return super().__iter__()
 
-    work._task = SimpleNamespace(done=lambda: bool(finished))
+    work._task = cast("asyncio.Task[None]", SimpleNamespace(done=lambda: bool(finished)))
     work._ready = Finishing()
     try:
         assert work.held_records(messages) == held
