@@ -1551,6 +1551,45 @@ async def test_the_last_rewrite_reaches_a_held_batch_behind_a_refused_one(before
     assert _sent_values(messages) == {v for i in range(4) for v in _values(i)}
 
 
+async def test_records_a_worker_refuses_during_the_pass_are_still_rewritten():
+    """Left out while the worker held them, they are not lost to the pass when it lets them go."""
+    strategy, work, messages, model, release = await merging_two()
+    model.merge = lambda body: "Lossy."
+    worker, fall_back = running(work), strategy._fall_back
+
+    async def refused(messages, start):
+        release.set()
+        await worker
+        assert not work.held_records(messages)
+        return await fall_back(messages, start)
+
+    strategy._fall_back = refused
+    token = strategy._request_budget.set(_size(messages) // 2)
+    try:
+        await asyncio.wait_for(strategy(messages), 5)
+    finally:
+        strategy._request_budget.reset(token)
+        await work.close()
+    assert worker.done()
+    assert _sent_values(messages) == {v for i in range(4) for v in _values(i)}
+
+
+async def test_the_last_rewrite_tries_an_attempt_whose_prompt_fits():
+    """A first prompt over the request limit does not rule out a second that fits."""
+    strategy, work, messages, model, _ = await merging_two()
+    strategy.harder_attempts = 2
+    strategy.record_request_input_tokens = 2_000
+    prompt = strategy.rewrite_prompt
+    strategy.rewrite_prompt = lambda attempt: "Long. " * 4_000 if attempt == 1 else prompt(attempt)
+    token = strategy._request_budget.set(_size(messages) // 2)
+    try:
+        await asyncio.wait_for(strategy(messages), 5)
+    finally:
+        strategy._request_budget.reset(token)
+        await work.close()
+    assert _sent_values(messages) == {v for i in range(4) for v in _values(i)}
+
+
 async def test_a_deadline_spent_on_the_last_rewrite_is_reported():
     events = []
     with observe_record_merges(lambda phase, event, details: events.append(event)):

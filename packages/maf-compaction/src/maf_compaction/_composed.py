@@ -2941,6 +2941,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         ) = None
         #: Set on a background worker: told each merge batch's record lineages as it is asked.
         self._record_batch_asked: Callable[[tuple[str, ...]], None] | None = None
+        #: The last message of each record this pass's rewrites left to a background merge.
+        self._rewrites_deferred: list[Message] = []
         self._record_work_current: Callable[[], bool] | None = None
         self._background_requests: _BackgroundRequests | None = None
         # The list the last per-call pass left, for the next call to start from; see
@@ -5971,6 +5973,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._ready_only = ready and not changed
             return changed or ready
         self._merge_event("chain_started", prompt_tokens=start.tokens, budget=self._budget)
+        self._rewrites_deferred = []
         # A run's later calls carry its loop's reasoning after every record; under "shed" the
         # shed below edits that prefix anyway, so the record steps are not barred from it here.
         with _yielding_when(over_budget=True, policy=self.overflow_policy):
@@ -6006,6 +6009,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 self._merge_event("fallback", target=self._target(messages, start))
             changed = await self._fall_back(messages, start) or changed
         changed = await self._rewrite_held_records(messages, start, deadline) or changed
+        self._rewrites_deferred = []
         if self._short_of_target(messages, start):
             self._chain_targets_missed += 1
         else:
@@ -8632,7 +8636,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     async def _rewrite_held_records(
         self, messages: list[Message], start: _ChainStart, deadline: float | None
     ) -> bool:
-        """Rewrite records a background merge holds, on a pass nothing else brought into budget.
+        """Rewrite records left to a background merge, on a pass nothing else brought into budget.
 
         Losing the worker's answer costs a summarizer request; the only steps left after this
         one drop whole records or refuse the call.
@@ -8680,16 +8684,27 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """The next held record from ``first`` on, its batch's size and how many records there are.
 
         The batch starts at the held record, so unheld ones before it, whose rewrites this pass
-        already had its chance at, cannot fill it.
+        already had its chance at, cannot fill it. A record left out earlier in the pass counts
+        though its worker has since refused it and holds nothing. The size is that of the first
+        attempt whose request fits, zero when none does.
         """
         if self._background is None:
             return None
         held = self._background.held_records(messages)
+        deferred = {id(message) for message in self._rewrites_deferred}
         groups = consolidatable_record_groups(messages)
         for index in range(first, len(groups)):
-            if int(groups[index]["end_index"]) in held:
-                batch, _ = self._bounded_records(messages, self.rewrite_prompt(1), first=index)
-                return index, len(batch), len(groups)
+            end = int(groups[index]["end_index"])
+            if end in held or id(messages[end]) in deferred:
+                sizes = (
+                    len(
+                        self._bounded_records(messages, self.rewrite_prompt(attempt), first=index)[
+                            0
+                        ]
+                    )
+                    for attempt in range(1, self.harder_attempts + 1)
+                )
+                return index, next((size for size in sizes if size), 0), len(groups)
         return None
 
     def _note_chain_timeout(self) -> None:
@@ -8791,6 +8806,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         elif self._background is not None and (held := self._background.held_records(messages)):
             # The oldest run of records no background merge holds, so the batch stays consecutive.
             free = [int(group["end_index"]) not in held for group in groups]
+            self._rewrites_deferred.extend(
+                messages[int(group["end_index"])]
+                for group, is_free in zip(groups, free, strict=True)
+                if not is_free
+            )
             start = next((index for index, is_free in enumerate(free) if is_free), len(free))
             stop = next((i for i in range(start, len(free)) if not free[i]), len(free))
             groups = groups[start:stop]
