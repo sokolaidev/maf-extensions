@@ -80,6 +80,12 @@
         "no-module-name": {
           "level": "off"
         },
+        "no-redundant-null-checks": {
+          "level": "warning"
+        },
+        "no-secure-values-in-insecure-inputs": {
+          "level": "warning"
+        },
         "no-unnecessary-dependson": {
           "level": "warning"
         },
