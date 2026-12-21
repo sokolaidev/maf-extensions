@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 from agent_framework import Message
-from agent_framework._compaction import EXCLUDED_KEY
+from agent_framework._compaction import EXCLUDED_KEY, set_excluded
 from test_over_budget_last_resort import (
     _POLICIES,
     NOTICE,
@@ -50,7 +50,12 @@ _TRIGGER = 0.9
 
 
 def _strategy(
-    budget: int, policy: _Policy, *, head: int = 1, trigger: float = _TRIGGER
+    budget: int,
+    policy: _Policy,
+    *,
+    head: int = 1,
+    trigger: float = _TRIGGER,
+    host_strategies: dict[str, Any] | None = None,
 ) -> _Composed:
     return _Composed(
         tokenizer=TOKENIZER,
@@ -74,6 +79,7 @@ def _strategy(
         harder_attempts=0,
         refetchable_tools={"search": NOTICE},
         drop_records_over_budget=True,
+        host_strategies=host_strategies,
     )
 
 
@@ -291,3 +297,59 @@ async def test_dropped_records_come_back_and_are_merged_as_the_summarizer_recove
     oldest = 1 if head > 1 else 0
     missing = {v for i in range(oldest, oldest + out) for v in _values(i)}
     assert _sent_values(messages) == {v for i in range(records) for v in _values(i)} - missing
+
+
+async def test_a_record_the_host_excluded_while_it_was_out_does_not_return() -> None:
+    hidden: set[str] = set()
+
+    async def hide(messages: list[Message]) -> bool:
+        changed = False
+        for message in messages:
+            if message.message_id in hidden:
+                changed = set_excluded(message, excluded=True, reason="host") or changed
+        return changed
+
+    _, strategy, messages, _ = await _overrun("shed", host_strategies={"hide": hide})
+    hidden.update(str(message.message_id) for message in _dropped(messages))
+    messages.append(_answer())
+
+    assert await strategy.compact_before(messages, options={})
+
+    assert _result_of(messages, "s0").result == NOTICE, "the premise: the notice made room"
+    assert strategy.records_restored == 0
+    sent = {m.message_id for m in messages if not m.additional_properties.get(EXCLUDED_KEY)}
+    assert not sent & hidden
+
+
+async def test_replaying_notices_is_not_an_edit_a_record_returns_on() -> None:
+    """A rebuild over stored originals replays them, which a live list never does."""
+    budget = await _budget("shed")
+    stack = _stack(budget * 3, "shed")
+    strategy = stack.strategy
+    assert isinstance(strategy, _Composed)
+    narrow = {"instructions": "a" * 4 * budget * 2}
+    messages = [*_recorded(), *_batch()]
+    assert await strategy.compact_before(messages, options=narrow)
+    assert strategy.records_dropped > 1, "the premise: the unread batch cost records"
+    # Read, the batch becomes a notice on a call still too narrow for the records.
+    messages.append(_answer())
+    narrower = {"instructions": "a" * 4 * int(budget * 2.4)}
+    await strategy.compact_before(messages, options=narrower)
+    assert _result_of(messages, "s0").result == NOTICE, "the premise: the notice was decided"
+    assert strategy.records_restored == 0 and _dropped(messages)
+    snapshot = json.loads(json.dumps(stack.to_dict()))
+
+    # The next call has room, and nothing new to decide.
+    live = copy.deepcopy(messages)
+    await strategy.compact_before(live, options={})
+    cold = _stack(budget * 3, "shed")
+    cold.restore(snapshot)
+    stored = [*_recorded(), *_batch(), _answer()]
+    assert isinstance(cold.strategy, _Composed)
+    await cold.strategy.compact_before(stored, options={})
+
+    assert strategy.records_restored == cold.strategy.records_restored == 0
+    assert (
+        strategy.decision_state().dropped_records == cold.strategy.decision_state().dropped_records
+    )
+    assert _sent_values(stored) == _sent_values(live)

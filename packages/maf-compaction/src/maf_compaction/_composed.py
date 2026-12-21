@@ -2621,7 +2621,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             strategy, and never the newest record, a record in the fallback's head or tail, or,
             unless ``overflow_policy`` is ``"shed"``, one at or before the last retained
             reasoning block. The dropped records are kept in :meth:`decision_state` and stay
-            dropped until a pass that edits the prompt ends with room for them under the record
+            dropped until a pass that decides a new edit ends with room for them under the record
             trigger, which sends them again and counts them in :attr:`records_restored`.
             :meth:`records_drop_allowed` lets a host choose the passes that may drop.
         resource_tools: Tool specs for a
@@ -5247,6 +5247,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._refused = None
         self._entry_walk = None
         decisions_kept = self._decisions_kept
+        entered_marks = self._edit_marks()
         written: _ReplayedRecords = []
         if stored is not None or steady is not None:
             self._marks_due, self._marks_standing = [], set()
@@ -5384,7 +5385,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         later_edits = host_changed or changed or replay.changed or compacted or chained
         self._settled = True
         self._pass_edited = replayed or refetched or superseded or later_edits
-        dropped_before = self._records_dropped
         try:
             with self._stage(PassStage.BUDGET):
                 fitted = (
@@ -5398,13 +5398,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         enforce=not (self._stored_pass and self._stored_chain_handed),
                     )
                 )
-                # Only where the prompt has changed anyway, so its return costs the provider's
-                # cache no miss of its own, and never on a list that is not sent.
+                # Only on a pass that decided a new edit, so its return costs the provider's
+                # cache no miss of its own and a rebuild that replays the edit returns nothing.
                 if (
                     self._dropped_records
-                    and self._records_dropped == dropped_before
-                    and (refetched or superseded or later_edits or fitted)
                     and not self._stored_pass
+                    and self._edit_marks() != entered_marks
                 ):
                     fitted = (
                         await off_loop(
@@ -5841,6 +5840,24 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             [message.message_id for message in lost],
         )
         return True
+
+    def _edit_marks(self) -> tuple[Any, ...]:
+        """How many prompt edits each journal holds: a pass that replays them adds none.
+
+        A drop counts too, so a pass that dropped does not then send records back.
+        """
+        return (
+            len(self._record_order),
+            len(self._shed_ids),
+            len(self._shed_groups),
+            len(self._written_records),
+            len(self._refetchable_edits),
+            0 if self._superseded is None else len(self._superseded.accepted_edits),
+            self._host_decisions.excluded,
+            self._user_summaries_merged,
+            self.user_turns.session_state(),
+            self._records_dropped,
+        )
 
     def _restore_dropped(
         self, messages: list[Message], trigger_tokens: int, across_reasoning: bool
