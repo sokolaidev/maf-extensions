@@ -480,7 +480,7 @@ limiter = SummaryRequestLimiter(
 )
 ```
 
-The limiter estimates concurrency from the request size and duration. Rate limits reduce admission and can delay new requests for the provider's retry interval. Inspect `limiter.stats` for current concurrency, rate limits and cooldowns. Custom tokenizers need to be thread-safe because local compaction work runs on worker threads.
+The limiter estimates concurrency from the request size and duration. Rate limits reduce admission and can delay new requests for the provider's retry interval. Inspect `limiter.stats` for current concurrency, rate limits and cooldowns. In a composed stack the limiter also paces the records a background worker has the summarizer write: the worker asks for as many at once as the limiter lets out, each for different tool groups, and for one at a time without a limiter. Custom tokenizers need to be thread-safe because local compaction work runs on worker threads.
 
 ### Merging records during tools
 
