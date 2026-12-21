@@ -22,6 +22,21 @@ PACKAGE = "google-chrome-stable"
 VERSION = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-([1-9][0-9]*)"
 FILENAME = rf"pool/main/g/{PACKAGE}/{PACKAGE}_{VERSION}_amd64\.deb"
 MAX_PACKAGE = 512 * 1024**2
+PIN = re.compile(
+    r"^ADD --checksum=sha256:(?P<sha256>[0-9a-f]{64}) "
+    + re.escape(BASE)
+    + r"pool/main/g/google-chrome-stable/google-chrome-stable_"
+    + r"(?P<version>[^ /]+)_amd64\.deb /tmp/chrome\.deb$",
+    re.MULTILINE,
+)
+
+
+def pin(text: str) -> re.Match[str]:
+    """Require one unambiguous archive in the document-export recipe."""
+    pins = list(PIN.finditer(text))
+    if len(pins) != 1:
+        raise ValueError("Expected one pinned Chrome archive")
+    return pins[0]
 
 
 def version(value: str) -> tuple[int, ...]:

@@ -1536,7 +1536,7 @@ def test_workflow_writer_locks_and_privilege_separation():
         (ROOT / ".github/workflows/container-image-monitor.yml").read_text()
     )
     recovery = yaml.safe_load((ROOT / ".github/workflows/container-image-recover.yml").read_text())
-    tracking = yaml.safe_load((ROOT / ".github/workflows/image-release-needed.yml").read_text())
+    tracking = yaml.safe_load((ROOT / ".github/workflows/reconcile-image-requests.yml").read_text())
     for workflow, jobs in [
         (release, ("reserve", "complete", "deliver", "abandon", "retire-lost-candidate")),
         (monitor_workflow, ("begin", "finish")),

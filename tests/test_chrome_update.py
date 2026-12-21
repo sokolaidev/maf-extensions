@@ -425,6 +425,44 @@ def test_chrome_delivery_recovers_and_preserves_human_changes(candidate):
         publish()
 
 
+@pytest.mark.parametrize("orphan", [False, True])
+def test_delayed_chrome_delivery_cannot_downgrade_owned_head(candidate, orphan):
+    work, receipt, files = candidate
+    client: Any = FakeGitHub()
+    client.branch = update.ChromeGitHub.branch
+    report = update.qualify(ROOT, work)
+    report["requirement"] = {"kind": "security", "reason": "CVE-test affects the pinned Chrome"}
+
+    def publish(version):
+        raw = files[update.RECIPE].replace(VERSION.encode(), version.encode())
+        qualified = report | {
+            "after": version,
+            "files": {update.RECIPE: hashlib.sha256(raw).hexdigest()},
+        }
+        return publication.publish(
+            client,
+            receipt | {"package": SELECTED | {"version": version}},
+            qualified,
+            {update.RECIPE: raw},
+            BOT,
+            URL,
+            freshness=lambda *_: None,
+        )
+
+    if orphan:
+        client.fail_before = "pulls"
+        with pytest.raises(OSError):
+            publish("157.0.8103.100-1")
+    else:
+        assert publish("157.0.8103.100-1")["status"] == "created"
+    head = client.head
+    with pytest.raises(update.EvidenceChanging, match="newer Chrome"):
+        publish(VERSION)
+    assert client.head == head
+    assert len(client.pulls) == (0 if orphan else 1)
+    assert publish("157.0.8103.100-2")["status"] == ("created" if orphan else "updated")
+
+
 def test_human_closed_chrome_proposal_stays_closed(candidate):
     work, receipt, files = candidate
     client: Any = FakeGitHub()
@@ -589,7 +627,7 @@ def test_workflow_qualifies_and_retains_before_minting_write_identity():
         "artifact-ids": "${{ needs.update.outputs.artifact_id }}",
         "path": "${{ runner.temp }}/chrome-update",
     }
-    assert workflow["concurrency"]["queue"] == "max"
+    assert workflow["concurrency"]["queue"] == "single"
     assert set(workflow[True]) == {"workflow_dispatch"}
     assert "pull_request" not in workflow[True]
     assert "github.repository == 'sokolaidev/maf-extensions'" in job["if"]

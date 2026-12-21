@@ -16,8 +16,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: platform-image-remediation
-  queue: max
+  group: >-
+    platform-image-remediation-${{ github.ref == 'refs/heads/main' &&
+    github.actor == 'github-actions[bot]' && inputs.monitor_run_id &&
+    !inputs.refresh_profile && 'monitor' || github.run_id }}
+  queue: single
   cancel-in-progress: false
 
 jobs:
@@ -232,6 +235,10 @@ jobs:
           retention-days: 30
 
   publish:
+    concurrency:
+      group: platform-remediation-publish-${{ matrix.target }}
+      queue: max
+      cancel-in-progress: false
     needs: [acquire, qualify]
     if: >-
       needs.qualify.result == 'success' && needs.qualify.outputs.targets != '' && needs.qualify.outputs.targets != '[]' &&
@@ -312,7 +319,7 @@ jobs:
     name: Report findings requiring maintainer action
     needs: [acquire, scan, checks, qualify, publish]
     if: >-
-      always() && needs.acquire.result != 'skipped' &&
+      !cancelled() && needs.acquire.result != 'skipped' &&
       github.repository == 'sokolaidev/maf-extensions' &&
       github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     concurrency:
@@ -334,8 +341,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/report_remediation_attention.py --kind platform
+      - name: Retain platform notification ordering
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-security-platform-order
+          path: ${{ runner.temp }}/image-security-platform-order/scan-order.json
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 30
 
   report-failure:
+    concurrency:
+      group: platform-image-remediation-failure-tracker
+      queue: max
+      cancel-in-progress: false
     needs: [acquire, baseline, scan, checks, qualify, publish]
     if: >-
       always() && (needs.acquire.result == 'failure' || needs.baseline.result == 'failure' || needs.scan.result == 'failure' ||

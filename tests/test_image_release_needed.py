@@ -897,16 +897,34 @@ def test_pr_scans_and_tracker_cannot_publish():
         "1-Container image release",
     }
     assert workflow["concurrency"]["cancel-in-progress"] is False
-    assert workflow["concurrency"]["group"] == "image-remediation-attention"
+    assert "image-remediation-attention" not in workflow["concurrency"]["group"]
+    prepare = workflow["jobs"]["prepare"]
+    assert "head_repository.full_name == github.repository" in prepare["if"]
+    assert "concurrency" not in prepare
+    assert workflow["permissions"] == {"contents": "read", "actions": "read"}
+    assert "permissions" not in prepare
+    assert prepare["steps"][0]["with"]["ref"] == "main"
+    assert "--prepare " in prepare["steps"][-2]["run"]
+    assert prepare["outputs"]["evidence"] == "${{ steps.retain.outputs.artifact-id }}"
     job = workflow["jobs"]["reconcile"]
+    assert job["needs"] == "prepare"
+    assert job["with"]["evidence"] == "${{ needs.prepare.outputs.evidence }}"
     assert job["concurrency"] == {
-        "group": "container-security-catalogue",
+        "group": "image-remediation-attention",
         "queue": "max",
         "cancel-in-progress": False,
     }
     assert job["permissions"] == {"contents": "read", "actions": "read", "issues": "write"}
-    assert "head_repository.full_name == github.repository" in job["if"]
-    assert job["steps"][0]["with"]["ref"] == "main"
+    writer = yaml.safe_load((ROOT / job["uses"]).read_text())
+    assert writer["permissions"] == job["permissions"]
+    reconcile = writer["jobs"]["reconcile"]
+    assert reconcile["concurrency"] == job["concurrency"] | {
+        "group": "container-security-catalogue"
+    }
+    assert reconcile["steps"][0]["with"]["ref"] == "main"
+    assert reconcile["steps"][-2]["with"]["artifact-ids"] == "${{ inputs.evidence }}"
+    assert "--prepared " in reconcile["steps"][-1]["run"]
+    assert workflow["jobs"]["report-failure"]["needs"] == ["prepare", "reconcile"]
 
 
 def test_manual_scan_selects_one_profile(monkeypatch, tmp_path):
@@ -1739,6 +1757,48 @@ def test_uncertain_issue_creation_is_reconciled_without_duplicate(
     assert client.items[-1]["state"] == "open"
     if closed_predecessor:
         assert client.items[0]["state"] == "closed"
+
+
+def test_preparation_reuses_signed_evidence_but_reads_live_findings(
+    reporter, monkeypatch, tmp_path
+):
+    client, current = reporter
+    current["record"].update(candidate={"bicepRoute": "upstream"}, evidenceIndexSha256="index")
+    file = tmp_path / "prepared.json"
+    monkeypatch.setattr(sys, "argv", ["tracker", "--prepare", str(file)])
+    tracker.main()
+    assert not client.calls
+    assert "components" not in file.read_text()
+
+    def unexpected_download(*_):
+        pytest.fail("A new monitor observation does not change immutable release evidence")
+
+    current["record"]["latestAttempt"]["findings"] = [FINDING | {"id": "CVE-live"}]
+    monkeypatch.setattr(tracker, "baseline", unexpected_download)
+    monkeypatch.setattr(sys, "argv", ["tracker", "--prepared", str(file)])
+    tracker.main()
+    assert "CVE-live" in client.items[0]["body"]
+
+
+@pytest.mark.parametrize("field", ["version", "registryDigest", "evidenceIndexSha256", "delivery"])
+def test_changed_release_requires_fresh_verification_before_writes(
+    reporter, monkeypatch, tmp_path, field
+):
+    client, current = reporter
+    current["record"].update(candidate={}, evidenceIndexSha256="index")
+    file = tmp_path / "prepared.json"
+    monkeypatch.setattr(sys, "argv", ["tracker", "--prepare", str(file)])
+    tracker.main()
+    current["record"][field] = "changed"
+
+    def unavailable(*_):
+        raise ValueError("Missing new evidence")
+
+    monkeypatch.setattr(tracker, "baseline", unavailable)
+    monkeypatch.setattr(sys, "argv", ["tracker", "--prepared", str(file)])
+    with pytest.raises(ValueError, match="Missing new evidence"):
+        tracker.main()
+    assert not client.calls
 
 
 def test_unavailable_baseline_preserves_existing_request(reporter, monkeypatch):

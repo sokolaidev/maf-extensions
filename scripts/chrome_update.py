@@ -6,7 +6,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import subprocess
 from datetime import timedelta
 from pathlib import Path
@@ -36,13 +35,6 @@ from platform_remediation import PlatformGitHub, competing_pulls
 from prepare_container_release import assess
 
 RECIPE = "images/document-export/Dockerfile"
-PIN = re.compile(
-    r"^ADD --checksum=sha256:(?P<sha256>[0-9a-f]{64}) "
-    + re.escape(repository.BASE)
-    + r"pool/main/g/google-chrome-stable/google-chrome-stable_"
-    + r"(?P<version>[^ /]+)_amd64\.deb /tmp/chrome\.deb$",
-    re.MULTILINE,
-)
 
 
 class ChromeGitHub(PlatformGitHub):
@@ -58,10 +50,7 @@ class ChromeGitHub(PlatformGitHub):
 def proposal(original: bytes, selected: dict[str, Any]) -> tuple[str, bytes]:
     """Replace only the unique pinned Chrome URL and checksum, never other build inputs."""
     text = original.decode("utf-8")
-    pins = list(PIN.finditer(text))
-    if len(pins) != 1:
-        raise ValueError("Expected one pinned Chrome archive")
-    pin = pins[0]
+    pin = repository.pin(text)
     before = pin["version"]
     if repository.version(str(selected["version"])) < repository.version(before):
         raise ValueError("Chrome repository would downgrade the source pin")
