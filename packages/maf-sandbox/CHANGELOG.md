@@ -2,6 +2,18 @@
 
 All notable changes to `maf-sandbox` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this project has not yet reached a stable API, so every release before `1.0.0` may include breaking changes.
 
+## [0.57.0](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-v0.56.0...maf-sandbox-v0.57.0) (2026-12-21)
+
+
+### Features
+
+* support MAF 1.29 across sandbox tools, compaction and Cachebench ([#3590](https://github.com/sokolaidev/maf-extensions/issues/3590)) ([174e2cb](https://github.com/sokolaidev/maf-extensions/commit/174e2cb18832f9668794974b9194446d2d6969d3))
+
+
+### Fixes
+
+* use POSIX pax tar headers in source distributions ([#3550](https://github.com/sokolaidev/maf-extensions/issues/3550)) ([38961a3](https://github.com/sokolaidev/maf-extensions/commit/38961a31e07445364fb95aad4172d22d480fc9a4))
+
 ## [0.56.0](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-v0.55.2...maf-sandbox-v0.56.0) (2026-12-15)
 
 
