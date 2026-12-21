@@ -1,8 +1,53 @@
-# MAF 1.26 and 1.27 adoption
+# MAF 1.26 through 1.29 adoption
 
-> Release assessment and adoption record. The current framework range and release order are recorded in [release compatibility](../../release-compatibility.md#maf-127-adoption).
+> Release assessment and adoption record. The current framework range and release order are recorded in [release compatibility](../../release-compatibility.md#maf-129-adoption).
 
 [#2871](https://github.com/sokolaidev/maf-extensions/pull/2871) delivered the [#2641](https://github.com/sokolaidev/maf-extensions/issues/2641) migration on 1.27 after the 1.25 baseline in [#2643](https://github.com/sokolaidev/maf-extensions/pull/2643). See the [published-wheel and live results](../../release-compatibility.md#published-wheel-qualification) for the routes exercised. The [1.26 measurements](../../release-compatibility.md#maf-126-adoption) cover the intermediate candidate.
+
+## MAF 1.29 adoption
+
+[#3587](https://github.com/sokolaidev/maf-extensions/issues/3587) moves directly from 1.27 to 1.29. The [1.28 release](https://github.com/microsoft/agent-framework/releases/tag/python-1.28.0) preserves completed results after a failed turn, but its built-in compaction provider can still put a tool summary in the preceding provider’s bucket. The [1.29 release](https://github.com/microsoft/agent-framework/releases/tag/python-1.29.0) fixes the bucket and checks the actual inputs of provider summaries when a host configures a message labeler.
+
+### Framework changes by pull request
+
+| Release | Upstream | Change | Suite decision |
+| --- | --- | --- | --- |
+| 1.28 | [#10777](https://github.com/microsoft/agent-framework/pull/10777) | Completed results on a failed turn | Use the same input IDs for per-service-call history and recovery. Verify one question, one matching call and result, and a single execution in both stream modes, including JSON reload. |
+| 1.28 | [#10764](https://github.com/microsoft/agent-framework/pull/10764) | Session history processing | Keep per-call history and the deferred write gate. Check repeated text, supplied IDs and caller-owned message objects. No performance claim. |
+| 1.28 | [#10260](https://github.com/microsoft/agent-framework/pull/10260) | Responses search replay, MCP citations, approvals and hosting | Preserve web and file search with protected reasoning after JSON reload. Incomplete reasoning-bound groups must fail stateless replay. Recheck labels and approval replay. |
+| 1.28 | [#10759](https://github.com/microsoft/agent-framework/pull/10759) | Foundry protocol packages and Toolbox | Cachebench uses FoundryChatClient. It needs no hosting protocol package. Raise the OpenAI floor in the Foundry extra too. |
+| 1.28 | [#10093](https://github.com/microsoft/agent-framework/pull/10093) | AgentResponse text | Pin the newline between nonempty messages. Treat multi-message answers as a change to exact text comparisons. |
+| 1.28 | [#9754](https://github.com/microsoft/agent-framework/pull/9754) | Examples and diagnostics | No removed client names in the provider factory. Exercise option rejection and retry classification. |
+| 1.28 | [#10729](https://github.com/microsoft/agent-framework/pull/10729) | Redis and tooling | No framework Redis adapter in the suite. |
+| 1.28 | [#10407](https://github.com/microsoft/agent-framework/pull/10407), [#10760](https://github.com/microsoft/agent-framework/pull/10760) | AG-UI defaults and Copilot approvals | Neither adapter is in the workspace. Test the shared framework approval paths independently. |
+| 1.28 | [#9731](https://github.com/microsoft/agent-framework/pull/9731), [#10177](https://github.com/microsoft/agent-framework/pull/10177) | Copilot Studio and A2A samples | No matching dependency or sample. |
+| 1.29 | [#10784](https://github.com/microsoft/agent-framework/pull/10784) | Source buckets and security labels | Bind summary inputs by object identity during the provider pass. Test a mixed-source user summary, copied records and rejection of unverifiable serialized links. |
+| 1.29 | [#10799](https://github.com/microsoft/agent-framework/pull/10799) | Streamed content parts | Use OpenAI 1.19.1 with Core 1.29. Keep stream and non-stream checks separate. Real citation timing requires live provider evidence. |
+| 1.29 | [#9818](https://github.com/microsoft/agent-framework/pull/9818), [#10829](https://github.com/microsoft/agent-framework/pull/10829) | Loop cleanup and cumulative usage | Retain full consumption before committing a stream. Cachebench reads finalized usage. Partial usage is not a complete total. |
+| 1.29 | [#10823](https://github.com/microsoft/agent-framework/pull/10823), [#10817](https://github.com/microsoft/agent-framework/pull/10817) | Loop budgets and signals | No automatic opt-in. Existing host and compaction budgets remain independent. |
+| 1.29 | [#10783](https://github.com/microsoft/agent-framework/pull/10783) | MCP server identity on spans | The observer does not require the new attributes. Check telemetry destinations before enabling provider instrumentation. |
+| 1.29 | [#10374](https://github.com/microsoft/agent-framework/pull/10374), [#10372](https://github.com/microsoft/agent-framework/pull/10372) | Tuple serialization and corrupt snapshot handling | Preserve JSON round trips. The suite’s host-owned storage keeps its own commit and cleanup policy. |
+| 1.29 | [#10828](https://github.com/microsoft/agent-framework/pull/10828), [#10383](https://github.com/microsoft/agent-framework/pull/10383) | Workflow time zones and numeric evaluation scores | No change to the suite session format or benchmark scoring. |
+| 1.29 | [#10367](https://github.com/microsoft/agent-framework/pull/10367), [#10821](https://github.com/microsoft/agent-framework/pull/10821) | Hosted MCP schemas and upstream Hyperlight mount paths | The suite has its own MCP server and Hyperlight backend. Neither uses these hosting packages. |
+| 1.29 | [#10800](https://github.com/microsoft/agent-framework/pull/10800), [#10675](https://github.com/microsoft/agent-framework/pull/10675), [#9658](https://github.com/microsoft/agent-framework/pull/9658) | Upstream shell logging and errors | The sandbox shell uses its own execution and reporting contract. |
+| 1.29 | [#10794](https://github.com/microsoft/agent-framework/pull/10794), [#10792](https://github.com/microsoft/agent-framework/pull/10792), [#10198](https://github.com/microsoft/agent-framework/pull/10198), [#10797](https://github.com/microsoft/agent-framework/pull/10797), [#9063](https://github.com/microsoft/agent-framework/pull/9063) | AG-UI, Claude Agent SDK and Redis | Outside the workspace cohort. The optional reasoning experiment uses the Anthropic adapter. |
+| 1.29 | [#10068](https://github.com/microsoft/agent-framework/pull/10068) | Retry sample | Keep provider-specific retry handling in Cachebench. |
+
+### Recovery and summary inputs
+
+The local failure probe asks for a lookup, completes it, fails the next model request and retries the question. On Core 1.27 the request lacks the completed result. On 1.28 and 1.29 a compaction strategy can give the chat copy a positional ID while the recovery copy has none. Their identities then differ, so the request and persisted history contain the question and tool call twice. This occurred even with a strategy returning false. The tool ran once in this probe.
+
+With per-service-call history, the suite’s providers give ID-less inputs a stable identity for the run before MAF prepares local history. Cachebench already identifies its inputs in its history provider. The regression checks cover plain text and caller IDs, both stream modes, memory and JSON restore, plus a legitimate repeated question. A host using only a raw MAF client strategy must supply IDs or install `CompactionMiddlewareProvider([])`. A durable host that discards a failed working session cannot recover an effect from that discarded state.
+
+User summaries, removal notes and newly generated tool records register their live sources during provider compaction. The labeler combines original labels across providers. A summarizer can read more groups than the output covers, so the whole input batch matters. Replacements reconstructed from links alone remain unverified. These checks cover model input after compaction and give no assurance about what a separate summarizer may receive.
+
+### Candidate packages
+
+On Windows CPython 3.13.12 the workspace resolved Core 1.29.0, OpenAI 1.19.1, Foundry 2.1.0, Mistral and Ollama 1.0.0b261112, and MCP 2.2.0. Only Core, OpenAI and Foundry changed versions in the lock. The optional [reasoning experiment](../../compaction/research/record-reasoning.md) uses Anthropic 1.0.0b261215 and Gemini 1.0.0b261112. All three experiment routes serialized a synthetic user message offline. This does not qualify live model behavior or provider signatures.
+
+All 23 local wheels passed individual clean-environment smoke checks and installed together with overrides for the two prepared core releases. The installed wheels passed 205 framework and compaction tests. These checks cover local artifacts only. The package releases and live provider runs remain separate.
+
+During development the eight-worker Windows suite on the 1.29 candidate recorded 33,879 passes, 1,044 skips and five failures. Four MXC workers missed a native checkpoint and the nested workflow check reported different pytest output. All five passed serially on both the candidate and the unchanged 1.27 baseline. The workflow check also failed with the same parallel settings on the baseline. The other four passed in that smaller parallel run. The complete gate did not pass in a single run. The remaining static stages passed separately, and the final recovery and label assertions ran in the focused suites.
 
 ## MAF 1.27 adoption
 

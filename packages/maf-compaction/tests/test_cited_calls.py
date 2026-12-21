@@ -23,6 +23,7 @@ from agent_framework._compaction import (
     set_excluded,
 )
 from test_record_budget import _sent_text, _size, _strategy, _Summarizer
+from test_record_replay_labels import _check_labels
 from test_summarizer_records import _stopped, _written
 
 from maf_compaction import ResourceTool
@@ -659,6 +660,17 @@ async def test_a_mark_made_on_a_shortened_result_holds_on_the_next_pass() -> Non
     assert again.requests == [], "the groups are not asked for again"
     assert dropped(stored) == dropped(sent)
     assert _sent_text(stored) == _sent_text(sent)
+
+    restored = _stopped(again, budget=budget, resource_tools=resources)
+    restored.restore_session_state(json.loads(json.dumps(first.session_state())))
+
+    async def replay(messages):
+        await restored(messages)
+        assert _written(messages)
+        assert dropped(messages) == dropped(sent)
+        return True
+
+    await _check_labels([Message.from_json(m.to_json()) for m in original], replay)
 
 
 def test_a_stale_mark_put_back_leaves_the_mark_a_standing_record_holds() -> None:

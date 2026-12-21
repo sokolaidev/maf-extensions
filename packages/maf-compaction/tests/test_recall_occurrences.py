@@ -9,10 +9,12 @@ from agent_framework import (
     CharacterEstimatorTokenizer,
     ChatResponse,
     ChatResponseUpdate,
+    CompactionProvider,
     Content,
     InMemoryHistoryProvider,
     Message,
     ResponseStream,
+    SessionContext,
 )
 from agent_framework._compaction import EXCLUDED_KEY, annotate_message_groups, group_messages
 from test_session import Model, build_stack, harness
@@ -207,6 +209,33 @@ def test_sequential_idless_results_leave_complete_occurrences_removable(reload):
     assert all(messages[i].additional_properties[EXCLUDED_KEY] for i in (0, 1, 3, 4))
     assert not messages[2].additional_properties.get(EXCLUDED_KEY, False)
     assert not any(m.additional_properties.get(EXCLUDED_KEY, False) for m in original)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reshape", [False, True])
+async def test_provider_record_replacements_bind_the_original_messages(reshape):
+    context = SessionContext(input_messages=[])
+    context.extend_messages("records", [call("first"), result("first")])
+    originals = list(context.context_messages["records"])
+    strategy = ToolResultAnchoredSummarizationCompactionStrategy(
+        max_input_tokens=1000, tokenizer=CharacterEstimatorTokenizer()
+    )
+
+    async def replace(messages):
+        groups = consolidatable_record_groups(messages)
+        if reshape:
+            strategy.reshape_records(messages, groups)
+        else:
+            strategy.consolidate_records(messages, groups, "CODE-123")
+        return True
+
+    provider = CompactionProvider(before_strategy=replace)
+    await provider.before_run(agent=None, session=None, context=context, state={})
+    (record,) = context.get_messages()
+    _, inputs = context._compaction_inputs[id(record)]
+    assert inputs
+    assert [source for source, _ in inputs] == ["records", "records"]
+    assert all(original is bound for original, (_, bound) in zip(originals, inputs, strict=True))
 
 
 def test_a_batch_containing_only_matched_recall_results_can_be_consolidated():

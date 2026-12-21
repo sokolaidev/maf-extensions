@@ -20,10 +20,10 @@ classifiers = [
     "Topic :: System :: Monitoring",
 ]
 dependencies = [
-    "maf-sandbox>=0.56.0,<0.57",
-    "maf-sandbox-bicep>=0.25.0,<0.30",
-    "maf-sandbox-docker>=0.28.1,<0.33",
-    "agent-framework-core>=1.27.0,<1.28",
+    "maf-sandbox>=0.57.0,<0.58",
+    "maf-sandbox-bicep>=0.25.0,<0.31",
+    "maf-sandbox-docker>=0.28.1,<0.34",
+    "agent-framework-core>=1.29.0,<1.30",
     "mcp==2.2.0",
     "uvicorn==0.54.0",
     "starlette==1.7.0",

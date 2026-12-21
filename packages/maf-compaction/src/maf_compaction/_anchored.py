@@ -85,6 +85,7 @@ from ._media import TokenCounts, annotate_token_counts, first_uncounted, structu
 from ._offload import off_loop
 from ._preserve import any_preserved, is_preserved, removable_spans, stands_in
 from ._request import RECALL_PROMPT_KEY
+from ._summary_links import bind_summary
 from ._tool_result import (
     ResultTextRewriter,
     can_shorten_result,
@@ -941,6 +942,7 @@ def _insert_notes(messages: list[Message], notes: list[tuple[dict[str, Any], str
                 }
             },
         )
+        bind_summary(marker, members)
         taken.add(marker_id)
         if _is_marker(marker):
             noted.add(group_id)

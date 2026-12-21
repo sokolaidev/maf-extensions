@@ -54,7 +54,7 @@ from ._composed import (
     _RecordMergeWork,  # pyright: ignore[reportPrivateUsage]
     log_view_release,
 )
-from ._maf_persistence import current_run_identity
+from ._maf_persistence import current_run_identity, identify_run_inputs
 from ._offload import off_loop
 from ._pass_seconds import format_seconds
 from ._persisted_view import (
@@ -86,7 +86,8 @@ from ._view_digest import layout_text_digest
 #: Sessions whose strategy may keep the list its last per-call pass left.
 DEFAULT_MAX_CARRIED_VIEWS: Final[int] = 16
 #: The newest snapshot schema a stack writes. A reader accepts this one and every one before it.
-SNAPSHOT_VERSION: Final[int] = 17
+SNAPSHOT_VERSION: Final[int] = 18
+SNAPSHOT_VERSION_WITH_DROPPED_RECORDS: Final[int] = 17
 SNAPSHOT_VERSION_WITH_HOST_EXCLUSIONS: Final[int] = 16
 SNAPSHOT_VERSION_WITH_REFETCHABLE_EDITS: Final[int] = 15
 SNAPSHOT_VERSION_WITH_REPEATS: Final[int] = 14
@@ -140,9 +141,11 @@ class CompactionStack:
         )
         decisions = strategy.get("decisions", {})
         records = decisions.get("records", {}) if composed else strategy
-        if decisions.get(DROPPED_RECORDS_KEY):
-            # A reader that does not know the key would send the dropped records again.
+        if any(record.get("source_digest") for record in strategy.get(WRITTEN_RECORDS_STATE, ())):
+            # Earlier readers silently discard the evidence required by the message labeler.
             version = SNAPSHOT_VERSION
+        elif decisions.get(DROPPED_RECORDS_KEY):
+            version = SNAPSHOT_VERSION_WITH_DROPPED_RECORDS
         elif "host_exclusions" in decisions or any(
             records.get(field) for field in ("value_sources", "source_coverage", "coverage_aliases")
         ):
@@ -862,6 +865,7 @@ class SessionCompactionProvider(CompactionProvider):
     async def before_run(
         self, *, agent: Any, session: Any, context: Any, state: dict[str, Any]
     ) -> None:
+        identify_run_inputs(agent, context)
         with self.registry.activate(session):
             await super().before_run(agent=agent, session=session, context=context, state=state)
 

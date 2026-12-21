@@ -12,7 +12,7 @@ Install the published package from PyPI:
 pip install maf-sandbox-document
 ```
 
-The package requires `maf-sandbox>=0.53.0,<0.54` and `agent-framework-core>=1.24.0,<1.25`. The host supplies a verified image from a completed, currently eligible `document` release for reading, or a `document-export` release for export.
+The package requires `maf-sandbox>=0.57.0,<0.58` and `agent-framework-core>=1.29.0,<1.30`. The host supplies a verified image from a completed, currently eligible `document` release for reading, or a `document-export` release for export.
 
 ## Markdown to PDF export
 

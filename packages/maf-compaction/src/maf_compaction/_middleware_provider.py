@@ -12,7 +12,7 @@ from agent_framework import (
     SessionContext,
 )
 
-from ._maf_persistence import deferred_history_for
+from ._maf_persistence import deferred_history_for, identify_run_inputs
 from ._request import attribute_compaction_context, inherit_strategy_settings
 
 
@@ -63,6 +63,7 @@ class CompactionMiddlewareProvider(ContextProvider):
         context: SessionContext,
         state: dict[str, Any],
     ) -> None:
+        identify_run_inputs(agent, context)
         middleware = [*self.middleware, _CompactionContextMiddleware()]
         history = deferred_history_for(context)
         if history is not None:

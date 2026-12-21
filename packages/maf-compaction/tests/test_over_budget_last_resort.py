@@ -51,7 +51,7 @@ from maf_compaction._composed import (
 )
 from maf_compaction._preserve import STANDS_IN_KEY
 from maf_compaction._record_replay import LINEAGE_KEY
-from maf_compaction._session import SNAPSHOT_VERSION
+from maf_compaction._session import SNAPSHOT_VERSION_WITH_DROPPED_RECORDS
 from maf_compaction._toolsummary import (
     RECORD_DROP_EXCLUDE_REASON,
     REFETCHABLE_HOLD,
@@ -418,7 +418,7 @@ async def test_dropped_records_stay_dropped_over_stored_originals_and_a_restore(
     assert strategy.records_dropped == count, "decided once, then only put back"
 
     snapshot = first.to_dict()
-    assert snapshot["version"] == SNAPSHOT_VERSION
+    assert snapshot["version"] == SNAPSHOT_VERSION_WITH_DROPPED_RECORDS
     assert len(snapshot["strategy"]["decisions"][DROPPED_RECORDS_KEY]) == count
     restored = _stack(budget, policy)
     restored.restore(copy.deepcopy(snapshot))

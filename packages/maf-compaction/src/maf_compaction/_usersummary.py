@@ -81,6 +81,7 @@ from ._summary_input import (
     versioned_prompt,
 )
 from ._summary_limiter import SummaryRateLimited, SummaryRequestLimiter
+from ._summary_links import bind_summary
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Generator
@@ -2706,6 +2707,7 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
                 [media_identity(messages[int(span["start_index"])]) for span in turns[end:]],
             )
         summary_message = self._summary_message(replaced, band, summary, summary_id=summary_id)
+        bind_summary(summary_message, replaced)
         for message in replaced:
             _mark_summarized_by(message, summary_id)
             set_excluded(message, excluded=True, reason=reason)

@@ -1,11 +1,13 @@
-"""Bridge MAF 1.27 run gates and local per-service-call history.
+"""Bridge MAF 1.29 run gates and local per-service-call history.
 
 Only the owning run can defer writes. MAF prepares local history after providers run,
 so the middleware must check the snapshot when each chat call starts.
 """
 
 from collections.abc import Awaitable, Callable, Mapping
+from copy import copy
 from typing import Any, Final, cast
+from uuid import uuid4
 
 from agent_framework import (
     ChatContext,
@@ -27,6 +29,20 @@ from agent_framework._sessions import (
 
 ATTRIBUTION_KEY: Final = "_attribution"
 _CONTEXT_SOURCE: Final = "maf_compaction_context"
+
+
+def identify_run_inputs(agent: Any, context: SessionContext) -> None:
+    """Give the history snapshot and tool recovery record the same input identities."""
+    if not getattr(agent, "require_per_service_call_history_persistence", False):
+        return
+    # Grouping assigns positional IDs only to the chat copy. Keep the caller's messages intact.
+    if any(not message.message_id for message in context.input_messages):
+        inputs = list(context.input_messages)
+        for index, message in enumerate(inputs):
+            if not message.message_id:
+                inputs[index] = copy(message)
+                inputs[index].message_id = uuid4().hex
+        context.input_messages = inputs
 
 
 def current_run_identity() -> object | None:

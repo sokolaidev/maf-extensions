@@ -19,8 +19,8 @@ classifiers = [
     "Topic :: Multimedia :: Graphics",
 ]
 dependencies = [
-    "maf-sandbox>=0.56.0,<0.57",
-    "agent-framework-core>=1.27.0,<1.28",
+    "maf-sandbox>=0.57.0,<0.58",
+    "agent-framework-core>=1.29.0,<1.30",
     "pydantic>=2.12,<3",
 ]
 
