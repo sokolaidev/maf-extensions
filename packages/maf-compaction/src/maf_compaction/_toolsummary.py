@@ -35,6 +35,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import copy
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from itertools import islice
@@ -1978,6 +1979,14 @@ class _RecordCoverage:
         return {row for row in rows if row in kept or latest.get(row, -1) > end}
 
 
+def _is_record_drop(message: Message) -> bool:
+    properties = message.additional_properties
+    return bool(
+        properties.get(EXCLUDED_KEY, False)
+        and properties.get(EXCLUDE_REASON_KEY) == RECORD_DROP_EXCLUDE_REASON
+    )
+
+
 def _dropped_record_text(message: Message) -> str:
     """Return the text of a record an over-budget drop took out of the prompt.
 
@@ -1986,11 +1995,7 @@ def _dropped_record_text(message: Message) -> str:
     stored originals, where the covered groups would otherwise come back larger than the
     record that was dropped to make room.
     """
-    properties = message.additional_properties
-    if (
-        not properties.get(EXCLUDED_KEY, False)
-        or properties.get(EXCLUDE_REASON_KEY) != RECORD_DROP_EXCLUDE_REASON
-    ):
+    if not _is_record_drop(message):
         return ""
     if _is_written_record(message):
         return message.text
@@ -2131,6 +2136,47 @@ def drop_records(
             and int(group["end_index"]) <= last
         ],
     )
+
+
+def dropped_record_groups(messages: list[Message]) -> list[tuple[str, dict[str, Any]]]:
+    """Return the identity and span of each record an over-budget drop took out, oldest first.
+
+    Named as :func:`droppable_records` named it while it was sent. One that shares its name with
+    another record, standing or dropped, is left out: its decision cannot be told from the other's.
+
+    Args:
+        messages: The conversation, already grouped.
+    """
+    out = [_is_record_drop(message) for message in messages]
+    if not any(out):
+        return []
+    standing = list(messages)
+    for index, dropped in enumerate(out):
+        if dropped:
+            standing[index] = message = copy(messages[index])
+            message.additional_properties = dict(message.additional_properties)
+            set_excluded(message, excluded=False)
+    recalls = _recall_results(standing)
+    named = [
+        (_drop_identity(standing[group["start_index"] : group["end_index"] + 1], recalls), group)
+        for group in _active_record_groups(standing, group_messages(standing), recalls)
+    ]
+    counts = Counter(identity for identity, _ in named)
+    return [
+        (identity, group)
+        for identity, group in named
+        if identity
+        and counts[identity] == 1
+        and all(out[group["start_index"] : group["end_index"] + 1])
+    ]
+
+
+def restore_record_group(messages: list[Message], group: dict[str, Any]) -> None:
+    """Send the dropped record ``group`` spans again, held as the record phase holds a record."""
+    for message in messages[group["start_index"] : group["end_index"] + 1]:
+        set_excluded(message, excluded=False)
+        message.additional_properties.pop(EXCLUDE_REASON_KEY, None)
+        set_preserved(message, preserved=True, reason=PRESERVE_REASON)
 
 
 def _drop_record(members: list[Message]) -> list[Message]:
