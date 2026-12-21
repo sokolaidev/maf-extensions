@@ -2143,12 +2143,17 @@ def dropped_record_groups(messages: list[Message]) -> list[tuple[str, dict[str, 
 
     Named as :func:`droppable_records` named it while it was sent. One that shares its name with
     another record, standing or dropped, is left out: its decision cannot be told from the other's.
-    So is one the host has excluded since: it is the host's to send.
+    So is one the host has excluded or preserved since: it is the host's to send.
 
     Args:
         messages: The conversation, already grouped.
     """
-    out = [_is_record_drop(message) and not is_host_excluded(message) for message in messages]
+    out = [
+        _is_record_drop(message)
+        and not is_host_excluded(message)
+        and not _record_has_external_hold(message)
+        for message in messages
+    ]
     if not any(out):
         return []
     standing = list(messages)

@@ -44,6 +44,7 @@ from maf_compaction._composed import (
     RECORDS_RESTORED_EVENT,
     RESTORED_RECORDS_KEY,
 )
+from maf_compaction._preserve import PRESERVE_REASON_KEY, is_preserved, set_preserved
 from maf_compaction._session import SNAPSHOT_VERSION
 from maf_compaction._toolsummary import (
     ToolResultAnchoredSummarizationCompactionStrategy,
@@ -59,6 +60,8 @@ pytestmark = pytest.mark.anyio
 _RECORDS = 8
 _EVERY_VALUE = {value for index in range(_RECORDS) for value in _values(index)}
 _TRIGGER = 0.9
+#: A call narrow enough that a merge is needed, and too narrow for dropped records beside it.
+_MERGE_WIDTH = 0.8
 
 
 def _strategy(
@@ -449,3 +452,37 @@ async def test_a_failed_summary_is_not_an_edit_a_record_returns_on() -> None:
     assert strategy.user_turns.session_state()["summary_failures"] > failures, "the premise"
     assert strategy.records_restored == restored
     assert _sent(messages)[: len(before)] == before
+
+
+async def test_a_record_the_host_preserved_while_it_was_out_does_not_return() -> None:
+    _, strategy, messages, _ = await _overrun("shed")
+    held = _dropped(messages)
+    for message in held:
+        set_preserved(message, preserved=True, reason="host")
+    messages.append(_answer())
+
+    assert await strategy.compact_before(messages, options={})
+
+    assert _result_of(messages, "s0").result == NOTICE, "the premise: the notice made room"
+    assert strategy.records_restored == 0
+    assert all(
+        is_preserved(m) and m.additional_properties.get(PRESERVE_REASON_KEY) == "host" for m in held
+    )
+
+
+async def test_a_merged_record_the_anchor_reads_late_is_not_an_edit_a_record_returns_on() -> None:
+    _, strategy, messages, budget = await _overrun("shed")
+    setattr(strategy.user_turns, "client", _Summarizer(merge=_complete))
+    messages.append(_answer())
+    narrow = {"instructions": "a" * 4 * int(budget * _MERGE_WIDTH)}
+    assert await _fits(strategy, messages, **narrow)
+    assert strategy.records_merged > 0, "the premise: survivors were merged"
+    assert strategy.records_restored == 0, "the premise: the merge left no room for them"
+    anchor = strategy._anchor  # pyright: ignore[reportPrivateUsage]
+    before = _sent(messages)
+
+    await strategy.compact_before(messages, options={})
+
+    assert strategy._anchor != anchor, "the premise: the anchor read the merge a pass late"  # pyright: ignore[reportPrivateUsage]
+    assert strategy.records_restored == 0
+    assert _sent(messages) == before

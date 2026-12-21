@@ -226,6 +226,7 @@ from ._superseded import (
 from ._superseded_records import SUPERSEDED_RECORDS_LOG, superseded_record_reads
 from ._tool_rounds import ROUND_SHAPES, SettledDecline, SettledTools, round_properties
 from ._toolsummary import (
+    _TEXT_IDENTITY,  # pyright: ignore[reportPrivateUsage]
     CONSOLIDATE_EXCLUDE_REASON,
     PRESERVE_REASON_UNCOVERED,
     PRESERVE_REASON_UNRECORDED,
@@ -2884,6 +2885,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # The newest record's identity as the last pass saw it -- see ``_newest_record_identity``;
         # a change is a record arriving.
         self._anchor = ""
+        # Model-made records seen arriving: a merged or rewritten one the anchor reads a pass late
+        # is the chain's own edit, already counted.
+        self._model_records_arrived = 0
         # No new wait may begin at or before this response count: set when a record arrives.
         self._quiet_through = -1
         # The anchor a wait ran out behind, or None. No new wait begins behind it.
@@ -5847,8 +5851,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     def _edit_marks(self) -> tuple[Any, ...]:
         """How many prompt edits each journal holds: a pass that replays them adds none.
 
-        The newest record is one too: the pass it arrives on drops the groups it covers, and a
-        restored session holds it already. Only accepted summaries and folds count, not attempts.
+        A new model record is one too: the pass it arrives on drops the groups it covers, and a
+        restored session holds it already. A merged or rewritten one is not, though the anchor
+        reads it a pass late. Only accepted summaries and folds count, not attempts.
         """
         user = self.user_turns
         return (
@@ -5862,7 +5867,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._user_summaries_merged,
             user._compactions,  # pyright: ignore[reportPrivateUsage]
             user._folds,  # pyright: ignore[reportPrivateUsage]
-            self._anchor,
+            self._model_records_arrived,
         )
 
     def _restore_dropped(
@@ -5980,6 +5985,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             ):
                 self._anchor = anchor
                 self._quiet_through = clock + 1
+                if not anchor.startswith(_TEXT_IDENTITY):
+                    self._model_records_arrived += 1
             else:
                 # Losing an anchor or exposing an older one does not complete a pending recall.
                 anchor = self._anchor
