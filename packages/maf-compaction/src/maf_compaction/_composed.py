@@ -4536,10 +4536,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
 
     def _log_superseded_record_reads(self, messages: list[Message]) -> None:
         """Log, at INFO, how much of the standing records covers superseded reads (#3429)."""
-        if self._superseded is None:
+        if self._superseded is None or not logger.isEnabledFor(logging.INFO):
             return
         try:
-            found = superseded_record_reads(messages, self._superseded, self.tokenizer)
+            found = superseded_record_reads(
+                messages, self._superseded, self.tokenizer, self._record_order
+            )
         except Exception as error:
             # A host's resource hook runs in here, and a measurement never fails a run's end.
             logger.warning(

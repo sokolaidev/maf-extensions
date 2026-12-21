@@ -14,9 +14,10 @@ from test_superseded import TOKENIZER, _on, _read, _slice, _strategy, _write
 from maf_compaction._record_replay import RECORD_ANCHOR_EXCLUDE_REASON
 from maf_compaction._superseded_records import SupersededRecordReads, superseded_record_reads
 from maf_compaction._toolsummary import (
-    CONSOLIDATE_EXCLUDE_REASON,
     RECORD_DROP_EXCLUDE_REASON,
+    active_record_groups,
     build_record_message,
+    drop_record_groups,
 )
 
 _OLD = "alpha-111 alpha-222"
@@ -31,10 +32,10 @@ def _covered(*groups: list[Message]) -> list[Message]:
     return messages
 
 
-def _measure(messages: list[Message]) -> SupersededRecordReads | None:
+def _measure(messages: list[Message], edits: Any = ()) -> SupersededRecordReads | None:
     annotate_message_groups(messages)
     before = deepcopy([message.to_dict() for message in messages])
-    found = superseded_record_reads(messages, _strategy(), TOKENIZER)
+    found = superseded_record_reads(messages, _strategy(), TOKENIZER, edits)
     assert [message.to_dict() for message in messages] == before
     return found
 
@@ -138,24 +139,59 @@ async def test_a_failed_measurement_does_not_fail_the_stored_pass(
         raise ValueError("secret")
 
     monkeypatch.setattr("maf_compaction._composed.superseded_record_reads", fail)
-    await _on().compact_stored(_recorded())
+    with caplog.at_level(logging.WARNING, logger="maf_compaction"):
+        await _on().compact_stored(_recorded())
+    assert "could not measure" not in caplog.text, "nothing is measured with INFO off"
+    with caplog.at_level(logging.INFO, logger="maf_compaction"):
+        await _on().compact_stored(_recorded())
     assert "could not measure superseded record reads (ValueError)" in caplog.text
     assert "secret" not in caplog.text
 
 
-def test_a_merged_record_is_counted_for_every_read_its_sources_covered() -> None:
-    sources = [build_record_message(_OLD), build_record_message(_KEPT)]
-    for source in sources:
-        set_excluded(source, excluded=True, reason=CONSOLIDATE_EXCLUDE_REASON)
-    found = _measure(
-        [
-            *_covered(_read("r1", body=_OLD)),
-            sources[0],
-            *_covered(_read("r2", "b.txt", body=_KEPT)),
-            sources[1],
-            build_record_message(f"{_OLD} {_KEPT}"),
-            *_write("w1"),
-        ]
-    )
+def _merged_past_a_held_record(text: Any) -> tuple[list[Message], Any]:
+    """Records of a.txt and c.txt merged into ``text`` across the record of b.txt."""
+    messages: list[Message] = []
+    for name, body in (("a", _OLD), ("b", _KEPT), ("c", "gamma-555")):
+        record = build_record_message(body)
+        record.message_id = f"rec-{name}"
+        messages += [*_covered(_read(f"r-{name}", f"{name}.txt", body=body)), record]
+    messages += _write("w1")
+    annotate_message_groups(messages)
+    strategy = _on()
+    first, _, last = active_record_groups(messages)
+    edit = strategy._record_edit(messages, [first, last], text)
+    strategy.tool_results.consolidate_records(messages, [first, last], text)
+    return messages, edit
+
+
+def test_a_merge_past_a_held_record_takes_its_sources_reads_with_it() -> None:
+    merged = f"{_OLD} gamma-555"
+    messages, edit = _merged_past_a_held_record(merged)
+    found = _measure(messages, [edit])
     assert found is not None
-    assert (found.records, found.standing, found.reads, found.covered) == (1, 1, 1, 2)
+    assert (found.records, found.standing, found.reads, found.covered) == (1, 2, 1, 3)
+    assert found.record_tokens == TOKENIZER.count_tokens(merged)
+    assert found.estimated_tokens > 0
+
+    drop_record_groups(messages, active_record_groups(messages)[-1:])
+    assert _measure(messages, [edit]) == SupersededRecordReads(0, 1, 0, 1, 0, 0)
+
+
+def test_each_part_of_a_split_merge_carries_the_read_and_it_counts_once() -> None:
+    messages, edit = _merged_past_a_held_record([_OLD, "gamma-555"])
+    found = _measure(messages, [edit])
+    assert found is not None
+    assert (found.records, found.standing, found.reads, found.covered) == (2, 3, 1, 3)
+
+
+def test_a_merge_of_a_merged_record_is_followed_to_the_last_one() -> None:
+    messages, first = _merged_past_a_held_record(f"{_OLD} gamma-555")
+    strategy, text = _on(), f"{_OLD} {_KEPT} gamma-555"
+    annotate_message_groups(messages)
+    groups = active_record_groups(messages)
+    second = strategy._record_edit(messages, groups, text)
+    strategy.tool_results.consolidate_records(messages, groups, text)
+    found = _measure(messages, [first, second])
+    assert found is not None
+    assert (found.records, found.standing, found.reads, found.covered) == (1, 1, 1, 3)
+    assert found.record_tokens == TOKENIZER.count_tokens(text)

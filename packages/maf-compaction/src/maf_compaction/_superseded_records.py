@@ -4,18 +4,25 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import defaultdict
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
 from agent_framework._compaction import EXCLUDE_REASON_KEY
 
-from ._record_replay import RECORD_ANCHOR_EXCLUDE_REASON
+from ._record_replay import (
+    LINEAGE_KEY,
+    RECORD_ANCHOR_EXCLUDE_REASON,
+    RecordEdit,
+    _message_key,  # pyright: ignore[reportPrivateUsage]
+)
 from ._superseded import (
     SupersededResourceCompactionStrategy,
     _arguments,  # pyright: ignore[reportPrivateUsage]
     _result_text,  # pyright: ignore[reportPrivateUsage]
 )
 from ._toolsummary import (
+    CONSOLIDATE_EXCLUDE_REASON,
     RECORD_DROP_EXCLUDE_REASON,
     RECORD_VALUE_SEPARATORS,
     active_record_groups,
@@ -31,6 +38,11 @@ SUPERSEDED_RECORDS_LOG: Final[str] = (
 )
 
 _SEPARATORS_TO_SPACES: Final = str.maketrans(dict.fromkeys(RECORD_VALUE_SEPARATORS, " "))
+
+
+#: How a merge's source key starts when its second field is the lineage of what it wrote.
+_LINEAGE_SOURCES: Final[str] = "v2:"
+_NONE: Final[frozenset[int]] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,47 +86,89 @@ def _content_text(content: Content) -> str:
     return content.text or ""
 
 
+def _record_owners(
+    messages: list[Message], edits: Iterable[RecordEdit], standing: Collection[int]
+) -> dict[int, frozenset[int]]:
+    """Return, for each record the list holds, the standing records that now carry its text.
+
+    A merge can pass over a held record, so its output is found by the lineage the accepted edit
+    gave it and not by position. A replaced record no edit names was reshaped, and its new form
+    follows it directly. Every part of a merge that came out as several carries its sources. A
+    dropped record has no owner.
+    """
+    merged = {
+        member: edit.sources.split(":")[1]
+        for edit in edits
+        if edit.text is not None and edit.sources.startswith(_LINEAGE_SOURCES)
+        for member in edit.members
+    }
+    outputs: defaultdict[str, list[int]] = defaultdict(list)
+    replaced: list[int] = []
+    held = set(standing)
+    for index, message in enumerate(messages):
+        reason = message.additional_properties.get(EXCLUDE_REASON_KEY)
+        if reason == CONSOLIDATE_EXCLUDE_REASON:
+            replaced.append(index)
+        elif reason != RECORD_DROP_EXCLUDE_REASON and index not in standing:
+            continue
+        held.add(index)
+        lineage = message.additional_properties.get(LINEAGE_KEY)
+        if isinstance(lineage, str):
+            # The parts of one merge are numbered behind its lineage.
+            outputs[lineage].append(index)
+            if (whole := lineage.rpartition(".")[0]) and whole != lineage:
+                outputs[whole].append(index)
+    order = sorted(held)
+    owners = {index: frozenset({index}) if index in standing else _NONE for index in held}
+    # A replacement always stands behind its sources, so it is settled before they are.
+    for index in reversed(replaced):
+        lineage = merged.get(_message_key(messages[index], as_included=True))
+        after = (
+            order[bisect_right(order, index) :][:1]
+            if lineage is None
+            else [output for output in outputs[lineage] if output > index]
+        )
+        owners[index] = _NONE.union(*(owners[output] for output in after))
+    return owners
+
+
 def superseded_record_reads(
     messages: list[Message],
     stage: SupersededResourceCompactionStrategy,
     tokenizer: TokenizerProtocol,
+    edits: Iterable[RecordEdit] = (),
 ) -> SupersededRecordReads | None:
     """Judge the reads behind each standing record by the stage's own rules, editing nothing.
 
-    A covered group stays in the list, excluded, in front of its record. Each is counted for
-    the first record after it, and for none when that record was dropped. None when no
-    standing record covers a read.
+    A covered group stays in the list, excluded, in front of the record written for it. Its
+    reads count for the standing records that carry that record's text now, by the accepted
+    ``edits``, and for none once it was dropped. None when no standing record covers a read.
     """
     records = {int(group["start_index"]): group for group in active_record_groups(messages)}
     if not records:
         return None
-    ends = sorted(
-        {
-            *records,
-            *(
-                index
-                for index, message in enumerate(messages)
-                if message.additional_properties.get(EXCLUDE_REASON_KEY)
-                == RECORD_DROP_EXCLUDE_REASON
-            ),
-        }
-    )
-    behind: dict[int, int] = {}
+    owners = _record_owners(messages, edits, records.keys())
+    order = sorted(owners)
+    behind: dict[int, frozenset[int]] = {}
     members: defaultdict[int, list[Message]] = defaultdict(list)
     for index, message in enumerate(messages):
         if not _is_covered(message):
             continue
-        after = bisect_right(ends, index)
-        if after < len(ends) and ends[after] in records:
-            behind[id(message)] = ends[after]
-            members[ends[after]].append(message)
+        after = bisect_right(order, index)
+        if after < len(order) and (owned := owners[order[after]]):
+            behind[id(message)] = owned
+            for record in owned:
+                members[record].append(message)
     reads, superseded = stage.superseded_reads(messages)
     covered = sum(id(message) in behind for message, _ in reads)
     if not covered:
         return None
     stale: defaultdict[int, list[Content]] = defaultdict(list)
+    stale_reads = 0
     for message, content in superseded:
-        if (record := behind.get(id(message))) is not None:
+        owned = behind.get(id(message), _NONE)
+        stale_reads += bool(owned)
+        for record in owned:
             stale[record].append(content)
     record_tokens = estimated = 0
     bodies = record_bodies(messages, [records[record] for record in stale])
@@ -136,7 +190,7 @@ def superseded_record_reads(
     return SupersededRecordReads(
         records=len(stale),
         standing=len(records),
-        reads=sum(len(contents) for contents in stale.values()),
+        reads=stale_reads,
         covered=covered,
         record_tokens=record_tokens,
         estimated_tokens=estimated,
