@@ -1,0 +1,161 @@
+"""Measuring what standing records say about resources a later call changed (#3429)."""
+
+from __future__ import annotations
+
+import logging
+from copy import deepcopy
+from typing import Any
+
+import pytest
+from agent_framework import Message
+from agent_framework._compaction import annotate_message_groups, set_excluded
+from test_superseded import TOKENIZER, _on, _read, _slice, _strategy, _write
+
+from maf_compaction._record_replay import RECORD_ANCHOR_EXCLUDE_REASON
+from maf_compaction._superseded_records import SupersededRecordReads, superseded_record_reads
+from maf_compaction._toolsummary import (
+    CONSOLIDATE_EXCLUDE_REASON,
+    RECORD_DROP_EXCLUDE_REASON,
+    build_record_message,
+)
+
+_OLD = "alpha-111 alpha-222"
+_KEPT = "beta-333 beta-444"
+_LINE = "Compaction superseded record reads:"
+
+
+def _covered(*groups: list[Message]) -> list[Message]:
+    messages = [message for group in groups for message in group]
+    for message in messages:
+        set_excluded(message, excluded=True, reason=RECORD_ANCHOR_EXCLUDE_REASON)
+    return messages
+
+
+def _measure(messages: list[Message]) -> SupersededRecordReads | None:
+    annotate_message_groups(messages)
+    before = deepcopy([message.to_dict() for message in messages])
+    found = superseded_record_reads(messages, _strategy(), TOKENIZER)
+    assert [message.to_dict() for message in messages] == before
+    return found
+
+
+def test_a_later_write_supersedes_the_read_a_record_covers() -> None:
+    text = f"a.txt: {_OLD}; b.txt: {_KEPT}"
+    found = _measure(
+        [
+            *_covered(_read("r1", body=_OLD), _read("r2", "b.txt", body=_KEPT)),
+            build_record_message(text),
+            *_write("w1"),
+        ]
+    )
+    assert found is not None
+    assert (found.records, found.standing, found.reads, found.covered) == (1, 1, 1, 2)
+    assert found.record_tokens == TOKENIZER.count_tokens(text)
+    assert 0 < found.estimated_tokens < found.record_tokens
+
+
+def test_words_another_covered_call_also_holds_are_not_estimated_as_freed() -> None:
+    found = _measure(
+        [
+            *_covered(_read("r1", body=_OLD), _read("r2", "b.txt", body=_OLD)),
+            build_record_message(_OLD),
+            *_write("w1"),
+        ]
+    )
+    assert found is not None
+    assert (found.reads, found.estimated_tokens) == (1, 0)
+
+
+@pytest.mark.parametrize(
+    "later",
+    [[], _slice("s1"), _write("w1", ok=False), _write("w1", "b.txt")],
+    ids=["newest", "slice", "failed-write", "other-file"],
+)
+def test_a_current_read_is_not_counted(later: list[Message]) -> None:
+    found = _measure(
+        [*_covered(_read("r1", body=_OLD)), build_record_message(_OLD), *deepcopy(later)]
+    )
+    assert found == SupersededRecordReads(0, 1, 0, 1, 0, 0)
+
+
+def test_a_write_itself_behind_a_later_record_still_supersedes() -> None:
+    found = _measure(
+        [
+            *_covered(_read("r1", body=_OLD)),
+            build_record_message(_OLD),
+            *_covered(_write("w1"), _read("r2", "b.txt", body=_KEPT)),
+            build_record_message(_KEPT),
+        ]
+    )
+    assert found is not None
+    assert (found.records, found.standing, found.reads, found.covered) == (1, 2, 1, 2)
+    assert found.record_tokens == TOKENIZER.count_tokens(_OLD)
+
+
+def test_a_read_behind_a_dropped_record_is_not_charged_to_the_next_one() -> None:
+    dropped = build_record_message(_OLD)
+    set_excluded(dropped, excluded=True, reason=RECORD_DROP_EXCLUDE_REASON)
+    found = _measure(
+        [
+            *_covered(_read("r1", body=_OLD)),
+            dropped,
+            *_covered(_read("r2", "b.txt", body=_KEPT)),
+            build_record_message(_KEPT),
+            *_write("w1"),
+        ]
+    )
+    assert found == SupersededRecordReads(0, 1, 0, 1, 0, 0)
+
+
+def test_nothing_is_measured_without_a_record_over_a_read() -> None:
+    assert _measure([*_read("r1"), *_write("w1")]) is None
+    assert _measure([build_record_message(_OLD), *_read("r1"), *_write("w1")]) is None
+
+
+def _recorded() -> list[Message]:
+    return [
+        Message(role="user", contents=["Edit a.txt."], message_id="u0"),
+        *_covered(_read("r1", body=_OLD)),
+        build_record_message(_OLD),
+        *_write("w1"),
+    ]
+
+
+@pytest.mark.anyio
+async def test_a_stored_pass_logs_the_measurement_once(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.INFO, logger="maf_compaction"):
+        await _on().compact_stored(_recorded())
+    lines = [line for line in caplog.messages if line.startswith(_LINE)]
+    assert len(lines) == 1
+    assert "records=1 of 1, reads=1 of 1" in lines[0]
+
+
+@pytest.mark.anyio
+async def test_a_failed_measurement_does_not_fail_the_stored_pass(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*_: Any) -> None:
+        raise ValueError("secret")
+
+    monkeypatch.setattr("maf_compaction._composed.superseded_record_reads", fail)
+    await _on().compact_stored(_recorded())
+    assert "could not measure superseded record reads (ValueError)" in caplog.text
+    assert "secret" not in caplog.text
+
+
+def test_a_merged_record_is_counted_for_every_read_its_sources_covered() -> None:
+    sources = [build_record_message(_OLD), build_record_message(_KEPT)]
+    for source in sources:
+        set_excluded(source, excluded=True, reason=CONSOLIDATE_EXCLUDE_REASON)
+    found = _measure(
+        [
+            *_covered(_read("r1", body=_OLD)),
+            sources[0],
+            *_covered(_read("r2", "b.txt", body=_KEPT)),
+            sources[1],
+            build_record_message(f"{_OLD} {_KEPT}"),
+            *_write("w1"),
+        ]
+    )
+    assert found is not None
+    assert (found.records, found.standing, found.reads, found.covered) == (1, 1, 1, 2)

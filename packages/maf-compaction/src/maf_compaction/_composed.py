@@ -224,6 +224,7 @@ from ._superseded import (
     ResourceTool,
     SupersededResourceCompactionStrategy,
 )
+from ._superseded_records import SUPERSEDED_RECORDS_LOG, superseded_record_reads
 from ._tool_rounds import ROUND_SHAPES, SettledDecline, SettledTools, round_properties
 from ._toolsummary import (
     CONSOLIDATE_EXCLUDE_REASON,
@@ -4529,7 +4530,32 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._stored_chain_handed = False
             if self._background is not None:
                 await self._background.start_stored(until=run_start)
+        with self._stage(PassStage.SUPERSEDED):
+            await off_loop(self._log_superseded_record_reads, messages)
         return changed
+
+    def _log_superseded_record_reads(self, messages: list[Message]) -> None:
+        """Log, at INFO, how much of the standing records covers superseded reads (#3429)."""
+        if self._superseded is None:
+            return
+        try:
+            found = superseded_record_reads(messages, self._superseded, self.tokenizer)
+        except Exception as error:
+            # A host's resource hook runs in here, and a measurement never fails a run's end.
+            logger.warning(
+                "Compaction could not measure superseded record reads (%s).", type(error).__name__
+            )
+            return
+        if found is not None:
+            logger.info(
+                SUPERSEDED_RECORDS_LOG,
+                found.records,
+                found.standing,
+                found.reads,
+                found.covered,
+                found.record_tokens,
+                found.estimated_tokens,
+            )
 
     def view_decisions_digest(self) -> str:
         """A digest of the decisions a persisted view written now is bound to, settings aside."""
