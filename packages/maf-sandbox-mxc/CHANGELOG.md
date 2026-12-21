@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.6.0](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-mxc-v0.5.0...maf-sandbox-mxc-v0.6.0) (2026-12-21)
+
+
+### Features
+
+* support MAF 1.29 across sandbox tools, compaction and Cachebench ([#3590](https://github.com/sokolaidev/maf-extensions/issues/3590)) ([174e2cb](https://github.com/sokolaidev/maf-extensions/commit/174e2cb18832f9668794974b9194446d2d6969d3))
+
+
+### Fixes
+
+* **mxc:** restore native setup bundles while preserving existing SQLite journals ([#3589](https://github.com/sokolaidev/maf-extensions/issues/3589)) ([dad2cd0](https://github.com/sokolaidev/maf-extensions/commit/dad2cd05ac9ef69bbe5a6b4eabef3213c1e90a4c))
+* use POSIX pax tar headers in source distributions ([#3550](https://github.com/sokolaidev/maf-extensions/issues/3550)) ([38961a3](https://github.com/sokolaidev/maf-extensions/commit/38961a31e07445364fb95aad4172d22d480fc9a4))
+
 ## [0.5.0](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-mxc-v0.4.0...maf-sandbox-mxc-v0.5.0) (2026-12-16)
 
 
