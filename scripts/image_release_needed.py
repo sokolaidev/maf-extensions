@@ -9,7 +9,9 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +26,16 @@ from container_release import (
     version,
 )
 from container_release_assets import Evidence, image_tag
-from container_release_history import GitHub, History, decode, encode, sha256
+from container_release_history import (
+    MAX_RETRY_WAIT,
+    GitHub,
+    History,
+    decode,
+    encode,
+    positive_id,
+    retry_wait,
+    sha256,
+)
 from image_profile_inputs import locked_requirements, reported_inputs
 from image_scan_policy import BICEP_ROUTES, evidence_route
 from image_security_evidence import verify_inventory
@@ -763,6 +774,49 @@ def body(profile: str, state: dict[str, Any]) -> str:
     return text
 
 
+def patch_issue(client: GitHub, issue: dict, payload: dict[str, str]) -> None:
+    """Retry an uncertain update only while the shared issue still matches its source."""
+    number = positive_id(issue["number"])
+    endpoint = f"repos/{REPOSITORY}/issues/{number}"
+    data = encode(payload)
+    # A notification can advance updated_at without changing the shared report.
+    fields = ("title", "body", "state", "state_reason")
+    before = {key: issue[key] for key in fields if key in issue}
+    budget = MAX_RETRY_WAIT
+    for attempt in range(3):
+        try:
+            client.request(endpoint, method="PATCH", payload=data)
+            return
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            headers = re.split(rb"\r?\n\r?\n", error.stdout or b"", maxsplit=1)[0]
+            if headers.startswith(b"HTTP/"):
+                error.add_note(headers.splitlines()[0].decode("ascii", errors="replace"))
+            wait = retry_wait(error, headers, attempt, budget)
+            if wait is None:
+                raise
+            budget -= wait
+            print(f"Checking uncertain PATCH to #{number} in {wait:.1f}s", file=sys.stderr)
+            time.sleep(wait)
+            current = decode(client.request(endpoint))
+            if (
+                not isinstance(current, dict)
+                or type(current.get("number")) is not int
+                or current["number"] != number
+                or current.get("id") != issue.get("id")
+                or "pull_request" in current
+                or not isinstance(current.get("user"), dict)
+                or current["user"].get("login") != "github-actions[bot]"
+            ):
+                raise ValueError(f"Cannot verify image issue #{number}") from error
+            observed = {key: current[key] for key in fields if key in current}
+            if observed == before | payload:
+                return
+            if observed != before:
+                raise ValueError(f"Image issue #{number} changed during reconciliation") from error
+            if attempt == 2:
+                raise
+
+
 def reconcile(
     client: GitHub,
     profile: str,
@@ -815,13 +869,11 @@ def reconcile(
             if not image_issue.already_notified(client.pages(comment_endpoint), message):
                 client.request(comment_endpoint, method="POST", payload=encode({"body": message}))
         if payload is not None:
-            client.request(f"{endpoint}/{issue['number']}", method="PATCH", payload=encode(payload))
+            patch_issue(client, issue, payload)
         for previous in related or []:
             retired = image_issue.retirement(previous, issue, profile)
             if retired:
-                client.request(
-                    f"{endpoint}/{previous['number']}", method="PATCH", payload=encode(retired)
-                )
+                patch_issue(client, previous, retired)
     elif payload is not None:
         client.request(endpoint, method="POST", payload=encode(payload))
 

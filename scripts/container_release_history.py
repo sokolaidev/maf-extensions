@@ -131,8 +131,12 @@ class GitHub:
         environment = api_environment(method, endpoint)
         page = None
         cached = None
-        if method == "GET":
+        issue_patch = method == "PATCH" and re.fullmatch(
+            rf"repos/{REPOSITORY}/issues/[1-9][0-9]*", endpoint
+        )
+        if method == "GET" or issue_patch:
             command.append("--include")
+        if method == "GET":
             # Only a fresh 304 for the same credential can validate a previous page.
             if (
                 not binary
@@ -183,7 +187,7 @@ class GitHub:
                 attempt += 1
         body = result.stdout
         headers = b""
-        if method == "GET":
+        if method == "GET" or issue_patch:
             parts = re.split(rb"\r?\n\r?\n", body, maxsplit=1)
             if len(parts) != 2 or not parts[0].startswith(b"HTTP/"):
                 raise ValueError("Missing GitHub response headers")
@@ -381,7 +385,7 @@ def retry_wait(
     attempt: int,
     budget: float,
 ) -> float | None:
-    """Bound the total sleep for one GET without retrying before GitHub permits it."""
+    """Bound the total sleep for one operation without retrying before GitHub permits it."""
     detail = (error.stderr or b"").decode("utf-8", errors="replace").lower()
     response = re.match(rb"HTTP/[\d.]+ (\d{3})\b", headers)
     status = re.search(r"\bhttp (\d{3})\b", detail)
@@ -417,7 +421,7 @@ def retry_wait(
         delay = max(delay, 60 * 2**attempt)
     if delay > budget:
         error.add_note(
-            f"GitHub requested a {delay:.1f}s wait, exceeding the remaining {budget:.1f}s GET retry budget"
+            f"GitHub requested a {delay:.1f}s wait, exceeding the remaining {budget:.1f}s retry budget"
         )
         return None
     return delay
