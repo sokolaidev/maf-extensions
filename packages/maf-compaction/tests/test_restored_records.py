@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 from agent_framework import Message
 from agent_framework._compaction import EXCLUDED_KEY, set_excluded
+from agent_framework.exceptions import ChatClientException
 from test_over_budget_last_resort import (
     _POLICIES,
     NOTICE,
@@ -19,11 +20,22 @@ from test_over_budget_last_resort import (
     _fits,
     _floor,
     _lossy,
+    _opening,
     _Policy,
     _recorded,
 )
 from test_pending_record_relief import _middleware
-from test_record_budget import TOKENIZER, _sent, _sent_values, _size, _Summarizer, _values
+from test_record_budget import (
+    TOKENIZER,
+    _body,
+    _record_pair,
+    _sent,
+    _sent_values,
+    _size,
+    _Summarizer,
+    _tool_group,
+    _values,
+)
 from test_superseded import _exchange, _reasoning, _result_of
 
 from maf_compaction import CompactionStack, RecallGate
@@ -353,3 +365,87 @@ async def test_replaying_notices_is_not_an_edit_a_record_returns_on() -> None:
         strategy.decision_state().dropped_records == cold.strategy.decision_state().dropped_records
     )
     assert _sent_values(stored) == _sent_values(live)
+
+
+def _sized(bodies: list[str]) -> list[Message]:
+    messages = _opening()
+    for index, body in enumerate(bodies):
+        messages += _tool_group(index)
+        messages += _record_pair(index, body=f"code=CODE-{index:04d} " + body)
+    messages.append(Message(role="user", contents=["Now compare them."], message_id="last"))
+    return messages
+
+
+async def test_a_pass_that_drops_sends_none_of_its_drops_back() -> None:
+    """A large record dropped after a small one can leave room for the small one."""
+    small, large = _body(0), " ".join(_body(1) for _ in range(12))
+    conversation = _sized([small, large, *(_body(index) for index in range(2, _RECORDS))])
+    small_tokens = _size(_record_pair(0, body=f"code=CODE-0000 {small}"))
+    budget = await _floor(conversation, "shed") - small_tokens - 20
+    strategy = _strategy(budget, "shed")
+    messages = copy.deepcopy(conversation)
+
+    assert await strategy.compact_before(messages, options={})
+
+    assert strategy.records_dropped == 2, "the premise: the small record was not enough"
+    assert _size(messages) + small_tokens <= int(budget * _TRIGGER), "the premise: room for it"
+    assert strategy.records_restored == 0
+    assert len(strategy.decision_state().dropped_records) == 2
+
+
+async def test_room_a_new_model_record_makes_brings_records_back() -> None:
+    covered = "code=CODE-0099 " + _body(99)
+    budget = await _budget("shed")
+    strategy = _strategy(budget, "shed")
+    messages = [*_recorded(), *_tool_group(99, chars=6_000)]
+    assert await strategy.compact_before(messages, options={})
+    assert strategy.records_dropped > 1, "the premise: the unread group cost records"
+
+    # The model records what it read, and the record phase drops the group behind it.
+    messages += _record_pair(99, body=covered)
+    assert await strategy.compact_before(messages, options={})
+
+    group = {m.message_id for m in messages if m.message_id in {"c99", "r99"}}
+    assert group and all(
+        m.additional_properties.get(EXCLUDED_KEY) for m in messages if m.message_id in group
+    ), "the premise: the new record covered the group"
+    assert strategy.records_restored > 0
+
+
+class _Failing(_Summarizer):
+    async def get_response(self, messages: list[Message], **kwargs: Any) -> Any:
+        raise ChatClientException("summarizer unavailable")
+
+
+async def test_a_failed_summary_is_not_an_edit_a_record_returns_on() -> None:
+    budget = await _budget("shed")
+    strategy = _strategy(budget * 3, "shed")
+    setattr(strategy.user_turns, "client", _Failing())
+    strategy.user_trigger_fraction = 0.01
+    narrow = {"instructions": "a" * 4 * budget * 2}
+    messages = [*_recorded(), *_batch()]
+    await _fits(strategy, messages, **narrow)
+    assert strategy.records_dropped > 1, "the premise: a narrower call dropped records"
+    messages.append(_answer())
+    narrower = {"instructions": "a" * 4 * int(budget * 2.4)}
+    await _fits(strategy, messages, **narrower)
+    assert _result_of(messages, "s0").result == NOTICE
+    assert strategy.decision_state().dropped_records, "the premise: records are still out"
+    restored = strategy.records_restored
+    failures = strategy.user_turns.session_state()["summary_failures"]
+    before = _sent(messages)
+
+    for turn in range(4):
+        messages += [
+            Message(
+                role="user", contents=[f"Question {turn}: " + "word " * 200], message_id=f"q{turn}"
+            ),
+            Message(role="assistant", contents=["Answer. " + "word " * 200], message_id=f"a{turn}"),
+        ]
+    messages.append(Message(role="user", contents=["And the rest?"], message_id="rest"))
+    before = _sent(messages)[: len(before)]
+    await strategy.compact_before(messages, options={})
+
+    assert strategy.user_turns.session_state()["summary_failures"] > failures, "the premise"
+    assert strategy.records_restored == restored
+    assert _sent(messages)[: len(before)] == before

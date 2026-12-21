@@ -5248,6 +5248,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._entry_walk = None
         decisions_kept = self._decisions_kept
         entered_marks = self._edit_marks()
+        entered_drops = self._records_dropped
         written: _ReplayedRecords = []
         if stored is not None or steady is not None:
             self._marks_due, self._marks_standing = [], set()
@@ -5400,9 +5401,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 )
                 # Only on a pass that decided a new edit, so its return costs the provider's
                 # cache no miss of its own and a rebuild that replays the edit returns nothing.
+                # Never on one that dropped: a smaller record dropped first would come back.
                 if (
                     self._dropped_records
                     and not self._stored_pass
+                    and self._records_dropped == entered_drops
                     and self._edit_marks() != entered_marks
                 ):
                     fitted = (
@@ -5844,8 +5847,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     def _edit_marks(self) -> tuple[Any, ...]:
         """How many prompt edits each journal holds: a pass that replays them adds none.
 
-        A drop counts too, so a pass that dropped does not then send records back.
+        The newest record is one too: the pass it arrives on drops the groups it covers, and a
+        restored session holds it already. Only accepted summaries and folds count, not attempts.
         """
+        user = self.user_turns
         return (
             len(self._record_order),
             len(self._shed_ids),
@@ -5855,8 +5860,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             0 if self._superseded is None else len(self._superseded.accepted_edits),
             self._host_decisions.excluded,
             self._user_summaries_merged,
-            self.user_turns.session_state(),
-            self._records_dropped,
+            user._compactions,  # pyright: ignore[reportPrivateUsage]
+            user._folds,  # pyright: ignore[reportPrivateUsage]
+            self._anchor,
         )
 
     def _restore_dropped(
