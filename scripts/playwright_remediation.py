@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 import urllib.request
+from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -100,15 +101,35 @@ def owner(sbom: dict[str, Any], component: dict[str, Any]) -> str | None:
     return package["version"]
 
 
-def needed(directories: list[Path]) -> bool:
-    """Avoid acquiring package metadata for unrelated platform findings."""
+def node_target(component: dict[str, Any], fix: dict[str, Any]) -> str | None:
+    """Find the lowest advertised fix on the installed Node major."""
+    installed = version(component["version"])
+    targets = []
+    if fix.get("state") == "fixed":
+        for value in fix.get("versions") or []:
+            try:
+                parsed = version(value)
+                if parsed[0] == installed[0] and parsed > installed:
+                    targets.append((parsed, value))
+            except (ValueError, TypeError):
+                continue
+    return min(targets)[1] if targets else None
+
+
+def targets(directories: list[Path]) -> set[str]:
+    """Collect the fixes that must share one Playwright pin."""
+    required = set()
     for directory in directories:
         identity, matches, _ = evidence(directory)
         if identity["profile"] == PROFILE:
             sbom = read(directory / "sbom.syft.json")
-            if any(owner(sbom, match["artifact"]) is not None for match in matches):
-                return True
-    return False
+            for match in matches:
+                component = match["artifact"]
+                if owner(sbom, component) is not None:
+                    target = node_target(component, match["vulnerability"].get("fix") or {})
+                    if target:
+                        required.add(target)
+    return required
 
 
 def download(url: str) -> bytes:
@@ -163,45 +184,75 @@ def release(data: dict[str, Any], selected: str) -> list[str]:
     return sorted(set(hashes))
 
 
-def select(data: dict[str, Any], before: str) -> str:
-    """Stay within the reviewed Playwright major/minor compatibility line."""
+def candidates(data: dict[str, Any], before: str) -> list[str]:
+    """Prefer the newest patch on each line, starting with the pinned minor."""
     if data.get("info", {}).get("name") != "playwright" or not isinstance(
         data.get("releases"), dict
     ):
         raise ValueError("PyPI metadata identifies another package")
-    candidates = []
+    current = version(before)
+    eligible = []
     for value in data["releases"]:
         try:
             parsed = version(value)
-            if parsed[:2] == version(before)[:2] and parsed >= version(before):
+            if parsed[0] == current[0] and parsed > current:
                 release(data, value)
-                candidates.append((parsed, value))
+                eligible.append((parsed[1], -parsed[2], value))
         except (ValueError, KeyError, TypeError):
             continue
-    if not candidates:
-        raise ValueError("No supported Playwright release on the source compatibility line")
-    return max(candidates)[1]
+    return [value for _, _, value in sorted(eligible)]
 
 
-def acquire(root: Path, directory: Path) -> dict[str, Any]:
-    """Retain package hashes and source/candidate Node declarations before planning edits."""
+def select(before: str, required: set[str], fetch: Callable[[str, str], bytes]) -> dict[str, Any]:
+    """Replay the same ordered search during acquisition and offline validation."""
+    data = json.loads(fetch("index.json", INDEX))
+    fixes = {version(value) for value in required}
+
+    def node(value: str) -> str:
+        url = f"{UPSTREAM}{value}/NODE_VERSION"
+        return fetch(f"node-{value}.txt", url).decode().strip()
+
+    def coverage(value: str) -> set[tuple[int, ...]]:
+        runtime = version(value)
+        return {fix for fix in fixes if runtime[0] == fix[0] and runtime >= fix}
+
+    source = candidate = node(before)
+    after = before
+    covered = coverage(source)
+    for value in candidates(data, before):
+        if covered == fixes:
+            break
+        runtime = node(value)
+        resolved = coverage(runtime)
+        if resolved > covered:
+            after, candidate, covered = value, runtime, resolved
+    return {
+        "before": before,
+        "after": after,
+        "sourceNode": source,
+        "candidateNode": candidate,
+        "hashes": release(data, after),
+    }
+
+
+def acquire(root: Path, directory: Path, required: set[str]) -> dict[str, Any]:
+    """Retain package hashes and every Node declaration used to choose the update."""
     directory.mkdir(parents=True, exist_ok=False)
     before = pin(root)
-    raw = download(INDEX)
-    after = select(json.loads(raw), before)
-    documents = {"index.json": (INDEX, raw)}
-    for name, value in (("source-node.txt", before), ("candidate-node.txt", after)):
-        url = f"{UPSTREAM}{value}/NODE_VERSION"
-        documents[name] = (url, download(url))
-    receipt = {"fetchedAt": now(), "before": before, "sources": {}}
-    for name, (url, content) in documents.items():
+    sources = {}
+
+    def fetch(name: str, url: str) -> bytes:
+        content = download(url)
         (directory / name).write_bytes(content)
-        receipt["sources"][name] = {"url": url, "sha256": hashlib.sha256(content).hexdigest()}
-    write(directory / "receipt.json", receipt)
-    return load(directory, before)
+        sources[name] = {"url": url, "sha256": hashlib.sha256(content).hexdigest()}
+        return content
+
+    select(before, required, fetch)
+    write(directory / "receipt.json", {"fetchedAt": now(), "before": before, "sources": sources})
+    return load(directory, before, required)
 
 
-def load(directory: Path, before: str) -> dict[str, Any]:
+def load(directory: Path, before: str, required: set[str]) -> dict[str, Any]:
     """Recompute package selection from bounded, fresh retained vendor bytes."""
     if directory.is_symlink() or (directory / "receipt.json").is_symlink():
         raise ValueError("Playwright evidence symlinks are not supported")
@@ -210,38 +261,25 @@ def load(directory: Path, before: str) -> dict[str, Any]:
         receipt["fetchedAt"]
     ) < timedelta(hours=48):
         raise ValueError("Playwright metadata is stale or identifies another source pin")
-    if set(receipt["sources"]) != {"index.json", "source-node.txt", "candidate-node.txt"}:
-        raise ValueError("Incomplete Playwright metadata")
-    raw = {}
-    for name, record in receipt["sources"].items():
+    used = set()
+
+    def fetch(name: str, url: str) -> bytes:
+        record = receipt["sources"].get(name)
+        if not record or record["url"] != url:
+            raise ValueError("Missing or misdirected Playwright metadata")
         path = directory / name
         if path.is_symlink() or path.stat().st_size > LIMIT:
             raise ValueError("Invalid retained Playwright metadata")
-        raw[name] = path.read_bytes()
-        if hashlib.sha256(raw[name]).hexdigest() != record["sha256"]:
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != record["sha256"]:
             raise ValueError("Playwright metadata hash changed")
-    data = json.loads(raw["index.json"])
-    after = select(data, before)
-    urls = {
-        "index.json": INDEX,
-        "source-node.txt": f"{UPSTREAM}{before}/NODE_VERSION",
-        "candidate-node.txt": f"{UPSTREAM}{after}/NODE_VERSION",
-    }
-    if any(receipt["sources"][name]["url"] != url for name, url in urls.items()):
-        raise ValueError("Playwright metadata origin changed")
-    source_node, candidate_node = (
-        raw[name].decode().strip() for name in ("source-node.txt", "candidate-node.txt")
-    )
-    version(source_node)
-    version(candidate_node)
-    return {
-        "receipt": receipt,
-        "before": before,
-        "after": after,
-        "sourceNode": source_node,
-        "candidateNode": candidate_node,
-        "hashes": release(data, after),
-    }
+        used.add(name)
+        return raw
+
+    selected = select(before, required, fetch)
+    if set(receipt["sources"]) != used:
+        raise ValueError("Unexpected Playwright metadata")
+    return {"receipt": receipt, **selected}
 
 
 def plan(
@@ -255,19 +293,10 @@ def plan(
     published = owner(sbom, component)
     if published is None:
         return {"status": "unmapped-bundled-runtime"}, None
-    installed = version(component["version"])
-    targets = []
-    if fix.get("state") == "fixed":
-        for value in fix.get("versions") or []:
-            try:
-                parsed = version(value)
-                if parsed[0] == installed[0] and parsed > installed:
-                    targets.append((parsed, value))
-            except (ValueError, TypeError):
-                continue
-    if not targets or metadata is None:
+    target = node_target(component, fix)
+    if target is None or metadata is None:
         return {"status": "no-compatible-owner-fix"}, None
-    fixed, target = min(targets)
+    fixed = version(target)
     before = pin(root)
     if metadata["before"] != before or version(published) > version(before):
         raise ValueError("Playwright metadata or published owner differs from source policy")
@@ -301,7 +330,7 @@ def proposal(root: Path, update: dict[str, Any]) -> dict[str, bytes]:
         or update["lock"] != LOCK
         or update["component"] != "playwright"
         or pin(root) != before
-        or version(after)[:2] != version(before)[:2]
+        or version(after)[0] != version(before)[0]
         or version(after) <= version(before)
     ):
         raise ValueError("Unsafe bundled-runtime owner update")

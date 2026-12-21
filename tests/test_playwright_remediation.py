@@ -70,7 +70,7 @@ def inventory(package="1.65.0", node="26.13.0"):
 
 def index():
     releases = {}
-    for value in ("1.65.0", "1.65.2", "1.66.0", "2.0.0"):
+    for value in ("1.65.0", "1.65.2", "1.66.0", "1.66.1", "1.67.0", "2.0.0"):
         name = f"playwright-{value}-py3-none-manylinux1_x86_64.whl"
         releases[value] = [
             {
@@ -100,6 +100,9 @@ def source(tmp_path, monkeypatch):
         bundled.INDEX: json.dumps(index()).encode(),
         f"{bundled.UPSTREAM}1.65.0/NODE_VERSION": b"26.13.0\n",
         f"{bundled.UPSTREAM}1.65.2/NODE_VERSION": b"26.13.1\n",
+        f"{bundled.UPSTREAM}1.66.0/NODE_VERSION": b"26.15.0\n",
+        f"{bundled.UPSTREAM}1.66.1/NODE_VERSION": b"26.15.1\n",
+        f"{bundled.UPSTREAM}1.67.0/NODE_VERSION": b"27.0.0\n",
     }
     monkeypatch.setattr(bundled, "download", documents.__getitem__)
     return root
@@ -113,7 +116,7 @@ def prepared(source, tmp_path, monkeypatch):
     match["artifact"] = sbom["artifacts"][0]
     path = retained(work / "evidence", [match], profile="document-export")
     write(path / "sbom.syft.json", sbom)
-    metadata = bundled.acquire(source, work / "playwright-security")
+    metadata = bundled.acquire(source, work / "playwright-security", bundled.targets([path]))
     expected = planner.plan(source, [path], owner=metadata)
     write(work / "receipt.json", {"source": SOURCE, "directories": [path.name]})
     write(work / "plan.json", expected)
@@ -121,14 +124,14 @@ def prepared(source, tmp_path, monkeypatch):
     return source, work, path, metadata
 
 
-def results_for(source, work, path, output):
+def results_for(source, work, path, output, *, package="1.65.2", node="26.13.1"):
     expected = read(work / "plan.json")
     files = planner.proposal(source, expected)
     for variant in ("baseline", "candidate"):
         directory = output / f"{variant}-document-export"
         source_fixed = bundled.pin(source) == "1.65.2"
         fixed = variant == "candidate" or source_fixed
-        sbom = inventory("1.65.2" if fixed else "1.65.0", "26.13.1" if fixed else "26.13.0")
+        sbom = inventory(package if fixed else "1.65.0", node if fixed else "26.13.0")
         report = read(path / "grype.json")
         report["matches"] = [] if fixed else report["matches"]
         write(directory / "sbom.syft.json", sbom)
@@ -165,7 +168,7 @@ def results_for(source, work, path, output):
 
 def test_acquisition_maps_verified_ownership_and_updates_only_the_owner_pin_and_hashes(prepared):
     root, work, path, _ = prepared
-    assert bundled.needed([path])
+    assert bundled.targets([path]) == {"26.13.1"}
     expected, files = remediation.validate(root, work)
     assert expected["affectedProfiles"] == ["document-export"]
     assert expected["findings"][0]["target"] == "26.13.1"
@@ -174,6 +177,59 @@ def test_acquisition_maps_verified_ownership_and_updates_only_the_owner_pin_and_
     assert files[bundled.MANIFEST] == b"playwright==1.65.2\npypdf==7.0.0\n"
     assert files[bundled.LOCK].startswith(b"# pinned inputs\nplaywright==1.65.2 \\\n")
     assert files[bundled.LOCK].endswith(b"    # via -r requirements.in\npypdf==7.0.0\n")
+
+
+def test_minor_fallback_qualifies_one_owner_for_patch_and_minor_fixes(
+    source, tmp_path, monkeypatch
+):
+    work = tmp_path / "work"
+    sbom = inventory()
+    matches = []
+    for target in ("26.15.0", "26.13.1"):
+        match = finding(NODE, "node", "26.13.0", target, f"CVE-{target}")
+        match["artifact"] = sbom["artifacts"][0]
+        matches.append(match)
+    path = retained(work / "evidence", matches, profile="document-export")
+    write(path / "sbom.syft.json", sbom)
+    directory = work / "playwright-security"
+    metadata = bundled.acquire(source, directory, bundled.targets([path]))
+    assert set(metadata["receipt"]["sources"]) == {
+        "index.json",
+        "node-1.65.0.txt",
+        "node-1.65.2.txt",
+        "node-1.66.1.txt",
+    }
+    expected = planner.plan(source, [path], owner=metadata)
+    write(work / "receipt.json", {"source": SOURCE, "directories": [path.name]})
+    write(work / "plan.json", expected)
+    monkeypatch.setattr(remediation, "git", lambda *_: SOURCE)
+    monkeypatch.setattr(bundled, "download", lambda _: pytest.fail("offline replay"))
+    result, files = remediation.validate(source, work)
+    assert {row["ownerVersion"] for row in result["findings"]} == {"1.66.1"}
+    assert len(result["updates"]) == 1
+    assert files[bundled.MANIFEST] == b"playwright==1.66.1\npypdf==7.0.0\n"
+    assert bundled.release(index(), "1.66.1")[0].encode() in files[bundled.LOCK]
+    results = tmp_path / "results"
+    results_for(source, work, path, results, package="1.66.1", node="26.15.1")
+    assert remediation.qualify(source, work, results)["status"] == "ready"
+    (directory / "node-1.65.2.txt").write_text("26.15.0")
+    with pytest.raises(ValueError, match="hash changed"):
+        remediation.validate(source, work)
+
+
+def test_minor_fallback_requires_an_additional_fix_on_the_installed_node_major(source, tmp_path):
+    metadata = bundled.acquire(source, tmp_path / "partial", {"26.13.1", "26.16.0"})
+    assert metadata["after"] == "1.65.2"
+    assert "node-1.67.0.txt" in metadata["receipt"]["sources"]
+    assert bundled.acquire(source, tmp_path / "none", {"26.16.0"})["after"] == "1.65.0"
+
+
+@pytest.mark.parametrize("after", ["1.64.9", "1.65.0", "1.66.1rc1", "2.0.0"])
+def test_proposal_refuses_downgrades_unstable_and_major_changes(prepared, after):
+    root, work, _, _ = prepared
+    update = read(work / "plan.json")["updates"][0]
+    with pytest.raises(ValueError):
+        bundled.proposal(root, update | {"after": after})
 
 
 def test_multiple_fixes_share_the_final_owner_even_when_source_already_fixes_one(prepared):
@@ -207,7 +263,7 @@ def test_proposal_preserves_comments_and_native_line_endings(source, tmp_path, n
     (source / bundled.MANIFEST).write_bytes(manifest.replace(b"\n", newline))
     lock = (source / bundled.LOCK).read_bytes().replace(b"\n", newline)
     (source / bundled.LOCK).write_bytes(lock)
-    metadata = bundled.acquire(source, tmp_path / "metadata")
+    metadata = bundled.acquire(source, tmp_path / "metadata", {"26.13.1"})
     sbom = inventory()
     _, update = bundled.plan(
         source, sbom, sbom["artifacts"][0], {"state": "fixed", "versions": ["26.13.1"]}, metadata
@@ -241,9 +297,11 @@ def test_acquire_plan_retains_owner_metadata_only_for_applicable_owned_node(prep
     root, work, path, metadata = prepared
     monkeypatch.setattr(planner.vendor_fix_evidence, "acquire", lambda _: {"receipt": {}})
     calls = []
-    monkeypatch.setattr(bundled, "acquire", lambda r, p: calls.append((r, p)) or metadata)
+    monkeypatch.setattr(
+        bundled, "acquire", lambda r, p, fixes: calls.append((r, p, fixes)) or metadata
+    )
     assert planner.acquire_plan(root, [path])["updates"]
-    assert calls == [(root, work / "playwright-security")]
+    assert calls == [(root, work / "playwright-security", {"26.13.1"})]
     sbom = read(path / "sbom.syft.json")
     sbom["files"] = []
     write(path / "sbom.syft.json", sbom)
@@ -279,7 +337,7 @@ def test_path_or_package_name_alone_cannot_claim_the_node_binary(mutation):
 
 @pytest.mark.parametrize(
     "mutation",
-    ["unknown", "other-major", "prerelease", "already-fixed", "unfixed-owner", "minor-only"],
+    ["unknown", "other-major", "prerelease", "already-fixed", "unfixed-owner"],
 )
 def test_unavailable_or_incompatible_fixes_do_not_propose_routine_upgrades(prepared, mutation):
     root, _, path, metadata = prepared
@@ -287,11 +345,6 @@ def test_unavailable_or_incompatible_fixes_do_not_propose_routine_upgrades(prepa
     fix = report["matches"][0]["vulnerability"]["fix"]
     if mutation == "unfixed-owner":
         metadata["candidateNode"] = "26.13.0"
-    elif mutation == "minor-only":
-        data = index()
-        del data["releases"]["1.65.2"]
-        assert bundled.select(data, "1.65.0") == "1.65.0"
-        metadata.update(after="1.65.0", candidateNode="26.13.0")
     else:
         fix["versions"] = {
             "unknown": [],
@@ -315,17 +368,17 @@ def test_retained_vendor_evidence_is_rechecked_before_edits(prepared, mutation):
     directory = work / "playwright-security"
     receipt = read(directory / "receipt.json")
     if mutation == "hash":
-        (directory / "candidate-node.txt").write_text("26.99.99\n")
+        (directory / "node-1.65.2.txt").write_text("26.99.99\n")
     elif mutation == "url":
-        receipt["sources"]["candidate-node.txt"]["url"] = "https://example.invalid/node"
+        receipt["sources"]["node-1.65.2.txt"]["url"] = "https://example.invalid/node"
     elif mutation == "source":
         receipt["before"] = "1.64.0"
     elif mutation == "age":
         receipt["fetchedAt"] = "2020-01-01T00:00:00Z"
     elif mutation == "missing":
-        del receipt["sources"]["source-node.txt"]
+        del receipt["sources"]["node-1.65.0.txt"]
     else:
-        receipt["sources"]["candidate-node.txt"]["url"] = f"{bundled.UPSTREAM}1.66.0/NODE_VERSION"
+        receipt["sources"]["node-1.65.2.txt"]["url"] = f"{bundled.UPSTREAM}1.66.0/NODE_VERSION"
     write(directory / "receipt.json", receipt)
     with pytest.raises(ValueError):
         remediation.validate(root, work)
@@ -352,7 +405,7 @@ def test_pypi_candidates_require_reviewed_origin_and_usable_hashed_wheels(mutati
             else "another.whl"
         )
         item["url"] = "https://files.pythonhosted.org/packages/aa/" + item["filename"]
-    assert bundled.select(data, "1.65.0") == "1.65.0"
+    assert "1.65.2" not in bundled.candidates(data, "1.65.0")
 
 
 def test_complete_platform_qualification_delivers_owned_owner_update(
@@ -464,12 +517,12 @@ def test_source_pin_already_contains_the_fix_requires_release_not_an_empty_pr(pr
     root, work, path, _ = prepared
     for name, raw in remediation.validate(root, work)[1].items():
         (root / name).write_bytes(raw)
-    metadata = bundled.acquire(root, tmp_path / "fresh-metadata")
+    metadata = bundled.acquire(root, tmp_path / "fresh-metadata", bundled.targets([path]))
     expected = planner.plan(root, [path], owner=metadata)
     assert expected["findings"][0]["status"] == "source-pin-sufficient"
     assert planner.proposal(root, expected) == {}
     write(work / "plan.json", expected)
-    for name in ("receipt.json", "index.json", "source-node.txt", "candidate-node.txt"):
+    for name in ("receipt.json", *metadata["receipt"]["sources"]):
         (work / "playwright-security" / name).write_bytes(
             (tmp_path / "fresh-metadata" / name).read_bytes()
         )

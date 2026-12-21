@@ -110,7 +110,7 @@ def validate(
         vendor_fix_evidence.load(work / "vendor-security") if "vendorEvidence" in expected else None
     )
     owner = (
-        bundled.load(work / "playwright-security", bundled.pin(root))
+        bundled.load(work / "playwright-security", bundled.pin(root), bundled.targets(directories))
         if "bundledEvidence" in expected
         else None
     )
