@@ -8668,6 +8668,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     left = len(await off_loop(consolidatable_record_groups, messages))
                     first = max(first + 1, first + size - (records - left))
         except PartitionPaused:
+            # The search is out of probes for this pass; what was accepted before it stands.
             pass
         except _ChainTimeSpent:
             self._note_chain_timeout()
