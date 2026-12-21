@@ -152,9 +152,10 @@ async def test_records_dropped_for_an_unread_batch_return_when_it_becomes_a_noti
     ]
     assert f"{RECORDS_RESTORED_EVENT}={count}" in line
 
-    # Nothing was merged in between, so nothing of the drop is left to replay.
+    # Nothing was merged in between: the return is kept to put back a list carrying the drop.
     decisions = strategy.decision_state().to_dict()
-    assert DROPPED_RECORDS_KEY not in decisions and RESTORED_RECORDS_KEY not in decisions
+    assert DROPPED_RECORDS_KEY not in decisions
+    assert len(decisions[RESTORED_RECORDS_KEY]) == count
 
     assert not await strategy.compact_before(messages, options={}), "the next pass edits nothing"
     restored = _stack(budget, policy)
@@ -486,3 +487,21 @@ async def test_a_merged_record_the_anchor_reads_late_is_not_an_edit_a_record_ret
     assert strategy._anchor != anchor, "the premise: the anchor read the merge a pass late"  # pyright: ignore[reportPrivateUsage]
     assert strategy.records_restored == 0
     assert _sent(messages) == before
+
+
+async def test_a_record_back_with_no_edit_between_is_put_back_on_the_stored_history() -> None:
+    """The store already carries the drop, and a stored pass sends nothing back of its own."""
+    _, strategy, messages, _ = await _overrun("shed")
+    assert not strategy.records_merged, "the premise: no record edit between drop and return"
+    store = copy.deepcopy(messages)
+    await strategy.stored_call(store)
+    assert _dropped(store), "the premise: the store carries the drop"
+    store.append(_answer())
+    copies = copy.deepcopy(store)
+
+    assert await strategy.compact_before(copies, options={})
+    assert strategy.records_restored > 0, "the premise: the copies were sent them"
+    await strategy.stored_call(store)
+
+    assert _sent_values(store) == _sent_values(copies) == _EVERY_VALUE
+    assert not _dropped(store)

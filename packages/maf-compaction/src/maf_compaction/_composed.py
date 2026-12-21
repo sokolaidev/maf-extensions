@@ -5897,9 +5897,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 continue
             included += tokens
             restored.append(group)
+            # Kept with no edit between too: a list that already carries the drop is put back by it.
             dropped_at = self._dropped_records.pop(identity)
-            if dropped_at < edits:
-                self._restored_records = (*self._restored_records, (identity, dropped_at, edits))
+            self._restored_records = (*self._restored_records, (identity, dropped_at, edits))
         if not restored:
             return False
         records = records_in(messages, restored)
