@@ -44,7 +44,12 @@ DOCUMENTS = {
 }
 REBUILD = {"rebuild-required", "source-pin-sufficient", "override-already-sufficient"}
 MAX_ARTIFACT = 150 * 1024**2
-SCAN_ORDER_ARTIFACT = "image-security-scan-order"
+Observation = tuple[str, int, int]
+
+
+def order_artifact(kind: str) -> str:
+    """Keep each workflow's cumulative observations separate."""
+    return f"image-security-{kind}-order"
 
 
 def artifact_names(kind: str, run_id: str, attempt: str, available: Collection[str]) -> list[str]:
@@ -292,21 +297,29 @@ def scan_rows(values: dict, run_id: str, attempt: str) -> list[dict]:
 
 def scan_observation(values: dict, run_id: str, attempt: str) -> tuple[str, int, int]:
     """Order validated scan assessments consistently across workflow attempts."""
-    collected = datetime.fromisoformat(values["assessment.json"]["assessedAt"])
+    return observed_at(
+        values["assessment.json"]["assessedAt"], run_id, values.get("source_attempt", attempt)
+    )
+
+
+def observed_at(at: str, run_id: str, attempt: str) -> Observation:
+    """Use evidence time first, breaking ties by workflow run and attempt."""
+    collected = datetime.fromisoformat(at)
     if collected.tzinfo is None:
         raise ValueError("Scan ordering requires a timezone-aware observation")
     return (
         collected.astimezone(UTC).isoformat(),
         int(run_id),
-        int(values.get("source_attempt", attempt)),
+        int(attempt),
     )
 
 
-def retained_scan_order(repo: str) -> dict[str, tuple[str, int, int]]:
-    """Read the newest cumulative checkpoint from the trusted scan reporter."""
+def retained_order(repo: str, kind: str) -> dict[str, Observation]:
+    """Read the newest cumulative checkpoint from this reporter on trusted main."""
+    name = order_artifact(kind)
     pages = json.loads(
         gh(
-            f"repos/{repo}/actions/artifacts?name={SCAN_ORDER_ARTIFACT}&per_page=100",
+            f"repos/{repo}/actions/artifacts?name={name}&per_page=100",
             "--paginate",
             "--slurp",
         )
@@ -317,7 +330,7 @@ def retained_scan_order(repo: str) -> dict[str, tuple[str, int, int]]:
         reverse=True,
     )
     for artifact in artifacts:
-        if artifact["name"] != SCAN_ORDER_ARTIFACT:
+        if artifact["name"] != name:
             continue
         producer = artifact.get("workflow_run", {}).get("id")
         if producer is None:
@@ -327,7 +340,7 @@ def retained_scan_order(repo: str) -> dict[str, tuple[str, int, int]]:
             source["head_branch"] != "main"
             or source["head_repository"]["full_name"] != repo
             or source["event"] not in {"schedule", "workflow_dispatch", "workflow_run"}
-            or source["path"] != f".github/workflows/{WORKFLOWS['scan']}"
+            or source["path"] != f".github/workflows/{WORKFLOWS[kind]}"
         ):
             continue
         if artifact["size_in_bytes"] > 1024 * 1024:
@@ -361,8 +374,8 @@ def retained_scan_order(repo: str) -> dict[str, tuple[str, int, int]]:
                 or any(type(value) is not int or value < 1 for value in observation[1:])
             ):
                 raise ValueError("Invalid scan ordering checkpoint observation")
-            result[profile] = scan_observation(
-                {"assessment.json": {"assessedAt": observation[0]}},
+            result[profile] = observed_at(
+                observation[0],
                 str(observation[1]),
                 str(observation[2]),
             )
@@ -374,7 +387,7 @@ def retain_scan_order(
     repo: str, values: dict, run_id: str, attempt: str, output: Path
 ) -> dict[str, tuple[str, int, int]]:
     """Checkpoint clean and vulnerable scans before notification; equal observations may retry."""
-    observations = retained_scan_order(repo)
+    observations = retained_order(repo, "scan")
     for profile, evidence in values.items():
         if evidence.get("assessment.json", {}).get("outcome") not in {"clean", "vulnerable"}:
             continue
@@ -383,6 +396,14 @@ def retain_scan_order(
             raise ValueError("Retained findings belong to another profile")
         observed = scan_observation(evidence, run_id, attempt)
         observations[profile] = max(observations.get(profile, observed), observed)
+    write_order(repo, run_id, attempt, output, observations)
+    return observations
+
+
+def write_order(
+    repo: str, run_id: str, attempt: str, output: Path, observations: dict[str, Observation]
+) -> None:
+    """Keep clean observations even when there is no issue to update."""
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(
         json.dumps(
@@ -397,7 +418,6 @@ def retain_scan_order(
         ),
         encoding="utf-8",
     )
-    return observations
 
 
 def pending(values: dict, kind: str) -> list[dict]:
@@ -544,12 +564,12 @@ def retire_recorded(endpoint: str, tracker: dict, profile: str, issues: list[dic
 
 def published_plan(
     values: dict, kind: str, profile: str, latest: dict | None, findings: list[dict]
-) -> tuple[list[dict] | None, list[dict]]:
+) -> tuple[list[dict] | None, list[dict], str | None]:
     """Keep delayed plans from reporting a superseded digest, including after closure."""
     plan = values.get("plan.json", {})
     records = [r for r in plan.get("evidence", []) if r["profile"] == profile]
     if not records:
-        return findings, []
+        return findings, [], None
     if latest:
         current = [
             r
@@ -560,7 +580,7 @@ def published_plan(
             )
         ]
         if not current:
-            return None, []
+            return None, [], None
         records = current
     selected, images = [], []
     for r in records:
@@ -577,7 +597,11 @@ def published_plan(
                     "findings": sorted({row["id"] for row in rows}),
                 }
             )
-    return selected, images
+    # A failed release candidate may accompany the published scan. It must not
+    # advance the published digest's observation time.
+    published = [r for r in records if latest and r["registryDigest"] == latest["registryDigest"]]
+    assessed = max((r["assessedAt"] for r in published or records), key=datetime.fromisoformat)
+    return selected, images, assessed
 
 
 def notify(
@@ -588,7 +612,8 @@ def notify(
     run_id: str,
     attempt: str,
     *,
-    scan_order: dict[str, tuple[str, int, int]] | None = None,
+    scan_order: dict[str, Observation] | None = None,
+    checkpoint: Path | None = None,
 ) -> None:
     """Deduplicate notifications without treating source delivery as published recovery."""
     rows = (
@@ -654,41 +679,49 @@ def notify(
         pages = json.loads(gh(f"{query}&per_page=100", "--paginate", "--slurp"))
         return [issue for page in pages for issue in page]
 
+    order = retained_order(repo, kind) if checkpoint else (scan_order or {})
     trackers = image_issue.TrackerIssues(repo, list_issues)
     for profile, findings in sorted(grouped.items()):
         if not re.fullmatch(r"[a-z0-9-]+", profile):
             raise ValueError("Invalid image profile")
         marker = f"<!-- image-remediation-attention:{profile} -->"
         lane = f"<!-- image-remediation-workflow:{kind} -->"
+        images = []
+        if kind == "scan":
+            observation = scan_observation(values[profile], run_id, attempt)
+        else:
+            at = values.get("receipt.json", {}).get("acquiredAt")
+            if kind in {"platform", "go"}:
+                selected, images, at = published_plan(
+                    values, kind, profile, published.get(profile), findings
+                )
+                if selected is None:
+                    continue
+                findings = selected
+            observation = observed_at(
+                at if at is not None else run["run_started_at"], run_id, attempt
+            )
+        if observation < order.get(profile, observation):
+            continue
         issues = trackers.refresh()
         tracker = image_issue.select(issues, profile)
         related = image_issue.matches(issues, profile)
-        images = []
-        if kind in {"platform", "go"}:
-            selected, images = published_plan(
-                values, kind, profile, published.get(profile), findings
-            )
-            if selected is None:
-                continue
-            findings = selected
-        observation = None
-        if kind == "scan":
-            observation = scan_observation(values[profile], run_id, attempt)
-            if scan_order is not None and observation < scan_order.get(profile, observation):
-                continue
-            previous = max(
-                (
-                    tuple(saved)
-                    for candidate in image_issue.matches(issues, profile)
-                    if (saved := image_issue.lanes(candidate).get(kind, {}).get("observation"))
-                    is not None
-                ),
-                default=None,
-            )
-            if previous is not None and observation <= previous:
-                if tracker is not None:
-                    retire_recorded(endpoint, tracker, profile, issues)
-                continue
+        previous = max(
+            (
+                tuple(saved)
+                for candidate in related
+                if (saved := image_issue.lanes(candidate).get(kind, {}).get("observation"))
+                is not None
+            ),
+            default=None,
+        )
+        if previous is not None and observation <= previous:
+            if tracker is not None:
+                retire_recorded(endpoint, tracker, profile, issues)
+            continue
+        if checkpoint:
+            order[profile] = observation
+            write_order(repo, run_id, attempt, checkpoint, order)
         if not findings and (tracker is None or kind not in image_issue.lanes(tracker)):
             continue
         stable = sorted({json.dumps(row, sort_keys=True) for row in findings})
@@ -721,7 +754,7 @@ def notify(
                 context += f"\n\n{cell(name)}: {cell(json.dumps(values[name], sort_keys=True))}"
         context += publication_context(values.get("publication.json", {}), profile, repo)
         status = "needs maintainer action" if findings else "has no pending action in this workflow"
-        evidence_attempt = observation[2] if observation is not None else attempt
+        evidence_attempt = observation[2]
         run_url = f"https://github.com/{repo}/actions/runs/{run_id}/attempts/{evidence_attempt}"
         message = (
             f"{marker}\n{lane}\n\n**Describe the bug**\nImage `{profile}` {status} after {cell(run['name'])}. "
@@ -774,16 +807,12 @@ def main() -> None:
     repo = os.environ["GITHUB_REPOSITORY"]
     run_id, attempt = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
     run, values = collect(args.kind, repo, run_id, attempt)
-    scan_order = None
+    checkpoint = Path(os.environ["RUNNER_TEMP"]) / order_artifact(args.kind) / "scan-order.json"
     if args.kind == "scan":
-        scan_order = retain_scan_order(
-            repo,
-            values,
-            run_id,
-            attempt,
-            Path(os.environ["RUNNER_TEMP"]) / "image-security-scan-order" / "scan-order.json",
-        )
-    notify(args.kind, run, values, repo, run_id, attempt, scan_order=scan_order)
+        order = retain_scan_order(repo, values, run_id, attempt, checkpoint)
+        notify(args.kind, run, values, repo, run_id, attempt, scan_order=order)
+    else:
+        notify(args.kind, run, values, repo, run_id, attempt, checkpoint=checkpoint)
 
 
 if __name__ == "__main__":

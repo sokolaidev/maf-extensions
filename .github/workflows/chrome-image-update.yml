@@ -221,6 +221,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/report_remediation_attention.py --kind chrome
+      - name: Retain chrome notification ordering
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-security-chrome-order
+          path: ${{ runner.temp }}/image-security-chrome-order/scan-order.json
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 30
 
   report-failure:
     concurrency:
