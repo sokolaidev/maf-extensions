@@ -1656,6 +1656,60 @@ def test_competing_native_manifest_prs_defer_automation():
     assert remediation.competing_pulls(Client(), {"unrelated"}) == []
 
 
+@pytest.mark.parametrize("orphan", [False, True])
+@pytest.mark.parametrize(
+    "path,template",
+    [
+        (planner.NUGET, '<PackageReference Include="MessagePack" Version="3.1.{}" />'),
+        (planner.RUNTIME_RECIPES["antivirus"], "RUN apk add clamav-scanner=1.4.7-r{}"),
+        (planner.RUNTIME_RECIPES["graphviz"], "RUN apk add 'glibc-2.44>=2.44-r{}'"),
+        (planner.bundled.MANIFEST, "playwright==1.{}.0\n"),
+        (
+            planner.bundled.LOCK,
+            "playwright==1.{}.0 \\\n    --hash=sha256:" + "a" * 64 + "\n",
+        ),
+    ],
+    ids=["nuget", "apk-pin", "apk-floor", "playwright-manifest", "playwright-lock"],
+)
+def test_platform_delivery_defers_regressing_or_dropped_pins(monkeypatch, path, template, orphan):
+    class Client(FakeGitHub):
+        branch = remediation.PlatformGitHub.branch
+
+    monkeypatch.setattr(publication, "current", lambda *_: None)
+    client = Client()
+
+    def deliver(revision):
+        files = (
+            {path: template.format(revision).encode()}
+            if revision
+            else {planner.RUNTIME_RECIPES["azure-pricing"]: b"RUN apk add 'test>=1.2-r1'"}
+        )
+        report = {
+            "kind": "platform",
+            "source": SOURCE,
+            "status": "ready",
+            "scans": [],
+            "files": planner.file_hashes(files),
+        }
+        return publication.publish(client, {"source": SOURCE}, report, files, BOT, URL)
+
+    if orphan:
+        client.fail_before = "pulls"
+        with pytest.raises(OSError):
+            deliver(10)
+    else:
+        assert deliver(10)["status"] == "created"
+    writes = list(client.writes)
+    for older in (9, None):
+        with pytest.raises(acquisition.EvidenceChanging, match="platform"):
+            deliver(older)
+        assert client.writes == writes
+    assert deliver(11)["status"] == ("created" if orphan else "updated")
+    assert deliver(11)["status"] == "unchanged"
+    client.pulls[0].update(state="closed", merged_at=AT)
+    assert deliver(None)["status"] == "created"
+
+
 def test_platform_branch_and_title_survive_create_retry_and_refresh(monkeypatch):
     class Client(FakeGitHub):
         branch = remediation.PlatformGitHub.branch

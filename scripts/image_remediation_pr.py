@@ -23,7 +23,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from image_remediation import proposal_files, qualify
 from image_remediation_evidence import EvidenceChanging, current, deferred
 from plan_go_remediation import PROXY
-from plan_platform_remediation import NUGET, RUNTIME_RECIPES
+from plan_platform_remediation import NUGET, RUNTIME_RECIPES, package_pins
 from platform_positive_replay import CASES as REPLAY_CASES
 from report_stuck_releases import as_code
 
@@ -382,9 +382,21 @@ def owned(
         raw = base64.b64decode(blob["content"])
         if hashlib.sha256(raw).hexdigest() != state["files"][item["filename"]]:
             raise ValueError("Remediation branch content differs from its ownership marker")
-        if branch == "bot/chrome-image-update" and proposed is not None:
+        if proposed is None:
+            continue
+        path = item["filename"]
+        if branch == "bot/platform-image-remediation":
+            previous = package_pins(path, raw)
+            following = package_pins(path, proposed[path]) if path in proposed else {}
+            if any(
+                name not in following or following[name] < pin for name, pin in previous.items()
+            ):
+                raise EvidenceChanging(
+                    f"The platform proposal would lower or drop an owned pin in {path}"
+                )
+        if branch == "bot/chrome-image-update":
             current_pin = chrome.pin(raw.decode())
-            next_pin = chrome.pin(proposed[item["filename"]].decode())
+            next_pin = chrome.pin(proposed[path].decode())
             if chrome.version(next_pin["version"]) < chrome.version(current_pin["version"]):
                 raise EvidenceChanging("The owned branch already proposes a newer Chrome package")
             if (
@@ -613,7 +625,9 @@ def publish(
         if head is not None:
             if previous is None:
                 raise ValueError("Remediation branch was modified by another writer")
-            owned(client, head, previous, bot, files)
+            # A merged proposal is history, but its pending successor still owns the branch.
+            active = pull["state"] == "open" or previous == state.get("pending")
+            owned(client, head, previous, bot, files if active else None)
         elif pull["state"] == "open":
             raise ValueError("Open remediation pull request lost its branch")
         if pull["state"] == "closed":

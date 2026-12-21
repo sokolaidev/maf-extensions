@@ -1071,7 +1071,7 @@ class FakeGitHub(publication.GitHub):
             SOURCE: {"tree": {"sha": "base-tree"}, "committer": {"date": AT}}
         }
         self.fail_after = None
-        self.fail_before = None
+        self.fail_before: str | None = None
         self.body_edit_after = None
         self.head_edit_after_tree = None
         self.race = False
