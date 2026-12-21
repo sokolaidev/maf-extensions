@@ -2,6 +2,19 @@
 
 All notable changes to `maf-sandbox-bicep` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this project has not yet reached a stable API, so every release before `1.0.0` may include breaking changes.
 
+## [0.30.0](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-bicep-v0.29.0...maf-sandbox-bicep-v0.30.0) (2026-12-21)
+
+
+### Features
+
+* **bicep:** refresh the packaged diagnostic catalog ([#3628](https://github.com/sokolaidev/maf-extensions/issues/3628)) ([0abf75f](https://github.com/sokolaidev/maf-extensions/commit/0abf75f927ce3f889bd54e3e6bde684c3d45c452))
+* support MAF 1.29 across sandbox tools, compaction and Cachebench ([#3590](https://github.com/sokolaidev/maf-extensions/issues/3590)) ([174e2cb](https://github.com/sokolaidev/maf-extensions/commit/174e2cb18832f9668794974b9194446d2d6969d3))
+
+
+### Fixes
+
+* use POSIX pax tar headers in source distributions ([#3550](https://github.com/sokolaidev/maf-extensions/issues/3550)) ([38961a3](https://github.com/sokolaidev/maf-extensions/commit/38961a31e07445364fb95aad4172d22d480fc9a4))
+
 ## [0.29.0](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-bicep-v0.28.1...maf-sandbox-bicep-v0.29.0) (2026-12-16)
 
 
