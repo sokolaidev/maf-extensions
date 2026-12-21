@@ -2943,6 +2943,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._record_batch_asked: Callable[[tuple[str, ...]], None] | None = None
         #: The last message of each record this pass's rewrites left to a background merge.
         self._rewrites_deferred: list[Message] = []
+        #: Whether the last rewrite step had a request fail or refused by a rate limit.
+        self._rewrites_stopped = False
         self._record_work_current: Callable[[], bool] | None = None
         self._background_requests: _BackgroundRequests | None = None
         # The list the last per-call pass left, for the next call to start from; see
@@ -8661,14 +8663,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     if not size:
                         first += 1
                         continue
-                    judged = self._record_rewrites_rejected + self._record_rewrites_skipped
-                    rewritten = await self._rewrite_records(messages, start, first=first)
-                    if not rewritten and judged == (
-                        self._record_rewrites_rejected + self._record_rewrites_skipped
-                    ):
-                        # The summarizer failed, and the next batch would be asked of it too.
+                    changed = await self._rewrite_records(messages, start, first=first) or changed
+                    if self._rewrites_stopped:
+                        # The next batch would be asked of the same summarizer.
                         break
-                    changed = rewritten or changed
                     left = len(await off_loop(consolidatable_record_groups, messages))
                     first = max(first + 1, first + size - (records - left))
         except PartitionPaused:
@@ -8763,6 +8761,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         ):
             raise ValueError("rewrite_prompt must return a nonempty string for each attempt.")
         policy = _digest(json.dumps(prompts))
+        self._rewrites_stopped = False
         for attempt, prompt in enumerate(prompts, 1):
             self._check_chain_deadline()
             if attempt > 1 and not self._short_of_target(messages, start):
@@ -8794,7 +8793,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             elif outcome in {"rejected", "lossy", "incomplete"}:
                 self._record_rewrites_rejected += 1
                 self._refused_rewrites[key] = max(self._refused_rewrites.get(key, 0), attempt)
+            elif outcome == "failed":
+                self._rewrites_stopped = True
             elif outcome == "rate_limited":
+                self._rewrites_stopped = True
                 break
         return changed
 

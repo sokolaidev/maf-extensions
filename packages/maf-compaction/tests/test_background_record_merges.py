@@ -1623,6 +1623,30 @@ async def test_the_last_rewrite_reaches_a_record_only_a_refused_attempt_covered(
     assert _sent_values(messages) == {v for i in range(4) for v in _values(i)}
 
 
+@pytest.mark.parametrize("first_answer", ["Lossy.", None])
+async def test_the_last_rewrite_stops_when_the_summarizer_fails_after_a_refusal(first_answer):
+    """Neither a refusal nor an accepted attempt before the failure hides it."""
+    strategy, work, messages, model, _ = await merging_two(oldest=2)
+    strategy.harder_attempts = 2
+    keep, asked = model.rewrite, []
+
+    def rewrite(body):
+        asked.append(body)
+        if len(asked) == 1:
+            return first_answer or keep(body)
+        raise RuntimeError("summarizer down")
+
+    model.rewrite = rewrite
+    token = strategy._request_budget.set(_size(messages) // 4)
+    try:
+        with pytest.raises(CompactionBudgetExceeded):
+            await asyncio.wait_for(strategy(messages), 5)
+    finally:
+        strategy._request_budget.reset(token)
+        await work.close()
+    assert len(asked) == 2
+
+
 async def test_a_deadline_spent_on_the_last_rewrite_is_reported():
     events = []
     with observe_record_merges(lambda phase, event, details: events.append(event)):
