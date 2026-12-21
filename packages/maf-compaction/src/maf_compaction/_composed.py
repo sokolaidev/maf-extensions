@@ -8685,8 +8685,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
 
         The batch starts at the held record, so unheld ones before it, whose rewrites this pass
         already had its chance at, cannot fill it. A record left out earlier in the pass counts
-        though its worker has since refused it and holds nothing. The size is that of the first
-        attempt whose request fits, zero when none does.
+        though its worker has since refused it and holds nothing. The size is the smallest any
+        attempt fits, so the next batch starts at the first record one of them did not reach; zero
+        when none fits.
         """
         if self._background is None:
             return None
@@ -8704,7 +8705,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     )
                     for attempt in range(1, self.harder_attempts + 1)
                 )
-                return index, next((size for size in sizes if size), 0), len(groups)
+                return index, min((size for size in sizes if size), default=0), len(groups)
         return None
 
     def _note_chain_timeout(self) -> None:

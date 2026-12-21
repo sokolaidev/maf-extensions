@@ -59,6 +59,7 @@ from maf_compaction._composed import _RecordAnswer, _RecordMergeWork, _transcrip
 from maf_compaction._preserve import set_preserved
 from maf_compaction._record_replay import journal_edit_states
 from maf_compaction._session import _RecordMergeRunMiddleware
+from maf_compaction._summary_input import summary_input_tokens
 from maf_compaction._toolsummary import (
     _distinctive_tokens,
     consolidatable_record_groups,
@@ -1587,6 +1588,38 @@ async def test_the_last_rewrite_tries_an_attempt_whose_prompt_fits():
     finally:
         strategy._request_budget.reset(token)
         await work.close()
+    assert _sent_values(messages) == {v for i in range(4) for v in _values(i)}
+
+
+async def test_the_last_rewrite_reaches_a_record_only_a_refused_attempt_covered():
+    """Attempt one takes both held records and is refused; attempt two fits one at a time."""
+    strategy, work, messages, model, _ = await merging_two()
+    strategy.harder_attempts = 2
+    prompts = [strategy.rewrite_prompt(1), strategy.rewrite_prompt(2) + " Long." * 1_000]
+    strategy.rewrite_prompt = lambda attempt: prompts[attempt - 1]
+    bodies = record_bodies(messages, consolidatable_record_groups(messages)[:2])
+    pair = composed_module._numbered_records(bodies)
+    strategy.record_request_input_tokens = (
+        summary_input_tokens(prompts[1], pair, tokenizer=TOKENIZER) - 1
+    )
+    keep = model.rewrite
+    model.rewrite = lambda body: (
+        "Lossy." if {_values(0)[0], _values(1)[0]} <= set(_VALUE.findall(body)) else keep(body)
+    )
+    # Reached only once records 0 and 1 are both rewritten.
+    token = strategy._request_budget.set(_size(messages) // 3)
+    try:
+        await asyncio.wait_for(strategy(messages), 5)
+    finally:
+        strategy._request_budget.reset(token)
+        await work.close()
+    rewritten = [
+        set(_VALUE.findall(body))
+        for prompt, body in model.requests
+        if _base_prompt(prompt) != strategy.merge_prompt
+    ]
+    assert set(_values(0)) in rewritten
+    assert any(set(_values(1)) <= r and not r & set(_values(0)) for r in rewritten)
     assert _sent_values(messages) == {v for i in range(4) for v in _values(i)}
 
 
