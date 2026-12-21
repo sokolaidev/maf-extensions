@@ -89,9 +89,10 @@ def acquire_plan(root: Path, directories: list[Path]) -> dict[str, Any]:
     if not directories or len({path.parent for path in directories}) != 1:
         raise ValueError("Expected one retained monitoring directory")
     vendor = vendor_fix_evidence.acquire(directories[0].parent.parent / "vendor-security")
+    required = bundled.targets(directories)
     owner = (
-        bundled.acquire(root, directories[0].parent.parent / "playwright-security")
-        if bundled.needed(directories)
+        bundled.acquire(root, directories[0].parent.parent / "playwright-security", required)
+        if required
         else None
     )
     return plan(root, directories, vendor=vendor, owner=owner)
