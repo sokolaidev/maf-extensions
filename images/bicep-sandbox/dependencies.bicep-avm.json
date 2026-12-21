@@ -1,5 +1,5 @@
 {
-  "bicep_version": "0.49.2",
+  "bicep_version": "0.50.24",
   "excluded": [
     {
       "reason": "This initial profile covers virtual networks and storage accounts only; add reviewed pins to the policy before using other resources offline.",
@@ -20,6 +20,6 @@
       "reference": "br/public:avm/res/storage/storage-account:0.31.0"
     }
   ],
-  "policy_sha256": "95b19dfe7997dbe7007ab044d57ae365378f3ceb6075af8263e46658f2708bfe",
+  "policy_sha256": "f11a4600ce520797a3fa84fe19c960badbb1910357a9d1827671f85eff938a15",
   "schema": 1
 }
