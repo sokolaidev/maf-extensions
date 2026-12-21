@@ -8,16 +8,18 @@ from typing import Any
 
 import pytest
 from agent_framework import Message
-from agent_framework._compaction import annotate_message_groups, set_excluded
+from agent_framework._compaction import annotate_message_groups, group_messages, set_excluded
 from test_superseded import TOKENIZER, _on, _read, _slice, _strategy, _write
 
 from maf_compaction._record_replay import RECORD_ANCHOR_EXCLUDE_REASON
 from maf_compaction._superseded_records import SupersededRecordReads, superseded_record_reads
 from maf_compaction._toolsummary import (
+    RECORD_CITES_KEY,
     RECORD_DROP_EXCLUDE_REASON,
     active_record_groups,
     build_record_message,
     drop_record_groups,
+    tool_group_key,
 )
 
 _OLD = "alpha-111 alpha-222"
@@ -195,3 +197,28 @@ def test_a_merge_of_a_merged_record_is_followed_to_the_last_one() -> None:
     assert found is not None
     assert (found.records, found.standing, found.reads, found.covered) == (1, 1, 1, 3)
     assert found.record_tokens == TOKENIZER.count_tokens(text)
+
+
+def _covered_by_the_second_record(later: Message) -> list[Message]:
+    earlier = build_record_message("the lookups all completed.")
+    return [*_covered(_read("r1", body=_OLD)), earlier, later, *_write("w1")]
+
+
+@pytest.mark.parametrize("marked", [False, True], ids=["quoted", "marked"])
+def test_a_read_the_next_record_left_uncovered_counts_for_the_later_one(marked: bool) -> None:
+    text = "a.txt was read." if marked else _OLD
+    later = build_record_message(text)
+    messages = _covered_by_the_second_record(later)
+    if marked:
+        annotate_message_groups(messages)
+        key = tool_group_key(messages, group_messages(messages)[0])
+        later.additional_properties[RECORD_CITES_KEY] = [key]
+    found = _measure(messages)
+    assert found is not None
+    assert (found.records, found.standing, found.reads, found.covered) == (1, 2, 1, 1)
+    assert found.record_tokens == TOKENIZER.count_tokens(text)
+
+    drop_record_groups(messages, active_record_groups(messages)[:1])
+    kept = _measure(messages)
+    assert kept is not None
+    assert (kept.records, kept.standing, kept.reads) == (1, 1, 1)

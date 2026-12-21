@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections import defaultdict
-from collections.abc import Collection, Iterable
+from collections import Counter, defaultdict
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
-from agent_framework._compaction import EXCLUDE_REASON_KEY
+from agent_framework._compaction import EXCLUDE_REASON_KEY, group_messages
 
 from ._record_replay import (
     LINEAGE_KEY,
@@ -23,10 +23,14 @@ from ._superseded import (
 )
 from ._toolsummary import (
     CONSOLIDATE_EXCLUDE_REASON,
+    RECORD_CITES_KEY,
     RECORD_DROP_EXCLUDE_REASON,
     RECORD_VALUE_SEPARATORS,
+    _distinctive_tokens,  # pyright: ignore[reportPrivateUsage]
+    _group_result_text,  # pyright: ignore[reportPrivateUsage]
     active_record_groups,
     record_bodies,
+    tool_group_key,
 )
 
 if TYPE_CHECKING:
@@ -37,7 +41,7 @@ SUPERSEDED_RECORDS_LOG: Final[str] = (
     "record_tokens=%d, estimated_tokens=%d"
 )
 
-_SEPARATORS_TO_SPACES: Final = str.maketrans(dict.fromkeys(RECORD_VALUE_SEPARATORS, " "))
+_SEPARATORS_TO_SPACES: Final = str.maketrans(dict.fromkeys(f"{RECORD_VALUE_SEPARATORS}=", " "))
 
 
 #: How a merge's source key starts when its second field is the lineage of what it wrote.
@@ -132,6 +136,67 @@ def _record_owners(
     return owners
 
 
+def _record_text(message: Message) -> str:
+    """The text of a record a merge replaced or a drop took, call results included."""
+    return "\n".join(
+        [
+            message.text,
+            *(
+                _result_text(content)
+                for content in message.contents
+                if content.type == "function_result"
+            ),
+        ]
+    )
+
+
+def _first_records(
+    messages: list[Message],
+    standing: Mapping[int, dict[str, Any]],
+    held: Collection[int],
+) -> dict[int, int]:
+    """Return, for each covered message, the record the group it belongs to went behind.
+
+    A group the next record leaves uncovered can be covered by a later one. So the evidence a
+    group is covered by is read, as the record phase reads it: the first record behind it that
+    marks it, else the one quoting most of its distinctive values, the first of several. A group
+    no record marks or quotes was covered by name, and is taken as the next record's.
+
+    Results are only split into words and matched against the values the records quote: reading
+    each one's own distinctive values takes seconds on a long history, and would push the
+    entries the passes need out of their token cache.
+    """
+    order = sorted(held)
+    texts = dict(zip(standing, record_bodies(messages, list(standing.values())), strict=True))
+    marking: defaultdict[str, list[int]] = defaultdict(list)
+    quoting: defaultdict[str, list[int]] = defaultdict(list)
+    for index in order:
+        text = texts[index] if index in texts else _record_text(messages[index])
+        for value in _distinctive_tokens(text):
+            quoting[value].append(index)
+        for key in messages[index].additional_properties.get(RECORD_CITES_KEY, ()):
+            marking[str(key)].append(index)
+    first: dict[int, int] = {}
+    for group in group_messages(messages):
+        start, end = int(group["start_index"]), int(group["end_index"])
+        covered = [index for index in range(start, end + 1) if _is_covered(messages[index])]
+        after = bisect_right(order, end)
+        if not covered or after == len(order):
+            continue
+        marks = marking.get(tool_group_key(messages, group) or "", [])
+        quotes = Counter(
+            index
+            for value in quoting.keys() & set(_words(_group_result_text(messages, group)))
+            for index in quoting[value]
+            if index > end
+        )
+        record = next((index for index in marks if index > end), None)
+        if record is None:
+            record = min(quotes, key=lambda index: (-quotes[index], index), default=order[after])
+        first.update(dict.fromkeys(covered, record))
+    return first
+
+
 def superseded_record_reads(
     messages: list[Message],
     stage: SupersededResourceCompactionStrategy,
@@ -140,7 +205,7 @@ def superseded_record_reads(
 ) -> SupersededRecordReads | None:
     """Judge the reads behind each standing record by the stage's own rules, editing nothing.
 
-    A covered group stays in the list, excluded, in front of the record written for it. Its
+    A covered group stays in the list, excluded, in front of the record that covers it. Its
     reads count for the standing records that carry that record's text now, by the accepted
     ``edits``, and for none once it was dropped. None when no standing record covers a read.
     """
@@ -148,17 +213,14 @@ def superseded_record_reads(
     if not records:
         return None
     owners = _record_owners(messages, edits, records.keys())
-    order = sorted(owners)
     behind: dict[int, frozenset[int]] = {}
     members: defaultdict[int, list[Message]] = defaultdict(list)
-    for index, message in enumerate(messages):
-        if not _is_covered(message):
-            continue
-        after = bisect_right(order, index)
-        if after < len(order) and (owned := owners[order[after]]):
-            behind[id(message)] = owned
-            for record in owned:
-                members[record].append(message)
+    first = _first_records(messages, records, owners)
+    for index, record in first.items():
+        if owned := owners[record]:
+            behind[id(messages[index])] = owned
+            for owner in owned:
+                members[owner].append(messages[index])
     reads, superseded = stage.superseded_reads(messages)
     covered = sum(id(message) in behind for message, _ in reads)
     if not covered:
