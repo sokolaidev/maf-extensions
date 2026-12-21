@@ -145,7 +145,7 @@ def evidence(output: bytes, *, published: dict[str, Any] | None = None) -> dict[
                 finding["ruleId"]
                 for run in runs
                 for finding in run["results"]
-                if finding["level"] == "error"
+                if finding.get("level", "warning") == "error"
             }
         )
         if (

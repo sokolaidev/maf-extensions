@@ -129,7 +129,38 @@ def test_generated_json_has_platform_independent_fingerprints(tmp_path):
     assert path.read_bytes() == b'{\n  "schema": 1\n}\n'
 
 
-@pytest.mark.parametrize("rules,code", [(["BCP190"], 1), ([], 1), (["BCP035"], 2)])
+def test_restore_and_offline_probes_use_only_the_prepared_cache(tmp_path, monkeypatch):
+    output = tmp_path / "prepared"
+    policy_path = CONTEXT / "dependencies.bicep-avm.policy.json"
+    policy = deps.load_policy(policy_path)
+    calls = []
+
+    def run(command, **kwargs):
+        if command[1] == "--version":
+            version = f"Bicep CLI version {policy['bicep_version']} (test)"
+            return subprocess.CompletedProcess(command, 0, stdout=version)
+        calls.append(command[1])
+        assert kwargs["env"]["BICEP_ARTIFACT_CACHE_DIR"] == str(output.resolve() / "cache")
+        config = kwargs["cwd"] / "bicepconfig.json"
+        if command[1] == "restore":
+            assert not config.exists()
+            return subprocess.CompletedProcess(command, 0)
+        assert "--no-restore" in command
+        assert "cacheRootDirectory" not in json.loads(config.read_bytes())
+        report = {"runs": [{"results": [{"ruleId": "BCP035", "level": "error"}]}]}
+        return subprocess.CompletedProcess(command, 1, stderr=json.dumps(report))
+
+    monkeypatch.setenv("BICEP_ARTIFACT_CACHE_DIR", "unrelated")
+    monkeypatch.setattr(deps.subprocess, "run", run)
+    monkeypatch.setattr(deps, "verify_module", lambda cache, entry: entry)
+    deps.prepare(policy_path, CONTEXT / "dependencies.bicep-avm.json", output)
+    deps.verify_offline(output)
+    assert calls == ["restore"] + ["build"] * len(policy["modules"])
+
+
+@pytest.mark.parametrize(
+    "rules,code", [(["BCP190"], 1), (["BCP468", "BCP035"], 1), ([], 1), (["BCP035"], 2)]
+)
 def test_offline_probe_refuses_missing_modules_and_unexplained_failures(
     tmp_path, monkeypatch, rules, code
 ):

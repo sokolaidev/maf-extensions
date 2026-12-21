@@ -1,8 +1,8 @@
 FROM cgr.dev/chainguard/wolfi-base:latest@sha256:94fa13e26d449f7d78dbcd02d12ea37a0da80d24fcc3e1f17b95d515dec607a7 AS assembled
 
-ARG BICEP_VERSION=v0.49.2
+ARG BICEP_VERSION=v0.50.24
 # SHA-256 of that version's bicep-linux-x64; bump it with BICEP_VERSION.
-ARG BICEP_SHA256=0ab9de90c2493f206f8281bae74f9ee2d5ed3605548dab1adf41fef185e1f7c5
+ARG BICEP_SHA256=34ed5bae619f0f3ed2a131ea8b297a4a7236ca848ff31118a36732b52885a01f
 
 # Without `icu` the Bicep CLI aborts at startup: "Couldn't find a valid ICU package".
 RUN apk upgrade --no-cache && apk add --no-cache ca-certificates-bundle icu libstdc++ libssl3 \
