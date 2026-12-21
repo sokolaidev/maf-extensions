@@ -13,6 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import chrome_repository as chrome
 import replacement_image_request as replacement
 from container_release import REPOSITORY, ROOT, read, write
 from container_release_history import GitHub, HistoryAdvanced, decode, encode, positive_id
@@ -346,7 +347,13 @@ def body(state: dict[str, Any], report: dict[str, Any], evidence_url: str) -> st
     return with_marker(text, state)
 
 
-def owned(client: GitHub, head: str, state: dict[str, Any], bot: str) -> None:
+def owned(
+    client: GitHub,
+    head: str,
+    state: dict[str, Any],
+    bot: str,
+    proposed: dict[str, bytes] | None = None,
+) -> None:
     """Refuse changes outside the last recorded bot commit and its bounded file set."""
     if head != state.get("head"):
         raise ValueError("Remediation branch was modified outside automation")
@@ -375,6 +382,16 @@ def owned(client: GitHub, head: str, state: dict[str, Any], bot: str) -> None:
         raw = base64.b64decode(blob["content"])
         if hashlib.sha256(raw).hexdigest() != state["files"][item["filename"]]:
             raise ValueError("Remediation branch content differs from its ownership marker")
+        if branch == "bot/chrome-image-update" and proposed is not None:
+            current_pin = chrome.pin(raw.decode())
+            next_pin = chrome.pin(proposed[item["filename"]].decode())
+            if chrome.version(next_pin["version"]) < chrome.version(current_pin["version"]):
+                raise EvidenceChanging("The owned branch already proposes a newer Chrome package")
+            if (
+                next_pin["version"] == current_pin["version"]
+                and next_pin["sha256"] != current_pin["sha256"]
+            ):
+                raise ValueError("Chrome archive changed without a version change")
 
 
 def signing_key() -> rsa.RSAPrivateKey:
@@ -420,7 +437,9 @@ def commit_message(client: GitHub, state: dict[str, Any]) -> str:
     )
 
 
-def orphan(client: GitHub, head: str, bot: str) -> dict[str, Any]:
+def orphan(
+    client: GitHub, head: str, bot: str, proposed: dict[str, bytes] | None = None
+) -> dict[str, Any]:
     """Admit only a marked bot commit with unchanged parents and bounded file contents."""
     commit = request(client, f"git/commits/{head}")
     matches = re.findall(r"<!-- " + COMMIT_MARKER + r" (.+?) -->", commit["message"])
@@ -463,7 +482,7 @@ def orphan(client: GitHub, head: str, bot: str) -> dict[str, Any]:
     ):
         raise ValueError("Unclaimed remediation branch has invalid commit ownership")
     previous = {"head": head, "base": state["base"], "files": state["files"]}
-    owned(client, head, previous, bot)
+    owned(client, head, previous, bot, proposed)
     return previous
 
 
@@ -594,13 +613,13 @@ def publish(
         if head is not None:
             if previous is None:
                 raise ValueError("Remediation branch was modified by another writer")
-            owned(client, head, previous, bot)
+            owned(client, head, previous, bot, files)
         elif pull["state"] == "open":
             raise ValueError("Open remediation pull request lost its branch")
         if pull["state"] == "closed":
             pull = None
     elif head is not None:
-        previous = orphan(client, head, bot)
+        previous = orphan(client, head, bot, files)
     base = (
         checked_base
         if report.get("kind") == "replacement-release" and checked_base
