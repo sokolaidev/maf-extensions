@@ -5,6 +5,7 @@ import logging
 from contextlib import suppress
 from contextvars import ContextVar
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 from agent_framework import (
@@ -1445,19 +1446,22 @@ async def test_background_batch_search_yields_to_the_next_pass(batch_fits, share
     assert len(model.requests) == len(requests)
 
 
-async def merging_oldest_two():
-    """A worker waiting on its merge of records 0 and 1, beside records 2 and 3 it has not asked."""
+async def merging_two(oldest=0):
+    """A worker waiting on its merge of records ``oldest`` and the next, of four written ones."""
     entered, release = asyncio.Event(), asyncio.Event()
 
     class Waiting(_Summarizer):
         async def get_response(self, messages, **kwargs):
-            if not entered.is_set():
+            if not entered.is_set() and _values(oldest)[0] in messages[-1].text:
                 entered.set()
                 await release.wait()
             return await super().get_response(messages, **kwargs)
 
     model = Waiting()
     model.rewrite = model.merge
+    if oldest:
+        # Refused, so the worker goes on to the next batch.
+        model.merge = lambda body: model.rewrite(body) if _values(oldest)[0] in body else "Lossy."
     messages = _history(4)
     # The records as written ones: an over-budget pass reshapes model-made ones before it rewrites.
     await _strategy(_Summarizer(), budget=_size(messages) - 50, share=None)(messages)
@@ -1478,7 +1482,7 @@ async def test_an_over_budget_rewrite_leaves_out_the_records_a_worker_is_merging
     """A rewrite of a record the worker merges makes its paid-for answer unusable (#3618)."""
     events = []
     with observe_record_merges(lambda phase, event, details: events.append((event, details))):
-        strategy, work, messages, model, release = await merging_oldest_two()
+        strategy, work, messages, model, release = await merging_two()
         worker = running(work)
         token = strategy._request_budget.set(_size(messages) - 50)
         try:
@@ -1509,7 +1513,7 @@ async def test_an_over_budget_rewrite_leaves_out_the_records_a_worker_is_merging
 
 async def test_a_pass_only_a_held_record_can_bring_into_budget_rewrites_it():
     """The worker's answer is given up before the pass drops a record or refuses the call."""
-    strategy, work, messages, model, _ = await merging_oldest_two()
+    strategy, work, messages, model, _ = await merging_two()
     # Rewriting the two free records alone does not reach this budget.
     token = strategy._request_budget.set(_size(messages) // 2)
     try:
@@ -1521,6 +1525,84 @@ async def test_a_pass_only_a_held_record_can_bring_into_budget_rewrites_it():
     assert set(_VALUE.findall(rewritten[0])) == {*_values(2), *_values(3)}
     assert {*_values(0), *_values(1)} <= set(_VALUE.findall(" ".join(rewritten[1:])))
     assert _sent_values(messages) == {v for i in range(4) for v in _values(i)}
+
+
+@pytest.mark.parametrize("before", ["free", "held"])
+async def test_the_last_rewrite_reaches_a_held_batch_behind_a_refused_one(before):
+    """Refused records ahead of a held batch, held or not, must not keep it from being tried."""
+    strategy, work, messages, model, _ = await merging_two(oldest=2)
+    assert len(work._merging) == 2
+    if before == "free":
+        del work._merging[0]
+    keep = model.rewrite
+    model.rewrite = lambda body: "Lossy." if _values(0)[0] in body else keep(body)
+    token = strategy._request_budget.set(_size(messages) - 50)
+    try:
+        await asyncio.wait_for(strategy(messages), 5)
+    finally:
+        strategy._request_budget.reset(token)
+        await work.close()
+    rewritten = [b for p, b in model.requests if _base_prompt(p) != strategy.merge_prompt]
+    assert [set(_VALUE.findall(body)) for body in rewritten] == [
+        {*_values(0), *_values(1)},
+        {*_values(2), *_values(3)},
+    ]
+    assert _sent_values(messages) == {v for i in range(4) for v in _values(i)}
+
+
+async def test_a_deadline_spent_on_the_last_rewrite_is_reported():
+    events = []
+    with observe_record_merges(lambda phase, event, details: events.append(event)):
+        strategy, work, messages, model, _ = await merging_two()
+        strategy.harder_attempts = 2
+        strategy.chain_seconds = 60
+        check, spent = strategy._check_chain_deadline, []
+
+        def refuse(body):
+            if _values(0)[0] in body:
+                spent.append(True)
+            return "Lossy."
+
+        def deadline():
+            if spent:
+                raise composed_module._ChainTimeSpent
+            check()
+
+        model.rewrite = refuse
+        strategy._check_chain_deadline = deadline
+        token = strategy._request_budget.set(_size(messages) // 2)
+        try:
+            with pytest.raises(CompactionBudgetExceeded):
+                await asyncio.wait_for(strategy(messages), 5)
+        finally:
+            strategy._request_budget.reset(token)
+            await work.close()
+    assert spent
+    assert strategy.chain_timeouts == 1
+    assert events.count("deadline") == 1
+
+
+async def test_a_worker_that_finishes_during_the_lookup_still_holds_its_records():
+    strategy, work, messages, _, _ = await merging_two()
+    held = work.held_records(messages)
+    assert len(held) == 2
+    task, finished = work._task, []
+
+    class Finishing(list):
+        """Read as empty just before the worker publishes its answer and ends."""
+
+        def __iter__(self):
+            finished.append(True)
+            return super().__iter__()
+
+    work._task = SimpleNamespace(done=lambda: bool(finished))
+    work._ready = Finishing()
+    try:
+        assert work.held_records(messages) == held
+        assert finished
+    finally:
+        work._task, work._ready = task, []
+        await work.close()
 
 
 async def test_pending_background_work_does_not_bypass_the_sending_budget():

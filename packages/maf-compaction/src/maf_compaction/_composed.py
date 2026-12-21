@@ -1377,12 +1377,14 @@ class _RecordMergeWork:
         record rewritten in between makes the paid-for answer unusable (``sources_edited``,
         #3618). A batch the worker refused stays held as long, and is rewritten on a later pass.
         """
+        # Read first: a worker publishes its answer before it is done, so one of the two holds it.
+        working = self._task is not None and not self._task.done()
         batches = [
             (item.record_lineages, item.captured_guarded, item.searched_guarded)
             for item in list(self._ready)
             if isinstance(item, _PreparedMerge) and item.record_lineages
         ]
-        if self._holds_merges() or (self._task is not None and not self._task.done()):
+        if working or self._holds_merges():
             batches.extend(list(self._merging))
         held: set[int] = set()
         for guards in dict.fromkeys(batch[1:] for batch in batches):
@@ -5992,14 +5994,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             except PartitionPaused:
                 changed = kept != (len(self._kept_records), self._user_summaries_merged) or changed
             except _ChainTimeSpent:
-                self._merge_event("deadline")
-                self._chain_timeouts += 1
+                self._note_chain_timeout()
                 changed = kept != (len(self._kept_records), self._user_summaries_merged) or changed
-                logger.warning(
-                    "Compaction stopped starting last-resort summary work after %.3f seconds; "
-                    "completed reductions are retained and remaining batches stay eligible.",
-                    self.chain_seconds,
-                )
             finally:
                 self._chain_deadline.reset(token)
                 await off_loop(self._refresh_merge_coverage, messages)
@@ -8641,26 +8637,71 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         Losing the worker's answer costs a summarizer request; the only steps left after this
         one drop whole records or refuse the call.
         """
-        background = self._background
         if (
-            background is None
+            self._background is None
+            or not self.harder_attempts
             or (deadline is not None and monotonic() >= deadline)
-            or not await off_loop(self._over, messages)
-            or not await off_loop(background.held_records, messages)
         ):
             return False
+        changed = False
         kept = len(self._kept_records)
+        first = 0
         token = self._chain_deadline.set(deadline)
         try:
             with _yielding_when(over_budget=True, policy=self.overflow_policy):
-                return await self._rewrite_records(messages, start, include_held=True)
-        except (PartitionPaused, _ChainTimeSpent):
-            return kept != len(self._kept_records)
+                while await off_loop(self._over, messages):
+                    found = await off_loop(self._next_held_batch, messages, first)
+                    if found is None:
+                        break
+                    first, size, records = found
+                    if not size:
+                        first += 1
+                        continue
+                    judged = self._record_rewrites_rejected + self._record_rewrites_skipped
+                    rewritten = await self._rewrite_records(messages, start, first=first)
+                    if not rewritten and judged == (
+                        self._record_rewrites_rejected + self._record_rewrites_skipped
+                    ):
+                        # The summarizer failed, and the next batch would be asked of it too.
+                        break
+                    changed = rewritten or changed
+                    left = len(await off_loop(consolidatable_record_groups, messages))
+                    first = max(first + 1, first + size - (records - left))
+        except PartitionPaused:
+            pass
+        except _ChainTimeSpent:
+            self._note_chain_timeout()
         finally:
             self._chain_deadline.reset(token)
+        return changed or kept != len(self._kept_records)
+
+    def _next_held_batch(self, messages: list[Message], first: int) -> tuple[int, int, int] | None:
+        """The next held record from ``first`` on, its batch's size and how many records there are.
+
+        The batch starts at the held record, so unheld ones before it, whose rewrites this pass
+        already had its chance at, cannot fill it.
+        """
+        if self._background is None:
+            return None
+        held = self._background.held_records(messages)
+        groups = consolidatable_record_groups(messages)
+        for index in range(first, len(groups)):
+            if int(groups[index]["end_index"]) in held:
+                batch, _ = self._bounded_records(messages, self.rewrite_prompt(1), first=index)
+                return index, len(batch), len(groups)
+        return None
+
+    def _note_chain_timeout(self) -> None:
+        self._merge_event("deadline")
+        self._chain_timeouts += 1
+        logger.warning(
+            "Compaction stopped starting last-resort summary work after %.3f seconds; "
+            "completed reductions are retained and remaining batches stay eligible.",
+            self.chain_seconds,
+        )
 
     async def _rewrite_records(
-        self, messages: list[Message], start: _ChainStart, *, include_held: bool = False
+        self, messages: list[Message], start: _ChainStart, *, first: int | None = None
     ) -> bool:
         """Step c: rewrite the record harder, up to :attr:`harder_attempts` times on this pass.
 
@@ -8668,8 +8709,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         a rewrite is a harder merge, and the prompt says so. Each attempt is judged against the
         records as they stand when it is made, so a kept attempt raises the bar for the next.
         A record whose result this model call carried in is not handed over, as step a does
-        not merge it. Nor is one a background merge holds, unless ``include_held``: see
-        :meth:`_RecordMergeWork.held_records`.
+        not merge it. Nor is one a background merge holds: see
+        :meth:`_RecordMergeWork.held_records`. ``first`` has the batch start at that record
+        instead, held or not.
 
         **A refusal forecloses its own attempt and every milder one, on that record, for the
         run under the same prompts.** Remembered by transcript, source count and the complete
@@ -8708,9 +8750,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._check_chain_deadline()
             if attempt > 1 and not self._short_of_target(messages, start):
                 break
-            groups, bodies = await off_loop(
-                self._bounded_records, messages, prompt, include_held=include_held
-            )
+            groups, bodies = await off_loop(self._bounded_records, messages, prompt, first=first)
             if not groups:
                 continue
             transcript = await off_loop(_numbered_records, bodies)
@@ -8742,11 +8782,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         return changed
 
     def _bounded_records(
-        self, messages: list[Message], prompt: str, *, include_held: bool = False
+        self, messages: list[Message], prompt: str, *, first: int | None = None
     ) -> tuple[list[dict[str, Any]], list[str]]:
         groups = consolidatable_record_groups(messages)
-        background = None if include_held else self._background
-        if background is not None and (held := background.held_records(messages)):
+        if first is not None:
+            groups = groups[first:]
+        elif self._background is not None and (held := self._background.held_records(messages)):
             # The oldest run of records no background merge holds, so the batch stays consecutive.
             free = [int(group["end_index"]) not in held for group in groups]
             start = next((index for index, is_free in enumerate(free) if is_free), len(free))
