@@ -25,11 +25,13 @@ from agent_framework._compaction import EXCLUDED_KEY, annotate_message_groups
 from agent_framework.observability import OBSERVABILITY_SETTINGS
 from test_record_budget import (
     _VALUE,
+    _base_prompt,
     _body,
     _history,
     _record_pair,
     _sent,
     _sent_values,
+    _size,
     _strategy,
     _Summarizer,
     _values,
@@ -1441,6 +1443,84 @@ async def test_background_batch_search_yields_to_the_next_pass(batch_fits, share
             await work.close()
     assert set(requests) <= {"background"}
     assert len(model.requests) == len(requests)
+
+
+async def merging_oldest_two():
+    """A worker waiting on its merge of records 0 and 1, beside records 2 and 3 it has not asked."""
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class Waiting(_Summarizer):
+        async def get_response(self, messages, **kwargs):
+            if not entered.is_set():
+                entered.set()
+                await release.wait()
+            return await super().get_response(messages, **kwargs)
+
+    model = Waiting()
+    model.rewrite = model.merge
+    messages = _history(4)
+    # The records as written ones: an over-budget pass reshapes model-made ones before it rewrites.
+    await _strategy(_Summarizer(), budget=_size(messages) - 50, share=None)(messages)
+    # One merge of two brings the records under this share, so the worker asks for nothing else.
+    strategy = _strategy(model, budget=100_000, share=0.008, cap=None)
+    strategy.harder_attempts = 1
+    strategy.record_merge_max_records = 2
+    work = _RecordMergeWork()
+    work.bind(strategy, None)
+    await strategy(messages)
+    await work.start(tool_reply())
+    await asyncio.wait_for(entered.wait(), 2)
+    return strategy, work, messages, model, release
+
+
+@pytest.mark.parametrize("answer_ready", [False, True])
+async def test_an_over_budget_rewrite_leaves_out_the_records_a_worker_is_merging(answer_ready):
+    """A rewrite of a record the worker merges makes its paid-for answer unusable (#3618)."""
+    events = []
+    with observe_record_merges(lambda phase, event, details: events.append((event, details))):
+        strategy, work, messages, model, release = await merging_oldest_two()
+        worker = running(work)
+        token = strategy._request_budget.set(_size(messages) - 50)
+        try:
+            if answer_ready:
+                # Published once the pass has taken in what was ready, before it rewrites.
+                fold = strategy._merge_user_summaries
+
+                async def published(messages):
+                    release.set()
+                    while not work._ready:
+                        await asyncio.sleep(0)
+                    return await fold(messages)
+
+                strategy._merge_user_summaries = published
+            await asyncio.wait_for(strategy(messages), 5)
+        finally:
+            strategy._request_budget.reset(token)
+        (rewritten,) = [b for p, b in model.requests if _base_prompt(p) != strategy.merge_prompt]
+        assert set(_VALUE.findall(rewritten)) == {*_values(2), *_values(3)}
+        release.set()
+        await worker
+        assert await work.apply_ready(messages)
+        await work.close()
+    assert not [d for _, d in events if d.get("reason") == "sources_edited"]
+    assert strategy.records_merged == 1
+    assert _sent_values(messages) == {v for i in range(4) for v in _values(i)}
+
+
+async def test_a_pass_only_a_held_record_can_bring_into_budget_rewrites_it():
+    """The worker's answer is given up before the pass drops a record or refuses the call."""
+    strategy, work, messages, model, _ = await merging_oldest_two()
+    # Rewriting the two free records alone does not reach this budget.
+    token = strategy._request_budget.set(_size(messages) // 2)
+    try:
+        await asyncio.wait_for(strategy(messages), 5)
+    finally:
+        strategy._request_budget.reset(token)
+        await work.close()
+    rewritten = [b for p, b in model.requests if _base_prompt(p) != strategy.merge_prompt]
+    assert set(_VALUE.findall(rewritten[0])) == {*_values(2), *_values(3)}
+    assert {*_values(0), *_values(1)} <= set(_VALUE.findall(" ".join(rewritten[1:])))
+    assert _sent_values(messages) == {v for i in range(4) for v in _values(i)}
 
 
 async def test_pending_background_work_does_not_bypass_the_sending_budget():
