@@ -21,5 +21,5 @@
   "packages/maf-sandbox-azure-pricing": "0.6.0",
   "packages/maf-sandbox-antivirus": "0.5.0",
   "packages/maf-sandbox-mxc": "0.6.0",
-  "packages/maf-sandbox-diagram": "0.1.0"
+  "packages/maf-sandbox-diagram": "0.2.0"
 }
