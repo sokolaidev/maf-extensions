@@ -9761,23 +9761,23 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     for part in wave
                 ]
                 try:
-                    await asyncio.gather(*tasks, return_exceptions=True)
+                    for task in tasks:
+                        # The first part to fail decides, and the parts before it stay resumable.
+                        answer = await task
+                        if answer is None:
+                            discard()
+                            return None
+                        usable = answer.usable_text()
+                        assert isinstance(usable, str)
+                        parts.append(usable)
+                        rows.extend(answer.prompt_rows)
+                        incomplete |= answer.incomplete
                 finally:
+                    # Nothing waits for a part whose answer the failure has already discarded.
                     for task in tasks:
                         if not task.done():
                             task.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
-                for task in tasks:
-                    # The first part to fail decides, and the parts before it stay resumable.
-                    answer = task.result()
-                    if answer is None:
-                        discard()
-                        return None
-                    usable = answer.usable_text()
-                    assert isinstance(usable, str)
-                    parts.append(usable)
-                    rows.extend(answer.prompt_rows)
-                    incomplete |= answer.incomplete
         except (_ChainTimeSpent, SummaryRateLimited, PromptJudgmentRefused):
             discard()
             if key is not None and parts:
