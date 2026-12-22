@@ -440,6 +440,8 @@ async def test_settled_exchanges_match_full_passes(
         if call >= 2:
             assert _settled_note(caplog) == _REUSED
         assert sent == await _compact(full, expected)
+        if call >= 2:
+            assert strategy._walk_counts[WalkCount.WALKS] == 0 < full._walk_counts[WalkCount.WALKS]
         assert included_token_count(actual) == included_token_count(expected)
         assert [m.to_dict() for m in actual] == [m.to_dict() for m in expected]
         assert strategy.session_state() == full.session_state()
