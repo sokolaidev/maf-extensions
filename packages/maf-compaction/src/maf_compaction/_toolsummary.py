@@ -1141,6 +1141,9 @@ def _settled_target_texts(
     """Each settled round's results as one text, or None where a full capture would not take it."""
     for i in range(start, len(messages), 2):
         call, result = messages[i : i + 2]
+        if result.role == "user":
+            yield i, None
+            continue
         matched = (_ATTRIBUTION_KEY in call.additional_properties) == (
             _ATTRIBUTION_KEY in result.additional_properties
         )

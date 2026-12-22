@@ -84,10 +84,12 @@ from maf_compaction._preserve import (
 )
 from maf_compaction._refetchable import notice_settings
 from maf_compaction._request import RECALL_PROMPT_KEY
+from maf_compaction._shed import positional_shed_sources
 from maf_compaction._summary_input import summary_input_tokens
 from maf_compaction._tool_rounds import (
     ROUND_SHAPES,
     SettledDecline,
+    SettledTools,
     _ordinary_call_ids,  # pyright: ignore[reportPrivateUsage]
     round_properties,
 )
@@ -188,7 +190,9 @@ class _Rebuilding:
         return [*copies, *self.carried_in]
 
     def answered(self, call: int) -> None:
-        response, result = _answer(call)
+        self.append(*_answer(call))
+
+    def append(self, response: Message, result: Message) -> None:
         self.store = [*self.store, *self.carried_in, response]
         self.carried_in = [result]
 
@@ -391,6 +395,175 @@ def _settled_note(caplog: pytest.LogCaptureFixture) -> str:
     (line,) = [r.getMessage() for r in caplog.records if "Compaction pass:" in r.getMessage()]
     _, note, rest = line.partition("; settled rounds")
     return note + rest.partition("; seconds:")[0]
+
+
+def _exchange(index: int) -> tuple[Message, Message]:
+    return (
+        Message("assistant", [f"Progress {index}."]),
+        Message("user", ["Please continue."], additional_properties={"host_loop": True}),
+    )
+
+
+@pytest.mark.parametrize("first", ["tool", "exchange"])
+@pytest.mark.parametrize("trigger", [0.0001, 0.9])
+async def test_settled_exchanges_match_full_passes(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, first: str, trigger: float
+) -> None:
+    strategy, _, _, handed = await _applied(9, 4)
+    full = _strategy(_Summarizer(), budget=strategy.max_input_tokens, cap=None)
+    for compactor in (strategy, full):
+        compactor.tool_results.trigger_fraction = trigger
+    full.restore_session_state(strategy.session_state())
+    monkeypatch.setattr(full, "_settled_tools", lambda *_: None)
+    host, reference = _Rebuilding(copy.deepcopy(handed)), _Rebuilding(copy.deepcopy(handed))
+    growth = [
+        "",
+        first,
+        "exchange",
+        "tool",
+        "tool exchange",
+        "exchange tool",
+        "exchange",
+        "exchange",
+    ]
+    for call, batch in enumerate(growth):
+        for loop in (host, reference):
+            for kind in batch.split():
+                if kind == "tool":
+                    loop.answered(call)
+                else:
+                    loop.append(*_exchange(call))
+        actual, expected = host.hand(), reference.hand()
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+            sent = await _compact(strategy, actual)
+        if call >= 2:
+            assert _settled_note(caplog) == _REUSED
+        assert sent == await _compact(full, expected)
+        if call >= 2:
+            assert strategy._walk_counts[WalkCount.WALKS] == 0 < full._walk_counts[WalkCount.WALKS]
+        assert included_token_count(actual) == included_token_count(expected)
+        assert [m.to_dict() for m in actual] == [m.to_dict() for m in expected]
+        assert strategy.session_state() == full.session_state()
+
+
+async def test_settled_exchanges_advance_the_record_wait_and_allow_user_compaction(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    strategy, _, _, handed = await _applied(9, 4)
+    full = _strategy(_Summarizer(), budget=strategy.max_input_tokens, cap=None)
+    for compactor in (strategy, full):
+        compactor.tool_results.trigger_fraction = 0.0001
+        compactor.user_turns.keep_tail_user_turns = 1
+        compactor.user_turns.min_band_share = 0
+    full.restore_session_state(strategy.session_state())
+    monkeypatch.setattr(full, "_settled_tools", lambda *_: None)
+    actual, expected = handed, copy.deepcopy(handed)
+    for call in range(7):
+        if call:
+            for messages in (actual, expected):
+                messages.extend(_answer(call) if call <= 4 else _exchange(call))
+        if call == 4:
+            strategy.user_trigger_fraction = full.user_trigger_fraction = 0.0001
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+            sent = await _compact(strategy, actual)
+        if call >= 4:
+            assert _settled_note(caplog) == _REUSED
+        assert sent == await _compact(full, expected)
+        assert [m.to_dict() for m in actual] == [m.to_dict() for m in expected]
+        assert strategy.session_state() == full.session_state()
+        assert strategy.user_passes_waited == full.user_passes_waited
+    assert strategy.user_passes_waited == 2
+    assert strategy.user_compactions == 1
+
+
+async def test_refused_exchanges_name_the_exchange_and_echoes_are_excluded(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    strategy, _, _, handed = await _applied(9, 4)
+    host = _Rebuilding(handed)
+    await _compact(strategy, host.hand())
+    host.answered(1)
+    await _compact(strategy, host.hand())
+
+    async def advance(reply: Message, following: Message) -> tuple[str, list[Message]]:
+        host.append(reply, following)
+        caplog.clear()
+        actual = host.hand()
+        with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+            await _compact(strategy, actual)
+        return _settled_note(caplog), actual
+
+    reply, user = _exchange(2)
+    user.additional_properties[PRESERVE_REASON_KEY] = "private value"
+    added, _ = await advance(reply, user)
+    boundary, _ = await advance(*_answer(3))
+    assert "added round" in added
+    assert "last round of the pass before" in boundary
+    for note in (added, boundary):
+        assert SettledDecline.EXCHANGE_PROPERTIES in note
+        assert PRESERVE_REASON_KEY in note and "private value" not in note
+    resumed, _ = await advance(*_answer(4))
+    assert resumed == _REUSED
+    echo, actual = await advance(Message("assistant", [RECORD_MARKER + " echo"]), _exchange(5)[1])
+    assert SettledDecline.EXCHANGE_ECHO in echo
+    assert actual[-2].additional_properties[EXCLUDED_KEY]
+
+
+def test_plain_exchanges_require_unlinked_user_text_and_a_reply_without_calls() -> None:
+    reply, user = _exchange(1)
+    reply.contents.insert(0, Content.from_text_reasoning(text="checking"))
+    assert _ordinary_call_ids(reply, user) == ()
+    assert _ordinary_call_ids(_answer(1)[0], user) is SettledDecline.EXCHANGE_CONTENT
+    assert _ordinary_call_ids(reply, Message("user", [])) is SettledDecline.EXCHANGE_CONTENT
+    user.additional_properties[RECALL_PROMPT_KEY] = True
+    assert _ordinary_call_ids(reply, user) is SettledDecline.EXCHANGE_PROPERTIES
+    del user.additional_properties[RECALL_PROMPT_KEY]
+    user.additional_properties[GROUP_ANNOTATION_KEY] = {SUMMARY_OF_GROUP_IDS_KEY: ["source"]}
+    assert _ordinary_call_ids(reply, user) is SettledDecline.EXCHANGE_EXCLUDED
+    del user.additional_properties[GROUP_ANNOTATION_KEY]
+    user.additional_properties[EXCLUDED_KEY] = True
+    assert _ordinary_call_ids(reply, user) is SettledDecline.EXCHANGE_EXCLUDED
+
+
+def test_exchanges_recheck_user_properties_ids_and_turn_boundaries() -> None:
+    strategy = _strategy(_Summarizer(), budget=1_000_000)
+
+    def measure(
+        steady: SettledTools, messages: list[Message], *, excluded: bool = False
+    ) -> int | SettledDecline:
+        return steady.measure(
+            messages,
+            steady.policy,
+            tokenizer=TOKENIZER,
+            budget=1_000_000,
+            trigger=10_000,
+            shed_ids=set(),
+            shed_groups=set(),
+            host_exclusions=excluded,
+        )
+
+    history = [*_history(0), *_exchange(1)]
+    steady = strategy._settled_tools(history, [], _size(history))
+    assert isinstance(steady, SettledTools)
+    grown = [*history, *_exchange(2)]
+    assert measure(steady, grown, excluded=True) is SettledDecline.EXCHANGE_HOST
+    assert measure(steady, grown) == _size(grown)
+    sources = steady.shed_sources(grown)
+    assert sources == positional_shed_sources(grown)
+    assert [group for _, group in sources] == [[history[-2]], [grown[-2]]]
+    grown[-1].contents[0].id = history[0].message_id
+    assert measure(steady, grown) is SettledDecline.EXCHANGE_ID
+    history[-1].additional_properties["host_loop"] = False
+    assert measure(steady, history) is SettledDecline.PREFIX_CHANGED
+
+    record = _record_pair(1)
+    record[0].contents.insert(0, Content.from_text_reasoning(text="planning"))
+    history = [*_history(0), *record, *_answer(1)]
+    steady = strategy._settled_tools(history, [], _size(history))
+    assert isinstance(steady, SettledTools)
+    assert measure(steady, [*history, *_exchange(2)]) is SettledDecline.EXCHANGE_RECORD
 
 
 async def _over_the_budget(
