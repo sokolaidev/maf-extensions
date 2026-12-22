@@ -237,6 +237,7 @@ def _strategy(
     cap: int | None = _CAP,
     policy: Literal["shed", "raise"] = "raise",
     tokenizer: CharacterEstimatorTokenizer = TOKENIZER,
+    **options: Any,
 ) -> ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     """Return the composed row with a tiny head and tail, and its record half never waiting."""
     return ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy(
@@ -261,6 +262,7 @@ def _strategy(
         overflow_policy=policy,
         harder_attempts=0,
         record_budget_share=share,
+        **options,
     )
 
 
