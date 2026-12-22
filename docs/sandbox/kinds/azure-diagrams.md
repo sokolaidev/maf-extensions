@@ -38,7 +38,7 @@ The [image recipe](../../../images/azure-diagrams-sandbox/README.md) bakes in na
 |---|---|
 | Docker, local Linux/amd64 image, container isolation, 512 MiB/1 CPU | Real fixture rendering, stored-byte read-back after disposal, distinct call instances, repeated-call checks and controlled TCP-denial evidence retained; no image publication claim |
 | Bubblewrap 0.7.0 / Bubblewrap executable 0.11.1 on WSL2 Linux, separately prepared runtime and delegated cgroups | Real render/read-back; missing/non-executable dot, missing import/icon/font/manifest/PNG plugin, corrupt manifest, timeout, oversized diagnostics and restored-runtime tests; reachable host-loopback control denied inside each guest. Other bypass surfaces remain unqualified |
-| ACAS, imported Wolfi image, UID/GID 10001 | [Sample and opt-in test](../../../samples/experimental/azure_diagrams/README.md#azure-container-apps-sandboxes-acas) with microVM isolation and closed guest egress. Local image checks and offline policy tests only. Live ACAS rendering, network denial and cleanup remain unqualified |
+| ACAS, imported Wolfi image, UID/GID 10001 | [Sample and opt-in test](../../../samples/experimental/azure_diagrams/README.md#azure-container-apps-sandboxes-acas) with microVM isolation and closed guest egress. [Live evidence](../research/acas-backend.md#non-root-diagram-outputs-on-azure) covers three PNGs identical to Docker, HTTPS denial in each rendering guest and independent confirmation of deletion |
 | WSLC, Docker Sandboxes, other EXEC backends | Unqualified for this kind; require their own prepared artifacts and native, file, network and lifecycle checks |
 | Direct Hyperlight without native EXEC | Unsupported; rejected by capability admission |
 

@@ -10,6 +10,24 @@
 - ACAS working-directory preparation preserves existing directories and creates missing directories with guest authority, refusing if that creation fails. The service stat exposes no ownership, so the host-authority file plane — which mints root-owned directories — cannot be bounded by an ownership check and is not used for preparation.
 - ACAS remains the reference `MICROVM` backend and the only shipped backend that declares directory listing. It is a remote, billable service: live evidence is separate from offline tests and must be run with disposable groups and explicit cleanup.
 
+## Non-root diagram outputs on Azure
+
+On 2026-12-22, the live tests for [#3588](https://github.com/sokolaidev/maf-extensions/issues/3588) verified the working-directory check from [#3586](https://github.com/sokolaidev/maf-extensions/pull/3586) on ACAS in Sweden Central. The host ran Python 3.13.12 with the [workspace at `0ed79558`](https://github.com/sokolaidev/maf-extensions/tree/0ed79558ab6570d354768482536b89161d50690a), `maf-sandbox-acas` 0.35.0 and `azure-containerapps-sandbox` 1.0.0b3. The [published Wolfi image](https://github.com/sokolaidev/maf-extensions/releases/tag/image-azure-diagrams-v0.1.0) was imported temporarily by digest after verifying the release evidence, provenance, SPDX inventory and completion.
+
+`ghcr.io/sokolaidev/maf-extensions/azure-diagrams@sha256:231616a8577e1a9947571a72022e8e4e97aa34b24536c226d1c989aa54e2e221`
+
+The [opt-in sample tests](../../../samples/experimental/azure_diagrams/README.md#tests) staged the graph and rendered each fixture as UID/GID 10001 in a separate microVM with the image's writable `/maf-sandbox/work`. A separate SDK client observed a deny-default HTTP policy with no allow rules on each acquired sandbox. An HTTPS GET to `mcr.microsoft.com/v2/` from that sandbox returned 403 with `x-deny-reason`. Each call reported disposal, and the independent client confirmed the same sandbox ID returned 404. The host decoded the bounded PNG from storage after disposal. Every file matched the Docker run byte for byte and matched the release's `runtime.json` digest.
+
+| Fixture | Dimensions | Bytes | SHA-256 |
+|---|---:|---:|---|
+| `web` | 1337 × 667 | 76,182 | `902482aede9fc7ae5ded9202c3367bb6e708f20ee4d8125d4fb5c3b1f43c2880` |
+| `nested` | 1527 × 1573 | 139,425 | `26681936006093b83ef6b246e83ef3cbcb868de1eec931625ff5ce5d3cd971e0` |
+| `fanout` | 2243 × 1252 | 224,258 | `5230d1ced19b9636d4793e44408a9ba2e006dd0ac2ec2f801dbc9274136f216f` |
+
+The [ACAS permissions tests](../../../packages/maf-sandbox-acas/tests/test_acas_e2e.py) used the same Wolfi digest for `MAF_SANDBOX_ACAS_E2E_NONROOT_IMAGE` and Bicep as the root control with `MAF_SANDBOX_ACAS_E2E_QUALIFY=1`. With a guest-created base under `/tmp`, Wolfi failed the service-owned removal check but returned the exact 12 bytes `input-output` through bounded file reads on cold acquisition and warm reuse. Writes under protected parents and acquisition for deletion or host tools remained refused. The final group inventory contained zero sandboxes. Deletion of the temporary image was confirmed by 404 and a fresh inventory.
+
+This verifies the tested guest, writable bases, HTTPS denial and normal disposal. The [native file read race](../backends/acas.md#native-reads-retain-a-confinement-residual), other network paths and failure recovery outside these cases remain separate concerns.
+
 ## SDK 1.0.0b3 and non-root files
 
 On 2026-12-20, [#3592](https://github.com/sokolaidev/maf-extensions/issues/3592) exercised Azure Container Apps Sandboxes in Sweden Central using host Python 3.13.12, `azure-containerapps-sandbox==1.0.0b3` and API `2026-09-01-preview`. The imported controls were the public Bicep image at `sha256:5cbc92f215bec46238ffa5e61f720b9c5a0f414a610d84807f2fef93d2e49f6c` and `python-nonroot:3.13`. The separate egress tests used `mcr.microsoft.com/devcontainers/python:3.13-bookworm` because the Bicep runtime has no `curl`.
@@ -44,7 +62,7 @@ The explicit mode lets the guest traverse the parent to measure the child. At 07
 
 With HTTP egress set to deny by default and no allow rules, both SDK clients staged `input` through guest execution, generated `input-output`, checked the size and streamed back exactly 12 bytes on first use and after reopening the same sandbox. The adapter's root control returned the same bytes through bounded `read_file`. UID 10001 failed the service-owned removal probe and the adapter refused `FILES_OUT` on cold acquisition and warm reuse. With only `EXEC` and `FILES_IN`, guest staging and bounded stdout returned the expected bytes both times. This does not qualify adapter file retrieval for that user. No imported Wolfi diagram image was available, so PNG retrieval remains unverified.
 
-**Recommendation for [#3588](https://github.com/sokolaidev/maf-extensions/issues/3588).** Qualify output collection in the prepared working directory on the actual sandbox, with guest creation, a bounded read and verified cleanup. A failed removal under a root-owned parent predicted the native staging failure but did not predict the guest-owned result. Keep deletion and host-tool checks independent. The [diagram sample](../../../samples/experimental/azure_diagrams/README.md) now uses the same non-root image on Docker and ACAS. The SDK measurements above predate the change to output qualification.
+**Recommendation for [#3588](https://github.com/sokolaidev/maf-extensions/issues/3588).** Qualify output collection in the prepared working directory on the actual sandbox, with guest creation, a bounded read and verified cleanup. A failed removal under a root-owned parent predicted the native staging failure but did not predict the guest-owned result. Keep deletion and host-tool checks independent. The [diagram sample](../../../samples/experimental/azure_diagrams/README.md) now uses the same non-root image on Docker and ACAS. These SDK measurements predate the [live diagram qualification](#non-root-diagram-outputs-on-azure).
 
 ### Migration checks and reproduction
 
