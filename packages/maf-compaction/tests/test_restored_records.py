@@ -37,6 +37,7 @@ from test_record_budget import (
     _values,
 )
 from test_superseded import _exchange, _reasoning, _result_of
+from test_toolsummary import _TABLE_HEADER, _quota_rows
 
 from maf_compaction import CompactionStack, RecallGate, ResourceTool
 from maf_compaction._composed import (
@@ -383,7 +384,10 @@ async def test_replaying_notices_is_not_an_edit_a_record_returns_on() -> None:
 
 
 @pytest.mark.parametrize("resource", [False, True], ids=["refetch", "repeated-result"])
-async def test_direct_call_replays_coverage_over_unshortened_results(resource: bool) -> None:
+@pytest.mark.parametrize("earlier", [False, True])
+async def test_direct_call_replays_coverage_over_unshortened_results(
+    resource: bool, earlier: bool
+) -> None:
     tools = (ResourceTool("read", repeated_results=True, repeated_result_min_chars=1),)
     prefix = (
         [*_exchange("s0", "read", {}, "hit " * 120), *_exchange("s1", "read", {}, "hit " * 120)]
@@ -394,16 +398,65 @@ async def test_direct_call_replays_coverage_over_unshortened_results(resource: b
     original[2:2] = prefix
     live = copy.deepcopy(original)
     budget = _size(copy.deepcopy(original))
-    stack = _stack(budget, "shed", trigger=0.5, resource_tools=tools)
+    stack = _stack(budget, "shed", trigger=0.1, resource_tools=tools)
     assert isinstance(stack.strategy, _Composed)
+    if earlier:
+        split = 2 + len(prefix) + 2
+        first = live[:split]
+        await stack.strategy(first)
+        assert _result_of(first, "s0").result != _result_of(original, "s0").result
+        assert not stack.strategy.tool_results.decision_state().covered
+        live = copy.deepcopy(first) + live[split:]
     await stack.strategy(live)
     assert _result_of(live, "s0").result != _result_of(original, "s0").result
     assert stack.strategy.tool_results.decision_state().covered
 
+    snapshot = json.loads(json.dumps(stack.to_dict()))
+    changed = copy.deepcopy(original)
+    _result_of(changed, "s0").result = "different result"
+    other = _stack(2 * budget, "shed", resource_tools=tools)
+    other.restore(snapshot)
+    assert isinstance(other.strategy, _Composed)
+    await other.strategy(changed)
+    assert not changed[2 + len(prefix)].additional_properties.get(EXCLUDED_KEY)
+
     cold = _stack(2 * budget, "shed", resource_tools=tools)
-    cold.restore(json.loads(json.dumps(stack.to_dict())))
+    cold.restore(snapshot)
     assert isinstance(cold.strategy, _Composed)
     await cold.strategy(original)
+    assert _sent(original) == _sent(live)
+
+
+async def test_covered_group_and_partial_table_survive_a_direct_restore() -> None:
+    rows = _quota_rows()
+    original = [
+        *_opening(),
+        *_tool_group(0),
+        *_exchange("table", "quotas", {}, _TABLE_HEADER + "".join(rows)),
+        *_record_pair(0, body="code=CODE-0000\n" + _TABLE_HEADER + "".join(rows[:90])),
+        _answer(),
+    ]
+    live = copy.deepcopy(original)
+    stack = _stack(20_000, "shed", trigger=0.1)
+    assert isinstance(stack.strategy, _Composed)
+    await stack.strategy(live)
+    assert live[2].additional_properties.get(EXCLUDED_KEY)
+    assert rows[0] not in _result_of(live, "table").result
+    assert rows[-1] in _result_of(live, "table").result
+    snapshot = json.loads(json.dumps(stack.to_dict()))
+    changed = copy.deepcopy(original)
+    _result_of(changed, "table").result += "Changed footer."
+    other = _stack(20_000, "shed")
+    other.restore(snapshot)
+    assert isinstance(other.strategy, _Composed)
+    await other.strategy(changed)
+    assert not changed[2].additional_properties.get(EXCLUDED_KEY)
+    assert rows[0] in _result_of(changed, "table").result
+    cold = _stack(20_000, "shed")
+    cold.restore(snapshot)
+    assert isinstance(cold.strategy, _Composed)
+    await cold.strategy(original)
+    assert original[2].additional_properties.get(EXCLUDED_KEY)
     assert _sent(original) == _sent(live)
 
 

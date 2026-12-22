@@ -5649,11 +5649,18 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         written = self._replay_written_records(messages)
         # A writer's marks and input labels need the edited form. Once covered, a group
         # is no longer visible to either edit planner.
-        if written and self.tool_results.has_coverage_exclusions:
+        if self.tool_results.has_coverage_exclusions and (
+            self._refetchable_edits
+            or (self._superseded is not None and self._superseded.has_accepted_edits)
+        ):
             replayed_inputs, _ = self._replay_result_edits(messages, plan_new=False)
             if replayed_inputs:
                 self._remeasured(messages)
-        replayed = self.tool_results.replay_coverage(messages) or bool(written)
+                if (sources := pass_coverage.get()) is not None:
+                    sources.replayed_inputs = True
+        else:
+            replayed_inputs = False
+        replayed = self.tool_results.replay_coverage(messages) or bool(written) or replayed_inputs
         # Those dropped before any edit; a walk drops the rest where each edit found them.
         dropped = self._keep_dropped(messages, before_edit=0, returned=False)
         edited, settled = (
