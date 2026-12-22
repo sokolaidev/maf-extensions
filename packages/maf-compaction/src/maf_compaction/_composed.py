@@ -2460,6 +2460,8 @@ RESTORED_RECORDS_KEY: Final[str] = "restored_records"
 #: The merge event sent once for each dropped record a pass with room sends again.
 RECORDS_RESTORED_EVENT: Final[str] = "records_restored"
 _DROP_RECORDS_SETTING: Final[str] = "drop_records_over_budget"
+_OVER_BUDGET_TARGET_SETTING: Final[str] = "over_budget_target_fraction"
+_OVER_BUDGET_TARGET_OFF: Final[float] = 1.0
 RESOURCE_EDITS_KEY: Final[str] = "resource_edits"
 
 
@@ -2702,6 +2704,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             dropped until a pass that decides a new edit ends with room for them under the record
             trigger, which sends them again and counts them in :attr:`records_restored`.
             :meth:`records_drop_allowed` lets a host choose the passes that may drop.
+        over_budget_target_fraction: The share of the budget an over-budget step works
+            down to once it has to edit. 1.0, the default, stops at the budget. Lower, the
+            refetch notices and the record drop of a prompt over its budget go on until the
+            prompt is at or under that share, so the turns after it fit without another
+            edit. A step still starts only while the prompt is over its budget, never for
+            room alone, and dropped records come back only while the prompt stays within
+            the lower of this mark and the record trigger. The shed keeps its own reserve.
         resource_tools: Tool specs for a
             :class:`~._superseded.SupersededResourceCompactionStrategy` stage. Empty, the
             default, switches it off unless a result hook is supplied. When enabled it runs as
@@ -2776,6 +2785,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         supersede_key: SupersedeKey | None = None,
         refetchable_tools: Sequence[str] | Mapping[str, str] = (),
         drop_records_over_budget: bool = False,
+        over_budget_target_fraction: float = _OVER_BUDGET_TARGET_OFF,
         resource_tools: Sequence[ResourceTool] = (),
         resource_key: ResourceKey | None = None,
         resource_succeeded: ResourceSucceeded | None = None,
@@ -2818,6 +2828,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             raise ValueError("overflow_policy must be 'shed' or 'raise'.")
         if type(drop_records_over_budget) is not bool:
             raise ValueError("drop_records_over_budget must be a bool.")
+        if (
+            isinstance(over_budget_target_fraction, bool)
+            or not 0.0 < over_budget_target_fraction <= 1.0
+        ):
+            raise ValueError("over_budget_target_fraction must be in (0.0, 1.0].")
         if isinstance(estimate_margin, bool) or not 0.0 <= estimate_margin < 1.0:
             raise ValueError("estimate_margin must be in [0.0, 1.0).")
         if record_budget_share is not None and (
@@ -3101,6 +3116,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._refetchable_results = 0
         # Private, so the configuration fingerprint names it only when it is on.
         self._drop_records = drop_records_over_budget
+        self._over_budget_target = float(over_budget_target_fraction)
         self._dropped_records: dict[str, int] = {}
         self._records_dropped = 0
         self._restored_records: tuple[tuple[str, int, int], ...] = ()
@@ -3676,6 +3692,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     def drop_records_over_budget(self) -> bool:
         """Whether a prompt nothing else fits loses its oldest records."""
         return self._drop_records
+
+    @property
+    def over_budget_target_fraction(self) -> float:
+        """The share of the budget an over-budget step works down to once it edits."""
+        return self._over_budget_target
 
     @property
     def records_dropped(self) -> int:
@@ -4578,6 +4599,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 composed["refetchable_tools"] = self._refetch_notices
             if self._drop_records:
                 composed[_DROP_RECORDS_SETTING] = True
+            if self._over_budget_target != _OVER_BUDGET_TARGET_OFF:
+                composed[_OVER_BUDGET_TARGET_SETTING] = self._over_budget_target
             if self._host_strategies:
                 composed["host_strategies"] = list(self._host_strategies)
             if self.record_write_seconds == _DEFAULT_RECORD_WRITE_SECONDS:
@@ -5858,7 +5881,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         return changed
 
     def _refetch_over_budget(self, messages: list[Message]) -> bool:
-        """Write refetch notices wherever a group qualifies, oldest first, until the prompt fits.
+        """Write refetch notices wherever a group qualifies, oldest first, down to the mark.
 
         The record band is where a notice is cheap for the cache; over the budget the prompt
         must shrink whatever the cache holds, and a result that can be fetched again is the
@@ -5872,7 +5895,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         )
         with _yielding_when(over_budget=True, policy=self.overflow_policy):
             barrier = _last_reasoning_index(messages)
-        excess = included_token_count(messages) - self._budget
+        mark = self._over_budget_mark()
+        excess = included_token_count(messages) - mark
         written = 0
         for edit in fresh:
             if edit.start <= barrier or (saving := edit.saving(self.tokenizer)) <= 0:
@@ -5883,7 +5907,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             written += results
             excess -= saving
             # The saving is priced on a preview, so the prompt is measured before stopping.
-            if excess <= 0 and (excess := self._remeasured(messages) - self._budget) <= 0:
+            if excess <= 0 and (excess := self._remeasured(messages) - mark) <= 0:
                 break
         if handed is not None:
             handed.edited()
@@ -5909,10 +5933,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         return first, last
 
     def _drop_oldest_records(self, messages: list[Message]) -> bool:
-        """Exclude whole records, oldest first, until the prompt is within its budget.
+        """Exclude whole records, oldest first, until the prompt is down to the mark.
 
-        Stops at the first record that brings the prompt to its budget: nothing is dropped for
-        headroom. Each is decided once, kept with the count of record edits accepted before it,
+        Stops at the first record that brings the prompt to :meth:`_over_budget_mark`, which
+        is the budget unless the host set a lower one: the caller runs this only over the
+        budget. Each is decided once, kept with the count of record edits accepted before it,
         and dropped again on every later list until :meth:`_restore_dropped` brings it back.
         """
         bounds = self._record_drop_bounds(messages)
@@ -5922,9 +5947,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         with _yielding_when(over_budget=True, policy=self.overflow_policy):
             candidates = droppable_records(messages)
         included = included_token_count(messages)
+        mark = self._over_budget_mark()
         chosen: list[tuple[str, dict[str, Any]]] = []
         for identity, group in candidates:
-            if included <= self._budget:
+            if included <= mark:
                 break
             if int(group["start_index"]) < first or int(group["end_index"]) > last:
                 continue
@@ -5982,6 +6008,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         The budget is above that line, so a return is not what makes the next pass drop. The
         records come back as they were: a later chain can merge them like any other.
         """
+        # Never above the mark a drop works down to, or the two would alternate.
+        trigger_tokens = min(trigger_tokens, self._over_budget_mark())
         annotate_message_groups(messages)
         annotate_token_counts(messages, tokenizer=self.tokenizer)
         included = included_token_count(messages)
@@ -7818,6 +7846,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         else:
             annotate_message_groups(messages)
             annotate_token_counts(messages, tokenizer=self.tokenizer)
+
+    def _over_budget_mark(self) -> int:
+        """Return the included tokens an over-budget step works down to once it edits."""
+        return int(self._budget * self._over_budget_target)
 
     def _over(self, messages: list[Message]) -> bool:
         """Return whether the prompt, as it now stands, is over the input budget."""
