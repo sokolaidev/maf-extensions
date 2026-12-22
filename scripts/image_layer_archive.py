@@ -9,6 +9,7 @@ from pathlib import Path
 ACAS_PROFILES = frozenset(
     {
         "antivirus",
+        "azure-diagrams",
         "azure-pricing",
         "bicep",
         "bicep-avm",

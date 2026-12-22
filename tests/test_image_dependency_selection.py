@@ -67,7 +67,7 @@ def test_shared_qualification_dependency_selects_all_profiles(graph):
 
 
 @pytest.mark.parametrize("field", ["version", "wheels"])
-def test_pillow_update_selects_document_and_both_drawio_qualifications(monkeypatch, field):
+def test_pillow_update_selects_all_decoding_consumers(monkeypatch, field):
     before = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
     after = copy.deepcopy(before)
     pillow = next(package for package in after["package"] if package["name"] == "pillow")
@@ -80,7 +80,7 @@ def test_pillow_update_selects_document_and_both_drawio_qualifications(monkeypat
         "document",
         lambda root, revision, path: copy.deepcopy(before if revision == "before" else after),
     )
-    assert selected() == {"document", "drawio", "drawio-export"}
+    assert selected() == {"azure-diagrams", "document", "drawio", "drawio-export"}
 
 
 def test_global_resolution_policy_selects_all_profiles(graph):

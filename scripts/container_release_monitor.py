@@ -44,7 +44,11 @@ from container_release_oci import MANIFEST
 from container_release_publish import context, outputs
 from container_release_registry import anonymous_pull, manifest
 from container_release_status import MONITOR
-from image_security_evidence import verify_inventory, verify_profile_inventory
+from image_security_evidence import (
+    APPLICATION_INVENTORIES,
+    verify_inventory,
+    verify_profile_inventory,
+)
 from prepare_container_release import assess
 
 BATCH_SIZE = 6
@@ -435,9 +439,9 @@ def scan(directory: Path, batch: int) -> None:
                 application_inventory(root, candidate, image_id, restore=True)
                 stage = "vulnerability assessment"
                 assessment = assess(root, image_id, require_clean=False)
-                if candidate["profile"] == "document-export":
+                if candidate["profile"] in APPLICATION_INVENTORIES:
                     stage = "application inventory validation"
-                    verify_profile_inventory(read(root / "sbom.syft.json"), "document-export")
+                    verify_profile_inventory(read(root / "sbom.syft.json"), candidate["profile"])
                 result.update(assessment)
         except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
             diagnostic = failure_details(stage, error)
@@ -512,8 +516,8 @@ def finish(directory: Path) -> None:
                 if document.get("mediaType") != MANIFEST or assessment.get("imageId") != image_id:
                     raise ValueError("Unexpected image configuration differs from its assessment")
             verify_inventory(read(root / "sbom.syft.json"), image_id)
-            if candidate["profile"] == "document-export":
-                verify_profile_inventory(read(root / "sbom.syft.json"), "document-export")
+            if candidate["profile"] in APPLICATION_INVENTORIES:
+                verify_profile_inventory(read(root / "sbom.syft.json"), candidate["profile"])
             runtime = application_inventory(root, candidate, image_id)
             if runtime is not None:
                 if candidate.get("bicepRoute") == "source":

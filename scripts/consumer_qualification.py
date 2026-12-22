@@ -18,6 +18,7 @@ SIGNER = f"https://github.com/{REPOSITORY}/{WORKFLOW}@refs/heads/main"
 PREDICATE = f"https://github.com/{REPOSITORY}/consumer-qualification/v1"
 SUBJECT = "consumer-inputs.json"
 KIND_IMAGES = {
+    "maf-sandbox-diagram": ("azure-diagrams",),
     "maf-sandbox-azure-pricing": ("azure-pricing",),
     "maf-sandbox-document": ("document", "document-export"),
     "maf-sandbox-antivirus": ("antivirus",),
@@ -112,6 +113,27 @@ def validate_runtime(value: dict[str, Any], expected: dict[str, Any]) -> None:
             for key in ("containersRemaining", "networksRemaining", "sandboxesRemaining"):
                 if key in detail and detail[key] != []:
                     raise ValueError("Consumer runtime left resources behind")
+    if expected["profile"] == "azure-diagrams":
+        diagrams = value.get("azureDiagrams", {})
+        cases = diagrams.get("cases", [])
+        if (
+            diagrams.get("imageId") != expected["imageId"]
+            or diagrams.get("guestUser") != "10001:10001"
+            or diagrams.get("positiveNetworkControl") != "reachable"
+            or diagrams.get("negativeNetworkProbe") != "denied"
+            or diagrams.get("closedNetworkInstances") != len(cases)
+            or diagrams.get("containersRemaining") != []
+            or diagrams.get("networksRemaining") != []
+            or diagrams.get("cleanup") != "complete"
+            or not any(
+                case.get("case") == "nested"
+                and case.get("verdict") == "created"
+                and isinstance(case.get("png"), dict)
+                and re.fullmatch(r"[a-f0-9]{64}", case["png"].get("sha256", ""))
+                for case in cases
+            )
+        ):
+            raise ValueError("Azure Diagrams qualification lacks non-root offline PNG evidence")
     if expected["profile"] == "azure-pricing":
         pricing = value.get("azurePricing", {})
         if (

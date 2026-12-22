@@ -27,6 +27,55 @@ from maf_sandbox_drawio import drawio_sandbox_spec, make_drawio_tools
 from PIL import Image
 
 
+def test_release_probe_binds_nonroot_artifacts_and_cleanup_to_the_candidate(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import check_azure_diagrams
+    import check_container_release_image
+    import consumer_qualification
+
+    image = "sha256:" + "a" * 64
+    profile = "azure-diagrams"
+    report = {
+        "imageId": image,
+        "guestUser": "10001:10001",
+        "closedNetworkInstances": 1,
+        "positiveNetworkControl": "reachable",
+        "negativeNetworkProbe": "denied",
+        "cases": [{"case": "nested", "verdict": "created", "png": {"sha256": "c" * 64}}],
+        "networksRemaining": [],
+        "containersRemaining": [],
+        "cleanup": "complete",
+    }
+
+    async def probe(image_id, output):
+        assert image_id == image and not output.exists()
+        return report.copy()
+
+    monkeypatch.setattr(check_azure_diagrams, "check", probe)
+    result = check_container_release_image.check(profile, image, tmp_path)
+    assert result["azureDiagrams"] == report and result["liveDeploymentVerified"] is False
+    expected = {"profile": profile, "imageId": image}
+    consumer_qualification.validate_runtime(result, expected)
+    for invalid in (
+        {"guestUser": "0:0"},
+        {"negativeNetworkProbe": "reachable"},
+        {"cases": []},
+        {"closedNetworkInstances": 0},
+        {"cleanup": "incomplete"},
+        {"networksRemaining": ["test"]},
+    ):
+        with pytest.raises(ValueError, match="Azure Diagrams|resources"):
+            consumer_qualification.validate_runtime(
+                result | {"azureDiagrams": report | invalid}, expected
+            )
+    for invalid in ({"imageId": "sha256:" + "b" * 64}, {"containersRemaining": ["guest"]}):
+        with monkeypatch.context() as patch:
+            for key, value in invalid.items():
+                patch.setitem(report, key, value)
+            with pytest.raises(ValueError, match="Azure Diagrams|cleanup"):
+                check_container_release_image.check(profile, image, tmp_path)
+
+
 def test_both_kinds_expose_distinct_model_interfaces(tmp_path):
     backend = InProcessSandboxBackend(
         declarations=dataclasses.replace(

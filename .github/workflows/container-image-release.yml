@@ -19,6 +19,7 @@ on:
         default: bicep
         options:
           - antivirus
+          - azure-diagrams
           - azure-pricing
           - bicep
           - bicep-avm

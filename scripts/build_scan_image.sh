@@ -10,6 +10,9 @@ if [ -n "${MAF_AVM_ARCHIVES:-}" ]; then
 fi
 
 case "$1" in
+  azure-diagrams)
+    docker build --pull --platform linux/amd64 --provenance=false -f images/azure-diagrams-sandbox/Dockerfile -t maf-image-scan:target .
+    ;;
   azure-pricing)
     docker build --pull --platform linux/amd64 -t maf-image-scan:target images/azure-pricing-sandbox
     ;;

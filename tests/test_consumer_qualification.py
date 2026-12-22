@@ -654,6 +654,9 @@ def test_workflow_separates_execution_from_signing_and_never_publishes_images():
     value = yaml.safe_load((root / consumer.WORKFLOW).read_text("utf-8"))
     events = value.get("on", value.get(True))
     assert set(events) == {"push", "workflow_run", "workflow_dispatch"}
+    options = events["workflow_dispatch"]["inputs"]["profile"]["options"]
+    assert set(options) == {"all", *consumer.BACKENDS}
+    assert consumer.KIND_IMAGES["maf-sandbox-diagram"] == ("azure-diagrams",)
     assert events["push"]["branches"] == ["main"]
     assert "id-token" not in value["permissions"]
     jobs = value["jobs"]

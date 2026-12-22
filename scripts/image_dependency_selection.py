@@ -20,6 +20,7 @@ ROOTS = {
     "terraform-avm": (),
     "opentofu-random": (),
     "opentofu-avm": (),
+    "azure-diagrams": ("maf-sandbox-diagram", "maf-sandbox-docker", "pillow"),
     "azure-pricing": ("maf-sandbox-azure-pricing", "maf-sandbox-docker"),
     "bicep-docker-sbx": ("maf-sandbox-docker-sbx",),
     "document": ("maf-sandbox-document", "maf-sandbox-docker", "python-pptx"),

@@ -67,6 +67,24 @@ def check(
             "containersRemaining": result["containersRemaining"],
             "liveDeploymentVerified": False,
         }
+    if profile == "azure-diagrams":
+        import check_azure_diagrams
+        from consumer_qualification import validate_runtime
+
+        with tempfile.TemporaryDirectory() as temporary:
+            result = asyncio.run(check_azure_diagrams.check(image_id, Path(temporary) / profile))
+        qualification = {
+            "imageId": image_id,
+            "profile": profile,
+            "checkedAt": now(),
+            "kind": "offline-sdk-consumer",
+            "passed": True,
+            "azureDiagrams": result,
+            "containersRemaining": result["containersRemaining"],
+            "liveDeploymentVerified": False,
+        }
+        validate_runtime(qualification, {"imageId": image_id, "profile": profile})
+        return qualification
     if profile == "azure-pricing":
         import check_live_azure_pricing
 

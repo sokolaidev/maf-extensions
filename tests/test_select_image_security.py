@@ -20,6 +20,28 @@ from select_image_security import PROFILES, affected, changed_profiles, select  
 pytestmark = pytest.mark.workflow
 
 
+def test_azure_diagram_recipe_and_sdk_select_their_own_profile():
+    from image_profile_inputs import reported_inputs
+
+    module = "packages/maf-sandbox-diagram/src/maf_sandbox_diagram"
+    image = "images/azure-diagrams-sandbox"
+    inputs = reported_inputs("azure-diagrams", None)
+    assert inputs == {
+        f"{image}/Dockerfile",
+        f"{image}/Dockerfile.dockerignore",
+        f"{image}/requirements.txt",
+        f"{image}/DEJAVU-LICENSE",
+        f"{module}/_graph.py",
+        f"{module}/_runner.py",
+        f"{module}/UPSTREAM-LICENSE",
+    }
+    for path in inputs | {f"{module}/_tool.py", "scripts/check_azure_diagrams.py"}:
+        assert (ROOT / path).is_file()
+        assert affected(path) == ("azure-diagrams",)
+    assert affected(f"{image}/README.md") == ()
+    assert "azure-diagrams" in select(ROOT, "schedule", "", "")[0]
+
+
 def test_antivirus_runtime_and_image_select_offline_qualification():
     assert affected("packages/maf-sandbox-antivirus/src/maf_sandbox_antivirus/_guest.py") == (
         "antivirus",

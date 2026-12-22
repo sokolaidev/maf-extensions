@@ -8,6 +8,7 @@ import hashlib
 import json
 import subprocess
 import time
+from contextlib import ExitStack
 from importlib.metadata import version
 from importlib.resources import files
 from pathlib import Path
@@ -96,6 +97,11 @@ async def check(image: str, output: Path) -> dict[str, Any]:
                 set(inspection["NetworkSettings"]["Networks"]) <= {"none"},
                 "Unexpected guest network",
             )
+            identity = await sandbox.exec("id -u && id -g", working_directory="/", timeout=10)
+            require(
+                identity.exit_code == 0 and identity.stdout.splitlines() == ["10001", "10001"],
+                "Expected Azure Diagrams guest UID and GID 10001",
+            )
             observations.append(
                 {"instance": str(sandbox.instance_id), "network": "none", "image": image_id}
             )
@@ -132,32 +138,36 @@ async def check(image: str, output: Path) -> dict[str, Any]:
         "else:\n s.close(); print('reachable'); sys.exit(1)\n"
     )
     reports = []
-    endpoint = docker(
-        "run",
-        "-d",
-        "--network",
-        "bridge",
-        "--cap-drop=ALL",
-        "--security-opt=no-new-privileges",
-        image_id,
-        "python3",
-        "-I",
-        "-m",
-        "http.server",
-        "8080",
-        "--directory",
-        "/maf-sandbox/work",
-    )
+    controls = ExitStack()
     try:
-        address = json.loads(docker("inspect", endpoint))[0]["NetworkSettings"]["Networks"][
-            "bridge"
-        ]["IPAddress"]
+        network = docker("network", "create", "--internal", scope)
+        controls.callback(docker, "network", "rm", network)
+        endpoint = docker(
+            "run",
+            "-d",
+            "--network",
+            scope,
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            image_id,
+            "python3",
+            "-I",
+            "-m",
+            "http.server",
+            "8080",
+            "--directory",
+            "/maf-sandbox/work",
+        )
+        controls.callback(docker, "rm", "-f", endpoint)
+        address = json.loads(docker("inspect", endpoint))[0]["NetworkSettings"]["Networks"][scope][
+            "IPAddress"
+        ]
         for attempt in range(10):
             control = docker(
                 "run",
                 "--rm",
                 "--network",
-                "bridge",
+                scope,
                 image_id,
                 "python3",
                 "-I",
@@ -213,10 +223,10 @@ async def check(image: str, output: Path) -> dict[str, Any]:
             purge = await router.dispose_scope(scope, "diagrams")
             require(not purge.undisposed and not owned(scope), "Scope cleanup incomplete")
         finally:
-            docker("rm", "-f", endpoint)
+            controls.close()
     require(
-        len({item["instance"] for item in observations}) == len(observations),
-        "Call reused an instance",
+        len({item["instance"] for item in observations}) == len(observations) == len(reports),
+        "Expected one distinct instance per call",
     )
     report = {
         "source": "checkout",
@@ -231,11 +241,15 @@ async def check(image: str, output: Path) -> dict[str, Any]:
         "closedNetworkInstances": len(observations),
         "positiveNetworkControl": "reachable",
         "negativeNetworkProbe": "denied",
+        "guestUser": "10001:10001",
+        "containersRemaining": owned(scope),
+        "networksRemaining": docker("network", "ls", "-q", "--filter", f"id={network}").split(),
         "cleanup": "complete",
         "visualReview": "pending",
         "modelSelection": "not run",
         "nativeBackends": "not qualified",
     }
+    require(not report["networksRemaining"], "Network cleanup incomplete")
     (output / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return report
 
