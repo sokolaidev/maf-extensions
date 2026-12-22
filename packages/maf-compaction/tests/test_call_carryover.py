@@ -82,7 +82,7 @@ from maf_compaction._preserve import (
     PRESERVE_REASON_KEY,
     set_preserved,
 )
-from maf_compaction._refetchable import notice_settings
+from maf_compaction._refetchable import notice_plan, notice_settings
 from maf_compaction._request import RECALL_PROMPT_KEY
 from maf_compaction._shed import positional_shed_sources
 from maf_compaction._summary_input import summary_input_tokens
@@ -385,6 +385,88 @@ async def test_settled_tool_rounds_with_refetchable_tools_match_full_passes(
     assert notes[-4:] == [_REUSED] * 4
     refetched = "; settled rounds not reused: the pass before changed the list (refetchable)"
     assert (refetched in notes) == shortens
+
+
+@pytest.mark.parametrize(
+    ("host_type", "first"),
+    [(_Keeping, "reuse"), (_Rebuilding, "reuse"), (_Keeping, "trigger"), (_Rebuilding, "replay")],
+)
+async def test_only_the_crossing_replays_when_new_notices_fit_the_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    host_type: type[_Keeping] | type[_Rebuilding],
+    first: str,
+) -> None:
+    prior, _, applied, handed = await _applied(9, 4)
+    budget = _size(applied) + 2_600
+    strategy, full = (
+        _strategy(_Summarizer(), budget=budget, policy="shed", cap=None) for _ in range(2)
+    )
+    for compactor in (strategy, full):
+        compactor.restore_session_state(prior.session_state())
+        _refetching(compactor)
+        compactor.tool_results.trigger_fraction = 0.65 if first == "trigger" else 0.4
+    monkeypatch.setattr(full, "_settled_tools", lambda *_: None)
+    answer = _answer
+
+    def read(call: int) -> tuple[Message, Message]:
+        request, result = answer(call)
+        request.message_id = f"ask{call}"
+        if host_type is _Rebuilding:
+            result.message_id = f"got{call}"
+        # Retained reasoning protects the earlier results until the prompt exceeds its budget.
+        request.contents.insert(
+            0, Content.from_text_reasoning(text="checking", protected_data="signed")
+        )
+        result.contents[0].result = f"{call}:" + "x" * 1_600
+        return request, result
+
+    monkeypatch.setattr(sys.modules[__name__], "_answer", read)
+    host, reference = host_type(copy.deepcopy(handed)), host_type(handed)
+    notes: list[str] = []
+    walks: list[bool] = []
+    for call in range(1, 17):
+        host.answered(call)
+        reference.answered(call)
+        actual, expected = host.hand(), reference.hand()
+        if first == "replay" and call == 6:
+            # One result already has a notice accepted on another copy of this history.
+            _, fresh = notice_plan(
+                [*read(1), *read(2)], strategy._refetch_notices, [], set(), anywhere=True
+            )
+            for compactor in (strategy, full):
+                compactor._refetchable_edits.add(fresh[0].key)
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+            sent = await _compact(strategy, actual)
+        notes.append(_settled_note(caplog))
+        walks.append("record edits: walks=" in caplog.text)
+        if host_type is _Keeping and strategy._list_edits == (ListEdit.REFETCHABLE,):
+            carried = strategy._carried
+            assert carried is not None and carried.settled_tools is not None
+            sources = positional_shed_sources(actual)
+            assert sources and carried.settled_tools.shed_sources(actual) == sources
+        assert sent == await _compact(full, expected)
+        assert included_token_count(actual) == included_token_count(expected) <= budget
+        assert [m.to_dict() for m in actual] == [m.to_dict() for m in expected]
+        assert strategy.session_state() == full.session_state()
+
+    crossing = f"; settled rounds not reused: {SettledDecline.OVER_BUDGET.value}"
+    crossings = [i for i, note in enumerate(notes) if note == crossing]
+    assert len(crossings) == 4
+    for i in crossings:
+        assert walks[i]
+        if i == crossings[0] and first == "replay":
+            assert notes[i + 1] == (
+                "; settled rounds not reused: the pass before changed the list (replay, refetchable)"
+            )
+            assert walks[i + 1]
+        elif i == crossings[0] and first == "trigger":
+            assert notes[i + 1] == f"; settled rounds not reused: {SettledDecline.TRIGGER.value}"
+            assert walks[i + 1]
+        else:
+            assert notes[i + 1] == _REUSED
+            assert not walks[i + 1]
 
 
 _REUSED_OVER = "; settled rounds reused, over the budget"

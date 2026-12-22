@@ -189,7 +189,8 @@ def test_resource_edits_keep_ownership_on_carried_and_raw_history(handed_back):
     assert stage is not None and stage.apply(messages)
     assert _result_of(messages, "4").result != _result_of(original, "4").result
     view = messages if handed_back else original
-    strategy._apply_refetchable(view, _size(view), 0)
+    _, replayed, _ = strategy._apply_refetchable(view, _size(view), 0)
+    assert replayed is not handed_back
     assert _result_of(view, "4").result != "Refetch."
 
 

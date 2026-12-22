@@ -5078,8 +5078,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             messages, steady=steady, tokens=0 if isinstance(tokens, SettledDecline) else tokens
         )
         if changed:
-            return True, SettledDecline.CHANGED
-        return False, await self._settle(messages, steady, sources, entry_tokens)
+            notices_only = self._list_edits == (ListEdit.REFETCHABLE,)
+            if tokens is not SettledDecline.OVER_BUDGET or not notices_only:
+                return True, SettledDecline.CHANGED
+            # Every phase after the notices saw the remeasured list. Positional shed keys
+            # still describe the original results, so capture them again with the notices.
+            with self._stage(PassStage.CARRY):
+                sources = await off_loop(positional_shed_sources, messages)
+        return changed, await self._settle(messages, steady, sources, entry_tokens)
 
     async def _settle(
         self,
@@ -5088,7 +5094,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         sources: list[tuple[str, list[Message]]],
         tokens: int,
     ) -> SettledTools | SettledDecline:
-        """The settled prefix a pass that edited nothing leaves, or why it leaves none."""
+        """Capture a fully processed prefix or extend one that stayed unchanged."""
         if steady is None:
             with self._stage(PassStage.CARRY):
                 return await off_loop(self._settled_tools, messages, sources, tokens)
@@ -5366,7 +5372,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             with self._stage(PassStage.RECORDS):
                 shed_sources = await off_loop(steady.shed_sources, messages)
         trigger_tokens = int(self._budget * self.tool_results.trigger_fraction)
-        refetched = False
+        refetched = refetch_replayed = False
         refetch_due = bool(
             self._refetch_notices and (entry_tokens > trigger_tokens or self._refetchable_edits)
         )
@@ -5377,7 +5383,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         )
         if refetch_due:
             with self._stage(PassStage.RECORDS):
-                refetched, entry_tokens = await off_loop(
+                refetched, refetch_replayed, entry_tokens = await off_loop(
                     self._apply_refetchable, messages, entry_tokens, trigger_tokens, ordinary
                 )
             if refetched:
@@ -5533,7 +5539,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if self._background is not None:
                 self._background.remember(messages, self._budget)
         made = {
-            ListEdit.REPLAY: replayed,
+            ListEdit.REPLAY: replayed or refetch_replayed,
             ListEdit.REFETCHABLE: refetched,
             ListEdit.SUPERSEDED: superseded,
             ListEdit.HOST: host_changed,
@@ -5604,7 +5610,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         entry_tokens: int,
         trigger_tokens: int,
         ordinary: HostBudget = None,
-    ) -> tuple[bool, int]:
+    ) -> tuple[bool, bool, int]:
+        """Return whether the list changed, whether any edit was replayed, and the new size."""
         handed = self._pass_handed
         before_edit = None if handed is None else handed.editing
         stage = self._superseded
@@ -5616,7 +5623,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         replay, fresh = notice_plan(messages, self._refetch_notices, band, self._refetchable_edits)
         # Measure the prompt as last sent before deciding to edit across retained reasoning.
         edits = sum(edit.apply(before_edit) for edit in replay)
-        if edits or resources_replayed:
+        replayed = bool(edits) or resources_replayed
+        if replayed:
             entry_tokens = self._remeasured(messages)
         if fresh and entry_tokens > trigger_tokens:
             yielding = self.overflow_policy == "shed" and host_over_budget(
@@ -5636,7 +5644,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if handed is not None:
             handed.edited()
         self._refetchable_results += edits
-        return bool(edits) or resources_replayed, entry_tokens
+        return bool(edits) or resources_replayed, replayed, entry_tokens
 
     def _supersede(
         self, messages: list[Message], entry_tokens: int, trigger_tokens: int, yielding: bool
