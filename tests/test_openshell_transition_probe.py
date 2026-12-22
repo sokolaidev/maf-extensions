@@ -130,6 +130,7 @@ def make_transitions(probe, rpc):
             PROVIDER_MUTATION_KIND_DETACH=2,
             PROVIDER_READINESS_STATE_READY=3,
             PROVIDER_READINESS_STATE_REVOKED=5,
+            PROVIDER_READINESS_STATE_SUPERSEDED=7,
             POLICY_STATUS_LOADED=2,
         ),
     )
@@ -171,6 +172,16 @@ def test_provider_receipt_cannot_cross_identity_boundary(probe, field, attached)
         transition.wait_provider(value, attached)
 
 
+@pytest.mark.parametrize("replaced", [True, False])
+def test_detach_rejects_replaced_or_superseded_receipt_without_polling_again(probe, replaced):
+    value = receipt(False)
+    status = NS(receipt=receipt(True) if replaced else value, state=5 if replaced else 7)
+    replies = iter([NS(sandbox=NS(metadata=NS(id="physical"))), NS(status=status)])
+    transition, _ = make_transitions(probe, lambda *args: next(replies))
+    with pytest.raises(RuntimeError, match="replaced or superseded"):
+        transition.poll_provider(value, False)
+
+
 def test_detach_timestamps_precede_report_writes_and_require_exact_install(probe, monkeypatch):
     value = receipt(False)
     times = iter([100, 160, 190])
@@ -179,7 +190,9 @@ def test_detach_timestamps_precede_report_writes_and_require_exact_install(probe
         "time",
         NS(monotonic_ns=lambda: next(times), monotonic=lambda: 0, sleep=lambda _: None),
     )
-    polls = iter([Message(state=5, exact=False), Message(state=5, exact=True)])
+    polls = iter(
+        [Message(receipt=value, state=5, exact=False), Message(receipt=value, state=5, exact=True)]
+    )
 
     def rpc(method, request):
         if method == "DetachSandboxProvider":
