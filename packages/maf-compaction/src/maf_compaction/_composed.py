@@ -197,7 +197,6 @@ from ._summarizer_records import (
     passed_over_key,
     pending_tool_group_keys,
     read_citations,
-    tool_group_key,
     tool_transcript,
     unique_tool_groups,
     write_transcript,
@@ -268,6 +267,7 @@ from ._toolsummary import (
     reshape_replacements,
     reshapeable_record_groups,
     settled_recall_counts,
+    tool_group_key,
 )
 from ._toolsummary import _tokens as _record_tokens  # pyright: ignore[reportPrivateUsage]
 from ._usersummary import (
