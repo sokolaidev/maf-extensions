@@ -1,0 +1,29 @@
+{
+  "bicepRoute": "upstream",
+  "fixes": [
+    {
+      "component": "node",
+      "id": "CVE-2026-143941",
+      "severity": "High"
+    },
+    {
+      "component": "node",
+      "id": "CVE-2026-143942",
+      "severity": "High"
+    },
+    {
+      "component": "node",
+      "id": "CVE-2026-143943",
+      "severity": "High"
+    },
+    {
+      "component": "node",
+      "id": "CVE-2026-143948",
+      "severity": "High"
+    }
+  ],
+  "profile": "document-export",
+  "publishedDigest": "sha256:b9795e28732ee64c9086e11d8ca4e9692ae7448a29fd1a8d158e1257216517e4",
+  "publishedVersion": "0.2.4",
+  "version": "0.2.5"
+}
