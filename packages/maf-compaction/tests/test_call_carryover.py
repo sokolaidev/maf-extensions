@@ -75,7 +75,7 @@ from maf_compaction._anchored import AnchoredCompactionStrategy, _is_marker
 from maf_compaction._artifacts import RECORD_MARKER
 from maf_compaction._carryover import CarriedView, Handed, _positions, _removals_unfit, apply_view
 from maf_compaction._composed import ListEdit, _RecordMergeWork
-from maf_compaction._pass_seconds import PassStage
+from maf_compaction._pass_seconds import PassStage, WalkCount
 from maf_compaction._preserve import (
     IN_LINKED_GROUP,
     MIXED_ATTRIBUTION,
@@ -996,6 +996,9 @@ async def test_stored_merges_share_a_view_only_for_matching_windows(
     assert strategy.session_state() == full.session_state()
     if not edited:
         assert batched["_record_replay_view"] < sequential["_record_replay_view"] // 2
+        # A merge put back as one of a batch is counted as one matched alone is.
+        matched = strategy._walk_counts[WalkCount.MATCHED]
+        assert matched == full._walk_counts[WalkCount.MATCHED] > 1
 
 
 @pytest.mark.parametrize(

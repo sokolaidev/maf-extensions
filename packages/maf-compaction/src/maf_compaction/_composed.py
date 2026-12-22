@@ -3141,7 +3141,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
 
     def _walk_note(self) -> str:
         """What the pass's walks of the record edits did, as its log line names it."""
-        walked = walk_summary(self._walk_counts, len(self._record_order))
+        walked = walk_summary(self._walk_counts)
         return f"; record edits: {walked}" if walked else ""
 
     def _log_merge_events(
@@ -6886,7 +6886,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         part of the way and taken back, and for one made on copies first: none of them says
         what a walk of fewer edits would do.
         """
-        self._walk_counts[WalkCount.WALKS] += 1
         changed, settled = self._walk_accepted_edits(messages, reshape_only=reshape_only)
         # After the walk whatever it did: a refused one is taken back with its drops.
         dropped = self._keep_dropped(messages)
@@ -6975,6 +6974,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     ) -> bool | None:
         changed = False
         restored_view = False
+        counts = self._walk_counts
+        counts[WalkCount.WALKS] += 1
+        counts[WalkCount.EDITS] += len(self._record_order)
         base = ReplayView(messages, key_cache=MessageKeyCache() if key_cache is None else key_cache)
         base.invalid_summary_ids = self.user_turns.invalid_replay_summaries(
             messages, cache=base.summary_cache
@@ -7020,7 +7022,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     restored_summaries.clear()
                     changed = True
                 restored_summaries.add(summaries)
-            counts = self._walk_counts
             record_indices = self._held_record_replacements(base, edit_index)
             if record_indices is None:
                 counts[WalkCount.HELD] += 1
@@ -7246,6 +7247,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             ):
                 break
             if index != start:
+                # The first was compared and counted by the walk that found its window.
+                self._walk_counts[WalkCount.TRIED] += 1
                 match = replay_match(
                     view.messages,
                     eligible,
@@ -7271,6 +7274,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self.tool_results._apply_merges(  # pyright: ignore[reportPrivateUsage]
             view.messages, merges, active_record_groups(view.messages), {}, view.key_cache
         )
+        self._walk_counts[WalkCount.MATCHED] += len(merges) - 1
         return start + len(merges)
 
     @staticmethod

@@ -55,8 +55,10 @@ class WalkCount(StrEnum):
     Each but the first is a count of edits, summed over the pass's walks.
     """
 
-    #: Walks of the journal, a preview on copies included.
+    #: Walks of the journal. A replay made on copies first and then on the list is two.
     WALKS = "walks"
+    #: Edits the journal held as each walk began: a pass can accept more after its walks.
+    EDITS = "edits"
     #: Skipped: a record the edit needs is held by another edit's output.
     HELD = "held"
     #: Skipped: none of the edit's member records is on the list to match.
@@ -67,27 +69,23 @@ class WalkCount(StrEnum):
     STAGED = "staged"
     #: Edits whose captured shedding changed the list or its staged copy.
     SHED = "shed"
-    #: Edits compared against the list, after the skips above.
+    #: Edits compared against the list, after the skips above or as one of a batch of merges.
     TRIED = "tried"
     #: Edits whose window was found.
     MATCHED = "matched"
 
 
-def walk_summary(counts: Counter[WalkCount], journal: int) -> str:
+def walk_summary(counts: Counter[WalkCount]) -> str:
     """What the walks did as a log line carries it: the walks, the edits, each count above zero.
 
-    ``journal`` is how many accepted record edits a walk goes through. Nothing for a pass that
-    made no walk or had no edit to walk.
+    Nothing for a pass that made no walk or whose walks had no edit to go through.
     """
-    if not counts[WalkCount.WALKS] or not journal:
+    if not counts[WalkCount.EDITS]:
         return ""
-    parts = [f"{WalkCount.WALKS.value}={counts[WalkCount.WALKS]}", f"edits={journal}"]
-    parts += [
-        f"{count.value}={counts[count]}"
-        for count in WalkCount
-        if count is not WalkCount.WALKS and counts[count]
-    ]
-    return " ".join(parts)
+    always = (WalkCount.WALKS, WalkCount.EDITS)
+    return " ".join(
+        f"{count.value}={counts[count]}" for count in WalkCount if count in always or counts[count]
+    )
 
 
 def format_seconds(seconds: float) -> str:

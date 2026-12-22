@@ -34,6 +34,7 @@ from maf_compaction import (
     _session,
 )
 from maf_compaction._pass_seconds import PassSeconds, PassStage, WalkCount, walk_summary
+from maf_compaction._record_replay import MessageKeyCache
 
 pytestmark = pytest.mark.anyio
 
@@ -88,10 +89,11 @@ def _walked(line: str) -> dict[str, int]:
 def test_walks_are_named_with_the_edits_and_each_count_above_zero() -> None:
     counts = Counter({WalkCount.WALKS: 2, WalkCount.MATCHED: 1, WalkCount.UNAVAILABLE: 7})
     counts[WalkCount.TRIED] += 1
+    counts[WalkCount.EDITS] += 10
 
-    assert walk_summary(counts, 5) == "walks=2 edits=5 unavailable=7 tried=1 matched=1"
-    assert walk_summary(counts, 0) == ""
-    assert walk_summary(Counter({WalkCount.TRIED: 1}), 5) == ""
+    assert walk_summary(counts) == "walks=2 edits=10 unavailable=7 tried=1 matched=1"
+    assert walk_summary(Counter({WalkCount.WALKS: 2})) == ""
+    assert walk_summary(Counter({WalkCount.TRIED: 1})) == ""
 
 
 async def test_a_pass_line_counts_what_its_walks_of_the_record_edits_did(
@@ -106,9 +108,10 @@ async def test_a_pass_line_counts_what_its_walks_of_the_record_edits_did(
         await strategy.compact_before(handed, options={})
 
     steady, put_back = (_walked(line) for line in _lines(caplog, _PASS))
-    assert steady["edits"] == put_back["edits"] == edits
     assert steady[WalkCount.WALKS] >= 1
-    assert steady[WalkCount.UNAVAILABLE] == steady[WalkCount.WALKS] * edits
+    assert steady[WalkCount.EDITS] == steady[WalkCount.WALKS] * edits
+    assert steady[WalkCount.UNAVAILABLE] == steady[WalkCount.EDITS]
+    assert put_back[WalkCount.EDITS] == put_back[WalkCount.WALKS] * edits
     assert WalkCount.TRIED not in steady and WalkCount.MATCHED not in steady
     assert put_back[WalkCount.MATCHED] >= 1
     assert put_back[WalkCount.TRIED] >= put_back[WalkCount.MATCHED]
@@ -135,8 +138,34 @@ async def test_a_stored_pass_counts_its_walks_before_its_seconds(
         await strategy.compact_stored(applied)
 
     (line,) = _lines(caplog, _STORED_PASS)
-    assert _walked(line.replace("pass: ", "pass: ; "))["edits"] == len(strategy._record_order)
+    walked = _walked(line.replace("pass: ", "pass: ; "))
+    assert walked[WalkCount.EDITS] == walked[WalkCount.WALKS] * len(strategy._record_order)
     assert _timed(line)
+
+
+async def test_the_edits_counted_are_those_a_walk_began_with() -> None:
+    """A pass accepts edits after its walks, which the walks did not go through."""
+    strategy, _, applied, _ = await _applied()
+    walked = len(strategy._record_order)
+    strategy._walk_counts.clear()
+
+    strategy._replay_record_edits(applied)
+    strategy._record_order.extend(strategy._record_order[:1])
+
+    assert strategy._walk_note() == f"; record edits: walks=1 edits={walked} unavailable={walked}"
+
+
+async def test_a_replay_made_on_copies_first_counts_both_of_its_walks() -> None:
+    strategy, _, _, handed = await _applied()
+    edits = len(strategy._record_order)
+    strategy._walk_counts.clear()
+
+    assert strategy._replay_record_edits_previewed(handed, False, MessageKeyCache())
+
+    counts = strategy._walk_counts
+    assert counts[WalkCount.WALKS] == 2
+    assert counts[WalkCount.EDITS] == 2 * edits
+    assert counts[WalkCount.MATCHED] >= 2 and counts[WalkCount.MATCHED] % 2 == 0
 
 
 def test_stages_are_named_in_pass_order_and_an_inner_one_is_not_counted_twice() -> None:
