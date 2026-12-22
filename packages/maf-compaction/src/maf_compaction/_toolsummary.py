@@ -2488,18 +2488,40 @@ class CoverageSources:
     """Share the call's original content digests across coverage decisions and their replay."""
 
     handed: Handed | None
+    origins: dict[tuple[str | None, str], str | None]
     forms: dict[int, str | None] | None = None
-    replayed_inputs: bool = False
+    edits: dict[int, Message] = field(default_factory=dict[int, Message])
 
     def editing(self, message: Message) -> None:
-        """A direct pass has no Handed view. Keep the form before its first in-place edit."""
         if self.handed is not None:
-            return
-        if self.forms is None:
-            self.forms = {}
+            self.handed.editing(message)
+        self.note(message)
+
+    def note(self, message: Message) -> None:
+        """Keep the original form across in-place edits, including on a later copied list."""
         key = id(message.contents)
-        if key not in self.forms:
-            self.forms[key] = handed_contents_digest(message.contents)
+        if key not in self.edits:
+            self.edits[key] = message
+            if self.handed is None:
+                if self.forms is None:
+                    self.forms = {}
+                self.forms[key] = self.digest(message)
+
+    def remember(self, messages: list[Message]) -> None:
+        # A later call can see both old stand-ins and new edits in the same prefix.
+        if self.origins:
+            present = {message.message_id for message in messages}
+            for key in list(self.origins):
+                if key[0] not in present:
+                    del self.origins[key]
+        for message in self.edits.values():
+            before = self.digest(message)
+            after = content_digest(message.contents)
+            if after and before and after != before:
+                key = (message.message_id, after)
+                # Reused ids can give two different results the same notice.
+                if self.origins.setdefault(key, before) != before:
+                    self.origins[key] = None
 
     def digest(self, message: Message) -> str | None:
         if self.forms is None:
@@ -2509,9 +2531,8 @@ class CoverageSources:
                 else {}
             )
         key = id(message.contents)
-        if key in self.forms:
-            return self.forms[key]
-        return handed_contents_digest(message.contents)
+        digest = self.forms[key] if key in self.forms else handed_contents_digest(message.contents)
+        return self.origins.get((message.message_id, digest), digest) if digest else None
 
 
 pass_coverage: ContextVar[CoverageSources | None] = ContextVar("pass_coverage", default=None)
@@ -4417,18 +4438,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         prefixes = _coverage_prefixes(
             messages, groups, {b.length for b in pending}, recalls, sources
         )
-        # A later call can have accepted coverage on the stand-ins a previous call left.
-        missing = {b.length for b in pending if prefixes.get(b.length) != b.digest}
-        edited = (
-            _coverage_prefixes(messages, groups, missing, recalls, CoverageSources(None))
-            if missing and sources.replayed_inputs
-            else {}
-        )
-        accepted = [
-            batch
-            for batch in pending
-            if batch.digest in (prefixes.get(batch.length), edited.get(batch.length))
-        ]
+        accepted = [batch for batch in pending if batch.digest == prefixes.get(batch.length)]
         starts = {groups[i]["start_index"] for batch in accepted for i in batch.positions}
         tables = {
             groups[i]["start_index"]: groups[batch.length - 1]["end_index"]
@@ -4686,7 +4696,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 if items is None:
                     continue
                 if (sources := pass_coverage.get()) is not None:
-                    sources.editing(message)
+                    sources.note(message)
                 content.result = shortened
                 content.items = items
                 changed = True

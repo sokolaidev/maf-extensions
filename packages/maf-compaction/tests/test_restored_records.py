@@ -427,7 +427,29 @@ async def test_direct_call_replays_coverage_over_unshortened_results(
     assert _sent(original) == _sent(live)
 
 
-async def test_covered_group_and_partial_table_survive_a_direct_restore() -> None:
+async def test_coverage_with_notices_accepted_on_different_calls() -> None:
+    original = _recorded(2)
+    original[2:2] = _batch(words=120)
+    original[6:6] = _batch("s1", words=120)
+    budget = _size(copy.deepcopy(original))
+    stack = _stack(budget, "shed", trigger=0.1)
+    assert isinstance(stack.strategy, _Composed)
+    first = copy.deepcopy(original[:6])
+    await stack.strategy(first)
+    assert _result_of(first, "s0").result == NOTICE
+    live = copy.deepcopy(first + original[6:])
+    await stack.strategy(live)
+    assert _result_of(live, "s1").result == NOTICE
+    assert stack.strategy.tool_results.decision_state().covered
+    cold = _stack(2 * budget, "shed")
+    cold.restore(json.loads(json.dumps(stack.to_dict())))
+    assert isinstance(cold.strategy, _Composed)
+    await cold.strategy(original)
+    assert _sent(original) == _sent(live)
+
+
+@pytest.mark.parametrize("later", [False, True])
+async def test_covered_group_and_partial_table_survive_a_direct_restore(later: bool) -> None:
     rows = _quota_rows()
     original = [
         *_opening(),
@@ -443,6 +465,13 @@ async def test_covered_group_and_partial_table_survive_a_direct_restore() -> Non
     assert live[2].additional_properties.get(EXCLUDED_KEY)
     assert rows[0] not in _result_of(live, "table").result
     assert rows[-1] in _result_of(live, "table").result
+    if later:
+        suffix = [*_tool_group(1), *_record_pair(1, body="code=CODE-0001"), _answer("last")]
+        original.extend(suffix)
+        live = copy.deepcopy(live + suffix)
+        await stack.strategy(live)
+        assert live[-5].additional_properties.get(EXCLUDED_KEY)
+        assert len(stack.strategy.tool_results.decision_state().covered) == 2
     snapshot = json.loads(json.dumps(stack.to_dict()))
     changed = copy.deepcopy(original)
     _result_of(changed, "table").result += "Changed footer."
@@ -451,12 +480,16 @@ async def test_covered_group_and_partial_table_survive_a_direct_restore() -> Non
     assert isinstance(other.strategy, _Composed)
     await other.strategy(changed)
     assert not changed[2].additional_properties.get(EXCLUDED_KEY)
+    if later:
+        assert not changed[-5].additional_properties.get(EXCLUDED_KEY)
     assert rows[0] in _result_of(changed, "table").result
     cold = _stack(20_000, "shed")
     cold.restore(snapshot)
     assert isinstance(cold.strategy, _Composed)
     await cold.strategy(original)
     assert original[2].additional_properties.get(EXCLUDED_KEY)
+    if later:
+        assert original[-5].additional_properties.get(EXCLUDED_KEY)
     assert _sent(original) == _sent(live)
 
 
