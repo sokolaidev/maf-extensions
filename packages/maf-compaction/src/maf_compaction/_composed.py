@@ -1837,10 +1837,15 @@ class _RecordWriteDeadlines:
         self.output_ratio = 0.75 * self.output_ratio + 0.25 * output_tokens / transcript_tokens
 
     def halve(self, groups: int) -> bool:
-        """Make the next batch half of this one; False when one group cannot be split."""
+        """Make the next batch half of this one; False when one group cannot be split.
+
+        Never larger than a limit already learned: the requests of one wave differ in size, and
+        a larger one judged after a smaller one must not raise it.
+        """
         if groups <= 1:
             return False
-        self.max_groups = (groups + 1) // 2
+        half = (groups + 1) // 2
+        self.max_groups = half if self.max_groups is None else min(half, self.max_groups)
         return True
 
     def expired(self, groups: int, *, progress: bool, worker: bool) -> None:
@@ -6426,6 +6431,22 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         )
         return covered > 0
 
+    async def _write_wave(
+        self, messages: list[Message], pending: set[str], size: int
+    ) -> list[tuple[list[dict[str, Any]], int]]:
+        """Choose up to ``size`` batches of different groups, oldest first, for one wave."""
+        taken = set(pending)
+        wave: list[tuple[list[dict[str, Any]], int]] = []
+        while len(wave) < size:
+            batch, tokens = await off_loop(self._unrecorded_batch, messages, taken)
+            if not batch:
+                break
+            wave.append((batch, tokens))
+            taken.update(
+                key for group in batch if (key := tool_group_key(messages, group)) is not None
+            )
+        return wave
+
     async def _write_records(
         self,
         messages: list[Message],
@@ -6447,8 +6468,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         (:meth:`_can_prepare_records`), so a record is ready when the first shed is due.
 
         A worker prepares eligible batches on its snapshot with a fresh deadline for each
-        request. Only the foreground accepts a prepared answer into session history. The worker
-        names each batch to ``writes`` before its request goes out, so the foreground's shed
+        wave of requests: as many batches of different groups as the summary limiter lets out
+        at once, one without a limiter, asked together and judged oldest first. Only the
+        foreground accepts a prepared answer into session history. The worker names each
+        wave's groups to ``writes`` before its requests go out, so the foreground's shed
         takes other groups first, and leaves out of a batch any group the foreground has shed
         since the snapshot, choosing again when one was shed while it chose: an answer about
         one could not be applied (#3358).
@@ -6457,9 +6480,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         within ``max_summary_input_tokens``, sent with the guidance the recall tool gives the model.
         The answer is a written record, judged by the rule a model-made record is: each group
         whose values it quotes at the coverage share is dropped behind it, and the others stay
-        for the shed. A refusal or an expired write deadline ends this pass's requests. An
-        answer cut off at the output limit halves the batch for the requests that follow, and
-        its uncovered groups are asked for again in those; cut for a single group, it is a refusal.
+        for the shed. A refusal or an expired write deadline ends this pass's requests once the
+        wave it came in is judged. An answer cut off at the output limit halves the batch for
+        the requests that follow, and its uncovered groups are asked for again in those; cut
+        for a single group, it is a refusal.
 
         **Remembered.** An accepted record is kept with the calls of the group it stands
         behind, so :meth:`_replay_written_records` puts it on every later list that lacks it.
@@ -6481,104 +6505,158 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             pending |= await off_loop(pending_tool_group_keys, messages)
         changed = False
         while start is None or self._short_of_target(messages, start):
-            batch = []
+            wave: list[tuple[list[dict[str, Any]], int]] = []
+            tasks: list[asyncio.Task[_RecordAnswer | None]] = []
             if ready is not None:
                 if not self._can_prepare_records():
                     break
                 deadline = loop.time() + self.worker_record_write_seconds
+            timed_out = False
             try:
                 async with asyncio.timeout_at(deadline):
-                    batch, transcript_tokens = await off_loop(
-                        self._unrecorded_batch,
+                    wave = await self._write_wave(
                         messages,
                         pending if writes is None else pending | writes.shed_groups(),
+                        self._summary_parallelism() if ready is not None else 1,
                     )
-                    if not batch:
+                    if not wave:
                         break
                     if writes is not None and not await off_loop(
                         writes.ask,
                         frozenset(
                             key
+                            for batch, _ in wave
                             for group in batch
                             if (key := tool_group_key(messages, group)) is not None
                         ),
                     ):
                         continue
-                    transcript = await off_loop(
-                        write_transcript,
-                        messages,
-                        batch,
-                        self.tokenizer,
-                        self.user_turns.max_summary_input_tokens,
-                    )
+                    transcripts = [
+                        await off_loop(
+                            write_transcript,
+                            messages,
+                            batch,
+                            self.tokenizer,
+                            self.user_turns.max_summary_input_tokens,
+                        )
+                        for batch, _ in wave
+                    ]
                     if loop.time() >= deadline:
                         raise TimeoutError
-                    answer = await self._ask(
-                        prompt=DEFAULT_SUMMARIZER_RECORD_PROMPT,
-                        transcript=transcript,
-                        operation=RECORD_WRITE,
-                    )
-            except (TimeoutError, _RetainedRequestExpired):
+                    tasks = [
+                        asyncio.create_task(
+                            self._ask(
+                                prompt=DEFAULT_SUMMARIZER_RECORD_PROMPT,
+                                transcript=transcript,
+                                operation=RECORD_WRITE,
+                            )
+                        )
+                        for transcript in transcripts
+                    ]
+                    await asyncio.wait(tasks)
+            except TimeoutError:
+                timed_out = True
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            if not tasks:
                 self._write_deadlines.expired(
-                    len(batch), progress=changed, worker=ready is not None
+                    max((len(batch) for batch, _ in wave), default=0),
+                    progress=changed,
+                    worker=ready is not None,
                 )
                 break
-            except (_ChainTimeSpent, SummaryRateLimited):
-                # The chain's next step reads the deadline itself; what was written stands.
-                break
-            if answer is None:
-                break
-            text = answer.usable_text()
-            assert isinstance(text, str)
-            prepared = (
-                await off_loop(
-                    PreparedWrite.capture, messages, batch, text.strip(), answer.incomplete
+            # Every answer is bound to its sources before one is accepted and moves the others.
+            stop = False
+            # The largest request that ran out of time: the next batch is half of one request.
+            expired = 0
+            answered: list[
+                tuple[list[dict[str, Any]], int, _RecordAnswer, PreparedWrite | None]
+            ] = []
+            for (batch, transcript_tokens), task in zip(wave, tasks, strict=True):
+                error = None if task.cancelled() else task.exception()
+                if task.cancelled() or isinstance(error, (TimeoutError, _RetainedRequestExpired)):
+                    expired = max(expired, len(batch))
+                    stop = True
+                elif isinstance(error, (_ChainTimeSpent, SummaryRateLimited)):
+                    # The chain's next step reads the deadline itself; what was written stands.
+                    stop = True
+                elif error is not None:
+                    raise error
+                elif (answer := task.result()) is None:
+                    stop = True
+                else:
+                    text = answer.usable_text()
+                    assert isinstance(text, str)
+                    prepared = (
+                        await off_loop(
+                            PreparedWrite.capture, messages, batch, text.strip(), answer.incomplete
+                        )
+                        if ready is not None
+                        else None
+                    )
+                    answered.append((batch, transcript_tokens, answer, prepared))
+            moved = False
+            for batch, transcript_tokens, answer, prepared in answered:
+                text = answer.usable_text()
+                assert isinstance(text, str)
+                if moved and prepared is not None:
+                    batch = await off_loop(
+                        prepared.matching_batch,
+                        messages,
+                        await off_loop(self.tool_results.unrecorded_groups, messages),
+                    )
+                    if not batch:
+                        continue
+                # A cut answer says the batch was too large, not what its groups hold.
+                retry = answer.incomplete and self._write_deadlines.halve(len(batch))
+                covered, saved = await off_loop(
+                    self._accept_written_record,
+                    messages,
+                    batch,
+                    text.strip(),
+                    incomplete=answer.incomplete,
+                    remember_refusal=not retry,
                 )
-                if ready is not None
-                else None
-            )
-            # A cut answer says the batch was too large for one answer, not what its groups hold.
-            retry = answer.incomplete and self._write_deadlines.halve(len(batch))
-            covered, saved = await off_loop(
-                self._accept_written_record,
-                messages,
-                batch,
-                text.strip(),
-                incomplete=answer.incomplete,
-                remember_refusal=not retry,
-            )
-            if retry:
+                if retry:
+                    logger.info(
+                        "Compaction's summarizer-written record for %d tool groups was cut off at "
+                        "the output limit, covering %d; the next request takes at most %d.",
+                        len(batch),
+                        covered,
+                        self._write_deadlines.max_groups,
+                    )
+                if not covered:
+                    if retry:
+                        continue
+                    logger.warning(
+                        "Compaction refused a summarizer-written record for %d tool groups: it "
+                        "covers none of them in fewer tokens; they stay for the overflow policy.",
+                        len(batch),
+                    )
+                    stop = True
+                    continue
+                changed = moved = True
+                self._write_deadlines.empty_stops = 0
+                if answer.output_tokens is not None and transcript_tokens > 0:
+                    self._write_deadlines.observe(transcript_tokens, answer.output_tokens)
+                if ready is not None and prepared is not None:
+                    ready(prepared)
                 logger.info(
-                    "Compaction's summarizer-written record for %d tool groups was cut off at "
-                    "the output limit, covering %d; the next request takes at most %d.",
+                    "Compaction %s a record with its summarizer, recall %s: "
+                    "groups=%d covered=%d saved_tokens=%d.",
+                    "prepared" if ready is not None else "wrote",
+                    "having stopped" if self.tool_results.recall_stopped else "unanswered so far",
                     len(batch),
                     covered,
-                    self._write_deadlines.max_groups,
+                    saved,
                 )
-            if not covered:
-                if retry:
-                    continue
-                logger.warning(
-                    "Compaction refused a summarizer-written record for %d tool groups: it "
-                    "covers none of them in fewer tokens; they stay for the overflow policy.",
-                    len(batch),
-                )
+            if timed_out or expired:
+                self._write_deadlines.expired(expired, progress=changed, worker=ready is not None)
+            if stop or timed_out:
                 break
-            changed = True
-            self._write_deadlines.empty_stops = 0
-            if answer.output_tokens is not None and transcript_tokens > 0:
-                self._write_deadlines.observe(transcript_tokens, answer.output_tokens)
-            if ready is not None and prepared is not None:
-                ready(prepared)
-            logger.info(
-                "Compaction %s a record with its summarizer, recall %s: "
-                "groups=%d covered=%d saved_tokens=%d.",
-                "prepared" if ready is not None else "wrote",
-                "having stopped" if self.tool_results.recall_stopped else "unanswered so far",
-                len(batch),
-                covered,
-                saved,
-            )
         if writes is not None:
             # A refused group is the shed's again.
             writes.done()
