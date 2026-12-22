@@ -1480,7 +1480,7 @@ wheels = [
 
 [[package]]
 name = "maf-cachebench"
-version = "0.14.4"
+version = "0.15.0"
 source = { editable = "packages/maf-cachebench" }
 dependencies = [
     { name = "agent-framework-core" },
@@ -1899,7 +1899,7 @@ requires-dist = [
 
 [[package]]
 name = "maf-sandbox-mcp"
-version = "0.5.0"
+version = "0.6.0"
 source = { editable = "packages/maf-sandbox-mcp" }
 dependencies = [
     { name = "agent-framework-core" },
