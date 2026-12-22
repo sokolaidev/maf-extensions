@@ -118,11 +118,12 @@ from ._tool_result import (
     repair_compacted_items,
 )
 from ._value_free import active_measurement
-from ._view_digest import content_digest, occurrence_slot
+from ._view_digest import canonical_json, content_digest, occurrence_slot
 
 if TYPE_CHECKING:
     from agent_framework import TokenizerProtocol
 
+    from ._carryover import Handed
     from ._tool_rounds import SettledTools
 
 logger = logging.getLogger(__name__)
@@ -2455,6 +2456,117 @@ class _Reforce:
 
 
 @dataclass(frozen=True, slots=True)
+class _CoveredGroups:
+    """Positions of excluded groups in an exact, ordered tool prefix ending at a record."""
+
+    length: int
+    digest: str
+    positions: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        if not self.positions or any(
+            type(i) is not int or not 0 <= i < self.length - 1 for i in self.positions
+        ):
+            raise ValueError("Invalid covered group position.")
+
+
+@dataclass
+class CoverageSources:
+    """Share the call's original content digests across coverage decisions and their replay."""
+
+    handed: Handed | None
+    forms: dict[int, str | None] | None = None
+
+    def digest(self, message: Message) -> str | None:
+        if self.forms is None:
+            self.forms = (
+                {id(m.contents): self.handed.form(i) for i, m in enumerate(self.handed.stood)}
+                if self.handed is not None
+                else {}
+            )
+        key = id(message.contents)
+        if key in self.forms:
+            return self.forms[key]
+        return content_digest(message.contents)
+
+
+pass_coverage: ContextVar[CoverageSources | None] = ContextVar("pass_coverage", default=None)
+
+
+def _exclude_covered(members: list[Message]) -> bool:
+    changed = False
+    for message in members:
+        # Only our own holds can reach here. They must leave with the group.
+        if is_preserved(message):
+            set_preserved(message, preserved=False)
+        changed |= set_excluded(message, excluded=True, reason=RECORD_ANCHOR_EXCLUDE_REASON)
+    return changed
+
+
+def _coverage_groups(messages: list[Message], spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        group
+        for group in spans
+        if group["kind"] == "tool_call" or _is_written_record(messages[int(group["start_index"])])
+    ]
+
+
+def _coverage_prefixes(
+    messages: list[Message],
+    groups: list[dict[str, Any]],
+    lengths: set[int],
+    recalls: dict[int, str],
+    sources: CoverageSources,
+) -> dict[int, str]:
+    # Records can jointly cover a group. Bind the entire ordered prefix once, including
+    # occurrence boundaries, rather than copying all the evidence onto each exclusion.
+    prefix = hashlib.sha256()
+    found: dict[int, str] = {}
+    for length, group in enumerate(islice(groups, max(lengths)), 1):
+        members = messages[group["start_index"] : group["end_index"] + 1]
+        parts: list[tuple[Any, ...]] = []
+        for message in members:
+            digest = sources.digest(message)
+            if digest is None:
+                return found
+            props = message.additional_properties
+            # A later reshape can already have replaced the very record this batch saw.
+            replaced = (
+                props.get(EXCLUDED_KEY)
+                and props.get(EXCLUDE_REASON_KEY)
+                in (
+                    CONSOLIDATE_EXCLUDE_REASON,
+                    RECORD_DROP_EXCLUDE_REASON,
+                )
+                and (
+                    _is_written_record(message)
+                    or any(
+                        c.type == "function_result" and RECORD_MARKER in str(c.result)
+                        for c in message.contents
+                    )
+                )
+            )
+            parts.append(
+                (
+                    message.role,
+                    message.message_id if durable_message_id(message.message_id) else None,
+                    digest,
+                    bool(_record_identity(message, recalls) or replaced),
+                    props.get(RECORD_CITES_KEY),
+                    props.get(LINEAGE_KEY),
+                )
+            )
+        try:
+            prefix.update(canonical_json(parts).encode())
+        except (TypeError, ValueError, RecursionError):
+            # Non-portable record metadata cannot authorize a persisted exclusion.
+            return found
+        if length in lengths:
+            found[length] = prefix.hexdigest()
+    return found
+
+
+@dataclass(frozen=True, slots=True)
 class RecordDecisions:
     """What the record strategy has decided so far, taken as a value so it can be put back.
 
@@ -2482,6 +2594,7 @@ class RecordDecisions:
 
     value_sources: tuple[tuple[str, frozenset[str]], ...] = ()
     coverage_aliases: tuple[tuple[str, str], ...] = ()
+    covered: tuple[_CoveredGroups, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Return independent JSON-safe decisions, including any outstanding ask."""
@@ -2501,6 +2614,11 @@ class RecordDecisions:
                 else {}
             ),
             **({"coverage_aliases": dict(self.coverage_aliases)} if self.coverage_aliases else {}),
+            **(
+                {"covered": [[b.length, b.digest, list(b.positions)] for b in self.covered]}
+                if self.covered
+                else {}
+            ),
             "uncovered": sorted(self.uncovered),
             "settled": sorted(self.settled),
             "preserved": sorted(self.preserved),
@@ -2530,6 +2648,10 @@ class RecordDecisions:
             tuple(sorted(data.get("value_judgments", {}).items())),
             tuple(sorted((k, frozenset(v)) for k, v in data.get("value_sources", {}).items())),
             tuple(sorted(data.get("coverage_aliases", {}).items())),
+            tuple(
+                _CoveredGroups(n, digest, tuple(positions))
+                for n, digest, positions in data.get("covered", ())
+            ),
         )
 
 
@@ -2871,6 +2993,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         self._observed_value_records: set[str] = set()
         self._records_without_values = 0
         self._track_host_targets = False
+        self._covered: tuple[_CoveredGroups, ...] = ()
         self._coverage_aliases: dict[str, str] = {}
         self._value_sources: dict[str, set[str]] = {}
         self._value_targets: set[str] | None = None
@@ -2899,6 +3022,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         """Return the decisions carried on this instance, as a value independent of it."""
         return RecordDecisions(
             coverage_aliases=tuple(sorted(self._coverage_aliases.items())),
+            covered=self._covered,
             uncovered=frozenset(self._uncovered),
             settled=frozenset(self._settled),
             preserved=frozenset(self._preserved),
@@ -2913,6 +3037,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
     def restore_decisions(self, decisions: RecordDecisions) -> None:
         """Put back decisions taken with :meth:`decision_state`, discarding those made since."""
         self._coverage_aliases = dict(decisions.coverage_aliases)
+        self._covered = decisions.covered
         self._uncovered = set(decisions.uncovered)
         self._settled = set(decisions.settled)
         self._preserved = set(decisions.preserved)
@@ -3928,9 +4053,11 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         recall_results: dict[int, str],
         *,
         refetchable: bool = False,
+        spans: list[dict[str, Any]] | None = None,
+        matches: dict[ContentPosition, tuple[ContentPosition, ...]] | None = None,
     ) -> Iterable[dict[str, Any]]:
-        groups = group_messages(messages)
-        removable = removable_spans(messages, groups)
+        groups = group_messages(messages) if spans is None else spans
+        removable = removable_spans(messages, groups, matches=matches)
         # A reshaped record's stand-in takes no head position of its own, as the band's count.
         counted = [
             group
@@ -4208,6 +4335,72 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             }
         return coverage, cited
 
+    def _remember_coverage(
+        self,
+        messages: list[Message],
+        anchor: int,
+        starts: set[int],
+        recalls: dict[int, str],
+        sources: CoverageSources,
+    ) -> None:
+        groups = [
+            g
+            for g in _coverage_groups(messages, group_messages(messages))
+            if g["start_index"] <= anchor
+        ]
+        length = len(groups)
+        if not groups or groups[-1]["end_index"] < anchor:
+            return
+        digest = _coverage_prefixes(messages, groups, {length}, recalls, sources).get(length)
+        if digest is None:
+            return
+        positions = tuple(i for i, g in enumerate(groups) if g["start_index"] in starts)
+        batch = _CoveredGroups(length, digest, positions)
+        if batch not in self._covered:
+            self._covered = (*self._covered, batch)
+
+    def replay_coverage(self, messages: list[Message]) -> bool:
+        """Restore accepted whole-group exclusions before any size-triggered edits."""
+        sources = pass_coverage.get()
+        if not self._covered or sources is None:
+            return False
+        spans = group_messages(messages)
+        groups = _coverage_groups(messages, spans)
+        pending = [
+            batch
+            for batch in self._covered
+            if batch.length <= len(groups)
+            and any(
+                not messages[int(groups[i]["start_index"])].additional_properties.get(EXCLUDED_KEY)
+                for i in batch.positions
+            )
+        ]
+        if not pending:
+            return False
+        matches = function_result_candidates(messages)
+        recalls = _recall_results(messages, matches)
+        prefixes = _coverage_prefixes(
+            messages, groups, {b.length for b in pending}, recalls, sources
+        )
+        starts = {
+            groups[i]["start_index"]
+            for batch in pending
+            if prefixes.get(batch.length) == batch.digest
+            for i in batch.positions
+        }
+        if not starts:
+            return False
+        changed = False
+        for group in self._candidate_groups(
+            messages, len(messages), recalls, spans=spans, matches=matches
+        ):
+            if group["start_index"] not in starts:
+                continue
+            members = messages[group["start_index"] : group["end_index"] + 1]
+            if not any(m.additional_properties.get(EXCLUDED_KEY) for m in members):
+                changed |= _exclude_covered(members)
+        return changed
+
     def _drop_before(self, messages: list[Message], anchor: int) -> bool:
         """Exclude the tool groups the record demonstrably covers, and only those.
 
@@ -4321,6 +4514,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         unreachable: set[str] = set()
         trimmed: dict[int, str] = {}
         rewritten = False
+        accepted: set[int] = set()
         keys = (
             self._coverage_keys(messages, group_messages(messages))
             if self._track_host_targets
@@ -4376,16 +4570,11 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 measurement.observe(
                     members, coverage.text(group), marked=int(group["start_index"]) in cited
                 )
-            for message in members:
-                # A hold of ours, if any -- anything else's was skipped above. Released before
-                # the exclusion, so a covered group leaves no protection behind it for another
-                # strategy to trip over.
-                if is_preserved(message):
-                    set_preserved(message, preserved=False)
-                changed = (
-                    set_excluded(message, excluded=True, reason=RECORD_ANCHOR_EXCLUDE_REASON)
-                    or changed
-                )
+            if _exclude_covered(members):
+                accepted.add(group["start_index"])
+                changed = True
+        if accepted and (sources := pass_coverage.get()) is not None:
+            self._remember_coverage(messages, anchor, accepted, recall_results, sources)
         if trimmed:
             edited = host_occurrence_keys(messages, group_messages(messages), current=True)
             for member, original in trimmed.items():

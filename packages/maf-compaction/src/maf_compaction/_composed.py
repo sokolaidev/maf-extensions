@@ -236,6 +236,7 @@ from ._toolsummary import (
     RECORD_CITES_KEY,
     RECORD_DROP_EXCLUDE_REASON,
     REFETCHABLE_HOLD,
+    CoverageSources,
     HostBudget,
     RecordDecisions,
     RecordGap,
@@ -263,6 +264,7 @@ from ._toolsummary import (
     host_budget_limit,
     host_over_budget,
     merged_record_messages,
+    pass_coverage,
     record_anchor_position,
     record_bodies,
     record_drop_order,
@@ -5400,6 +5402,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if self._host_strategies:
             originals = await off_loop(host_source_keys, messages, self._pass_handed)
         source_token = pass_host_sources.set(originals)
+        coverage_token = pass_coverage.set(CoverageSources(self._pass_handed))
         try:
             with self.user_turns.replay_scope(messages, refusals=frozenset(refusals)):
                 if records is None:
@@ -5414,6 +5417,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             raise
         finally:
             pass_host_sources.reset(source_token)
+            pass_coverage.reset(coverage_token)
         if normalized:
             self._list_edits = (ListEdit.PREPARE, *self._list_edits)
         return changed or normalized, sources, entry_tokens
@@ -5430,7 +5434,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._refused = None
         self._entry_walk = None
         decisions_kept = self._decisions_kept
-        entered_marks = self._edit_marks()
         entered_drops = self._records_dropped
         written: _ReplayedRecords = []
         if stored is not None or steady is not None:
@@ -5448,6 +5451,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             replayed, entry_tokens = False, tokens
             with self._stage(PassStage.RECORDS):
                 shed_sources = await off_loop(steady.shed_sources, messages)
+        # Replay can journal a different batch of already accepted reshapes.
+        entered_marks = self._edit_marks()
         trigger_tokens = int(self._budget * self.tool_results.trigger_fraction)
         refetched = refetch_replayed = False
         refetch_due = bool(
@@ -5642,7 +5647,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """
         # First, so an edit that merged or rewrote one of these records finds it.
         written = self._replay_written_records(messages)
-        replayed = bool(written)
+        replayed = self.tool_results.replay_coverage(messages) or bool(written)
         # Those dropped before any edit; a walk drops the rest where each edit found them.
         dropped = self._keep_dropped(messages, before_edit=0, returned=False)
         edited, settled = (
@@ -5656,6 +5661,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # never both counted. A walk of every edit that changed nothing, on a list nothing
         # has changed since, has already found no reshape to put back.
         reshaped = self._reshape_records(messages, replay=True, walked=settled and not shed)
+        # A later batch can have been judged with earlier stand-ins already in place.
+        if reshaped or edited or dropped:
+            replayed = self.tool_results.replay_coverage(messages) or replayed
         if settled and not (shed or reshaped):
             self._entry_walk = self._journal_sizes()
         replayed = reshaped or replayed
@@ -6383,8 +6391,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         The chain writes one on the list a call sends, and the stored history is then passed
         without it. Found again by its anchor group's calls, where that group still holds the
         values it was accepted on, and told present by its own id or lineage, so
-        a list is given each record once. The record phase after this drops what it covers,
-        as it does for a record the model wrote: nothing else of the decision is replayed.
+        a list is given each record once. Coverage replay needs these records in place.
         """
         self._marks_due, self._marks_standing = [], set()
         if not self._written_records:

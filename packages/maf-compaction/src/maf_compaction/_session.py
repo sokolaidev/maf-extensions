@@ -87,7 +87,8 @@ from ._view_digest import layout_text_digest
 #: Sessions whose strategy may keep the list its last per-call pass left.
 DEFAULT_MAX_CARRIED_VIEWS: Final[int] = 16
 #: The newest snapshot schema a stack writes. A reader accepts this one and every one before it.
-SNAPSHOT_VERSION: Final[int] = 19
+SNAPSHOT_VERSION: Final[int] = 20
+SNAPSHOT_VERSION_WITH_RESTORED_RECORDS: Final[int] = 19
 SNAPSHOT_VERSION_WITH_SOURCE_DIGESTS: Final[int] = 18
 SNAPSHOT_VERSION_WITH_DROPPED_RECORDS: Final[int] = 17
 SNAPSHOT_VERSION_WITH_HOST_EXCLUSIONS: Final[int] = 16
@@ -143,9 +144,11 @@ class CompactionStack:
         )
         decisions = strategy.get("decisions", {})
         records = decisions.get("records", {}) if composed else strategy
-        if decisions.get(RESTORED_RECORDS_KEY):
-            # Earlier readers would replay the edits made while a record was out with it in.
+        if records.get("covered"):
             version = SNAPSHOT_VERSION
+        elif decisions.get(RESTORED_RECORDS_KEY):
+            # Earlier readers would replay the edits made while a record was out with it in.
+            version = SNAPSHOT_VERSION_WITH_RESTORED_RECORDS
         elif any(record.get("source_digest") for record in strategy.get(WRITTEN_RECORDS_STATE, ())):
             # Earlier readers silently discard the evidence required by the message labeler.
             version = SNAPSHOT_VERSION_WITH_SOURCE_DIGESTS
