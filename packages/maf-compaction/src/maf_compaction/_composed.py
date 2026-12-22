@@ -5676,7 +5676,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             replayed_inputs, _ = self._replay_result_edits(messages, plan_new=False)
             if replayed_inputs:
                 self._remeasured(messages)
-        replayed = self.tool_results.replay_coverage(messages) or bool(written)
+        replayed = bool(written)
+
+        def verify_before_trim() -> None:
+            if written:
+                self._bind_replayed_records(messages, written, before_trim=True)
+
+        verify = verify_before_trim if written and collecting_inputs() else None
+        replayed = self.tool_results.replay_coverage(messages, before_trim=verify) or replayed
         # Those dropped before any edit; a walk drops the rest where each edit found them.
         dropped = self._keep_dropped(messages, before_edit=0, returned=False)
         edited, settled = (
@@ -5692,7 +5699,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         reshaped = self._reshape_records(messages, replay=True, walked=settled and not shed)
         # A later batch can have been judged with earlier stand-ins already in place.
         if reshaped or edited or dropped:
-            replayed = self.tool_results.replay_coverage(messages) or replayed
+            replayed = self.tool_results.replay_coverage(messages, before_trim=verify) or replayed
         if settled and not (shed or reshaped):
             self._entry_walk = self._journal_sizes()
         replayed = reshaped or replayed
@@ -6429,10 +6436,19 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         return await background.apply_ready(messages, reason=reason, over=over)
 
     @staticmethod
-    def _bind_replayed_records(messages: list[Message], written: _ReplayedRecords) -> None:
+    def _bind_replayed_records(
+        messages: list[Message], written: _ReplayedRecords, *, before_trim: bool = False
+    ) -> None:
+        """Bind each writer at the input form it saw, leaving later writers for the next check."""
         groups = unique_tool_groups(messages)
+        pending: _ReplayedRecords = []
         for output, record in written:
-            bind_summary(output, record.verified_inputs(messages, groups))
+            inputs = tuple(record.verified_inputs(messages, groups))
+            if before_trim and not inputs:
+                pending.append((output, record))
+            else:
+                bind_summary(output, inputs)
+        written[:] = pending
 
     def _replay_written_records(self, messages: list[Message]) -> _ReplayedRecords:
         """Put back each summarizer-written record a list lacks, behind the group it follows.

@@ -11,6 +11,7 @@ from test_recall_occurrences import call, result
 from test_record_budget import _size, _Summarizer, _tool_group
 from test_session import Model
 from test_summarizer_records import _stopped, _written
+from test_toolsummary import _TABLE_HEADER, _quota_rows
 
 from maf_compaction._record_replay import RecordEdit, ReplayView
 from maf_compaction._summarizer_records import unique_tool_groups
@@ -97,6 +98,47 @@ async def test_written_record_replay_verifies_even_the_uncovered_group(restore):
     strategy.restore_session_state(state)
     with pytest.raises(ValueError, match="verified context provider inputs"):
         await _check_labels(_tool_group(0) + _tool_group(1), replay)
+
+
+async def test_written_record_verifies_the_table_before_replaying_its_trim():
+    rows = _quota_rows(count=140)
+    table = _TABLE_HEADER + "".join(rows)
+
+    def history():
+        messages = [
+            Message("system", "Compare.", message_id="sys"),
+            *_tool_group(0),
+            *_tool_group(1, chars=4000),
+        ]
+        messages[2].contents[0].result = table
+        messages.append(Message("user", "Compare the results.", message_id="next"))
+        return messages
+
+    answer = "lookup_1 returned CODE-0001.\n" + _TABLE_HEADER + "".join(rows[:5])
+    first = _stopped(_Summarizer(rewrite=lambda _: answer), budget=_size(history()) - 50)
+    first.user_turns.max_summary_input_tokens = 10_000
+    live = history()
+    await first(live)
+    assert _written(live)
+    assert len(next(iter(first._written_records.values())).source_calls) == 2
+    assert rows[0] not in live[2].contents[0].result
+    snapshot = json.loads(json.dumps(first.session_state()))
+
+    async def replay(messages):
+        restored = _stopped(_Summarizer(), budget=500_000)
+        restored.restore_session_state(snapshot)
+        unchanged = messages[2].contents[0].result == table
+        await restored(messages)
+        assert len(_written(messages)) == 1
+        if unchanged:
+            assert messages[2].contents[0].result == live[2].contents[0].result
+        return True
+
+    await _check_labels(history(), replay)
+    changed = history()
+    changed[2].contents[0].result += "Changed footer."
+    with pytest.raises(ValueError, match="verified context provider inputs"):
+        await _check_labels(changed, replay)
 
 
 @pytest.mark.parametrize("fork", [False, True])

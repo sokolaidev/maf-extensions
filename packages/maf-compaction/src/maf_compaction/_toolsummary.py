@@ -4430,7 +4430,9 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
     def has_coverage_exclusions(self) -> bool:
         return bool(self._covered)
 
-    def replay_coverage(self, messages: list[Message]) -> bool:
+    def replay_coverage(
+        self, messages: list[Message], *, before_trim: Callable[[], None] | None = None
+    ) -> bool:
         """Restore accepted whole-group exclusions and quoted rows before size-triggered edits."""
         sources = pass_coverage.get()
         if not self._covered or sources is None:
@@ -4455,14 +4457,10 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         )
         accepted = [batch for batch in pending if batch.digest == prefixes.get(batch.length)]
         starts = {groups[i]["start_index"] for batch in accepted for i in batch.positions}
-        tables: dict[int, list[tuple[int, str, tuple[int, ...]]]] = {}
-        for batch in accepted:
-            for i, digest, lines in batch.tables:
-                anchor = groups[batch.length - 1]["end_index"]
-                tables.setdefault(groups[i]["start_index"], []).append((anchor, digest, lines))
+        tables = {groups[i]["start_index"] for batch in accepted for i, _, _ in batch.tables}
         if not starts and not tables:
             return False
-        by_anchor: dict[int, _RecordCoverage] = {}
+        partial: dict[int, list[Message]] = {}
         shortened = False
         changed = False
         for group in self._candidate_groups(
@@ -4474,14 +4472,23 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             members = messages[group["start_index"] : group["end_index"] + 1]
             if any(m.additional_properties.get(EXCLUDED_KEY) for m in members):
                 continue
-            if start in starts:
+            if start in tables and self.record_target_tokens is not None:
+                partial[start] = members
+            elif start in starts:
                 changed |= _exclude_covered(members)
+        # A later writer can have seen the table left by an earlier batch.
+        for batch in accepted:
+            if not batch.tables or not partial:
                 continue
-            if self.record_target_tokens is None:
-                continue
-            for anchor, digest, lines in tables[start]:
-                if anchor not in by_anchor:
-                    by_anchor[anchor], _ = self._record_coverage(messages, anchor, [], recalls)
+            if before_trim is not None:
+                before_trim()
+            anchor = groups[batch.length - 1]["end_index"]
+            coverage, _ = self._record_coverage(messages, anchor, [], recalls)
+            for i, digest, lines in batch.tables:
+                group = groups[i]
+                if group["start_index"] not in partial:
+                    continue
+                members = partial[group["start_index"]]
                 # Uniqueness was decided on the original list. Later results can repeat a row.
                 positions = set(lines)
                 selected = {
@@ -4494,11 +4501,14 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                     for line, row in _table_rows(part.result).items()
                     if line in positions
                 }
-                quoted = by_anchor[anchor].quoted_rows(group, selected)
+                quoted = coverage.quoted_rows(group, selected)
                 if quoted and self._release_recorded_rows(members, quoted):
                     shortened = True
                     for member in members:
                         set_preserved(member, preserved=True, reason=PRESERVE_REASON_UNCOVERED)
+        for start, members in partial.items():
+            if start in starts:
+                changed |= _exclude_covered(members)
         if shortened:
             annotate_token_counts(messages, tokenizer=self.tokenizer, force_retokenize=True)
         return changed or shortened
