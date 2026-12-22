@@ -41,6 +41,7 @@ from ._carryover import (
 )
 from ._carryover import logger as _carryover_logger
 from ._composed import (
+    COVERAGE_ORIGINS_KEY,
     DROPPED_RECORDS_KEY,
     PASS_MODE_PERSISTED,
     REFETCHABLE_EDITS_KEY,
@@ -144,7 +145,7 @@ class CompactionStack:
         )
         decisions = strategy.get("decisions", {})
         records = decisions.get("records", {}) if composed else strategy
-        if records.get("covered"):
+        if records.get("covered") or decisions.get(COVERAGE_ORIGINS_KEY):
             version = SNAPSHOT_VERSION
         elif decisions.get(RESTORED_RECORDS_KEY):
             # Earlier readers would replay the edits made while a record was out with it in.

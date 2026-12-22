@@ -2469,6 +2469,7 @@ _DROP_RECORDS_SETTING: Final[str] = "drop_records_over_budget"
 _OVER_BUDGET_TARGET_SETTING: Final[str] = "over_budget_target_fraction"
 _OVER_BUDGET_TARGET_OFF: Final[float] = 1.0
 RESOURCE_EDITS_KEY: Final[str] = "resource_edits"
+COVERAGE_ORIGINS_KEY: Final[str] = "coverage_origins"
 
 
 @dataclass(frozen=True, slots=True)
@@ -2502,6 +2503,7 @@ class ChainDecisions:
     #: The dropped records sent again since, each with the counts of record edits accepted before
     #: its drop and before its return: the edits between were made without it.
     restored_records: tuple[tuple[str, int, int], ...] = ()
+    coverage_origins: tuple[tuple[str | None, str, str | None], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Return the wait and record decisions as independent JSON-safe values."""
@@ -2526,6 +2528,8 @@ class ChainDecisions:
             data["host_exclusions"] = self.host.to_dict()
         if self.resource_edits:
             data[RESOURCE_EDITS_KEY] = [list(edit) for edit in self.resource_edits]
+        if self.coverage_origins:
+            data[COVERAGE_ORIGINS_KEY] = [list(origin) for origin in self.coverage_origins]
         return data
 
     @classmethod
@@ -2564,6 +2568,9 @@ class ChainDecisions:
                 for identity, dropped, restored in cast(
                     list[Any], data.get(RESTORED_RECORDS_KEY, [])
                 )
+            ),
+            tuple(
+                (mid, after, before) for mid, after, before in data.get(COVERAGE_ORIGINS_KEY, ())
             ),
         )
 
@@ -3816,6 +3823,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             host=self._host_decisions,
             resources_latched=self._resources_latched,
             refetchable_edits=tuple(sorted(self._refetchable_edits)),
+            coverage_origins=tuple(
+                (mid, after, before)
+                for (mid, after), before in sorted(
+                    self._coverage_origins.items(), key=lambda item: (item[0][0] or "", item[0][1])
+                )
+            ),
             dropped_records=tuple(sorted(self._dropped_records.items())),
             restored_records=self._restored_records,
             resource_edits=()
@@ -3834,7 +3847,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._put_decisions(decisions)
 
     def _put_decisions(self, decisions: ChainDecisions) -> None:
-        self._coverage_origins.clear()
+        self._coverage_origins = {
+            (mid, after): before for mid, after, before in decisions.coverage_origins
+        }
         self._host_decisions = (
             decisions.host
             if decisions.host.keys == tuple(self._host_strategies)

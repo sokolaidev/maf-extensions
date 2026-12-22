@@ -225,6 +225,7 @@ async def test_a_merge_made_while_records_were_out_replays_without_them(
     assert len(snapshot["strategy"]["decisions"][RESTORED_RECORDS_KEY]) == strategy.records_restored
     legacy = copy.deepcopy(snapshot)
     del legacy["strategy"]["decisions"]["records"]["covered"]
+    del legacy["strategy"]["decisions"]["coverage_origins"]
     legacy["version"] = 19
     older = _stack(budget, policy, head=head)
     older.restore(legacy)
@@ -427,7 +428,8 @@ async def test_direct_call_replays_coverage_over_unshortened_results(
     assert _sent(original) == _sent(live)
 
 
-async def test_coverage_with_notices_accepted_on_different_calls() -> None:
+@pytest.mark.parametrize("restart", [False, True])
+async def test_coverage_with_notices_accepted_on_different_calls(restart: bool) -> None:
     original = _recorded(2)
     original[2:2] = _batch(words=120)
     original[6:6] = _batch("s1", words=120)
@@ -437,6 +439,11 @@ async def test_coverage_with_notices_accepted_on_different_calls() -> None:
     first = copy.deepcopy(original[:6])
     await stack.strategy(first)
     assert _result_of(first, "s0").result == NOTICE
+    if restart:
+        saved = json.loads(json.dumps(stack.to_dict()))
+        stack = _stack(budget, "shed", trigger=0.1)
+        stack.restore(saved)
+        assert isinstance(stack.strategy, _Composed)
     live = copy.deepcopy(first + original[6:])
     await stack.strategy(live)
     assert _result_of(live, "s1").result == NOTICE
@@ -448,8 +455,10 @@ async def test_coverage_with_notices_accepted_on_different_calls() -> None:
     assert _sent(original) == _sent(live)
 
 
-@pytest.mark.parametrize("later", [False, True])
-async def test_covered_group_and_partial_table_survive_a_direct_restore(later: bool) -> None:
+@pytest.mark.parametrize(("later", "restart"), [(False, False), (True, False), (True, True)])
+async def test_covered_group_and_partial_table_survive_a_direct_restore(
+    later: bool, restart: bool
+) -> None:
     rows = _quota_rows()
     original = [
         *_opening(),
@@ -465,6 +474,12 @@ async def test_covered_group_and_partial_table_survive_a_direct_restore(later: b
     assert live[2].additional_properties.get(EXCLUDED_KEY)
     assert rows[0] not in _result_of(live, "table").result
     assert rows[-1] in _result_of(live, "table").result
+    if restart:
+        saved = json.loads(json.dumps(stack.to_dict()))
+        stack = _stack(20_000, "shed", trigger=0.1)
+        stack.restore(saved)
+        assert isinstance(stack.strategy, _Composed)
+        assert stack.to_dict() == saved
     if later:
         suffix = [*_tool_group(1), *_record_pair(1, body="code=CODE-0001"), _answer("last")]
         original.extend(suffix)

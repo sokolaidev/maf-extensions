@@ -65,7 +65,13 @@ async def test_notices_keep_call_arguments_tail_labels_and_replay_across_reasoni
     assert strategy.refetchable_results_shortened == 3
 
     snapshot = first.to_dict()
-    assert snapshot["version"] == 15
+    assert snapshot["version"] == 20
+    legacy = deepcopy(snapshot)
+    del legacy["strategy"]["decisions"]["coverage_origins"]
+    legacy["version"] = 15
+    older = stack()
+    older.restore(legacy)
+    assert older.to_dict() == legacy
     restored = stack()
     restored.restore(snapshot)
     rebuilt = [*deepcopy(original), _reasoning("signed")]
