@@ -39,7 +39,7 @@ from test_record_budget import (
 from test_superseded import _exchange, _reasoning, _result_of
 from test_toolsummary import _TABLE_HEADER, _quota_rows
 
-from maf_compaction import CompactionStack, RecallGate, ResourceTool
+from maf_compaction import CompactionBudgetExceeded, CompactionStack, RecallGate, ResourceTool
 from maf_compaction._composed import (
     DROPPED_RECORDS_KEY,
     RECORDS_RESTORED_EVENT,
@@ -429,7 +429,10 @@ async def test_direct_call_replays_coverage_over_unshortened_results(
 
 
 @pytest.mark.parametrize("restart", [False, True])
-async def test_coverage_with_notices_accepted_on_different_calls(restart: bool) -> None:
+@pytest.mark.parametrize("refused", [False, True])
+async def test_coverage_with_notices_accepted_on_different_calls(
+    restart: bool, refused: bool
+) -> None:
     original = _recorded(2)
     original[2:2] = _batch(words=120)
     original[6:6] = _batch("s1", words=120)
@@ -437,7 +440,13 @@ async def test_coverage_with_notices_accepted_on_different_calls(restart: bool) 
     stack = _stack(budget, "shed", trigger=0.1)
     assert isinstance(stack.strategy, _Composed)
     first = copy.deepcopy(original[:6])
-    await stack.strategy(first)
+    if refused:
+        first.append(Message(role="user", contents=["forced " * budget], message_id="excess"))
+        with pytest.raises(CompactionBudgetExceeded):
+            await stack.strategy(first)
+        first.pop()
+    else:
+        await stack.strategy(first)
     assert _result_of(first, "s0").result == NOTICE
     if restart:
         saved = json.loads(json.dumps(stack.to_dict()))
@@ -455,7 +464,9 @@ async def test_coverage_with_notices_accepted_on_different_calls(restart: bool) 
     assert _sent(original) == _sent(live)
 
 
-@pytest.mark.parametrize(("later", "restart"), [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize(
+    ("later", "restart"), [(False, False), (False, True), (True, False), (True, True)]
+)
 async def test_covered_group_and_partial_table_survive_a_direct_restore(
     later: bool, restart: bool
 ) -> None:
@@ -487,6 +498,11 @@ async def test_covered_group_and_partial_table_survive_a_direct_restore(
         await stack.strategy(live)
         assert live[-5].additional_properties.get(EXCLUDED_KEY)
         assert len(stack.strategy.tool_results.decision_state().covered) == 2
+    elif restart:
+        repeated = _exchange("again", "quotas", {}, _TABLE_HEADER + rows[0])
+        original.extend(repeated)
+        live.extend(copy.deepcopy(repeated))
+        assert rows[0] in _result_of(live, "again").result
     snapshot = json.loads(json.dumps(stack.to_dict()))
     changed = copy.deepcopy(original)
     _result_of(changed, "table").result += "Changed footer."

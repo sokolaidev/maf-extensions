@@ -2463,24 +2463,35 @@ class _CoveredGroups:
     length: int
     digest: str
     positions: tuple[int, ...]
-    tables: tuple[int, ...] = ()
+    tables: tuple[tuple[int, str, tuple[int, ...]], ...] = ()
 
     def __post_init__(self) -> None:
         if not (self.positions or self.tables) or any(
-            type(i) is not int or not 0 <= i < self.length - 1
-            for i in (*self.positions, *self.tables)
+            type(i) is not int or not 0 <= i < self.length - 1 for i in self.targets()
         ):
             raise ValueError("Invalid covered group position.")
+
+    def targets(self) -> Iterable[int]:
+        yield from self.positions
+        for position, _, _ in self.tables:
+            yield position
 
     def to_list(self) -> list[Any]:
         data: list[Any] = [self.length, self.digest, list(self.positions)]
         if self.tables:
-            data.append(list(self.tables))
+            data.append([[i, digest, list(lines)] for i, digest, lines in self.tables])
         return data
 
     @classmethod
     def from_list(cls, data: list[Any]) -> _CoveredGroups:
-        return cls(data[0], data[1], tuple(data[2]), tuple(data[3]) if len(data) > 3 else ())
+        return cls(
+            data[0],
+            data[1],
+            tuple(data[2]),
+            tuple((i, digest, tuple(lines)) for i, digest, lines in data[3])
+            if len(data) > 3
+            else (),
+        )
 
 
 @dataclass
@@ -4390,7 +4401,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         messages: list[Message],
         anchor: int,
         starts: set[int],
-        tables: set[int],
+        tables: dict[int, list[tuple[str, tuple[int, ...]]]],
         recalls: dict[int, str],
         sources: CoverageSources,
     ) -> None:
@@ -4406,7 +4417,11 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         if digest is None:
             return
         positions = tuple(i for i, g in enumerate(groups) if g["start_index"] in starts)
-        partial = tuple(i for i, g in enumerate(groups) if g["start_index"] in tables)
+        partial = tuple(
+            (i, digest, lines)
+            for i, group in enumerate(groups)
+            for digest, lines in tables.get(group["start_index"], ())
+        )
         batch = _CoveredGroups(length, digest, positions, partial)
         if batch not in self._covered:
             self._covered = (*self._covered, batch)
@@ -4428,7 +4443,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             if batch.length <= len(groups)
             and any(
                 not messages[int(groups[i]["start_index"])].additional_properties.get(EXCLUDED_KEY)
-                for i in (*batch.positions, *batch.tables)
+                for i in batch.targets()
             )
         ]
         if not pending:
@@ -4440,18 +4455,13 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         )
         accepted = [batch for batch in pending if batch.digest == prefixes.get(batch.length)]
         starts = {groups[i]["start_index"] for batch in accepted for i in batch.positions}
-        tables = {
-            groups[i]["start_index"]: groups[batch.length - 1]["end_index"]
-            for batch in accepted
-            for i in batch.tables
-        }
+        tables: dict[int, list[tuple[int, str, tuple[int, ...]]]] = {}
+        for batch in accepted:
+            for i, digest, lines in batch.tables:
+                anchor = groups[batch.length - 1]["end_index"]
+                tables.setdefault(groups[i]["start_index"], []).append((anchor, digest, lines))
         if not starts and not tables:
             return False
-        rows: set[tuple[str, str]] = (
-            {row for row, count in _source_rows(messages).items() if count == 1}
-            if tables
-            else set()
-        )
         by_anchor: dict[int, _RecordCoverage] = {}
         shortened = False
         changed = False
@@ -4466,11 +4476,26 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 continue
             if start in starts:
                 changed |= _exclude_covered(members)
-            elif self.record_target_tokens is not None:
-                anchor = tables[start]
+                continue
+            if self.record_target_tokens is None:
+                continue
+            for anchor, digest, lines in tables[start]:
                 if anchor not in by_anchor:
                     by_anchor[anchor], _ = self._record_coverage(messages, anchor, [], recalls)
-                if self._release_recorded_rows(members, by_anchor[anchor].quoted_rows(group, rows)):
+                # Uniqueness was decided on the original list. Later results can repeat a row.
+                positions = set(lines)
+                selected = {
+                    row
+                    for member in members
+                    for part in member.contents
+                    if part.type == "function_result"
+                    and isinstance(part.result, str)
+                    and _result_digest(part.result).hex() == digest
+                    for line, row in _table_rows(part.result).items()
+                    if line in positions
+                }
+                quoted = by_anchor[anchor].quoted_rows(group, selected)
+                if quoted and self._release_recorded_rows(members, quoted):
                     shortened = True
                     for member in members:
                         set_preserved(member, preserved=True, reason=PRESERVE_REASON_UNCOVERED)
@@ -4584,7 +4609,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         trimmed: dict[int, str] = {}
         rewritten = False
         accepted: set[int] = set()
-        tables: set[int] = set()
+        tables: dict[int, list[tuple[str, tuple[int, ...]]]] = {}
         keys = (
             self._coverage_keys(messages, group_messages(messages))
             if self._track_host_targets
@@ -4619,9 +4644,11 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                             if source_rows[row] == 1
                         }
                         quoted_rows = coverage.quoted_rows(group, own_rows)
-                        if self._release_recorded_rows(members, quoted_rows):
+                        removed: list[tuple[str, tuple[int, ...]]] = []
+                        if self._release_recorded_rows(members, quoted_rows, removed=removed):
                             changed = rewritten = True
-                            tables.add(group["start_index"])
+                            if removed:
+                                tables[group["start_index"]] = removed
                             if self._track_host_targets:
                                 trimmed[id(members[0])] = group_id
                 # Held from the pass that finds it uncovered, not from the pass that gives up
@@ -4663,7 +4690,11 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         return changed
 
     def _release_recorded_rows(
-        self, members: list[Message], quoted_rows: set[tuple[str, str]]
+        self,
+        members: list[Message],
+        quoted_rows: set[tuple[str, str]],
+        *,
+        removed: list[tuple[str, tuple[int, ...]]] | None = None,
     ) -> bool:
         """Remove exact quoted Markdown rows, retaining headings and every uncovered byte."""
         changed = repair_compacted_items(members, lambda text: text.startswith(_ROWS_OMITTED))
@@ -4680,14 +4711,14 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 original = content.result
                 lines = original.splitlines(keepends=True)
                 rows = _table_rows(original)
-                retained = [
-                    line
+                omitted = {
+                    index
                     for index, line in enumerate(lines)
-                    if not (rows.get(index) in quoted_rows and _distinctive_tokens(line))
-                ]
-                if len(retained) == len(lines):
+                    if rows.get(index) in quoted_rows and _distinctive_tokens(line)
+                }
+                if not omitted:
                     continue
-                shortened = "".join(retained)
+                shortened = "".join(line for i, line in enumerate(lines) if i not in omitted)
                 if not shortened.startswith(_ROWS_OMITTED):
                     shortened = _ROWS_OMITTED + shortened
                 if self.tokenizer.count_tokens(shortened) >= self.tokenizer.count_tokens(original):
@@ -4697,6 +4728,8 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                     continue
                 if (sources := pass_coverage.get()) is not None:
                     sources.note(message)
+                    if removed is not None:
+                        removed.append((_result_digest(original).hex(), tuple(sorted(omitted))))
                 content.result = shortened
                 content.items = items
                 changed = True

@@ -5432,6 +5432,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 if coverage.edits:
                     await off_loop(coverage.remember, messages)
         except CompactionBudgetExceeded:
+            # A refusal leaves the accepted edits on the list a caller can reuse.
+            if coverage.edits:
+                await off_loop(coverage.remember, messages)
             if normalized:
                 self._refused = None
             raise
