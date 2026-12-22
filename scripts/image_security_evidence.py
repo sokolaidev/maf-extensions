@@ -13,6 +13,17 @@ from typing import Any
 
 import chrome_inventory
 
+# These checks use the SBOM alone so the monitor can repeat them for older digests.
+APPLICATION_INVENTORIES = frozenset({"azure-diagrams", "document-export"})
+DIAGRAM_COMPONENTS = {
+    ("apk", "graphviz"),
+    ("apk", "fontconfig"),
+    ("apk", "ttf-dejavu"),
+    ("python", "diagrams"),
+    ("python", "graphviz"),
+    ("python", "pillow"),
+}
+
 PROVIDER_MANIFESTS = {
     "terraform-random": "dependencies.terraform.json",
     "opentofu-random": "dependencies.opentofu.json",
@@ -97,6 +108,17 @@ def verify_profile_inventory(sbom: dict[str, Any], profile: str) -> None:
     """Require the selected profile's application inventory in addition to OS packages."""
     if profile in {"shell", "codeact-tools"}:
         _verify_openssl_inventory(sbom)
+    if profile == "azure-diagrams":
+        components = {
+            (item.get("type"), str(item.get("name", "")).lower())
+            for item in sbom["artifacts"]
+            if item.get("version")
+        }
+        missing = DIAGRAM_COMPONENTS - components
+        if missing:
+            raise ValueError(
+                f"Azure Diagrams inventory omits required components: {sorted(missing)}"
+            )
     if profile == "document-export" and chrome_inventory.component(sbom) is None:
         raise ValueError("Document export inventory omits Google Chrome")
     if profile in {"bicep", "bicep-avm", "bicep-docker-sbx"}:

@@ -40,7 +40,7 @@ Release rules:
 
 ## Decision 2: profile names and boundaries
 
-The first publishing workflow covers all eleven currently scanned profiles on Linux/amd64. Every row uses the prefix `ghcr.io/sokolaidev/maf-extensions/`. The suffix deliberately matches the existing scan profile so that a release record does not need a second naming translation. Profiles can release independently; this scope does not require every publication to release all eleven together.
+The [release catalogue configuration](../../images/release-profiles.json) lists the Linux/amd64 profiles eligible for publication. Each profile releases independently under `ghcr.io/sokolaidev/maf-extensions/` using its scan profile as the suffix. Selected payloads are listed below.
 
 | Image suffix | Payload |
 |---|---|
@@ -48,7 +48,8 @@ The first publishing workflow covers all eleven currently scanned profiles on Li
 | `bicep-avm` | [Bicep with selected virtual-network and storage-account AVM modules](../../images/bicep-sandbox/AVM.md) |
 | `bicep-docker-sbx` | [Bicep and workspace utilities for Docker Sandboxes](../../images/bicep-docker-sbx/README.md) |
 | `codeact-tools` | [Python, Bash, jq and PowerShell for CodeAct](../sandbox/kinds/codeact.md#codeact-tools-image) |
-| `diagram` | Graphviz diagram sandbox |
+| `azure-diagrams` | [Python Diagrams, Azure icons and native Graphviz for offline PNG rendering](../../images/azure-diagrams-sandbox/README.md) |
+| `graphviz` | [Graphviz DOT rendering](../../images/graphviz-sandbox/README.md) |
 | `drawio` | [Editable Draw.io authoring with Python and Graphviz](../../images/drawio-sandbox/README.md) |
 | `drawio-export` | Draw.io Desktop export runtime |
 | `terraform-random` | [Terraform with its verified random-provider preparation and local module bundle](../../images/terraform-sandbox/TERRAFORM.md) |

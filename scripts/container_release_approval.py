@@ -33,6 +33,10 @@ PROFILE_GUIDES = {
         "Offline upload scanning with a baked ClamAV seed and host-supplied signed updates.",
         "images/antivirus-sandbox/README.md",
     ),
+    "azure-diagrams": (
+        "Offline Azure architecture PNGs using Python Diagrams, Graphviz and local icons.",
+        "images/azure-diagrams-sandbox/README.md",
+    ),
     "azure-pricing": (
         "Public Azure retail pricing through disposable GET-only sandboxes.",
         "images/azure-pricing-sandbox/README.md",
@@ -208,6 +212,15 @@ def evidence_rows(reports: dict[str, Any], candidate: dict[str, Any]) -> list[tu
         ("Database built at (UTC)", database.get("built", UNAVAILABLE)),
         ("Database valid", database.get("valid", UNAVAILABLE)),
     ]
+    if candidate["profile"] == "azure-diagrams":
+        diagrams = runtime.get("azureDiagrams", {})
+        for label, key in (
+            ("Azure Diagrams guest UID:GID", "guestUser"),
+            ("Closed-network instances", "closedNetworkInstances"),
+            ("Outbound TCP probe", "negativeNetworkProbe"),
+            ("Azure Diagrams fixture results", "cases"),
+        ):
+            rows.append((label, diagrams.get(key, UNAVAILABLE)))
     if candidate["profile"] == "antivirus":
         antivirus = runtime.get("antivirus", {})
         for label, key in (

@@ -1,6 +1,14 @@
 # Azure Diagrams runtime
 
-This experimental Linux/amd64 image contains Python Diagrams 0.25.1, native Graphviz with PNG plugins, Pillow, local Azure service icons and DejaVu Sans. No renderer installation or asset download happens during tool calls. The image is a local build recipe; it is not yet a published or security-qualified image profile.
+This experimental Linux/amd64 image contains Python Diagrams 0.25.1, native Graphviz with PNG plugins, Pillow, local Azure service icons and DejaVu Sans. No renderer installation or asset download happens during tool calls. The `azure-diagrams` release profile serves `maf-sandbox-diagram`. For DOT input alone, use the separate [Graphviz image](../graphviz-sandbox/README.md).
+
+## Selecting a release
+
+Check the [release catalogue](https://sokolaidev.github.io/maf-extensions/) for a completed `azure-diagrams` release with delivered evidence. Until one is available, build locally. Follow the [verification procedure](../../docs/security/container-image-releases.md#evidence-and-verification) with the selected source, version and digests. Review the current vulnerability assessment and the notices below before use.
+
+Pin the verified registry manifest as `ghcr.io/sokolaidev/maf-extensions/azure-diagrams@sha256:<digest>`. Pull that reference before starting Docker with closed guest networking. For ACAS, import the same reference into the target sandbox group and supply the exact imported reference to the sample. Docker qualification and the saved-layer check leave live ACAS execution to a separate test.
+
+The release check runs the SDK fixtures against the exact image ID, verifies UID/GID 10001 and closed guest networking, decodes PNGs after disposal and checks the unsupported-glyph refusal. The scanner requires inventory entries for native Graphviz, Fontconfig, DejaVu, Python Diagrams, the Python Graphviz binding and Pillow. The monitor repeats this inventory check on published digests.
 
 ## Build and qualify
 

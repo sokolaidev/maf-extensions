@@ -218,12 +218,36 @@ def test_unexpected_image_is_scanned_and_retained_until_its_own_confirmed_absenc
     )
 
 
-def test_missing_browser_inventory_is_isolated_without_runtime_evidence(
-    monkeypatch, tmp_path, monitor_context
+@pytest.mark.parametrize(
+    "missing",
+    [
+        ("apk", "graphviz"),
+        ("apk", "fontconfig"),
+        ("apk", "ttf-dejavu"),
+        ("python", "diagrams"),
+        ("python", "graphviz"),
+        ("python", "pillow"),
+    ],
+)
+def test_diagram_inventory_distinguishes_native_graphviz_from_python(missing):
+    from image_security_evidence import DIAGRAM_COMPONENTS, verify_profile_inventory
+
+    artifacts = [
+        {"type": kind, "name": name, "version": "1.0"} for kind, name in sorted(DIAGRAM_COMPONENTS)
+    ]
+    verify_profile_inventory({"artifacts": artifacts}, "azure-diagrams")
+    incomplete = [a for a in artifacts if (a["type"], a["name"]) != missing]
+    with pytest.raises(ValueError, match="Azure Diagrams inventory"):
+        verify_profile_inventory({"artifacts": incomplete}, "azure-diagrams")
+
+
+@pytest.mark.parametrize("profile", ["document-export", "azure-diagrams"])
+def test_missing_application_inventory_is_isolated_without_runtime_evidence(
+    monkeypatch, tmp_path, monitor_context, profile
 ):
-    document = CANDIDATE | {"profile": "document-export"}
+    candidate = CANDIDATE | {"profile": profile}
     shell = CANDIDATE | {"profile": "shell"}
-    monitor_context.catalogue = reserve(reserve(empty_catalogue(), document, AT), shell, AT)
+    monitor_context.catalogue = reserve(reserve(empty_catalogue(), candidate, AT), shell, AT)
     published = []
     monkeypatch.setattr(
         monitor,
@@ -256,17 +280,17 @@ def test_missing_browser_inventory_is_isolated_without_runtime_evidence(
     monitor.begin(tmp_path)
     monkeypatch.setattr(monitor, "now", lambda: DONE)
     monitor.scan(tmp_path, 0)
-    assert scanned == ["document-export-0.1.0", "shell-0.1.0"]
-    observation = read(tmp_path / "reports/document-export-0.1.0/observation.json")
+    assert scanned == [f"{profile}-0.1.0", "shell-0.1.0"]
+    observation = read(tmp_path / f"reports/{profile}-0.1.0/observation.json")
     assert observation["assessment"]["outcome"] == "unavailable"
     assert observation["assessment"]["diagnostic"]["stage"] == "application inventory validation"
     monitor.finish(tmp_path)
     assert published
     releases = monitor_context.catalogue["releases"]
-    assert releases["document-export/0.1.0"]["latestAttempt"]["outcome"] == "unavailable"
+    assert releases[f"{profile}/0.1.0"]["latestAttempt"]["outcome"] == "unavailable"
     assert releases["shell/0.1.0"]["latestAttempt"]["outcome"] == "clean"
     with zipfile.ZipFile(tmp_path / "retained/reports-0000.zip") as archive:
-        assert "document-export-0.1.0/observation.json" in archive.namelist()
+        assert f"{profile}-0.1.0/observation.json" in archive.namelist()
         assert "shell-0.1.0/observation.json" in archive.namelist()
 
 

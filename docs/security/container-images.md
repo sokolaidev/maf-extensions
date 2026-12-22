@@ -68,6 +68,7 @@ The [antivirus 0.1.8 release](https://github.com/sokolaidev/maf-extensions/relea
 
 | Profile | Built target |
 |---|---|
+| `azure-diagrams` | [Non-root Python Diagrams and native Graphviz rendering Azure PNGs offline](../../images/azure-diagrams-sandbox/README.md) |
 | `azure-pricing` | [Azure MCP public retail pricing through GET-only egress](../../images/azure-pricing-sandbox/README.md) |
 | `bicep` | Base Bicep sandbox |
 | `bicep-avm` | [Bicep with selected virtual-network and storage-account AVM modules](../../images/bicep-sandbox/AVM.md) |

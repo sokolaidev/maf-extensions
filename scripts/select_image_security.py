@@ -17,6 +17,7 @@ from hyperlight_image_inputs import WHEELS
 from image_dependency_selection import affected_dependencies
 
 PROFILES = (
+    "azure-diagrams",
     "azure-pricing",
     "bicep",
     "bicep-avm",
@@ -39,6 +40,8 @@ PROFILES = (
 IMAGE_INPUTS = {
     "images/antivirus-sandbox/": ("antivirus",),
     "tests/fixtures/antivirus/": ("antivirus",),
+    "packages/maf-sandbox-diagram/src/": ("azure-diagrams",),
+    "images/azure-diagrams-sandbox/": ("azure-diagrams",),
     "packages/maf-sandbox-azure-pricing/src/": ("azure-pricing",),
     "images/azure-pricing-sandbox/": ("azure-pricing",),
     "packages/maf-sandbox-codeact/src/": ("codeact-tools", "hyperlight-aks-probe"),
@@ -65,6 +68,7 @@ IMAGE_INPUTS = {
 # These exact consumer guides are not consumed by the image recipes or build helpers.
 CONSUMER_GUIDES = {
     "images/antivirus-sandbox/README.md",
+    "images/azure-diagrams-sandbox/README.md",
     "images/azure-pricing-sandbox/README.md",
     "images/document-sandbox/README.md",
     "images/document-export/README.md",
@@ -104,6 +108,7 @@ SCRIPT_INPUTS = {
     "scripts/antivirus_qualification.py": ("antivirus",),
     "scripts/antivirus_cdiff_check.py": ("antivirus",),
     "tests/test_antivirus_qualification.py": ("antivirus",),
+    "scripts/check_azure_diagrams.py": ("azure-diagrams",),
     "scripts/check_live_azure_pricing.py": ("azure-pricing",),
     ".github/actions/prepare-provider-cache/action.yml": (
         "terraform-random",

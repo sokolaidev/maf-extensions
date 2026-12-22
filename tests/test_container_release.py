@@ -476,7 +476,8 @@ def test_retention_uses_converted_configuration_and_checks_reload(
     assert commands[3][:3] == ["docker", "load", "--input"]
 
 
-def test_preparation_scans_and_tests_reloaded_image(tmp_path, monkeypatch):
+@pytest.mark.parametrize("profile", ["graphviz", "azure-diagrams"])
+def test_preparation_scans_and_tests_reloaded_image(tmp_path, monkeypatch, profile):
     output = tmp_path / "candidate"
     retained_id = "sha256:" + "c" * 64
     revision = "d" * 40
@@ -492,7 +493,7 @@ def test_preparation_scans_and_tests_reloaded_image(tmp_path, monkeypatch):
             "Id": retained_id if command[-1] == retained_id else DIGEST,
             "Os": "linux",
             "Architecture": "amd64",
-            "Config": {"Labels": preparation.labels("graphviz", "0.1.0", revision)},
+            "Config": {"Labels": preparation.labels(profile, "0.1.0", revision)},
         }
         return subprocess.CompletedProcess(command, 0, json.dumps([details]))
 
@@ -513,7 +514,13 @@ def test_preparation_scans_and_tests_reloaded_image(tmp_path, monkeypatch):
         preparation, "check", lambda profile, image, directory: checked.append(image)
     )
     monkeypatch.setattr(preparation, "assess", lambda directory, image: assessed.append(image))
-    result = preparation.prepare("graphviz", "0.1.0", revision, "123", output)
+    result = preparation.prepare(profile, "0.1.0", revision, "123", output)
+    if profile == "azure-diagrams":
+        from image_profile_inputs import reported_inputs
+
+        inputs = read(output / "build-inputs.json")
+        for path in reported_inputs(profile, None):
+            assert inputs[path] == preparation.digest(ROOT / path)
     assert inspected == ["maf-image-release:candidate", retained_id]
     assert assessed == checked == [retained_id]
     assert result["imageId"] == retained_id

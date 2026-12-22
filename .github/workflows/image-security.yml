@@ -12,7 +12,7 @@ on:
         description: Image profile to check (all for full coverage)
         type: choice
         default: all
-        options: [all, antivirus, azure-pricing, bicep, bicep-avm, bicep-docker-sbx, codeact-tools, document, document-export, drawio, drawio-export, egress-proxy, graphviz, hyperlight-aks-probe, opentofu-avm, opentofu-random, shell, terraform-avm, terraform-random]
+        options: [all, antivirus, azure-diagrams, azure-pricing, bicep, bicep-avm, bicep-docker-sbx, codeact-tools, document, document-export, drawio, drawio-export, egress-proxy, graphviz, hyperlight-aks-probe, opentofu-avm, opentofu-random, shell, terraform-avm, terraform-random]
       bicep_route:
         description: Bicep replacement policy or an explicit diagnostic compiler route
         type: choice
@@ -217,7 +217,7 @@ jobs:
           write(directory / "runtime.json", check("shell", os.environ["IMAGE_ID"], directory))
           PY
       - name: Qualify the remaining image consumers
-        if: steps.identity.outcome == 'success' && contains(fromJSON('["azure-pricing","codeact-tools","terraform-avm","graphviz","document","document-export","antivirus","drawio","drawio-export","egress-proxy","hyperlight-aks-probe"]'), matrix.profile)
+        if: steps.identity.outcome == 'success' && contains(fromJSON('["azure-diagrams","azure-pricing","codeact-tools","terraform-avm","graphviz","document","document-export","antivirus","drawio","drawio-export","egress-proxy","hyperlight-aks-probe"]'), matrix.profile)
         env:
           IMAGE_ID: ${{ steps.identity.outputs.image_id }}
           PROFILE: ${{ matrix.profile }}
@@ -359,7 +359,7 @@ jobs:
           --title 'Container image security checks failed'
           --reproduce 'Re-run the linked attempt or dispatch image-security.yml against the failing commit. Inspect the failed profile and its retained inventory and Grype report; build and scanner errors also fail this workflow.'
           --expected 'All selected Linux/amd64 profiles build and produce matching nonempty inventories, with no applicable High or Critical findings, including unfixed findings. Raw findings and reviewed component decisions remain visible. Scheduled runs exclude antivirus; manual runs select all profiles or one chosen profile, subject to the documented Hyperlight release-transition preflight.'
-          --packages maf-sandbox maf-sandbox-docker maf-sandbox-bicep maf-sandbox-terraform maf-sandbox-document maf-sandbox-antivirus maf-sandbox-drawio maf-sandbox-hyperlight
+          --packages maf-sandbox maf-sandbox-docker maf-sandbox-bicep maf-sandbox-terraform maf-sandbox-document maf-sandbox-antivirus maf-sandbox-diagram maf-sandbox-drawio maf-sandbox-hyperlight
           --recovery 'A successful manual full-profile run on the default branch automatically closes this issue with a recovery link. Partial runs and deferred scans leave it open.'
 
   report-recovery:

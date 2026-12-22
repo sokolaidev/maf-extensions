@@ -240,7 +240,7 @@ jobs:
           --reproduce 'Inspect the linked attempt and immutable image-monitor evidence release. Re-run all jobs or dispatch container-image-monitor.yml from main; a failed-jobs-only rerun cannot reuse an earlier scan plan.'
           --expected 'Current releases have no High or Critical findings, and every actively monitored digest has complete fresh evidence and durable delivery. Superseded-release findings remain historical warnings throughout their 90-day monitoring window; incomplete or abandoned public candidates still need attention.'
           --context 'Compare your deployed image digest with the entries below. Counts describe distinct scanner findings in image components. Workload exposure requires separate assessment. Add a verified mitigation or fixed image digest here when available. Send newly discovered workload exposure and reproduction details through the [private reporting channel](https://github.com/sokolaidev/maf-extensions/security/advisories/new).'
-          --packages maf-sandbox maf-sandbox-docker maf-sandbox-bicep maf-sandbox-terraform maf-sandbox-document maf-sandbox-antivirus maf-sandbox-drawio maf-sandbox-hyperlight
+          --packages maf-sandbox maf-sandbox-docker maf-sandbox-bicep maf-sandbox-terraform maf-sandbox-document maf-sandbox-antivirus maf-sandbox-diagram maf-sandbox-drawio maf-sandbox-hyperlight
 
   remediate:
     name: Dispatch remediation (${{ matrix.workflow }})

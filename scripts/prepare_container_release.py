@@ -31,7 +31,12 @@ from container_release import (
 from container_release_oci import blob, validate_layout
 from container_release_preflight import preflight
 from image_layer_archive import ACAS_PROFILES, check_layer_archive
-from image_security_evidence import record, verify_inventory, verify_profile_inventory
+from image_security_evidence import (
+    APPLICATION_INVENTORIES,
+    record,
+    verify_inventory,
+    verify_profile_inventory,
+)
 from sqlite_vulnerability import not_affected
 
 
@@ -141,7 +146,9 @@ def assess(directory: Path, image_id: str, *, require_clean: bool = True) -> dic
     runtime = directory / "runtime.json"
     runtime_data = read(runtime) if runtime.exists() else {}
     profile = runtime_data.get("profile")
-    if profile == "document-export" or (require_clean and profile in {"shell", "codeact-tools"}):
+    if profile in APPLICATION_INVENTORIES or (
+        require_clean and profile in {"shell", "codeact-tools"}
+    ):
         verify_profile_inventory(sbom, profile)
     if profile in BICEP_PROFILES:
         from bicep_source import verify_crypto_inventory
@@ -334,6 +341,11 @@ def prepare(
 
     for path in build_inputs(ROOT):
         inputs[path.relative_to(ROOT).as_posix()] = digest(path)
+    if profile == "azure-diagrams":
+        from image_profile_inputs import reported_inputs
+
+        for name in reported_inputs(profile, None):
+            inputs[name] = digest(ROOT / name)
     write(output / "build-inputs.json", inputs)
     if profile == "hyperlight-aks-probe":
         for name in ("source.json", "build-inputs.json", "image-verification.json"):

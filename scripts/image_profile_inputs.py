@@ -14,6 +14,7 @@ from image_scan_policy import BICEP_ROUTES
 from image_security_evidence import PROVIDER_MANIFESTS
 
 RUNTIME_RECIPES = {
+    "azure-diagrams": "images/azure-diagrams-sandbox/Dockerfile",
     "azure-pricing": "images/azure-pricing-sandbox/Dockerfile",
     "bicep": "images/bicep-sandbox/source.Dockerfile",
     "bicep-avm": "images/bicep-sandbox/source.Dockerfile",
@@ -36,6 +37,7 @@ RUNTIME_RECIPES = {
 # Files consumed from the primary build context by each target.
 CONTEXT_FILES = {
     "antivirus": ("APKBUILD",),
+    "azure-diagrams": ("Dockerfile.dockerignore", "requirements.txt", "DEJAVU-LICENSE"),
     "azure-pricing": ("image.json", "install.py"),
     "document": ("requirements.txt",),
     "document-export": (
@@ -95,6 +97,9 @@ def reported_inputs(profile: str, bicep_route: str | None) -> set[str]:
     context = recipe.rsplit("/", 1)[0]
     files = set(CONTEXT_FILES.get(profile, ()))
     paths = {recipe}
+    if profile == "azure-diagrams":
+        module = "packages/maf-sandbox-diagram/src/maf_sandbox_diagram"
+        paths.update(f"{module}/{name}" for name in ("_graph.py", "_runner.py", "UPSTREAM-LICENSE"))
     if profile in BICEP_ROUTES:
         files.update({"bicepconfig.json", "BICEP-LICENSE"})
         if bicep_route == "source":
