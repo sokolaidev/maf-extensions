@@ -512,7 +512,7 @@ async def test_a_refused_pass_that_edited_the_list_or_did_not_settle_leaves_no_s
     strategy, _, handed = await _over_the_budget(monkeypatch, "raise")
     host = _Rebuilding(handed)
     work: Counter[str] = Counter()
-    _counting(monkeypatch, strategy, "_replay_record_edits", work)
+    _counting(monkeypatch, strategy, "_walk_record_edits", work)
     original = strategy._last_resort
 
     async def edited(*args: Any, **kwargs: Any) -> bool:
@@ -532,7 +532,7 @@ async def test_a_refused_pass_that_edited_the_list_or_did_not_settle_leaves_no_s
         with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
             await _compact(strategy, host.hand())
         notes.append(_settled_note(caplog))
-        replays.append(work["_replay_record_edits"])
+        replays.append(work["_walk_record_edits"])
         host.answered(call)
 
     unsettled_note = f"; settled rounds not reused: {SettledDecline.UNSETTLED.value}"
