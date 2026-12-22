@@ -1186,6 +1186,42 @@ async def measure_reauthorization(
     return replacement
 
 
+async def measure_reattachment(guest, issuer, saved, mint, *, sample, check, record):
+    """Try the refused reference once before a fresh launch overwrites the guest file."""
+    attempt, request = await sample(
+        mint, "current", "/provider/ok", mint, track_interruptions=False
+    )
+    row = {
+        "case": "saved_reference_after_reattach",
+        "generation": mint["generation"],
+        "attempts": [attempt],
+        "passed": False,
+    }
+    record("cases", row)
+    observed, events = attempt["observation"], attempt["origin_events"]
+    if observed["reference_sha256"] != saved or issuer.journal()[-1:] != [mint]:
+        raise RuntimeError("saved reference or mint changed during reattachment")
+    if credential_observation(observed["guest"], events, 200, request):
+        row["outcome"] = "bearer_delivered"
+    elif credential_observation(observed["guest"], events, "credential_unavailable", request):
+        row["outcome"] = "credential_unavailable"
+    else:
+        raise RuntimeError("unattributed guest traffic after reattachment")
+    attempt["matched"] = row["passed"] = True
+
+    current = await guest.capture_current()
+    row["fresh_reference_sha256"] = current
+    await check(
+        "reattach_new_reference_reaches_origin",
+        mint,
+        source="current",
+        revoked=mint,
+        converge=True,
+        prior_mints=[],
+    )
+    return current
+
+
 async def measure_credential_profiles(fixture, ip, ca_file):
     """Use a separate provider, sandbox and guest per grant, sharing one gap-free origin journal."""
     origin = OriginJournal()
@@ -1604,12 +1640,8 @@ async def measure_credentials(fixture, ip, ca_file, *, origin=None, section="cre
                 expected="credential_unavailable",
                 revoked=recovered,
             )
-            current = await guest.capture_current()
-            await check(
-                "reattach_new_reference_reaches_origin",
-                reconfigured,
-                source="current",
-                converge=True,
+            current = await measure_reattachment(
+                guest, issuer, fresh, reconfigured, sample=sample, check=check, record=record
             )
             unexpired(reconfigured)
             await asyncio.to_thread(profile.update_path, fixture.client, "/provider/other", record)
