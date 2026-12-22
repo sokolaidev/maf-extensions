@@ -1837,10 +1837,15 @@ class _RecordWriteDeadlines:
         self.output_ratio = 0.75 * self.output_ratio + 0.25 * output_tokens / transcript_tokens
 
     def halve(self, groups: int) -> bool:
-        """Make the next batch half of this one; False when one group cannot be split."""
+        """Make the next batch half of this one; False when one group cannot be split.
+
+        Never larger than a limit already learned: the requests of one wave differ in size, and
+        a larger one judged after a smaller one must not raise it.
+        """
         if groups <= 1:
             return False
-        self.max_groups = (groups + 1) // 2
+        half = (groups + 1) // 2
+        self.max_groups = half if self.max_groups is None else min(half, self.max_groups)
         return True
 
     def expired(self, groups: int, *, progress: bool, worker: bool) -> None:

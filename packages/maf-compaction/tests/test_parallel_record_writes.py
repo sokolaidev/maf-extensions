@@ -11,7 +11,7 @@ from test_summarizer_records import _GROUPS, _record_of, _stopped
 from test_summarizer_records import _history as _write_history
 
 from maf_compaction import CompactionBudgetExceeded, SummaryRequestLimiter, observe_record_merges
-from maf_compaction._composed import _RecordMergeWork
+from maf_compaction._composed import _RecordMergeWork, _RecordWriteDeadlines
 from maf_compaction._toolsummary import _is_written_record
 
 pytestmark = pytest.mark.anyio
@@ -160,3 +160,12 @@ async def test_a_wave_that_times_out_halves_the_batch_by_one_request_not_by_the_
     assert not await worker._write_records(messages, None, ready=lambda prepared: None)
     assert model.sent == PARALLEL, "the premise: the whole wave was out when the deadline came"
     assert worker._write_deadlines.max_groups == GROUPS_PER_REQUEST // 2
+
+
+def test_a_larger_request_of_a_wave_does_not_raise_the_batch_limit_a_smaller_one_set():
+    deadlines = _RecordWriteDeadlines()
+    assert deadlines.halve(2)
+    assert deadlines.halve(GROUPS_PER_REQUEST)
+    assert deadlines.max_groups == 1
+    deadlines.expired(GROUPS_PER_REQUEST, progress=True, worker=True)
+    assert deadlines.max_groups == 1
