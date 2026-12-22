@@ -362,7 +362,7 @@ def test_partial_scan_rerun_reports_each_producing_attempt(monkeypatch, tmp_path
 
     monkeypatch.setattr(report, "gh", api)
     monkeypatch.setattr(report.subprocess, "run", download)
-    monkeypatch.setattr(report, "retained_scan_order", lambda repo: {})
+    monkeypatch.setattr(report, "retained_order", lambda repo, kind: {})
     run, values = report.collect("scan", "example/repo", "123", attempt)
     order = report.retain_scan_order(
         "example/repo", values, "123", attempt, tmp_path / "order.json"
@@ -383,13 +383,26 @@ def test_partial_scan_rerun_reports_each_producing_attempt(monkeypatch, tmp_path
 @pytest.mark.parametrize("delivery", ["pending", "complete"])
 def test_delayed_plan_skips_superseded_images_and_keeps_new_candidate_findings(delivery):
     current = {"version": "0.3.9", "registryDigest": "published", "delivery": delivery}
-    old = {"profile": "antivirus", "version": "0.3.8", "registryDigest": "old", "imageId": "old-id"}
+    old = {
+        "profile": "antivirus",
+        "version": "0.3.8",
+        "registryDigest": "old",
+        "imageId": "old-id",
+        "assessedAt": "2026-01-01T00:00:00Z",
+    }
     new = old | {"version": "0.3.10", "registryDigest": "candidate", "imageId": "new-id"}
     rows = [finding() | {"imageId": i, "id": i} for i in ("old-id", "new-id")]
     plan = {"evidence": [old], "findings": rows}
-    assert report.published_plan({"plan.json": plan}, "go", "antivirus", current, []) == (None, [])
+    assert report.published_plan({"plan.json": plan}, "go", "antivirus", current, []) == (
+        None,
+        [],
+        None,
+    )
     plan["evidence"].append(new)
-    pending, images = report.published_plan({"plan.json": plan}, "go", "antivirus", current, [])
+    pending, images, assessed = report.published_plan(
+        {"plan.json": plan}, "go", "antivirus", current, []
+    )
+    assert assessed == new["assessedAt"]
     assert pending is not None
     assert [row["id"] for row in pending] == ["new-id"]
     assert images == [{"version": "0.3.10", "registryDigest": "candidate", "findings": ["new-id"]}]
@@ -615,8 +628,11 @@ def test_notifications_create_or_update_only_the_owned_profile_tracker(monkeypat
 @pytest.mark.parametrize("source_pr", [False, True])
 def test_replacement_request_is_reported_only_for_its_image(monkeypatch, source_pr):
     bodies = {}
+    listings = []
 
     def gh(*args, body=None):
+        if "?state=all" in args[0]:
+            listings.append(args[0])
         if body:
             bodies[body["title"]] = body["body"]
         return "[]"
@@ -638,6 +654,8 @@ def test_replacement_request_is_reported_only_for_its_image(monkeypatch, source_
 
     report.notify("platform", source_run(), values, "example/repo", "123", "1")
 
+    assert len(listings) == 2
+    assert "&since=" not in listings[0] and "&since=" in listings[1]
     antivirus = bodies["Image security needs attention: antivirus"]
     assert "unsupported-component" in antivirus and "/runs/123/attempts/1" in antivirus
     assert probe not in antivirus and "already-requested" not in antivirus
@@ -682,7 +700,9 @@ def test_attention_runs_after_all_evidence_jobs_even_when_they_succeed(kind, fil
     workflow = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text(encoding="utf-8"))
     job = workflow["jobs"]["report-attention"]
     assert (
-        "always()" in job["if"] and "pull_request" in job["if"] and "refs/heads/main" in job["if"]
+        ("always()" if kind == "scan" else "!cancelled()") in job["if"]
+        and "pull_request" in job["if"]
+        and "refs/heads/main" in job["if"]
     )
     assert "failure" not in job["if"]
     assert job["permissions"] == {"contents": "read", "actions": "read", "issues": "write"}
@@ -693,12 +713,15 @@ def test_attention_runs_after_all_evidence_jobs_even_when_they_succeed(kind, fil
     }
     reporter = next(step for step in job["steps"] if step.get("run", "").endswith(f"--kind {kind}"))
     assert "report_remediation_attention.py" in reporter["run"]
-    if kind == "scan":
-        checkpoint = job["steps"][-1]
-        assert checkpoint["if"] == "always()"
-        assert checkpoint["with"]["name"] == report.SCAN_ORDER_ARTIFACT
-        assert checkpoint["with"]["overwrite"] is True
-        assert checkpoint["with"]["retention-days"] == 30
+    checkpoint = job["steps"][-1]
+    assert checkpoint["if"] == "always()"
+    assert checkpoint["with"]["name"] == report.order_artifact(kind)
+    assert (
+        checkpoint["with"]["path"]
+        == "${{ runner.temp }}/" + report.order_artifact(kind) + "/scan-order.json"
+    )
+    assert checkpoint["with"]["overwrite"] is True
+    assert checkpoint["with"]["retention-days"] == 30
     assert (
         "publish" if kind in {"platform", "go"} else "check" if kind == "scan" else "update"
     ) in job["needs"]

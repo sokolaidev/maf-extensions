@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.43.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.42.1...maf-compaction-v0.43.0) (2026-12-21)
+
+
+### Features
+
+* support MAF 1.29 across sandbox tools, compaction and Cachebench ([#3590](https://github.com/sokolaidev/maf-extensions/issues/3590)) ([174e2cb](https://github.com/sokolaidev/maf-extensions/commit/174e2cb18832f9668794974b9194446d2d6969d3))
+
 ## [0.42.1](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.42.0...maf-compaction-v0.42.1) (2026-12-20)
 
 

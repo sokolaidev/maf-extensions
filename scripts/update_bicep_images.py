@@ -56,6 +56,33 @@ def release_asset(release: str) -> tuple[str, dict[str, Any]]:
     return tag[1:], asset
 
 
+def verify_sdk(commit: str, pinned: str) -> None:
+    """Check the single SDK in the build image against the proposed source revision."""
+    url = f"https://raw.githubusercontent.com/Azure/bicep/{commit}/global.json"
+    document = json.loads(fetch(url))
+    sdk = document.get("sdk") if isinstance(document, dict) else None
+    if not isinstance(sdk, dict):
+        raise ValueError(f"missing Bicep SDK requirements in {url}")
+    requested = sdk.get("version")
+    if not isinstance(requested, str) or not re.fullmatch(VERSION, requested):
+        raise ValueError(f"expected a stable Bicep SDK version in {url}")
+    policy = sdk.get("rollForward", "patch")
+    if policy not in ("patch", "latestPatch", "disable"):
+        raise ValueError(f"review unsupported SDK rollForward policy in {url}")
+    major, minor, build = map(int, requested.split("."))
+    pin_major, pin_minor, pin_build = map(int, pinned.split("."))
+    # The last two digits are the patch within an SDK feature band.
+    if pinned != requested and (
+        policy == "disable"
+        or (pin_major, pin_minor, pin_build // 100) != (major, minor, build // 100)
+        or pin_build < build
+    ):
+        raise ValueError(
+            f"Bicep requests SDK {requested} ({policy}) in {url}, "
+            f"but source.Dockerfile pins {pinned}. Review the SDK tag and digest together."
+        )
+
+
 def verify_binary(asset: dict[str, Any]) -> None:
     """Hash the bounded download without executing the upstream binary."""
     digest = hashlib.sha256()
@@ -108,6 +135,8 @@ def updates(root: Path, release: str) -> tuple[dict[str, bytes], str]:
             raise ValueError("published checksum changed for the pinned Bicep release")
         if commit != source["sourceCommit"]:
             raise ValueError("published source commit changed for the pinned Bicep release")
+    verify_sdk(commit, reviewed_source["sdkVersion"])
+    if version == current:
         return {}, "The Bicep image compiler pin is current.\n"
     verify_binary(asset)
     for name, value in (("BICEP_VERSION", f"v{version}"), ("BICEP_SHA256", checksum)):

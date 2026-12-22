@@ -6,6 +6,8 @@ import hashlib
 import html
 import json
 import re
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 STATE = re.compile(r"<!-- image-security-issue-state\n(.*?)\n-->", re.DOTALL)
@@ -20,6 +22,27 @@ CLOSE_REQUEST = (
     "> **Please close this issue once you have verified the recovery evidence below.** "
     "All reporters show no pending action.\n\n"
 )
+
+
+class TrackerIssues:
+    """Refresh maintainer edits between profile writes without paging through all history again."""
+
+    def __init__(self, repo: str, pages: Callable[[str], list[dict]]) -> None:
+        self.endpoint = f"repos/{repo}/issues?state=all&sort=created&direction=asc&creator=github-actions%5Bbot%5D"
+        self.pages = pages
+        self.items: dict[int, dict] = {}
+        self.since = ""
+
+    def refresh(self) -> list[dict]:
+        # Keep a fixed overlap so changes during pagination and same-second edits are replayed.
+        query = self.endpoint + self.since
+        if not self.since:
+            start = datetime.now(UTC) - timedelta(hours=1)
+            self.since = start.strftime("&since=%Y-%m-%dT%H:%M:%SZ")
+        for issue in self.pages(query):
+            if "pull_request" not in issue:
+                self.items[issue["number"]] = issue
+        return list(self.items.values())
 
 
 def marker(profile: str) -> str:

@@ -129,7 +129,6 @@ def prepare(policy_path: Path, manifest_path: Path, output: Path) -> None:
     cache.mkdir(parents=True)
     with tempfile.TemporaryDirectory() as temporary:
         work = Path(temporary)
-        write_json(work / "bicepconfig.json", {"cacheRootDirectory": str(cache)})
         (work / "main.bicep").write_text(
             "\n".join(
                 f"module m{index} '{reference}' = {{name: 'm{index}'}}"
@@ -140,7 +139,7 @@ def prepare(policy_path: Path, manifest_path: Path, output: Path) -> None:
         subprocess.run(
             ["bicep", "restore", "main.bicep"],
             cwd=work,
-            env={**os.environ, "HOME": temporary},
+            env={**os.environ, "HOME": temporary, "BICEP_ARTIFACT_CACHE_DIR": str(cache)},
             check=True,
             timeout=600,
         )
@@ -167,12 +166,12 @@ def prepare(policy_path: Path, manifest_path: Path, output: Path) -> None:
 def verify_offline(output: Path) -> None:
     """Require every baked module to load its parameter schema without restoring."""
     receipt = json.loads((output / "receipt.json").read_bytes())
+    cache = output.resolve() / "cache"
     with tempfile.TemporaryDirectory() as temporary:
         work = Path(temporary)
         write_json(
             work / "bicepconfig.json",
             {
-                "cacheRootDirectory": str(output.resolve() / "cache"),
                 "analyzers": {"core": {"rules": {"use-recent-module-versions": {"level": "off"}}}},
             },
         )
@@ -184,7 +183,7 @@ def verify_offline(output: Path) -> None:
             result = subprocess.run(
                 ["bicep", "build", "main.bicep", "--no-restore", "--diagnostics-format", "sarif"],
                 cwd=work,
-                env={**os.environ, "HOME": temporary},
+                env={**os.environ, "HOME": temporary, "BICEP_ARTIFACT_CACHE_DIR": str(cache)},
                 capture_output=True,
                 text=True,
                 timeout=60,

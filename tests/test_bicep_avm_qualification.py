@@ -59,6 +59,14 @@ def test_success_records_both_modules_and_refusals():
     assert all(item["passed"] for item in result["checks"])
 
 
+def test_implicit_sarif_warning_preserves_expected_errors():
+    data = report()
+    for check in data["checks"]:
+        check["diagnostics"]["runs"][0]["results"].append({"ruleId": "BCP468"})
+    result = avm.evidence(json.dumps(data).encode())
+    assert [item["errors"] for item in result["checks"]] == [case["errors"] for case in avm.cases()]
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -69,6 +77,7 @@ def test_success_records_both_modules_and_refusals():
         "missing-check",
         "empty-diagnostics",
         "unexpected-error",
+        "missing-error-level",
         "unexpected-success",
         "unexpected-output",
         "missing-output",
@@ -91,6 +100,8 @@ def test_false_success_is_refused(change):
         data["checks"][0]["diagnostics"]["runs"][0]["results"] = [
             {"ruleId": "BCP190", "level": "error"}
         ]
+    elif change == "missing-error-level":
+        del data["checks"][-1]["diagnostics"]["runs"][0]["results"][0]["level"]
     elif change == "unexpected-success":
         data["checks"][-1]["exitCode"] = 0
     elif change == "unexpected-output":

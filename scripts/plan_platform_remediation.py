@@ -89,9 +89,10 @@ def acquire_plan(root: Path, directories: list[Path]) -> dict[str, Any]:
     if not directories or len({path.parent for path in directories}) != 1:
         raise ValueError("Expected one retained monitoring directory")
     vendor = vendor_fix_evidence.acquire(directories[0].parent.parent / "vendor-security")
+    required = bundled.targets(directories)
     owner = (
-        bundled.acquire(root, directories[0].parent.parent / "playwright-security")
-        if bundled.needed(directories)
+        bundled.acquire(root, directories[0].parent.parent / "playwright-security", required)
+        if required
         else None
     )
     return plan(root, directories, vendor=vendor, owner=owner)
@@ -305,6 +306,30 @@ def proposal(root: Path, expected: dict[str, Any]) -> dict[str, bytes]:
             raise ValueError("Unsupported platform proposal path")
         files[path] = raw.replace(old_bytes, new_bytes)
     return files
+
+
+def package_pins(path: str, raw: bytes) -> dict[str, tuple[int, ...]]:
+    """Read the exact pin forms rendered by platform proposals and APK floor checks."""
+    text = raw.decode()
+    if path == NUGET:
+        return {
+            name: version(value, "dotnet")
+            for name, value in re.findall(r'Include="([^"]+)" Version="([^"]+)"', text)
+        }
+    if path in {bundled.MANIFEST, bundled.LOCK}:
+        pins = re.findall(r"(?m)^playwright==(\S+)", text)
+        if len(pins) != 1:
+            raise ValueError("Expected one Playwright pin")
+        return {"playwright": bundled.version(pins[0])}
+    result = {}
+    if path in RUNTIME_RECIPES.values():
+        pattern = r"(?<![\w.+/-])([a-z0-9][a-z0-9+_.-]*)(>=|=)([0-9.]+-r[0-9]+)(?=['\s\\]|$)"
+        for name, operator, value in re.findall(pattern, text):
+            key = name + operator
+            parsed = version(value, "apk")
+            if result.setdefault(key, parsed) != parsed:
+                raise ValueError("Ambiguous platform package pin")
+    return result
 
 
 def file_hashes(files: dict[str, bytes]) -> dict[str, str]:

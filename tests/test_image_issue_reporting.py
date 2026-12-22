@@ -28,7 +28,7 @@ import report_remediation_attention as attention  # noqa: E402
 import report_workflow_failure as workflow  # noqa: E402
 
 BOT = {"login": "github-actions[bot]"}
-RUN = {"name": "Image security", "head_sha": "a" * 40}
+RUN = {"run_started_at": "2026-01-01T00:00:00Z", "name": "Image security", "head_sha": "a" * 40}
 FINDING = {"id": "CVE-test", "severity": "High", "fix": {"state": "unknown", "versions": []}}
 
 
@@ -98,6 +98,101 @@ class IssueAPI:
 
 
 class TestImageIssueReporting(unittest.TestCase):
+    def test_delayed_remediation_cannot_replace_or_clear_newer_findings(self):
+        image = {
+            "profile": "antivirus",
+            "imageId": "id",
+            "registryDigest": "published",
+            "version": "1.0.0",
+            "delivery": "complete",
+        }
+        snapshot = SimpleNamespace(
+            catalogue={"current": {"antivirus": "key"}, "releases": {"key": image}}
+        )
+        for kind in ("go", "platform", "chrome"):
+            api = IssueAPI()
+            with (
+                self.subTest(kind=kind),
+                patch.object(attention, "gh", api.gh),
+                patch.object(attention.History, "head", return_value=snapshot),
+            ):
+                for number, (second, issue) in enumerate(
+                    [(3, "CVE-new"), (2, "CVE-old"), (1, None)], 1
+                ):
+                    at = f"2026-01-01T00:00:0{second}Z"
+                    if kind == "chrome":
+                        values = {
+                            "receipt.json": {
+                                "acquiredAt": at,
+                                "package": {"version": "157.0.0.1-1"},
+                            },
+                            "delivery-requirement.json": {"kind": "security", "reason": issue}
+                            if issue
+                            else {"status": "no-security-fix"},
+                        }
+                    else:
+                        row = FINDING | {
+                            "profile": "antivirus",
+                            "imageId": "id",
+                            "id": issue,
+                            "installed": "1",
+                        }
+                        values = {
+                            "plan.json": {
+                                "schemaVersion": 1,
+                                "evidence": [image | {"assessedAt": at}],
+                                "findings": [row] if issue else [],
+                            }
+                        }
+                    attention.notify(kind, RUN, values, "example/repo", str(number), "1")
+                self.assertEqual(len(api.writes), 1)
+                self.assertIn("CVE-new", api.items[0]["body"])
+
+    def test_clean_plan_blocks_older_findings_without_an_issue(self):
+        image = {
+            "profile": "antivirus",
+            "imageId": "id",
+            "registryDigest": "published",
+            "version": "1.0.0",
+            "delivery": "complete",
+        }
+        snapshot = SimpleNamespace(
+            catalogue={"current": {"antivirus": "key"}, "releases": {"key": image}}
+        )
+        api = IssueAPI()
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(attention, "gh", api.gh),
+            patch.object(attention.History, "head", return_value=snapshot),
+        ):
+            for kind in ("go", "platform"):
+                output = Path(directory) / attention.order_artifact(kind) / "scan-order.json"
+                ordering = {"egress-proxy": ("2026-01-01T00:00:09+00:00", 9, 1)}
+                for number, second in enumerate((3, 2, 4), 1):
+                    at = f"2026-01-01T00:00:0{second}Z"
+                    row = FINDING | {"profile": "antivirus", "imageId": "id", "installed": "1"}
+                    values = {
+                        "plan.json": {
+                            "schemaVersion": 1,
+                            "evidence": [image | {"assessedAt": at}],
+                            "findings": [] if second == 3 else [row],
+                        }
+                    }
+                    with patch.object(
+                        attention, "retained_order", return_value=ordering.copy()
+                    ) as read:
+                        attention.notify(
+                            kind, RUN, values, "example/repo", str(number), "1", checkpoint=output
+                        )
+                    read.assert_called_once_with("example/repo", kind)
+                    ordering = {
+                        k: tuple(v)
+                        for k, v in json.loads(output.read_text("utf-8"))["observations"].items()
+                    }
+                    self.assertIn("egress-proxy", ordering)
+                    self.assertEqual(len(api.items), int(second == 4))
+                api.items.clear()
+
     def test_clean_scan_after_closure_prevents_delayed_successor_across_checkpoints(self):
         api = IssueAPI()
         ordering = {"graphviz": ("2026-01-01T00:00:09+00:00", 9, 1)}
@@ -107,7 +202,7 @@ class TestImageIssueReporting(unittest.TestCase):
             sequence = (("1", False), ("3", True), ("2", False), ("4", False), ("4", False))
             for run_id, clean in sequence:
                 values = scan(run_id, clean=clean)
-                with patch.object(attention, "retained_scan_order", return_value=ordering.copy()):
+                with patch.object(attention, "retained_order", return_value=ordering.copy()):
                     current = attention.retain_scan_order(
                         "example/repo", values, run_id, "1", output
                     )
@@ -137,7 +232,7 @@ class TestImageIssueReporting(unittest.TestCase):
             output = Path(directory) / "image-security-scan-order" / "scan-order.json"
             with (
                 patch.object(attention, "collect", return_value=(RUN, values)),
-                patch.object(attention, "retained_scan_order", return_value={}),
+                patch.object(attention, "retained_order", return_value={}),
                 patch.object(attention, "notify", side_effect=OSError("Issue write failed")),
                 patch.object(sys, "argv", ["report_remediation_attention.py", "--kind", "scan"]),
                 patch(
@@ -170,7 +265,7 @@ class TestImageIssueReporting(unittest.TestCase):
         }
         artifact = {
             "id": 7,
-            "name": attention.SCAN_ORDER_ARTIFACT,
+            "name": attention.order_artifact("scan"),
             "created_at": "2026-01-01T00:00:04Z",
             "expired": False,
             "size_in_bytes": 1000,
@@ -210,7 +305,7 @@ class TestImageIssueReporting(unittest.TestCase):
                     patch.object(attention, "gh", gh),
                     patch.object(attention.subprocess, "run", side_effect=download) as fetch,
                 ):
-                    actual = attention.retained_scan_order("example/repo")
+                    actual = attention.retained_order("example/repo", "scan")
                 self.assertEqual(actual, {} if change else {"antivirus": observation})
                 self.assertEqual(fetch.call_count, 0 if change else 1)
 
@@ -235,7 +330,7 @@ class TestImageIssueReporting(unittest.TestCase):
                     patch.object(attention.subprocess, "run", side_effect=download),
                     self.assertRaises(ValueError),
                 ):
-                    attention.retained_scan_order("example/repo")
+                    attention.retained_order("example/repo", "scan")
 
     def test_invalid_scan_evidence_fails_before_writing_order(self):
         for damage in ("findings", "profile", "timezone"):
@@ -249,7 +344,7 @@ class TestImageIssueReporting(unittest.TestCase):
                     values["antivirus"]["assessment.json"]["assessedAt"] = "2026-01-01T00:00:02"
                 output = Path(directory) / "scan-order.json"
                 with (
-                    patch.object(attention, "retained_scan_order", return_value={}),
+                    patch.object(attention, "retained_order", return_value={}),
                     self.assertRaises(ValueError),
                 ):
                     attention.retain_scan_order("example/repo", values, "2", "1", output)
@@ -780,7 +875,7 @@ class TestImageIssueReporting(unittest.TestCase):
         values = {
             "plan.json": {
                 "schemaVersion": 1,
-                "evidence": [published],
+                "evidence": [published | {"assessedAt": "2026-01-01T00:00:00Z"}],
                 "findings": [
                     {
                         "profile": "antivirus",

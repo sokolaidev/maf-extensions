@@ -11,6 +11,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import image_security_issue as issues  # noqa: E402
 
 
+def test_tracker_refresh_merges_edits_and_preserves_older_issues():
+    requests = []
+    first = tracker(state="open")
+    second = tracker(number=8, state="closed")
+    pages = [[first, second], [first | {"state": "closed"}], [tracker(number=9)]]
+
+    def fetch(query):
+        requests.append(query)
+        return pages.pop(0)
+
+    listing = issues.TrackerIssues("example/repo", fetch)
+    assert listing.refresh() == [first, second]
+    assert listing.refresh() == [first | {"state": "closed"}, second]
+    assert listing.refresh() == [first | {"state": "closed"}, second, tracker(number=9)]
+    assert "creator=github-actions%5Bbot%5D" in requests[0]
+    assert "&since=" not in requests[0]
+    assert requests[1] == requests[2] and requests[1].startswith(requests[0] + "&since=")
+
+
 def tracker(body="", **extra):
     return {
         "number": 7,

@@ -201,7 +201,11 @@ class ChromeCoordinationTests(unittest.TestCase):
         with patch.object(attention, "gh", side_effect=gh):
             attention.notify(
                 "chrome",
-                {"name": "Chrome image updates", "head_sha": SOURCE},
+                {
+                    "name": "Chrome image updates",
+                    "head_sha": SOURCE,
+                    "run_started_at": "2026-01-01T00:00:00Z",
+                },
                 values,
                 "example/repo",
                 "123",

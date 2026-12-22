@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.14.0](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-otel-v0.13.0...maf-sandbox-otel-v0.14.0) (2026-12-21)
+
+
+### Features
+
+* support MAF 1.29 across sandbox tools, compaction and Cachebench ([#3590](https://github.com/sokolaidev/maf-extensions/issues/3590)) ([174e2cb](https://github.com/sokolaidev/maf-extensions/commit/174e2cb18832f9668794974b9194446d2d6969d3))
+
+
+### Fixes
+
+* use POSIX pax tar headers in source distributions ([#3550](https://github.com/sokolaidev/maf-extensions/issues/3550)) ([38961a3](https://github.com/sokolaidev/maf-extensions/commit/38961a31e07445364fb95aad4172d22d480fc9a4))
+
 ## [0.13.0](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-otel-v0.12.1...maf-sandbox-otel-v0.13.0) (2026-12-16)
 
 

@@ -4,6 +4,24 @@ All notable changes to `maf-sandbox-acas` are documented here. The format follow
 
 Releases up to and including `0.2.3` were published as **`maf-sandbox-aca`**, and the entries below name it as it was — their tags and compare links point at real history and are left as they were written. `maf-sandbox-aca` is not maintained past `0.2.3`; PyPI names cannot be reused, so the rename is a new distribution rather than a continuation of that one.
 
+## [0.35.0](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-acas-v0.34.0...maf-sandbox-acas-v0.35.0) (2026-12-21)
+
+
+### ⚠ BREAKING CHANGES
+
+* **acas:** use Azure sandbox SDK 1.0.0b3 and require Python 3.13 or 3.14 ([#3595](https://github.com/sokolaidev/maf-extensions/issues/3595))
+
+### Features
+
+* **acas:** collect non-root guest outputs from writable working directories ([#3586](https://github.com/sokolaidev/maf-extensions/issues/3586)) ([21af878](https://github.com/sokolaidev/maf-extensions/commit/21af878fb677c984bb8258a630c214b170e687bb))
+* support MAF 1.29 across sandbox tools, compaction and Cachebench ([#3590](https://github.com/sokolaidev/maf-extensions/issues/3590)) ([174e2cb](https://github.com/sokolaidev/maf-extensions/commit/174e2cb18832f9668794974b9194446d2d6969d3))
+
+
+### Fixes
+
+* **acas:** use Azure sandbox SDK 1.0.0b3 and require Python 3.13 or 3.14 ([#3595](https://github.com/sokolaidev/maf-extensions/issues/3595)) ([1b55c38](https://github.com/sokolaidev/maf-extensions/commit/1b55c388d235c062275f87fc9495447795eb79ff))
+* use POSIX pax tar headers in source distributions ([#3550](https://github.com/sokolaidev/maf-extensions/issues/3550)) ([38961a3](https://github.com/sokolaidev/maf-extensions/commit/38961a31e07445364fb95aad4172d22d480fc9a4))
+
 ## [0.34.0](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-acas-v0.33.0...maf-sandbox-acas-v0.34.0) (2026-12-15)
 
 

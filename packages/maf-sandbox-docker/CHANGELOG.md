@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.33.0](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-docker-v0.32.0...maf-sandbox-docker-v0.33.0) (2026-12-21)
+
+
+### Features
+
+* support MAF 1.29 across sandbox tools, compaction and Cachebench ([#3590](https://github.com/sokolaidev/maf-extensions/issues/3590)) ([174e2cb](https://github.com/sokolaidev/maf-extensions/commit/174e2cb18832f9668794974b9194446d2d6969d3))
+
+
+### Fixes
+
+* patch Go vulnerabilities in Docker and WSLC egress proxies ([#3605](https://github.com/sokolaidev/maf-extensions/issues/3605)) ([0019b19](https://github.com/sokolaidev/maf-extensions/commit/0019b195fc3cac290e999163c42e3f7fc3abee95))
+* use POSIX pax tar headers in source distributions ([#3550](https://github.com/sokolaidev/maf-extensions/issues/3550)) ([38961a3](https://github.com/sokolaidev/maf-extensions/commit/38961a31e07445364fb95aad4172d22d480fc9a4))
+
 ## [0.32.0](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-docker-v0.31.2...maf-sandbox-docker-v0.32.0) (2026-12-15)
 
 

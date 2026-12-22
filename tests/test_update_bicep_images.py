@@ -45,15 +45,71 @@ def image_root(tmp_path):
 
 
 @pytest.fixture
-def upstream(monkeypatch):
+def upstream_sdk(image_root):
+    pinned = updater.source_policy(image_root / "source.json")["sdkVersion"]
+    return {"version": pinned, "rollForward": "latestPatch"}
+
+
+@pytest.fixture
+def upstream(monkeypatch, upstream_sdk):
     document = metadata()
-    monkeypatch.setattr(
-        updater,
-        "fetch",
-        lambda url: json.dumps({"sha": COMMIT} if "/commits/" in url else document).encode(),
-    )
+
+    def fetch(url):
+        if url.endswith("/global.json"):
+            assert url == f"https://raw.githubusercontent.com/Azure/bicep/{COMMIT}/global.json"
+            return json.dumps({"sdk": upstream_sdk}).encode()
+        return json.dumps({"sha": COMMIT} if "/commits/" in url else document).encode()
+
+    monkeypatch.setattr(updater, "fetch", fetch)
     monkeypatch.setattr(updater.urllib.request, "urlopen", lambda *a, **kw: io.BytesIO(BINARY))
     return document
+
+
+@pytest.mark.parametrize(
+    "sdk",
+    [
+        {"version": "10.0.403", "rollForward": "latestPatch"},
+        {"version": "10.0.400"},
+        {"version": "10.0.404", "rollForward": "disable"},
+    ],
+)
+def test_compatible_sdk(monkeypatch, sdk):
+    monkeypatch.setattr(updater, "fetch", lambda url: json.dumps({"sdk": sdk}).encode())
+    updater.verify_sdk(COMMIT, "10.0.404")
+
+
+@pytest.mark.parametrize(
+    "sdk",
+    [
+        None,
+        {},
+        {"version": "10.0.404-preview"},
+        {"version": "10.0.404", "rollForward": "unknown"},
+        {"version": "10.0.403", "rollForward": "disable"},
+        {"version": "10.0.399", "rollForward": "latestPatch"},
+        {"version": "9.0.404", "rollForward": "latestPatch"},
+        {"version": "10.1.404", "rollForward": "latestPatch"},
+    ],
+)
+def test_incompatible_or_unreviewed_sdk(monkeypatch, sdk):
+    monkeypatch.setattr(updater, "fetch", lambda url: json.dumps({"sdk": sdk}).encode())
+    with pytest.raises(ValueError, match="SDK"):
+        updater.verify_sdk(COMMIT, "10.0.404")
+
+
+def test_older_builder_rejected_before_download_or_write(
+    image_root, upstream, upstream_sdk, monkeypatch
+):
+    recipe = image_root / "source.Dockerfile"
+    pinned = upstream_sdk["version"]
+    recipe.write_text(recipe.read_text().replace(f"sdk:{pinned}@", "sdk:10.0.403@"))
+    upstream_sdk["version"] = "10.0.404"
+    before = {p.name: p.read_bytes() for p in image_root.iterdir()}
+    monkeypatch.setattr(updater, "verify_binary", lambda asset: pytest.fail("unexpected download"))
+    monkeypatch.setattr(sys, "argv", ["update", "--output", str(image_root)])
+    with pytest.raises(ValueError, match=r"SDK 10\.0\.404.*source.Dockerfile pins 10\.0\.403"):
+        updater.main()
+    assert before == {p.name: p.read_bytes() for p in image_root.iterdir()}
 
 
 def test_upgrade_keeps_modules_and_binds_updated_policy(image_root, upstream):

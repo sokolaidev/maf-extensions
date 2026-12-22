@@ -42,6 +42,60 @@ def test_one_daily_schedule_starts_the_monitor_and_source_scan():
     assert "github.event.workflow_run.event == 'schedule'" in begin
 
 
+def test_only_full_catalogue_requests_replace_each_other():
+    monitor = workflow("container-image-monitor")
+    group = monitor["concurrency"]["group"]
+    assert monitor["concurrency"]["queue"] == "single"
+    assert monitor["concurrency"]["cancel-in-progress"] is False
+    assert "github.ref == 'refs/heads/main'" in group
+    assert "github.event.workflow_run.event == 'schedule'" in group
+    assert "'container-image-monitor' || github.run_id" in group
+
+    tracking = workflow("image-release-needed")["concurrency"]
+    assert tracking["queue"] == "single" and tracking["cancel-in-progress"] is False
+    assert "container-image-release.yml" in tracking["group"]
+    assert "container-image-monitor.yml" in tracking["group"]
+    assert "image-security.yml" not in tracking["group"]
+    assert "'catalogue' || github.run_id" in tracking["group"]
+
+
+@pytest.mark.parametrize(
+    ("name", "guard", "writer", "lock"),
+    [
+        (
+            "image-remediation",
+            "!inputs.failed_release_run_id",
+            "publish",
+            "go-remediation-publish-${{ inputs.scope }}",
+        ),
+        (
+            "platform-image-remediation",
+            "!inputs.refresh_profile",
+            "publish",
+            "platform-remediation-publish-${{ matrix.target }}",
+        ),
+        (
+            "chrome-image-update",
+            "inputs.deliver && inputs.reason == 'security' && !inputs.justification",
+            "delivery",
+            "container-security-catalogue",
+        ),
+    ],
+)
+def test_targeted_work_cannot_displace_monitor_work_or_race_writes(name, guard, writer, lock):
+    worker = workflow(name)
+    group = worker["concurrency"]["group"]
+    assert "github.ref == 'refs/heads/main' && github.actor == 'github-actions[bot]'" in group
+    assert "&& inputs.monitor_run_id && " + guard in group
+    assert "&& 'monitor' || github.run_id" in group
+    assert worker["jobs"][writer]["concurrency"] == {
+        "group": lock,
+        "queue": "max",
+        "cancel-in-progress": False,
+    }
+    assert worker["jobs"]["report-failure"]["concurrency"]["queue"] == "max"
+
+
 def test_monitor_dispatches_workers_after_healthy_or_vulnerability_only_results():
     monitor = workflow("container-image-monitor")
     job = monitor["jobs"]["remediate"]
@@ -91,7 +145,7 @@ def test_monitor_dispatches_workers_after_healthy_or_vulnerability_only_results(
 )
 def test_dispatched_remediation_has_no_duplicate_completion_listener(name):
     worker = workflow(name)
-    assert worker["concurrency"]["queue"] == "max"
+    assert worker["concurrency"]["queue"] == "single"
     assert worker["concurrency"]["cancel-in-progress"] is False
     assert set(worker[True]) == {"workflow_dispatch"}
     first = "update" if name == "chrome-image-update" else "acquire"
@@ -109,7 +163,10 @@ def test_dispatched_remediation_has_no_duplicate_completion_listener(name):
 
 
 def test_release_tracking_skips_disabled_monitor_completions():
-    condition = workflow("image-release-needed")["jobs"]["reconcile"]["if"]
+    tracking = workflow("image-release-needed")
+    condition = tracking["jobs"]["prepare"]["if"]
+    assert "github.event.workflow_run.conclusion != 'cancelled'" in condition
+    assert "github.event.workflow_run.conclusion != 'cancelled'" in tracking["concurrency"]["group"]
     assert "github.event_name == 'workflow_dispatch'" in condition
     assert "github.event.workflow_run.path != '.github/workflows/container-image-monitor.yml'" in (
         condition

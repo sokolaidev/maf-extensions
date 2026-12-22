@@ -24,6 +24,7 @@ from container_release import (
     scan_result,
     timestamp,
     version,
+    write,
 )
 from container_release_assets import Evidence, image_tag
 from container_release_history import (
@@ -1009,11 +1010,51 @@ def published_release(client: GitHub, history: History, name: str, root: Path) -
     reconcile(client, profile, state, issue, related, recovered_issue=recovered)
 
 
+def baseline_key(record: dict[str, Any]) -> str:
+    """Bind immutable release evidence independently of subsequent monitor observations."""
+    return sha256(
+        encode(
+            {
+                key: record[key]
+                for key in (
+                    "profile",
+                    "version",
+                    "state",
+                    "delivery",
+                    "sourceCommit",
+                    "registryDigest",
+                    "imageId",
+                    "candidate",
+                    "evidenceIndexSha256",
+                )
+            }
+        )
+    )
+
+
+def prepare_baselines(client: GitHub, history: History, output: Path) -> None:
+    """Verify signed releases before taking the catalogue and issue locks."""
+    snapshot = history.head()
+    verified = {}
+    if snapshot:
+        with tempfile.TemporaryDirectory(prefix="maf-release-baselines-") as directory:
+            for profile, name in snapshot.catalogue["current"].items():
+                record = snapshot.catalogue["releases"][name]
+                released = baseline(client, record, Path(directory) / profile)
+                # Reconciliation needs only the assessment, release link and Bicep route.
+                verified[baseline_key(record)] = {
+                    k: v for k, v in released.items() if k != "components"
+                }
+    write(output, verified)
+
+
 def main() -> None:
     """Only the trusted main workflow may write release-needed issues."""
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--prepare", type=Path)
+    mode.add_argument("--prepared", type=Path)
     mode.add_argument("--published", metavar="PROFILE/VERSION")
     args = parser.parse_args()
     if not args.dry_run and (
@@ -1024,16 +1065,21 @@ def main() -> None:
         raise ValueError("Issue reconciliation requires the trusted main workflow")
     client = GitHub()
     history = History(client)
+    if args.prepare:
+        prepare_baselines(client, history, args.prepare)
+        return
     if args.published:
         with tempfile.TemporaryDirectory(prefix="maf-published-issue-") as directory:
             published_release(client, history, args.published, Path(directory))
         return
+    verified = read(args.prepared) if args.prepared else {}
     requirements = package_requirements(ROOT)
     snapshot = history.head()
     if snapshot is None:
         print("No completed image releases; no replacement requests to reconcile.")
         return
-    issues = client.pages(f"repos/{REPOSITORY}/issues?state=all&sort=created&direction=asc")
+    trackers = image_issue.TrackerIssues(REPOSITORY, client.pages)
+    issues = trackers.refresh()
     source = git(ROOT, "rev-parse", "HEAD").strip()
     with tempfile.TemporaryDirectory(prefix="maf-release-requests-") as temporary:
         root = Path(temporary)
@@ -1065,7 +1111,10 @@ def main() -> None:
                     resolved_previous = previous
                     previous = None
             record = snapshot.catalogue["releases"][name]
-            released = baseline(client, record, root / profile)
+            released = verified.get(baseline_key(record)) if verified else None
+            if released is None:
+                # A publication may have advanced this profile while the job queued.
+                released = baseline(client, record, root / profile)
             inputs = reported_inputs(profile, released.get("bicepRoute"))
             changed = changed_inputs(ROOT, record["sourceCommit"], source, profile, inputs)
             candidate = observed.get(profile)
@@ -1085,17 +1134,15 @@ def main() -> None:
                 state = resolved_state(resolved_previous)
             if state is not None:
                 body(profile, state)
-            plans.append((profile, state, issue))
+            plans.append((profile, state))
         latest = history.head()
         if latest is None or latest.reference != snapshot.reference:
             raise ValueError("Release history changed during reconciliation")
-        for profile, state, issue in plans:
+        for profile, state in plans:
             if args.dry_run:
                 print(json.dumps({"profile": profile, "state": state}, sort_keys=True))
             else:
-                current_issues = client.pages(
-                    f"repos/{REPOSITORY}/issues?state=all&sort=created&direction=asc"
-                )
+                current_issues = trackers.refresh()
                 reconcile(
                     client,
                     profile,

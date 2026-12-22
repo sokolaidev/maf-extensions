@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.14.0](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-hyperlight-v0.13.0...maf-sandbox-hyperlight-v0.14.0) (2026-12-21)
+
+
+### Features
+
+* support MAF 1.29 across sandbox tools, compaction and Cachebench ([#3590](https://github.com/sokolaidev/maf-extensions/issues/3590)) ([174e2cb](https://github.com/sokolaidev/maf-extensions/commit/174e2cb18832f9668794974b9194446d2d6969d3))
+
+
+### Fixes
+
+* **hyperlight:** retry a conflicting pod finalizer update after verifying ownership ([#3596](https://github.com/sokolaidev/maf-extensions/issues/3596)) ([fe1d8c0](https://github.com/sokolaidev/maf-extensions/commit/fe1d8c084b55171a623484bb6657f075ec6944ed))
+* use POSIX pax tar headers in source distributions ([#3550](https://github.com/sokolaidev/maf-extensions/issues/3550)) ([38961a3](https://github.com/sokolaidev/maf-extensions/commit/38961a31e07445364fb95aad4172d22d480fc9a4))
+
 ## [0.13.0](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-hyperlight-v0.12.0...maf-sandbox-hyperlight-v0.13.0) (2026-12-16)
 
 
