@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.0](https://github.com/sokolaidev/maf-extensions/compare/maf-cachebench-v0.14.4...maf-cachebench-v0.15.0) (2026-12-22)
+
+
+### Features
+
+* support MAF 1.29 across sandbox tools, compaction and Cachebench ([#3590](https://github.com/sokolaidev/maf-extensions/issues/3590)) ([174e2cb](https://github.com/sokolaidev/maf-extensions/commit/174e2cb18832f9668794974b9194446d2d6969d3))
+
 ## [0.14.4](https://github.com/sokolaidev/maf-extensions/compare/maf-cachebench-v0.14.3...maf-cachebench-v0.14.4) (2026-12-20)
 
 

@@ -1480,7 +1480,7 @@ wheels = [
 
 [[package]]
 name = "maf-cachebench"
-version = "0.14.4"
+version = "0.15.0"
 source = { editable = "packages/maf-cachebench" }
 dependencies = [
     { name = "agent-framework-core" },
