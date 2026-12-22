@@ -358,16 +358,18 @@ def _counting(monkeypatch: pytest.MonkeyPatch, owner: Any, name: str, calls: Cou
 
 
 @pytest.mark.anyio
-async def test_a_steady_pass_replays_once_per_entry_point(
+async def test_a_steady_pass_walks_its_record_edits_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The entry and the chain replay, each in one traversal; no accepted edit adds another.
+    """The entry replays in one traversal; no accepted edit adds another.
 
-    The entry's reshapes are not walked again after its walk of every edit changed nothing.
+    Neither the entry's reshapes nor the chain walk the edits again after the entry's walk of
+    every edit changed nothing and no phase edited the list.
     """
     strategy, summarizer, messages, _ = await _applied()
     await strategy(messages)
     asked = len(summarizer.requests)
+    before = _state(strategy, messages)
     calls: Counter[str] = Counter()
     composed = ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
     _counting(monkeypatch, composed, "_walk_record_edits", calls)
@@ -376,9 +378,56 @@ async def test_a_steady_pass_replays_once_per_entry_point(
     assert not await strategy(messages)
 
     assert len(summarizer.requests) == asked
-    assert calls["_walk_record_edits"] == 2
+    assert calls["_walk_record_edits"] == 1
     # The private preview finds nothing to commit, so no second traversal follows it.
-    assert calls["_replay_record_candidates"] == 2
+    assert calls["_replay_record_candidates"] == 1
+    # What the chain's own walk left, as the walk it no longer repeats would have.
+    assert _state(strategy, messages) == before
+    assert not strategy._replay_record_edits(messages)
+    assert _state(strategy, messages) == before
+
+
+@pytest.mark.anyio
+async def test_the_chain_walks_the_record_edits_again_after_a_phase_edited_the_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The entry's walk answers for the chain's only on the list and journal it left."""
+    strategy, _, messages, _ = await _applied()
+    await strategy(messages)
+    calls: Counter[str] = Counter()
+    composed = ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+    _counting(monkeypatch, composed, "_walk_record_edits", calls)
+
+    async def edited(*args: Any, **kwargs: Any) -> bool:
+        return True
+
+    monkeypatch.setattr(strategy.user_turns, "compact_against", edited)
+
+    await strategy(messages)
+
+    assert calls["_walk_record_edits"] == 2
+
+
+@pytest.mark.anyio
+async def test_the_chain_walks_the_record_edits_again_after_the_journal_grew(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    strategy, _, messages, _ = await _applied()
+    await strategy(messages)
+    calls: Counter[str] = Counter()
+    composed = ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+    _counting(monkeypatch, composed, "_walk_record_edits", calls)
+    after_records = strategy._after_record_phase
+
+    def shed_one(*args: Any, **kwargs: Any) -> Any:
+        strategy._shed_ids.add("a message shed after the entry's walk")
+        return after_records(*args, **kwargs)
+
+    monkeypatch.setattr(strategy, "_after_record_phase", shed_one)
+
+    await strategy(messages)
+
+    assert calls["_walk_record_edits"] == 2
 
 
 @pytest.mark.anyio

@@ -2904,6 +2904,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._calls_resumed = 0
         # Every phase of the pass in hand has run, and only the budget verdict is left.
         self._settled = False
+        # What the journal held when the pass's entry walked every record edit and found
+        # nothing to put back; None when the entry made no such walk.
+        self._entry_walk: tuple[object, ...] | None = None
         # Whether any part of the pass in hand has edited the list.
         self._pass_edited = False
         # What a pass the closing check refused without an edit leaves for the next to reuse.
@@ -5151,6 +5154,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     ) -> _PassResult:
         """Apply all phases within the caller's replay-refusal scope."""
         self._refused = None
+        self._entry_walk = None
         decisions_kept = self._decisions_kept
         written: _ReplayedRecords = []
         if stored is not None or steady is not None:
@@ -5271,12 +5275,18 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         ):
             with self._stage(PassStage.REPLAY):
                 known_fit = await off_loop(self._finish_stored_records, messages, stored)
+        # A walk of the record edits is a fixpoint: on the list and the journal the entry's
+        # walk left, with no phase having edited either, the chain's walk would find nothing.
+        walked = self._entry_walk_stands() and not (
+            refetched or superseded or host_changed or changed or replay.changed or compacted
+        )
         with self._stage(PassStage.CHAIN):
             chained = await self._last_resort(
                 messages,
                 replayed_user_fold=replay.chain_fold,
                 known_fit=known_fit,
                 decided=decided,
+                walked=walked,
             )
         if replayed and self._decisions_kept == decisions_kept:
             self._decisions_kept += 1
@@ -5354,10 +5364,31 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # Before the record phase counts records, so a stand-in and the pair it replaced are
         # never both counted. A walk of every edit that changed nothing, on a list nothing
         # has changed since, has already found no reshape to put back.
-        replayed = (
-            self._reshape_records(messages, replay=True, walked=settled and not shed) or replayed
-        )
+        reshaped = self._reshape_records(messages, replay=True, walked=settled and not shed)
+        if settled and not (shed or reshaped):
+            self._entry_walk = self._journal_sizes()
+        replayed = reshaped or replayed
         return replayed, positional_shed_sources(messages), included_token_count(messages), written
+
+    def _entry_walk_stands(self) -> bool:
+        """Whether the entry's walk found nothing to put back on the journal as it is now."""
+        return self._entry_walk == self._journal_sizes()
+
+    def _journal_sizes(self) -> tuple[object, ...]:
+        """What a record-edit walk reads of the decisions, cheaply enough to compare in a pass.
+
+        The journal and the shed sets only grow between restores, so their sizes tell them
+        apart; the kept and dropped records are told apart by their keys.
+        """
+        return (
+            len(self._record_order),
+            len(self._reshaped),
+            len(self._shed_ids),
+            len(self._shed_groups),
+            len(self._written_records),
+            frozenset(self._kept_records),
+            frozenset(self._dropped_records.items()),
+        )
 
     def _apply_refetchable(
         self,
@@ -5812,6 +5843,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         replayed_user_fold: bool = False,
         known_fit: bool = False,
         decided: bool = False,
+        walked: bool = False,
     ) -> bool:
         """Put back the chain's earlier decisions, then run its steps if the prompt is over.
 
@@ -5851,7 +5883,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if not decided:
                 with self._stage(PassStage.REPLAY):
                     changed = await off_loop(
-                        self._keep_decisions, messages, replayed_user_fold=replayed_user_fold
+                        self._keep_decisions,
+                        messages,
+                        replayed_user_fold=replayed_user_fold,
+                        walked=walked,
                     )
             over = await off_loop(self._over, messages)
         with _yielding_when(over_budget=over, policy=self.overflow_policy):
@@ -6389,7 +6424,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if self._chain_expired():
             raise _ChainTimeSpent
 
-    def _keep_decisions(self, messages: list[Message], *, replayed_user_fold: bool = False) -> bool:
+    def _keep_decisions(
+        self, messages: list[Message], *, replayed_user_fold: bool = False, walked: bool = False
+    ) -> bool:
         """Put back on ``messages`` every decision the chain made on an earlier pass.
 
         **Why.** The framework runs this strategy over the copies a model call sends and then
@@ -6425,13 +6462,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
 
         Args:
             messages: The conversation, mutated in place.
+            replayed_user_fold: A user fold was already put back on this list.
+            walked: The pass's entry walked every record edit, found nothing to put back, and
+                nothing has edited the list or the journal since, so the walk is not repeated.
 
         Returns:
             True if anything was put back.
         """
         annotate_message_groups(messages)
         annotate_token_counts(messages, tokenizer=self.tokenizer)
-        changed = self._replay_record_edits(messages) or replayed_user_fold
+        changed = (not walked and self._replay_record_edits(messages)) or replayed_user_fold
         changed = self._keep_shedding(messages) or changed
         changed = self._keep_records(messages) or changed
         if changed:
