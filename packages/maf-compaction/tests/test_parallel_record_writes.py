@@ -20,6 +20,9 @@ PARALLEL = 3
 WAIT_SECONDS = 5
 TOKENS_PER_MINUTE = 10_000_000
 ONE_GROUP_INPUT_TOKENS = 500
+FOUR_GROUP_INPUT_TOKENS = 900
+GROUPS_PER_REQUEST = 4
+WAVE_DEADLINE_SECONDS = 0.3
 
 
 class _Wave(_Summarizer):
@@ -126,3 +129,32 @@ async def test_a_refused_answer_does_not_cost_the_wave_its_other_answers():
     assert len(model.requests) == PARALLEL, "a refusal ends the requests after its wave"
     assert len([m for m in following if _is_written_record(m)]) == PARALLEL - 1
     assert "write_discarded" not in events
+
+
+class _Silent(_Summarizer):
+    """Never answers, and counts the requests it was sent."""
+
+    def __init__(self) -> None:
+        super().__init__(rewrite=_record_of)
+        self.sent = 0
+
+    async def get_response(self, messages, *, stream=False, **kwargs):
+        self.sent += 1
+        await asyncio.Event().wait()
+
+
+async def test_a_wave_that_times_out_halves_the_batch_by_one_request_not_by_the_wave():
+    messages = _write_history()
+    model = _Silent()
+    strategy = _stopped(
+        model, budget=_size(messages) + 60, worker_record_write_seconds=WAVE_DEADLINE_SECONDS
+    )
+    strategy.user_turns.max_summary_input_tokens = FOUR_GROUP_INPUT_TOKENS
+    strategy.user_turns.summary_limiter = SummaryRequestLimiter(
+        TOKENS_PER_MINUTE, max_parallel_summary_requests=PARALLEL
+    )
+    worker = strategy._record_worker(_size(messages) + 60, lambda *_: None, lambda: True)
+    worker._write_deadlines.max_groups = GROUPS_PER_REQUEST
+    assert not await worker._write_records(messages, None, ready=lambda prepared: None)
+    assert model.sent == PARALLEL, "the premise: the whole wave was out when the deadline came"
+    assert worker._write_deadlines.max_groups == GROUPS_PER_REQUEST // 2

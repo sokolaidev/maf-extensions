@@ -6558,11 +6558,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 await asyncio.gather(*tasks, return_exceptions=True)
             if not tasks:
                 self._write_deadlines.expired(
-                    sum(len(batch) for batch, _ in wave), progress=changed, worker=ready is not None
+                    max((len(batch) for batch, _ in wave), default=0),
+                    progress=changed,
+                    worker=ready is not None,
                 )
                 break
             # Every answer is bound to its sources before one is accepted and moves the others.
             stop = False
+            # The largest request that ran out of time: the next batch is half of one request.
             expired = 0
             answered: list[
                 tuple[list[dict[str, Any]], int, _RecordAnswer, PreparedWrite | None]
@@ -6570,7 +6573,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             for (batch, transcript_tokens), task in zip(wave, tasks, strict=True):
                 error = None if task.cancelled() else task.exception()
                 if task.cancelled() or isinstance(error, (TimeoutError, _RetainedRequestExpired)):
-                    expired += len(batch)
+                    expired = max(expired, len(batch))
                     stop = True
                 elif isinstance(error, (_ChainTimeSpent, SummaryRateLimited)):
                     # The chain's next step reads the deadline itself; what was written stands.
