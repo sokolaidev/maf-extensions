@@ -851,50 +851,324 @@ def test_automatic_and_final_cleanup_share_one_detach_and_delete(probe, uncertai
     assert events == ["detach", "delete"]
 
 
+@pytest.fixture
+def cutover(probe):
+    target = NS(
+        sandbox_id="physical",
+        sandbox="sandbox",
+        attachment_epoch="detached",
+        provider_id="",
+        provider_resource_version=0,
+        provider_env_revision=7,
+        config_revision=11,
+        policy_hash="policy",
+    )
+    receipt = NS(
+        receipt_id="owned",
+        mutation_id="mutation",
+        kind=2,
+        provider="provider",
+        workspace="workspace",
+        desired=target,
+        SerializeToString=lambda: b"receipt",
+    )
+    before = NS(
+        metadata=NS(id="physical", resource_version=7),
+        spec=NS(providers=["provider"], provider_attachment_epoch="attached"),
+    )
+    after = NS(
+        metadata=NS(id="physical", resource_version=8),
+        spec=NS(providers=[], provider_attachment_epoch="detached"),
+    )
+    response = NS(detached=True, receipt=receipt, sandbox=after)
+    observed = NS(
+        sequence=4,
+        process_instance_id="process",
+        session_id="session",
+        reason=0,
+        attachment_epoch="detached",
+        provider_env_revision=7,
+        config_revision=11,
+        policy_hash="policy",
+        credentials_installed=True,
+        policy_active=True,
+        launch_environment_installed=True,
+    )
+    operation = NS(
+        operation_id="owned",
+        sandbox_id="physical",
+        component=2,
+        state=2,
+        outcome=1,
+        target_revision=NS(provider_target=deepcopy(target)),
+        sanitized_error="",
+        HasField=lambda name: name == "completed_time",
+    )
+    status = NS(
+        state=5,
+        reason=0,
+        network_instance_id="network",
+        observed=observed,
+        operation=operation,
+        receipt=deepcopy(receipt),
+        SerializeToString=lambda: b"status",
+    )
+    pb = NS(
+        CONFIG_COMPONENT_PROVIDER_ENVIRONMENT=2,
+        GetProviderRequest=NS,
+        CONFIG_UPDATE_OPERATION_STATE_APPLIED=2,
+        CONFIG_APPLY_OUTCOME_APPLIED=1,
+        PROVIDER_READINESS_STATE_REVOKED=5,
+    )
+    mint = dict(generation=3, expires_at=probe.time.time() + 300)
+    records = []
+    provider = NS(
+        metadata=NS(id="id", resource_version=3), type="profile", profile_workspace="workspace"
+    )
+    profile = NS(
+        provider="provider",
+        provider_id="id",
+        profile_id="profile",
+        checked_profile=lambda client: (None, "restricted"),
+        token_issuer=NS(snapshot=lambda: mint),
+    )
+    transitions = NS(
+        identity="physical",
+        client=NS(pb=pb, scope=NS(workspace="workspace"), rpc=lambda *args: NS(provider=provider)),
+        profile=profile,
+        current=lambda: before,
+        provider_request=lambda *args: args,
+        submit_timed=lambda *args: (response, 100),
+        poll_provider=lambda *args: (status, 190),
+        record=lambda kind, row: records.append(row),
+    )
+    return NS(
+        before=before,
+        provider=provider,
+        response=response,
+        status=status,
+        transitions=transitions,
+        mint=mint,
+        records=records,
+        guard=probe.CredentialCutover(transitions, mint),
+    )
+
+
+@pytest.mark.parametrize("fault", ["identity", "profile", "scope", "version"])
+def test_cutover_refuses_an_unowned_provider_before_submission(cutover, fault):
+    if fault == "identity":
+        cutover.provider.metadata.id = "replacement"
+    elif fault == "profile":
+        cutover.provider.type = "other"
+    elif fault == "scope":
+        cutover.provider.profile_workspace = "foreign"
+    else:
+        cutover.provider.metadata.resource_version = 0
+    cutover.transitions.submit_timed = lambda *args: pytest.fail("unexpected detach")
+    with pytest.raises(RuntimeError, match="provider identity mismatch"):
+        cutover.guard.submit()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "multiple",
+        "missing_epoch",
+        "no_change",
+        "retained",
+        "wrong_sandbox",
+        "replay",
+        "wrong_epoch",
+        "ambiguous",
+        "provider_version",
+        "environment",
+        "config",
+        "policy",
+    ],
+)
+def test_cutover_requires_one_conditional_detach_and_a_new_absent_target(cutover, fault):
+    response = cutover.response
+    target = response.receipt.desired
+    if fault == "multiple":
+        cutover.before.spec.providers.append("another")
+    elif fault == "missing_epoch":
+        cutover.before.spec.provider_attachment_epoch = ""
+    elif fault == "no_change":
+        response.detached = False
+    elif fault == "retained":
+        response.sandbox.spec.providers.append("provider")
+    elif fault == "wrong_sandbox":
+        response.sandbox.metadata.id = "other"
+    elif fault == "replay":
+        target.attachment_epoch = response.sandbox.spec.provider_attachment_epoch = "attached"
+    elif fault == "wrong_epoch":
+        target.attachment_epoch = "foreign"
+    elif fault == "ambiguous":
+        response.receipt.mutation_id = ""
+    elif fault == "provider_version":
+        target.provider_resource_version = 1
+    elif fault == "environment":
+        target.provider_env_revision = 0
+    elif fault == "config":
+        target.config_revision = 0
+    else:
+        target.policy_hash = ""
+    with pytest.raises(RuntimeError, match="detach"):
+        cutover.guard.submit()
+    assert not cutover.records
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("state", 7),
+        ("reason", 1),
+        ("network_instance_id", ""),
+        ("receipt.receipt_id", "other"),
+        ("observed.reason", 1),
+        ("observed.sequence", 0),
+        ("observed.policy_active", False),
+        ("operation.operation_id", "stale"),
+        ("operation.sandbox_id", "other"),
+        ("operation.target_revision.provider_target.attachment_epoch", "old"),
+        ("operation.component", 1),
+        ("operation.state", 5),
+        ("operation.outcome", 3),
+        ("operation.sanitized_error", "private-error"),
+        ("operation.HasField", lambda _: False),
+    ],
+)
+def test_cutover_rejects_conflicting_installed_evidence(cutover, field, value):
+    cutover.guard.submit()
+    parts = field.split(".")
+    node = cutover.status
+    for name in parts[:-1]:
+        node = getattr(node, name)
+    setattr(node, parts[-1], value)
+    with pytest.raises(RuntimeError, match="conflicting installed") as caught:
+        cutover.guard.install()
+    assert "private-error" not in str(caught.value)
+    assert not cutover.records
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "cached",
+        "regressed",
+        "session",
+        "network",
+        "process",
+        "reattached",
+        "epoch",
+        "superseded",
+        "profile",
+        "mint",
+        "expiry",
+    ],
+)
+def test_cutover_needs_advancing_post_control_reports_on_one_authority(
+    probe, monkeypatch, cutover, fault
+):
+    guard, t = cutover.guard, cutover.transitions
+    guard.submit()
+    guard.install()
+    t.current = lambda: cutover.response.sandbox
+    now = [0]
+    monkeypatch.setattr(
+        probe,
+        "time",
+        NS(
+            time=lambda: now[0],
+            monotonic=lambda: now[0],
+            sleep=lambda _: now.__setitem__(0, now[0] + 1),
+        ),
+    )
+    seen = []
+
+    def read(receipt):
+        assert receipt is cutover.response.receipt
+        seen.append(receipt)
+        status = deepcopy(cutover.status)
+        status.observed.sequence = 6
+        if len(seen) == 1 or fault == "cached":
+            return status
+        status.observed.sequence = 5 if fault == "regressed" else 7
+        if fault == "session":
+            status.observed.session_id = "other"
+        elif fault == "network":
+            status.network_instance_id = "other"
+        elif fault == "process":
+            status.observed.process_instance_id = "other"
+        elif fault == "superseded":
+            status.state = 7
+        elif fault == "expiry":
+            cutover.mint["expires_at"] = 1
+        return status
+
+    t.provider_status = read
+    if fault == "reattached":
+        cutover.response.sandbox.spec.providers = ["provider"]
+    elif fault == "epoch":
+        cutover.response.sandbox.spec.provider_attachment_epoch = "other"
+    elif fault == "profile":
+        t.profile.checked_profile = lambda _: (None, "changed")
+    elif fault == "mint":
+        t.profile.token_issuer.snapshot = lambda: dict(generation=4)
+    if fault:
+        with pytest.raises(RuntimeError):
+            guard.confirm()
+        assert not cutover.records
+        return
+    guard.confirm()
+    assert len(seen) == 2
+    evidence = cutover.records[0]["credential_cutover"]
+    assert evidence["installed_sequence"] == 4
+    assert evidence["after_controls_sequence"] == 6
+    assert evidence["confirmed_sequence"] == 7
+    assert evidence["generation"] == 3
+
+
 @pytest.mark.parametrize("fault", [None, "ack", "install"])
-def test_window_owns_cleanup_even_when_detach_is_uncertain(probe, fault):
+def test_window_owns_cleanup_even_when_detach_is_uncertain(probe, cutover, fault):
     events = []
-    receipt = NS(receipt_id="owned")
+    receipt = cutover.response.receipt
 
     def submit(version, attached):
         assert (version, attached) == (7, False)
         events.append("detach")
         if fault == "ack":
             raise RuntimeError("ack")
-        return NS(receipt=receipt), 100
+        return cutover.response, 100
 
     def poll(value, attached):
         assert value is receipt and not attached
         if fault == "install":
             raise RuntimeError("install")
-        return "revoked", 190
+        return cutover.status, 190
 
     async def delete():
         events.append("delete")
 
     async def scenario():
         sandbox = NS(dispose=delete)
-        cleanup = probe.ProviderCleanup(
-            sandbox,
-            NS(
-                current=lambda: NS(metadata=NS(resource_version=7)),
-                provider_request=lambda *args: args,
-                submit_timed=submit,
-                poll_provider=poll,
-                record_provider=lambda *args: events.append(args),
-            ),
-        )
+        transitions = cutover.transitions
+        transitions.submit_timed = submit
+        transitions.poll_provider = poll
+        transitions.record_provider = lambda *args: events.append(args)
+        cleanup = probe.ProviderCleanup(sandbox, transitions)
         window = {}
         if fault == "ack":
             with pytest.raises(RuntimeError, match=fault):
-                await cleanup.begin_window(window)
+                await cleanup.begin_window(window, cutover.mint)
             assert window == {}
         else:
-            await cleanup.begin_window(window)
+            await cleanup.begin_window(window, cutover.mint)
             assert window["acknowledged_ns"] == 100
             assert window["receipt_id"] == "owned"
         with pytest.raises(RuntimeError, match="already started"):
-            await cleanup.begin_window(window)
+            await cleanup.begin_window(window, cutover.mint)
         if fault:
             with pytest.raises(RuntimeError, match=fault):
                 await sandbox.dispose()
@@ -903,7 +1177,9 @@ def test_window_owns_cleanup_even_when_detach_is_uncertain(probe, fault):
             await sandbox.dispose()
             assert window["ack_to_revoked_ns"] == 90
             assert window["revoked_observed_ns"] == 190
-        assert events == (["detach", "delete"] if fault else ["detach", ("revoked", 190), "delete"])
+        assert events == (
+            ["detach", "delete"] if fault else ["detach", (cutover.status, 190), "delete"]
+        )
 
     asyncio.run(scenario())
 
@@ -919,7 +1195,8 @@ def test_detach_window_preserves_request_intervals_and_requires_fresh_refusal(pr
     async def scenario():
         installation = asyncio.get_running_loop().create_future()
 
-        async def begin(row):
+        async def begin(row, token):
+            assert token is mint
             row.update(acknowledged_ns=100, revoked_observed_ns=190)
             if fault == "immediate":
                 installation.set_result(None)
@@ -1114,7 +1391,7 @@ def test_persistent_control_session_requires_finite_budget(probe, seconds):
     ],
 )
 def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
-    probe, monkeypatch, tmp_path, fault, capsys
+    probe, monkeypatch, tmp_path, fault, capsys, cutover
 ):
     from collections import defaultdict
     from urllib.parse import urlsplit
@@ -1130,7 +1407,7 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
         else:
             assert state.attached and state.attaches == 1
             receipt = await detach()
-            assert not state.attached and receipt.receipt_id == "detached"
+            assert not state.attached and receipt is cutover.response.receipt
             row = {
                 "transition": "provider_detach",
                 "revoked_observed_ns": probe.time.monotonic_ns(),
@@ -1336,24 +1613,38 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
             return probe.time.monotonic_ns()
 
     class Transition:
-        def __init__(self, *args):
-            self.identity = "sandbox"
+        def __init__(self, fixture, profile, ip, record):
+            self.identity = cutover.transitions.identity
+            self.client = cutover.transitions.client
+            self.profile = cutover.transitions.profile
+            self.profile.token_issuer.snapshot = lambda: state.issuer.latest
+            self.record = record
+            self.sequence = 4
 
         def current(self):
-            return NS(metadata=NS(resource_version=7))
+            return cutover.before if state.attached else cutover.response.sandbox
 
         def provider_request(self, version, attached):
             return version, attached
 
         def submit_timed(self, version, attached):
-            return NS(receipt=self.provider(attached)), probe.time.monotonic_ns()
+            assert version == 7 and not attached
+            self.provider(False)
+            return cutover.response, probe.time.monotonic_ns()
 
         def poll_provider(self, receipt, attached):
-            assert receipt.receipt_id == "detached" and not attached
-            return "revoked", probe.time.monotonic_ns()
+            assert receipt is cutover.response.receipt and not attached
+            return cutover.status, probe.time.monotonic_ns()
+
+        def provider_status(self, receipt):
+            assert not state.attached and receipt is cutover.response.receipt
+            status = deepcopy(cutover.status)
+            self.sequence += 1
+            status.observed.sequence = self.sequence
+            return status
 
         def record_provider(self, status, observed):
-            assert status == "revoked"
+            assert status == cutover.status
 
         def provider(self, attached):
             state.attached = attached
@@ -1577,6 +1868,7 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
                 else "original_bearer_delivered"
             )
             assert state.epoch == 2
+            assert fixture.report[section]["barriers"][-1]["credential_cutover"]["generation"] == 2
         evidence = fixture.report[section]
         assert evidence["characterization_completed"] == (fault not in failures)
         assert not evidence["qualification_passed"]
@@ -1592,7 +1884,13 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
         assert window["path"] == probe.PROFILE_EDIT_PATHS[0]
         assert window["ack_to_revoked_ns"] >= 0
         assert state.requests == (27 if fault == "generation" else 28) + len(window["attempts"])
-        result = fixture.report["credentials"]["barriers"][-1]
+        barriers = fixture.report["credentials"]["barriers"]
+        assert [
+            row["credential_cutover"]["generation"]
+            for row in barriers
+            if "credential_cutover" in row
+        ] == [5, 5]
+        result = next(row for row in barriers if "winning_path" in row)
         assert result["winning_path"] == probe.PROFILE_EDIT_PATHS[0]
         detach, description = fixture.report["credentials"]["transport"]
         assert detach["transition"] == "provider_detach"

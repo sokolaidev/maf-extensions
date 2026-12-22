@@ -259,6 +259,24 @@ class Transitions:
             },
         )
 
+    def provider_status(self, receipt):
+        client = self.client
+        status = client.rpc(
+            "GetSandboxProviderStatus",
+            client.pb.GetSandboxProviderStatusRequest(
+                sandbox=self.name,
+                provider=self.profile.provider,
+                workspace_scope=client.scope,
+                receipt_id=receipt.receipt_id,
+            ),
+        ).status
+        if (
+            status.receipt != receipt
+            or status.state == client.pb.PROVIDER_READINESS_STATE_SUPERSEDED
+        ):
+            raise RuntimeError("provider receipt replaced or superseded")
+        return status
+
     def poll_provider(self, receipt, attached):
         """Poll without touching the report so guest traffic can be recorded concurrently."""
         client, profile = self.client, self.profile
@@ -285,15 +303,7 @@ class Transitions:
         deadline = time.monotonic() + 30
         while True:
             self.current()
-            status = client.rpc(
-                "GetSandboxProviderStatus",
-                client.pb.GetSandboxProviderStatusRequest(
-                    sandbox=self.name,
-                    provider=profile.provider,
-                    workspace_scope=client.scope,
-                    receipt_id=receipt.receipt_id,
-                ),
-            ).status
+            status = self.provider_status(receipt)
             observed = time.monotonic_ns()
             if receipt_installed(status, receipt, expected):
                 return status, observed

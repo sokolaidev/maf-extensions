@@ -580,6 +580,31 @@ def test_complete_matrix_preserves_reference_binding_and_cleanup(
         assert observer["containers"] == [expected]
         return [{"signal": "relay_closed_for_policy_generation_change"}]
 
+    class Cutover:
+        def __init__(self, authority, mint):
+            self.authority = authority
+            assert mint == mints[-1]
+
+        def submit(self):
+            return NS(receipt=self.authority.provider(False)), 100
+
+        def install(self):
+            return NS(), 200
+
+        def confirm(self):
+            cases = fixture.report["credential_recovery"]["cases"]
+            assert [row["case"] for row in cases[-3:]] == [
+                "detached_saved_reference",
+                "detached_replacement_reference",
+                "detached_base_route",
+            ]
+            assert all(row["passed"] for row in cases[-3:])
+            events.append("cutover")
+
+    monkeypatch.setattr(Authority, "record_provider", lambda *_: None, raising=False)
+    monkeypatch.setattr(
+        importlib.import_module("openshell_credential_lifecycle"), "CredentialCutover", Cutover
+    )
     monkeypatch.setattr(probe, "generation_interruption", interruption)
     monkeypatch.setattr(probe, "TokenIssuer", Issuer)
     monkeypatch.setattr(probe, "HTTPSRefreshProfile", Profile)
@@ -624,6 +649,7 @@ def test_complete_matrix_preserves_reference_binding_and_cleanup(
     if fault not in ("cleanup",):
         assert report["characterization_completed"] is (not expected_failure)
     if not expected_failure:
+        assert events.count("cutover") == 1
         expected_outcome = {
             None: "delivered",
             "no_readiness": "readiness_unconfirmed",

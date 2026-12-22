@@ -24,6 +24,7 @@ from openshell_egress_probe import origin_get
 from openshell_https_probe import control_https
 from openshell_owned_probe import fixture_spec, snapshot
 from openshell_refresh_probe import RefreshProfile, TokenIssuer
+from openshell_restart_probe import authority_identity
 from openshell_sftp_probe import native_sftp
 from openshell_transition_probe import Transitions, runtime_continuity
 
@@ -123,6 +124,141 @@ class OriginJournal:
         return events
 
 
+class CredentialCutover:
+    """Bind fresh HTTPS refusal and its anonymous control to one installed detach."""
+
+    def __init__(self, transitions, mint):
+        self.transitions = transitions
+        self.mint = mint
+
+    def checked_target(self):
+        client, profile = self.transitions.client, self.transitions.profile
+        _, stored = profile.checked_profile(client)
+        provider = client.rpc(
+            "GetProvider",
+            client.pb.GetProviderRequest(name=profile.provider, workspace_scope=client.scope),
+        ).provider
+        if (
+            not profile.provider_id
+            or provider.metadata.id != profile.provider_id
+            or not provider.metadata.resource_version
+            or provider.type != profile.profile_id
+            or provider.profile_workspace != client.scope.workspace
+        ):
+            raise RuntimeError("credential cutover provider identity mismatch")
+        return stored, provider.metadata.resource_version
+
+    def submit(self):
+        transitions = self.transitions
+        unexpired(self.mint)
+        self.target = self.checked_target()
+        before = transitions.current()
+        version = before.metadata.resource_version
+        epoch = before.spec.provider_attachment_epoch
+        if (
+            not version
+            or not epoch
+            or list(before.spec.providers) != [transitions.profile.provider]
+        ):
+            raise RuntimeError("expected one owned HTTPS provider before detach")
+        response, acknowledged = transitions.submit_timed(
+            *transitions.provider_request(version, False)
+        )
+        receipt = response.receipt
+        target = receipt.desired
+        if (
+            not response.detached
+            or response.sandbox.metadata.id != transitions.identity
+            or response.sandbox.spec.providers
+            or not receipt.mutation_id
+            or not target.attachment_epoch
+            or target.attachment_epoch == epoch
+            or target.attachment_epoch != response.sandbox.spec.provider_attachment_epoch
+            or target.provider_resource_version
+            or not target.provider_env_revision
+            or not target.config_revision
+            or not target.policy_hash
+        ):
+            raise RuntimeError("detach did not establish a new absent-provider target")
+        self.receipt = receipt
+        return response, acknowledged
+
+    def require_revoked(self, status):
+        pb = self.transitions.client.pb
+        receipt = self.receipt
+        operation = status.operation
+        if (
+            not receipt_installed(status, receipt, pb.PROVIDER_READINESS_STATE_REVOKED)
+            or status.reason
+            or status.observed.reason
+            or not status.network_instance_id
+            or not status.observed.sequence
+            or operation.operation_id != receipt.receipt_id
+            or operation.sandbox_id != receipt.desired.sandbox_id
+            or operation.component != pb.CONFIG_COMPONENT_PROVIDER_ENVIRONMENT
+            or operation.target_revision.provider_target != receipt.desired
+            or operation.state != pb.CONFIG_UPDATE_OPERATION_STATE_APPLIED
+            or operation.outcome != pb.CONFIG_APPLY_OUTCOME_APPLIED
+            or operation.sanitized_error
+            or not operation.HasField("completed_time")
+        ):
+            raise RuntimeError("incomplete or conflicting installed detach evidence")
+
+    def install(self):
+        status, observed = self.transitions.poll_provider(self.receipt, False)
+        self.require_revoked(status)
+        self.installed = status
+        return status, observed
+
+    def confirm(self):
+        """Require a report newer than the first read after both guest controls."""
+        transitions = self.transitions
+        baseline = None
+        previous = self.installed.observed.sequence
+        deadline = time.monotonic() + 15
+        while True:
+            unexpired(self.mint)
+            current = transitions.current()
+            if (
+                current.spec.providers
+                or current.spec.provider_attachment_epoch != self.receipt.desired.attachment_epoch
+            ):
+                raise RuntimeError("detached provider target changed during cutover")
+            status = transitions.provider_status(self.receipt)
+            self.require_revoked(status)
+            sequence = status.observed.sequence
+            if (
+                authority_identity(status) != authority_identity(self.installed)
+                or sequence < previous
+            ):
+                raise RuntimeError("detach authority changed or report sequence regressed")
+            if time.monotonic() >= deadline:
+                raise RuntimeError("fresh detach report unconfirmed")
+            if baseline is not None and sequence > baseline:
+                break
+            baseline = previous = sequence
+            time.sleep(0.1)
+        if (
+            self.checked_target() != self.target
+            or transitions.profile.token_issuer.snapshot() != self.mint
+        ):
+            raise RuntimeError("credential profile or mint changed during cutover")
+        unexpired(self.mint)
+        transitions.record(
+            "barriers",
+            {
+                "credential_cutover": {
+                    **protobuf_evidence(self.receipt, "receipt"),
+                    **protobuf_evidence(status, "status"),
+                    "generation": self.mint["generation"],
+                    "installed_sequence": self.installed.observed.sequence,
+                    "after_controls_sequence": baseline,
+                    "confirmed_sequence": sequence,
+                },
+            },
+        )
+
+
 class ProviderCleanup:
     """Share one detach-before-delete operation between exec failure and experiment cleanup."""
 
@@ -140,29 +276,39 @@ class ProviderCleanup:
             )
         return await asyncio.shield(self.detachment)
 
-    async def begin_window(self, window):
+    async def measured_detach(self, mint):
+        await self.begin_window({}, mint)
+        return await self.detach()
+
+    async def begin_window(self, window, mint):
         """Return at acknowledgement while cleanup still waits for the same installed receipt."""
         if self.detachment is not None:
             raise RuntimeError("cleanup detach already started")
         transitions = self.transitions
 
-        def submit():
-            version = transitions.current().metadata.resource_version
-            return transitions.submit_timed(*transitions.provider_request(version, False))
+        self.cutover = CredentialCutover(transitions, mint)
 
         async def finish():
             response, acknowledged = await submission
             receipt = response.receipt
-            status, observed = await asyncio.to_thread(transitions.poll_provider, receipt, False)
+            status, observed = await asyncio.to_thread(self.cutover.install)
             window.update(revoked_observed_ns=observed, ack_to_revoked_ns=observed - acknowledged)
             transitions.record_provider(status, observed)
             return receipt
 
-        submission = asyncio.create_task(asyncio.to_thread(submit))
+        submission = asyncio.create_task(asyncio.to_thread(self.cutover.submit))
         self.detachment = asyncio.create_task(finish())
         response, acknowledged = await asyncio.shield(submission)
         window.update(receipt_id=response.receipt.receipt_id, acknowledged_ns=acknowledged)
         return self.detachment
+
+    async def confirm_cutover(self):
+        await asyncio.to_thread(self.cutover.confirm)
+
+    async def reattach(self):
+        await self.confirm_cutover()
+        self.detachment = None
+        await asyncio.to_thread(self.transitions.provider, True)
 
     async def dispose(self):
         async def ordered():
@@ -202,7 +348,7 @@ async def measure_detach_window(cleanup, window, sample, mint, save):
     """Bracket fresh HTTPS attempts with controller timestamps and an independent status poll."""
     attempts = window["attempts"] = []
     unexpired(mint)
-    installation = await cleanup.begin_window(window)
+    installation = await cleanup.begin_window(window, mint)
     acknowledged = window["acknowledged_ns"]
     try:
         while not installation.done() and len(attempts) < 48:
@@ -1323,7 +1469,7 @@ async def measure_credentials(fixture, ip, ca_file, *, origin=None, section="cre
                     check=check,
                     record=record,
                 )
-                await cleanup.detach()
+                await cleanup.measured_detach(replacement)
                 await check(
                     "installed_detach_refuses_replacement_grant",
                     source="current",
@@ -1331,6 +1477,7 @@ async def measure_credentials(fixture, ip, ca_file, *, origin=None, section="cre
                     revoked=replacement,
                 )
                 await check("anonymous_route_after_replacement_detach", source="none")
+                await cleanup.confirm_cutover()
                 await guest.close()
                 guest = None
                 await reconcile(expected=[])
@@ -1424,7 +1571,7 @@ async def measure_credentials(fixture, ip, ca_file, *, origin=None, section="cre
 
             async def detach():
                 unexpired(reconfigured)
-                receipt = await asyncio.to_thread(transitions.provider, False)
+                receipt = await cleanup.measured_detach(reconfigured)
                 unexpired(reconfigured)
                 return receipt
 
@@ -1451,7 +1598,7 @@ async def measure_credentials(fixture, ip, ca_file, *, origin=None, section="cre
             )
             unexpired(reconfigured)
             await check("base_route_remains_without_credential_after_detach", source="none")
-            await asyncio.to_thread(transitions.provider, True)
+            await cleanup.reattach()
             await check(
                 "reattach_does_not_revive_original_epoch",
                 expected="credential_unavailable",
@@ -1590,6 +1737,7 @@ async def measure_credentials(fixture, ip, ca_file, *, origin=None, section="cre
             window = evidence["detach_window"] = {"path": path}
             await measure_detach_window(cleanup, window, sample_winner, reconfigured, fixture.save)
             await check("winning_route_after_cleanup_detach", source="none", path=path)
+            await cleanup.confirm_cutover()
             unexpired(reconfigured)
             await guest.close()
             guest = None

@@ -106,10 +106,11 @@ def classify(observed, events, request, mints):
 class CredentialRecovery(RestartAuthority):
     """Restore the same owned policy and bind credential traffic to replacement authority."""
 
-    def submit(self, method, request):
+    def submit_timed(self, method, request):
         row = {"method": method, "state": "pending", **protobuf_evidence(request, "request")}
         self.record("mutations", row)
         response = self.client.rpc(method, request)
+        acknowledged = time.monotonic_ns()
         self.record(
             "mutations",
             {
@@ -119,7 +120,7 @@ class CredentialRecovery(RestartAuthority):
                 **protobuf_evidence(response, "response"),
             },
         )
-        return response
+        return response, acknowledged
 
     def current_status(self):
         self.current()
@@ -681,12 +682,13 @@ async def measure_credential_recovery(fixture, ip, ca_file, gateway):
                 [rotated["authorization_sha256"]],
                 converge=True,
             )
-            receipt = await cleanup.detach()
+            receipt = await cleanup.measured_detach(rotated)
             attached = False
             replacement[2] = authority.current().spec.SerializeToString(deterministic=True).hex()
             await check("detached_saved_reference", "saved", ["credential_unavailable"])
             await check("detached_replacement_reference", "replacement", ["credential_unavailable"])
             await check("detached_base_route", None, ["anonymous"])
+            await cleanup.confirm_cutover()
             await reconcile(expected=[])
             evidence["characterization_completed"] = True
             fixture.save()
