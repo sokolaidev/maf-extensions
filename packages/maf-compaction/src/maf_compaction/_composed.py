@@ -9739,25 +9739,47 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         prefix, incomplete = pending.pop(key, ((), False)) if key is not None else ((), False)
         parts = list(prefix)
         rows: list[PromptObservation] = []
-        try:
-            for part in transcripts[len(parts) :]:
-                answer = await self._ask(
-                    prompt=prompt, transcript=part, operation=operation, input_limit=input_limit
-                )
-                if answer is None:
-                    for row in rows:
-                        row.outcome = "not_applied"
-                    include_prompt_observations(tuple(rows))
-                    return None
-                usable = answer.usable_text()
-                assert isinstance(usable, str)
-                parts.append(usable)
-                rows.extend(answer.prompt_rows)
-                incomplete |= answer.incomplete
-        except (_ChainTimeSpent, SummaryRateLimited, PromptJudgmentRefused):
+
+        def discard() -> None:
             for row in rows:
                 row.outcome = "not_applied"
             include_prompt_observations(tuple(rows))
+
+        try:
+            while len(parts) < len(transcripts):
+                # Parts are independent requests, so one wave shares the limiter's capacity.
+                wave = transcripts[len(parts) :][: self._summary_parallelism()]
+                tasks = [
+                    asyncio.create_task(
+                        self._ask(
+                            prompt=prompt,
+                            transcript=part,
+                            operation=operation,
+                            input_limit=input_limit,
+                        )
+                    )
+                    for part in wave
+                ]
+                try:
+                    for task in tasks:
+                        # The first part to fail decides, and the parts before it stay resumable.
+                        answer = await task
+                        if answer is None:
+                            discard()
+                            return None
+                        usable = answer.usable_text()
+                        assert isinstance(usable, str)
+                        parts.append(usable)
+                        rows.extend(answer.prompt_rows)
+                        incomplete |= answer.incomplete
+                finally:
+                    # Nothing waits for a part whose answer the failure has already discarded.
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+        except (_ChainTimeSpent, SummaryRateLimited, PromptJudgmentRefused):
+            discard()
             if key is not None and parts:
                 # A pass may pause one batch per concurrent request.
                 pending[key] = (tuple(parts), incomplete)

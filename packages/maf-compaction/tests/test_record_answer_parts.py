@@ -567,3 +567,127 @@ async def test_one_output_merges_with_a_later_record_and_both_edits_replay():
     restored.restore_session_state(json.loads(json.dumps(strategy.session_state())))
     assert restored._replay_record_edits(original)
     assert _sent(original) == _sent(messages)
+
+
+PARALLEL = 4
+TOKENS_PER_MINUTE = 10_000_000
+WAIT_SECONDS = 5
+THREE_PART_CAP = 200
+FIRST_VALUE = "ITEM-0000-inventory"
+LAST_VALUE = "ITEM-0071-inventory"
+
+
+class Together(CappedModel):
+    """Holds each request until ``expected`` are in flight, and can turn chosen ones away."""
+
+    def __init__(self, expected=1, *, second="stop", limited=None, failing=None, stalled=None):
+        super().__init__(second=second)
+        self.expected = expected
+        self.limited = limited
+        self.failing = failing
+        self.stalled = stalled
+        self.cancelled = 0
+        self.asked = 0
+        self.out = 0
+        self.most = 0
+        self.full = asyncio.Event()
+
+    async def get_response(self, messages, **kwargs):
+        self.asked += 1
+        self.out += 1
+        self.most = max(self.most, self.out)
+        if self.out >= self.expected:
+            self.full.set()
+        try:
+            await asyncio.wait_for(self.full.wait(), WAIT_SECONDS)
+            body = messages[1].text
+            if self.limited is not None and self.limited in body:
+                raise SummaryRateLimited
+            if self.failing is not None and self.failing in body:
+                raise ValueError("provider unavailable")
+            if self.stalled is not None and self.stalled in body:
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    self.cancelled += 1
+                    raise
+            return await super().get_response(messages, **kwargs)
+        finally:
+            self.out -= 1
+
+
+def sharing(model, parallel=PARALLEL, cap=CAP):
+    strategy = _strategy(model, budget=100_000, share=0.001, cap=cap)
+    strategy.record_request_input_tokens = 850
+    strategy.harder_attempts = 1
+    strategy.user_turns.summary_limiter = SummaryRequestLimiter(
+        TOKENS_PER_MINUTE, max_parallel_summary_requests=parallel
+    )
+    return strategy
+
+
+async def test_the_parts_of_one_rewrite_go_out_together_when_the_limiter_lets_them():
+    alone, shared = Together(), Together(2)
+    one_at_a_time, together = history(1), history(1)
+    assert await strategy_for(alone)._rewrite_records(
+        one_at_a_time, _ChainStart.take(one_at_a_time)
+    )
+    assert await sharing(shared)._rewrite_records(together, _ChainStart.take(together))
+    assert alone.most == 1
+    assert shared.most == len(shared.requests) == 2
+    assert sorted(shared.requests) == sorted(alone.requests)
+    assert _sent(together) == _sent(one_at_a_time)
+
+
+async def test_a_wave_never_holds_more_parts_than_the_limiter_lets_out():
+    model = Together(2)
+    messages = history(1)
+    strategy = sharing(model, parallel=2, cap=THREE_PART_CAP)
+    await strategy._rewrite_records(messages, _ChainStart.take(messages))
+    assert len(model.requests) == 3
+    assert model.most == 2
+
+
+async def test_a_part_turned_away_keeps_the_parts_before_it_in_its_wave():
+    model = Together(3, limited=LAST_VALUE)
+    strategy = sharing(model, cap=THREE_PART_CAP)
+    strategy.chain_seconds = None
+    messages = history(1)
+    original = _sent(messages)
+    start = _ChainStart.take(messages)
+    assert not await strategy._rewrite_records(messages, start)
+    assert _sent(messages) == original
+    assert model.most == model.asked == 3
+    state = json.loads(json.dumps(strategy.session_state()))
+    assert state["partial_answers"]["rewrite"]
+
+    model.limited = None
+    await strategy._rewrite_records(messages, start)
+    assert model.asked == 4, "the parts kept from the first wave are not asked again"
+    assert not strategy.session_state()["partial_answers"]
+
+
+async def test_a_failed_part_in_a_wave_leaves_the_original_record():
+    model = Together(2, second="error")
+    strategy = sharing(model)
+    messages = history(1)
+    original = _sent(messages)
+    assert not await strategy._rewrite_records(messages, _ChainStart.take(messages))
+    assert model.most == 2
+    assert _sent(messages) == original
+    state = strategy.session_state()
+    assert not state["kept_records"] and not journal_edit_states(state["record_journal"])
+
+
+@pytest.mark.parametrize("decisive", ["failing", "limited"])
+async def test_a_decisive_part_does_not_wait_for_the_parts_after_it(decisive):
+    model = Together(3, stalled=LAST_VALUE, **{decisive: FIRST_VALUE})
+    strategy = sharing(model, cap=THREE_PART_CAP)
+    strategy.chain_seconds = None
+    messages = history(1)
+    original = _sent(messages)
+    rewrite = strategy._rewrite_records(messages, _ChainStart.take(messages))
+    assert not await asyncio.wait_for(rewrite, WAIT_SECONDS)
+    assert model.most == 3 and model.cancelled == 1
+    assert _sent(messages) == original
+    assert not strategy.session_state()["partial_answers"]
