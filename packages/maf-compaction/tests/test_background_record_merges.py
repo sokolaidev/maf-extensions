@@ -5,6 +5,8 @@ import logging
 from contextlib import suppress
 from contextvars import ContextVar
 from copy import deepcopy
+from types import SimpleNamespace
+from typing import cast
 
 import pytest
 from agent_framework import (
@@ -25,11 +27,13 @@ from agent_framework._compaction import EXCLUDED_KEY, annotate_message_groups
 from agent_framework.observability import OBSERVABILITY_SETTINGS
 from test_record_budget import (
     _VALUE,
+    _base_prompt,
     _body,
     _history,
     _record_pair,
     _sent,
     _sent_values,
+    _size,
     _strategy,
     _Summarizer,
     _values,
@@ -55,6 +59,7 @@ from maf_compaction._composed import _RecordAnswer, _RecordMergeWork, _transcrip
 from maf_compaction._preserve import set_preserved
 from maf_compaction._record_replay import journal_edit_states
 from maf_compaction._session import _RecordMergeRunMiddleware
+from maf_compaction._summary_input import summary_input_tokens
 from maf_compaction._toolsummary import (
     _distinctive_tokens,
     consolidatable_record_groups,
@@ -1441,6 +1446,260 @@ async def test_background_batch_search_yields_to_the_next_pass(batch_fits, share
             await work.close()
     assert set(requests) <= {"background"}
     assert len(model.requests) == len(requests)
+
+
+async def merging_two(oldest=0):
+    """A worker waiting on its merge of records ``oldest`` and the next, of four written ones."""
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class Waiting(_Summarizer):
+        async def get_response(self, messages, **kwargs):
+            if not entered.is_set() and _values(oldest)[0] in messages[-1].text:
+                entered.set()
+                await release.wait()
+            return await super().get_response(messages, **kwargs)
+
+    model = Waiting()
+    model.rewrite = model.merge
+    if oldest:
+        # Refused, so the worker goes on to the next batch.
+        model.merge = lambda body: model.rewrite(body) if _values(oldest)[0] in body else "Lossy."
+    messages = _history(4)
+    # The records as written ones: an over-budget pass reshapes model-made ones before it rewrites.
+    await _strategy(_Summarizer(), budget=_size(messages) - 50, share=None)(messages)
+    # One merge of two brings the records under this share, so the worker asks for nothing else.
+    strategy = _strategy(model, budget=100_000, share=0.008, cap=None)
+    strategy.harder_attempts = 1
+    strategy.record_merge_max_records = 2
+    work = _RecordMergeWork()
+    work.bind(strategy, None)
+    await strategy(messages)
+    await work.start(tool_reply())
+    await asyncio.wait_for(entered.wait(), 2)
+    return strategy, work, messages, model, release
+
+
+@pytest.mark.parametrize("answer_ready", [False, True])
+async def test_an_over_budget_rewrite_leaves_out_the_records_a_worker_is_merging(answer_ready):
+    """A rewrite of a record the worker merges makes its paid-for answer unusable (#3618)."""
+    events = []
+    with observe_record_merges(lambda phase, event, details: events.append((event, details))):
+        strategy, work, messages, model, release = await merging_two()
+        worker = running(work)
+        token = strategy._request_budget.set(_size(messages) - 50)
+        try:
+            if answer_ready:
+                # Published once the pass has taken in what was ready, before it rewrites.
+                fold = strategy._merge_user_summaries
+
+                async def published(messages):
+                    release.set()
+                    while not work._ready:
+                        await asyncio.sleep(0)
+                    return await fold(messages)
+
+                strategy._merge_user_summaries = published
+            await asyncio.wait_for(strategy(messages), 5)
+        finally:
+            strategy._request_budget.reset(token)
+        (rewritten,) = [b for p, b in model.requests if _base_prompt(p) != strategy.merge_prompt]
+        assert set(_VALUE.findall(rewritten)) == {*_values(2), *_values(3)}
+        release.set()
+        await worker
+        assert await work.apply_ready(messages)
+        await work.close()
+    assert not [d for _, d in events if d.get("reason") == "sources_edited"]
+    assert strategy.records_merged == 1
+    assert _sent_values(messages) == {v for i in range(4) for v in _values(i)}
+
+
+async def test_a_pass_only_a_held_record_can_bring_into_budget_rewrites_it():
+    """The worker's answer is given up before the pass drops a record or refuses the call."""
+    strategy, work, messages, model, _ = await merging_two()
+    # Rewriting the two free records alone does not reach this budget.
+    token = strategy._request_budget.set(_size(messages) // 2)
+    try:
+        await asyncio.wait_for(strategy(messages), 5)
+    finally:
+        strategy._request_budget.reset(token)
+        await work.close()
+    rewritten = [b for p, b in model.requests if _base_prompt(p) != strategy.merge_prompt]
+    assert set(_VALUE.findall(rewritten[0])) == {*_values(2), *_values(3)}
+    assert {*_values(0), *_values(1)} <= set(_VALUE.findall(" ".join(rewritten[1:])))
+    assert _sent_values(messages) == {v for i in range(4) for v in _values(i)}
+
+
+@pytest.mark.parametrize("before", ["free", "held"])
+async def test_the_last_rewrite_reaches_a_held_batch_behind_a_refused_one(before):
+    """Refused records ahead of a held batch, held or not, must not keep it from being tried."""
+    strategy, work, messages, model, _ = await merging_two(oldest=2)
+    assert len(work._merging) == 2
+    if before == "free":
+        del work._merging[0]
+    keep = model.rewrite
+    model.rewrite = lambda body: "Lossy." if _values(0)[0] in body else keep(body)
+    token = strategy._request_budget.set(_size(messages) - 50)
+    try:
+        await asyncio.wait_for(strategy(messages), 5)
+    finally:
+        strategy._request_budget.reset(token)
+        await work.close()
+    rewritten = [b for p, b in model.requests if _base_prompt(p) != strategy.merge_prompt]
+    assert [set(_VALUE.findall(body)) for body in rewritten] == [
+        {*_values(0), *_values(1)},
+        {*_values(2), *_values(3)},
+    ]
+    assert _sent_values(messages) == {v for i in range(4) for v in _values(i)}
+
+
+async def test_records_a_worker_refuses_during_the_pass_are_still_rewritten():
+    """Left out while the worker held them, they are not lost to the pass when it lets them go."""
+    strategy, work, messages, model, release = await merging_two()
+    model.merge = lambda body: "Lossy."
+    worker, fall_back = running(work), strategy._fall_back
+
+    async def refused(messages, start):
+        release.set()
+        await worker
+        assert not work.held_records(messages)
+        return await fall_back(messages, start)
+
+    strategy._fall_back = refused
+    token = strategy._request_budget.set(_size(messages) // 2)
+    try:
+        await asyncio.wait_for(strategy(messages), 5)
+    finally:
+        strategy._request_budget.reset(token)
+        await work.close()
+    assert worker.done()
+    assert _sent_values(messages) == {v for i in range(4) for v in _values(i)}
+
+
+async def test_the_last_rewrite_tries_an_attempt_whose_prompt_fits():
+    """A first prompt over the request limit does not rule out a second that fits."""
+    strategy, work, messages, model, _ = await merging_two()
+    strategy.harder_attempts = 2
+    strategy.record_request_input_tokens = 2_000
+    prompt = strategy.rewrite_prompt
+    strategy.rewrite_prompt = lambda attempt: "Long. " * 4_000 if attempt == 1 else prompt(attempt)
+    token = strategy._request_budget.set(_size(messages) // 2)
+    try:
+        await asyncio.wait_for(strategy(messages), 5)
+    finally:
+        strategy._request_budget.reset(token)
+        await work.close()
+    assert _sent_values(messages) == {v for i in range(4) for v in _values(i)}
+
+
+async def test_the_last_rewrite_reaches_a_record_only_a_refused_attempt_covered():
+    """Attempt one takes both held records and is refused; attempt two fits one at a time."""
+    strategy, work, messages, model, _ = await merging_two()
+    strategy.harder_attempts = 2
+    prompts = [strategy.rewrite_prompt(1), strategy.rewrite_prompt(2) + " Long." * 1_000]
+    strategy.rewrite_prompt = lambda attempt: prompts[attempt - 1]
+    bodies = record_bodies(messages, consolidatable_record_groups(messages)[:2])
+    pair = composed_module._numbered_records(bodies)
+    strategy.record_request_input_tokens = (
+        summary_input_tokens(prompts[1], pair, tokenizer=TOKENIZER) - 1
+    )
+    keep = model.rewrite
+    model.rewrite = lambda body: (
+        "Lossy." if {_values(0)[0], _values(1)[0]} <= set(_VALUE.findall(body)) else keep(body)
+    )
+    # Reached only once records 0 and 1 are both rewritten.
+    token = strategy._request_budget.set(_size(messages) // 3)
+    try:
+        await asyncio.wait_for(strategy(messages), 5)
+    finally:
+        strategy._request_budget.reset(token)
+        await work.close()
+    rewritten = [
+        set(_VALUE.findall(body))
+        for prompt, body in model.requests
+        if _base_prompt(prompt) != strategy.merge_prompt
+    ]
+    assert set(_values(0)) in rewritten
+    assert any(set(_values(1)) <= r and not r & set(_values(0)) for r in rewritten)
+    assert _sent_values(messages) == {v for i in range(4) for v in _values(i)}
+
+
+@pytest.mark.parametrize("first_answer", ["Lossy.", None])
+async def test_the_last_rewrite_stops_when_the_summarizer_fails_after_a_refusal(first_answer):
+    """Neither a refusal nor an accepted attempt before the failure hides it."""
+    strategy, work, messages, model, _ = await merging_two(oldest=2)
+    strategy.harder_attempts = 2
+    keep, asked = model.rewrite, []
+
+    def rewrite(body):
+        asked.append(body)
+        if len(asked) == 1:
+            return first_answer or keep(body)
+        raise RuntimeError("summarizer down")
+
+    model.rewrite = rewrite
+    token = strategy._request_budget.set(_size(messages) // 4)
+    try:
+        with pytest.raises(CompactionBudgetExceeded):
+            await asyncio.wait_for(strategy(messages), 5)
+    finally:
+        strategy._request_budget.reset(token)
+        await work.close()
+    assert len(asked) == 2
+
+
+async def test_a_deadline_spent_on_the_last_rewrite_is_reported():
+    events = []
+    with observe_record_merges(lambda phase, event, details: events.append(event)):
+        strategy, work, messages, model, _ = await merging_two()
+        strategy.harder_attempts = 2
+        strategy.chain_seconds = 60
+        check, spent = strategy._check_chain_deadline, []
+
+        def refuse(body):
+            if _values(0)[0] in body:
+                spent.append(True)
+            return "Lossy."
+
+        def deadline():
+            if spent:
+                raise composed_module._ChainTimeSpent
+            check()
+
+        model.rewrite = refuse
+        strategy._check_chain_deadline = deadline
+        token = strategy._request_budget.set(_size(messages) // 2)
+        try:
+            with pytest.raises(CompactionBudgetExceeded):
+                await asyncio.wait_for(strategy(messages), 5)
+        finally:
+            strategy._request_budget.reset(token)
+            await work.close()
+    assert spent
+    assert strategy.chain_timeouts == 1
+    assert events.count("deadline") == 1
+
+
+async def test_a_worker_that_finishes_during_the_lookup_still_holds_its_records():
+    strategy, work, messages, _, _ = await merging_two()
+    held = work.held_records(messages)
+    assert len(held) == 2
+    task, finished = work._task, []
+
+    class Finishing(list):
+        """Read as empty just before the worker publishes its answer and ends."""
+
+        def __iter__(self):
+            finished.append(True)
+            return super().__iter__()
+
+    work._task = cast("asyncio.Task[None]", SimpleNamespace(done=lambda: bool(finished)))
+    work._ready = Finishing()
+    try:
+        assert work.held_records(messages) == held
+        assert finished
+    finally:
+        work._task, work._ready = task, []
+        await work.close()
 
 
 async def test_pending_background_work_does_not_bypass_the_sending_budget():

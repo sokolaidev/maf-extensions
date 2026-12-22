@@ -197,7 +197,6 @@ from ._summarizer_records import (
     passed_over_key,
     pending_tool_group_keys,
     read_citations,
-    tool_group_key,
     tool_transcript,
     unique_tool_groups,
     write_transcript,
@@ -268,6 +267,7 @@ from ._toolsummary import (
     reshape_replacements,
     reshapeable_record_groups,
     settled_recall_counts,
+    tool_group_key,
 )
 from ._toolsummary import _tokens as _record_tokens  # pyright: ignore[reportPrivateUsage]
 from ._usersummary import (
@@ -550,6 +550,15 @@ def _background_batch_with_records(
     """
     if not record_lineages:
         return None
+    return _guarded_batch(
+        _guarded_lineages(messages, captured_guarded, searched_guarded), record_lineages
+    )
+
+
+def _guarded_lineages(
+    messages: list[Message], captured_guarded: bool | None, searched_guarded: bool | None
+) -> tuple[BackgroundRecords, list[dict[str, Any]], list[str | None]]:
+    """The records eligible under a snapshot's guards, with each one's own lineage."""
     with _guard_as(captured_guarded):
         records = BackgroundRecords.capture(messages)
     with _guard_as(searched_guarded):
@@ -558,6 +567,15 @@ def _background_batch_with_records(
         identity[0] if (identity := records.identities.get(id(records.messages[end]))) else None
         for end in (int(group["end_index"]) for group in groups)
     ]
+    return records, groups, lineages
+
+
+def _guarded_batch(
+    found: tuple[BackgroundRecords, list[dict[str, Any]], list[str | None]],
+    record_lineages: tuple[str, ...],
+) -> list[dict[str, Any]] | None:
+    """The live groups of the batch ``record_lineages`` names, None where one is not there."""
+    records, groups, lineages = found
     positions = _in_order(lineages, record_lineages)
     if positions is None:
         return None
@@ -1249,6 +1267,9 @@ class _RecordMergeWork:
         self._asked: tuple[int, frozenset[str]] = (0, frozenset())
         self._shed: frozenset[str] = frozenset()
         self._shedding = threading.Lock()
+        # Merge batches the running worker has asked for, by record lineage, with the guards its
+        # snapshot was taken and searched with. Appended on the worker's threads, read only.
+        self._merging: list[tuple[tuple[str, ...], bool | None, bool | None]] = []
 
     def _in_run_context[**P, R](
         self, callback: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs
@@ -1347,6 +1368,31 @@ class _RecordMergeWork:
             self._history = None
             return
         await self._start_worker(response)
+
+    def held_records(self, messages: list[Message]) -> frozenset[int]:
+        """``end_index`` of each record a merge answer the next pass applies is made of.
+
+        Those are the batches of ready answers and, while a worker runs or an answer of it waits,
+        every batch it has asked for. A pass over its budget leaves them out of its rewrites: a
+        record rewritten in between makes the paid-for answer unusable (``sources_edited``,
+        #3618). A batch the worker refused stays held as long, and is rewritten on a later pass.
+        """
+        # Read first: a worker publishes its answer before it is done, so one of the two holds it.
+        working = self._task is not None and not self._task.done()
+        batches = [
+            (item.record_lineages, item.captured_guarded, item.searched_guarded)
+            for item in list(self._ready)
+            if isinstance(item, _PreparedMerge) and item.record_lineages
+        ]
+        if working or self._holds_merges():
+            batches.extend(list(self._merging))
+        held: set[int] = set()
+        for guards in dict.fromkeys(batch[1:] for batch in batches):
+            found = _guarded_lineages(messages, *guards)
+            for lineages, *batch_guards in batches:
+                if tuple(batch_guards) == guards and (groups := _guarded_batch(found, lineages)):
+                    held.update(int(group["end_index"]) for group in groups)
+        return frozenset(held)
 
     def takes_stored_chain(self) -> bool:
         """Whether a stored pass may leave its chain to a worker started when it returns."""
@@ -1451,16 +1497,22 @@ class _RecordMergeWork:
             if generation == self._generation:
                 self._ready.append(item)
 
+        def asked(lineages: tuple[str, ...], searched_guarded: bool) -> None:
+            if generation == self._generation:
+                self._merging.append((lineages, captured_guarded, searched_guarded))
+
         worker = self.strategy._record_worker(  # pyright: ignore[reportPrivateUsage]
             budget,
             partial(self._in_run_context, ready),
             lambda: generation == self._generation,
             admits_after_run=stored,
+            asked=asked,
         )
         worker._background_records = records  # pyright: ignore[reportPrivateUsage]
         self._worker = worker
         self._asked = (self._generation, frozenset())
         self._shed = frozenset()
+        self._merging = []
         self._worker_captured_guarded = captured_guarded
         self._worker_steps = threading.Lock()
         self._task = asyncio.create_task(
@@ -1505,6 +1557,7 @@ class _RecordMergeWork:
             worker._log_merge_events("Compaction background worker finished")  # pyright: ignore[reportPrivateUsage]
             worker._background_records = None  # pyright: ignore[reportPrivateUsage]
             worker._record_answer_ready = None  # pyright: ignore[reportPrivateUsage]
+            worker._record_batch_asked = None  # pyright: ignore[reportPrivateUsage]
             worker._record_work_current = None  # pyright: ignore[reportPrivateUsage]
 
     def _holds_merges(self) -> bool:
@@ -2886,6 +2939,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             ]
             | None
         ) = None
+        #: Set on a background worker: told each merge batch's record lineages as it is asked.
+        self._record_batch_asked: Callable[[tuple[str, ...]], None] | None = None
+        #: The last message of each record this pass's rewrites left to a background merge.
+        self._rewrites_deferred: list[Message] = []
+        #: Whether the last rewrite step had a request fail or refused by a rate limit.
+        self._rewrites_stopped = False
         self._record_work_current: Callable[[], bool] | None = None
         self._background_requests: _BackgroundRequests | None = None
         # The list the last per-call pass left, for the next call to start from; see
@@ -2970,6 +3029,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         current: Callable[[], bool],
         *,
         admits_after_run: bool = False,
+        asked: Callable[[tuple[str, ...], bool], None] | None = None,
     ) -> ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         worker = _worker_copy(
             self,
@@ -3015,6 +3075,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 record_spans,
                 _reasoning_prefix_guard_on(),
             )
+        )
+        worker._record_batch_asked = (
+            None
+            if asked is None
+            else lambda lineages: asked(lineages, _reasoning_prefix_guard_on())
         )
         worker._record_work_current = current
         worker._background_requests = _BackgroundRequests(
@@ -5910,6 +5975,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._ready_only = ready and not changed
             return changed or ready
         self._merge_event("chain_started", prompt_tokens=start.tokens, budget=self._budget)
+        self._rewrites_deferred = []
         # A run's later calls carry its loop's reasoning after every record; under "shed" the
         # shed below edits that prefix anyway, so the record steps are not barred from it here.
         with _yielding_when(over_budget=True, policy=self.overflow_policy):
@@ -5933,14 +5999,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             except PartitionPaused:
                 changed = kept != (len(self._kept_records), self._user_summaries_merged) or changed
             except _ChainTimeSpent:
-                self._merge_event("deadline")
-                self._chain_timeouts += 1
+                self._note_chain_timeout()
                 changed = kept != (len(self._kept_records), self._user_summaries_merged) or changed
-                logger.warning(
-                    "Compaction stopped starting last-resort summary work after %.3f seconds; "
-                    "completed reductions are retained and remaining batches stay eligible.",
-                    self.chain_seconds,
-                )
             finally:
                 self._chain_deadline.reset(token)
                 await off_loop(self._refresh_merge_coverage, messages)
@@ -5950,6 +6010,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if record_merge_observer.get() is not None:
                 self._merge_event("fallback", target=self._target(messages, start))
             changed = await self._fall_back(messages, start) or changed
+        changed = await self._rewrite_held_records(messages, start, deadline) or changed
+        self._rewrites_deferred = []
         if self._short_of_target(messages, start):
             self._chain_targets_missed += 1
         else:
@@ -8573,14 +8635,98 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._user_merges_rejected += 1
         return False
 
-    async def _rewrite_records(self, messages: list[Message], start: _ChainStart) -> bool:
+    async def _rewrite_held_records(
+        self, messages: list[Message], start: _ChainStart, deadline: float | None
+    ) -> bool:
+        """Rewrite records left to a background merge, on a pass nothing else brought into budget.
+
+        Losing the worker's answer costs a summarizer request; the only steps left after this
+        one drop whole records or refuse the call.
+        """
+        if (
+            self._background is None
+            or not self.harder_attempts
+            or (deadline is not None and monotonic() >= deadline)
+        ):
+            return False
+        changed = False
+        kept = len(self._kept_records)
+        first = 0
+        token = self._chain_deadline.set(deadline)
+        try:
+            with _yielding_when(over_budget=True, policy=self.overflow_policy):
+                while await off_loop(self._over, messages):
+                    found = await off_loop(self._next_held_batch, messages, first)
+                    if found is None:
+                        break
+                    first, size, records = found
+                    if not size:
+                        first += 1
+                        continue
+                    changed = await self._rewrite_records(messages, start, first=first) or changed
+                    if self._rewrites_stopped:
+                        # The next batch would be asked of the same summarizer.
+                        break
+                    left = len(await off_loop(consolidatable_record_groups, messages))
+                    first = max(first + 1, first + size - (records - left))
+        except PartitionPaused:
+            # The search is out of probes for this pass; what was accepted before it stands.
+            pass
+        except _ChainTimeSpent:
+            self._note_chain_timeout()
+        finally:
+            self._chain_deadline.reset(token)
+        return changed or kept != len(self._kept_records)
+
+    def _next_held_batch(self, messages: list[Message], first: int) -> tuple[int, int, int] | None:
+        """The next held record from ``first`` on, its batch's size and how many records there are.
+
+        The batch starts at the held record, so unheld ones before it, whose rewrites this pass
+        already had its chance at, cannot fill it. A record left out earlier in the pass counts
+        though its worker has since refused it and holds nothing. The size is the smallest any
+        attempt fits, so the next batch starts at the first record one of them did not reach; zero
+        when none fits.
+        """
+        if self._background is None:
+            return None
+        held = self._background.held_records(messages)
+        deferred = {id(message) for message in self._rewrites_deferred}
+        groups = consolidatable_record_groups(messages)
+        for index in range(first, len(groups)):
+            end = int(groups[index]["end_index"])
+            if end in held or id(messages[end]) in deferred:
+                sizes = (
+                    len(
+                        self._bounded_records(messages, self.rewrite_prompt(attempt), first=index)[
+                            0
+                        ]
+                    )
+                    for attempt in range(1, self.harder_attempts + 1)
+                )
+                return index, min((size for size in sizes if size), default=0), len(groups)
+        return None
+
+    def _note_chain_timeout(self) -> None:
+        self._merge_event("deadline")
+        self._chain_timeouts += 1
+        logger.warning(
+            "Compaction stopped starting last-resort summary work after %.3f seconds; "
+            "completed reductions are retained and remaining batches stay eligible.",
+            self.chain_seconds,
+        )
+
+    async def _rewrite_records(
+        self, messages: list[Message], start: _ChainStart, *, first: int | None = None
+    ) -> bool:
         """Step c: rewrite the record harder, up to :attr:`harder_attempts` times on this pass.
 
         The oldest whole records within both request limits are handed over. With several,
         a rewrite is a harder merge, and the prompt says so. Each attempt is judged against the
         records as they stand when it is made, so a kept attempt raises the bar for the next.
         A record whose result this model call carried in is not handed over, as step a does
-        not merge it.
+        not merge it. Nor is one a background merge holds: see
+        :meth:`_RecordMergeWork.held_records`. ``first`` has the batch start at that record
+        instead, held or not.
 
         **A refusal forecloses its own attempt and every milder one, on that record, for the
         run under the same prompts.** Remembered by transcript, source count and the complete
@@ -8615,11 +8761,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         ):
             raise ValueError("rewrite_prompt must return a nonempty string for each attempt.")
         policy = _digest(json.dumps(prompts))
+        self._rewrites_stopped = False
         for attempt, prompt in enumerate(prompts, 1):
             self._check_chain_deadline()
             if attempt > 1 and not self._short_of_target(messages, start):
                 break
-            groups, bodies = await off_loop(self._bounded_records, messages, prompt)
+            groups, bodies = await off_loop(self._bounded_records, messages, prompt, first=first)
             if not groups:
                 continue
             transcript = await off_loop(_numbered_records, bodies)
@@ -8646,14 +8793,30 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             elif outcome in {"rejected", "lossy", "incomplete"}:
                 self._record_rewrites_rejected += 1
                 self._refused_rewrites[key] = max(self._refused_rewrites.get(key, 0), attempt)
+            elif outcome == "failed":
+                self._rewrites_stopped = True
             elif outcome == "rate_limited":
+                self._rewrites_stopped = True
                 break
         return changed
 
     def _bounded_records(
-        self, messages: list[Message], prompt: str
+        self, messages: list[Message], prompt: str, *, first: int | None = None
     ) -> tuple[list[dict[str, Any]], list[str]]:
         groups = consolidatable_record_groups(messages)
+        if first is not None:
+            groups = groups[first:]
+        elif self._background is not None and (held := self._background.held_records(messages)):
+            # The oldest run of records no background merge holds, so the batch stays consecutive.
+            free = [int(group["end_index"]) not in held for group in groups]
+            self._rewrites_deferred.extend(
+                messages[int(group["end_index"])]
+                for group, is_free in zip(groups, free, strict=True)
+                if not is_free
+            )
+            start = next((index for index, is_free in enumerate(free) if is_free), len(free))
+            stop = next((i for i in range(start, len(free)) if not free[i]), len(free))
+            groups = groups[start:stop]
         # The oldest record's side of the turn boundary, as a merge batch stays on one.
         earlier = earlier_turn_records(messages, groups)
         groups = (groups[:earlier] if earlier else groups)[: self.record_merge_max_records]
@@ -9010,11 +9173,19 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         cap = self._record_output_cap()
         part_limit = None
         resumable = False
+        records = self._background_records
+        identity = (
+            _record_identities(records, messages, groups)
+            if records is not None and messages is records.messages
+            else None
+        )
+        if self._record_batch_asked is not None and records is not None:
+            # A record the worker wrote has no lineage; the ones beside it are still held.
+            found = [records.identities.get(id(messages[int(g["end_index"])])) for g in groups]
+            self._record_batch_asked(tuple(entry[0] for entry in found if entry is not None))
         if cap is not None and self.tokenizer.count_tokens(transcript) > _record_part_limit(cap):
             part_limit = _record_part_limit(cap)
-            records = self._background_records
             if records is not None and messages is records.messages:
-                identity = _record_identities(records, messages, groups)
                 lineages = identity[0] if identity is not None else ()
             else:
                 lineages = tuple(source_lineage(messages, [group]) for group in groups)

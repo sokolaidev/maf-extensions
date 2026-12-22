@@ -492,7 +492,7 @@ from maf_compaction import make_session_record_merge_middleware
 middleware = [make_session_record_merge_middleware(registry)]
 ```
 
-The background worker prepares merges of existing records and can write new records once recall has stopped. A foreground pass accepts an answer only while its sources still match. A successful turn can leave admitted work on a cached stack for the next turn.
+The background worker prepares merges of existing records and can write new records once recall has stopped. A foreground pass accepts an answer only while its sources still match. A pass over its budget therefore rewrites other records first, and rewrites one the worker is merging only when it is still over the budget after shedding. A successful turn can leave admitted work on a cached stack for the next turn.
 
 The worker checks each merge before handing it over. The session remembers refused batches, including which ones can split into smaller batches. If a retained merge request expires while the summarizer is answering, later passes skip the same records and prompt until the configured request timeout increases (`summary_timeout_seconds`, with a 120-second default for retained requests). Increasing `chain_seconds` alone only extends the window for starting requests.
 
