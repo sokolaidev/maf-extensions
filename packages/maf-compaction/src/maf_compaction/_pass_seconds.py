@@ -3,10 +3,14 @@
 A pass over a long conversation can take minutes with no model request in it. The pass's log
 line names the stages that took measurable time, so a host reads from its log where a pass
 went, without replaying the conversation under a profiler.
+
+The replay stage's time goes to walking the accepted record edits, so the line also counts
+what those walks did: see :class:`WalkCount`.
 """
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from enum import StrEnum
@@ -43,6 +47,47 @@ class PassStage(StrEnum):
     DECISIONS = "decisions"
     #: Capturing the list the pass left, for the next pass to continue from.
     CARRY = "carry"
+
+
+class WalkCount(StrEnum):
+    """What a pass's walks of the accepted record edits did, in the order a line names them.
+
+    Each but the first is a count of edits, summed over the pass's walks.
+    """
+
+    #: Walks of the journal, a preview on copies included.
+    WALKS = "walks"
+    #: Skipped: a record the edit needs is held by another edit's output.
+    HELD = "held"
+    #: Skipped: none of the edit's member records is on the list to match.
+    UNAVAILABLE = "unavailable"
+    #: Skipped: one of the edit's member records is gone, so its window cannot match.
+    GONE = "gone"
+    #: Edits for which a copy of the list was staged to rebuild the window they were made on.
+    STAGED = "staged"
+    #: Edits whose captured shedding changed the list or its staged copy.
+    SHED = "shed"
+    #: Edits compared against the list, after the skips above.
+    TRIED = "tried"
+    #: Edits whose window was found.
+    MATCHED = "matched"
+
+
+def walk_summary(counts: Counter[WalkCount], journal: int) -> str:
+    """What the walks did as a log line carries it: the walks, the edits, each count above zero.
+
+    ``journal`` is how many accepted record edits a walk goes through. Nothing for a pass that
+    made no walk or had no edit to walk.
+    """
+    if not counts[WalkCount.WALKS] or not journal:
+        return ""
+    parts = [f"{WalkCount.WALKS.value}={counts[WalkCount.WALKS]}", f"edits={journal}"]
+    parts += [
+        f"{count.value}={counts[count]}"
+        for count in WalkCount
+        if count is not WalkCount.WALKS and counts[count]
+    ]
+    return " ".join(parts)
 
 
 def format_seconds(seconds: float) -> str:

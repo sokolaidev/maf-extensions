@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import logging
 import re
+from collections import Counter
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
 
@@ -20,6 +21,7 @@ from test_call_carryover import (
     _Scripted,
     _transcript,
 )
+from test_pass_cost import _applied
 from test_record_budget import TOKENIZER, _history, _strategy, _Summarizer
 
 from maf_compaction import (
@@ -31,15 +33,16 @@ from maf_compaction import (
     _composed,
     _session,
 )
-from maf_compaction._pass_seconds import PassSeconds, PassStage
+from maf_compaction._pass_seconds import PassSeconds, PassStage, WalkCount, walk_summary
 
 pytestmark = pytest.mark.anyio
 
 _LOGGER = "maf_compaction"
 _PASS = "Compaction pass: mode="
-_STORED_PASS = "Compaction stored pass: seconds: "
+_STORED_PASS = "Compaction stored pass: "
 _TURN = "Compaction persisted view turn:"
 _SECONDS = re.compile(r"total=\d+\.\d( [a-z_]+=\d+\.\d)*")
+_WALKED = re.compile(r"; record edits: ((?:[a-z]+=\d+ ?)+)[.;]")
 _STAGES = [stage.value for stage in PassStage]
 #: What a per-call pass goes through when it starts from the handed list and changes it.
 _FULL_PASS = [
@@ -72,6 +75,68 @@ def _timed(line: str) -> dict[str, float]:
     seconds = line.rpartition("seconds: ")[2]
     assert _SECONDS.fullmatch(seconds), line
     return {name: float(value) for name, value in (part.split("=") for part in seconds.split())}
+
+
+def _walked(line: str) -> dict[str, int]:
+    """What a line says its walks of the record edits did, by name; empty when it says nothing."""
+    found = _WALKED.search(line)
+    if found is None:
+        return {}
+    return {name: int(value) for name, value in (part.split("=") for part in found[1].split())}
+
+
+def test_walks_are_named_with_the_edits_and_each_count_above_zero() -> None:
+    counts = Counter({WalkCount.WALKS: 2, WalkCount.MATCHED: 1, WalkCount.UNAVAILABLE: 7})
+    counts[WalkCount.TRIED] += 1
+
+    assert walk_summary(counts, 5) == "walks=2 edits=5 unavailable=7 tried=1 matched=1"
+    assert walk_summary(counts, 0) == ""
+    assert walk_summary(Counter({WalkCount.TRIED: 1}), 5) == ""
+
+
+async def test_a_pass_line_counts_what_its_walks_of_the_record_edits_did(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """On a list that holds every edit, each walk skips each edit; on one without, it matches."""
+    strategy, _, applied, handed = await _applied()
+    edits = len(strategy._record_order)
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await strategy.compact_before(applied, options={})
+        await strategy.compact_before(handed, options={})
+
+    steady, put_back = (_walked(line) for line in _lines(caplog, _PASS))
+    assert steady["edits"] == put_back["edits"] == edits
+    assert steady[WalkCount.WALKS] >= 1
+    assert steady[WalkCount.UNAVAILABLE] == steady[WalkCount.WALKS] * edits
+    assert WalkCount.TRIED not in steady and WalkCount.MATCHED not in steady
+    assert put_back[WalkCount.MATCHED] >= 1
+    assert put_back[WalkCount.TRIED] >= put_back[WalkCount.MATCHED]
+
+
+async def test_a_pass_with_no_record_edit_says_nothing_of_walks(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    strategy = _strategy(_Summarizer(), budget=100_000)
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await strategy.compact_before(_history(2), options={})
+
+    (line,) = _lines(caplog, _PASS)
+    assert "record edits" not in line
+
+
+async def test_a_stored_pass_counts_its_walks_before_its_seconds(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    strategy, _, applied, _ = await _applied()
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await strategy.compact_stored(applied)
+
+    (line,) = _lines(caplog, _STORED_PASS)
+    assert _walked(line.replace("pass: ", "pass: ; "))["edits"] == len(strategy._record_order)
+    assert _timed(line)
 
 
 def test_stages_are_named_in_pass_order_and_an_inner_one_is_not_counted_twice() -> None:
@@ -157,6 +222,7 @@ async def test_a_background_worker_keeps_out_of_the_pass_it_runs_beside() -> Non
     worker = strategy._record_worker(100_000, lambda *answer: None, lambda: True)
 
     assert worker._pass_seconds is None
+    assert worker._walk_counts is not strategy._walk_counts
 
 
 async def test_a_stored_pass_logs_its_stages_on_one_line(
