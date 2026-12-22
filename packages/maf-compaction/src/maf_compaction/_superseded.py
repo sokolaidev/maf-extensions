@@ -353,6 +353,9 @@ class _Owner:
     read_by_hook: bool = False
 
 
+#: A read result and the message that holds it.
+type _Read = tuple[Message, Content]
+
 _STAND_IN_PREFIX, _STAND_IN_SUFFIX = SUPERSEDED_RESULT_TEMPLATE.split("{call_id}")
 
 
@@ -1111,18 +1114,49 @@ class SupersededResourceCompactionStrategy:
             change = _Access(reported_change, whole, True, complete, reported=True)
         return read, change
 
+    def superseded_reads(self, messages: list[Message]) -> tuple[list[_Read], list[_Read]]:
+        """Return every read in ``messages``, and those a later call made out of date.
+
+        Excluded messages count, both as reads and as the calls that supersede them. A result
+        this stage already replaced is left out: nothing after it could copy its content.
+        Nothing is edited.
+        """
+        owners: list[_Owner] = []
+        planned = self._plan(messages, [], excluded_too=True, owners=owners)
+        stale = {id(owner) for owner, _ in planned}
+        reads = [
+            owner
+            for owner in owners
+            if owner.is_result
+            and not _is_stand_in(owner.message, owner.content, _result_text(owner.content))
+        ]
+        return (
+            [(owner.message, owner.content) for owner in reads],
+            [(owner.message, owner.content) for owner in reads if id(owner) in stale],
+        )
+
     def _plan(
-        self, messages: list[Message], repeats: list[RepeatCandidate], *, repair_only: bool = False
+        self,
+        messages: list[Message],
+        repeats: list[RepeatCandidate],
+        *,
+        repair_only: bool = False,
+        excluded_too: bool = False,
+        owners: list[_Owner] | None = None,
     ) -> list[tuple[_Owner, str]]:
-        """Return each piece to replace with the call that superseded it, in message order."""
-        included = [message for message in messages if not _is_excluded(message)]
+        """Return each piece to replace with the call that superseded it, in message order.
+
+        ``owners`` receives every piece considered. ``excluded_too`` judges excluded messages
+        as well, for a measurement: an edit is planned on included messages alone.
+        """
+        included = [message for message in messages if excluded_too or not _is_excluded(message)]
         # Copies not yet superseded, per resource: a supersession visits only these, so each
         # copy is retired once rather than rescanned by every later change.
         pending_results: dict[str, list[_Copy]] = {}
         pending_arguments: dict[str, list[_Copy]] = {}
         # The newest whole copy per resource, the one the protection below may keep.
         newest_whole: dict[str, _Copy] = {}
-        owners: list[_Owner] = []
+        owners = [] if owners is None else owners
         self._copies_visited = 0
         # The latest call position of a successful whole change per resource.
         whole_changes: dict[str, tuple[int, int]] = {}
