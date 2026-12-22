@@ -543,6 +543,7 @@ def _background_batch_with_records(
     *,
     captured_guarded: bool | None = None,
     searched_guarded: bool | None = None,
+    reshapes: dict[str, str] | None = None,
 ) -> list[dict[str, Any]] | None:
     """Find a background answer's batch by its records' own lineages, in order (#3001).
 
@@ -554,7 +555,7 @@ def _background_batch_with_records(
     if not record_lineages:
         return None
     return _guarded_batch(
-        _guarded_lineages(messages, captured_guarded, searched_guarded), record_lineages
+        _guarded_lineages(messages, captured_guarded, searched_guarded), record_lineages, reshapes
     )
 
 
@@ -576,10 +577,11 @@ def _guarded_lineages(
 def _guarded_batch(
     found: tuple[BackgroundRecords, list[dict[str, Any]], list[str | None]],
     record_lineages: tuple[str, ...],
+    reshapes: dict[str, str] | None = None,
 ) -> list[dict[str, Any]] | None:
     """The live groups of the batch ``record_lineages`` names, None where one is not there."""
     records, groups, lineages = found
-    positions = _in_order(lineages, record_lineages)
+    positions = _in_order(lineages, record_lineages, reshapes)
     if positions is None:
         return None
     return [
@@ -588,7 +590,9 @@ def _guarded_batch(
     ]
 
 
-def _in_order(lineages: list[str | None], wanted: tuple[str, ...]) -> list[int] | None:
+def _in_order(
+    lineages: list[str | None], wanted: tuple[str, ...], reshapes: dict[str, str] | None = None
+) -> list[int] | None:
     """Where ``wanted`` occurs in ``lineages`` in order, other records allowed between them.
 
     A record between two of the batch's may be eligible now and not when the worker captured
@@ -598,12 +602,15 @@ def _in_order(lineages: list[str | None], wanted: tuple[str, ...]) -> list[int] 
     positions: list[int] = []
     start = 0
     for lineage in wanted:
-        try:
-            position = lineages.index(lineage, start)
-        except ValueError:
+        while start < len(lineages):
+            live = lineages[start]
+            if live == lineage or (reshapes and live and reshapes.get(live) == lineage):
+                break
+            start += 1
+        else:
             return None
-        positions.append(position)
-        start = position + 1
+        positions.append(start)
+        start += 1
     return positions
 
 
@@ -756,6 +763,7 @@ class _RecordRequest:
     refusal: tuple[str, int, str]
     part_limit: int | None
     resumable: bool = False
+    stale: bool = False
 
 
 @dataclass(frozen=True)
@@ -1273,6 +1281,11 @@ class _RecordMergeWork:
         # Merge batches the running worker has asked for, by record lineage, with the guards its
         # snapshot was taken and searched with. Appended on the worker's threads, read only.
         self._merging: list[tuple[tuple[str, ...], bool | None, bool | None]] = []
+        # Only the foreground translates a lossless replacement back to its snapshot source.
+        self.reshapes: dict[str, str] = {}
+        self._merge_lock = threading.Lock()
+        self._rewriting: frozenset[str] = frozenset()
+        self._rewritten: set[str] = set()
 
     def _in_run_context[**P, R](
         self, callback: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs
@@ -1326,6 +1339,7 @@ class _RecordMergeWork:
         self._held_sweep = None
         self._history = None
         self._ready.clear()
+        self.reshapes.clear()
         self.defer_merges = False
         self._stored = False
 
@@ -1372,6 +1386,25 @@ class _RecordMergeWork:
             return
         await self._start_worker(response)
 
+    def reshape_lineages(
+        self,
+        messages: list[Message],
+        groups: list[dict[str, Any]],
+        plans: list[tuple[dict[str, Any], Message]] | None = None,
+    ) -> dict[str, str]:
+        """Pair each exact written replacement with the model-made span it replaces."""
+        if self._task is None and not self._holds_merges():
+            return {}
+        if plans is None:
+            plans = reshape_replacements(messages, groups)
+        single = [{"start_index": 0, "end_index": 0}]
+        return {
+            written: original
+            for group, replacement in plans
+            if (original := source_lineage(messages, [group]))
+            and (written := source_lineage([replacement], single))
+        }
+
     def held_records(self, messages: list[Message]) -> frozenset[int]:
         """``end_index`` of each record a merge answer the next pass applies is made of.
 
@@ -1393,9 +1426,39 @@ class _RecordMergeWork:
         for guards in dict.fromkeys(batch[1:] for batch in batches):
             found = _guarded_lineages(messages, *guards)
             for lineages, *batch_guards in batches:
-                if tuple(batch_guards) == guards and (groups := _guarded_batch(found, lineages)):
+                if tuple(batch_guards) == guards and (
+                    groups := _guarded_batch(found, lineages, self.reshapes)
+                ):
                     held.update(int(group["end_index"]) for group in groups)
         return frozenset(held)
+
+    def reserve_rewrite(
+        self,
+        messages: list[Message],
+        select: Callable[[], tuple[list[dict[str, Any]], list[str]]],
+        *,
+        held: bool,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """Retry selection if a worker claimed a source while the foreground sized its batch."""
+        if self._task is None or self._task.done():
+            return select()
+        while True:
+            since = len(self._merging)
+            groups, bodies = select()
+            if not groups:
+                return groups, bodies
+            sources = {key for group in groups if (key := source_lineage(messages, [group]))}
+            sources |= {self.reshapes[key] for key in sources if key in self.reshapes}
+            with self._merge_lock:
+                if held or all(sources.isdisjoint(batch) for batch, _, _ in self._merging[since:]):
+                    self._rewriting = frozenset(sources)
+                    return groups, bodies
+
+    def finish_rewrite(self, accepted: bool) -> None:
+        with self._merge_lock:
+            if accepted:
+                self._rewritten.update(self._rewriting)
+            self._rewriting = frozenset()
 
     def takes_stored_chain(self) -> bool:
         """Whether a stored pass may leave its chain to a worker started when it returns."""
@@ -1500,9 +1563,14 @@ class _RecordMergeWork:
             if generation == self._generation:
                 self._ready.append(item)
 
-        def asked(lineages: tuple[str, ...], searched_guarded: bool) -> None:
-            if generation == self._generation:
+        def asked(lineages: tuple[str, ...], searched_guarded: bool) -> bool:
+            with self._merge_lock:
+                if generation != self._generation or any(
+                    key in self._rewriting or key in self._rewritten for key in lineages
+                ):
+                    return False
                 self._merging.append((lineages, captured_guarded, searched_guarded))
+                return True
 
         worker = self.strategy._record_worker(  # pyright: ignore[reportPrivateUsage]
             budget,
@@ -1516,6 +1584,10 @@ class _RecordMergeWork:
         self._asked = (self._generation, frozenset())
         self._shed = frozenset()
         self._merging = []
+        self._rewriting = frozenset()
+        self._rewritten.clear()
+        if search:
+            self.reshapes.clear()
         self._worker_captured_guarded = captured_guarded
         self._worker_steps = threading.Lock()
         self._task = asyncio.create_task(
@@ -2966,7 +3038,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             | None
         ) = None
         #: Set on a background worker: told each merge batch's record lineages as it is asked.
-        self._record_batch_asked: Callable[[tuple[str, ...]], None] | None = None
+        self._record_batch_asked: Callable[[tuple[str, ...]], bool] | None = None
         #: The last message of each record this pass's rewrites left to a background merge.
         self._rewrites_deferred: list[Message] = []
         #: Whether the last rewrite step had a request fail or refused by a rate limit.
@@ -3059,7 +3131,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         current: Callable[[], bool],
         *,
         admits_after_run: bool = False,
-        asked: Callable[[tuple[str, ...], bool], None] | None = None,
+        asked: Callable[[tuple[str, ...], bool], bool] | None = None,
     ) -> ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         worker = _worker_copy(
             self,
@@ -3350,6 +3422,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     _background_batch_with_records,
                     captured_guarded=item.captured_guarded,
                     searched_guarded=item.searched_guarded,
+                    reshapes=self._background.reshapes if self._background else None,
                 ),
                 messages,
                 item.record_lineages,
@@ -7111,7 +7184,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if edit.text is not None and not required_outputs and not record_indices:
                 applied_until = self._replay_independent_merges(view, edit_index, groups)
             if edit.text is None:
+                work = self._background
+                aliases = work.reshape_lineages(view.messages, groups, plans) if work else {}
                 self.tool_results.reshape_records(view.messages, groups, replay=True)
+                if work:
+                    work.reshapes.update(aliases)
             elif applied_until <= edit_index:
                 self.tool_results.consolidate_records(
                     view.messages,
@@ -7837,12 +7914,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             return changed
         selected = [group for group, _ in chosen]
         edit = self._record_edit(messages, selected, None)
+        work = self._background
+        aliases = work.reshape_lineages(messages, selected) if work else {}
         try:
             self.tool_results.reshape_records(messages, selected)
         except ValueError:
             if not replay:
                 raise
             return changed
+        if work:
+            work.reshapes.update(aliases)
         if edit is not None and edit not in self._record_order:
             self._record_order.append(edit)
         if not replay:
@@ -7887,6 +7968,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             True if any batch was merged.
         """
         self._merge_sweep_complete = False
+        self._merge_sweep_skipped_rewrite = False
         bound = None if share is None else int(self._budget * share)
         limit = self._record_request_limit()
         prompt_digest = _digest(self.merge_prompt)
@@ -8293,7 +8375,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # Kept only while its start record stands, so it stays one entry a record.
         starts = {(digests[last(group)], limit) for group in groups}
         self._searched = {key: found for key, found in self._searched.items() if key in starts}
-        self._merge_sweep_complete = exhausted and not interrupted and not changed
+        self._merge_sweep_complete = (
+            exhausted and not interrupted and not changed and not self._merge_sweep_skipped_rewrite
+        )
         return changed
 
     def _summary_parallelism(self) -> int:
@@ -8354,7 +8438,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         ]
         tasks = [
             asyncio.create_task(self._ask_records(messages, groups, prompt, body, "merge", request))
-            if request.refusal not in self._refused_merges
+            if not request.stale
+            and request.refusal not in self._refused_merges
             and not self._merge_timed_out(request)
             and overflow is None
             else None
@@ -8456,6 +8541,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             request = await off_loop(
                 self._record_request, messages, groups, transcript, _digest(self.merge_prompt)
             )
+        if request.stale:
+            self._merge_sweep_skipped_rewrite = True
+            self._merge_event("batch_skipped", reason="rewrite")
+            return False, None
         key = request.refusal
         checked, overflow = overflow, None
         if key in self._refused_merges:
@@ -9020,28 +9109,40 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._check_chain_deadline()
             if attempt > 1 and not self._short_of_target(messages, start):
                 break
-            groups, bodies = await off_loop(self._bounded_records, messages, prompt, first=first)
-            if not groups:
-                continue
-            transcript = await off_loop(_numbered_records, bodies)
-            request = await off_loop(self._record_request, messages, groups, transcript, policy)
-            key = request.refusal
-            if self._refused_rewrites.get(key, 0) >= attempt or not await off_loop(
-                self._rewrite_target_fits, bodies, attempt, prompt
-            ):
-                self._record_rewrites_skipped += 1
-                continue
-            self._record_rewrites += 1
-            with prompt_attempt(attempt):
-                outcome = await self._consolidate(
-                    messages,
-                    groups,
-                    prompt=prompt,
-                    transcript=transcript,
-                    min_gain_fraction=self.rewrite_gain_fraction,
-                    operation="rewrite",
-                    request=request,
-                )
+            work = self._background
+            outcome: _Consolidation = "skipped"
+            try:
+                select = partial(self._bounded_records, messages, prompt, first=first)
+                if work is None:
+                    groups, bodies = await off_loop(select)
+                else:
+                    groups, bodies = await off_loop(
+                        work.reserve_rewrite, messages, select, held=first is not None
+                    )
+                if not groups:
+                    continue
+                transcript = await off_loop(_numbered_records, bodies)
+                request = await off_loop(self._record_request, messages, groups, transcript, policy)
+                key = request.refusal
+                if self._refused_rewrites.get(key, 0) >= attempt or not await off_loop(
+                    self._rewrite_target_fits, bodies, attempt, prompt
+                ):
+                    self._record_rewrites_skipped += 1
+                    continue
+                self._record_rewrites += 1
+                with prompt_attempt(attempt):
+                    outcome = await self._consolidate(
+                        messages,
+                        groups,
+                        prompt=prompt,
+                        transcript=transcript,
+                        min_gain_fraction=self.rewrite_gain_fraction,
+                        operation="rewrite",
+                        request=request,
+                    )
+            finally:
+                if work is not None:
+                    work.finish_rewrite(outcome == "accepted")
             if outcome == "accepted":
                 changed = True
             elif outcome in {"rejected", "lossy", "incomplete"}:
@@ -9433,10 +9534,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if records is not None and messages is records.messages
             else None
         )
+        stale = False
         if self._record_batch_asked is not None and records is not None:
             # A record the worker wrote has no lineage; the ones beside it are still held.
             found = [records.identities.get(id(messages[int(g["end_index"])])) for g in groups]
-            self._record_batch_asked(tuple(entry[0] for entry in found if entry is not None))
+            stale = not self._record_batch_asked(
+                tuple(entry[0] for entry in found if entry is not None)
+            )
         if cap is not None and self.tokenizer.count_tokens(transcript) > _record_part_limit(cap):
             part_limit = _record_part_limit(cap)
             if records is not None and messages is records.messages:
@@ -9459,7 +9563,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 )
             )
         key = (transcript, len(groups), policy)
-        return _RecordRequest(key, _refusal_key(key), part_limit, resumable)
+        return _RecordRequest(key, _refusal_key(key), part_limit, resumable, stale)
 
     def _parts_fit_requests(self, parts: list[str]) -> bool:
         limit = self._record_request_limit()

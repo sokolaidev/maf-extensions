@@ -57,7 +57,7 @@ from maf_compaction import (
 from maf_compaction import _composed as composed_module
 from maf_compaction._composed import _RecordAnswer, _RecordMergeWork, _transcript
 from maf_compaction._preserve import set_preserved
-from maf_compaction._record_replay import journal_edit_states
+from maf_compaction._record_replay import journal_edit_states, source_lineage
 from maf_compaction._session import _RecordMergeRunMiddleware
 from maf_compaction._summary_input import summary_input_tokens
 from maf_compaction._toolsummary import (
@@ -1448,8 +1448,8 @@ async def test_background_batch_search_yields_to_the_next_pass(batch_fits, share
     assert len(model.requests) == len(requests)
 
 
-async def merging_two(oldest=0):
-    """A worker waiting on its merge of records ``oldest`` and the next, of four written ones."""
+async def merging_two(oldest=0, *, written=True, count=4, share=0.008, parallel=1):
+    """A worker waiting on its merge of records ``oldest`` and the next."""
     entered, release = asyncio.Event(), asyncio.Event()
 
     class Waiting(_Summarizer):
@@ -1464,11 +1464,15 @@ async def merging_two(oldest=0):
     if oldest:
         # Refused, so the worker goes on to the next batch.
         model.merge = lambda body: model.rewrite(body) if _values(oldest)[0] in body else "Lossy."
-    messages = _history(4)
-    # The records as written ones: an over-budget pass reshapes model-made ones before it rewrites.
-    await _strategy(_Summarizer(), budget=_size(messages) - 50, share=None)(messages)
-    # One merge of two brings the records under this share, so the worker asks for nothing else.
-    strategy = _strategy(model, budget=100_000, share=0.008, cap=None)
+    messages = _history(count)
+    if written:
+        await _strategy(_Summarizer(), budget=_size(messages) - 50, share=None)(messages)
+    strategy = _strategy(model, budget=100_000, share=share, cap=None)
+    if parallel > 1:
+        strategy.user_turns.summary_options = {"max_tokens": 1_200}
+        strategy.user_turns.summary_limiter = SummaryRequestLimiter(
+            10_000_000, max_parallel_summary_requests=parallel
+        )
     strategy.harder_attempts = 1
     strategy.record_merge_max_records = 2
     work = _RecordMergeWork()
@@ -1477,6 +1481,149 @@ async def merging_two(oldest=0):
     await work.start(tool_reply())
     await asyncio.wait_for(entered.wait(), 2)
     return strategy, work, messages, model, release
+
+
+async def test_a_background_merge_survives_a_lossless_reshape(caplog):
+    strategy, work, messages, model, release = await merging_two(
+        written=False, count=2, share=0.001
+    )
+    token = strategy._request_budget.set(_size(messages) - 50)
+    try:
+        await strategy(messages)
+        assert strategy.records_reshaped == 2
+        assert len(work.held_records(messages)) == 2
+        release.set()
+        await running(work)
+        with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+            assert await work.apply_ready(messages)
+        assert strategy.records_merged == len(model.requests) == 1
+        assert _sent_values(messages) == {*_values(0), *_values(1)}
+        assert "sources_edited" not in caplog.text
+    finally:
+        strategy._request_budget.reset(token)
+        await work.close()
+
+
+async def test_an_edit_after_a_reshape_still_invalidates_a_background_merge():
+    strategy, work, messages, _, release = await merging_two(written=False, count=2, share=0.001)
+    try:
+        assert strategy._reshape_records(messages)
+        first = consolidatable_record_groups(messages)[0]
+        record = messages[first["end_index"]]
+        record.contents = [Content.from_text(record.text + " changed")]
+        release.set()
+        await running(work)
+        assert not work.held_records(messages)
+        assert not await work.apply_ready(messages)
+        assert strategy.records_merged == 0
+    finally:
+        await work.close()
+
+
+@pytest.mark.parametrize(
+    ("written", "parallel", "in_flight"),
+    [(True, 1, False), (False, 1, False), (True, 2, False), (True, 1, True)],
+)
+async def test_worker_skips_rewritten_records_and_keeps_merging(
+    written, parallel, in_flight, caplog
+):
+    # Keep a further pair beyond the rewritten one, in the same wave with parallel requests.
+    count = 2 * parallel + 4
+    strategy, work, messages, model, release = await merging_two(
+        written=written, count=count, share=0.001, parallel=parallel
+    )
+    budget = _size(messages) - 50
+    if not written:
+        reshaped = deepcopy(messages)
+        await _strategy(_Summarizer(), budget=budget, share=None)(reshaped)
+        budget = _size(reshaped) - 50
+    token = strategy._request_budget.set(budget)
+    try:
+        if in_flight:
+            consolidate = strategy._consolidate
+
+            async def finish_worker(*args, **kwargs):
+                if kwargs.get("operation") == "rewrite":
+                    release.set()
+                    await running(work)
+                return await consolidate(*args, **kwargs)
+
+            strategy._consolidate = finish_worker
+        await strategy(messages)
+        (rewrite,) = [b for p, b in model.requests if _base_prompt(p) != strategy.merge_prompt]
+        rewritten = {*_values(2 * parallel), *_values(2 * parallel + 1)}
+        assert set(_VALUE.findall(rewrite)) == rewritten
+        release.set()
+        await running(work)
+        with caplog.at_level(logging.INFO, logger="maf_compaction._composed"):
+            assert await work.apply_ready(messages)
+        assert not rewritten.intersection(_VALUE.findall(" ".join(model.merges)))
+        assert strategy.records_merged == len(model.merges) == parallel + 1
+        assert _sent_values(messages) == {v for i in range(count) for v in _values(i)}
+        assert "sources_edited" not in caplog.text
+    finally:
+        strategy._request_budget.reset(token)
+        await work.close()
+
+
+async def test_a_worker_claim_during_rewrite_selection_moves_the_rewrite_to_the_next_pair():
+    strategy, work, messages, model, _ = await merging_two(count=6, share=0.001)
+    worker = work._worker
+    assert worker is not None and worker._record_batch_asked is not None
+    ask = worker._record_batch_asked
+    select = strategy._bounded_records
+    claimed = False
+
+    def select_then_claim(*args, **kwargs):
+        nonlocal claimed
+        groups, bodies = select(*args, **kwargs)
+        if not claimed:
+            claimed = True
+            keys = tuple(key for group in groups if (key := source_lineage(messages, [group])))
+            assert len(keys) == 2
+            assert ask(keys)
+        return groups, bodies
+
+    strategy._bounded_records = select_then_claim
+    try:
+        assert await strategy._rewrite_records(messages, composed_module._ChainStart.take(messages))
+        (rewrite,) = [b for p, b in model.requests if _base_prompt(p) != strategy.merge_prompt]
+        assert set(_VALUE.findall(rewrite)) == {*_values(4), *_values(5)}
+    finally:
+        await work.close()
+
+
+async def test_a_cancelled_workers_rewrites_do_not_follow_the_next_snapshot():
+    strategy, work, messages, model, _ = await merging_two(share=0.001)
+    original = deepcopy(messages)
+    try:
+        assert await strategy._rewrite_records(messages, composed_module._ChainStart.take(messages))
+        # A fresh strategy has no accepted rewrite to replay onto the original list.
+        strategy = _strategy(model, budget=100_000, share=0.001, cap=None)
+        strategy.record_merge_max_records = 2
+        work.bind(strategy, None)
+        await strategy(original)
+        await work.start(tool_reply())
+        await running(work)
+        assert await work.apply_ready(original)
+        assert strategy.records_merged == len(model.merges) == 2
+    finally:
+        await work.close()
+
+
+async def test_a_worker_can_merge_a_record_after_the_foreground_refuses_its_rewrite():
+    strategy, work, messages, model, release = await merging_two(share=0.001)
+    model.rewrite = lambda body: "Lossy."
+    try:
+        start = composed_module._ChainStart.take(messages)
+        assert not await strategy._rewrite_records(messages, start)
+        assert strategy.record_rewrites_rejected == 1
+        release.set()
+        await running(work)
+        assert await work.apply_ready(messages)
+        assert strategy.records_merged == len(model.merges) == 2
+    finally:
+        await work.close()
 
 
 @pytest.mark.parametrize("answer_ready", [False, True])
