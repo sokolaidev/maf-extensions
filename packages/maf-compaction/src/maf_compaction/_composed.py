@@ -264,6 +264,7 @@ from ._toolsummary import (
     merged_record_messages,
     record_anchor_position,
     record_bodies,
+    record_drop_order,
     records_in,
     reshape_payloads,
     reshape_replacements,
@@ -2456,6 +2457,8 @@ REFETCHABLE_EDITS_KEY: Final[str] = "refetchable_edits"
 DROPPED_RECORDS_KEY: Final[str] = "dropped_records"
 #: The merge event sent once for each record an over-budget pass drops.
 RECORDS_DROPPED_EVENT: Final[str] = "records_dropped"
+#: A dropped record taken while an older one it could have taken was kept for its use.
+RECORDS_DROPPED_AHEAD_EVENT: Final[str] = "records_dropped_ahead"
 RESTORED_RECORDS_KEY: Final[str] = "restored_records"
 #: The merge event sent once for each dropped record a pass with room sends again.
 RECORDS_RESTORED_EVENT: Final[str] = "records_restored"
@@ -2694,7 +2697,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             rounds the model has not answered are left, and so is everything at or before the
             last retained reasoning block unless ``overflow_policy`` is ``"shed"``.
         drop_records_over_budget: Off by default. On, a prompt still over its budget after
-            those notices and the shed excludes whole records, oldest first, until it fits:
+            those notices and the shed excludes whole records until it fits, the older half
+            of them first and, within a half, the one whose values later messages quote
+            least, oldest first among equals (``records_dropped_ahead`` counts each taken
+            while an older one was kept):
             :attr:`records_dropped` counts them, each sends a
             ``records_dropped`` merge event, and their message IDs are logged at WARNING. Only a
             record a merge could replace is taken, so never one held by the host or another
@@ -5933,35 +5939,44 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         return first, last
 
     def _drop_oldest_records(self, messages: list[Message]) -> bool:
-        """Exclude whole records, oldest first, until the prompt is down to the mark.
+        """Exclude whole records, the least used of the older ones first, down to the mark.
 
-        Stops at the first record that brings the prompt to :meth:`_over_budget_mark`, which
-        is the budget unless the host set a lower one: the caller runs this only over the
-        budget. Each is decided once, kept with the count of record edits accepted before it,
-        and dropped again on every later list until :meth:`_restore_dropped` brings it back.
+        The order is :func:`record_drop_order`'s: oldest first unless later messages quote a
+        record's values. Stops at the first record that brings the prompt to
+        :meth:`_over_budget_mark`, which is the budget unless the host set a lower one: the
+        caller runs this only over the budget. Each is decided once, kept with the count of
+        record edits accepted before it, and dropped again on every later list until
+        :meth:`_restore_dropped` brings it back.
         """
         bounds = self._record_drop_bounds(messages)
         if bounds is None:
             return False
         first, last = bounds
         with _yielding_when(over_budget=True, policy=self.overflow_policy):
-            candidates = droppable_records(messages)
+            candidates = [
+                (identity, group)
+                for identity, group in droppable_records(messages)
+                if int(group["start_index"]) >= first and int(group["end_index"]) <= last
+            ]
         included = included_token_count(messages)
         mark = self._over_budget_mark()
         chosen: list[tuple[str, dict[str, Any]]] = []
-        for identity, group in candidates:
+        for identity, group in record_drop_order(messages, candidates):
             if included <= mark:
                 break
-            if int(group["start_index"]) < first or int(group["end_index"]) > last:
-                continue
             included -= included_token_count(
                 messages[group["start_index"] : group["end_index"] + 1]
             )
             chosen.append((identity, group))
         if not chosen:
             return False
+        chosen.sort(key=lambda item: int(item[1]["start_index"]))
+        # Oldest first would have taken this many from the front and no other.
+        oldest = {id(group) for _, group in candidates[: len(chosen)]}
+        ahead = [group for _, group in chosen if id(group) not in oldest]
         # Counted before the drop excludes them: a round of parallel recalls loses each record.
         groups = [group for _, group in chosen]
+        taken_ahead = records_in(messages, ahead)
         records = records_in(messages, groups)
         lost = drop_record_groups(messages, groups)
         edits = len(self._record_order)
@@ -5969,11 +5984,15 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._dropped_records[identity] = edits
         for _ in range(records):
             self._merge_event(RECORDS_DROPPED_EVENT)
+        for _ in range(taken_ahead):
+            self._merge_event(RECORDS_DROPPED_AHEAD_EVENT)
         self._records_dropped += records
         logger.warning(
             "Compaction dropped its oldest records to fit max_input_tokens=%s; "
+            "%d taken ahead of an older record that later messages quote; "
             "lost message IDs: %s",
             self._budget,
+            taken_ahead,
             [message.message_id for message in lost],
         )
         return True
