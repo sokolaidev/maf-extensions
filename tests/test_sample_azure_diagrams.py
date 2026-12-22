@@ -129,8 +129,29 @@ def test_acas_call_and_cleanup(sample, acas, tmp_path, monkeypatch, capsys, fail
     closed.assert_awaited_once()
 
 
+async def _check_closed_egress(sandbox, group):
+    policy = await group.get_sandbox_client(sandbox.instance_id).get_egress_policy()
+    http = policy.http or policy
+    assert http.default_action == "Deny" and not http.rules and not http.host_rules
+    # A transport error alone would also pass on a broken network.
+    command = (
+        "import http.client; "
+        "conn = http.client.HTTPSConnection('mcr.microsoft.com', timeout=15); "
+        "conn.request('GET', '/v2/'); response = conn.getresponse(); "
+        "print(response.status, bool(response.getheader('x-deny-reason')))"
+    )
+    probe = await sandbox.exec(
+        ["python3", "-I", "-c", command],
+        working_directory="/",
+        timeout=30,
+    )
+    assert probe.exit_code == 0, probe.stderr
+    assert probe.stdout.strip() == "403 True"
+
+
+@pytest.mark.parametrize("fixture", ["web", "nested", "fanout"])
 @pytest.mark.parametrize("backend", ["docker", "acas"])
-def test_live_diagram_sample(sample, tmp_path, capsys, backend, monkeypatch):
+def test_live_diagram_sample(sample, tmp_path, capsys, backend, fixture, monkeypatch):
     prefix = f"MAF_{backend.upper()}_DIAGRAM"
     if os.getenv(f"{prefix}_LIVE") != "1":
         pytest.skip(f"Set {prefix}_LIVE=1 to opt in to a real {backend} call")
@@ -141,26 +162,65 @@ def test_live_diagram_sample(sample, tmp_path, capsys, backend, monkeypatch):
     )
     acquired = backend_type.acquire
     identities = []
-
-    async def check_identity(instance, *args, **kwargs):
-        sandbox = await acquired(instance, *args, **kwargs)
-        identity = await sandbox.exec("id -u && id -g", working_directory="/", timeout=15)
-        identities.append((identity.exit_code, identity.stdout.splitlines()))
-        return sandbox
-
-    monkeypatch.setattr(backend_type, "acquire", check_identity)
-    key = f"{prefix}_IMAGE"
+    observed = []
     args = sample.parse_args(
-        ["--backend", backend, "--image", os.environ[key], "--output", str(tmp_path)]
+        [
+            "--backend",
+            backend,
+            "--image",
+            os.environ[f"{prefix}_IMAGE"],
+            "--output",
+            str(tmp_path),
+            "--fixture",
+            fixture,
+        ]
     )
-    asyncio.run(sample.run(args))
+
+    async def render(group=None):
+        async def check_identity(instance, *args, **kwargs):
+            sandbox = await acquired(instance, *args, **kwargs)
+            observed.append(sandbox.instance_id)
+            identity = await sandbox.exec("id -u && id -g", working_directory="/", timeout=15)
+            identities.append((identity.exit_code, identity.stdout.splitlines()))
+            if group is not None:
+                await _check_closed_egress(sandbox, group)
+            return sandbox
+
+        monkeypatch.setattr(backend_type, "acquire", check_identity)
+        await sample.run(args)
+
+    async def run_azure():
+        from azure.containerapps.sandbox.aio import SandboxGroupClient
+        from azure.identity.aio import DefaultAzureCredential
+
+        monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+        from acas_qualification import require_absent
+
+        async with (
+            DefaultAzureCredential() as credential,
+            SandboxGroupClient(
+                endpoint=os.environ["ACAS_SANDBOX_ENDPOINT"],
+                subscription_id=os.environ["ACAS_SANDBOX_SUBSCRIPTION_ID"],
+                resource_group=os.environ["ACAS_SANDBOX_RESOURCE_GROUP"],
+                sandbox_group=os.environ["ACAS_SANDBOX_GROUP"],
+                credential=credential,
+            ) as group,
+        ):
+            try:
+                await render(group)
+            finally:
+                if observed:
+                    await require_absent(group, observed)
+
+    asyncio.run(run_azure() if backend == "acas" else render())
     report = json.loads(capsys.readouterr().out)
     assert identities == [(0, ["10001", "10001"])]
     assert report["backend"] == backend and report["disposal"] == "gone"
-    assert report["call"] and report["readAfterDisposal"]
+    assert report["fixture"] == fixture and report["call"] and report["readAfterDisposal"]
     [artifact] = tmp_path.glob("*/azure-diagram.png")
     assert Path(report["artifact"]) == artifact
-    assert hashlib.sha256(artifact.read_bytes()).hexdigest() == report["sha256"]
+    data = artifact.read_bytes()
+    assert len(data) == report["bytes"] and hashlib.sha256(data).hexdigest() == report["sha256"]
     with Image.open(artifact) as png:
         png.load()
         assert png.format == "PNG" and png.size == (report["width"], report["height"])

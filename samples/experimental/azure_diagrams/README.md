@@ -27,7 +27,7 @@ Use an existing sandbox group and an authorized host identity through `DefaultAz
 
 Use the same Wolfi image as Docker. It runs as UID/GID 10001 and includes a writable `/maf-sandbox/work`. The workspace ACAS backend checks that the guest can create a file there and the service can read it back. Older backends that require removal from a root-owned directory will refuse `FILES_OUT` on this image.
 
-If the image is already imported, set `DIAGRAM_IMAGE` to its exact imported reference and skip preparation. Otherwise, an operator with registry and group permissions can prepare it as follows. Set `REGISTRY` to the registry host and `REVISION` to a new, unused revision. Check the [image notices](../../../images/azure-diagrams-sandbox/README.md#notices-and-support) before distributing it.
+If the image is already imported, set `DIAGRAM_IMAGE` to its exact imported reference and skip preparation. For a published image, [verify the release](../../../images/azure-diagrams-sandbox/README.md#selecting-a-release), set `DIAGRAM_IMAGE` to its digest reference and proceed directly to import. For a local build, an operator with registry and group permissions can prepare it as follows. Set `REGISTRY` to the registry host and `REVISION` to a new, unused revision. Check the [image notices](../../../images/azure-diagrams-sandbox/README.md#notices-and-support) before distributing it.
 
 ```bash
 export DIAGRAM_IMAGE="${REGISTRY:?}/azure-diagrams:${REVISION:?}"
@@ -55,7 +55,7 @@ For a fresh Azure PNG, one graph call handles layout and rendering. Choose `crea
 
 ## Tests
 
-Run `uv run --locked pytest -q tests/test_sample_azure_diagrams.py` for offline checks. The two live cases require explicit opt-in and verify UID/GID 10001 in the sandbox that renders the PNG. The ACAS case uses the same group settings and incurs the same costs as the sample.
+Run `uv run --locked pytest -q tests/test_sample_azure_diagrams.py` for offline checks. Each opt-in command renders `web`, `nested` and `fanout` and checks UID/GID 10001 in each rendering sandbox. The ACAS command creates three billable microVMs using the group settings above. It checks the HTTP policy and a proxy denial for `https://mcr.microsoft.com/v2/` inside each rendering sandbox. A separate Azure client confirms each sandbox is gone after disposal. See the [live results](../../../docs/sandbox/research/acas-backend.md#non-root-diagram-outputs-on-azure) for the tested digest and output hashes.
 
 ```bash
 MAF_DOCKER_DIAGRAM_LIVE=1 MAF_DOCKER_DIAGRAM_IMAGE=maf-azure-diagrams:local uv run --locked pytest -q tests/test_sample_azure_diagrams.py -k docker
