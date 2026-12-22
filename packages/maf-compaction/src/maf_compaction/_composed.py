@@ -102,7 +102,7 @@ from ._judge_policy import RecordRoleIdentity, RecordRolePolicy
 from ._media import MediaTokenEstimator, annotate_token_counts, structural_counter
 from ._merge_coverage import LossyMerge, MergeCoverage
 from ._offload import off_loop, steps_locked
-from ._pass_seconds import PassSeconds, PassStage
+from ._pass_seconds import PassSeconds, PassStage, WalkCount, walk_summary
 from ._persisted_view import (
     join_layouts,
     names_sources,
@@ -2984,6 +2984,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._stored_pass = False
         self._stored_chain_handed = False
         self._pass_seconds: PassSeconds | None = None
+        # What the walks of the record edits did in the pass in hand, for its log line.
+        self._walk_counts: Counter[WalkCount] = Counter()
         self._saved_view: dict[str, Any] | None = None
         self._saved_view_source = PASS_MODE_SAVED
         self._calls_resumed = 0
@@ -3089,6 +3091,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         worker._merge_coverage.answers = []
         worker._carried = None
         worker._pass_seconds = None
+        worker._walk_counts = Counter()
         worker._saved_view = None
         worker._request_budget = ContextVar("background_record_budget", default=budget)
         worker._chain_deadline = ContextVar("background_record_deadline", default=None)
@@ -3124,11 +3127,22 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     def _timed_stored_pass(self) -> Generator[None]:
         """Time the stored-history pass run inside and log its stages on one INFO line."""
         seconds = self._pass_seconds = PassSeconds()
+        self._walk_counts = Counter()
         try:
             yield
         finally:
             self._pass_seconds = None
-            logger.info("Compaction stored pass: seconds: %s", seconds.summary())
+            walked = self._walk_note().removeprefix("; ")
+            logger.info(
+                "Compaction stored pass: %sseconds: %s",
+                f"{walked}; " if walked else "",
+                seconds.summary(),
+            )
+
+    def _walk_note(self) -> str:
+        """What the pass's walks of the record edits did, as its log line names it."""
+        walked = walk_summary(self._walk_counts)
+        return f"; record edits: {walked}" if walked else ""
 
     def _log_merge_events(
         self,
@@ -3161,6 +3175,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             events += f"; refetchable={refetchable}"
         if mode is not None and self._host_groups:
             events += f"; host edits: groups={self._host_groups}"
+        if mode is not None:
+            events += self._walk_note()
         if mode is None:
             logger.info("%s: merge events: %s.", prefix, events)
         else:
@@ -4738,6 +4754,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         results, arguments = self.resource_results_shortened, self.resource_arguments_shortened
         held = self.resource_edits_held
         seconds = self._pass_seconds = PassSeconds()
+        self._walk_counts = Counter()
         try:
             # Bound before a view is resumed, which reads the marks of what it hides.
             async with handed_form(messages) if self._host_strategies else nullcontext():
@@ -6957,6 +6974,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     ) -> bool | None:
         changed = False
         restored_view = False
+        counts = self._walk_counts
+        counts[WalkCount.WALKS] += 1
+        counts[WalkCount.EDITS] += len(self._record_order)
         base = ReplayView(messages, key_cache=MessageKeyCache() if key_cache is None else key_cache)
         base.invalid_summary_ids = self.user_turns.invalid_replay_summaries(
             messages, cache=base.summary_cache
@@ -7004,6 +7024,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 restored_summaries.add(summaries)
             record_indices = self._held_record_replacements(base, edit_index)
             if record_indices is None:
+                counts[WalkCount.HELD] += 1
                 continue
             # Answers what _match_record_edit's staged-replacement refusal would, without the view.
             if (
@@ -7011,9 +7032,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 and edit.members
                 and not self._available_record_members(base).intersection(edit.members)
             ):
+                counts[WalkCount.UNAVAILABLE] += 1
                 continue
             # A window matches only with every member in it, so one gone rules the edit out.
             if edit.members and not self._possible_record_members(base).issuperset(edit.members):
+                counts[WalkCount.GONE] += 1
                 continue
             prerequisites = (
                 tuple(edit.summaries),
@@ -7028,6 +7051,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     del candidates[staged]
                 view = self._record_replay_view(base, edit, record_indices)
                 candidates[prerequisites] = view
+                counts[WalkCount.STAGED] += view is not base
             with view.bindings.capture() if view is not base else nullcontext():
                 if self._keep_shedding(
                     view.messages,
@@ -7035,14 +7059,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     group_lookup=view.shed_lookup() if edit.shed_groups else None,
                     view=view,
                 ):
+                    counts[WalkCount.SHED] += 1
                     view.invalidate()
                     if view is base:
                         candidates.clear()
                         restored_summaries.clear()
                         changed = True
+            counts[WalkCount.TRIED] += 1
             matched = self._match_record_edit(view, edit)
             if matched is None:
                 continue
+            counts[WalkCount.MATCHED] += 1
             view, groups = matched
             plans = self._record_replacement_plans(view, edit, groups)
             if not self._record_replacement_positions(view, plans):
@@ -7220,6 +7247,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             ):
                 break
             if index != start:
+                # The first was compared and counted by the walk that found its window.
+                self._walk_counts[WalkCount.TRIED] += 1
                 match = replay_match(
                     view.messages,
                     eligible,
@@ -7245,6 +7274,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self.tool_results._apply_merges(  # pyright: ignore[reportPrivateUsage]
             view.messages, merges, active_record_groups(view.messages), {}, view.key_cache
         )
+        self._walk_counts[WalkCount.MATCHED] += len(merges) - 1
         return start + len(merges)
 
     @staticmethod
@@ -7291,6 +7321,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             for index, message in enumerate(view.messages)
         ):
             return None
+        self._walk_counts[WalkCount.RECOVERED] += 1
         candidate = view.fork()
         released = False
         for index in owned:
@@ -7396,6 +7427,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         source_view = base
         owned = self._owned_record_exclusions(base.messages)
         if owned:
+            self._walk_counts[WalkCount.INDEXED] += 1
             source_view = base.fork()
             for index in owned:
                 set_excluded(source_view.messages[index], excluded=False)

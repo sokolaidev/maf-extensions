@@ -18,6 +18,7 @@ from test_pass_cost import _applied, _counting, _state
 from test_record_budget import _sent, _size, _strategy, _Summarizer, _tool_group
 
 from maf_compaction._composed import ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+from maf_compaction._pass_seconds import WalkCount
 from maf_compaction._record_replay import ReplayView, replacement_identity
 from maf_compaction._toolsummary import CONSOLIDATE_EXCLUDE_REASON
 
@@ -104,8 +105,12 @@ async def test_applied_replay_rechecks_sources_and_outputs_on_the_next_history(c
             ):
                 set_excluded(message, excluded=False)
     _size(messages)
+    strategy._walk_counts.clear()
 
     assert strategy._replay_record_edits(messages)
+    # A copy made to look again with excluded records put back is counted, found or not.
+    recovered = strategy._walk_counts[WalkCount.RECOVERED]
+    assert recovered == (1 if change in {"one-source", "lost-outputs"} else 0)
     strategy._keep_shedding(messages)
 
     assert _sent(messages) == expected
