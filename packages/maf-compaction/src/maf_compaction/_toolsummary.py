@@ -79,6 +79,7 @@ from ._artifacts import (
     is_written_record,
     normalize_compaction_artifacts,
 )
+from ._handed_form import handed_contents_digest
 from ._host_sources import host_occurrence_keys
 from ._maf_persistence import as_compaction_context, run_with_deferred_persistence
 from ._media import MEDIA_TYPES, annotate_token_counts
@@ -2477,6 +2478,14 @@ class CoverageSources:
     handed: Handed | None
     forms: dict[int, str | None] | None = None
 
+    def editing(self, message: Message) -> None:
+        """A direct pass has no Handed view. Keep the form before its first in-place edit."""
+        if self.forms is None:
+            self.forms = {}
+        key = id(message.contents)
+        if key not in self.forms:
+            self.forms[key] = handed_contents_digest(message.contents)
+
     def digest(self, message: Message) -> str | None:
         if self.forms is None:
             self.forms = (
@@ -2487,7 +2496,7 @@ class CoverageSources:
         key = id(message.contents)
         if key in self.forms:
             return self.forms[key]
-        return content_digest(message.contents)
+        return handed_contents_digest(message.contents)
 
 
 pass_coverage: ContextVar[CoverageSources | None] = ContextVar("pass_coverage", default=None)
@@ -4358,6 +4367,10 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         batch = _CoveredGroups(length, digest, positions)
         if batch not in self._covered:
             self._covered = (*self._covered, batch)
+
+    @property
+    def has_coverage_exclusions(self) -> bool:
+        return bool(self._covered)
 
     def replay_coverage(self, messages: list[Message]) -> bool:
         """Restore accepted whole-group exclusions before any size-triggered edits."""

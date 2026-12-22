@@ -174,7 +174,7 @@ from ._record_replay import (
 )
 from ._record_role_cache import RecordRoleCache
 from ._record_roles import RecordRoleJudge, RecordRolePass, RecordRoleReport
-from ._refetchable import notice_plan, notice_settings
+from ._refetchable import NoticeEdit, notice_plan, notice_settings
 from ._request import RequestOverhead
 from ._saved_view import _VERSION as SAVED_VIEW_VERSION  # pyright: ignore[reportPrivateUsage]
 from ._saved_view import (
@@ -5647,6 +5647,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """
         # First, so an edit that merged or rewrote one of these records finds it.
         written = self._replay_written_records(messages)
+        # A writer's marks and input labels need the edited form. Once covered, a group
+        # is no longer visible to either edit planner.
+        if written and self.tool_results.has_coverage_exclusions:
+            replayed_inputs, _ = self._replay_result_edits(messages, plan_new=False)
+            if replayed_inputs:
+                self._remeasured(messages)
         replayed = self.tool_results.replay_coverage(messages) or bool(written)
         # Those dropped before any edit; a walk drops the rest where each edit found them.
         dropped = self._keep_dropped(messages, before_edit=0, returned=False)
@@ -5689,6 +5695,36 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             frozenset(self._dropped_records.items()),
         )
 
+    def _before_edit(self) -> Callable[[Message], None] | None:
+        if self._pass_handed is not None:
+            return self._pass_handed.editing
+        sources = pass_coverage.get()
+        return None if sources is None else sources.editing
+
+    def _replay_result_edits(
+        self, messages: list[Message], *, plan_new: bool
+    ) -> tuple[bool, list[NoticeEdit]]:
+        """Restore accepted edits in order, optionally planning fresh notices in the band."""
+        before_edit = self._before_edit()
+        stage = self._superseded
+        changed = False
+        if stage is not None and stage.has_accepted_edits:
+            changed = stage.apply(messages, before_edit=before_edit, replay_only=True)
+        fresh: list[NoticeEdit] = []
+        if plan_new or self._refetchable_edits:
+            band = (
+                self.tool_results.unrecorded_groups(messages, refetchable=True) if plan_new else []
+            )
+            replay, fresh = notice_plan(
+                messages, self._refetch_notices, band, self._refetchable_edits
+            )
+            edits = sum(edit.apply(before_edit) for edit in replay)
+            self._refetchable_results += edits
+            changed = changed or bool(edits)
+        if self._pass_handed is not None:
+            self._pass_handed.edited()
+        return changed, fresh
+
     def _apply_refetchable(
         self,
         messages: list[Message],
@@ -5697,26 +5733,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         ordinary: HostBudget = None,
     ) -> tuple[bool, bool, int]:
         """Return whether the list changed, whether any edit was replayed, and the new size."""
-        handed = self._pass_handed
-        before_edit = None if handed is None else handed.editing
-        stage = self._superseded
-        resources_replayed = False
-        if stage is not None and stage.has_accepted_edits:
-            # Replaying also repairs the repeated-result notices.
-            resources_replayed = stage.apply(messages, before_edit=before_edit, replay_only=True)
-        band = self.tool_results.unrecorded_groups(messages, refetchable=True)
-        replay, fresh = notice_plan(messages, self._refetch_notices, band, self._refetchable_edits)
         # Measure the prompt as last sent before deciding to edit across retained reasoning.
-        edits = sum(edit.apply(before_edit) for edit in replay)
-        replayed = bool(edits) or resources_replayed
+        replayed, fresh = self._replay_result_edits(messages, plan_new=True)
         if replayed:
             entry_tokens = self._remeasured(messages)
+        new = 0
         if fresh and entry_tokens > trigger_tokens:
+            before_edit = self._before_edit()
             yielding = self.overflow_policy == "shed" and host_over_budget(
                 messages, entry_tokens, self._budget, ordinary
             )
             barrier = -1 if yielding else _last_reasoning_index(messages)
-            new = 0
             for edit in fresh:
                 if edit.start > barrier and edit.shrinks(self.tokenizer):
                     written = edit.apply(before_edit)
@@ -5724,12 +5751,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         self._refetchable_edits.add(edit.key)
                         new += written
             if new:
-                edits += new
+                self._refetchable_results += new
+                if self._pass_handed is not None:
+                    self._pass_handed.edited()
                 entry_tokens = self._remeasured(messages)
-        if handed is not None:
-            handed.edited()
-        self._refetchable_results += edits
-        return bool(edits) or resources_replayed, replayed, entry_tokens
+        return bool(new) or replayed, replayed, entry_tokens
 
     def _supersede(
         self, messages: list[Message], entry_tokens: int, trigger_tokens: int, yielding: bool
@@ -5744,7 +5770,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._resources_latched = True
         # Its edits follow the handing, and are told from a host's by the list as handed.
         handed = self._pass_handed
-        before_edit = None if handed is None else handed.editing
+        before_edit = self._before_edit()
         # Over budget the prompt must shrink whatever the cache holds.
         hold = entry_tokens <= self._budget
         replayed = False
@@ -5842,7 +5868,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 repaired = stage.repair_repeated_results(
                     messages,
                     across_reasoning=across_reasoning,
-                    before_edit=None if handed is None else handed.editing,
+                    before_edit=self._before_edit(),
                 )
                 if handed is not None and repaired:
                     handed.edited()
@@ -5951,7 +5977,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         ``"shed"`` lets it edit at or before the last retained reasoning block.
         """
         handed = self._pass_handed
-        before_edit = None if handed is None else handed.editing
+        before_edit = self._before_edit()
         _, fresh = notice_plan(
             messages, self._refetch_notices, [], self._refetchable_edits, anywhere=True
         )

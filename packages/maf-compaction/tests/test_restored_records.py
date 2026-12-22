@@ -38,7 +38,7 @@ from test_record_budget import (
 )
 from test_superseded import _exchange, _reasoning, _result_of
 
-from maf_compaction import CompactionStack, RecallGate
+from maf_compaction import CompactionStack, RecallGate, ResourceTool
 from maf_compaction._composed import (
     DROPPED_RECORDS_KEY,
     RECORDS_RESTORED_EVENT,
@@ -73,6 +73,7 @@ def _strategy(
     host_strategies: dict[str, Any] | None = None,
     over_budget_target_fraction: float = 1.0,
     drop_records: bool = True,
+    resource_tools: tuple[ResourceTool, ...] = (),
 ) -> _Composed:
     return _Composed(
         tokenizer=TOKENIZER,
@@ -95,6 +96,7 @@ def _strategy(
         overflow_policy=policy,
         harder_attempts=0,
         refetchable_tools={"search": NOTICE},
+        resource_tools=resource_tools,
         drop_records_over_budget=drop_records,
         host_strategies=host_strategies,
         over_budget_target_fraction=over_budget_target_fraction,
@@ -378,6 +380,31 @@ async def test_replaying_notices_is_not_an_edit_a_record_returns_on() -> None:
         strategy.decision_state().dropped_records == cold.strategy.decision_state().dropped_records
     )
     assert _sent(stored) == _sent(live)
+
+
+@pytest.mark.parametrize("resource", [False, True], ids=["refetch", "repeated-result"])
+async def test_direct_call_replays_coverage_over_unshortened_results(resource: bool) -> None:
+    tools = (ResourceTool("read", repeated_results=True, repeated_result_min_chars=1),)
+    prefix = (
+        [*_exchange("s0", "read", {}, "hit " * 120), *_exchange("s1", "read", {}, "hit " * 120)]
+        if resource
+        else _batch(words=120)
+    )
+    original = _recorded(2)
+    original[2:2] = prefix
+    live = copy.deepcopy(original)
+    budget = _size(copy.deepcopy(original))
+    stack = _stack(budget, "shed", trigger=0.5, resource_tools=tools)
+    assert isinstance(stack.strategy, _Composed)
+    await stack.strategy(live)
+    assert _result_of(live, "s0").result != _result_of(original, "s0").result
+    assert stack.strategy.tool_results.decision_state().covered
+
+    cold = _stack(2 * budget, "shed", resource_tools=tools)
+    cold.restore(json.loads(json.dumps(stack.to_dict())))
+    assert isinstance(cold.strategy, _Composed)
+    await cold.strategy(original)
+    assert _sent(original) == _sent(live)
 
 
 @pytest.mark.parametrize("restart", [False, True])
