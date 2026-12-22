@@ -4961,7 +4961,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         declined: SettledDecline,
         edits: tuple[str, ...] = (),
     ) -> tuple[bool, SettledTools | SettledDecline | None]:
-        """Reuse a settled prefix only across complete, independent tool exchanges.
+        """Reuse a settled prefix across independent tool rounds and assistant/user exchanges.
 
         ``declined`` is why the pass before left no settled prefix, and ``edits`` the parts of
         that pass that changed the list. Returns whether the pass changed the list, and the
@@ -4979,6 +4979,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     trigger=int(self._budget * self.tool_results.trigger_fraction),
                     shed_ids=self._shed_ids,
                     shed_groups=self._shed_groups,
+                    host_exclusions=bool(self._host_decisions.excluded),
                 )
         if isinstance(tokens, SettledDecline):
             named: tuple[str, ...] = ()
@@ -5648,7 +5649,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     messages,
                     entry_tokens=entry_tokens,
                     prompt_tokens=entry_tokens,
-                    clock=steady.responses + steady.added_rounds(messages),
+                    clock=steady.responses + steady.added_responses(messages),
                 )
             return replay, entry_tokens, holding
         prompt_tokens = included_token_count(messages)

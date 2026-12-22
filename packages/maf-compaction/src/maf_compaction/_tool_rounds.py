@@ -1,4 +1,4 @@
-"""Recognize independent tool rounds appended to an unchanged, settled history."""
+"""Recognize independent tool rounds and exchanges appended to a settled history."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from typing import Any, cast
 
 from agent_framework import Content, Message, TokenizerProtocol
 from agent_framework._compaction import (
+    EXCLUDE_REASON_KEY,
     EXCLUDED_KEY,
     GROUP_ANNOTATION_KEY,
     GROUP_TOKEN_COUNT_BASIS_KEY,
@@ -22,10 +23,11 @@ from agent_framework._compaction import (
     included_token_count,
 )
 
-from ._artifacts import RECORD_MARKER
+from ._artifacts import RECORD_MARKER, is_compaction_echo
 from ._media import annotate_token_counts
 from ._preserve import (
     _ATTRIBUTION_KEY,  # pyright: ignore[reportPrivateUsage]
+    HOST_CLAIM_KEY,
     PRESERVE_REASON_KEY,
     PRESERVED_KEY,
     is_preserved,
@@ -35,6 +37,7 @@ from ._shed import positional_shed_sources, unique_shed_groups
 from ._toolsummary import (
     PRESERVE_REASON_UNRECORDED,
     RECALL_TOOL_NAME,
+    _completed_user_boundary,  # pyright: ignore[reportPrivateUsage]
     _droppable_groups_after,  # pyright: ignore[reportPrivateUsage]
     _newest_record_identity,  # pyright: ignore[reportPrivateUsage]
     active_record_groups,
@@ -66,9 +69,15 @@ class SettledDecline(StrEnum):
     COUNT_DRIFT = "the pass before measured a different size than it left"
     #: The pass before left a list other than the one this call took up.
     VIEW_LENGTH = "the pass before left a list of another length"
-    # The last round of the pass before, or a round added since, is not plain tool calls:
-    #: not an assistant message followed by a tool message,
+    # The boundary pair or an added pair is not an independent tool round or exchange.
     NOT_A_PAIR = "a round is not a call message followed by one tool message"
+    EXCHANGE_CONTENT = "an assistant/user exchange is not a plain reply followed by user text"
+    EXCHANGE_PROPERTIES = "an assistant/user exchange carries a restricted property"
+    EXCHANGE_EXCLUDED = "an assistant/user exchange is excluded or stands in a summary"
+    EXCHANGE_ECHO = "an assistant/user exchange echoes a compaction artifact"
+    EXCHANGE_RECORD = "an assistant/user exchange completes a turn with record reasoning"
+    EXCHANGE_HOST = "an assistant/user exchange needs host exclusions replayed"
+    EXCHANGE_ID = "an assistant/user exchange reuses an earlier id"
     #: a message carries a property other than attribution, exclusion and grouping,
     HOST_PROPERTIES = "a round's message carries another property"
     #: a message is excluded or stands in a summary,
@@ -89,8 +98,7 @@ class SettledDecline(StrEnum):
     UNANSWERED = "a round's results do not answer its calls one for one"
     #: A record stands in the last round of the pass before.
     RECORD_AT_TAIL = "a record stands in the last round"
-    #: The last round is not a group of its own, or the kept head is not yet full.
-    GROUPING = "the last round is not its own group or the kept head is not full"
+    GROUPING = "the last pair is not independent or the kept head is not full"
     #: One message object is listed twice, or a shed member is not in the list.
     SHARED_MESSAGES = "a message object is listed twice or a shed member is missing"
     #: A round reuses an id an earlier message holds.
@@ -100,7 +108,7 @@ class SettledDecline(StrEnum):
     #: The record journal, shed sets, decisions or settings moved since the pass before.
     POLICY = "the decisions or settings moved"
     #: The list is not the one the pass before left plus whole rounds.
-    NOT_APPENDED = "the list is not the last one plus whole rounds"
+    NOT_APPENDED = "the list is not the last one plus whole tool rounds or assistant/user exchanges"
     #: Messages share property or annotation objects.
     SHARED_PROPERTIES = "messages share property objects"
     #: A message the pass before left changed since.
@@ -113,8 +121,7 @@ class SettledDecline(StrEnum):
     WITHIN_BUDGET = "the list is no longer over the budget"
     #: The list crossed the record trigger since the pass before.
     TRIGGER = "the list crossed the record trigger"
-    #: The round the pass before ended on was shed.
-    SHED = "the last round was shed"
+    SHED = "a boundary or added group was shed"
 
 
 def _freeze(value: Any) -> Any:
@@ -171,11 +178,19 @@ def _contents(message: Message) -> Any:
 _ROUND_PROPERTIES = frozenset({_ATTRIBUTION_KEY, EXCLUDED_KEY, GROUP_ANNOTATION_KEY})
 #: The properties of the hold the chain puts on a round no record covers before it falls back.
 _HOLD_PROPERTIES = frozenset({PRESERVED_KEY, PRESERVE_REASON_KEY})
+_USER_RESERVED = _HOLD_PROPERTIES | {EXCLUDE_REASON_KEY, HOST_CLAIM_KEY}
 
 #: The reasons :func:`_ordinary_call_ids` refuses a round for.
 ROUND_SHAPES = frozenset(
     {
         SettledDecline.NOT_A_PAIR,
+        SettledDecline.EXCHANGE_CONTENT,
+        SettledDecline.EXCHANGE_PROPERTIES,
+        SettledDecline.EXCHANGE_EXCLUDED,
+        SettledDecline.EXCHANGE_ECHO,
+        SettledDecline.EXCHANGE_RECORD,
+        SettledDecline.EXCHANGE_HOST,
+        SettledDecline.EXCHANGE_ID,
         SettledDecline.HOST_PROPERTIES,
         SettledDecline.EXCLUDED_OR_SUMMARY,
         SettledDecline.CALL_CONTENT,
@@ -224,25 +239,34 @@ def _plain_result(answer: Content) -> bool:
 def _ordinary_call_ids(
     call: Message, result: Message, *, held: bool = False
 ) -> tuple[str, ...] | SettledDecline:
-    """A complete ordinary exchange cannot answer a declaration outside its round.
+    """Return declared call ids, an empty tuple for a plain reply and user text, or a refusal.
 
     A round is one call message and the tool message that answers each of its calls once, in
     any order. ``held`` admits the hold a chain that ran over the budget left on the round.
 
-    Returns the call ids as declared, or why the round is not plain tool calls and their results.
+    Only the user message admits host properties. The next pass compares them in _state.
     """
-    if call.role != "assistant" or result.role != "tool" or not result.contents:
+    exchange = result.role == "user"
+    if call.role != "assistant" or (
+        not exchange and (result.role != "tool" or not result.contents)
+    ):
         return SettledDecline.NOT_A_PAIR
     for message in (call, result):
         extra = message.additional_properties.keys() - _ROUND_PROPERTIES
-        if held and _held_unrecorded(message):
+        if exchange and message is result:
+            extra = {
+                key
+                for key in extra
+                if key in _USER_RESERVED or key.startswith(("maf_compaction_", "_maf_"))
+            }
+        elif held and not exchange and _held_unrecorded(message):
             extra -= _HOLD_PROPERTIES
         if extra:
-            return SettledDecline.HOST_PROPERTIES
-        if message.additional_properties.get(EXCLUDED_KEY):
-            return SettledDecline.EXCLUDED_OR_SUMMARY
+            return (
+                SettledDecline.EXCHANGE_PROPERTIES if exchange else SettledDecline.HOST_PROPERTIES
+            )
         annotation = message.additional_properties.get(GROUP_ANNOTATION_KEY, {})
-        if any(
+        if message.additional_properties.get(EXCLUDED_KEY) or any(
             key in annotation
             for key in (
                 SUMMARY_OF_GROUP_IDS_KEY,
@@ -250,7 +274,20 @@ def _ordinary_call_ids(
                 SUMMARIZED_BY_SUMMARY_ID_KEY,
             )
         ):
-            return SettledDecline.EXCLUDED_OR_SUMMARY
+            return (
+                SettledDecline.EXCHANGE_EXCLUDED if exchange else SettledDecline.EXCLUDED_OR_SUMMARY
+            )
+    if exchange:
+        if (
+            not any(c.type == "text" for c in call.contents)
+            or any(c.type not in {"text", "text_reasoning"} or c.items for c in call.contents)
+            or not result.contents
+            or any(c.type != "text" or c.items for c in result.contents)
+        ):
+            return SettledDecline.EXCHANGE_CONTENT
+        if is_compaction_echo(call):
+            return SettledDecline.EXCHANGE_ECHO
+        return ()
     calls = [c for c in call.contents if c.type == "function_call"]
     if not calls or any(
         c.type not in {"text", "text_reasoning", "function_call"} or c.items for c in call.contents
@@ -280,12 +317,24 @@ def _ordinary_call_ids(
     return tuple(declared_ids)
 
 
+def _pair_ids(first: Message, second: Message) -> set[str]:
+    ids = {m.message_id for m in (first, second) if m.message_id}
+    ids.update(
+        name
+        for m in (first, second)
+        for part in m.contents
+        for name in (part.call_id, part.id)
+        if name
+    )
+    return ids
+
+
 @dataclass
 class SettledTools:
     """Inputs of a per-call pass whose outgoing history needed no further edit.
 
-    The last tool round stays outside the prefix total because the store can change where its
-    exclusion flags last and which positional ids its token counts include.
+    The last pair stays outside the prefix total because the store can change its exclusion
+    flags and positional ids. An exchange occupies two singleton groups, a tool round one group.
 
     A pass the closing budget check refused settles too when no part of it edited the list. Its
     decisions stand as they would under the budget; only the chain and the closing check, which
@@ -310,6 +359,7 @@ class SettledTools:
     refused_properties: tuple[str, ...] = ()
     #: Whether the pass left the list over the budget.
     over_budget: bool = False
+    active_record_reasoning: bool = False
 
     @classmethod
     def capture(
@@ -334,10 +384,12 @@ class SettledTools:
             return SettledDecline.RECORD_AT_TAIL
         groups = group_messages(messages)
         start = len(messages) - 2
+        boundary_groups = 1 if shape else 2
         if (
-            groups[-1]["start_index"] != start
+            groups[-boundary_groups]["start_index"] != start
             or sum(
-                not stands_in(messages[g["start_index"] : g["end_index"] + 1]) for g in groups[:-1]
+                not stands_in(messages[g["start_index"] : g["end_index"] + 1])
+                for g in groups[:-boundary_groups]
             )
             < head
         ):
@@ -349,16 +401,8 @@ class SettledTools:
         ):
             return SettledDecline.SHARED_MESSAGES
         for index, message in enumerate(messages):
-            if index == start:
-                boundary = messages[start:]
-                if any(m.message_id in ids for m in boundary) or any(
-                    name in ids
-                    for m in boundary
-                    for part in m.contents
-                    for name in (part.call_id, part.id)
-                    if name
-                ):
-                    return SettledDecline.REUSED_ID
+            if index == start and not ids.isdisjoint(_pair_ids(messages[-2], messages[-1])):
+                return SettledDecline.REUSED_ID if shape else SettledDecline.EXCHANGE_ID
             if message.message_id:
                 ids.add(message.message_id)
             for part in message.contents:
@@ -370,6 +414,8 @@ class SettledTools:
                 } or any(item.type != "text" or item.items for item in part.items or []):
                     return SettledDecline.CONTENT
                 ids.update(value for value in (part.call_id, part.id) if value)
+        records = active_record_groups(messages)
+        completed_before = _completed_user_boundary(messages)
         return cls(
             states=[
                 (_state(m, check_attribution=i < start), _token_count(m))
@@ -382,7 +428,10 @@ class SettledTools:
             identity=_newest_record_identity(messages),
             pending=_droppable_groups_after(messages, anchor),
             responses=responses,
-            records=len(active_record_groups(messages)),
+            records=len(records),
+            active_record_reasoning=any(
+                g["end_index"] >= completed_before and g["has_reasoning"] for g in records
+            ),
             triggered=triggered,
             over_budget=over_budget,
             shed_positions=[
@@ -400,6 +449,7 @@ class SettledTools:
         trigger: int,
         shed_ids: set[str],
         shed_groups: set[str],
+        host_exclusions: bool = False,
     ) -> int | SettledDecline:
         """Measure an independent continuation, or say why it defers to the full pass."""
         start = len(self.states)
@@ -416,14 +466,21 @@ class SettledTools:
         seen = set[str]()
         for index in range(start, len(messages), 2):
             call, result = messages[index : index + 2]
-            identities = _ordinary_call_ids(call, result)
-            if isinstance(identities, SettledDecline):
+            shape = _ordinary_call_ids(call, result)
+            names = _pair_ids(call, result)
+            reused = not self.ids.isdisjoint(names) or not seen.isdisjoint(names)
+            # Completing a turn can make a reasoning-bearing record eligible for replay.
+            if not shape:
+                if self.active_record_reasoning:
+                    shape = SettledDecline.EXCHANGE_RECORD
+                elif host_exclusions:
+                    shape = SettledDecline.EXCHANGE_HOST
+                elif reused:
+                    shape = SettledDecline.EXCHANGE_ID
+            if isinstance(shape, SettledDecline):
                 self.refused_properties = round_properties(call, result)
-                return identities
-            ids = {*identities, call.message_id, result.message_id}
-            ids.update(part.id for part in call.contents if part.id)
-            names = {value for value in ids if value}
-            if not self.ids.isdisjoint(names) or not seen.isdisjoint(names):
+                return shape
+            if reused:
                 return SettledDecline.REUSED_ID
             seen.update(names)
         count_from = start - 2
@@ -457,20 +514,30 @@ class SettledTools:
         return tokens
 
     def shed_sources(self, messages: list[Message]) -> list[tuple[str, list[Message]]]:
+        # A repeated prompt can also invalidate an earlier singleton's unique fingerprint.
+        if any(m.role == "user" for m in messages[len(self.states) :]):
+            sources = positional_shed_sources(messages)
+            positions = {id(m): i for i, m in enumerate(messages)}
+            self.shed_positions = [
+                (key, tuple(positions[id(m)] for m in members)) for key, members in sources
+            ]
+            return sources
         for i in range(len(self.states), len(messages), 2):
             for key, _ in positional_shed_sources(messages[i : i + 2]):
                 self.shed_positions.append((key, (i, i + 1)))
         return [(key, [messages[i] for i in positions]) for key, positions in self.shed_positions]
 
     def added_rounds(self, messages: list[Message]) -> int:
+        return sum(m.role == "tool" for m in messages[len(self.states) + 1 :: 2])
+
+    def added_responses(self, messages: list[Message]) -> int:
         return (len(messages) - len(self.states)) // 2
 
     def extend(
         self, messages: list[Message], tokens: int, policy: tuple[Any, ...], *, over_budget: bool
     ) -> None:
-        added = self.added_rounds(messages)
-        self.pending += added
-        self.responses += added
+        self.pending += self.added_rounds(messages)
+        self.responses += self.added_responses(messages)
         start = len(self.states) - 2
         self.states[start:] = [
             (
