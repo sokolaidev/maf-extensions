@@ -1352,6 +1352,15 @@ def test_persistent_control_session_requires_finite_budget(probe, seconds):
         "expiry_after",
         "detach_expiry",
         "detach_fresh_delivered",
+        "reattach_refused",
+        "reattach_same_digest",
+        "reattach_disconnected",
+        "reattach_refusal_hit",
+        "reattach_wrong_bearer",
+        "reattach_replaced",
+        "reattach_mint_changed",
+        "reattach_expiry",
+        "reattach_fresh_refused",
         "profile_no_revocation",
         "profile_transport",
         "profile_expiry_before",
@@ -1422,6 +1431,7 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
         clock=0,
         attached=False,
         attaches=0,
+        reattach_actions=[],
         epoch=1,
         requests=0,
         winner_captures=0,
@@ -1602,7 +1612,7 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
 
         def update_path(self, client, path, record):
             state.path = path
-            state.pending = fault is None
+            state.pending = fault in (None, "reattach_refused", "reattach_same_digest")
             state.restoring = path == "/provider/**"
             if fault == "profile_expiry_before":
                 state.now = state.issuer.latest["expires_at"] - 34
@@ -1679,13 +1689,32 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
                         state.clock += 31
                     return "before-reattach"
                 return "winning-reference"
+            if slot == "current":
+                if state.attaches == 2:
+                    state.reattach_actions.append("capture")
+                self.current = (
+                    "before-reattach"
+                    if state.attaches == 1 or fault == "reattach_same_digest"
+                    else slot
+                )
+                return self.current
             if fault == "profile_same_reference":
                 return "current"
-            return "before-reattach" if state.attaches == 1 else slot
+            return slot
 
         async def request(self, url, source):
             state.requests += 1
             target = urlsplit(url)
+            reattaching = (
+                state.attaches == 2 and state.path == "/provider/**" and not state.restoring
+            )
+            if reattaching:
+                state.reattach_actions.append(source)
+            saved = reattaching and source == "current" and "capture" not in state.reattach_actions
+            if saved and fault == "reattach_expiry":
+                state.now = state.issuer.latest["expires_at"] - 34
+            if saved and fault == "reattach_mint_changed":
+                state.issuer.snapshot()
             if fault == "rotation_disconnected" and state.issuer.latest["generation"] == 2:
                 return dict(
                     sequence=state.requests, guest={"error": "RemoteDisconnected", "errno": None}
@@ -1732,7 +1761,21 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
                 )
             ):
                 state.clock += 31
-            if source != "none" and (
+            if (
+                reattaching
+                and source == "current"
+                and not saved
+                and fault == "reattach_fresh_refused"
+            ):
+                state.clock += 31
+                response = dict(status=500, body='{"error":"credential_unavailable"}')
+            elif saved and fault == "reattach_disconnected":
+                response = {"error": "RemoteDisconnected", "errno": None}
+            elif saved and fault in ("reattach_refused", "reattach_refusal_hit"):
+                if fault == "reattach_refusal_hit":
+                    origin.append({"path": target.path})
+                response = dict(status=500, body='{"error":"credential_unavailable"}')
+            elif source != "none" and (
                 not state.attached
                 and fault != "detach_fresh_delivered"
                 or source == "original"
@@ -1771,6 +1814,8 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
                     if source == "none"
                     else state.issuer.latest["authorization_sha256"],
                 )
+                if saved and fault == "reattach_wrong_bearer":
+                    row["authorization_sha256"] = state.recovered["authorization_sha256"]
                 origin.append(
                     {**row, "path": "/unexpected"}
                     if fault == "winner_wrong_origin" and state.path in probe.PROFILE_EDIT_PATHS
@@ -1779,6 +1824,9 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
                 response = dict(status=200, body=json.dumps(row))
                 if fault == "retry_bad_echo" and state.issuer.latest["generation"] == 4:
                     response["body"] = "private-response"
+            if source == "current":
+                digest = "replaced" if saved and fault == "reattach_replaced" else self.current
+                return dict(guest=response, reference_sha256=digest)
             return dict(guest=response)
 
         async def close(self):
@@ -1876,14 +1924,14 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
         assert "synthetic-grant-material" not in json.dumps(evidence)
         assert cleanup == ["detach", "guest", "sandbox", "profile"]
         return
-    if fault is None or fault == "generation":
+    if fault in (None, "generation", "reattach_refused", "reattach_same_digest"):
         asyncio.run(probe.measure_credentials(fixture, "10.23.45.67", tmp_path / "ca.pem"))
         assert "credential_observation_failure" not in capsys.readouterr().out
         window = fixture.report["credentials"]["detach_window"]
         assert window["post_revocation"]["outcome"] == "refused"
         assert window["path"] == probe.PROFILE_EDIT_PATHS[0]
         assert window["ack_to_revoked_ns"] >= 0
-        assert state.requests == (27 if fault == "generation" else 28) + len(window["attempts"])
+        assert state.requests == (28 if fault == "generation" else 29) + len(window["attempts"])
         barriers = fixture.report["credentials"]["barriers"]
         assert [
             row["credential_cutover"]["generation"]
@@ -1925,6 +1973,19 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
         )
         assert any("retryable_failure" in row for row in statuses)
         cases = {row["case"]: row for row in fixture.report["credentials"]["cases"]}
+        assert state.reattach_actions == ["original", "current", "capture", "current"]
+        saved = cases["saved_reference_after_reattach"]
+        assert saved["passed"] and saved["generation"] == 5
+        assert saved["outcome"] == (
+            "credential_unavailable" if fault == "reattach_refused" else "bearer_delivered"
+        )
+        (attempt,) = saved["attempts"]
+        assert attempt["matched"]
+        assert attempt["observation"]["reference_sha256"] == "before-reattach"
+        assert saved["fresh_reference_sha256"] == (
+            "before-reattach" if fault == "reattach_same_digest" else "current"
+        )
+        assert cases["reattach_new_reference_reaches_origin"]["passed"]
         for name in (
             "profile_narrowing_revokes_removed_path",
             "profile_restoration_revives_same_current_reference",
@@ -1945,6 +2006,8 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
         match = (
             "expiry"
             if "expiry" in fault
+            else "saved reference or mint changed"
+            if fault in ("reattach_replaced", "reattach_mint_changed")
             else "new launch reference"
             if fault == "winner_old_reference"
             else "did not change the reference"
@@ -1954,6 +2017,7 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
             in (
                 "profile_no_revocation",
                 "detach_fresh_delivered",
+                "reattach_fresh_refused",
                 "profile_retained_old_reference",
                 "restore_no_revive",
                 "restore_narrowed_reference",
@@ -1965,6 +2029,11 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
         with pytest.raises(RuntimeError, match=match):
             asyncio.run(probe.measure_credentials(fixture, "10.23.45.67", tmp_path / "ca.pem"))
         assert not fixture.report["credentials"]["characterization_completed"]
+        if fault.startswith("reattach_"):
+            if fault == "reattach_fresh_refused":
+                assert state.reattach_actions == ["original", "current", "capture", "current"]
+            else:
+                assert state.reattach_actions == ["original", "current"]
         if fault in (
             "rotation_disconnected",
             "retry_bad_echo",
