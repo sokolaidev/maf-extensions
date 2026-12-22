@@ -52,13 +52,15 @@ class PassStage(StrEnum):
 class WalkCount(StrEnum):
     """What a pass's walks of the accepted record edits did, in the order a line names them.
 
-    Each but the first is a count of edits, summed over the pass's walks.
+    Each but the first and :attr:`INDEXED` is a count of edits, summed over the pass's walks.
     """
 
     #: Walks of the journal. A replay made on copies first and then on the list is two.
     WALKS = "walks"
     #: Edits the journal held as each walk began: a pass can accept more after its walks.
     EDITS = "edits"
+    #: Copies of the list made to index what each reshape writes, with excluded records put back.
+    INDEXED = "indexed"
     #: Skipped: a record the edit needs is held by another edit's output.
     HELD = "held"
     #: Skipped: none of the edit's member records is on the list to match.
@@ -71,6 +73,9 @@ class WalkCount(StrEnum):
     SHED = "shed"
     #: Edits compared against the list, after the skips above or as one of a batch of merges.
     TRIED = "tried"
+    #: Edits not found as the list stood, for which a copy of it was made to look again with
+    #: the records an earlier edit had excluded put back.
+    RECOVERED = "recovered"
     #: Edits whose window was found.
     MATCHED = "matched"
 

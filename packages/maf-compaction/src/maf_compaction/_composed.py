@@ -7321,6 +7321,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             for index, message in enumerate(view.messages)
         ):
             return None
+        self._walk_counts[WalkCount.RECOVERED] += 1
         candidate = view.fork()
         released = False
         for index in owned:
@@ -7426,6 +7427,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         source_view = base
         owned = self._owned_record_exclusions(base.messages)
         if owned:
+            self._walk_counts[WalkCount.INDEXED] += 1
             source_view = base.fork()
             for index in owned:
                 set_excluded(source_view.messages[index], excluded=False)

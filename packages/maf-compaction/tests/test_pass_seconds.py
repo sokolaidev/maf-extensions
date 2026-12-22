@@ -90,8 +90,12 @@ def test_walks_are_named_with_the_edits_and_each_count_above_zero() -> None:
     counts = Counter({WalkCount.WALKS: 2, WalkCount.MATCHED: 1, WalkCount.UNAVAILABLE: 7})
     counts[WalkCount.TRIED] += 1
     counts[WalkCount.EDITS] += 10
+    counts[WalkCount.INDEXED] += 2
+    counts[WalkCount.RECOVERED] += 1
 
-    assert walk_summary(counts) == "walks=2 edits=10 unavailable=7 tried=1 matched=1"
+    assert walk_summary(counts) == (
+        "walks=2 edits=10 indexed=2 unavailable=7 tried=1 recovered=1 matched=1"
+    )
     assert walk_summary(Counter({WalkCount.WALKS: 2})) == ""
     assert walk_summary(Counter({WalkCount.TRIED: 1})) == ""
 
@@ -152,7 +156,10 @@ async def test_the_edits_counted_are_those_a_walk_began_with() -> None:
     strategy._replay_record_edits(applied)
     strategy._record_order.extend(strategy._record_order[:1])
 
-    assert strategy._walk_note() == f"; record edits: walks=1 edits={walked} unavailable={walked}"
+    # One copy of the list to index the reshapes, then every edit skipped.
+    assert strategy._walk_note() == (
+        f"; record edits: walks=1 edits={walked} indexed=1 unavailable={walked}"
+    )
 
 
 async def test_a_replay_made_on_copies_first_counts_both_of_its_walks() -> None:
