@@ -44,6 +44,8 @@ class _Wave(_Summarizer):
         if self.out >= self.expected:
             self.full.set()
         try:
+            # Yield while in flight, so requests sent together are counted together.
+            await asyncio.sleep(0)
             if not self.release.is_set():
                 await self.release.wait()
             if first and self.refuse_first:
