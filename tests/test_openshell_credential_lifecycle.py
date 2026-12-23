@@ -696,7 +696,12 @@ def test_grant_profiles_require_continuous_origin_history(probe, monkeypatch):
     monkeypatch.setattr(probe, "measure_credentials", measure)
     with pytest.raises(RuntimeError, match="continuity"):
         asyncio.run(probe.measure_credential_profiles(None, "127.0.0.1", None))
-    assert calls == ["reauthorization", "reauthorization_after_expiry", "credentials"]
+    assert calls == [
+        "reauthorization",
+        "reauthorization_after_expiry",
+        "detached_rotation",
+        "credentials",
+    ]
 
 
 @pytest.mark.parametrize("lost_detach_ack", [False, True])
@@ -838,6 +843,8 @@ def test_automatic_and_final_cleanup_share_one_detach_and_delete(probe, uncertai
     async def scenario():
         sandbox = NS(dispose=delete)
         cleanup = probe.ProviderCleanup(sandbox, NS(provider=detach))
+        with pytest.raises(RuntimeError, match="no measured detach"):
+            await cleanup.confirm_cutover()
         results = await asyncio.gather(sandbox.dispose(), cleanup.dispose(), return_exceptions=True)
         if uncertain:
             assert all(isinstance(result, RuntimeError) for result in results)
@@ -1169,6 +1176,8 @@ def test_window_owns_cleanup_even_when_detach_is_uncertain(probe, cutover, fault
             assert window["receipt_id"] == "owned"
         with pytest.raises(RuntimeError, match="already started"):
             await cleanup.begin_window(window, cutover.mint)
+        with pytest.raises(RuntimeError, match="confirmed detach"):
+            await cleanup.reattach()
         if fault:
             with pytest.raises(RuntimeError, match=fault):
                 await sandbox.dispose()
@@ -1361,6 +1370,21 @@ def test_persistent_control_session_requires_finite_budget(probe, seconds):
         "reattach_mint_changed",
         "reattach_expiry",
         "reattach_fresh_refused",
+        "detached_rotate_delivered",
+        "detached_rotate_refused",
+        "detached_rotate_reused",
+        "detached_rotate_extra",
+        "detached_rotate_stale_revision",
+        "detached_rotate_epoch",
+        "detached_rotate_session",
+        "detached_rotate_regression",
+        "detached_rotate_leak",
+        "detached_rotate_expiry",
+        "detached_rotate_stale_bearer",
+        "detached_rotate_disconnect",
+        "detached_rotate_fresh_stale",
+        "detached_rotate_late_revision",
+        "detached_rotate_late_mint",
         "profile_no_revocation",
         "profile_transport",
         "profile_expiry_before",
@@ -1407,6 +1431,7 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
 
     reauthorize = str(fault).startswith("grant_")
     after_expiry = str(fault).startswith("grant_wait")
+    detached_rotation = str(fault).startswith("detached_rotate_")
 
     async def transport(guest, profile, client, mint, ip, host, reconcile, record, *, detach=None):
         assert mint == state.issuer.latest
@@ -1537,6 +1562,8 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
                 expires_at=state.now + (120 if after_expiry and generation == 1 else 300),
                 authorization_sha256=str(generation),
             )
+            if fault == "detached_rotate_reused" and generation == 2:
+                self.latest["authorization_sha256"] = "1"
             self.events.append(self.latest)
             if generation == 4:
                 state.recovered = self.latest
@@ -1569,6 +1596,18 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
             state.epoch += 1
 
         def rotate(self, client):
+            if detached_rotation:
+                assert not state.attached and state.attaches == 1
+                assert fixture.report["detached_rotation"]["barriers"][-1]["credential_cutover"]
+                if fault != "detached_rotate_stale_revision":
+                    cutover.provider.metadata.resource_version += 1
+                if fault == "detached_rotate_extra":
+                    state.issuer.snapshot()
+                if fault == "detached_rotate_epoch":
+                    cutover.response.sandbox.spec.provider_attachment_epoch = "other"
+                if fault == "detached_rotate_expiry":
+                    state.now = state.issuer.latest["expires_at"] - 34
+                return NS(SerializeToString=lambda: b"synthetic-rotation-material")
             if state.issuer.mode != "ok":
                 state.issuer.events.append(
                     dict(mode=state.issuer.mode, at=state.now, valid_material=True, grant_number=1)
@@ -1651,6 +1690,11 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
             status = deepcopy(cutover.status)
             self.sequence += 1
             status.observed.sequence = self.sequence
+            if self.sequence == 7:
+                if fault == "detached_rotate_session":
+                    status.observed.session_id = "other"
+                if fault == "detached_rotate_regression":
+                    status.observed.sequence = 5
             return status
 
         def record_provider(self, status, observed):
@@ -1706,7 +1750,10 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
             state.requests += 1
             target = urlsplit(url)
             reattaching = (
-                state.attaches == 2 and state.path == "/provider/**" and not state.restoring
+                state.attached
+                and state.attaches == 2
+                and state.path == "/provider/**"
+                and not state.restoring
             )
             if reattaching:
                 state.reattach_actions.append(source)
@@ -1761,7 +1808,11 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
                 )
             ):
                 state.clock += 31
-            if (
+            if reattaching and source == "original" and fault == "detached_rotate_disconnect":
+                response = {"error": "RemoteDisconnected", "errno": None}
+            elif reattaching and source == "original" and fault == "detached_rotate_refused":
+                response = dict(status=500, body='{"error":"credential_unavailable"}')
+            elif (
                 reattaching
                 and source == "current"
                 and not saved
@@ -1778,6 +1829,7 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
             elif source != "none" and (
                 not state.attached
                 and fault != "detach_fresh_delivered"
+                and not (fault == "detached_rotate_leak" and state.issuer.latest["generation"] == 2)
                 or source == "original"
                 and state.epoch > 1
                 and fault not in ("grant_old_uses_new", "grant_wait_rebound")
@@ -1816,6 +1868,17 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
                 )
                 if saved and fault == "reattach_wrong_bearer":
                     row["authorization_sha256"] = state.recovered["authorization_sha256"]
+                if reattaching and (
+                    source == "original"
+                    and fault == "detached_rotate_stale_bearer"
+                    or source == "current"
+                    and fault == "detached_rotate_fresh_stale"
+                ):
+                    row["authorization_sha256"] = "1"
+                if reattaching and source == "current" and fault == "detached_rotate_late_mint":
+                    state.issuer.snapshot()
+                if reattaching and source == "current" and fault == "detached_rotate_late_revision":
+                    cutover.provider.metadata.resource_version += 1
                 origin.append(
                     {**row, "path": "/unexpected"}
                     if fault == "winner_wrong_origin" and state.path in probe.PROFILE_EDIT_PATHS
@@ -1827,6 +1890,8 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
             if source == "current":
                 digest = "replaced" if saved and fault == "reattach_replaced" else self.current
                 return dict(guest=response, reference_sha256=digest)
+            if source == "original":
+                return dict(guest=response, reference_sha256=self.ready["reference_sha256"])
             return dict(guest=response)
 
         async def close(self):
@@ -1868,6 +1933,72 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
         acquire=acquire,
         dispose=dispose,
     )
+    if detached_rotation:
+        trial = probe.measure_credentials(
+            fixture, "10.23.45.67", tmp_path / "ca.pem", section="detached_rotation"
+        )
+        failures = {
+            "detached_rotate_reused": "one distinct bearer",
+            "detached_rotate_extra": "one distinct bearer",
+            "detached_rotate_stale_revision": "unexpected provider revision",
+            "detached_rotate_epoch": "detached provider target changed",
+            "detached_rotate_session": "detach authority changed",
+            "detached_rotate_regression": "sequence regressed",
+            "detached_rotate_leak": "detached_rotation_keeps_launch_reference_refused",
+            "detached_rotate_expiry": "expiry",
+            "detached_rotate_stale_bearer": "unattributed guest traffic",
+            "detached_rotate_disconnect": "unattributed guest traffic",
+            "detached_rotate_fresh_stale": "unattributed credential propagation",
+            "detached_rotate_late_revision": "provider changed during reattachment",
+            "detached_rotate_late_mint": "unexpected issuer request",
+        }
+        if fault in failures:
+            with pytest.raises(RuntimeError, match=failures[fault]):
+                asyncio.run(trial)
+        else:
+            asyncio.run(trial)
+            assert state.reattach_actions == ["original", "capture", "current"]
+            evidence = fixture.report["detached_rotation"]
+            cases = {row["case"]: row for row in evidence["cases"]}
+            assert len(cases) == 11 and all(row["passed"] for row in cases.values())
+            for name in (
+                "detach_refuses_launch_reference",
+                "detached_rotation_keeps_launch_reference_refused",
+            ):
+                assert cases[name]["attempts"][0]["origin_events"] == []
+            saved = cases["saved_reference_after_reattach"]
+            assert saved["generation"] == 2
+            assert saved["outcome"] == (
+                "credential_unavailable"
+                if fault == "detached_rotate_refused"
+                else "bearer_delivered"
+            )
+            (attempt,) = saved["attempts"]
+            assert attempt["observation"]["reference_sha256"] == "original"
+            assert [e["authorization_sha256"] for e in attempt["origin_events"]] == (
+                [] if fault == "detached_rotate_refused" else ["2"]
+            )
+            barriers = evidence["barriers"]
+            rotation = next(
+                row["detached_rotation"] for row in barriers if "detached_rotation" in row
+            )
+            detaches = [
+                row["credential_cutover"] for row in barriers if "credential_cutover" in row
+            ]
+            assert [row["generation"] for row in detaches] == [1, 2]
+            assert rotation["receipt_sha256"] == detaches[0]["receipt_sha256"]
+            assert rotation["before_rotation_sequence"] == detaches[0]["confirmed_sequence"] == 6
+            assert rotation["after_controls_sequence"] == 7
+            assert rotation["confirmed_sequence"] == 8
+            assert rotation["previous_generation"] == 1 and rotation["generation"] == 2
+            assert "synthetic-rotation-material" not in json.dumps(evidence)
+        evidence = fixture.report["detached_rotation"]
+        assert evidence["characterization_completed"] == (fault not in failures)
+        assert not evidence["qualification_passed"]
+        assert evidence["provider_and_profile_cleanup_verified"]
+        assert cleanup.count("detach") == state.attaches
+        assert cleanup[-3:] == ["guest", "sandbox", "profile"]
+        return
     if reauthorize:
         section = "reauthorization_after_expiry" if after_expiry else "reauthorization"
         trial = probe.measure_credentials(

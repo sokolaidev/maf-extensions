@@ -130,6 +130,7 @@ class CredentialCutover:
     def __init__(self, transitions, mint):
         self.transitions = transitions
         self.mint = mint
+        self.confirmed_sequence = None
 
     def checked_target(self):
         client, profile = self.transitions.client, self.transitions.profile
@@ -210,11 +211,10 @@ class CredentialCutover:
         self.installed = status
         return status, observed
 
-    def confirm(self):
+    def fresh_revocation(self, previous):
         """Require a report newer than the first read after both guest controls."""
         transitions = self.transitions
         baseline = None
-        previous = self.installed.observed.sequence
         deadline = time.monotonic() + 15
         while True:
             unexpired(self.mint)
@@ -235,9 +235,13 @@ class CredentialCutover:
             if time.monotonic() >= deadline:
                 raise RuntimeError("fresh detach report unconfirmed")
             if baseline is not None and sequence > baseline:
-                break
+                return status, baseline
             baseline = previous = sequence
             time.sleep(0.1)
+
+    def confirm(self):
+        transitions = self.transitions
+        status, baseline = self.fresh_revocation(self.installed.observed.sequence)
         if (
             self.checked_target() != self.target
             or transitions.profile.token_issuer.snapshot() != self.mint
@@ -253,10 +257,11 @@ class CredentialCutover:
                     "generation": self.mint["generation"],
                     "installed_sequence": self.installed.observed.sequence,
                     "after_controls_sequence": baseline,
-                    "confirmed_sequence": sequence,
+                    "confirmed_sequence": status.observed.sequence,
                 },
             },
         )
+        self.confirmed_sequence = status.observed.sequence
 
 
 class ProviderCleanup:
@@ -265,6 +270,7 @@ class ProviderCleanup:
     def __init__(self, sandbox, transitions):
         self.delete = sandbox.dispose
         self.transitions = transitions
+        self.cutover = None
         self.detachment = None
         self.disposal = None
         sandbox.dispose = self.dispose
@@ -286,27 +292,32 @@ class ProviderCleanup:
             raise RuntimeError("cleanup detach already started")
         transitions = self.transitions
 
-        self.cutover = CredentialCutover(transitions, mint)
+        cutover = CredentialCutover(transitions, mint)
+        self.cutover = cutover
 
         async def finish():
             response, acknowledged = await submission
             receipt = response.receipt
-            status, observed = await asyncio.to_thread(self.cutover.install)
+            status, observed = await asyncio.to_thread(cutover.install)
             window.update(revoked_observed_ns=observed, ack_to_revoked_ns=observed - acknowledged)
             transitions.record_provider(status, observed)
             return receipt
 
-        submission = asyncio.create_task(asyncio.to_thread(self.cutover.submit))
+        submission = asyncio.create_task(asyncio.to_thread(cutover.submit))
         self.detachment = asyncio.create_task(finish())
         response, acknowledged = await asyncio.shield(submission)
         window.update(receipt_id=response.receipt.receipt_id, acknowledged_ns=acknowledged)
         return self.detachment
 
     async def confirm_cutover(self):
+        if self.cutover is None:
+            raise RuntimeError("no measured detach to confirm")
         await asyncio.to_thread(self.cutover.confirm)
 
     async def reattach(self):
-        await self.confirm_cutover()
+        if self.cutover is None or self.cutover.confirmed_sequence is None:
+            raise RuntimeError("reattachment requires a confirmed detach")
+        self.cutover = None
         self.detachment = None
         await asyncio.to_thread(self.transitions.provider, True)
 
@@ -1186,11 +1197,11 @@ async def measure_reauthorization(
     return replacement
 
 
-async def measure_reattachment(guest, issuer, saved, mint, *, sample, check, record):
-    """Try the refused reference once before a fresh launch overwrites the guest file."""
-    attempt, request = await sample(
-        mint, "current", "/provider/ok", mint, track_interruptions=False
-    )
+async def measure_reattachment(
+    guest, issuer, saved, mint, *, sample, check, record, source="current"
+):
+    """Try the refused reference once before retrieving a fresh launch reference."""
+    attempt, request = await sample(mint, source, "/provider/ok", mint, track_interruptions=False)
     row = {
         "case": "saved_reference_after_reattach",
         "generation": mint["generation"],
@@ -1222,16 +1233,100 @@ async def measure_reattachment(guest, issuer, saved, mint, *, sample, check, rec
     return current
 
 
+async def measure_detached_rotation(
+    client, profile, guest, initial, cleanup, *, minted, sample, check, record
+):
+    """Rotate once between confirmed detach and reattachment of the same provider."""
+    issuer = profile.token_issuer
+    await cleanup.measured_detach(initial)
+    await check(
+        "detach_refuses_launch_reference", expected="credential_unavailable", revoked=initial
+    )
+    await check("anonymous_route_before_detached_rotation", source="none")
+    await cleanup.confirm_cutover()
+    cutover = cleanup.cutover
+    before = issuer.journal()
+    if before[-1:] != [initial]:
+        raise RuntimeError("issuer changed before detached rotation")
+    response = await asyncio.to_thread(profile.rotate, client)
+    rotated = await minted(initial["generation"])
+    expected_events = [*before, rotated]
+    if (
+        issuer.journal() != expected_events
+        or rotated["generation"] != initial["generation"] + 1
+        or rotated["mode"] != "ok"
+        or not rotated["valid_material"]
+        or rotated["authorization_sha256"] == initial["authorization_sha256"]
+    ):
+        raise RuntimeError("detached rotation did not mint one distinct bearer")
+    target = await asyncio.to_thread(cutover.checked_target)
+    if target[0] != cutover.target[0] or target[1] == cutover.target[1]:
+        raise RuntimeError("unexpected provider revision or profile after detached rotation")
+    unexpired(initial)
+    await check(
+        "detached_rotation_keeps_launch_reference_refused",
+        expected="credential_unavailable",
+        revoked=rotated,
+    )
+    await check("anonymous_route_after_detached_rotation", source="none")
+    status, baseline = await asyncio.to_thread(cutover.fresh_revocation, cutover.confirmed_sequence)
+    if (
+        await asyncio.to_thread(cutover.checked_target) != target
+        or issuer.journal() != expected_events
+    ):
+        raise RuntimeError("provider or issuer changed during detached rotation")
+    unexpired(initial)
+    unexpired(rotated)
+    record(
+        "barriers",
+        {
+            "detached_rotation": {
+                **protobuf_evidence(cutover.receipt, "receipt"),
+                **protobuf_evidence(response, "rotation"),
+                **protobuf_evidence(status, "status"),
+                "previous_generation": initial["generation"],
+                "generation": rotated["generation"],
+                "before_rotation_sequence": cutover.confirmed_sequence,
+                "after_controls_sequence": baseline,
+                "confirmed_sequence": status.observed.sequence,
+            }
+        },
+    )
+    await cleanup.reattach()
+    await measure_reattachment(
+        guest,
+        issuer,
+        guest.ready["reference_sha256"],
+        rotated,
+        source="original",
+        sample=sample,
+        check=check,
+        record=record,
+    )
+    unexpired(initial)
+    if await asyncio.to_thread(cutover.checked_target) != target:
+        raise RuntimeError("provider changed during reattachment")
+    if issuer.journal() != expected_events:
+        raise RuntimeError("unexpected issuer request during reattachment")
+    return rotated
+
+
 async def measure_credential_profiles(fixture, ip, ca_file):
     """Use a separate provider, sandbox and guest per grant, sharing one gap-free origin journal."""
     origin = OriginJournal()
-    for section in ("reauthorization", "reauthorization_after_expiry", "credentials"):
+    for section in (
+        "reauthorization",
+        "reauthorization_after_expiry",
+        "detached_rotation",
+        "credentials",
+    ):
         await measure_credentials(fixture, ip, ca_file, origin=origin, section=section)
 
 
 async def measure_credentials(fixture, ip, ca_file, *, origin=None, section="credentials"):
     """Retain propagation attempts and exact detach barriers without declaring attached identity."""
-    reauthorize = section != "credentials"
+    reauthorize = section in ("reauthorization", "reauthorization_after_expiry")
+    detached_rotation = section == "detached_rotation"
     after_expiry = section == "reauthorization_after_expiry"
     evidence = fixture.report[section] = {
         "cases": [],
@@ -1255,6 +1350,8 @@ async def measure_credentials(fixture, ip, ca_file, *, origin=None, section="cre
     }
     if reauthorize:
         evidence["scope"] = "synthetic OAuth refresh grant replacement on one continuous guest"
+    elif detached_rotation:
+        evidence["scope"] = "synthetic OAuth rotation while detached on one continuous guest"
     else:
         evidence.update(
             scope="one synthetic OAuth provider; fresh and persistent HTTPS across detach and a description edit",
@@ -1493,21 +1590,36 @@ async def measure_credentials(fixture, ip, ca_file, *, origin=None, section="cre
                 expected="credential_endpoint_mismatch",
                 path="/outside",
             )
-            if reauthorize:
-                replacement = await measure_reauthorization(
-                    fixture.client,
-                    profile,
-                    guest,
-                    initial,
-                    after_expiry=after_expiry,
-                    minted=minted,
-                    sample=sample,
-                    check=check,
-                    record=record,
-                )
+            if reauthorize or detached_rotation:
+                if detached_rotation:
+                    replacement = await measure_detached_rotation(
+                        fixture.client,
+                        profile,
+                        guest,
+                        initial,
+                        cleanup,
+                        minted=minted,
+                        sample=sample,
+                        check=check,
+                        record=record,
+                    )
+                else:
+                    replacement = await measure_reauthorization(
+                        fixture.client,
+                        profile,
+                        guest,
+                        initial,
+                        after_expiry=after_expiry,
+                        minted=minted,
+                        sample=sample,
+                        check=check,
+                        record=record,
+                    )
                 await cleanup.measured_detach(replacement)
                 await check(
-                    "installed_detach_refuses_replacement_grant",
+                    "installed_detach_refuses_rotated_reference"
+                    if detached_rotation
+                    else "installed_detach_refuses_replacement_grant",
                     source="current",
                     expected="credential_unavailable",
                     revoked=replacement,
@@ -1634,6 +1746,7 @@ async def measure_credentials(fixture, ip, ca_file, *, origin=None, section="cre
             )
             unexpired(reconfigured)
             await check("base_route_remains_without_credential_after_detach", source="none")
+            await cleanup.confirm_cutover()
             await cleanup.reattach()
             await check(
                 "reattach_does_not_revive_original_epoch",
