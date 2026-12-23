@@ -60,4 +60,4 @@ The native harness deliberately modifies a **disposable** runtime between calls 
 
 | Work | State | Tracking |
 |---|---|---|
-| Backend, visual and model-selection qualification | Qualified for the configurations above | [#1661](https://github.com/sokolaidev/maf-extensions/issues/1661) (open) |
+| Backend, visual and model-selection qualification | Qualified for the configurations above | [#1661](https://github.com/sokolaidev/maf-extensions/issues/1661) (closed) by [#3667](https://github.com/sokolaidev/maf-extensions/pull/3667) (merged) |

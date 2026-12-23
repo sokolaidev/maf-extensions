@@ -50,7 +50,7 @@ Representative retained artifacts cover a small application, nested clusters, la
 
 | Work | State | Tracking |
 |---|---|---|
-| Azure diagrams milestone | Shipped for the configurations above | [#1658](https://github.com/sokolaidev/maf-extensions/issues/1658) (open) |
+| Azure diagrams milestone | Shipped for the configurations above | [#1658](https://github.com/sokolaidev/maf-extensions/issues/1658) (closed) by [#3667](https://github.com/sokolaidev/maf-extensions/pull/3667) (merged) |
 | Python Diagrams/Graphviz PNG kind | Shipped | [#1659](https://github.com/sokolaidev/maf-extensions/issues/1659) (closed) by [#3574](https://github.com/sokolaidev/maf-extensions/pull/3574) (merged) |
 | Prepared offline runtime | Shipped with a [published image](../assets/azure-diagrams/README.md#published-image-and-packages) and native preparation contract | [#1660](https://github.com/sokolaidev/maf-extensions/issues/1660) (closed) by [#3574](https://github.com/sokolaidev/maf-extensions/pull/3574) (merged) |
-| Backend, visual and model-selection qualification | Qualified for the configurations above | [#1661](https://github.com/sokolaidev/maf-extensions/issues/1661) (open) |
+| Backend, visual and model-selection qualification | Qualified for the configurations above | [#1661](https://github.com/sokolaidev/maf-extensions/issues/1661) (closed) by [#3667](https://github.com/sokolaidev/maf-extensions/pull/3667) (merged) |
