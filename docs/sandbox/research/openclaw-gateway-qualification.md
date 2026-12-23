@@ -8584,3 +8584,55 @@ The relay verified the untrimmed timestamped prompt, expected Runtime suffix and
 A ready worker can answer its health check while the Gateway still lacks a connected MCP client. In the pinned OpenClaw code, [tool dispatch obtains an active session before sending `tools/call`](https://github.com/openclaw/openclaw/blob/6ea542fd97e2876aa4c871ccc494ed5419a03c5c/src/agents/agent-bundle-mcp-runtime.ts#L756-L771). [Session lookup](https://github.com/openclaw/openclaw/blob/6ea542fd97e2876aa4c871ccc494ed5419a03c5c/src/agents/agent-bundle-mcp-runtime.ts#L663-L682) can refresh a stale catalog in the background. It waits for that refresh only when `awaitSessionRecovery` is set. [The close handler](https://github.com/openclaw/openclaw/blob/6ea542fd97e2876aa4c871ccc494ed5419a03c5c/src/agents/agent-bundle-mcp-runtime.ts#L438-L449) sets that flag for SSE, while this sample uses Streamable HTTP. [A stateful HTTP 404](https://github.com/openclaw/openclaw/blob/6ea542fd97e2876aa4c871ccc494ed5419a03c5c/src/agents/mcp-client-lifecycle.ts#L23-L41) has a [separate recovery path](https://github.com/openclaw/openclaw/blob/6ea542fd97e2876aa4c871ccc494ed5419a03c5c/src/agents/agent-bundle-mcp-runtime.ts#L245-L269). The [session guard](https://github.com/openclaw/openclaw/blob/6ea542fd97e2876aa4c871ccc494ed5419a03c5c/src/agents/agent-bundle-mcp-runtime.ts#L185-L196) can report “not connected” before a worker request is sent.
 
 This suggests a race between reconnecting and dispatching the model's next call. The text indicator does not identify which component emitted it, prove that the close handler ran or establish whether a request reached the worker. To test that explanation, hold a loopback MCP server's catalog refresh open after disconnect, issue one new call and observe whether dispatch waits for the replacement session. Count requests on both sides and verify that the interrupted call is never replayed. Keep that transport test separate from the model campaign.
+
+## Streamable HTTP reconnect test, 2026-12-23 (UTC)
+
+**A new call can fail locally while OpenClaw rebuilds its MCP session.** The [loopback test](../../../tests/fixtures/openclaw_mcp_reconnect.test.mjs) exercises the installed OpenClaw agent runtime directly. It exposes one synthetic tool and holds the replacement session's `tools/list` response until the test releases it. The server records each `tools/call` by session and argument. Three distinct client calls make a replay or a duplicate visible.
+
+| Fault and timing | Interrupted call | Next explicit call | After catalog refresh | Calls received in order |
+| --- | --- | --- | --- | --- |
+| Listener restart, next call triggers refresh | Fetch failed while the listener was down | Rejected as “not connected” | Succeeded | Session 2 received only `after` |
+| Listener restart, refresh already waiting on `tools/list` | Fetch failed while the listener was down | Rejected as “not connected” | Succeeded | Session 2 received only `after` |
+| Control, stateful `tools/call` POST returns HTTP 404 | Server reported an expired session | Waited for list release, then succeeded | Succeeded | Session 1 received `interrupted`. Session 2 received `next`, then `after` |
+
+Both restart cases first establish the notification stream, stop the listener and close its sockets, then issue `interrupted` while the port is closed. The listener returns on the same port and rejects the old session's notification GET with HTTP 404. The test waits for the runtime to mark the catalog stale before issuing `next`. In the second case it also starts a refresh and waits until the server has received the second list request. In both cases OpenClaw rejects `next` before the test releases the list. Only a separate `after` call reaches the replacement session. No server observed a replay of `interrupted`. The timeouts bound a failed test. The test uses observed requests and catalog state to order the calls.
+
+### Why the two 404s differ
+
+The distinction is where the 404 arrives. The [Streamable HTTP transport](https://github.com/openclaw/openclaw/blob/6ea542fd97e2876aa4c871ccc494ed5419a03c5c/src/agents/mcp-http-transport.ts#L422-L466) closes after a stateful notification GET expires. The [close handler](https://github.com/openclaw/openclaw/blob/6ea542fd97e2876aa4c871ccc494ed5419a03c5c/src/agents/agent-bundle-mcp-runtime.ts#L438-L449) enables waiting on that path for the SSE transport. The [tool POST error path](https://github.com/openclaw/openclaw/blob/6ea542fd97e2876aa4c871ccc494ed5419a03c5c/src/agents/agent-bundle-mcp-runtime.ts#L245-L269) sets the wait flag on session expiry. [Session lookup](https://github.com/openclaw/openclaw/blob/6ea542fd97e2876aa4c871ccc494ed5419a03c5c/src/agents/agent-bundle-mcp-runtime.ts#L663-L682) can therefore reach its connection check before the replacement has tool metadata.
+
+[OpenClaw #126100](https://github.com/openclaw/openclaw/issues/126100) concerns closing an expired notification session. A [comment on #159976](https://github.com/openclaw/openclaw/issues/159976#issuecomment-6179832643) describes a subsequent explicit call failing during reconnection. The narrow upstream question is whether a new call should wait for an in-progress Streamable HTTP refresh after notification loss. The interrupted call must remain failed because its side effects may be unknown.
+
+This reproduces the December 18 error in isolation. Those three live attempts did not capture the notification GET or the refresh timing, so their cause remains unproven. This test runs without a Gateway process, model, published worker, Docker or compiler. It leaves [#3371](https://github.com/sokolaidev/maf-extensions/issues/3371) open with 0/3 qualified recoveries and leaves the automatic and operator-assisted profiles unchanged.
+
+### Execution evidence
+
+The [pinned 2026.11.10 job](https://github.com/sokolaidev/maf-extensions/actions/runs/51212434397/job/158182168247) and [2026.12.18 comparison](https://github.com/sokolaidev/maf-extensions/actions/runs/51212434397/job/158182167936) ran the same fixture at `b536dca7c0a8479c29569185bffc82e11f9095bb` on Ubuntu 24.04 with Node 26.8.1. Each installed package resolved `@modelcontextprotocol/client` 2.4.0. Each job ran three fresh Node processes and all three scenarios per process. All 12 restart cases rejected the explicit call before list release. All six POST controls delivered it exactly once. All 18 cases delivered the separate call after refresh. A passing test here means the observed behavior matched the table, including the rejected calls.
+
+| OpenClaw | SHA-256 of installed `dist/agents/agent-bundle-mcp-runtime.js` |
+| --- | --- |
+| 2026.11.10 | `3602c0f1d006186d06f73959de0cc36373457d1a002bb6b0af6066b7a20a975a` |
+| 2026.12.18 | `a97c2b3476f3265333cc307c0301b371f81b526fa27d8087ecdf1ddd1dc039f9` |
+
+The first December comparison stopped at `server/discover` before establishing a session. The fixture now reports that method as unsupported so both clients can initialize the same stateful 2025-11-25 peer. The comparison leaves the sample's November pin in place.
+
+### Reproduce the transport check
+
+From the repository root on Linux, run the following with Node 26.8.1 and npm. The install directories are disposable and outside the checkout. The fixture imports the package's internal session runtime directly and does not run the Gateway CLI or plugin postinstall.
+
+```bash
+(
+  set -eu
+  scratch=$(mktemp -d)
+  trap 'rm -rf -- "$scratch"' EXIT
+  for version in 2026.11.10 2026.12.18; do
+    npm install --prefix "$scratch/$version" --ignore-scripts --no-audit --no-fund "openclaw@$version"
+    export OPENCLAW_PACKAGE="$scratch/$version/node_modules/openclaw"
+    npm ls --prefix "$scratch/$version" @modelcontextprotocol/client --all
+    sha256sum "$OPENCLAW_PACKAGE/dist/agents/agent-bundle-mcp-runtime.js"
+    for repeat in 1 2 3; do
+      node --test --test-reporter=spec tests/fixtures/openclaw_mcp_reconnect.test.mjs
+    done
+  done
+)
+```
