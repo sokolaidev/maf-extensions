@@ -1,0 +1,73 @@
+{
+  "image": "ghcr.io/sokolaidev/maf-extensions/azure-diagrams@sha256:231616a8577e1a9947571a72022e8e4e97aa34b24536c226d1c989aa54e2e221",
+  "hostPython": "3.13.15",
+  "harness": "scripts/check_azure_diagrams.py",
+  "revision": "898275c2c57a96f056a920dcfc5994643a1c93a9",
+  "runtimeManifest": "native-report.json#runtime",
+  "imageId": "sha256:231616a8577e1a9947571a72022e8e4e97aa34b24536c226d1c989aa54e2e221",
+  "docker": "29.8.2",
+  "packages": {
+    "maf-sandbox": "0.57.0",
+    "maf-sandbox-docker": "0.33.0",
+    "maf-sandbox-diagram": "0.2.0"
+  },
+  "cases": [
+    {
+      "case": "web",
+      "verdict": "created",
+      "seconds": 61.639056052,
+      "png": {
+        "sha256": "902482aede9fc7ae5ded9202c3367bb6e708f20ee4d8125d4fb5c3b1f43c2880",
+        "bytes": 76182,
+        "width": 1337,
+        "height": 667
+      }
+    },
+    {
+      "case": "nested",
+      "verdict": "created",
+      "seconds": 60.335570528000005,
+      "png": {
+        "sha256": "26681936006093b83ef6b246e83ef3cbcb868de1eec931625ff5ce5d3cd971e0",
+        "bytes": 139425,
+        "width": 1527,
+        "height": 1573
+      }
+    },
+    {
+      "case": "fanout",
+      "verdict": "created",
+      "seconds": 59.24272736,
+      "png": {
+        "sha256": "5230d1ced19b9636d4793e44408a9ba2e006dd0ac2ec2f801dbc9274136f216f",
+        "bytes": 224258,
+        "width": 2243,
+        "height": 1252
+      }
+    },
+    {
+      "case": "web-repeat",
+      "verdict": "created",
+      "seconds": 70.87154022300001,
+      "png": {
+        "sha256": "902482aede9fc7ae5ded9202c3367bb6e708f20ee4d8125d4fb5c3b1f43c2880",
+        "bytes": 76182,
+        "width": 1337,
+        "height": 667
+      }
+    },
+    {
+      "case": "unsupported-glyph",
+      "verdict": "refused",
+      "seconds": 42.69952371200003,
+      "png": null
+    }
+  ],
+  "closedNetworkInstances": 5,
+  "positiveNetworkControl": "reachable",
+  "negativeNetworkProbe": "denied",
+  "guestUser": "10001:10001",
+  "containersRemaining": [],
+  "networksRemaining": [],
+  "cleanup": "complete"
+}

@@ -9,15 +9,16 @@ import json
 import platform
 import shutil
 import socket
+import subprocess
 import sys
 import zlib
 from importlib.metadata import version
 from importlib.resources import files
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
-from maf_sandbox import SandboxRouter, make_file_system_sink
+from maf_sandbox import Sandbox, SandboxRouter, make_file_system_sink
 from maf_sandbox.maf import COMPLETED_TEXT, list_no_files, make_caller_context
 from maf_sandbox_bubblewrap import BubblewrapSandboxBackend, BubblewrapSandboxConfig
 from maf_sandbox_diagram import make_azure_diagram_tools
@@ -31,8 +32,27 @@ def require(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
+def host_graphviz() -> str:
+    """Verify that a working host layout engine cannot mask missing guest dependencies."""
+    dot = shutil.which("dot")
+    if not dot:
+        raise ValueError("Install Graphviz on the outer host for the isolation control")
+    version = subprocess.run([dot, "-V"], capture_output=True, text=True, timeout=5, check=True)
+    layout = subprocess.run(
+        [dot, "-Tplain"],
+        input="digraph { a -> b }",
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=True,
+    )
+    require("edge a b " in layout.stdout, "Host Graphviz failed the positive control")
+    return (version.stderr or version.stdout).strip()
+
+
 async def check(args: argparse.Namespace) -> dict[str, Any]:
     """Restore faulted runtime files between calls; never change a serving shared runtime."""
+    host_version = host_graphviz()
     root = args.disposable_runtime.resolve()
     require((root / ".maf-diagrams-qualification").is_file(), "Disposable runtime marker required")
     args.output.mkdir(parents=True, exist_ok=False)
@@ -67,6 +87,22 @@ async def check(args: argparse.Namespace) -> dict[str, Any]:
     with socket.create_connection(("127.0.0.1", port), timeout=2):
         pass
 
+    staged: list[str] = []
+
+    class ObservedSandbox:
+        def __init__(self, sandbox: Sandbox) -> None:
+            self.sandbox = sandbox
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self.sandbox, name)
+
+        async def write_file(
+            self, path: str, content: str | bytes, *, working_directory: str
+        ) -> None:
+            if path == "graph.json":
+                staged.append(path)
+            await self.sandbox.write_file(path, content, working_directory=working_directory)
+
     class Router(SandboxRouter):
         async def acquire(self, key, spec, **kwargs):
             nonlocal network_checks
@@ -85,7 +121,7 @@ async def check(args: argparse.Namespace) -> dict[str, Any]:
                 "Guest reached host loopback",
             )
             network_checks += 1
-            return sandbox
+            return cast(Sandbox, ObservedSandbox(sandbox))
 
     router = Router([backend], min_isolation=backend.isolation)
     context = make_caller_context(list_no_files, lambda: scope, lambda: "qualification")
@@ -99,6 +135,7 @@ async def check(args: argparse.Namespace) -> dict[str, Any]:
             "prepared",
             "missing-dot",
             "non-executable-dot",
+            "broken-dot",
             "missing-icon",
             "undecodable-icon",
             "missing-font",
@@ -133,6 +170,8 @@ async def check(args: argparse.Namespace) -> dict[str, Any]:
             try:
                 if case.startswith("missing-"):
                     path.unlink()
+                    if case == "missing-dot":
+                        require(host_graphviz() == host_version, "Host Graphviz changed")
                 elif case == "undecodable-icon":
                     broken = bytearray(data)
                     start = broken.index(b"IDAT")
@@ -156,12 +195,12 @@ async def check(args: argparse.Namespace) -> dict[str, Any]:
                     path.write_text(json.dumps(manifest), encoding="utf-8")
                 elif case == "non-executable-dot":
                     path.chmod(0o644)
-                elif case in {"probe-timeout", "probe-flood"}:
-                    body = (
-                        "import time; time.sleep(30)"
-                        if case == "probe-timeout"
-                        else "import sys; sys.stdout.write('x' * 100000)"
-                    )
+                elif case in {"broken-dot", "probe-timeout", "probe-flood"}:
+                    body = {
+                        "broken-dot": "raise SystemExit(1)",
+                        "probe-timeout": "import time; time.sleep(30)",
+                        "probe-flood": "import sys; sys.stdout.write('x' * 100000)",
+                    }[case]
                     path.write_text("#!/usr/bin/python3\n" + body + "\n", encoding="utf-8")
                     manifest["files"]["/usr/bin/dot"] = hashlib.sha256(
                         path.read_bytes()
@@ -176,13 +215,23 @@ async def check(args: argparse.Namespace) -> dict[str, Any]:
                     image="diagrams-native",
                     exec_timeout_seconds=6,
                 )
+                staged.clear()
                 result = await tool.invoke(arguments={"graph": graph})
                 text = [item.text or "" for item in result]
                 success = case in {"prepared", "restored"}
                 require(
                     (text[:2] == [COMPLETED_TEXT, "Result: created"]) == success, "\n".join(text)
                 )
+                require(
+                    staged == (["graph.json"] if success else []),
+                    f"{case}: unexpected graph staging",
+                )
                 if not success:
+                    if case in {"missing-dot", "non-executable-dot", "broken-dot"}:
+                        require(
+                            "Provision these outside tool calls" in " ".join(text),
+                            "Missing provisioning advice",
+                        )
                     require(
                         text[0] != COMPLETED_TEXT, "Prerequisite failure became a content refusal"
                     )
@@ -211,6 +260,7 @@ async def check(args: argparse.Namespace) -> dict[str, Any]:
                     {
                         "case": case,
                         "result": "created" if success else "incomplete",
+                        "graphStaged": bool(staged),
                         "pngSha256": digest,
                         "cleanup": "complete",
                     }
@@ -219,6 +269,7 @@ async def check(args: argparse.Namespace) -> dict[str, Any]:
                     "prepared",
                     "missing-dot",
                     "non-executable-dot",
+                    "broken-dot",
                     "missing-png-plugin",
                     "probe-timeout",
                     "probe-flood",
@@ -282,7 +333,9 @@ async def check(args: argparse.Namespace) -> dict[str, Any]:
         "hostPython": sys.version.split()[0],
         "kernel": platform.release(),
         "runtime": manifest,
-        "outerHostDotPresent": shutil.which("dot") is not None,
+        "outerHostDotPresent": True,
+        "outerHostGraphviz": host_version,
+        "outerHostLayout": "passed",
         "cases": cases,
         "reachableHostLoopbackControl": True,
         "guestLoopbackDeniedCalls": network_checks,

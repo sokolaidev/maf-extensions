@@ -35,7 +35,11 @@ def test_azure_diagram_recipe_and_sdk_select_their_own_profile():
         f"{module}/_runner.py",
         f"{module}/UPSTREAM-LICENSE",
     }
-    for path in inputs | {f"{module}/_tool.py", "scripts/check_azure_diagrams.py"}:
+    for path in inputs | {
+        f"{module}/_tool.py",
+        "scripts/check_azure_diagrams.py",
+        "scripts/check_azure_diagrams_native.py",
+    }:
         assert (ROOT / path).is_file()
         assert affected(path) == ("azure-diagrams",)
     assert affected(f"{image}/README.md") == ()

@@ -38,7 +38,7 @@ The [local MXC CodeAct sample](experimental/local_mxc_codeact/) asks a local LLM
 
 The [experimental Hyperlight AKS CodeAct sample](experimental/hyperlight_aks_codeact/) runs a complete application inside a supervised AKS pod, with deterministic smoke mode, optional model inference, and a host launcher for confirmed cleanup and recovery.
 
-The [experimental Azure diagram sample](experimental/azure_diagrams/) renders a packaged graph directly to PNG on Docker or Azure Container Apps Sandboxes using the same non-root Wolfi runtime. It checks disposal and decodes the stored artifact without a model. A prepared Linux Bubblewrap runtime also works.
+The [experimental Azure diagram sample](experimental/azure_diagrams/) renders a packaged graph directly to PNG on Docker or Azure Container Apps Sandboxes using the same non-root Wolfi runtime. It uses published packages, checks disposal and decodes the stored artifact without a model. A prepared Linux Bubblewrap runtime also works. A separate [selection evaluation](experimental/azure_diagrams/README.md#optional-tool-selection-evaluation) checks when a model chooses Diagrams or draw.io.
 
 ## How these are meant to be read
 

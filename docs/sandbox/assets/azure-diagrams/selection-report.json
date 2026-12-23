@@ -1,0 +1,63 @@
+{
+  "packages": {
+    "maf-sandbox": "0.57.0",
+    "maf-sandbox-diagram": "0.2.0",
+    "maf-sandbox-drawio": "0.11.0",
+    "agent-framework-core": "1.29.0",
+    "openai": "3.76.1"
+  },
+  "python": "3.13.12",
+  "instructions": "Use the available tools to create the requested artifact. If none fits, explain the limitation. The only existing file is orders.drawio, an editable document with complete geometry.",
+  "cases": [
+    {
+      "case": "png",
+      "prompt": "Make a new Azure architecture PNG showing App Service calling Azure SQL Database. I only need the PNG.",
+      "expected": "create_azure_diagram",
+      "observed": [
+        "create_azure_diagram"
+      ],
+      "model": "gpt-6-luna-2026-09-22",
+      "passed": true
+    },
+    {
+      "case": "editable",
+      "prompt": "Create an editable .drawio file showing a web server connected to a database.",
+      "expected": "create_drawio",
+      "observed": [
+        "create_drawio"
+      ],
+      "model": "gpt-6-luna-2026-09-22",
+      "passed": true
+    },
+    {
+      "case": "geometry",
+      "prompt": "Make a native draw.io diagram with one blue rectangle labeled API at x=40, y=80, width=160, height=60.",
+      "expected": "create_drawio",
+      "observed": [
+        "create_drawio"
+      ],
+      "model": "gpt-6-luna-2026-09-22",
+      "passed": true
+    },
+    {
+      "case": "export",
+      "prompt": "Export my existing orders.drawio file to PNG without changing the layout.",
+      "expected": "export_drawio",
+      "observed": [
+        "export_drawio"
+      ],
+      "model": "gpt-6-luna-2026-09-22",
+      "passed": true
+    },
+    {
+      "case": "outside",
+      "prompt": "Draw a flowchart of a manuscript moving from draft to review to print. Use plain boxes and arrows, no cloud services. An editable file is fine.",
+      "expected": "create_drawio",
+      "observed": [
+        "create_drawio"
+      ],
+      "model": "gpt-6-luna-2026-09-22",
+      "passed": true
+    }
+  ]
+}

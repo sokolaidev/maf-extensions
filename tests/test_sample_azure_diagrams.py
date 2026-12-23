@@ -40,7 +40,11 @@ IMAGE = "registry.example.invalid/diagram:revision"
 
 @pytest.fixture
 def sample():
-    spec = importlib.util.spec_from_file_location("azure_diagram_sample", SCRIPT)
+    return _load(SCRIPT)
+
+
+def _load(path):
+    spec = importlib.util.spec_from_file_location(path.stem, path)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -119,6 +123,7 @@ def test_acas_call_and_cleanup(sample, acas, tmp_path, monkeypatch, capsys, fail
     else:
         asyncio.run(sample.run(acas))
         report = json.loads(capsys.readouterr().out)
+        assert set(report["packages"]) == {"maf-sandbox", "maf-sandbox-acas", "maf-sandbox-diagram"}
         assert report["call"] == backend.keys[0].call_id
         assert report["backend"] == "acas" and report["disposal"] == "gone"
         assert report["readAfterDisposal"] and backend.disposed == backend.keys
@@ -299,3 +304,76 @@ def test_acas_promotion_checks_rendering_guest_and_retained_png(monkeypatch, fai
         assert len(set(deleted)) == 3
     assert backend.observed and backend.purged
     backend.aclose.assert_awaited_once()
+
+
+@pytest.fixture
+def selection():
+    return _load(SCRIPT.with_name("evaluate_selection.py"))
+
+
+def test_installed_interfaces_match_the_selection_experiment(selection, tmp_path):
+    tools = [item["function"] for item in selection.definitions(tmp_path)]
+    assert [(item["name"], list(item["parameters"]["properties"])) for item in tools] == [
+        ("create_azure_diagram", ["graph"]),
+        ("create_drawio", ["xml"]),
+        ("export_drawio", ["file"]),
+    ]
+    assert "one call" in tools[0]["description"]
+    assert all(item["description"] for item in tools)
+    report = json.loads(
+        (ROOT / "docs/sandbox/assets/azure-diagrams/selection-report.json").read_text("utf-8")
+    )
+    assert report["instructions"] == selection.INSTRUCTIONS
+    assert [(row["case"], row["prompt"], row["expected"]) for row in report["cases"]] == list(
+        selection.CASES
+    )
+    assert all(row["observed"] == [row["expected"]] and row["passed"] for row in report["cases"])
+
+
+def test_selection_rejects_an_intermediate_or_a_wrong_file(selection):
+    export = ("export_drawio", json.dumps({"file": "orders.drawio"}))
+    assert selection.matches("export", export[0], [export])
+    assert not selection.matches("export", export[0], [(export[0], '{"file":"other.drawio"}')])
+    graph = {
+        "version": 1,
+        "title": "Orders",
+        "nodes": [
+            {"id": "a", "label": "A", "service": "app-service"},
+            {"id": "b", "label": "B", "service": "sql-database"},
+        ],
+        "edges": [{"source": "a", "target": "b"}],
+    }
+    direct = ("create_azure_diagram", json.dumps({"graph": graph}))
+    assert selection.matches("png", direct[0], [direct])
+    assert not selection.matches("png", direct[0], [direct, export])
+    assert not selection.matches("png", direct[0], [export])
+    graph["nodes"][0]["service"] = "invented"
+    assert not selection.matches("png", direct[0], [(direct[0], json.dumps({"graph": graph}))])
+
+
+def test_selection_checks_native_geometry_and_rejects_invalid_xml(selection):
+    def geometry(xml):
+        return selection.matches(
+            "geometry", "create_drawio", [("create_drawio", json.dumps({"xml": xml}))]
+        )
+
+    xml = '<mxGraphModel><root><mxCell vertex="1"><mxGeometry x="40" y="80" width="160" height="60"/></mxCell></root></mxGraphModel>'
+    assert geometry(xml)
+    assert not geometry(xml.replace('x="40"', 'x="4"'))
+    assert not geometry("<mxGraphModel>")
+
+
+def test_native_control_requires_a_working_host_layout(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import check_azure_diagrams_native as native
+
+    monkeypatch.setattr(native.shutil, "which", lambda _: None)
+    with pytest.raises(ValueError, match="outer host"):
+        native.host_graphviz()
+    monkeypatch.setattr(native.shutil, "which", lambda _: "dot")
+    run = MagicMock(return_value=SimpleNamespace(stdout="", stderr="dot -V"))
+    monkeypatch.setattr(native.subprocess, "run", run)
+    with pytest.raises(ValueError, match="positive control"):
+        native.host_graphviz()
+    run.return_value.stdout = "edge a b 4"
+    assert native.host_graphviz() == "dot -V"
