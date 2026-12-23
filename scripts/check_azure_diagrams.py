@@ -27,7 +27,6 @@ from maf_sandbox import (
 )
 from maf_sandbox.maf import COMPLETED_TEXT, list_no_files, make_caller_context
 from maf_sandbox_diagram import make_azure_diagram_tools
-from maf_sandbox_docker import DockerSandboxBackend, DockerSandboxConfig
 from PIL import Image
 
 
@@ -51,16 +50,15 @@ def owned(scope: str) -> list[str]:
 
 def png(path: Path) -> dict[str, Any]:
     """Read and decode retained PNG bytes after guest disposal."""
+    require(0 < path.stat().st_size <= 8 * 1024 * 1024, "PNG byte budget exceeded")
     data = path.read_bytes()
-    require(0 < len(data) <= 8 * 1024 * 1024, "PNG byte budget exceeded")
-    with Image.open(path) as picture:
-        require(picture.format == "PNG", "Output is not PNG")
-        picture.verify()
-    with Image.open(path) as picture:
-        picture.load()
+    with Image.open(path, formats=["PNG"]) as picture:
         width, height = picture.size
         require(0 < min(width, height) <= max(width, height) <= 4096, "PNG dimensions invalid")
         require(width * height <= 12_000_000, "PNG pixel budget exceeded")
+        picture.verify()
+    with Image.open(path, formats=["PNG"]) as picture:
+        picture.load()
         extrema = cast(tuple[tuple[int, int], ...], picture.convert("RGB").getextrema())
         require(any(low != high for low, high in extrema), "PNG is blank")
     return {
@@ -73,6 +71,8 @@ def png(path: Path) -> dict[str, Any]:
 
 async def check(image: str, output: Path) -> dict[str, Any]:
     """Verify fixture rendering, negative network control, identity and per-call disposal."""
+    from maf_sandbox_docker import DockerSandboxBackend, DockerSandboxConfig
+
     output.mkdir(parents=True, exist_ok=False)
     image_id = docker("image", "inspect", image, "--format", "{{.Id}}")
     scope = "azure-diagrams-check-" + uuid4().hex

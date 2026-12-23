@@ -10,7 +10,8 @@ import os
 from contextlib import AsyncExitStack
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import maf_sandbox_acas
 import pytest
@@ -129,26 +130,6 @@ def test_acas_call_and_cleanup(sample, acas, tmp_path, monkeypatch, capsys, fail
     closed.assert_awaited_once()
 
 
-async def _check_closed_egress(sandbox, group):
-    policy = await group.get_sandbox_client(sandbox.instance_id).get_egress_policy()
-    http = policy.http or policy
-    assert http.default_action == "Deny" and not http.rules and not http.host_rules
-    # A transport error alone would also pass on a broken network.
-    command = (
-        "import http.client; "
-        "conn = http.client.HTTPSConnection('mcr.microsoft.com', timeout=15); "
-        "conn.request('GET', '/v2/'); response = conn.getresponse(); "
-        "print(response.status, bool(response.getheader('x-deny-reason')))"
-    )
-    probe = await sandbox.exec(
-        ["python3", "-I", "-c", command],
-        working_directory="/",
-        timeout=30,
-    )
-    assert probe.exit_code == 0, probe.stderr
-    assert probe.stdout.strip() == "403 True"
-
-
 @pytest.mark.parametrize("fixture", ["web", "nested", "fanout"])
 @pytest.mark.parametrize("backend", ["docker", "acas"])
 def test_live_diagram_sample(sample, tmp_path, capsys, backend, fixture, monkeypatch):
@@ -183,7 +164,9 @@ def test_live_diagram_sample(sample, tmp_path, capsys, backend, fixture, monkeyp
             identity = await sandbox.exec("id -u && id -g", working_directory="/", timeout=15)
             identities.append((identity.exit_code, identity.stdout.splitlines()))
             if group is not None:
-                await _check_closed_egress(sandbox, group)
+                from qualify_diagram_acas import check_closed_egress
+
+                await check_closed_egress(sandbox, group)
             return sandbox
 
         monkeypatch.setattr(backend_type, "acquire", check_identity)
@@ -225,3 +208,94 @@ def test_live_diagram_sample(sample, tmp_path, capsys, backend, fixture, monkeyp
         png.load()
         assert png.format == "PNG" and png.size == (report["width"], report["height"])
         assert png.convert("RGB").getcolors(maxcolors=1) is None
+
+
+@pytest.mark.parametrize(
+    "failure", [None, "root", "policy", "allow", "network", "proxy", "deletion", "png"]
+)
+def test_acas_promotion_checks_rendering_guest_and_retained_png(monkeypatch, failure, capsys):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    import qualify_diagram_acas as check
+    from azure.core.exceptions import ResourceNotFoundError
+
+    image = "ghcr.io/sokolaidev/maf-extensions/azure-diagrams@sha256:" + "a" * 64
+    deleted = []
+
+    class Guest(GraphGuest):
+        async def exec(self, command, *, working_directory, timeout):
+            if command == "id -u && id -g":
+                user = "0" if failure == "root" else "10001"
+                return ExecResult(exit_code=0, stdout=f"{user}\n{user}\n")
+            if command[:3] == ["python3", "-I", "-c"]:
+                assert "x-deny-reason" in command[3]
+                return ExecResult(
+                    exit_code=int(failure == "network"),
+                    stdout="403 False" if failure == "proxy" else "403 True",
+                )
+            return await super().exec(command, working_directory=working_directory, timeout=timeout)
+
+    class Backend(InProcessSandboxBackend):
+        observed: list[str]
+        aclose: AsyncMock
+
+        async def acquire(self, key, spec):
+            assert spec.image == image and spec.egress == Egress.CLOSED
+            self.sandbox = Guest()
+            guest = await super().acquire(key, spec)
+            self.observed.append(guest.instance_id)
+            return guest
+
+    backend = Backend(
+        isolation=Isolation.MICROVM,
+        declarations=replace(
+            FAKE_BACKEND_DECLARATIONS,
+            capabilities=DEFAULT_CAPABILITIES | {Capability.FILES_OUT},
+            isolation_scopes=frozenset(IsolationScope),
+            os_families=frozenset({OsFamily.POSIX}),
+        ),
+    )
+    backend.observed = []
+    backend.purge_count = 0
+    backend.aclose = AsyncMock()
+    monkeypatch.setattr(check, "ObservedBackend", lambda *args: backend)
+    policy = SimpleNamespace(
+        http=None,
+        default_action="Allow" if failure == "policy" else "Deny",
+        rules=["allowed"] if failure == "allow" else [],
+        host_rules=[],
+    )
+
+    def client(identity):
+        async def get():
+            if failure == "deletion":
+                raise PermissionError("could not confirm deletion")
+            assert len(backend.disposed) == len(backend.observed)
+            deleted.append(identity)
+            raise ResourceNotFoundError()
+
+        return SimpleNamespace(get=get, get_egress_policy=AsyncMock(return_value=policy))
+
+    read = check.png
+
+    def png(path):
+        assert deleted == backend.observed
+        if failure == "png":
+            Image.new("RGB", (20, 20), "white").save(path)
+        return read(path)
+
+    monkeypatch.setattr(check, "png", png)
+    operation = check.qualify_snapshot(
+        MagicMock(), MagicMock(get_sandbox_client=client), image, "id"
+    )
+    if failure:
+        with pytest.raises(PermissionError if failure == "deletion" else ValueError):
+            asyncio.run(operation)
+        assert not capsys.readouterr().out
+    else:
+        asyncio.run(operation)
+        cases = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        assert [row["case"] for row in cases] == ["web", "nested", "fanout"]
+        assert all(row["disposed"] and row["png"]["bytes"] for row in cases)
+        assert len(set(deleted)) == 3
+    assert backend.observed and backend.purged
+    backend.aclose.assert_awaited_once()
