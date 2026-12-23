@@ -237,6 +237,7 @@ def _strategy(
     cap: int | None = _CAP,
     policy: Literal["shed", "raise"] = "raise",
     tokenizer: CharacterEstimatorTokenizer = TOKENIZER,
+    harder_attempts: int = 0,
     **options: Any,
 ) -> ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     """Return the composed row with a tiny head and tail, and its record half never waiting."""
@@ -260,7 +261,7 @@ def _strategy(
             summary_options=None if cap is None else {"max_tokens": cap},
         ),
         overflow_policy=policy,
-        harder_attempts=0,
+        harder_attempts=harder_attempts,
         record_budget_share=share,
         **options,
     )

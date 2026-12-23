@@ -2703,12 +2703,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             trigger, which sends them again and counts them in :attr:`records_restored`.
             :meth:`records_drop_allowed` lets a host choose the passes that may drop.
         skip_record_work_that_cannot_fit: Off by default. On, once a record answer has been
-            accepted, a chain skips its record merges and rewrites when even their best case
-            would leave the prompt over its budget: every record it may hand over, shrunk by the
-            best share an accepted answer has saved this session. It reads again after the
-            merges, before the rewrites. :attr:`chain_stops_cannot_fit` counts such chains, and
-            each sends a ``chain_stopped`` merge event with reason ``cannot_fit``. The estimate
-            is kept in :attr:`reachable_savings` either way.
+            accepted, a chain skips record work that even at its best would leave the prompt
+            over its budget: every record it may hand over, shrunk by the best share an accepted
+            answer has saved this session once for each shrink left (a foreground merge, then
+            each of ``harder_attempts``). It reads before the merges, before the rewrites on the
+            prompt the fold left, and before rewriting records a background merge holds.
+            :attr:`chain_stops_cannot_fit` counts such chains once each, and each sends one
+            ``chain_stopped`` merge event with reason ``cannot_fit``. The estimate is kept in
+            :attr:`reachable_savings` either way.
         resource_tools: Tool specs for a
             :class:`~._superseded.SupersededResourceCompactionStrategy` stage. Empty, the
             default, switches it off unless a result hook is supplied. When enabled it runs as
@@ -2966,6 +2968,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # The largest share of what it replaced an accepted record answer has saved this session.
         self._best_record_shrink: float | None = None
         self._reachable_savings: int | None = None
+        self._chain_stopped = False
         self._decisions_kept = 0
         # The user half's wait for the record half; see ``_holds_for_record``. All of it is read
         # off the conversation or kept here, never in message annotations, because the copies'
@@ -3714,11 +3717,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
 
     @property
     def reachable_savings(self) -> int | None:
-        """The most tokens record merges and rewrites could still save, as the last chain read it.
+        """The most tokens the next chain's record merges and rewrites could save, at best.
 
         Every record the chain may hand over, shrunk by the best share an accepted record answer
-        has saved this session. ``None`` before any answer was accepted, or before a chain ran.
-        A host still over its budget by more than this can go to its last resort at once.
+        has saved this session once for each shrink a chain makes: a foreground merge, then each
+        harder rewrite. Read again at the end of every chain, a deadline's included. ``None``
+        before any answer was accepted. A host still over its budget by more than this can go to
+        its last resort at once.
         """
         return self._reachable_savings
 
@@ -6234,11 +6239,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             deadline = None if self.chain_seconds is None else monotonic() + self.chain_seconds
             token = self._chain_deadline.set(deadline)
             self._reachable_savings = None
+            self._chain_stopped = False
             try:
                 if self._background is None or self._host_strategies:
                     changed = await self._write_records(messages, start) or changed
-                cannot_fit = await off_loop(self._records_cannot_fit, messages)
-                if cannot_fit:
+                if await off_loop(self._records_cannot_fit, messages, self._record_shrinks()):
                     # Merges that cannot close the gap only delay the last resort.
                     pass
                 elif self._background is None or not self._background.defer_merges:
@@ -6249,10 +6254,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 if self._short_of_target(messages, start):
                     changed = await self._merge_user_summaries(messages) or changed
                 self._check_chain_deadline()
-                if (
-                    not cannot_fit
-                    and self._short_of_target(messages, start)
-                    and not await off_loop(self._records_cannot_fit, messages)
+                if self._short_of_target(messages, start) and not await off_loop(
+                    self._records_cannot_fit, messages, self.harder_attempts
                 ):
                     changed = await self._rewrite_records(messages, start) or changed
             except PartitionPaused:
@@ -6271,6 +6274,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             changed = await self._fall_back(messages, start) or changed
         changed = await self._rewrite_held_records(messages, start, deadline) or changed
         self._rewrites_deferred = []
+        # What the next chain's record work could save, however this one ended.
+        await off_loop(self._estimate_reachable, messages, self._record_shrinks())
         if self._short_of_target(messages, start):
             self._chain_targets_missed += 1
         else:
@@ -9043,6 +9048,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._background is None
             or not self.harder_attempts
             or (deadline is not None and monotonic() >= deadline)
+            or await off_loop(self._records_cannot_fit, messages, self.harder_attempts)
         ):
             return False
         changed = False
@@ -9102,40 +9108,59 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 return index, min((size for size in sizes if size), default=0), len(groups)
         return None
 
-    def _records_cannot_fit(self, messages: list[Message]) -> bool:
-        """Whether record merges and rewrites, at their best, would still leave the prompt over.
+    def _record_shrinks(self) -> int:
+        """How many times a chain can shrink a record: a foreground merge, then each rewrite."""
+        merges = self._background is None or not self._background.defer_merges
+        return int(merges) + self.harder_attempts
+
+    def _estimate_reachable(self, messages: list[Message], shrinks: int) -> int | None:
+        """The most ``shrinks`` successive record answers could save, kept as reachable_savings.
 
         Read off the best share an accepted answer has saved this session, applied to every
-        record the chain may hand over: one shrink per record, as a pass gives each. Without an
-        accepted answer there is nothing to read, and the chain runs. The estimate is kept
-        whether or not ``skip_record_work_that_cannot_fit`` acts on it.
+        record the chain may hand over, once per shrink: a merge's output can be rewritten,
+        and each harder attempt rewrites the attempt before it. ``None`` without an accepted
+        answer to read it off.
         """
         if self._best_record_shrink is None:
-            return False
+            return None
         self._annotate_messages(messages)
         records = sum(
             included_token_count(messages[int(group["start_index"]) : int(group["end_index"]) + 1])
             for group in consolidatable_record_groups(messages)
         )
-        self._reachable_savings = floor(records * self._best_record_shrink)
-        prompt = included_token_count(messages)
-        if not self._skip_unfittable or prompt - self._reachable_savings <= self._budget:
+        self._reachable_savings = floor(records * (1 - (1 - self._best_record_shrink) ** shrinks))
+        return self._reachable_savings
+
+    def _records_cannot_fit(self, messages: list[Message], shrinks: int) -> bool:
+        """Whether ``shrinks`` record answers, at their best, would still leave the prompt over.
+
+        Only under ``skip_record_work_that_cannot_fit``, and only with work left to skip. Read
+        on the prompt as it stands, so a fold that made room lets the rewrites run. A chain is
+        counted as stopped once, however many of its steps this skips.
+        """
+        reachable = self._estimate_reachable(messages, shrinks)
+        if not self._skip_unfittable or not shrinks or reachable is None:
             return False
-        self._chain_stops_cannot_fit += 1
-        self._merge_event(
-            "chain_stopped",
-            reason="cannot_fit",
-            prompt_tokens=prompt,
-            reachable_tokens=self._reachable_savings,
-            budget=self._budget,
-        )
-        logger.info(
-            "Compaction skipped record merges and rewrites: at their best they save %d of the "
-            "%d tokens over max_input_tokens=%s.",
-            self._reachable_savings,
-            prompt - self._budget,
-            self._budget,
-        )
+        prompt = included_token_count(messages)
+        if prompt - reachable <= self._budget:
+            return False
+        if not self._chain_stopped:
+            self._chain_stopped = True
+            self._chain_stops_cannot_fit += 1
+            self._merge_event(
+                "chain_stopped",
+                reason="cannot_fit",
+                prompt_tokens=prompt,
+                reachable_tokens=reachable,
+                budget=self._budget,
+            )
+            logger.info(
+                "Compaction skipped record work: at its best it saves %d of the %d tokens over "
+                "max_input_tokens=%s.",
+                reachable,
+                prompt - self._budget,
+                self._budget,
+            )
         return True
 
     def _note_chain_timeout(self) -> None:
