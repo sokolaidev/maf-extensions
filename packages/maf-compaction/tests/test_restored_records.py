@@ -71,6 +71,7 @@ def _strategy(
     head: int = 1,
     trigger: float = _TRIGGER,
     host_strategies: dict[str, Any] | None = None,
+    over_budget_target_fraction: float = 1.0,
 ) -> _Composed:
     return _Composed(
         tokenizer=TOKENIZER,
@@ -95,6 +96,7 @@ def _strategy(
         refetchable_tools={"search": NOTICE},
         drop_records_over_budget=True,
         host_strategies=host_strategies,
+        over_budget_target_fraction=over_budget_target_fraction,
     )
 
 

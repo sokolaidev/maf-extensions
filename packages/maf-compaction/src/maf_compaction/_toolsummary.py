@@ -2205,6 +2205,70 @@ def drop_record_groups(messages: list[Message], groups: list[dict[str, Any]]) ->
     ]
 
 
+def _quotable_text(message: Message) -> str:
+    """Return what ``message`` says, calls with and was answered, as one text."""
+    parts: list[str] = []
+    for content in message.contents:
+        if content.type == "function_result":
+            parts.append(content.result if isinstance(content.result, str) else str(content.result))
+        elif content.type == "function_call":
+            parts.append(str(content.arguments))
+        elif content.text:
+            parts.append(content.text)
+    return "\n".join(parts)
+
+
+def record_drop_order(
+    messages: list[Message], candidates: Sequence[tuple[str, dict[str, Any]]]
+) -> list[tuple[str, dict[str, Any]]]:
+    """Order the records an over-budget drop may take, the first to go first.
+
+    The older half of ``candidates`` by tokens goes before the newer half, so a drop still
+    breaks the prompt as far back as it can. Within each half the record whose values the
+    conversation went on to use least goes first: a record is scored by how many of its
+    distinctive values (:func:`_distinctive_tokens`) the included messages after it quote,
+    whoever wrote them. Equal scores go oldest first, so records nothing quotes are dropped in
+    the order they were written.
+
+    The later messages are only split into tokens and matched against the candidates' values:
+    reading each one's own distinctive values takes seconds on a long history.
+
+    Args:
+        messages: The conversation, already grouped, with token counts.
+        candidates: From :func:`droppable_records`, oldest first.
+    """
+    if len(candidates) < 2:
+        return list(candidates)
+    values: list[frozenset[str]] = []
+    sizes: list[int] = []
+    for _, group in candidates:
+        members = messages[group["start_index"] : group["end_index"] + 1]
+        values.append(frozenset(_distinctive_tokens("\n".join(_quotable_text(m) for m in members))))
+        sizes.append(included_token_count(members))
+    wanted = frozenset[str]().union(*values)
+    scores = [0] * len(candidates)
+    if wanted:
+        ends = {int(group["end_index"]): at for at, (_, group) in enumerate(candidates)}
+        quoted: set[str] = set()
+        for index in range(len(messages) - 1, int(candidates[0][1]["start_index"]) - 1, -1):
+            # Read before the record's own messages are: only what follows it counts.
+            if (at := ends.get(index)) is not None:
+                scores[at] = len(values[at] & quoted)
+            message = messages[index]
+            if message.additional_properties.get(EXCLUDED_KEY, False):
+                continue
+            quoted.update(wanted.intersection(_tokens(_quotable_text(message), fold_case=False)))
+    half, older, running = sum(sizes) / 2, 1, sizes[0]
+    for size in sizes[1:]:
+        if running + size > half:
+            break
+        running += size
+        older += 1
+    order = sorted(range(older), key=lambda at: (scores[at], at))
+    order += sorted(range(older, len(candidates)), key=lambda at: (scores[at], at))
+    return [candidates[at] for at in order]
+
+
 def _exclude_record(messages: list[Message], group: dict[str, Any]) -> None:
     """Exclude a replaced record only in the list that also receives its replacement."""
     for index in range(group["start_index"], group["end_index"] + 1):
@@ -3816,9 +3880,10 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             record: A written record, identified.
         """
         insertion = int(group["end_index"]) + 1
+        # Counted alone: the messages behind it keep their counts, so they are not retokenised.
+        annotate_token_counts([record], tokenizer=self.tokenizer, force_retokenize=True)
         messages.insert(insertion, record)
         annotate_message_groups(messages, from_index=insertion)
-        annotate_token_counts(messages, tokenizer=self.tokenizer, from_index=insertion)
         self._records = max(self._records, 1)
         records = _preserve_records(messages)
         self._records_in_conversation = max(self._records_in_conversation, records)
@@ -4255,6 +4320,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         uncovered: set[str] = set()
         unreachable: set[str] = set()
         trimmed: dict[int, str] = {}
+        rewritten = False
         keys = (
             self._coverage_keys(messages, group_messages(messages))
             if self._track_host_targets
@@ -4290,7 +4356,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                         }
                         quoted_rows = coverage.quoted_rows(group, own_rows)
                         if self._release_recorded_rows(members, quoted_rows):
-                            changed = True
+                            changed = rewritten = True
                             if self._track_host_targets:
                                 trimmed[id(members[0])] = group_id
                 # Held from the pass that finds it uncovered, not from the pass that gives up
@@ -4331,7 +4397,8 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             }
         self._uncovered = uncovered
         self._unreachable = unreachable
-        if changed:
+        # An exclusion leaves every count as it was; only released rows change a result's text.
+        if rewritten:
             annotate_token_counts(messages, tokenizer=self.tokenizer, force_retokenize=True)
         return changed
 

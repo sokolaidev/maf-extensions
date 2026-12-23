@@ -193,6 +193,7 @@ from ._summarizer_records import (
     WRITTEN_RECORDS_STATE,
     PreparedWrite,
     SummarizerRecord,
+    WriteSources,
     marked_occurrence_key,
     passed_over_key,
     pending_tool_group_keys,
@@ -264,6 +265,7 @@ from ._toolsummary import (
     merged_record_messages,
     record_anchor_position,
     record_bodies,
+    record_drop_order,
     records_in,
     reshape_payloads,
     reshape_replacements,
@@ -2456,10 +2458,14 @@ REFETCHABLE_EDITS_KEY: Final[str] = "refetchable_edits"
 DROPPED_RECORDS_KEY: Final[str] = "dropped_records"
 #: The merge event sent once for each record an over-budget pass drops.
 RECORDS_DROPPED_EVENT: Final[str] = "records_dropped"
+#: A dropped record taken while an older one it could have taken was kept for its use.
+RECORDS_DROPPED_AHEAD_EVENT: Final[str] = "records_dropped_ahead"
 RESTORED_RECORDS_KEY: Final[str] = "restored_records"
 #: The merge event sent once for each dropped record a pass with room sends again.
 RECORDS_RESTORED_EVENT: Final[str] = "records_restored"
 _DROP_RECORDS_SETTING: Final[str] = "drop_records_over_budget"
+_OVER_BUDGET_TARGET_SETTING: Final[str] = "over_budget_target_fraction"
+_OVER_BUDGET_TARGET_OFF: Final[float] = 1.0
 RESOURCE_EDITS_KEY: Final[str] = "resource_edits"
 
 
@@ -2692,7 +2698,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             rounds the model has not answered are left, and so is everything at or before the
             last retained reasoning block unless ``overflow_policy`` is ``"shed"``.
         drop_records_over_budget: Off by default. On, a prompt still over its budget after
-            those notices and the shed excludes whole records, oldest first, until it fits:
+            those notices and the shed excludes whole records until it fits, the older half
+            of them first and, within a half, the one whose values later messages quote
+            least, oldest first among equals (``records_dropped_ahead`` counts each taken
+            while an older one was kept):
             :attr:`records_dropped` counts them, each sends a
             ``records_dropped`` merge event, and their message IDs are logged at WARNING. Only a
             record a merge could replace is taken, so never one held by the host or another
@@ -2711,6 +2720,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             :attr:`chain_stops_cannot_fit` counts such chains once each, and each sends one
             ``chain_stopped`` merge event with reason ``cannot_fit``. The estimate is kept in
             :attr:`reachable_savings` either way.
+        over_budget_target_fraction: The share of the budget an over-budget step works
+            down to once it has to edit. 1.0, the default, stops at the budget. Lower, the
+            refetch notices and the record drop of a prompt over its budget go on until the
+            prompt is at or under that share, so the turns after it fit without another
+            edit. A step still starts only while the prompt is over its budget, never for
+            room alone, and dropped records come back only while the prompt stays within
+            the lower of this mark and the record trigger. The shed keeps its own reserve.
         resource_tools: Tool specs for a
             :class:`~._superseded.SupersededResourceCompactionStrategy` stage. Empty, the
             default, switches it off unless a result hook is supplied. When enabled it runs as
@@ -2786,6 +2802,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         refetchable_tools: Sequence[str] | Mapping[str, str] = (),
         drop_records_over_budget: bool = False,
         skip_record_work_that_cannot_fit: bool = False,
+        over_budget_target_fraction: float = _OVER_BUDGET_TARGET_OFF,
         resource_tools: Sequence[ResourceTool] = (),
         resource_key: ResourceKey | None = None,
         resource_succeeded: ResourceSucceeded | None = None,
@@ -2830,6 +2847,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             raise ValueError("drop_records_over_budget must be a bool.")
         if type(skip_record_work_that_cannot_fit) is not bool:
             raise ValueError("skip_record_work_that_cannot_fit must be a bool.")
+        if (
+            isinstance(over_budget_target_fraction, bool)
+            or not 0.0 < over_budget_target_fraction <= 1.0
+        ):
+            raise ValueError("over_budget_target_fraction must be in (0.0, 1.0].")
         if isinstance(estimate_margin, bool) or not 0.0 <= estimate_margin < 1.0:
             raise ValueError("estimate_margin must be in [0.0, 1.0).")
         if record_budget_share is not None and (
@@ -3120,6 +3142,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._drop_records = drop_records_over_budget
         # It changes which requests are asked, not what a replay puts back.
         self._skip_unfittable = skip_record_work_that_cannot_fit
+        self._over_budget_target = float(over_budget_target_fraction)
         self._dropped_records: dict[str, int] = {}
         self._records_dropped = 0
         self._restored_records: tuple[tuple[str, int, int], ...] = ()
@@ -3429,10 +3452,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self, messages: list[Message], prepared: Sequence[_PreparedMerge | PreparedWrite]
     ) -> bool:
         changed = False
-        for item in prepared:
+        writes: list[PreparedWrite] = []
+        for item in (*prepared, None):
             if isinstance(item, PreparedWrite):
-                changed = await off_loop(self._apply_prepared_write, messages, item) or changed
+                writes.append(item)
                 continue
+            if writes:
+                changed = await off_loop(self._apply_prepared_writes, messages, writes) or changed
+                writes = []
+            if item is None:
+                break
             if item.prompt != self.merge_prompt:
                 self._discard_ready_answer(item, "prompt_changed")
                 continue
@@ -3700,6 +3729,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     def skip_record_work_that_cannot_fit(self) -> bool:
         """Whether a chain skips record merges and rewrites that cannot fit even at best."""
         return self._skip_unfittable
+
+    @property
+    def over_budget_target_fraction(self) -> float:
+        """The share of the budget an over-budget step works down to once it edits."""
+        return self._over_budget_target
 
     @property
     def records_dropped(self) -> int:
@@ -4619,6 +4653,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 composed["refetchable_tools"] = self._refetch_notices
             if self._drop_records:
                 composed[_DROP_RECORDS_SETTING] = True
+            if self._over_budget_target != _OVER_BUDGET_TARGET_OFF:
+                composed[_OVER_BUDGET_TARGET_SETTING] = self._over_budget_target
             if self._host_strategies:
                 composed["host_strategies"] = list(self._host_strategies)
             if self.record_write_seconds == _DEFAULT_RECORD_WRITE_SECONDS:
@@ -5899,7 +5935,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         return changed
 
     def _refetch_over_budget(self, messages: list[Message]) -> bool:
-        """Write refetch notices wherever a group qualifies, oldest first, until the prompt fits.
+        """Write refetch notices wherever a group qualifies, oldest first, down to the mark.
 
         The record band is where a notice is cheap for the cache; over the budget the prompt
         must shrink whatever the cache holds, and a result that can be fetched again is the
@@ -5913,7 +5949,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         )
         with _yielding_when(over_budget=True, policy=self.overflow_policy):
             barrier = _last_reasoning_index(messages)
-        excess = included_token_count(messages) - self._budget
+        mark = self._over_budget_mark()
+        excess = included_token_count(messages) - mark
         written = 0
         for edit in fresh:
             if edit.start <= barrier or (saving := edit.saving(self.tokenizer)) <= 0:
@@ -5924,7 +5961,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             written += results
             excess -= saving
             # The saving is priced on a preview, so the prompt is measured before stopping.
-            if excess <= 0 and (excess := self._remeasured(messages) - self._budget) <= 0:
+            if excess <= 0 and (excess := self._remeasured(messages) - mark) <= 0:
                 break
         if handed is not None:
             handed.edited()
@@ -5950,33 +5987,48 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         return first, last
 
     def _drop_oldest_records(self, messages: list[Message]) -> bool:
-        """Exclude whole records, oldest first, until the prompt is within its budget.
+        """Exclude whole records, the least used of the older ones first, down to the mark.
 
-        Stops at the first record that brings the prompt to its budget: nothing is dropped for
-        headroom. Each is decided once, kept with the count of record edits accepted before it,
-        and dropped again on every later list until :meth:`_restore_dropped` brings it back.
+        The order is :func:`record_drop_order`'s: oldest first unless later messages quote a
+        record's values. Stops at the first record that brings the prompt to
+        :meth:`_over_budget_mark`, which is the budget unless the host set a lower one: the
+        caller runs this only over the budget. Each is decided once, kept with the count of
+        record edits accepted before it, and dropped again on every later list until
+        :meth:`_restore_dropped` brings it back.
         """
         bounds = self._record_drop_bounds(messages)
         if bounds is None:
             return False
         first, last = bounds
         with _yielding_when(over_budget=True, policy=self.overflow_policy):
-            candidates = droppable_records(messages)
+            candidates = [
+                (identity, group)
+                for identity, group in droppable_records(messages)
+                if int(group["start_index"]) >= first and int(group["end_index"]) <= last
+            ]
         included = included_token_count(messages)
+        mark = self._over_budget_mark()
         chosen: list[tuple[str, dict[str, Any]]] = []
-        for identity, group in candidates:
-            if included <= self._budget:
+        for identity, group in record_drop_order(messages, candidates):
+            if included <= mark:
                 break
-            if int(group["start_index"]) < first or int(group["end_index"]) > last:
-                continue
             included -= included_token_count(
                 messages[group["start_index"] : group["end_index"] + 1]
             )
             chosen.append((identity, group))
         if not chosen:
             return False
+        chosen.sort(key=lambda item: int(item[1]["start_index"]))
+        # Taken ahead: every dropped record behind the oldest candidate that was kept.
+        taken = {id(group) for _, group in chosen}
+        kept = next(
+            (at for at, (_, group) in enumerate(candidates) if id(group) not in taken),
+            len(candidates),
+        )
+        ahead = [group for _, group in candidates[kept:] if id(group) in taken]
         # Counted before the drop excludes them: a round of parallel recalls loses each record.
         groups = [group for _, group in chosen]
+        taken_ahead = records_in(messages, ahead)
         records = records_in(messages, groups)
         lost = drop_record_groups(messages, groups)
         edits = len(self._record_order)
@@ -5984,11 +6036,15 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._dropped_records[identity] = edits
         for _ in range(records):
             self._merge_event(RECORDS_DROPPED_EVENT)
+        for _ in range(taken_ahead):
+            self._merge_event(RECORDS_DROPPED_AHEAD_EVENT)
         self._records_dropped += records
         logger.warning(
             "Compaction dropped its oldest records to fit max_input_tokens=%s; "
+            "%d taken ahead of an older record that later messages quote; "
             "lost message IDs: %s",
             self._budget,
+            taken_ahead,
             [message.message_id for message in lost],
         )
         return True
@@ -6023,6 +6079,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         The budget is above that line, so a return is not what makes the next pass drop. The
         records come back as they were: a later chain can merge them like any other.
         """
+        # Never above the mark a drop works down to, or the two would alternate.
+        trigger_tokens = min(trigger_tokens, self._over_budget_mark())
         annotate_message_groups(messages)
         annotate_token_counts(messages, tokenizer=self.tokenizer)
         included = included_token_count(messages)
@@ -6566,19 +6624,28 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if self.tool_results.recall_unanswered:
             self.tool_results.observe_model_record(messages)
 
-    def _apply_prepared_write(self, messages: list[Message], item: PreparedWrite) -> bool:
-        if not self._can_prepare_records():
-            self._discard_prepared_write(item, "writes_stopped", len(item.calls))
-            return False
-        eligible = self.tool_results.unrecorded_groups(messages)
-        batch = item.matching_batch(messages, eligible)
-        if not batch:
-            self._discard_prepared_write(item, *item.mismatch(messages, eligible))
-            return False
-        covered, _ = self._accept_written_record(
-            messages, batch, item.text, incomplete=item.incomplete, remember_refusal=False
-        )
-        return covered > 0
+    def _apply_prepared_writes(self, messages: list[Message], items: list[PreparedWrite]) -> bool:
+        """Apply a run of prepared writes in order, grouping the list once for all of them."""
+        changed = False
+        sources: WriteSources | None = None
+        for item in items:
+            if not self._can_prepare_records():
+                self._discard_prepared_write(item, "writes_stopped", len(item.calls))
+                continue
+            if sources is None:
+                sources = WriteSources.of(messages, self.tool_results.unrecorded_groups(messages))
+            batch = item.matching_batch(messages, sources.eligible, sources.unique)
+            if not batch:
+                reason, groups = item.mismatch(messages, sources.eligible, sources.unique)
+                self._discard_prepared_write(item, reason, groups)
+                continue
+            covered, _ = self._accept_written_record(
+                messages, batch, item.text, incomplete=item.incomplete, remember_refusal=False
+            )
+            if covered:
+                changed = True
+                sources = sources.moved(messages)
+        return changed
 
     async def _write_wave(
         self, messages: list[Message], pending: set[str], size: int
@@ -7868,6 +7935,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         else:
             annotate_message_groups(messages)
             annotate_token_counts(messages, tokenizer=self.tokenizer)
+
+    def _over_budget_mark(self) -> int:
+        """Return the included tokens an over-budget step works down to once it edits."""
+        return int(self._budget * self._over_budget_target)
 
     def _over(self, messages: list[Message]) -> bool:
         """Return whether the prompt, as it now stands, is over the input budget."""
@@ -9821,25 +9892,47 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         prefix, incomplete = pending.pop(key, ((), False)) if key is not None else ((), False)
         parts = list(prefix)
         rows: list[PromptObservation] = []
-        try:
-            for part in transcripts[len(parts) :]:
-                answer = await self._ask(
-                    prompt=prompt, transcript=part, operation=operation, input_limit=input_limit
-                )
-                if answer is None:
-                    for row in rows:
-                        row.outcome = "not_applied"
-                    include_prompt_observations(tuple(rows))
-                    return None
-                usable = answer.usable_text()
-                assert isinstance(usable, str)
-                parts.append(usable)
-                rows.extend(answer.prompt_rows)
-                incomplete |= answer.incomplete
-        except (_ChainTimeSpent, SummaryRateLimited, PromptJudgmentRefused):
+
+        def discard() -> None:
             for row in rows:
                 row.outcome = "not_applied"
             include_prompt_observations(tuple(rows))
+
+        try:
+            while len(parts) < len(transcripts):
+                # Parts are independent requests, so one wave shares the limiter's capacity.
+                wave = transcripts[len(parts) :][: self._summary_parallelism()]
+                tasks = [
+                    asyncio.create_task(
+                        self._ask(
+                            prompt=prompt,
+                            transcript=part,
+                            operation=operation,
+                            input_limit=input_limit,
+                        )
+                    )
+                    for part in wave
+                ]
+                try:
+                    for task in tasks:
+                        # The first part to fail decides, and the parts before it stay resumable.
+                        answer = await task
+                        if answer is None:
+                            discard()
+                            return None
+                        usable = answer.usable_text()
+                        assert isinstance(usable, str)
+                        parts.append(usable)
+                        rows.extend(answer.prompt_rows)
+                        incomplete |= answer.incomplete
+                finally:
+                    # Nothing waits for a part whose answer the failure has already discarded.
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+        except (_ChainTimeSpent, SummaryRateLimited, PromptJudgmentRefused):
+            discard()
             if key is not None and parts:
                 # A pass may pause one batch per concurrent request.
                 pending[key] = (tuple(parts), incomplete)

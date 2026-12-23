@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from agent_framework import Message
-from agent_framework._compaction import group_messages
+from agent_framework._compaction import EXCLUDED_KEY, group_messages
 
 from ._occurrences import function_result_candidates
 from ._record_replay import window_message_key
@@ -169,6 +169,51 @@ def unique_tool_groups(messages: list[Message]) -> dict[str, dict[str, Any]]:
     ]
     counts = Counter(key for key, _ in keyed)
     return {key: group for key, group in keyed if counts[key] == 1}
+
+
+@dataclass(frozen=True)
+class WriteSources:
+    """What prepared writes are matched against, found once for a run of them (#3430).
+
+    An accepted record moves the groups behind it and excludes the groups it covers. It changes
+    no group's band, key or removability, so :meth:`moved` carries the groups across it
+    instead of grouping the list again.
+    """
+
+    eligible: list[dict[str, Any]]
+    unique: dict[str, dict[str, Any]]
+    firsts: dict[int, Message]
+
+    @classmethod
+    def of(cls, messages: list[Message], eligible: list[dict[str, Any]]) -> WriteSources:
+        """Index ``eligible``, from the tool results' unrecorded groups, and the unique groups."""
+        unique = unique_tool_groups(messages)
+        return cls(eligible, unique, _firsts(messages, (*eligible, *unique.values())))
+
+    def moved(self, messages: list[Message]) -> WriteSources | None:
+        """The groups where they now stand, or None when a group's message left ``messages``."""
+        places = {id(message): index for index, message in enumerate(messages)}
+        shifted: dict[int, dict[str, Any]] = {}
+        for group in (*self.eligible, *self.unique.values()):
+            start = places.get(id(self.firsts[id(group)]))
+            if start is None:
+                return None
+            end = start + int(group["end_index"]) - int(group["start_index"])
+            shifted[id(group)] = {**group, "start_index": start, "end_index": end}
+        eligible = [
+            group
+            for group in (shifted[id(group)] for group in self.eligible)
+            if not all(
+                message.additional_properties.get(EXCLUDED_KEY, False)
+                for message in messages[group["start_index"] : group["end_index"] + 1]
+            )
+        ]
+        unique = {key: shifted[id(group)] for key, group in self.unique.items()}
+        return WriteSources(eligible, unique, _firsts(messages, (*eligible, *unique.values())))
+
+
+def _firsts(messages: list[Message], groups: Iterable[dict[str, Any]]) -> dict[int, Message]:
+    return {id(group): messages[group["start_index"]] for group in groups}
 
 
 def pending_tool_group_keys(messages: list[Message]) -> set[str]:
@@ -337,10 +382,17 @@ class PreparedWrite:
         )
 
     def matching_batch(
-        self, messages: list[Message], eligible: list[dict[str, Any]]
+        self,
+        messages: list[Message],
+        eligible: list[dict[str, Any]],
+        unique: dict[str, dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
-        """Locate every source in its original order, still unique and eligible."""
-        unique = unique_tool_groups(messages)
+        """Locate every source in its original order, still unique and eligible.
+
+        ``unique`` is :func:`unique_tool_groups` of ``messages``, found here when not given.
+        """
+        if unique is None:
+            unique = unique_tool_groups(messages)
         wanted = set(self.calls)
         matched = {
             key: group
@@ -352,7 +404,12 @@ class PreparedWrite:
         batch = list(matched.values())
         return batch if self.source_members(messages, batch) == self.members else []
 
-    def mismatch(self, messages: list[Message], eligible: list[dict[str, Any]]) -> tuple[str, int]:
+    def mismatch(
+        self,
+        messages: list[Message],
+        eligible: list[dict[str, Any]],
+        unique: dict[str, dict[str, Any]] | None = None,
+    ) -> tuple[str, int]:
         """Why :meth:`matching_batch` found no batch, and for how many of the write's groups.
 
         ``sources_unavailable``: a group is not in ``messages``, or another group shares its
@@ -361,7 +418,8 @@ class PreparedWrite:
         the members are compared together. ``sources_ineligible``: every group is here unchanged,
         and one may no longer be written, as a group a record now covers; counted are those.
         """
-        unique = unique_tool_groups(messages)
+        if unique is None:
+            unique = unique_tool_groups(messages)
         missing = sum(call not in unique for call in self.calls)
         if missing:
             return "sources_unavailable", missing
