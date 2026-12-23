@@ -55,6 +55,12 @@ In the [OpenShell v0.1.7 native Linux run](https://github.com/sokolaidev/maf-ext
 
 Both detached controls used the same revoked receipt. The supervisor sequence advanced from 13 to 14 after the second pair of controls. The final detach blocked the fresh reference at request 11, and the anonymous request at 12 succeeded. All 12 reconfiguration cases and cleanup passed. These observations cover one guest and fresh HTTPS connections on the synthetic client credentials profile. They leave permanent retirement and behavior across supervisor handoff open.
 
+## Another rotation and reattachment after client secret replacement
+
+The `detached_reconfiguration` trial continues with the same guest and provider. While attached, the controller forces one more rotation under grant 2. The reference captured after client secret replacement must deliver generation 3 at the owned HTTPS origin. Only then does the guest try its original launch reference again. The issuer must record exactly three distinct bearers under grants 1, 2 and 2.
+
+A second detach must have a different receipt and attachment epoch on the same supervisor. Both references must be refused without an origin event, the anonymous route must work and a fresh supervisor report must confirm revocation. After reattachment the guest tries its original reference before and after a fresh launch delivers generation 3. Each of the three original-reference observations records either delivery of generation 3 or explicit refusal. The probe checks the earlier bearers' remaining lifetimes and confirms a final detach.
+
 ## Diagnosing a failed credential check
 
 When a sampled request fails attribution or misses its deadline, search the native job log for `credential_observation_failure`. In the artifact's `credentials.json`, open the named section and case, then use the one-based attempt number and guest sequence to find the original observation. The case's `failure` field contains the same summary. The full attempt retains the guest response, origin events, timing and correlated relay closures.
