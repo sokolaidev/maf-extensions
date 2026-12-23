@@ -13,18 +13,32 @@ import logging
 
 import pytest
 from agent_framework import Message
-from agent_framework._compaction import annotate_message_groups, annotate_token_counts, set_excluded
+from agent_framework._compaction import (
+    annotate_message_groups,
+    annotate_token_counts,
+    included_token_count,
+    set_excluded,
+)
 from test_over_budget_last_resort import (
     _POLICIES,
     _RECORDS,
     _dropped,
     _fits,
     _floor,
+    _opening,
     _Policy,
     _recorded,
     _strategy,
 )
-from test_record_budget import TOKENIZER, _sent, _sent_values, _values
+from test_record_budget import (
+    TOKENIZER,
+    _body,
+    _record_pair,
+    _sent,
+    _sent_values,
+    _tool_group,
+    _values,
+)
 
 from maf_compaction._composed import RECORDS_DROPPED_AHEAD_EVENT, RECORDS_DROPPED_EVENT
 from maf_compaction._toolsummary import droppable_records, record_drop_order
@@ -69,6 +83,30 @@ def test_a_quoted_record_goes_last_in_its_half_and_before_the_newer_half() -> No
     assert order[:half] == [*range(1, half), 0]
     assert order[half:] == [index for index in range(half, _RECORDS - 1) if index != 4] + [4]
     assert 1 < half < _RECORDS - 1, "the premise: both halves hold several records"
+
+
+def test_the_halves_are_split_by_tokens_and_not_by_the_number_of_records() -> None:
+    """One record as large as the rest together is the whole older half."""
+    messages = _opening()
+    for index in range(_RECORDS):
+        messages += _tool_group(index)
+        body = f"code={_code(index)} " + _body(index)
+        messages += _record_pair(index, body=body * (12 if index == 0 else 1))
+    messages.append(
+        Message(role="assistant", contents=[f"Still using {_code(1)}."], message_id="quote")
+    )
+    messages.append(Message(role="user", contents=["Now compare them."], message_id="last"))
+    annotate_message_groups(messages)
+    annotate_token_counts(messages, tokenizer=TOKENIZER)
+    sizes = [
+        included_token_count(messages[group["start_index"] : group["end_index"] + 1])
+        for _, group in droppable_records(messages)
+    ]
+    assert len(sizes) == _RECORDS - 1 and sizes[0] > sum(sizes[1:]), "the premise"
+
+    # By tokens the older half is record 0 alone, so the quoted record 1 is in the newer half
+    # and goes last of all. By count it would be in the older half and go third.
+    assert _order(messages) == [0, 2, 3, 4, 5, 6, 1]
 
 
 def test_the_record_quoted_more_outlasts_the_one_quoted_less() -> None:
