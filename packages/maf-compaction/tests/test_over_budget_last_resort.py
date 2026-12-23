@@ -418,7 +418,13 @@ async def test_dropped_records_stay_dropped_over_stored_originals_and_a_restore(
     assert strategy.records_dropped == count, "decided once, then only put back"
 
     snapshot = first.to_dict()
-    assert snapshot["version"] == SNAPSHOT_VERSION_WITH_DROPPED_RECORDS
+    assert snapshot["version"] == 20
+    legacy = copy.deepcopy(snapshot)
+    del legacy["strategy"]["decisions"]["records"]["covered"]
+    legacy["version"] = SNAPSHOT_VERSION_WITH_DROPPED_RECORDS
+    older = _stack(budget, policy)
+    older.restore(legacy)
+    assert older.to_dict() == legacy
     assert len(snapshot["strategy"]["decisions"][DROPPED_RECORDS_KEY]) == count
     restored = _stack(budget, policy)
     restored.restore(copy.deepcopy(snapshot))

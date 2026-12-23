@@ -174,7 +174,7 @@ from ._record_replay import (
 )
 from ._record_role_cache import RecordRoleCache
 from ._record_roles import RecordRoleJudge, RecordRolePass, RecordRoleReport
-from ._refetchable import notice_plan, notice_settings
+from ._refetchable import NoticeEdit, notice_plan, notice_settings
 from ._request import RequestOverhead
 from ._saved_view import _VERSION as SAVED_VIEW_VERSION  # pyright: ignore[reportPrivateUsage]
 from ._saved_view import (
@@ -236,6 +236,7 @@ from ._toolsummary import (
     RECORD_CITES_KEY,
     RECORD_DROP_EXCLUDE_REASON,
     REFETCHABLE_HOLD,
+    CoverageSources,
     HostBudget,
     RecordDecisions,
     RecordGap,
@@ -263,6 +264,7 @@ from ._toolsummary import (
     host_budget_limit,
     host_over_budget,
     merged_record_messages,
+    pass_coverage,
     record_anchor_position,
     record_bodies,
     record_drop_order,
@@ -2467,6 +2469,7 @@ _DROP_RECORDS_SETTING: Final[str] = "drop_records_over_budget"
 _OVER_BUDGET_TARGET_SETTING: Final[str] = "over_budget_target_fraction"
 _OVER_BUDGET_TARGET_OFF: Final[float] = 1.0
 RESOURCE_EDITS_KEY: Final[str] = "resource_edits"
+COVERAGE_ORIGINS_KEY: Final[str] = "coverage_origins"
 
 
 @dataclass(frozen=True, slots=True)
@@ -2500,6 +2503,7 @@ class ChainDecisions:
     #: The dropped records sent again since, each with the counts of record edits accepted before
     #: its drop and before its return: the edits between were made without it.
     restored_records: tuple[tuple[str, int, int], ...] = ()
+    coverage_origins: tuple[tuple[str | None, str, str | None], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Return the wait and record decisions as independent JSON-safe values."""
@@ -2524,6 +2528,8 @@ class ChainDecisions:
             data["host_exclusions"] = self.host.to_dict()
         if self.resource_edits:
             data[RESOURCE_EDITS_KEY] = [list(edit) for edit in self.resource_edits]
+        if self.coverage_origins:
+            data[COVERAGE_ORIGINS_KEY] = [list(origin) for origin in self.coverage_origins]
         return data
 
     @classmethod
@@ -2562,6 +2568,9 @@ class ChainDecisions:
                 for identity, dropped, restored in cast(
                     list[Any], data.get(RESTORED_RECORDS_KEY, [])
                 )
+            ),
+            tuple(
+                (mid, after, before) for mid, after, before in data.get(COVERAGE_ORIGINS_KEY, ())
             ),
         )
 
@@ -3091,6 +3100,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._view_layout_gap: LayoutGap | None = None
         self._carry_decline: CarryDecline | None = None
         self._pass_handed: Handed | None = None
+        self._coverage_origins: dict[tuple[str | None, str], str | None] = {}
         # Set while compact_stored runs, and when that pass left its chain to a worker.
         self._stored_pass = False
         self._stored_chain_handed = False
@@ -3813,6 +3823,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             host=self._host_decisions,
             resources_latched=self._resources_latched,
             refetchable_edits=tuple(sorted(self._refetchable_edits)),
+            coverage_origins=tuple(
+                (mid, after, before)
+                for (mid, after), before in sorted(
+                    self._coverage_origins.items(), key=lambda item: (item[0][0] or "", item[0][1])
+                )
+            ),
             dropped_records=tuple(sorted(self._dropped_records.items())),
             restored_records=self._restored_records,
             resource_edits=()
@@ -3831,6 +3847,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._put_decisions(decisions)
 
     def _put_decisions(self, decisions: ChainDecisions) -> None:
+        self._coverage_origins = {
+            (mid, after): before for mid, after, before in decisions.coverage_origins
+        }
         self._host_decisions = (
             decisions.host
             if decisions.host.keys == tuple(self._host_strategies)
@@ -5400,6 +5419,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if self._host_strategies:
             originals = await off_loop(host_source_keys, messages, self._pass_handed)
         source_token = pass_host_sources.set(originals)
+        coverage = CoverageSources(self._pass_handed, self._coverage_origins)
+        coverage_token = pass_coverage.set(coverage)
         try:
             with self.user_turns.replay_scope(messages, refusals=frozenset(refusals)):
                 if records is None:
@@ -5408,12 +5429,18 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     )
                 else:
                     changed, sources, entry_tokens = await self._compact(messages, stored=records)
+                if coverage.edits:
+                    await off_loop(coverage.remember, messages)
         except CompactionBudgetExceeded:
+            # A refusal leaves the accepted edits on the list a caller can reuse.
+            if coverage.edits:
+                await off_loop(coverage.remember, messages)
             if normalized:
                 self._refused = None
             raise
         finally:
             pass_host_sources.reset(source_token)
+            pass_coverage.reset(coverage_token)
         if normalized:
             self._list_edits = (ListEdit.PREPARE, *self._list_edits)
         return changed or normalized, sources, entry_tokens
@@ -5430,7 +5457,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._refused = None
         self._entry_walk = None
         decisions_kept = self._decisions_kept
-        entered_marks = self._edit_marks()
         entered_drops = self._records_dropped
         written: _ReplayedRecords = []
         if stored is not None or steady is not None:
@@ -5448,6 +5474,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             replayed, entry_tokens = False, tokens
             with self._stage(PassStage.RECORDS):
                 shed_sources = await off_loop(steady.shed_sources, messages)
+        # Replay can journal a different batch of already accepted reshapes.
+        entered_marks = self._edit_marks()
         trigger_tokens = int(self._budget * self.tool_results.trigger_fraction)
         refetched = refetch_replayed = False
         refetch_due = bool(
@@ -5642,7 +5670,20 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """
         # First, so an edit that merged or rewrote one of these records finds it.
         written = self._replay_written_records(messages)
+        # A writer's marks and input labels need the edited form. Once covered, a group
+        # is no longer visible to either edit planner.
+        if written and self.tool_results.has_coverage_exclusions:
+            replayed_inputs, _ = self._replay_result_edits(messages, plan_new=False)
+            if replayed_inputs:
+                self._remeasured(messages)
         replayed = bool(written)
+
+        def verify_before_trim() -> None:
+            if written:
+                self._bind_replayed_records(messages, written, before_trim=True)
+
+        verify = verify_before_trim if written and collecting_inputs() else None
+        replayed = self.tool_results.replay_coverage(messages, before_trim=verify) or replayed
         # Those dropped before any edit; a walk drops the rest where each edit found them.
         dropped = self._keep_dropped(messages, before_edit=0, returned=False)
         edited, settled = (
@@ -5656,6 +5697,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # never both counted. A walk of every edit that changed nothing, on a list nothing
         # has changed since, has already found no reshape to put back.
         reshaped = self._reshape_records(messages, replay=True, walked=settled and not shed)
+        # A later batch can have been judged with earlier stand-ins already in place.
+        if reshaped or edited or dropped:
+            replayed = self.tool_results.replay_coverage(messages, before_trim=verify) or replayed
         if settled and not (shed or reshaped):
             self._entry_walk = self._journal_sizes()
         replayed = reshaped or replayed
@@ -5681,6 +5725,36 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             frozenset(self._dropped_records.items()),
         )
 
+    def _before_edit(self) -> Callable[[Message], None] | None:
+        sources = pass_coverage.get()
+        if sources is not None:
+            return sources.editing
+        return None if self._pass_handed is None else self._pass_handed.editing
+
+    def _replay_result_edits(
+        self, messages: list[Message], *, plan_new: bool
+    ) -> tuple[bool, list[NoticeEdit]]:
+        """Restore accepted edits in order, optionally planning fresh notices in the band."""
+        before_edit = self._before_edit()
+        stage = self._superseded
+        changed = False
+        if stage is not None and stage.has_accepted_edits:
+            changed = stage.apply(messages, before_edit=before_edit, replay_only=True)
+        fresh: list[NoticeEdit] = []
+        if plan_new or self._refetchable_edits:
+            band = (
+                self.tool_results.unrecorded_groups(messages, refetchable=True) if plan_new else []
+            )
+            replay, fresh = notice_plan(
+                messages, self._refetch_notices, band, self._refetchable_edits
+            )
+            edits = sum(edit.apply(before_edit) for edit in replay)
+            self._refetchable_results += edits
+            changed = changed or bool(edits)
+        if self._pass_handed is not None:
+            self._pass_handed.edited()
+        return changed, fresh
+
     def _apply_refetchable(
         self,
         messages: list[Message],
@@ -5689,26 +5763,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         ordinary: HostBudget = None,
     ) -> tuple[bool, bool, int]:
         """Return whether the list changed, whether any edit was replayed, and the new size."""
-        handed = self._pass_handed
-        before_edit = None if handed is None else handed.editing
-        stage = self._superseded
-        resources_replayed = False
-        if stage is not None and stage.has_accepted_edits:
-            # Replaying also repairs the repeated-result notices.
-            resources_replayed = stage.apply(messages, before_edit=before_edit, replay_only=True)
-        band = self.tool_results.unrecorded_groups(messages, refetchable=True)
-        replay, fresh = notice_plan(messages, self._refetch_notices, band, self._refetchable_edits)
         # Measure the prompt as last sent before deciding to edit across retained reasoning.
-        edits = sum(edit.apply(before_edit) for edit in replay)
-        replayed = bool(edits) or resources_replayed
+        replayed, fresh = self._replay_result_edits(messages, plan_new=True)
         if replayed:
             entry_tokens = self._remeasured(messages)
+        new = 0
         if fresh and entry_tokens > trigger_tokens:
+            before_edit = self._before_edit()
             yielding = self.overflow_policy == "shed" and host_over_budget(
                 messages, entry_tokens, self._budget, ordinary
             )
             barrier = -1 if yielding else _last_reasoning_index(messages)
-            new = 0
             for edit in fresh:
                 if edit.start > barrier and edit.shrinks(self.tokenizer):
                     written = edit.apply(before_edit)
@@ -5716,12 +5781,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         self._refetchable_edits.add(edit.key)
                         new += written
             if new:
-                edits += new
+                self._refetchable_results += new
+                if self._pass_handed is not None:
+                    self._pass_handed.edited()
                 entry_tokens = self._remeasured(messages)
-        if handed is not None:
-            handed.edited()
-        self._refetchable_results += edits
-        return bool(edits) or resources_replayed, replayed, entry_tokens
+        return bool(new) or replayed, replayed, entry_tokens
 
     def _supersede(
         self, messages: list[Message], entry_tokens: int, trigger_tokens: int, yielding: bool
@@ -5736,7 +5800,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._resources_latched = True
         # Its edits follow the handing, and are told from a host's by the list as handed.
         handed = self._pass_handed
-        before_edit = None if handed is None else handed.editing
+        before_edit = self._before_edit()
         # Over budget the prompt must shrink whatever the cache holds.
         hold = entry_tokens <= self._budget
         replayed = False
@@ -5834,7 +5898,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 repaired = stage.repair_repeated_results(
                     messages,
                     across_reasoning=across_reasoning,
-                    before_edit=None if handed is None else handed.editing,
+                    before_edit=self._before_edit(),
                 )
                 if handed is not None and repaired:
                     handed.edited()
@@ -5943,7 +6007,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         ``"shed"`` lets it edit at or before the last retained reasoning block.
         """
         handed = self._pass_handed
-        before_edit = None if handed is None else handed.editing
+        before_edit = self._before_edit()
         _, fresh = notice_plan(
             messages, self._refetch_notices, [], self._refetchable_edits, anywhere=True
         )
@@ -6372,10 +6436,19 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         return await background.apply_ready(messages, reason=reason, over=over)
 
     @staticmethod
-    def _bind_replayed_records(messages: list[Message], written: _ReplayedRecords) -> None:
+    def _bind_replayed_records(
+        messages: list[Message], written: _ReplayedRecords, *, before_trim: bool = False
+    ) -> None:
+        """Bind each writer at the input form it saw, leaving later writers for the next check."""
         groups = unique_tool_groups(messages)
+        pending: _ReplayedRecords = []
         for output, record in written:
-            bind_summary(output, record.verified_inputs(messages, groups))
+            inputs = tuple(record.verified_inputs(messages, groups))
+            if before_trim and not inputs:
+                pending.append((output, record))
+            else:
+                bind_summary(output, inputs)
+        written[:] = pending
 
     def _replay_written_records(self, messages: list[Message]) -> _ReplayedRecords:
         """Put back each summarizer-written record a list lacks, behind the group it follows.
@@ -6383,8 +6456,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         The chain writes one on the list a call sends, and the stored history is then passed
         without it. Found again by its anchor group's calls, where that group still holds the
         values it was accepted on, and told present by its own id or lineage, so
-        a list is given each record once. The record phase after this drops what it covers,
-        as it does for a record the model wrote: nothing else of the decision is replayed.
+        a list is given each record once. Coverage replay needs these records in place.
         """
         self._marks_due, self._marks_standing = [], set()
         if not self._written_records:

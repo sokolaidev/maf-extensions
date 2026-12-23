@@ -260,10 +260,15 @@ async def test_stack_versions_repeated_edits_and_replays_them_in_signed_history(
         await stack.strategy(messages)
         assert _points_to(messages, "a", "b")
         snapshot = stack.to_dict()
-        assert snapshot["version"] == 14
+        assert snapshot["version"] == 20
     with registry().activate(AgentSession(session_id="restored")) as restored:
         # Version 13 recorded the same decision shape for plain repeats.
-        restored.restore(snapshot if labelled else snapshot | {"version": 13})
+        legacy = deepcopy(snapshot)
+        del legacy["strategy"]["decisions"]["coverage_origins"]
+        legacy["version"] = 14
+        restored.restore(legacy if labelled else legacy | {"version": 13})
+        assert restored.to_dict() == legacy
+        restored.restore(snapshot)
         assert restored.to_dict() == snapshot
         await restored.strategy(history)
         assert _points_to(history, "a", "b")

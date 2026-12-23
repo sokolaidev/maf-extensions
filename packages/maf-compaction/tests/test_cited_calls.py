@@ -659,6 +659,9 @@ async def test_a_mark_made_on_a_shortened_result_holds_on_the_next_pass() -> Non
 
     assert again.requests == [], "the groups are not asked for again"
     assert dropped(stored) == dropped(sent)
+    assert [m.contents[0].result for m in stored if m.message_id in shortened] == [
+        m.contents[0].result for m in sent if m.message_id in shortened
+    ]
     assert _sent_text(stored) == _sent_text(sent)
 
     restored = _stopped(again, budget=budget, resource_tools=resources)

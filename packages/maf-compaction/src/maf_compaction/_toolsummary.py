@@ -79,6 +79,7 @@ from ._artifacts import (
     is_written_record,
     normalize_compaction_artifacts,
 )
+from ._handed_form import handed_contents_digest
 from ._host_sources import host_occurrence_keys
 from ._maf_persistence import as_compaction_context, run_with_deferred_persistence
 from ._media import MEDIA_TYPES, annotate_token_counts
@@ -118,11 +119,12 @@ from ._tool_result import (
     repair_compacted_items,
 )
 from ._value_free import active_measurement
-from ._view_digest import content_digest, occurrence_slot
+from ._view_digest import canonical_json, content_digest, occurrence_slot
 
 if TYPE_CHECKING:
     from agent_framework import TokenizerProtocol
 
+    from ._carryover import Handed
     from ._tool_rounds import SettledTools
 
 logger = logging.getLogger(__name__)
@@ -2455,6 +2457,184 @@ class _Reforce:
 
 
 @dataclass(frozen=True, slots=True)
+class _CoveredGroups:
+    """Positions of excluded groups and partial tables in a prefix ending at a record."""
+
+    length: int
+    digest: str
+    positions: tuple[int, ...]
+    tables: tuple[tuple[int, str, tuple[int, ...]], ...] = ()
+
+    def __post_init__(self) -> None:
+        if not (self.positions or self.tables) or any(
+            type(i) is not int or not 0 <= i < self.length - 1 for i in self.targets()
+        ):
+            raise ValueError("Invalid covered group position.")
+
+    def targets(self) -> Iterable[int]:
+        yield from self.positions
+        for position, _, _ in self.tables:
+            yield position
+
+    def to_list(self) -> list[Any]:
+        data: list[Any] = [self.length, self.digest, list(self.positions)]
+        if self.tables:
+            data.append([[i, digest, list(lines)] for i, digest, lines in self.tables])
+        return data
+
+    @classmethod
+    def from_list(cls, data: list[Any]) -> _CoveredGroups:
+        return cls(
+            data[0],
+            data[1],
+            tuple(data[2]),
+            tuple((i, digest, tuple(lines)) for i, digest, lines in data[3])
+            if len(data) > 3
+            else (),
+        )
+
+
+@dataclass
+class CoverageSources:
+    """Share the call's original content digests across coverage decisions and their replay."""
+
+    handed: Handed | None
+    origins: dict[tuple[str | None, str], str | None]
+    forms: dict[int, str | None] | None = None
+    edits: dict[int, Message] = field(default_factory=dict[int, Message])
+
+    def editing(self, message: Message) -> None:
+        if self.handed is not None:
+            self.handed.editing(message)
+        self.note(message)
+
+    def note(self, message: Message) -> None:
+        """Keep the original form across in-place edits, including on a later copied list."""
+        key = id(message.contents)
+        if key not in self.edits:
+            self.edits[key] = message
+            if self.handed is None:
+                if self.forms is None:
+                    self.forms = {}
+                self.forms[key] = self.digest(message)
+
+    def remember(self, messages: list[Message]) -> None:
+        # A later call can see both old stand-ins and new edits in the same prefix.
+        if self.origins:
+            present = {message.message_id for message in messages}
+            for key in list(self.origins):
+                if key[0] not in present:
+                    del self.origins[key]
+        for message in self.edits.values():
+            before = self.digest(message)
+            after = content_digest(message.contents)
+            if after and before and after != before:
+                key = (message.message_id, after)
+                # Reused ids can give two different results the same notice.
+                if self.origins.setdefault(key, before) != before:
+                    self.origins[key] = None
+
+    def digest(self, message: Message) -> str | None:
+        if self.forms is None:
+            self.forms = (
+                {id(m.contents): self.handed.form(i) for i, m in enumerate(self.handed.stood)}
+                if self.handed is not None
+                else {}
+            )
+        key = id(message.contents)
+        digest = self.forms[key] if key in self.forms else handed_contents_digest(message.contents)
+        return self.origins.get((message.message_id, digest), digest) if digest else None
+
+
+pass_coverage: ContextVar[CoverageSources | None] = ContextVar("pass_coverage", default=None)
+
+
+def _source_rows(messages: list[Message]) -> Counter[tuple[str, str]]:
+    return Counter(
+        row
+        for message in messages
+        for content in message.contents
+        if content.type == "function_result"
+        and isinstance(content.result, str)
+        and RECORD_MARKER not in content.result
+        for row in _table_rows(content.result).values()
+    )
+
+
+def _exclude_covered(members: list[Message]) -> bool:
+    changed = False
+    for message in members:
+        # Only our own holds can reach here. They must leave with the group.
+        if is_preserved(message):
+            set_preserved(message, preserved=False)
+        changed |= set_excluded(message, excluded=True, reason=RECORD_ANCHOR_EXCLUDE_REASON)
+    return changed
+
+
+def _coverage_groups(messages: list[Message], spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        group
+        for group in spans
+        if group["kind"] == "tool_call" or _is_written_record(messages[int(group["start_index"])])
+    ]
+
+
+def _coverage_prefixes(
+    messages: list[Message],
+    groups: list[dict[str, Any]],
+    lengths: set[int],
+    recalls: dict[int, str],
+    sources: CoverageSources,
+) -> dict[int, str]:
+    # Records can jointly cover a group. Bind the entire ordered prefix once, including
+    # occurrence boundaries, rather than copying all the evidence onto each exclusion.
+    prefix = hashlib.sha256()
+    found: dict[int, str] = {}
+    for length, group in enumerate(islice(groups, max(lengths)), 1):
+        members = messages[group["start_index"] : group["end_index"] + 1]
+        parts: list[tuple[Any, ...]] = []
+        for message in members:
+            digest = sources.digest(message)
+            if digest is None:
+                return found
+            props = message.additional_properties
+            # A later reshape can already have replaced the very record this batch saw.
+            replaced = (
+                props.get(EXCLUDED_KEY)
+                and props.get(EXCLUDE_REASON_KEY)
+                in (
+                    CONSOLIDATE_EXCLUDE_REASON,
+                    RECORD_DROP_EXCLUDE_REASON,
+                )
+                and (
+                    _is_written_record(message)
+                    or any(
+                        c.type == "function_result" and RECORD_MARKER in str(c.result)
+                        for c in message.contents
+                    )
+                )
+            )
+            parts.append(
+                (
+                    message.role,
+                    message.message_id if durable_message_id(message.message_id) else None,
+                    digest,
+                    bool(_record_identity(message, recalls) or replaced),
+                    props.get(RECORD_CITES_KEY),
+                    props.get(LINEAGE_KEY),
+                )
+            )
+        try:
+            prefix.update(canonical_json(parts).encode())
+        except (TypeError, ValueError, RecursionError):
+            # Non-portable record metadata cannot authorize a persisted exclusion.
+            return found
+        if length in lengths:
+            found[length] = prefix.hexdigest()
+    return found
+
+
+@dataclass(frozen=True, slots=True)
 class RecordDecisions:
     """What the record strategy has decided so far, taken as a value so it can be put back.
 
@@ -2482,6 +2662,7 @@ class RecordDecisions:
 
     value_sources: tuple[tuple[str, frozenset[str]], ...] = ()
     coverage_aliases: tuple[tuple[str, str], ...] = ()
+    covered: tuple[_CoveredGroups, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Return independent JSON-safe decisions, including any outstanding ask."""
@@ -2501,6 +2682,7 @@ class RecordDecisions:
                 else {}
             ),
             **({"coverage_aliases": dict(self.coverage_aliases)} if self.coverage_aliases else {}),
+            **({"covered": [batch.to_list() for batch in self.covered]} if self.covered else {}),
             "uncovered": sorted(self.uncovered),
             "settled": sorted(self.settled),
             "preserved": sorted(self.preserved),
@@ -2530,6 +2712,7 @@ class RecordDecisions:
             tuple(sorted(data.get("value_judgments", {}).items())),
             tuple(sorted((k, frozenset(v)) for k, v in data.get("value_sources", {}).items())),
             tuple(sorted(data.get("coverage_aliases", {}).items())),
+            tuple(_CoveredGroups.from_list(batch) for batch in data.get("covered", ())),
         )
 
 
@@ -2871,6 +3054,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         self._observed_value_records: set[str] = set()
         self._records_without_values = 0
         self._track_host_targets = False
+        self._covered: tuple[_CoveredGroups, ...] = ()
         self._coverage_aliases: dict[str, str] = {}
         self._value_sources: dict[str, set[str]] = {}
         self._value_targets: set[str] | None = None
@@ -2899,6 +3083,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         """Return the decisions carried on this instance, as a value independent of it."""
         return RecordDecisions(
             coverage_aliases=tuple(sorted(self._coverage_aliases.items())),
+            covered=self._covered,
             uncovered=frozenset(self._uncovered),
             settled=frozenset(self._settled),
             preserved=frozenset(self._preserved),
@@ -2913,6 +3098,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
     def restore_decisions(self, decisions: RecordDecisions) -> None:
         """Put back decisions taken with :meth:`decision_state`, discarding those made since."""
         self._coverage_aliases = dict(decisions.coverage_aliases)
+        self._covered = decisions.covered
         self._uncovered = set(decisions.uncovered)
         self._settled = set(decisions.settled)
         self._preserved = set(decisions.preserved)
@@ -3928,9 +4114,11 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         recall_results: dict[int, str],
         *,
         refetchable: bool = False,
+        spans: list[dict[str, Any]] | None = None,
+        matches: dict[ContentPosition, tuple[ContentPosition, ...]] | None = None,
     ) -> Iterable[dict[str, Any]]:
-        groups = group_messages(messages)
-        removable = removable_spans(messages, groups)
+        groups = group_messages(messages) if spans is None else spans
+        removable = removable_spans(messages, groups, matches=matches)
         # A reshaped record's stand-in takes no head position of its own, as the band's count.
         counted = [
             group
@@ -4208,6 +4396,123 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             }
         return coverage, cited
 
+    def _remember_coverage(
+        self,
+        messages: list[Message],
+        anchor: int,
+        starts: set[int],
+        tables: dict[int, list[tuple[str, tuple[int, ...]]]],
+        recalls: dict[int, str],
+        sources: CoverageSources,
+    ) -> None:
+        groups = [
+            g
+            for g in _coverage_groups(messages, group_messages(messages))
+            if g["start_index"] <= anchor
+        ]
+        length = len(groups)
+        if not groups or groups[-1]["end_index"] < anchor:
+            return
+        digest = _coverage_prefixes(messages, groups, {length}, recalls, sources).get(length)
+        if digest is None:
+            return
+        positions = tuple(i for i, g in enumerate(groups) if g["start_index"] in starts)
+        partial = tuple(
+            (i, digest, lines)
+            for i, group in enumerate(groups)
+            for digest, lines in tables.get(group["start_index"], ())
+        )
+        batch = _CoveredGroups(length, digest, positions, partial)
+        if batch not in self._covered:
+            self._covered = (*self._covered, batch)
+
+    @property
+    def has_coverage_exclusions(self) -> bool:
+        return bool(self._covered)
+
+    def replay_coverage(
+        self, messages: list[Message], *, before_trim: Callable[[], None] | None = None
+    ) -> bool:
+        """Restore accepted whole-group exclusions and quoted rows before size-triggered edits."""
+        sources = pass_coverage.get()
+        if not self._covered or sources is None:
+            return False
+        spans = group_messages(messages)
+        groups = _coverage_groups(messages, spans)
+        pending = [
+            batch
+            for batch in self._covered
+            if batch.length <= len(groups)
+            and any(
+                not messages[int(groups[i]["start_index"])].additional_properties.get(EXCLUDED_KEY)
+                for i in batch.targets()
+            )
+        ]
+        if not pending:
+            return False
+        matches = function_result_candidates(messages)
+        recalls = _recall_results(messages, matches)
+        prefixes = _coverage_prefixes(
+            messages, groups, {b.length for b in pending}, recalls, sources
+        )
+        accepted = [batch for batch in pending if batch.digest == prefixes.get(batch.length)]
+        starts = {groups[i]["start_index"] for batch in accepted for i in batch.positions}
+        tables = {groups[i]["start_index"] for batch in accepted for i, _, _ in batch.tables}
+        if not starts and not tables:
+            return False
+        partial: dict[int, list[Message]] = {}
+        shortened = False
+        changed = False
+        for group in self._candidate_groups(
+            messages, len(messages), recalls, spans=spans, matches=matches
+        ):
+            start = group["start_index"]
+            if start not in starts and start not in tables:
+                continue
+            members = messages[group["start_index"] : group["end_index"] + 1]
+            if any(m.additional_properties.get(EXCLUDED_KEY) for m in members):
+                continue
+            if start in tables and self.record_target_tokens is not None:
+                partial[start] = members
+            elif start in starts:
+                changed |= _exclude_covered(members)
+        # A later writer can have seen the table left by an earlier batch.
+        for batch in accepted:
+            if not batch.tables or not partial:
+                continue
+            if before_trim is not None:
+                before_trim()
+            anchor = groups[batch.length - 1]["end_index"]
+            coverage, _ = self._record_coverage(messages, anchor, [], recalls)
+            for i, digest, lines in batch.tables:
+                group = groups[i]
+                if group["start_index"] not in partial:
+                    continue
+                members = partial[group["start_index"]]
+                # Uniqueness was decided on the original list. Later results can repeat a row.
+                positions = set(lines)
+                selected = {
+                    row
+                    for member in members
+                    for part in member.contents
+                    if part.type == "function_result"
+                    and isinstance(part.result, str)
+                    and _result_digest(part.result).hex() == digest
+                    for line, row in _table_rows(part.result).items()
+                    if line in positions
+                }
+                quoted = coverage.quoted_rows(group, selected)
+                if quoted and self._release_recorded_rows(members, quoted):
+                    shortened = True
+                    for member in members:
+                        set_preserved(member, preserved=True, reason=PRESERVE_REASON_UNCOVERED)
+        for start, members in partial.items():
+            if start in starts:
+                changed |= _exclude_covered(members)
+        if shortened:
+            annotate_token_counts(messages, tokenizer=self.tokenizer, force_retokenize=True)
+        return changed or shortened
+
     def _drop_before(self, messages: list[Message], anchor: int) -> bool:
         """Exclude the tool groups the record demonstrably covers, and only those.
 
@@ -4301,15 +4606,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         recall_results = _recall_results(messages)
         candidates = self._record_candidates(messages, anchor, recall_results)
         coverage, cited = self._record_coverage(messages, anchor, candidates, recall_results)
-        source_rows = Counter(
-            row
-            for message in messages
-            for content in message.contents
-            if content.type == "function_result"
-            and isinstance(content.result, str)
-            and RECORD_MARKER not in content.result
-            for row in _table_rows(content.result).values()
-        )
+        source_rows = _source_rows(messages)
         self._observe_values(messages, anchor, candidates, recall_results)
         measurement = active_measurement(self)
 
@@ -4321,6 +4618,8 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         unreachable: set[str] = set()
         trimmed: dict[int, str] = {}
         rewritten = False
+        accepted: set[int] = set()
+        tables: dict[int, list[tuple[str, tuple[int, ...]]]] = {}
         keys = (
             self._coverage_keys(messages, group_messages(messages))
             if self._track_host_targets
@@ -4355,8 +4654,11 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                             if source_rows[row] == 1
                         }
                         quoted_rows = coverage.quoted_rows(group, own_rows)
-                        if self._release_recorded_rows(members, quoted_rows):
+                        removed: list[tuple[str, tuple[int, ...]]] = []
+                        if self._release_recorded_rows(members, quoted_rows, removed=removed):
                             changed = rewritten = True
+                            if removed:
+                                tables[group["start_index"]] = removed
                             if self._track_host_targets:
                                 trimmed[id(members[0])] = group_id
                 # Held from the pass that finds it uncovered, not from the pass that gives up
@@ -4376,16 +4678,11 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 measurement.observe(
                     members, coverage.text(group), marked=int(group["start_index"]) in cited
                 )
-            for message in members:
-                # A hold of ours, if any -- anything else's was skipped above. Released before
-                # the exclusion, so a covered group leaves no protection behind it for another
-                # strategy to trip over.
-                if is_preserved(message):
-                    set_preserved(message, preserved=False)
-                changed = (
-                    set_excluded(message, excluded=True, reason=RECORD_ANCHOR_EXCLUDE_REASON)
-                    or changed
-                )
+            if _exclude_covered(members):
+                accepted.add(group["start_index"])
+                changed = True
+        if (accepted or tables) and (sources := pass_coverage.get()) is not None:
+            self._remember_coverage(messages, anchor, accepted, tables, recall_results, sources)
         if trimmed:
             edited = host_occurrence_keys(messages, group_messages(messages), current=True)
             for member, original in trimmed.items():
@@ -4403,7 +4700,11 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         return changed
 
     def _release_recorded_rows(
-        self, members: list[Message], quoted_rows: set[tuple[str, str]]
+        self,
+        members: list[Message],
+        quoted_rows: set[tuple[str, str]],
+        *,
+        removed: list[tuple[str, tuple[int, ...]]] | None = None,
     ) -> bool:
         """Remove exact quoted Markdown rows, retaining headings and every uncovered byte."""
         changed = repair_compacted_items(members, lambda text: text.startswith(_ROWS_OMITTED))
@@ -4420,14 +4721,14 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 original = content.result
                 lines = original.splitlines(keepends=True)
                 rows = _table_rows(original)
-                retained = [
-                    line
+                omitted = {
+                    index
                     for index, line in enumerate(lines)
-                    if not (rows.get(index) in quoted_rows and _distinctive_tokens(line))
-                ]
-                if len(retained) == len(lines):
+                    if rows.get(index) in quoted_rows and _distinctive_tokens(line)
+                }
+                if not omitted:
                     continue
-                shortened = "".join(retained)
+                shortened = "".join(line for i, line in enumerate(lines) if i not in omitted)
                 if not shortened.startswith(_ROWS_OMITTED):
                     shortened = _ROWS_OMITTED + shortened
                 if self.tokenizer.count_tokens(shortened) >= self.tokenizer.count_tokens(original):
@@ -4435,6 +4736,10 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 items = plan_result_items(content, shortened, self.rewrite_result_text)
                 if items is None:
                     continue
+                if (sources := pass_coverage.get()) is not None:
+                    sources.note(message)
+                    if removed is not None:
+                        removed.append((_result_digest(original).hex(), tuple(sorted(omitted))))
                 content.result = shortened
                 content.items = items
                 changed = True

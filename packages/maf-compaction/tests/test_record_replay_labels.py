@@ -9,12 +9,14 @@ from agent_framework import Agent, AgentSession, CompactionProvider, ContextProv
 from agent_framework.security import ContentLabel, IntegrityLabel, SecureAgentConfig
 from test_recall_occurrences import call, result
 from test_record_budget import _size, _Summarizer, _tool_group
+from test_restored_records import _stack
 from test_session import Model
 from test_summarizer_records import _stopped, _written
+from test_toolsummary import _TABLE_HEADER, _quota_rows
 
 from maf_compaction._record_replay import RecordEdit, ReplayView
 from maf_compaction._summarizer_records import unique_tool_groups
-from maf_compaction._toolsummary import consolidatable_record_groups
+from maf_compaction._toolsummary import CoverageSources, consolidatable_record_groups, pass_coverage
 
 pytestmark = pytest.mark.anyio
 
@@ -97,6 +99,108 @@ async def test_written_record_replay_verifies_even_the_uncovered_group(restore):
     strategy.restore_session_state(state)
     with pytest.raises(ValueError, match="verified context provider inputs"):
         await _check_labels(_tool_group(0) + _tool_group(1), replay)
+
+
+async def test_written_record_verifies_the_table_before_replaying_its_trim():
+    rows = _quota_rows(count=140)
+    table = _TABLE_HEADER + "".join(rows)
+
+    def history():
+        messages = [
+            Message("system", "Compare.", message_id="sys"),
+            *_tool_group(0),
+            *_tool_group(1, chars=4000),
+        ]
+        messages[2].contents[0].result = table
+        messages.append(Message("user", "Compare the results.", message_id="next"))
+        return messages
+
+    answer = "lookup_1 returned CODE-0001.\n" + _TABLE_HEADER + "".join(rows[:5])
+    first = _stopped(_Summarizer(rewrite=lambda _: answer), budget=_size(history()) - 50)
+    first.user_turns.max_summary_input_tokens = 10_000
+    live = history()
+    await first(live)
+    assert _written(live)
+    assert len(next(iter(first._written_records.values())).source_calls) == 2
+    assert rows[0] not in live[2].contents[0].result
+    snapshot = json.loads(json.dumps(first.session_state()))
+
+    async def replay(messages):
+        restored = _stopped(_Summarizer(), budget=500_000)
+        restored.restore_session_state(snapshot)
+        unchanged = messages[2].contents[0].result == table
+        await restored(messages)
+        assert len(_written(messages)) == 1
+        if unchanged:
+            assert messages[2].contents[0].result == live[2].contents[0].result
+        return True
+
+    await _check_labels(history(), replay)
+    changed = history()
+    changed[2].contents[0].result += "Changed footer."
+    with pytest.raises(ValueError, match="verified context provider inputs"):
+        await _check_labels(changed, replay)
+
+
+async def test_restored_records_verify_each_writers_view_of_the_same_table():
+    rows = _quota_rows(count=180)
+    table = _TABLE_HEADER + "".join(rows)
+
+    def history(*lookups):
+        messages = [Message("system", "Compare.", message_id="sys"), *_tool_group(0)]
+        messages[2].contents[0].result = table
+        for index in lookups:
+            messages.extend(_tool_group(index, chars=4000))
+        return messages
+
+    def restore(snapshot):
+        stack = _stack(1_000_000, "shed")
+        stack.restore(snapshot)
+        return stack
+
+    def write(stack, live, index):
+        live.extend(_tool_group(index, chars=4000))
+        _size(live)
+        groups = list(unique_tool_groups(live).values())
+        # Both writers see the table, but each covers a different lookup and five more rows.
+        end = 5 * index
+        answer = f"lookup_{index} returned CODE-{index:04d}.\n" + _TABLE_HEADER
+        answer += "".join(rows[end - 5 : end])
+        strategy = stack.strategy
+        sources = CoverageSources(None, strategy._coverage_origins)
+        token = pass_coverage.set(sources)
+        try:
+            covered, _ = strategy._accept_written_record(
+                live, [groups[0], groups[-1]], answer, incomplete=False
+            )
+            sources.remember(live)
+        finally:
+            pass_coverage.reset(token)
+        assert covered == 1
+        assert all(row not in live[2].contents[0].result for row in rows[:end])
+        assert rows[end] in live[2].contents[0].result
+        snapshot = json.loads(json.dumps(stack.to_dict()))
+        assert snapshot["version"] == 20
+        return snapshot
+
+    live = history()
+    first = write(_stack(1_000_000, "shed"), live, 1)
+    snapshot = write(restore(first), live, 2)
+
+    async def replay(messages):
+        restored = restore(snapshot)
+        unchanged = messages[2].contents[0].result == table
+        await restored.strategy(messages)
+        assert len(_written(messages)) == 2
+        if unchanged:
+            assert messages[2].contents[0].result == live[2].contents[0].result
+        return True
+
+    await _check_labels(history(1, 2), replay)
+    changed = history(1, 2)
+    changed[2].contents[0].result += "Changed footer."
+    with pytest.raises(ValueError, match="verified context provider inputs"):
+        await _check_labels(changed, replay)
 
 
 @pytest.mark.parametrize("fork", [False, True])

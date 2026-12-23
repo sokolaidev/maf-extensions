@@ -31,6 +31,7 @@ from test_persisted_view_passes import _pass
 from test_record_budget import (
     TOKENIZER,
     _base_prompt,
+    _sent,
     _sent_text,
     _size,
     _strategy,
@@ -569,6 +570,20 @@ async def test_the_summarizer_writes_the_record_once_recall_has_stopped(
     assert "wrote a record with its summarizer" in caplog.text
 
 
+async def test_written_records_replay_their_exclusions_below_the_trigger() -> None:
+    first = _stopped(_Summarizer(rewrite=_record_of), budget=_budget())
+    live = _history()
+    await first(live)
+    assert first.records_written > 1
+    summarizer = _Summarizer()
+    restored = _stopped(summarizer, budget=100_000)
+    restored.restore_session_state(json.loads(json.dumps(first.session_state())))
+    stored = _history()
+    await restored(stored)
+    assert _sent(stored) == _sent(live)
+    assert not summarizer.requests
+
+
 async def test_summarizer_records_cover_json_results_with_plain_text_codes() -> None:
     messages = _history()
     for message in messages:
@@ -1050,18 +1065,26 @@ async def test_a_snapshot_holding_a_written_record_takes_the_newer_version(
 
     await first.strategy(_history())
     snapshot = copy.deepcopy(first.to_dict())
-    assert snapshot["version"] == 18
+    assert snapshot["version"] == 20
     assert snapshot["strategy"]["written_records"]
 
     second = stack(_Summarizer())
     with monkeypatch.context() as patch:
-        patch.setattr("maf_compaction._session.SNAPSHOT_VERSION", 17)
+        patch.setattr("maf_compaction._session.SNAPSHOT_VERSION", 19)
         with pytest.raises(ValueError, match="Unsupported compaction state"):
             second.restore(snapshot)
     second.restore(json.loads(json.dumps(snapshot)))
     assert second.to_dict() == snapshot
 
     legacy = copy.deepcopy(snapshot)
+    del legacy["strategy"]["decisions"]["records"]["covered"]
+    legacy["version"] = 18
+    with monkeypatch.context() as patch:
+        patch.setattr("maf_compaction._session.SNAPSHOT_VERSION", 17)
+        with pytest.raises(ValueError, match="Unsupported compaction state"):
+            second.restore(legacy)
+    second.restore(legacy)
+    assert second.to_dict() == legacy
     legacy["version"] = 12
     for record in legacy["strategy"]["written_records"]:
         del record["source_calls"], record["source_digest"]
