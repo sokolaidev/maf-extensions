@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from copy import deepcopy
 from dataclasses import replace
 from typing import Any, cast
@@ -79,7 +80,9 @@ async def test_persisted_view_restores_the_compacted_prompt(stream, mode, histor
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("scenario", capabilities.COMPARISONS)
-async def test_compaction_comparisons_exercise_their_controls(scenario):
+async def test_compaction_comparisons_exercise_their_controls(scenario, caplog):
+    if scenario == "parallel_rounds":
+        caplog.set_level(logging.INFO, logger="maf_compaction")
     record = await capabilities.run_capability_scenario(scenario)
     assert record.passed, record.to_dict()
     if scenario == "pending_record_pressure":
@@ -88,6 +91,12 @@ async def test_compaction_comparisons_exercise_their_controls(scenario):
             enabled["requests"][-1]["sent_tokens_local"]
             < disabled["requests"][-1]["sent_tokens_local"]
         )
+    elif scenario == "parallel_rounds":
+        assert "settled rounds reused" in caplog.text
+        assert all(row["same_prompt"] for row in record.observations["passes"])
+    elif scenario == "record_judgments":
+        assert record.observations["reuse"]["routes"] == ["cache"]
+        assert record.observations["policy_change"]["routes"] == ["judge"]
     elif scenario == "file_view_rollback":
         for row in record.observations["passes"]:
             assert row["compaction_seconds"] >= 0

@@ -271,7 +271,8 @@ __all__ = [
 # the file-editing scenario and its current/stale/missing counts, zero on older records.
 # Schema 30 extends the files workload and counts result edits attributed to each hook.
 # Schema 31 distinguishes a stored argument placeholder from stale or missing recall.
-SCHEMA_VERSION: Final[int] = 31
+# Schema 32 records tool retention, worker, recall and budget controls.
+SCHEMA_VERSION: Final[int] = 32
 
 #: Versions this reader accepts, which is not only the current one.
 #:

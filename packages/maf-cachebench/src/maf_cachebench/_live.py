@@ -29,7 +29,7 @@ import functools
 import random
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Final, cast
 
@@ -1384,6 +1384,7 @@ def build_live_agent(
     max_output_tokens: int,
     registry: SessionCompactionRegistry | None = None,
     background_record_merges: bool = True,
+    defer_stored_chain: bool = False,
 ) -> Agent[Any]:
     """Assemble the agent under test, with compaction wired the way the harness wires it.
 
@@ -1402,6 +1403,7 @@ def build_live_agent(
         max_context_window_tokens: Window the harness variant sizes its default against.
         max_output_tokens: Output reservation.
         registry: Session-owned compaction for per-call passes.
+        defer_stored_chain: Hand stored-pass requests to the session worker.
         background_record_merges: Prepare merges during tools when a registry is supplied.
 
     Returns:
@@ -1428,7 +1430,12 @@ def build_live_agent(
             *extra_middleware,
         ]
         if background_record_merges:
-            extra_middleware.insert(0, make_session_record_merge_middleware(registry))
+            extra_middleware.insert(
+                0,
+                make_session_record_merge_middleware(
+                    registry, defer_stored_chain=defer_stored_chain
+                ),
+            )
     request_middleware = CompactionMiddlewareProvider(
         [item for item in extra_middleware if isinstance(item, ChatMiddleware)] + [recorder]
     )
@@ -1875,6 +1882,7 @@ async def run_live(
     runtime_options = dict(runtime.options)
     if wants_client_side_history(runtime.client, allow_server_history=allow_server_history):
         runtime_options["store"] = False
+    # Each cell shares an allowance across rebuilt agents and independent probes.
     options = replace(options, record_target_tokens=record_target_tokens)
     merge_evidence = (
         MergeEvidence()
@@ -1982,6 +1990,7 @@ async def run_live(
                 forced_call_timeout_seconds=options.compaction.forced_call_timeout_seconds,
                 min_groups_before_repeat=options.compaction.min_groups_before_repeat,
                 pending_record_share=options.compaction.pending_record_share,
+                keep_record_ask=options.compaction.keep_record_ask,
                 trigger_fraction=recording.trigger_fraction,
                 record_max_tokens=record_max_tokens,
                 max_groups_before_record=max_groups_before_record,
@@ -2008,6 +2017,7 @@ async def run_live(
             max_output_tokens=options.max_output_tokens,
             registry=registry,
             background_record_merges=options.compaction.background_record_merges,
+            defer_stored_chain=options.compaction.defer_stored_chain,
         )
         return LiveBinding(agent, strategy, recall_middleware, gate)
 
@@ -2379,6 +2389,12 @@ async def run_live(
         replies=tuple(replies),
     )
     diagnostics: dict[str, Any] = {**experiment.totals, **experiment.observations}
+    if options.summary_limiter is not None and (
+        composed or strategy_name == "user_summary_anchored"
+    ):
+        diagnostics["summary_limiter"] = asdict(options.summary_limiter.stats)
+    if composed:
+        diagnostics["reachable_savings"] = getattr(strategy, "reachable_savings", None)
     diagnostics["background_record_merges"] = background
     diagnostics["view_mode"] = "carried" if background and view_mode == "default" else view_mode
     if experiment.view_store is not None:
@@ -2386,6 +2402,8 @@ async def run_live(
             "storage": "simulated_in_memory",
             "reads": dict(experiment.view_store.reads),
             "writes": dict(experiment.view_store.writes),
+            "read_seconds": experiment.view_store.read_seconds,
+            "write_seconds": experiment.view_store.write_seconds,
         }
     diagnostics["summarizer_requests_cancelled"] = summarizer.cancelled if summarizer else 0
     if merge_evidence is not None:

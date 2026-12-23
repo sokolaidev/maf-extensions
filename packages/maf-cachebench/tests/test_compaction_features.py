@@ -438,6 +438,8 @@ async def test_composed_view_modes_reach_repeated_probes(caplog, kind, view_mode
     if view_mode == "persisted":
         assert "mode=persisted view restored" in caplog.text
         assert all(diagnostics["view_store"]["writes"][part] > 0 for part in ("earlier", "current"))
+        assert diagnostics["view_store"]["read_seconds"] >= 0
+        assert diagnostics["view_store"]["write_seconds"] >= 0
     else:
         assert "view_store" not in diagnostics
 

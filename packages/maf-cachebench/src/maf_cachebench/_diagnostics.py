@@ -18,6 +18,13 @@ from maf_compaction import USER_SUMMARY_MARKER
 
 COUNTER_LABELS = {
     "records_found": "REC",
+    "records_written": "RECWRITTEN",
+    "records_restored": "RECRESTORED",
+    "chain_stops_cannot_fit": "CHAINCANNOTFIT",
+    "records_dropped": "RECDROPPED",
+    "rejected_forced_calls": "RECREJECTED",
+    "refetchable_results_shortened": "REFETCH",
+    "resource_edits_held": "RESHELD",
     "fallbacks_used": "FALLBACK",
     "fallbacks_after_record": "RECFALLBACK",
     "fallbacks_held_after_record": "RECHELD",

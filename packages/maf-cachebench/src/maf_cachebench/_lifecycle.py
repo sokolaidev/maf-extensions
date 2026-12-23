@@ -125,6 +125,8 @@ class SessionExperiment:
         return maf_compaction.SessionCompactionRegistry(
             build,
             max_cached_sessions=1,
+            stored_view_covers_run=self.options.stored_view_covers_run,
+            result_token_cache_bytes=self.options.result_token_cache_bytes,
             view_store=self.view_store,
             view_agent="cachebench",
         )

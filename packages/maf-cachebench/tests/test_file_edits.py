@@ -299,7 +299,7 @@ async def test_the_counts_reach_the_flags_the_record_and_the_legend() -> None:
     labels = {"RESSHORT", "ARGSHORT", "RESCHARS", "READHOOK", "CHANGEHOOK"}
     assert labels <= set(COUNTER_LABELS.values())
     assert all(any(f"{label}:<n>" in line for line in _LEGEND) for label in labels)
-    assert SCHEMA_VERSION == 31
+    assert SCHEMA_VERSION == 32
 
 
 async def test_seed_records_carry_the_counts_and_older_ones_read_zero() -> None:

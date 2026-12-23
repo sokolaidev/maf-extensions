@@ -221,10 +221,27 @@ The composed row reads `--trigger-fraction`, `--fallback-fraction`, `--coverage-
 | `--chain-seconds` | 30 | Admission deadline shared by record merges, summary folds and harder rewrites, including retries. Requests already in flight may finish later. `none` disables the deadline. |
 | `--record-merge-split-depth` | 2 | Maximum recursive halvings of a lossy or truncated merge batch. Zero disables splitting. |
 | `--rewrite-gain-fraction` | 0.1 | Minimum fraction of source-record tokens a harder rewrite must remove, in addition to the size and value checks. Zero permits any smaller answer. |
-| `--background-record-merges` | off | Prepare record merges during tools with session-owned middleware. Completed answers are revalidated on the next foreground pass; unfinished work never delays that pass. |
+| `--background-record-merges` | off | Prepare record merges during tools with session-owned middleware. The next foreground pass revalidates completed answers. Deferring the stored chain can also make it wait for pending work. |
+| `--summary-tokens-per-minute`, `--max-parallel-summary-requests` | unset | Size the cell's shared limiter from a token allowance and optional concurrency ceiling. Without a positive `max_tokens` in the summary options, concurrency stays at one. Check the actual peak in `compaction_diagnostics.summary_limiter`. |
+| `--background-chain-seconds` | `chain_seconds` | On 0.44, inherit the foreground admission deadline, specify a positive duration or use `none` for no deadline. Requires background merges when overriding the default. |
+| `--over-budget-target-fraction` | 1 | On 0.44, continue refetch notices and record drops down to this fraction once the prompt exceeds budget. |
+| `--skip-record-work-that-cannot-fit` | off | On 0.44, skip record work when even the best observed reduction would leave the prompt too large. Compare `CHAINCANNOTFIT`, `reachable_savings` and summarizer usage. |
+| `--keep-record-ask` | off | Retain the trailing ask ahead of a forced record so the next request can extend the prefix. |
+| `--no-stored-view-covers-run` | off | With `--view-mode persisted`, end the stored view at the history handed to the turn when the host will reconstruct the run. |
+| `--result-token-cache-bytes` | 67108864 | Bound local retention of tokens extracted from tool results. Zero disables retention. |
+| `--refetchable-tools` | empty | Comma-separated tool names eligible for call-again notices. Under pressure the strategy can also replace results outside the usual band. Only select tools safe to call again. |
+| `--repeated-result-tools`, `--repeated-result-min-chars` | empty, 2000 | For the listed read-only tools, keep the newest identical plain-text result above the size threshold. |
+| `--resource-max-reread-ratio` | `none` | Hold resource and repeated-result edits while under budget if too many characters would need rereading per character reclaimed. Requires an enabled resource stage. |
+| `--no-summarizer-records` | off | Disable summarizer writes when recall stalls. Compare `RECWRITTEN` and surviving facts. |
+| `--record-write-seconds`, `--worker-record-write-seconds` | 5, 120 | Limit foreground writes together and each worker write separately. |
+| `--no-state-record-budget` | off | Omit the output cap from merge and rewrite instructions while retaining the provider limit. |
+| `--merge-cache-seconds` | `none` | With background merges, defer ready merges and writes while the prompt is warm and fits. |
+| `--merges-across-reasoning` | off | Allow the worker to merge before retained reasoning. Use only if the provider permits edits to that prefix. |
+| `--defer-stored-chain` | off | With background merges, hand over-budget stored work to the worker. The next sending pass can wait for that work and still enforces the budget. |
+| `--drop-records-over-budget` | off | Permit dropping older records after other relief fails. Compaction 0.44 can restore dropped records when later edits free space. Track `RECDROPPED` alongside correctness and surviving facts. |
 | `--pending-record-share` | `0.1` | Minimum share of the sending budget that releasable tool groups must occupy to ask for a record above budget. Use `none` to disable the exception. Schema 28 records the setting in the cell identity. |
 | `--view-mode` | `default` | On the composed row, compare session middleware carrying a view between calls (`carried`) or writing it to an in-memory store after each eligible pass (`persisted`). Records from runs of the removed `saved` mode still load in reports, but that mode can no longer run. Background merges can be enabled independently. |
-| `--log-compaction` | off | Write the package's INFO diagnostics to stderr. The per-call middleware reports the actual pass mode and merge-event counts. Each background worker also reports its counts when it finishes. |
+| `--log-compaction` | off | Write the package's INFO diagnostics to stderr. Inspect pass mode, stage times, settled-round reuse, layout or carry refusals, coverage gaps and merge events. Each background worker also reports its counts when it finishes. |
 | `--record-merge-max-records`, `--record-request-input-tokens` | unset | Bound the number of source records and the input tokens in one composed merge or rewrite. The summarizer's configured maximum input still applies. |
 | `--record-merge-diagnostics` | off | Record sending budget, chain target, record token share, exclusions, batch admission and answer outcomes with bounded count-only evidence. |
 | `--resource-tools` | `none` | `maf_file_access` gives the composed row a `SupersededResourceCompactionStrategy` stage over the framework's file tools, which runs once the prompt crosses the trigger and then stays on for the conversation. The `superseded_resource` row runs the same stage alone on every pass. Counts include `RESSHORT`, `ARGSHORT` and `RESCHARS`. `READHOOK` and `CHANGEHOOK` count new result edits using reported read and change identities. The files scenario searches three files and changes two in a batch before the third is edited separately; `--scenario files` is the live workload that exercises it. |
@@ -520,11 +537,25 @@ Concurrency has to be sized against **strategies per invocation**, not invocatio
 
 ## Compaction and session coverage
 
-Three offline comparisons run with `cachebench_capabilities --scenario NAME`. Each uses a fixed local workload.
+Run individual offline comparisons with `cachebench_capabilities --scenario NAME`. Each uses a fixed local workload. The two comparisons marked 0.44 require that compaction feature set.
 
 | Scenario | What the JSONL records |
 | --- | --- |
-| `file_view_rollback` | Independent registries reload serialized session state and share a temporary `FileViewStore` in one process. A host rewrites a message inside `handed_form`, then another registry invalidates the warm reader's view. Each pass reports its actual starting mode, shared prompt prefix and elapsed compaction time including local file I/O. |
+| `tool_retention` | Compare full copies, identical read-only results, a zero reread limit and refetch notices. Count surviving values, held edits and estimated prompt tokens. |
+| `record_recovery` (0.44) | Compare two overflow targets, verify that a quoted older record survives, and count records restored after a large result becomes a notice. |
+| `reachable_savings` (0.44) | Compare requests made and skipped after learning how much a merge could save. |
+| `warm_merges` | Wait for a background answer during the lookup, then compare immediate application with a warm-cache hold. Both arms check the four values at the model input. |
+| `parallel_rounds` | Compare projected prompts and elapsed time for six rounds of paired tool calls with a carried view and a fresh strategy. |
+| `token_reuse` | Count writes and hits between two cold strategies sharing an in-memory token store, including the empty token set. |
+| `forced_record_retry` | Reject the first forced answer, then check whether the next request extends the successful record prompt with and without the trailing ask. |
+| `record_pressure` | Veto record drops, allow it on the next pass and check which values remain when replaying the decision. |
+| `record_writing` | Compare shedding with summarizer writes after recall stops. A fixture judge flags a record that reverses a tool finding. |
+| `split_answers` | Compare a rewrite and a merge that each need multiple capped answers to retain 72 inventory values. |
+| `skill_unload` | Unload a skill already covered by a record, then replay without the record and check that the skill stays hidden. |
+| `record_judgments` | Compare bounded role decisions, reuse after restoring verdicts, a changed host policy and separate field and prose decisions. A shadow veto leaves the merge in place. |
+| `user_witness` | Check whether the closing user field confirms an omitted value, with and without a competing assignment. |
+| `prompt_policy` | Compare observing a source directive with enforcing a host veto before generation. |
+| `file_view_rollback` | A marked content item appears on the first request only. Independent registries reload serialized session state and share a temporary `FileViewStore` in one process. A host rewrites a message inside `handed_form`, then another registry invalidates the warm reader's view. Each pass reports its actual starting mode, shared prompt prefix and elapsed compaction time including local file I/O. |
 | `pending_record_pressure` | The same oversized lookup history with the default rule and with it disabled. Each arm reports forced calls, local sent tokens and the planted facts present on each request. The fixture writes a record from the facts visible on its forced call. |
 | `superseded_state` | Five preserved versions of a task list, with and without a supersession key. Each arm reports whether the latest version reached the fixture client and how many local prompt tokens still represent obsolete versions. |
 
@@ -533,6 +564,8 @@ The live runner exposes recall cache preservation, pin capability and timeout co
 `--session-mode roundtrip` reloads detached JSON between requests; `restart` also rebuilds the agent and strategy objects. Record-bearing strategies use compaction's `SessionPersistence` adapter, which must be present in the installed version. The store and lease are local and in memory. These modes exercise serialization and reconstruction, not operating-system crash recovery or storage performance. `--history-mode replay` resubmits the original messages to exercise saved summaries against a caller's full history, and `--stream` consumes the response under the request's complete lifetime. Provider-side conversation storage remains a separate regime.
 
 Schema 23 separates these settings and installed package versions in the cell key. Its `compaction_diagnostics` includes cumulative recall failures, ignored forced calls, summary replay and skips, plus final pin/recall-disabled state. Usage is recorded inside recall middleware so internal retries retain each completed provider attempt's bill. Probe resets restore the full public behavioral state, including the gate and summary backoff. Earlier records remain readable but are not pooled with this measurement contract; absent new settings and diagnostics mean unknown.
+
+Schema 32 adds the new controls to each live cell. Older settings stay absent on readback. Diagnostics include `records_written`, `records_dropped`, `rejected_forced_calls`, `resource_edits_held` and `refetchable_results_shortened`. The latter two appear as `RESHELD` and `REFETCH`. Persisted views report local read and write seconds. Use `--record-merge-diagnostics` for worker outcomes such as discarded writes, cache holds and reasoning exclusions. The offline judges return scripted decisions, so their counts measure routing and reuse only.
 
 Schema 25 records the record-budget share, chain deadline, merge split depth, rewrite gain and background selection in cell identity. Older compaction mappings retain their recorded fields without inferred defaults for missing controls. Diagnostics include `chain_timeouts`, the row's effective `background_record_merges` flag and `summarizer_requests_cancelled`. Cancellation without returned usage marks pricing incomplete. Offline tests establish wiring, retained state and cleanup; provider quality, cache behavior, cost and long-history latency require a live benchmark with the recorded package versions.
 

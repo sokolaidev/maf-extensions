@@ -7,7 +7,7 @@ import json
 from dataclasses import dataclass, fields
 from enum import StrEnum
 from math import isfinite
-from typing import Any
+from typing import Any, Literal
 
 import maf_compaction
 
@@ -77,6 +77,26 @@ class CompactionOptions:
     record_request_input_tokens: int | None = None
     pending_record_share: float | None = maf_compaction.DEFAULT_PENDING_RECORD_SHARE
     resource_tools: str = ResourceToolSet.NONE.value
+    keep_record_ask: bool = False
+    stored_view_covers_run: bool = True
+    result_token_cache_bytes: int = maf_compaction.DEFAULT_RESULT_TOKEN_CACHE_BYTES
+    summarizer_records: bool = True
+    record_write_seconds: float = 5.0
+    worker_record_write_seconds: float = 120.0
+    merge_cache_seconds: float | None = None
+    merges_across_reasoning: bool = False
+    defer_stored_chain: bool = False
+    refetchable_tools: str = ""
+    repeated_result_tools: str = ""
+    repeated_result_min_chars: int = 2000
+    resource_max_reread_ratio: float | None = None
+    drop_records_over_budget: bool = False
+    state_record_budget: bool = True
+    background_chain_seconds: float | Literal["chain_seconds"] | None = "chain_seconds"
+    skip_record_work_that_cannot_fit: bool = False
+    over_budget_target_fraction: float = 1.0
+    summary_tokens_per_minute: int | None = None
+    max_parallel_summary_requests: int | None = None
 
     def __post_init__(self) -> None:
         """Reject invalid controls before a provider is contacted."""
@@ -90,10 +110,60 @@ class CompactionOptions:
             "max_consecutive_summary_failures",
             "summary_backoff_seconds",
             "chain_seconds",
+            "merge_cache_seconds",
         ):
             value = getattr(self, name)
             if value is not None and (isinstance(value, bool) or not isfinite(value) or value <= 0):
                 raise ValueError(f"{name} must be positive and finite, or None.")
+        deadline = self.background_chain_seconds
+        if (
+            deadline is not None
+            and deadline != "chain_seconds"
+            and (isinstance(deadline, (bool, str)) or not isfinite(deadline) or deadline <= 0)
+        ):
+            raise ValueError("background_chain_seconds must be positive, chain_seconds or None.")
+        target = self.over_budget_target_fraction
+        if isinstance(target, bool) or not 0 < target <= 1:
+            raise ValueError("over_budget_target_fraction must be in (0, 1].")
+        for name in ("summary_tokens_per_minute", "max_parallel_summary_requests"):
+            value = getattr(self, name)
+            if value is not None and (type(value) is not int or value < 1):
+                raise ValueError(f"{name} must be a positive integer.")
+        if (
+            self.max_parallel_summary_requests is not None
+            and self.summary_tokens_per_minute is None
+        ):
+            raise ValueError("Parallel requests require --summary-tokens-per-minute.")
+        for name in ("record_write_seconds", "worker_record_write_seconds"):
+            seconds = getattr(self, name)
+            if isinstance(seconds, bool) or not isfinite(seconds) or seconds <= 0:
+                raise ValueError(f"{name} must be positive and finite.")
+        for name, minimum in (("result_token_cache_bytes", 0), ("repeated_result_min_chars", 1)):
+            value = getattr(self, name)
+            if type(value) is not int or value < minimum:
+                raise ValueError(f"{name} must be an integer of at least {minimum}.")
+        for name in ("refetchable_tools", "repeated_result_tools"):
+            if raw := getattr(self, name):
+                names = {item.strip() for item in raw.split(",")}
+                if "" in names or maf_compaction.RECALL_TOOL_NAME in names:
+                    raise ValueError(f"{name} requires nonempty tool names other than recall.")
+                object.__setattr__(self, name, ",".join(sorted(names)))
+        if self.resource_tools != ResourceToolSet.NONE and set(
+            self.repeated_result_tools.split(",")
+        ) & {spec.name for spec in maf_compaction.MAF_FILE_ACCESS_TOOLS}:
+            raise ValueError("Repeated-result tools must be separate from the file tool preset.")
+        ratio = self.resource_max_reread_ratio
+        if ratio is not None and (isinstance(ratio, bool) or not isfinite(ratio) or ratio < 0):
+            raise ValueError("resource_max_reread_ratio must be non-negative and finite, or None.")
+        if (
+            self.background_chain_seconds != "chain_seconds"
+            or self.defer_stored_chain
+            or self.merges_across_reasoning
+            or self.merge_cache_seconds is not None
+        ) and not self.background_record_merges:
+            raise ValueError("Worker controls require --background-record-merges.")
+        if not self.stored_view_covers_run and self.view_mode != "persisted":
+            raise ValueError("Limiting the stored view requires --view-mode persisted.")
         if type(self.chunk_cache_size) is not int or self.chunk_cache_size < 0:
             raise ValueError("chunk_cache_size must be a non-negative integer.")
         if type(self.record_merge_split_depth) is not int or self.record_merge_split_depth < 0:
@@ -171,6 +241,19 @@ class CompactionOptions:
             self, "summary_options_json", json.dumps(options, sort_keys=True, allow_nan=False)
         )
 
+    def record_pressure_kwargs(self) -> dict[str, Any]:
+        """Pass explicit 0.44 options only to a strategy that supports them."""
+        settings: dict[str, Any] = {}
+        if self.background_chain_seconds != "chain_seconds":
+            settings["background_chain_seconds"] = self.background_chain_seconds
+        if self.skip_record_work_that_cannot_fit:
+            settings["skip_record_work_that_cannot_fit"] = True
+        if self.over_budget_target_fraction != 1.0:
+            settings["over_budget_target_fraction"] = self.over_budget_target_fraction
+        if settings and not hasattr(maf_compaction, "SameAs"):
+            raise ValueError(f"{', '.join(settings)} requires maf-compaction 0.44 or later.")
+        return settings
+
     def summary_kwargs(self) -> dict[str, Any]:
         """Return the user-summary constructor controls."""
         return {
@@ -222,6 +305,26 @@ def add_compaction_arguments(parser: argparse.ArgumentParser) -> None:
         "record_merge_max_records": "Maximum records per composed merge or rewrite request.",
         "record_request_input_tokens": "Input token limit per record merge or rewrite request.",
         "pending_record_share": "Minimum releasable tool share for an over-budget recall; or none.",
+        "keep_record_ask": "Keep the trailing record request before its answer on later calls.",
+        "stored_view_covers_run": "Include the completed run in the persisted view.",
+        "result_token_cache_bytes": "Local tool-result token retention in bytes. Zero disables it.",
+        "summarizer_records": "Allow the summarizer to write records when recall stalls.",
+        "record_write_seconds": "Time budget for foreground record writes.",
+        "worker_record_write_seconds": "Time budget per background record write.",
+        "merge_cache_seconds": "Hold prepared writes and merges while the cache is warm, or none.",
+        "merges_across_reasoning": "Allow background merges before retained reasoning.",
+        "defer_stored_chain": "Let background work finish an over-budget stored pass.",
+        "refetchable_tools": "Comma-separated tools eligible for retry notices.",
+        "repeated_result_tools": "Comma-separated read-only tools eligible for deduplication.",
+        "repeated_result_min_chars": "Shortest result eligible to share a copy.",
+        "resource_max_reread_ratio": "Maximum characters reread per character saved, or none.",
+        "drop_records_over_budget": "Drop older records as a last resort to fit the budget.",
+        "background_chain_seconds": "Worker deadline in seconds, chain_seconds, or none.",
+        "skip_record_work_that_cannot_fit": "Skip record work unlikely to fit even at best.",
+        "over_budget_target_fraction": "Refetch or drop down to this budget share on overflow.",
+        "summary_tokens_per_minute": "Token allowance for the cell's summarizer limiter.",
+        "max_parallel_summary_requests": "Upper bound on concurrent summarizer requests.",
+        "state_record_budget": "Tell the summarizer the merge or rewrite output cap.",
         "resource_tools": "Tool specs for the composed row's superseded-resource stage.",
         "record_merge_diagnostics": "Retain count-only composed record merge diagnostics.",
         "qualify_record_merges": "Require a value-preserving merge in sent history for every seed.",
@@ -264,9 +367,17 @@ def add_compaction_arguments(parser: argparse.ArgumentParser) -> None:
             kwargs["choices"] = choices[field.name]
         if isinstance(default, bool):
             kwargs["action"] = argparse.BooleanOptionalAction
-        elif field.name in {"record_budget_share", "chain_seconds", "pending_record_share"}:
+        elif field.name in {
+            "record_budget_share",
+            "chain_seconds",
+            "pending_record_share",
+            "resource_max_reread_ratio",
+            "merge_cache_seconds",
+        }:
             kwargs["type"] = _optional_float
-        elif field.name == "rewrite_gain_fraction":
+        elif field.name == "background_chain_seconds":
+            kwargs["type"] = _background_deadline
+        elif field.name in {"rewrite_gain_fraction", "over_budget_target_fraction"}:
             kwargs["type"] = float
         elif field.name.endswith("seconds") or field.name == "estimate_margin":
             kwargs["type"] = float
@@ -274,6 +385,10 @@ def add_compaction_arguments(parser: argparse.ArgumentParser) -> None:
             "min_groups_before_repeat",
             "max_summary_input_tokens",
             "chunk_cache_size",
+            "result_token_cache_bytes",
+            "summary_tokens_per_minute",
+            "max_parallel_summary_requests",
+            "repeated_result_min_chars",
             "max_consecutive_summary_failures",
             "media_tokens",
             "record_merge_split_depth",
@@ -284,6 +399,10 @@ def add_compaction_arguments(parser: argparse.ArgumentParser) -> None:
         else:
             kwargs["type"] = str
         group.add_argument(flag, **kwargs)
+
+
+def _background_deadline(value: str) -> float | Literal["chain_seconds"] | None:
+    return "chain_seconds" if value == "chain_seconds" else _optional_float(value)
 
 
 def _optional_float(value: str) -> float | None:

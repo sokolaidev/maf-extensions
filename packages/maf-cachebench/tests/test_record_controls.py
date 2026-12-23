@@ -104,6 +104,139 @@ def test_record_controls_reach_cli_strategy_and_saved_identity(share, seconds):
         )
 
 
+async def test_reject_inactive_composed_reread_limit_before_provider_setup():
+    from maf_cachebench._live_cli import run_live_comparison
+
+    args = build_parser().parse_args(
+        [
+            "azure",
+            "--strategies",
+            "none,tool_and_user_summary_anchored",
+            "--resource-max-reread-ratio",
+            "1",
+        ]
+    )
+    with pytest.raises(SystemExit, match="reread limit"):
+        await run_live_comparison(args)
+
+
+def test_worker_and_retention_controls_reach_strategy_and_record():
+    args = build_parser().parse_args(
+        [
+            "azure",
+            "--keep-record-ask",
+            "--view-mode",
+            "persisted",
+            "--no-stored-view-covers-run",
+            "--result-token-cache-bytes",
+            "0",
+            "--no-summarizer-records",
+            "--record-write-seconds",
+            "3",
+            "--worker-record-write-seconds",
+            "15",
+            "--background-record-merges",
+            "--merge-cache-seconds",
+            "60",
+            "--merges-across-reasoning",
+            "--defer-stored-chain",
+            "--refetchable-tools",
+            "lookup_b, lookup_a,lookup_b",
+            "--repeated-result-tools",
+            "search",
+            "--repeated-result-min-chars",
+            "300",
+            "--resource-max-reread-ratio",
+            "0",
+            "--drop-records-over-budget",
+            "--no-state-record-budget",
+        ]
+    )
+    options = _strategy_options(
+        args, CharacterEstimatorTokenizer(), summarizer=cast(Any, Summarizer())
+    )
+    settings = _strategy_settings(args, options, summarizer=None)
+    assert _settings_from_dict(settings.to_dict()) == settings
+    controls = options.compaction
+    assert controls.refetchable_tools == "lookup_a,lookup_b"
+    assert controls.result_token_cache_bytes == 0
+    assert (
+        controls.keep_record_ask
+        and controls.defer_stored_chain
+        and not controls.stored_view_covers_run
+    )
+    strategy = build_strategy("tool_and_user_summary_anchored", options)
+    assert isinstance(
+        strategy, maf_compaction.ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+    )
+    assert strategy.tool_results.refetchable_tools == {"lookup_a", "lookup_b"}
+    assert strategy.record_write_seconds == 3 and strategy.worker_record_write_seconds == 15
+    assert strategy.merge_cache_seconds == 60 and strategy.merges_across_reasoning
+    assert strategy.drop_records_over_budget and not strategy.summarizer_records
+    assert not strategy.state_record_budget
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"refetchable_tools": "one,,two"},
+        {"repeated_result_tools": maf_compaction.RECALL_TOOL_NAME},
+        {"merge_cache_seconds": 30},
+        {"merges_across_reasoning": True},
+        {"defer_stored_chain": True},
+        {"stored_view_covers_run": False},
+    ],
+)
+def test_reject_inapplicable_options(kwargs):
+    with pytest.raises(ValueError):
+        CompactionOptions(**kwargs)
+
+
+@pytest.mark.parametrize("deadline", ["none", "12.5", "chain_seconds"])
+def test_worker_deadline_and_overflow_controls(deadline):
+    args = build_parser().parse_args(
+        [
+            "azure",
+            "--background-record-merges",
+            "--background-chain-seconds",
+            deadline,
+            "--skip-record-work-that-cannot-fit",
+            "--over-budget-target-fraction",
+            "0.85",
+            "--summary-tokens-per-minute",
+            "10000000",
+            "--max-parallel-summary-requests",
+            "2",
+            "--summary-options-json",
+            '{"max_tokens": 400}',
+        ]
+    )
+    options = _strategy_options(
+        args, CharacterEstimatorTokenizer(), summarizer=cast(Any, Summarizer())
+    )
+    settings = _strategy_settings(args, options, summarizer=None)
+    assert _settings_from_dict(settings.to_dict()) == settings
+    recorded = settings.to_dict()["compaction"]
+    assert recorded["summary_tokens_per_minute"] == 10_000_000
+    assert recorded["max_parallel_summary_requests"] == 2
+    assert options.summary_limiter is not None
+    if not hasattr(maf_compaction, "SameAs"):
+        with pytest.raises(ValueError, match="0.44"):
+            build_strategy("tool_and_user_summary_anchored", options)
+        return
+    strategy = build_strategy("tool_and_user_summary_anchored", options)
+    assert isinstance(
+        strategy, maf_compaction.ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+    )
+    assert (
+        strategy.skip_record_work_that_cannot_fit and strategy.over_budget_target_fraction == 0.85
+    )
+    expected = {"none": None, "chain_seconds": maf_compaction.SameAs.CHAIN_SECONDS, "12.5": 12.5}
+    assert strategy.background_chain_seconds == expected[deadline]
+    assert strategy.user_turns.summary_limiter is options.summary_limiter
+    assert options.summary_limiter.concurrency_limit == 2
+
+
 def test_older_record_controls_remain_absent_on_roundtrip():
     args = build_parser().parse_args(["azure"])
     options = _strategy_options(args, CharacterEstimatorTokenizer(), summarizer=None)
@@ -122,6 +255,26 @@ def test_older_record_controls_remain_absent_on_roundtrip():
         "qualify_record_merges",
         "tool_delay_seconds",
         "resource_tools",
+        "keep_record_ask",
+        "stored_view_covers_run",
+        "result_token_cache_bytes",
+        "summarizer_records",
+        "record_write_seconds",
+        "worker_record_write_seconds",
+        "merge_cache_seconds",
+        "merges_across_reasoning",
+        "defer_stored_chain",
+        "refetchable_tools",
+        "repeated_result_tools",
+        "repeated_result_min_chars",
+        "resource_max_reread_ratio",
+        "drop_records_over_budget",
+        "state_record_budget",
+        "background_chain_seconds",
+        "skip_record_work_that_cannot_fit",
+        "over_budget_target_fraction",
+        "summary_tokens_per_minute",
+        "max_parallel_summary_requests",
     ):
         del data["compaction"][name]
     restored = _settings_from_dict(data)
@@ -132,7 +285,7 @@ def test_older_record_controls_remain_absent_on_roundtrip():
     assert "view_mode" in restored.unrecorded_compaction_fields
     assert "pending_record_share" in restored.unrecorded_compaction_fields
     assert "resource_tools" in restored.unrecorded_compaction_fields
-    assert SCHEMA_VERSION == 31
+    assert SCHEMA_VERSION == 32
 
 
 def test_a_record_of_the_retired_saved_view_mode_still_loads_but_cannot_run():
@@ -281,6 +434,16 @@ async def test_qualification_checkpoint_adds_pressure_once():
         ("record_budget_share", 1.1),
         ("record_budget_share", True),
         ("record_budget_share", float("nan")),
+        ("background_chain_seconds", -1),
+        ("over_budget_target_fraction", 1.1),
+        ("max_parallel_summary_requests", 0),
+        ("summary_tokens_per_minute", 0),
+        ("record_write_seconds", 0),
+        ("worker_record_write_seconds", float("nan")),
+        ("result_token_cache_bytes", -1),
+        ("repeated_result_min_chars", 0),
+        ("resource_max_reread_ratio", -0.5),
+        ("merge_cache_seconds", 0),
         ("chain_seconds", 0),
         ("chain_seconds", float("inf")),
         ("record_merge_split_depth", -1),
@@ -325,7 +488,11 @@ async def test_live_lookup_delay_is_recorded_without_changing_tool_results(backg
             max_output_tokens=1000,
             summarizer=cast(Any, Summarizer()),
             compaction=CompactionOptions(
-                background_record_merges=background, tool_delay_seconds=0.25
+                background_record_merges=background,
+                tool_delay_seconds=0.25,
+                summary_tokens_per_minute=10000000,
+                max_parallel_summary_requests=2,
+                summary_options_json='{"max_tokens": 400}',
             ),
         ),
         scenario=scenario,
@@ -335,6 +502,10 @@ async def test_live_lookup_delay_is_recorded_without_changing_tool_results(backg
         sleep=pause,
     )
     assert outcome.error is None
+    if background:
+        assert outcome.compaction_diagnostics["summary_limiter"]["concurrency_limit"] == 2
+    else:
+        assert "summary_limiter" not in outcome.compaction_diagnostics
     assert delays == [0.25]
     assert outcome.tool_calls_made == 1
     assert outcome.scopes_called == (scope,)

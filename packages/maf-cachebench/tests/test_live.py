@@ -9356,6 +9356,14 @@ def test_every_boolean_flag_that_changes_a_run_is_recorded_somewhere() -> None:
         "server_history",
     }
     a_strategy_setting = {
+        "skip_record_work_that_cannot_fit",
+        "keep_record_ask",
+        "stored_view_covers_run",
+        "summarizer_records",
+        "merges_across_reasoning",
+        "defer_stored_chain",
+        "drop_records_over_budget",
+        "state_record_budget",
         "background_record_merges",
         "record_merge_diagnostics",
         "qualify_record_merges",
@@ -9793,16 +9801,21 @@ def test_every_strategy_option_that_changes_behaviour_reaches_the_recorded_setti
 
     ``StrategyOptions`` is where every strategy is built from, so a field added there and not
     here moves rows while the record says nothing, and two cells that differ in it merge --
-    which is exactly what happened to the whole block. The two exceptions are carried
-    elsewhere: the window is on the cell already, and the tokenizer and the summarizer are
-    objects, recorded by the name and the selector that chose them.
+    which is exactly what happened to the whole block. The cell carries the window, the
+    selectors identify the clients, and the recorded compaction settings size the limiter.
     """
     recorded = {field.name for field in fields(StrategySettings)}
     carried_by_the_cell = {"max_context_window_tokens"}
     by_name = {"tokenizer", "summarizer"}
+    derived = {"summary_limiter"}
+    assert all(not field.init for field in fields(StrategyOptions) if field.name in derived)
 
     missing = (
-        {field.name for field in fields(StrategyOptions)} - recorded - carried_by_the_cell - by_name
+        {field.name for field in fields(StrategyOptions)}
+        - recorded
+        - carried_by_the_cell
+        - by_name
+        - derived
     )
 
     assert not missing, (

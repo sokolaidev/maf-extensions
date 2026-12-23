@@ -44,6 +44,7 @@ from ._cli_selection import (
     validate_unique_selection,
 )
 from ._configuration import (
+    ResourceToolSet,
     Scenario,
     add_compaction_arguments,
     compaction_options,
@@ -4073,7 +4074,8 @@ async def run_live_comparison(args: argparse.Namespace) -> int:
             "A provider is required, unless --from-jsonl is rebuilding a table from a results file."
         )
     try:
-        compaction_options(args)
+        controls = compaction_options(args)
+        controls.record_pressure_kwargs()
     except ValueError as error:
         raise SystemExit(str(error)) from error
     validate_recall_counts(args)
@@ -4112,7 +4114,14 @@ async def run_live_comparison(args: argparse.Namespace) -> int:
     elif "none" not in strategies:
         raise SystemExit("The 'none' control must be included; every comparison is relative to it.")
     try:
-        validate_session_support(compaction_options(args), has_recall=forces_records(strategies))
+        validate_session_support(controls, has_recall=forces_records(strategies))
+        if (
+            "tool_and_user_summary_anchored" in strategies
+            and controls.resource_max_reread_ratio is not None
+            and controls.resource_tools == ResourceToolSet.NONE
+            and not controls.repeated_result_tools
+        ):
+            raise ValueError("The composed reread limit needs resource or repeated-result tools.")
     except ValueError as error:
         raise SystemExit(str(error)) from error
     mute_unrooted_summary_warnings()
