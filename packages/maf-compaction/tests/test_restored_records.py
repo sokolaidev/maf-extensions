@@ -37,8 +37,9 @@ from test_record_budget import (
     _values,
 )
 from test_superseded import _exchange, _reasoning, _result_of
+from test_toolsummary import _TABLE_HEADER, _quota_rows
 
-from maf_compaction import CompactionStack, RecallGate
+from maf_compaction import CompactionBudgetExceeded, CompactionStack, RecallGate, ResourceTool
 from maf_compaction._composed import (
     DROPPED_RECORDS_KEY,
     RECORDS_RESTORED_EVENT,
@@ -72,6 +73,8 @@ def _strategy(
     trigger: float = _TRIGGER,
     host_strategies: dict[str, Any] | None = None,
     over_budget_target_fraction: float = 1.0,
+    drop_records: bool = True,
+    resource_tools: tuple[ResourceTool, ...] = (),
 ) -> _Composed:
     return _Composed(
         tokenizer=TOKENIZER,
@@ -94,7 +97,8 @@ def _strategy(
         overflow_policy=policy,
         harder_attempts=0,
         refetchable_tools={"search": NOTICE},
-        drop_records_over_budget=True,
+        resource_tools=resource_tools,
+        drop_records_over_budget=drop_records,
         host_strategies=host_strategies,
         over_budget_target_fraction=over_budget_target_fraction,
     )
@@ -219,6 +223,13 @@ async def test_a_merge_made_while_records_were_out_replays_without_them(
     snapshot = json.loads(json.dumps(stack.to_dict()))
     assert snapshot["version"] == SNAPSHOT_VERSION
     assert len(snapshot["strategy"]["decisions"][RESTORED_RECORDS_KEY]) == strategy.records_restored
+    legacy = copy.deepcopy(snapshot)
+    del legacy["strategy"]["decisions"]["records"]["covered"]
+    del legacy["strategy"]["decisions"]["coverage_origins"]
+    legacy["version"] = 19
+    older = _stack(budget, policy, head=head)
+    older.restore(legacy)
+    assert older.to_dict() == legacy
 
     live = _sent(messages)
     assert not await strategy.compact_before(messages, options=narrow), "out and back is no edit"
@@ -370,7 +381,264 @@ async def test_replaying_notices_is_not_an_edit_a_record_returns_on() -> None:
     assert (
         strategy.decision_state().dropped_records == cold.strategy.decision_state().dropped_records
     )
-    assert _sent_values(stored) == _sent_values(live)
+    assert _sent(stored) == _sent(live)
+
+
+@pytest.mark.parametrize("resource", [False, True], ids=["refetch", "repeated-result"])
+@pytest.mark.parametrize("earlier", [False, True])
+async def test_direct_call_replays_coverage_over_unshortened_results(
+    resource: bool, earlier: bool
+) -> None:
+    tools = (ResourceTool("read", repeated_results=True, repeated_result_min_chars=1),)
+    prefix = (
+        [*_exchange("s0", "read", {}, "hit " * 120), *_exchange("s1", "read", {}, "hit " * 120)]
+        if resource
+        else _batch(words=120)
+    )
+    original = _recorded(2)
+    original[2:2] = prefix
+    live = copy.deepcopy(original)
+    budget = _size(copy.deepcopy(original))
+    stack = _stack(budget, "shed", trigger=0.1, resource_tools=tools)
+    assert isinstance(stack.strategy, _Composed)
+    if earlier:
+        split = 2 + len(prefix) + 2
+        first = live[:split]
+        await stack.strategy(first)
+        assert _result_of(first, "s0").result != _result_of(original, "s0").result
+        assert not stack.strategy.tool_results.decision_state().covered
+        live = copy.deepcopy(first) + live[split:]
+    await stack.strategy(live)
+    assert _result_of(live, "s0").result != _result_of(original, "s0").result
+    assert stack.strategy.tool_results.decision_state().covered
+
+    snapshot = json.loads(json.dumps(stack.to_dict()))
+    changed = copy.deepcopy(original)
+    _result_of(changed, "s0").result = "different result"
+    other = _stack(2 * budget, "shed", resource_tools=tools)
+    other.restore(snapshot)
+    assert isinstance(other.strategy, _Composed)
+    await other.strategy(changed)
+    assert not changed[2 + len(prefix)].additional_properties.get(EXCLUDED_KEY)
+
+    cold = _stack(2 * budget, "shed", resource_tools=tools)
+    cold.restore(snapshot)
+    assert isinstance(cold.strategy, _Composed)
+    await cold.strategy(original)
+    assert _sent(original) == _sent(live)
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("refused", [False, True])
+async def test_coverage_with_notices_accepted_on_different_calls(
+    restart: bool, refused: bool
+) -> None:
+    original = _recorded(2)
+    original[2:2] = _batch(words=120)
+    original[6:6] = _batch("s1", words=120)
+    budget = _size(copy.deepcopy(original))
+    stack = _stack(budget, "shed", trigger=0.1)
+    assert isinstance(stack.strategy, _Composed)
+    first = copy.deepcopy(original[:6])
+    if refused:
+        first.append(Message(role="user", contents=["forced " * budget], message_id="excess"))
+        with pytest.raises(CompactionBudgetExceeded):
+            await stack.strategy(first)
+        first.pop()
+    else:
+        await stack.strategy(first)
+    assert _result_of(first, "s0").result == NOTICE
+    if restart:
+        saved = json.loads(json.dumps(stack.to_dict()))
+        stack = _stack(budget, "shed", trigger=0.1)
+        stack.restore(saved)
+        assert isinstance(stack.strategy, _Composed)
+    live = copy.deepcopy(first + original[6:])
+    await stack.strategy(live)
+    assert _result_of(live, "s1").result == NOTICE
+    assert stack.strategy.tool_results.decision_state().covered
+    cold = _stack(2 * budget, "shed")
+    cold.restore(json.loads(json.dumps(stack.to_dict())))
+    assert isinstance(cold.strategy, _Composed)
+    await cold.strategy(original)
+    assert _sent(original) == _sent(live)
+
+
+@pytest.mark.parametrize(
+    ("later", "restart"), [(False, False), (False, True), (True, False), (True, True)]
+)
+async def test_covered_group_and_partial_table_survive_a_direct_restore(
+    later: bool, restart: bool
+) -> None:
+    rows = _quota_rows()
+    original = [
+        *_opening(),
+        *_tool_group(0),
+        *_exchange("table", "quotas", {}, _TABLE_HEADER + "".join(rows)),
+        *_record_pair(0, body="code=CODE-0000\n" + _TABLE_HEADER + "".join(rows[:90])),
+        _answer(),
+    ]
+    live = copy.deepcopy(original)
+    stack = _stack(20_000, "shed", trigger=0.1)
+    assert isinstance(stack.strategy, _Composed)
+    await stack.strategy(live)
+    assert live[2].additional_properties.get(EXCLUDED_KEY)
+    assert rows[0] not in _result_of(live, "table").result
+    assert rows[-1] in _result_of(live, "table").result
+    if restart:
+        saved = json.loads(json.dumps(stack.to_dict()))
+        stack = _stack(20_000, "shed", trigger=0.1)
+        stack.restore(saved)
+        assert isinstance(stack.strategy, _Composed)
+        assert stack.to_dict() == saved
+    if later:
+        suffix = [*_tool_group(1), *_record_pair(1, body="code=CODE-0001"), _answer("last")]
+        original.extend(suffix)
+        live = copy.deepcopy(live + suffix)
+        await stack.strategy(live)
+        assert live[-5].additional_properties.get(EXCLUDED_KEY)
+        assert len(stack.strategy.tool_results.decision_state().covered) == 2
+    elif restart:
+        repeated = _exchange("again", "quotas", {}, _TABLE_HEADER + rows[0])
+        original.extend(repeated)
+        live.extend(copy.deepcopy(repeated))
+        assert rows[0] in _result_of(live, "again").result
+    snapshot = json.loads(json.dumps(stack.to_dict()))
+    changed = copy.deepcopy(original)
+    _result_of(changed, "table").result += "Changed footer."
+    other = _stack(20_000, "shed")
+    other.restore(snapshot)
+    assert isinstance(other.strategy, _Composed)
+    await other.strategy(changed)
+    assert not changed[2].additional_properties.get(EXCLUDED_KEY)
+    if later:
+        assert not changed[-5].additional_properties.get(EXCLUDED_KEY)
+    assert rows[0] in _result_of(changed, "table").result
+    cold = _stack(20_000, "shed")
+    cold.restore(snapshot)
+    assert isinstance(cold.strategy, _Composed)
+    await cold.strategy(original)
+    assert original[2].additional_properties.get(EXCLUDED_KEY)
+    if later:
+        assert original[-5].additional_properties.get(EXCLUDED_KEY)
+    assert _sent(original) == _sent(live)
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_rebuild_keeps_the_covered_group_out_before_deciding_a_notice(restart: bool) -> None:
+    original = [*_recorded(), *_batch()]
+    budget = _size(copy.deepcopy(original)) + 20
+    stack = _stack(budget, "shed")
+    assert isinstance(stack.strategy, _Composed)
+    live = copy.deepcopy(original)
+    await stack.strategy.compact_before(live, options={})
+    live.append(_answer())
+    await stack.strategy.compact_before(live, options={})
+    assert not _dropped(live) and _result_of(live, "s0").result != NOTICE
+    if restart:
+        snapshot = json.loads(json.dumps(stack.to_dict()))
+        stack = _stack(budget, "shed")
+        stack.restore(snapshot)
+    stored = [*original, _answer()]
+    assert isinstance(stack.strategy, _Composed)
+    await stack.strategy.compact_before(stored, options={})
+    assert _sent(stored) == _sent(live)
+    assert not stack.strategy.decision_state().refetchable_edits
+
+
+@pytest.mark.parametrize("first_width", [2500, 5900])
+async def test_two_coverage_decisions_survive_record_reshapes(first_width: int) -> None:
+    """Records can change shape between the two decisions or after both."""
+    budget = 20_000
+    stack = _stack(budget, "shed")
+    assert isinstance(stack.strategy, _Composed)
+    original = [*_recorded(), *_batch()]
+    live = copy.deepcopy(original)
+    await stack.strategy.compact_before(
+        live, options={"instructions": "a" * 4 * (budget - first_width)}
+    )
+    added = [
+        _answer(),
+        *_tool_group(9),
+        *_record_pair(9, body="code=CODE-0009 " + _body(9)),
+    ]
+    original.extend(copy.deepcopy(added))
+    live.extend(added)
+    await stack.strategy.compact_before(live, options={"instructions": "a" * 4 * (budget - 1300)})
+    decisions = stack.strategy.decision_state()
+    assert len(decisions.records.covered) == 2 and decisions.dropped_records
+    restored = _stack(budget, "shed")
+    restored.restore(json.loads(json.dumps(stack.to_dict())))
+    assert isinstance(restored.strategy, _Composed)
+    await stack.strategy.compact_before(live, options={})
+    await restored.strategy.compact_before(original, options={})
+    assert _sent(original) == _sent(live)
+    assert restored.strategy.decision_state().dropped_records == decisions.dropped_records
+    assert restored.strategy.records_restored == 0
+
+
+async def _one_record(*, narrow: bool = True) -> tuple[CompactionStack, list[Message]]:
+    stack = _stack(2000, "shed", drop_records=False)
+    live = _recorded(1)
+    assert isinstance(stack.strategy, _Composed)
+    options = {"instructions": "a" * 4600} if narrow else {}
+    await stack.strategy.compact_before(live, options=options)
+    assert bool(live[2].additional_properties.get(EXCLUDED_KEY)) == narrow
+    assert not _dropped(live)
+    return stack, live
+
+
+@pytest.mark.parametrize("narrow", [False, True])
+async def test_only_a_previously_excluded_group_is_replayed_below_trigger(narrow: bool) -> None:
+    first, live = await _one_record(narrow=narrow)
+    snapshot = json.loads(json.dumps(first.to_dict()))
+    assert snapshot["version"] == (20 if narrow else 11)
+    cold = _stack(2000, "shed", drop_records=False)
+    cold.restore(snapshot)
+    original = _recorded(1)
+    await cold.strategy(original)
+    assert _sent(original) == _sent(live)
+    assert cold.to_dict() == snapshot
+
+
+@pytest.mark.parametrize(
+    "change", ["result", "call", "record", "hidden", "hold", "missing", "partial", "new_head"]
+)
+async def test_replay_needs_the_sources_and_a_removable_group(change: str) -> None:
+    stack, _ = await _one_record()
+    original = _recorded(1)
+    if change == "result":
+        original[3].contents[0].result = "changed"
+    elif change == "call":
+        original[2].contents[0].arguments = '{"changed":true}'
+    elif change == "record":
+        original[5].contents[0].result = "changed"
+    elif change == "hidden":
+        for message in original[4:6]:
+            set_excluded(message, excluded=True, reason="host")
+    elif change == "hold":
+        set_preserved(original[3], preserved=True, reason="host")
+    elif change == "missing":
+        del original[4:6]
+    elif change == "partial":
+        del original[3]
+    else:
+        del original[:2]
+    await stack.strategy(original)
+    assert not next(m for m in original if m.message_id == "c0").additional_properties.get(
+        EXCLUDED_KEY
+    )
+
+
+@pytest.mark.parametrize("linked", [True, False])
+async def test_coverage_does_not_spread_to_a_later_copy_of_the_same_group(linked: bool) -> None:
+    stack, _ = await _one_record()
+    original = [*_recorded(1), *_tool_group(0)]
+    if not linked:
+        original[-2].message_id, original[-1].message_id = "another-call", "another-result"
+    await stack.strategy(original)
+    assert bool(original[2].additional_properties.get(EXCLUDED_KEY)) != linked
+    assert not original[-2].additional_properties.get(EXCLUDED_KEY)
 
 
 def _sized(bodies: list[str]) -> list[Message]:
