@@ -12,7 +12,8 @@ const root = process.env.OPENCLAW_PACKAGE;
 assert.ok(root, "Set OPENCLAW_PACKAGE to the installed openclaw package directory");
 const manifest = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
 assert.equal(manifest.name, "openclaw");
-assert.equal(manifest.version, "2026.11.10");
+assert.ok(["2026.11.10", "2026.12.18"].includes(manifest.version), "Unverified OpenClaw version");
+console.log("OpenClaw", manifest.version);
 
 const home = await mkdtemp(join(tmpdir(), "openclaw-reconnect-"));
 after(() => rm(home, { recursive: true, force: true }));
@@ -70,7 +71,11 @@ function fixture() {
       res.writeHead(200, { "content-type": "application/json", "mcp-session-id": session });
       res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
     };
-    if (method === "initialize") {
+    if (method === "server/discover") {
+      // Newer clients probe for modern MCP before initializing a stateful 2025-11-25 peer.
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } }));
+    } else if (method === "initialize") {
       assert.equal(session, undefined);
       session = "s" + ++generation;
       reply({
