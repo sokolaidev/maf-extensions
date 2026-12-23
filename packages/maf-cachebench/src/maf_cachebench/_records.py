@@ -272,7 +272,8 @@ __all__ = [
 # Schema 30 extends the files workload and counts result edits attributed to each hook.
 # Schema 31 distinguishes a stored argument placeholder from stale or missing recall.
 # Schema 32 records tool retention, worker, recall and budget controls.
-SCHEMA_VERSION: Final[int] = 32
+# Schema 33 distinguishes scoped lookup prompts and Ollama thinking settings.
+SCHEMA_VERSION: Final[int] = 33
 
 #: Versions this reader accepts, which is not only the current one.
 #:
@@ -559,11 +560,21 @@ class WorkloadSettings:
 
     file_tool_calls: int | None = None
     """Scripted file exchanges, distinguishing the longer workload from archived files runs."""
+    ollama_think: bool | None = None
+    """Ollama thinking option for agent and default summary requests."""
+    scoped_lookups: bool | None = None
+    """True for scoped lookups, false for single-operation file prompts, absent on older runs."""
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable mapping of these flags."""
         result = asdict(self)
-        for optional in ("agent_reasoning_effort", "scenario_seed", "file_tool_calls"):
+        for optional in (
+            "ollama_think",
+            "scoped_lookups",
+            "agent_reasoning_effort",
+            "scenario_seed",
+            "file_tool_calls",
+        ):
             if result[optional] is None:
                 del result[optional]
         if result["scenario"] == Scenario.RECALL:
@@ -591,6 +602,8 @@ def _workload_from_dict(data: Mapping[str, Any]) -> WorkloadSettings:
         subset_questions=bool(data["subset_questions"]),
         temperature=None if data["temperature"] is None else float(data["temperature"]),
         server_history=bool(data["server_history"]),
+        ollama_think=data.get("ollama_think"),
+        scoped_lookups=data.get("scoped_lookups"),
         agent_reasoning_effort=data.get("agent_reasoning_effort"),
         scenario_seed=data.get("scenario_seed"),
         scenario=str(data.get("scenario", Scenario.RECALL.value)),
@@ -1041,6 +1054,14 @@ class CellParams:
             f"questions {'scoped' if flags.subset_questions else 'sweeping'} "
             f"temp {'none' if flags.temperature is None else f'{flags.temperature:g}'} "
             f"history {'server' if flags.server_history else 'client'}"
+            + (f" ollama think {flags.ollama_think}" if flags.ollama_think is not None else "")
+            + (
+                " scoped lookups"
+                if flags.scoped_lookups
+                else " single file operations"
+                if flags.scoped_lookups is False
+                else ""
+            )
             + (f" reasoning {flags.agent_reasoning_effort}" if flags.agent_reasoning_effort else "")
             + (f" scenario seed {flags.scenario_seed}" if flags.scenario_seed is not None else "")
             + (
@@ -1078,6 +1099,7 @@ class CellParams:
         """Return a JSON-serializable mapping of these parameters."""
         data = asdict(self)
         data["settings"] = self.settings.to_dict() if self.settings is not None else None
+        data["workload"] = self.workload.to_dict() if self.workload is not None else None
         return data
 
     @classmethod

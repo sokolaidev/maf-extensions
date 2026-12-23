@@ -299,7 +299,7 @@ async def test_the_counts_reach_the_flags_the_record_and_the_legend() -> None:
     labels = {"RESSHORT", "ARGSHORT", "RESCHARS", "READHOOK", "CHANGEHOOK"}
     assert labels <= set(COUNTER_LABELS.values())
     assert all(any(f"{label}:<n>" in line for line in _LEGEND) for label in labels)
-    assert SCHEMA_VERSION == 32
+    assert SCHEMA_VERSION == 33
 
 
 async def test_seed_records_carry_the_counts_and_older_ones_read_zero() -> None:
@@ -560,6 +560,15 @@ def test_the_live_cli_selects_the_files_scenario_and_dry_runs_it(
     assert "scenario" not in _workload_settings(_live_parser().parse_args(["x"])).to_dict()
 
 
+def test_live_replacements_preserve_literal_line_endings() -> None:
+    scenario = build_live_file_scenario(salt="edits", body_tokens=200)
+    planted = _Planted.plant("edits", 200)
+    for position, (op, index, version) in enumerate(_PLAN):
+        if op.value in {"replace", "replace_line"}:
+            expected = _arguments(planted, op, index, version)
+            assert json.dumps(expected) in scenario.transcript.turns[position].request[0].text
+
+
 async def test_every_probe_repeat_starts_from_the_seed_files() -> None:
     scenario = build_live_file_scenario(salt="probe", body_tokens=200)
     planted = _Planted.plant("probe", 200)
@@ -601,6 +610,9 @@ async def test_main_accuracy_scores_the_value_a_failed_edit_left() -> None:
     )
     assert outcome.error is None
     assert outcome.file_facts[1].current == kept, "the refused edit left the earlier value"
+    trace = outcome.compaction_diagnostics["workload_tools"]
+    assert trace[0] == [f"file_access_write:{first.file_name}:{first.file_name}"]
+    assert trace[last_edit] == [f"file_access_replace_lines:{second.file_name}:"]
     record = _record(outcome, scenario, strategy="none")
     assert record.correctness_samples == (1.0, 1.0)
     assert (record.files_current, record.files_stale, record.files_missing) == (6, 0, 0)

@@ -370,8 +370,7 @@ def _instruction(planted: _Planted, op: _Op, index: int, version: int) -> str:
     """The user turn that directs the live model to make exactly this call."""
     file_name = _FILES[index]
     tool = _FUNCTIONS[op]
-    values = planted.values[index]
-    if op in (_Op.SEARCH, _Op.BATCH):
+    if op in (_Op.SEARCH, _Op.BATCH, _Op.REPLACE, _Op.REPLACE_LINE):
         arguments = _arguments(planted, op, index, version)
         return f"Call {tool} with these arguments: {json.dumps(arguments)}."
     if op in (_Op.WRITE, _Op.FAILED_WRITE):
@@ -383,15 +382,7 @@ def _instruction(planted: _Planted, op: _Op, index: int, version: int) -> str:
         )
     if op is _Op.READ:
         return f"Call {tool} to read `{file_name}`."
-    if op is _Op.SLICE:
-        return f"Call {tool} to read lines 1 to {_SLICE_END} of `{file_name}`."
-    old, new = (f"{_VALUE_KEY}={values[version - 1]}", f"{_VALUE_KEY}={values[version]}")
-    if op is _Op.REPLACE:
-        return f"Call {tool} on `{file_name}` with old_string `{old}` and new_string `{new}`."
-    return (
-        f"Call {tool} on `{file_name}` with one edit: line_number 1, expected_line `{old}` "
-        f"followed by a newline, new_line `{new}` followed by a newline."
-    )
+    return f"Call {tool} to read lines 1 to {_SLICE_END} of `{file_name}`."
 
 
 class _Script:

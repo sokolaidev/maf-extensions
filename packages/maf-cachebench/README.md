@@ -42,6 +42,8 @@ A provider is selected as `provider` or `provider:model`, so two models on one p
 | `mistral` | `MISTRAL_API_KEY`, `MISTRAL_CHAT_MODEL` |
 | `ollama` | `OLLAMA_MODEL`, optionally `OLLAMA_HOST` and `OLLAMA_API_KEY`; this provider caches and never reports it |
 
+For a local Ollama daemon, set `OLLAMA_HOST=http://127.0.0.1:11434` and use the full model tag. Cachebench lets Ollama select tools automatically. `--no-ollama-think` disables thinking on both the agent and summarizer unless the summary options override it. Check `nofetch` for missed lookups and `TOOLS` for workload differences. Pinned record merge qualification requires a provider that can require a named tool.
+
 Prices are passed as `--price-input`, `--price-cached` and `--price-output` per million tokens, except on OpenRouter where they are discovered.
 
 ## A first run

@@ -334,6 +334,7 @@ def build_recall_scenario(
     filler_tokens: int = 4_000,
     chars_per_token: float = TRUE_CHARS_PER_TOKEN,
     bulk_in_user: bool = False,
+    scoped_tools: bool = False,
     tool_turns: int = 3,
     tool_result_tokens: int = 600,
     narration: str = "prompted",
@@ -357,6 +358,7 @@ def build_recall_scenario(
         chars_per_token: Sizing basis for the filler.
         bulk_in_user: Put the filler in the user turns rather than the scripted replies,
             for live runs where the assistant writes its own replies.
+        scoped_tools: Request the no-argument per-scope tools exposed by the live agent.
         subset_questions: Close with several targeted questions instead of one sweeping
             one. Their union covers every planted fact, but each asks for a handful of
             codes, which measures retrieval rather than willingness to enumerate.
@@ -447,6 +449,12 @@ def build_recall_scenario(
         )
         lookups[label] = codes
         tool_turn_scopes[len(turns)] = label
+        name = f"lookup_{label}" if scoped_tools else "lookup_deployment"
+        request = (
+            f"Call {name} once with no arguments"
+            if scoped_tools
+            else f'Call the lookup_deployment tool with scope="{label}"'
+        )
         facts.extend(
             PlantedFact(
                 code, "tool_result", len(turns) + 1, f"{label} code {index + 1}", scope=label
@@ -464,15 +472,15 @@ def build_recall_scenario(
                         # in a way that has nothing to do with the strategy under test.
                         (
                             (
-                                f'Call the lookup_deployment tool with scope="{label}" now. '
+                                f"{request} now. "
                                 "Acknowledge in three words or fewer and do not restate "
                                 "anything it returns. "
                             )
                             if narration == "suppressed"
-                            else f'Call the lookup_deployment tool with scope="{label}" now. '
+                            else f"{request} now. "
                             if narration == "neutral"
                             else (
-                                f'Call the lookup_deployment tool with scope="{label}" now and '
+                                f"{request} now and "
                                 "report the values it returns. Do not skip the call or answer "
                                 "from memory. "
                             )
@@ -487,8 +495,8 @@ def build_recall_scenario(
                     contents=[
                         Content.from_function_call(
                             call_id=call_id,
-                            name="lookup_deployment",
-                            arguments=f'{{"scope": "{label}"}}',
+                            name=name,
+                            arguments="{}" if scoped_tools else f'{{"scope": "{label}"}}',
                         )
                     ],
                 ),

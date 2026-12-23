@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
 from statistics import fmean
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from maf_compaction import (
     DEFAULT_BAND_SHARE,
@@ -850,6 +850,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-temperature", action="store_true", help="Omit temperature for models that reject it."
     )
     parser.add_argument(
+        "--ollama-think",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Set Ollama thinking for the agent and as the default for summaries.",
+    )
+    parser.add_argument(
         "--agent-reasoning-effort", help="Send this reasoning effort on live agent calls."
     )
     parser.add_argument(
@@ -1578,35 +1584,42 @@ def _aggregate(strategy: str, records: Sequence[SeedRecord]) -> CellStats:
     )
 
 
-def _control_message_gap(cells: Sequence[CellStats], control: str = "none") -> int | None:
-    """Return how far the control's conversation sits from the one every strategy row ran.
+type _ControlGap = int | Literal["tools"] | None
 
-    Every row of a cell is driven from the same user-side turn list, and compaction only ever
-    adds messages to the stored history -- it excludes and rewrites in place rather than
-    deleting, and what it adds is its own: a summary, or the call that fetches a record back.
-    So the leanest strategy row is the turn list at its own size, and the control, which adds
-    nothing, has to equal it. It cannot legitimately come in under it.
 
-    When it does, the control ran a shorter conversation than everything it is the baseline
-    for, and every ``vs none`` in the cell is a comparison between two different workloads.
-    Message identity must preserve repeated turns equally in the control and strategy rows.
+def _control_message_gap(cells: Sequence[CellStats], control: str = "none") -> _ControlGap:
+    """Compare workload tools per turn and seed, falling back to peak messages.
 
-    Compared against the *minimum* rather than every row, because a strategy is free to sit
-    above the turn list and two of them do. The reading assumes the cell measured at least one
-    strategy that adds nothing of its own, which every default strategy list does.
-
-    Args:
-        cells: Every aggregated cell.
-        control: Name of the uncompacted baseline.
-
-    Returns:
-        The control's peak message count less the leanest strategy row's, or None when the two
-        agree or when the cell holds no control or no strategy row to check it against.
+    A row that adds summaries or record exchanges can exceed the control's
+    peak even when both performed the same work. Older records lack traces.
     """
     baseline = next((cell for cell in cells if cell.strategy == control), None)
     others = [cell for cell in cells if cell.strategy != control]
     if baseline is None or not others:
         return None
+    # Each entry covers one user turn or probe. Record requests are internal to the strategy.
+    traces = [
+        [
+            (r.seed, (r.compaction_diagnostics or {}).get("workload_tools"))
+            for r in sorted(cell.records, key=lambda r: r.seed)
+        ]
+        for cell in [baseline, *others]
+    ]
+    if all(trace is not None for row in traces for _, trace in row):
+        if any(row != traces[0] for row in traces[1:]):
+            return "tools"
+        # A summary or recall exchange can legitimately raise the strategy's peak.
+        if all(
+            cell.messages_peak >= baseline.messages_peak
+            and all(
+                r.records_in_conversation
+                or r.user_compactions
+                or (r.compaction_diagnostics or {}).get("forced_calls")
+                for r in cell.records
+            )
+            for cell in others
+        ):
+            return None
     gap = round(baseline.messages_peak) - round(min(cell.messages_peak for cell in others))
     return gap or None
 
@@ -1893,7 +1906,7 @@ def _fill_note(stats: dict[str, CellStats], plan: FillPlan | None, control: str)
     return lines
 
 
-def _divergence_note(message_gap: int | None, control: str) -> list[str]:
+def _divergence_note(message_gap: _ControlGap, control: str) -> list[str]:
     """Return the lines saying the control did not run the strategies' conversation.
 
     Its own block rather than a flag alone, because what it invalidates is not one row. Every
@@ -1910,6 +1923,12 @@ def _divergence_note(message_gap: int | None, control: str) -> list[str]:
     """
     if message_gap is None:
         return []
+    if message_gap == "tools":
+        return [
+            "",
+            "CONTROL DIVERGED: the workload tool calls differed by turn or probe.",
+            "Cost comparisons require the same tool work across rows.",
+        ]
     direction = "fewer" if message_gap < 0 else "more"
     return [
         "",
@@ -2137,7 +2156,7 @@ def _stability_note(verdict: JointVerdict, spread: dict[str, float], repeats: in
 
 
 def _flags(
-    stats: CellStats, control: CellStats | None, *, message_gap: int | None = None
+    stats: CellStats, control: CellStats | None, *, message_gap: _ControlGap = None
 ) -> list[str]:
     """Return the short tokens the flags column carries for one row.
 
@@ -2159,7 +2178,7 @@ def _flags(
     # is not the one the strategies ran. Sits on the control rather than on the rows that
     # differ from it, because the rows that differ from it are all of them.
     if message_gap is not None and control is not None and stats.strategy == control.strategy:
-        flags.append(f"MSGS:{message_gap:+d}")
+        flags.append("TOOLS" if message_gap == "tools" else f"MSGS:{message_gap:+d}")
     # A row that cannot say what its probing cost cannot be ranked on its workload, so its
     # money columns are the invoice: seeding, twelve re-reads of the snapshot, and no way to
     # tell which is which.
@@ -2321,7 +2340,7 @@ def _row(
     excluded: bool,
     limit: int,
     *,
-    message_gap: int | None = None,
+    message_gap: _ControlGap = None,
 ) -> str:
     """Render one strategy's line of the table.
 
@@ -3278,6 +3297,8 @@ def _workload_settings(args: argparse.Namespace) -> WorkloadSettings:
         # which number the other branch meant.
         temperature=None if args.no_temperature else 0.0,
         server_history=args.server_history,
+        ollama_think=args.ollama_think,
+        scoped_lookups=args.scenario == Scenario.RECALL,
         agent_reasoning_effort=args.agent_reasoning_effort,
         scenario_seed=args.scenario_seed,
         scenario=args.scenario,
@@ -4073,6 +4094,15 @@ async def run_live_comparison(args: argparse.Namespace) -> int:
         raise SystemExit(
             "A provider is required, unless --from-jsonl is rebuilding a table from a results file."
         )
+    provider, model_override = parse_provider_selector(args.provider)
+    if provider == "ollama":
+        if args.qualify_record_merges:
+            raise SystemExit("Ollama cannot pin lookups for record merge qualification.")
+        args = argparse.Namespace(**vars(args))
+        args.no_force_tool_calls = True
+        args.supports_tool_choice = False
+    elif args.ollama_think is not None:
+        raise SystemExit("--[no-]ollama-think requires the ollama provider.")
     try:
         controls = compaction_options(args)
         controls.record_pressure_kwargs()
@@ -4084,7 +4114,6 @@ async def run_live_comparison(args: argparse.Namespace) -> int:
     for name in ("repeats", "probe_repeats", "combined_repeats"):
         if getattr(args, name) <= 0:
             raise SystemExit(f"--{name.replace('_', '-')} must be greater than 0.")
-    provider, model_override = parse_provider_selector(args.provider)
     if provider not in provider_names():
         raise SystemExit(f"Unknown provider {provider!r}. Available: {', '.join(provider_names())}")
     strategies = [entry.strip() for entry in args.strategies.split(",") if entry.strip()]
@@ -4303,6 +4332,8 @@ async def run_live_comparison(args: argparse.Namespace) -> int:
                 model=model_override,
             )
         )
+        if workload.ollama_think is not None:
+            runtime.options["think"] = workload.ollama_think
         if workload.agent_reasoning_effort is not None:
             runtime.options["reasoning"] = {"effort": workload.agent_reasoning_effort}
         pricing = _resolve_pricing(args, provider, runtime.model)
@@ -4362,6 +4393,8 @@ async def run_live_comparison(args: argparse.Namespace) -> int:
                     "The summarizer must use the same provider and model as the agent: "
                     "this benchmark records one set of prices for both."
                 )
+            if workload.ollama_think is not None:
+                summarizer_runtime.options["think"] = workload.ollama_think
             summarizer_client = ConfiguredClient(
                 summarizer_runtime.client, summarizer_runtime.options
             )

@@ -593,6 +593,96 @@ def test_tool_results_differ_between_scopes() -> None:
         assert host in results[scope]
 
 
+@pytest.mark.parametrize("narration", ["prompted", "suppressed", "neutral"])
+def test_live_lookups_request_the_exposed_zero_argument_tools(narration: str) -> None:
+    scenario = build_live_scenario(
+        salt="scope",
+        filler_turns=2,
+        filler_tokens=50,
+        narration=narration,
+        tool_turns=4,
+        filler_tool_turns=1,
+    )
+    tools = {tool.__name__ for tool in make_scope_tools(scenario.tool_lookups, 100)}
+    assert "lookup_deployment" not in resolve_instructions(narration)
+    for index, scope in scenario.tool_turn_scopes.items():
+        turn = scenario.transcript.turns[index]
+        name = f"lookup_{scope}"
+        assert name in tools and f"Call {name} once with no arguments" in turn.request[0].text
+        assert turn.reply[0].contents[0].name == name
+        assert turn.reply[0].contents[0].arguments in ("{}", {})
+
+
+@pytest.mark.parametrize("flag, expected", [("--ollama-think", True), ("--no-ollama-think", False)])
+async def test_live_ollama_options_reach_both_clients_and_round_trip(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flag: str, expected: bool
+) -> None:
+    built = _stub_provider(monkeypatch)
+    path = tmp_path / "ollama.jsonl"
+    argv = _live_argv(
+        "--strategies",
+        "none",
+        "--repeats",
+        "1",
+        "--summarizer-provider",
+        "ollama",
+        "--results-jsonl",
+        str(path),
+        flag,
+    )
+    argv[0] = "ollama"
+    assert await run_live_comparison(build_parser().parse_args(argv)) == 0
+    agent, summarizer = built
+    assert agent.options["think"] is expected
+    assert summarizer.options["think"] is expected
+    (record,) = read_seed_records(path)
+    flags = record.cell.workload
+    assert flags is not None and flags.ollama_think is expected and flags.scoped_lookups
+    assert not flags.force_tool_calls
+    assert record.cell.settings is not None
+    assert record.cell.settings.to_dict()["compaction"]["supports_tool_choice"] is False
+    assert (record.compaction_diagnostics or {})["workload_tools"]
+    old = record.to_dict()
+    old["schema"] = 32
+    del old["cell"]["workload"]["ollama_think"], old["cell"]["workload"]["scoped_lookups"]
+    restored = SeedRecord.from_dict(old).cell
+    assert restored.workload is not None and restored.workload.ollama_think is None
+    assert restored.key != record.cell.key
+
+
+async def test_provider_constraints_fail_before_live_setup() -> None:
+    with pytest.raises(SystemExit, match="cannot pin"):
+        await run_live_comparison(build_parser().parse_args(["ollama", "--qualify-record-merges"]))
+    with pytest.raises(SystemExit, match="requires the ollama"):
+        await run_live_comparison(build_parser().parse_args(["azure", "--no-ollama-think"]))
+
+
+async def test_workload_trace_distinguishes_tool_changes_from_summary_messages() -> None:
+    outcome, scenario = await _probed(
+        StubChatClient(usage=UsageDetails(input_token_count=1000)), repeats=1
+    )
+    baseline = replace(
+        _record(outcome, scenario),
+        strategy="none",
+        compaction_diagnostics={"workload_tools": [["lookup_early"], []]},
+    )
+    name = "tool_and_user_summary_anchored"
+    row = replace(
+        baseline, strategy=name, user_compactions=1, messages_peak=baseline.messages_peak + 2
+    )
+    control = _aggregate("none", [baseline])
+    assert _control_message_gap([control, _aggregate(name, [row])]) is None
+    for trace in ([[], ["lookup_early"]], [["lookup_late"], []], [[], []]):
+        changed = replace(
+            row,
+            messages_peak=baseline.messages_peak,
+            compaction_diagnostics={"workload_tools": trace},
+        )
+        cells = [control, _aggregate(name, [changed])]
+        assert _excluded_cells(cells)[2] == {"none"}
+        assert "CONTROL DIVERGED" in _render(None, cells, set(), show_answers=False)
+
+
 def test_scope_tools_are_one_per_scope_and_take_no_arguments() -> None:
     """Splitting the tool per scope is what makes forcing deterministic.
 
@@ -9381,7 +9471,14 @@ def test_every_boolean_flag_that_changes_a_run_is_recorded_somewhere() -> None:
     )
     workload_fields = {field.name for field in fields(WorkloadSettings)}
     # Choice and value flags, not booleans: recorded, but outside the pairing this test counts.
-    optional = {"agent_reasoning_effort", "scenario", "scenario_seed", "file_tool_calls"}
+    optional = {
+        "ollama_think",
+        "scoped_lookups",
+        "agent_reasoning_effort",
+        "scenario",
+        "scenario_seed",
+        "file_tool_calls",
+    }
     assert optional <= workload_fields
     assert len(workload_fields - optional) == len(changes_the_conversation)
 
@@ -9595,13 +9692,16 @@ def test_the_workload_block_is_what_the_run_resolves_from_the_flags() -> None:
     )
 
     assert _workload_settings(args) == WorkloadSettings(
+        scoped_lookups=True,
         force_tool_calls=False,
         retrieval_guidance=False,
         subset_questions=False,
         temperature=None,
         server_history=True,
     )
-    assert _workload_settings(build_parser().parse_args(_live_argv())) == _workload()
+    assert _workload_settings(build_parser().parse_args(_live_argv())) == _workload(
+        scoped_lookups=True
+    )
 
 
 def test_record_repeats_are_on_unless_a_run_turns_them_off() -> None:

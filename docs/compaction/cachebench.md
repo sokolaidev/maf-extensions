@@ -117,6 +117,14 @@ So no probe's answer can reach another probe's context, no question is asked fro
 
 Defaults are as `cachebench_live --help` prints them. Every constructor parameter a sweep would want to vary is a flag, because a knob that is only a default cannot be measured.
 
+### Local Ollama
+
+Point `OLLAMA_HOST` at the local daemon and keep the full model tag. For example, with `OLLAMA_HOST=http://127.0.0.1:11434`, use the selector `ollama:glm-5.3-flash:cloud`. A cloud tag still runs inference in the cloud.
+
+Cachebench selects automatic tool choice on Ollama for the entire comparison. The adapter cannot require a named tool, so `--qualify-record-merges` exits before sending any requests. Check `nofetch` for lookups the model skipped. The trace in `compaction_diagnostics.workload_tools` includes the tools called on each turn and probe. It excludes the strategy's own record exchanges. File entries identify the target and the files whose contents changed. A refused edit leaves the changed-file list empty. Replacement prompts carry literal JSON arguments so the model can copy line endings.
+
+Use `--no-ollama-think` when reasoning consumes a short output allowance. The switch applies to the agent and summarizer. An explicit `think` in `--summary-options-json` overrides it for summaries. For capped inventory summaries, try `--summary-options-json '{"max_tokens":300,"instructions":"List each complete identifier including its suffix. Never abbreviate or combine values into ranges."}'`. Reasoning also consumes the output allowance. If responses reach the cap, increase it and verify that the workload still requires more than one answer. A model can return incomplete identifiers even when an edit clears the coverage threshold, so check retained values separately.
+
 ### Choosing what runs
 
 | flag | default | |
@@ -421,7 +429,8 @@ The `flags` column is where a row says it is not measuring what its name claims.
 | `LASTFALLBACK:<n>` | step d: passes that reached the record half's fallback, which on this row runs there and nowhere else and may drop narration only. Beside `DQ` it is the chain exhausted, the intended loud failure. A user-summary fold is kept on size alone; a record merge or rewrite must also keep the records' values (`RECLOSSY`). Neither is checked against the tool results, so what a merge lost is still read in `facts` and `acc1` |
 | `NO:<opt>` | the provider rejected that option so it was dropped. A run that dropped `tool_choice` chose its own tool calls and is not comparable with one that did not |
 | `FETCH` | this row gathered a different set of facts than the control |
-| `MSGS:<+-n>` | this row is the control and its conversation was n messages away from the leanest strategy row's. Compaction only adds to the stored history, so the control has to match that row; when it does not, every `vs none$` in the cell compares two different workloads and the control is excluded so that none of them is ranked |
+| `TOOLS` | Workload tools differed between rows by seed, turn or probe. The comparison with the control is withheld even when peak message counts match. |
+| `MSGS:<+-n>` | Peak message counts differ. A recorded summary or recall exchange can explain a larger peak when the workload tools match. Older records use the peak count check alone. |
 | `NOSPLIT` | this row cannot say what its probing cost, so its money columns are the invoice rather than the workload |
 
 ## Re-rendering and comparing archived results
@@ -564,6 +573,8 @@ The live runner exposes recall cache preservation, pin capability and timeout co
 `--session-mode roundtrip` reloads detached JSON between requests; `restart` also rebuilds the agent and strategy objects. Record-bearing strategies use compaction's `SessionPersistence` adapter, which must be present in the installed version. The store and lease are local and in memory. These modes exercise serialization and reconstruction, not operating-system crash recovery or storage performance. `--history-mode replay` resubmits the original messages to exercise saved summaries against a caller's full history, and `--stream` consumes the response under the request's complete lifetime. Provider-side conversation storage remains a separate regime.
 
 Schema 23 separates these settings and installed package versions in the cell key. Its `compaction_diagnostics` includes cumulative recall failures, ignored forced calls, summary replay and skips, plus final pin/recall-disabled state. Usage is recorded inside recall middleware so internal retries retain each completed provider attempt's bill. Probe resets restore the full public behavioral state, including the gate and summary backoff. Earlier records remain readable but are not pooled with this measurement contract; absent new settings and diagnostics mean unknown.
+
+Schema 33 records the live tool prompts and the Ollama thinking setting so runs with different options stay separate.
 
 Schema 32 adds the new controls to each live cell. Older settings stay absent on readback. Diagnostics include `records_written`, `records_dropped`, `rejected_forced_calls`, `resource_edits_held` and `refetchable_results_shortened`. The latter two appear as `RESHELD` and `REFETCH`. Persisted views report local read and write seconds. Use `--record-merge-diagnostics` for worker outcomes such as discarded writes, cache holds and reasoning exclusions. The offline judges return scripted decisions, so their counts measure routing and reuse only.
 

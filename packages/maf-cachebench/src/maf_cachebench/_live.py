@@ -342,7 +342,7 @@ code would score as recall without the fact ever being in context.
 
 _INSTRUCTIONS: Final[str] = (
     "You are a meticulous engineering assistant. Follow every stated requirement exactly. "
-    "When the user asks you to look up deployment facts, call the lookup_deployment tool. "
+    "When the user asks for a deployment lookup, call the matching tool. "
     "Keep replies short unless asked otherwise."
 )
 
@@ -1199,13 +1199,8 @@ def _scope_tool(scope: str, result: str) -> Callable[[], str]:
 
     tool.__name__ = f"lookup_{scope}"
     tool.__doc__ = (
-        f"Look up the deployment facts for the {scope} deployment."
-        + chr(10)
-        + chr(10)
-        + "Returns:"
-        + chr(10)
-        + f"    The region code and fallback host for the {scope} deployment."
-        + chr(10)
+        f"Return the recorded identifiers and notes for the {scope} deployment. "
+        "Call only when the user explicitly requests this tool."
     )
     return tool
 
@@ -1901,6 +1896,7 @@ async def run_live(
     summarizer = options.summarizer if isinstance(options.summarizer, MeteredClient) else None
     tool_calls = 0
     scopes_called: list[str] = []
+    workload_tools: list[list[str]] = []
     checkpoint_index = (
         max(scenario.tool_turn_scopes, default=-1)
         if options.compaction.qualify_record_merges
@@ -1913,6 +1909,7 @@ async def run_live(
             nonlocal tool_calls
             tool_calls += 1
             scopes_called.append(scope)
+            workload_tools[-1].append(inner.__name__)
             if scope == checkpoint_scope:
                 if merge_evidence is not None and merge_evidence.checkpoint_turn:
                     merge_evidence.checkpoint_lookup_called = True
@@ -1957,7 +1954,17 @@ async def run_live(
             def counted(*args: Any, **kwargs: Any) -> str:
                 nonlocal tool_calls
                 tool_calls += 1
-                return inner(*args, **kwargs)
+                target = kwargs.get("file_name", args[0] if args else None)
+                name = next((f.file_name for f in scenario.file_facts if f.file_name == target), "")
+                before = workspace.snapshot()
+                result = inner(*args, **kwargs)
+                changed = [
+                    f.file_name
+                    for f in scenario.file_facts
+                    if before.get(f.file_name) != workspace.files.get(f.file_name)
+                ]
+                workload_tools[-1].append(f"{inner.__name__}:{name}:{','.join(changed)}")
+                return result
 
             return counted
 
@@ -1999,6 +2006,12 @@ async def run_live(
             )
 
         instructions = resolve_instructions(narration, retrieval_guidance=retrieval_guidance)
+        if workspace is not None:
+            instructions += (
+                " For each requested file operation, call the named tool exactly once."
+                " Do not retry failed operations. Answer the final question from history,"
+                " accounting for successful edits after the last read of each file."
+            )
         if cache_run_id is not None:
             cache_key = prompt_cache_key(cache_run_id)
             instructions = f"Benchmark run identifier {cache_key}.\n\n{instructions}"
@@ -2168,6 +2181,7 @@ async def run_live(
             The agent response, or None when the turn could not be sent at all.
         """
         nonlocal error, forced
+        workload_tools.append([])
         # Agent runs can persist incomplete tool exchanges before failing. Restore both
         # session and strategy state before retrying, so no unmatched tool call survives.
         before = snapshot_state(session)
@@ -2395,6 +2409,7 @@ async def run_live(
         diagnostics["summary_limiter"] = asdict(options.summary_limiter.stats)
     if composed:
         diagnostics["reachable_savings"] = getattr(strategy, "reachable_savings", None)
+    diagnostics["workload_tools"] = workload_tools
     diagnostics["background_record_merges"] = background
     diagnostics["view_mode"] = "carried" if background and view_mode == "default" else view_mode
     if experiment.view_store is not None:
@@ -2527,6 +2542,7 @@ def build_live_scenario(
         filler_turns=filler_turns,
         filler_tokens=filler_tokens,
         bulk_in_user=True,
+        scoped_tools=True,
         tool_turns=tool_turns,
         filler_tool_turns=filler_tool_turns,
         narration=narration,
