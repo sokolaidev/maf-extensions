@@ -8,6 +8,7 @@
   },
   "python": "3.13.12",
   "instructions": "Use the available tools to create the requested artifact. If none fits, explain the limitation. The only existing file is orders.drawio, an editable document with complete geometry.",
+  "drawioValidation": "page structure, cells, geometry and edge endpoints",
   "cases": [
     {
       "case": "png",

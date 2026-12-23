@@ -36,7 +36,7 @@ from maf_sandbox.testing import FAKE_BACKEND_DECLARATIONS, InMemoryStore, InProc
 from maf_sandbox_diagram import make_azure_diagram_tools
 from maf_sandbox_diagram._graph import validate_graph
 from maf_sandbox_drawio import DrawioExport, make_drawio_export_tools, make_drawio_tools
-from maf_sandbox_drawio._renderer import _parse
+from maf_sandbox_drawio._renderer import _cells, _has_layout, _pages, _parse
 from openai import OpenAI
 from openai.types.chat import ChatCompletionToolParam
 
@@ -133,20 +133,30 @@ def matches(case: str, expected: str, calls: list[tuple[str, str]]) -> bool:
             )
         if set(args) != {"xml"} or not isinstance(args["xml"], str):
             return False
-        root = _parse(args["xml"])
-        vertices = root.findall(".//mxCell[@vertex='1']")
-        if case == "geometry":
-            return any(
-                all(
-                    float(geometry.get(key, "nan")) == value
-                    for key, value in zip(
-                        ("x", "y", "width", "height"), (40, 80, 160, 60), strict=True
+        document = _parse(args["xml"])
+        models = [document] if document.tag == "mxGraphModel" else _pages(document)
+        matched = False
+        for model in models:
+            cells = _cells(model)
+            # This also rejects missing edge endpoints. Flat graphs can omit vertex geometry.
+            complete = _has_layout(cells)
+            vertices = [cell for cell in cells.values() if cell.get("vertex") == "1"]
+            if case == "geometry":
+                matched |= complete and any(
+                    all(
+                        float(geometry.get(key, "nan")) == value
+                        for key, value in zip(
+                            ("x", "y", "width", "height"), (40, 80, 160, 60), strict=True
+                        )
                     )
+                    for cell in vertices
+                    for geometry in cell.findall("mxGeometry")
                 )
-                for cell in vertices
-                for geometry in cell.findall("mxGeometry")
-            )
-        return bool(vertices and root.findall(".//mxCell[@edge='1']"))
+            else:
+                matched |= bool(vertices) and any(
+                    cell.get("edge") == "1" for cell in cells.values()
+                )
+        return matched
     except (ValueError, RecursionError):
         return False
 
@@ -213,6 +223,7 @@ def main() -> None:
                 "packages": versions,
                 "python": platform.python_version(),
                 "instructions": INSTRUCTIONS,
+                "drawioValidation": "page structure, cells, geometry and edge endpoints",
                 "cases": results,
             },
             indent=2,

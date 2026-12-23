@@ -24,7 +24,7 @@ All 15 faulty PNG calls returned incomplete before the host wrote `graph.json` a
 
 ## Model selection
 
-The [selection report](selection-report.json) records five independent Azure OpenAI Chat Completions requests on 2026-12-23 using `gpt-6-luna-2026-09-22`, Python 3.13.12 and published tool definitions. Each request used automatic tool choice, reasoning effort `none`, default temperature, a 4,096-token completion limit and no retries. The [evaluation](../../../../samples/experimental/azure_diagrams/evaluate_selection.py) checked only the first response and never executed model-supplied arguments.
+The [selection report](selection-report.json) records five independent Azure OpenAI Chat Completions requests on 2026-12-23 using `gpt-6-luna-2026-09-22`, Python 3.13.12 and published tool definitions. Each request used automatic tool choice, reasoning effort `none`, default temperature, a 4,096-token completion limit and no retries. The [evaluation](../../../../samples/experimental/azure_diagrams/evaluate_selection.py) checked only the first response and never executed model-supplied arguments. For draw.io XML it used the installed renderer's structural checks on every page, including cell IDs, parents, geometry and edge endpoints. A flat graph can omit vertex geometry for automatic layout. The evaluation does not run Graphviz or check the rendered appearance.
 
 | Request | Single observed call | Argument check |
 |---|---|---|

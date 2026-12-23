@@ -324,6 +324,7 @@ def test_installed_interfaces_match_the_selection_experiment(selection, tmp_path
         (ROOT / "docs/sandbox/assets/azure-diagrams/selection-report.json").read_text("utf-8")
     )
     assert report["instructions"] == selection.INSTRUCTIONS
+    assert report["drawioValidation"] == "page structure, cells, geometry and edge endpoints"
     assert [(row["case"], row["prompt"], row["expected"]) for row in report["cases"]] == list(
         selection.CASES
     )
@@ -351,16 +352,53 @@ def test_selection_rejects_an_intermediate_or_a_wrong_file(selection):
     assert not selection.matches("png", direct[0], [(direct[0], json.dumps({"graph": graph}))])
 
 
-def test_selection_checks_native_geometry_and_rejects_invalid_xml(selection):
-    def geometry(xml):
-        return selection.matches(
-            "geometry", "create_drawio", [("create_drawio", json.dumps({"xml": xml}))]
-        )
+def _drawio_matches(selection, case, xml):
+    return selection.matches(case, "create_drawio", [("create_drawio", json.dumps({"xml": xml}))])
 
-    xml = '<mxGraphModel><root><mxCell vertex="1"><mxGeometry x="40" y="80" width="160" height="60"/></mxCell></root></mxGraphModel>'
-    assert geometry(xml)
-    assert not geometry(xml.replace('x="40"', 'x="4"'))
-    assert not geometry("<mxGraphModel>")
+
+def test_selection_checks_native_geometry_and_rejects_invalid_xml(selection):
+    xml = (
+        '<mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>'
+        '<mxCell id="api" parent="1" vertex="1" value="API" style="fillColor=#0000ff;">'
+        '<mxGeometry as="geometry" x="40" y="80" width="160" height="60"/>'
+        "</mxCell></root></mxGraphModel>"
+    )
+    assert _drawio_matches(selection, "geometry", xml)
+    assert _drawio_matches(selection, "geometry", f"<mxfile><diagram>{xml}</diagram></mxfile>")
+    for invalid in (
+        "<mxGraphModel>",
+        xml.replace('x="40"', 'x="4"'),
+        xml.replace('id="api"', ""),
+        xml.replace("</root>", '<mxCell id="b" vertex="1" parent="1"/></root>'),
+        xml.replace('as="geometry"', ""),
+        xml.replace('<mxCell id="0"/>', ""),
+        xml.replace("mxGraphModel", "unknown"),
+        f"<mxfile><diagram>{xml}</diagram><diagram><mxGraphModel/></diagram></mxfile>",
+    ):
+        assert not _drawio_matches(selection, "geometry", invalid)
+
+
+@pytest.mark.parametrize("case", ["editable", "outside"])
+def test_selection_checks_every_drawio_page_without_running_layout(selection, case, monkeypatch):
+    from maf_sandbox_drawio import _renderer
+
+    monkeypatch.setattr(_renderer, "_layout", lambda *args: pytest.fail("unexpected layout"))
+    xml = (
+        '<mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>'
+        '<mxCell id="a" parent="1" vertex="1"/><mxCell id="b" parent="1" vertex="1"/>'
+        '<mxCell id="e" parent="1" edge="1" source="a" target="b"/></root></mxGraphModel>'
+    )
+    assert _drawio_matches(selection, case, xml)
+    page = f"<diagram>{xml}</diagram>"
+    assert _drawio_matches(selection, case, f"<mxfile>{page}{page}</mxfile>")
+    for invalid in (
+        xml.replace('target="b"', 'target="missing"'),
+        xml.replace('target="b"', ""),
+        xml.replace('id="b"', 'id="a"'),
+        f"<mxfile>{page}<diagram><mxGraphModel/></diagram></mxfile>",
+        f"<mxfile>{page}<invalid/></mxfile>",
+    ):
+        assert not _drawio_matches(selection, case, invalid)
 
 
 def test_native_control_requires_a_working_host_layout(monkeypatch):
