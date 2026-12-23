@@ -459,6 +459,12 @@ def pending(values: dict, kind: str) -> list[dict]:
                 reason = f"Source update planned but no qualified PR was delivered (qualification: {qualified})."
             elif status == "no-compatible-fix":
                 reason = "No compatible fix identified in retained evidence. Check vendor advisories and package availability; this does not prove no upstream fix exists."
+            elif status == "no-compatible-owner-fix" and finding.get("owner") == "azmcp":
+                bundled = finding.get("checkedDependency") or "unverified"
+                reason = (
+                    f"Checked Azure MCP {finding['checkedOwner']} (bundled version {bundled}). "
+                    "The worker needs a compatible Azure MCP release that adds this fix and preserves existing fixes."
+                )
             else:
                 reason = "Automation cannot deliver this finding's fix; investigate the component or extend remediation coverage."
             reasons.append(f"{status}: {reason}")
