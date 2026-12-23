@@ -1665,11 +1665,19 @@ def test_competing_native_manifest_prs_defer_automation():
         (planner.RUNTIME_RECIPES["graphviz"], "RUN apk add 'glibc-2.44>=2.44-r{}'"),
         (planner.bundled.MANIFEST, "playwright==1.{}.0\n"),
         (
+            planner.azmcp.MANIFEST,
+            '{{"version":"4.0.0-beta.{0}","url":"'
+            + planner.azmcp.ARCHIVE
+            + '4.0.0-beta.{0}.tgz","sha512":"'
+            + "a" * 128
+            + '"}}',
+        ),
+        (
             planner.bundled.LOCK,
             "playwright==1.{}.0 \\\n    --hash=sha256:" + "a" * 64 + "\n",
         ),
     ],
-    ids=["nuget", "apk-pin", "apk-floor", "playwright-manifest", "playwright-lock"],
+    ids=["nuget", "apk-pin", "apk-floor", "playwright-manifest", "azmcp", "playwright-lock"],
 )
 def test_platform_delivery_defers_regressing_or_dropped_pins(monkeypatch, path, template, orphan):
     class Client(FakeGitHub):

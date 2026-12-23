@@ -5,9 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
+import azmcp_remediation as azmcp
 import playwright_remediation as bundled
 import vendor_fix_evidence
 from bicep_source import policy
@@ -95,7 +98,13 @@ def acquire_plan(root: Path, directories: list[Path]) -> dict[str, Any]:
         if required
         else None
     )
-    return plan(root, directories, vendor=vendor, owner=owner)
+    return plan(
+        root,
+        directories,
+        vendor=vendor,
+        owner=owner,
+        pricing=partial(azmcp.acquire, root, directories[0].parent.parent / "azmcp-security"),
+    )
 
 
 def plan(
@@ -104,6 +113,7 @@ def plan(
     *,
     vendor: dict[str, Any] | None = None,
     owner: dict[str, Any] | None = None,
+    pricing: Callable[[], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Retain unsupported findings; absence of an edit never establishes a clean image."""
     hashes = inputs(root)
@@ -111,6 +121,7 @@ def plan(
     findings, records = [], []
     updates: dict[tuple[str, str], dict[str, Any]] = {}
     affected = set()
+    pricing_rows = []
     for directory in directories:
         identity, matches, retained = evidence(directory)
         profile = identity["profile"]
@@ -172,6 +183,18 @@ def plan(
                 row["status"] = "no-compatible-fix"
                 continue
             row["target"] = fixed
+            if kind == "dotnet" and profile == azmcp.PROFILE:
+                published = azmcp.owner(
+                    json.loads((directory / "sbom.syft.json").read_bytes()), component
+                )
+                if published is None:
+                    row["status"] = "unmapped-azmcp-component"
+                else:
+                    row.update(
+                        owner="azmcp", publishedOwner=published, status="no-compatible-owner-fix"
+                    )
+                    pricing_rows.append(row)
+                continue
             if kind == "dotnet":
                 if (
                     profile not in BICEP_ROUTES
@@ -250,6 +273,14 @@ def plan(
             if key not in updates or version(fixed, kind) > version(updates[key]["after"], kind):
                 updates[key] = update
 
+    pricing_evidence = pricing() if pricing_rows and pricing else None
+    if pricing_evidence is not None:
+        update = azmcp.plan(pricing_rows, pricing_evidence)
+        if update is not None:
+            updates[azmcp.MANIFEST, "azmcp"] = update
+        if any(row["status"] in {"update", "source-pin-sufficient"} for row in pricing_rows):
+            affected.add(azmcp.PROFILE)
+
     owner_update = updates.get((bundled.MANIFEST, "playwright"))
     if owner_update is not None:
         for row in findings:
@@ -269,6 +300,7 @@ def plan(
         "affectedProfiles": sorted(affected),
         **({"vendorEvidence": vendor["receipt"]} if vendor is not None else {}),
         **({"bundledEvidence": owner["receipt"]} if owner is not None else {}),
+        **({"azmcpEvidence": pricing_evidence["receipt"]} if pricing_evidence else {}),
     }
 
 
@@ -282,6 +314,9 @@ def proposal(root: Path, expected: dict[str, Any]) -> dict[str, bytes]:
             update[key] for key in ("path", "component", "before", "after")
         )
         kind = update["type"]
+        if kind == "npm":
+            files[azmcp.MANIFEST] = azmcp.proposal(root, update)
+            continue
         if kind == "python":
             files.update(bundled.proposal(root, update))
             continue
@@ -311,6 +346,8 @@ def proposal(root: Path, expected: dict[str, Any]) -> dict[str, bytes]:
 def package_pins(path: str, raw: bytes) -> dict[str, tuple[int, ...]]:
     """Read the exact pin forms rendered by platform proposals and APK floor checks."""
     text = raw.decode()
+    if path == azmcp.MANIFEST:
+        return {"azmcp": azmcp.version(azmcp.pin(raw)["version"])}
     if path == NUGET:
         return {
             name: version(value, "dotnet")

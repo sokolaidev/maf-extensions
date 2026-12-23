@@ -14,12 +14,14 @@ from itertools import groupby
 from pathlib import Path
 from typing import Any, NamedTuple
 
+import azmcp_remediation as azmcp
 import playwright_remediation as bundled
 import replacement_image_request as replacement
 import vendor_fix_evidence
 from bicep_source import policy
 from bicep_source import verify_inventory as verify_bicep_inventory
 from check_container_release_image import check
+from consumer_qualification import validate_runtime
 from container_release import REPOSITORY, ROOT, read, scan_result, write
 from container_release_history import GitHub, History, HistoryAdvanced, positive_id
 from image_dependency_selection import affected_dependencies
@@ -114,7 +116,13 @@ def validate(
         if "bundledEvidence" in expected
         else None
     )
-    computed = plan(root, directories, vendor=vendor, owner=owner)
+    computed = plan(
+        root,
+        directories,
+        vendor=vendor,
+        owner=owner,
+        pricing=partial(azmcp.load, root, work / "azmcp-security"),
+    )
     if refresh_plan(computed, os.environ.get("PLATFORM_REFRESH_PROFILE", "")) != expected:
         raise ValueError("Platform plan differs from retained monitoring and source")
     files = proposal(root, expected)
@@ -436,6 +444,9 @@ def verify_packages(expected: dict[str, Any], sbom: dict[str, Any], profile: str
 
 def verify_package(row: dict[str, Any], sbom: dict[str, Any]) -> None:
     """Require the fixed version at the reviewed component location."""
+    if row.get("owner") == "azmcp":
+        azmcp.verify(sbom, row)
+        return
     if row.get("owner") == "playwright":
         bundled.verify(sbom, row)
         return
@@ -612,6 +623,8 @@ def qualify(
                 or runtime.get(cleanup) != []
             ):
                 raise ValueError("Platform runtime qualification is incomplete")
+            if profile == azmcp.PROFILE:
+                validate_runtime(runtime, {"profile": profile, "imageId": image})
             if profile == "hyperlight-aks-probe":
                 result = runtime.get("result")
                 if (
@@ -640,7 +653,8 @@ def qualify(
                 verify_providers(sbom, read(root / CONTEXT / PROVIDER_MANIFESTS[profile]))
             rows = [row for row in expected["findings"] if applies(row, profile)]
             if any(
-                row.get("owner") == "playwright" and row["status"] in ACTIONABLE for row in rows
+                row.get("owner") in {"playwright", "azmcp"} and row["status"] in ACTIONABLE
+                for row in rows
             ):
                 excluded = {
                     (item["id"], item["artifactId"]) for item in assessment.get("notAffected", [])
