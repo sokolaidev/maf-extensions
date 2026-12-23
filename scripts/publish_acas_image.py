@@ -10,12 +10,12 @@ import subprocess
 import sys
 import tempfile
 import uuid
-from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
+import qualify_diagram_acas
 import qualify_shell_acas
-from acas_qualification import require_absent
+from acas_qualification import ObservedBackend, require_absent, snapshot_id
 from azure.containerapps.sandbox.aio import SandboxGroupClient
 from azure.identity.aio import AzureCliCredential
 from check_drawio_docker import _input as drawio_input
@@ -25,14 +25,12 @@ from drawio_qualification import geometry
 from maf_sandbox import (
     CallerContext,
     Egress,
-    SandboxKey,
     SandboxRouter,
-    SandboxSpec,
     make_file_system_sink,
 )
 from maf_sandbox.maf import COMPLETED_TEXT
 from maf_sandbox.testing import InMemoryStore
-from maf_sandbox_acas import AcasSandboxBackend, AcasSandboxConfig, disk_image_base
+from maf_sandbox_acas import AcasSandboxConfig
 from maf_sandbox_bicep import make_bicep_tools
 from maf_sandbox_drawio import make_drawio_tools
 from maf_sandbox_terraform import make_terraform_tools
@@ -64,18 +62,6 @@ def require_current(profile: str, image: str, version: str = "") -> None:
         )
 
 
-async def snapshot_id(client: SandboxGroupClient, image: str) -> str | None:
-    """Reject ambiguous snapshots even when one has no identifier."""
-    matches = [
-        item.id async for item in client.list_disk_images() if disk_image_base(item) == image
-    ]
-    if not matches:
-        return None
-    if len(matches) != 1 or not matches[0]:
-        raise ValueError("ACAS digest has no unique snapshot ID")
-    return matches[0]
-
-
 async def ensure_snapshot(client: SandboxGroupClient, config: AcasSandboxConfig, image: str) -> str:
     """Reuse an exact import or wait for the importer's completed operation."""
     if existing := await snapshot_id(client, image):
@@ -104,24 +90,6 @@ async def ensure_snapshot(client: SandboxGroupClient, config: AcasSandboxConfig,
     if not imported or imported != result.stdout.strip():
         raise ValueError("ACAS did not list the newly imported snapshot for this digest")
     return imported
-
-
-class ObservedBackend(AcasSandboxBackend):
-    """Record acquired sandbox IDs for independent deletion checks."""
-
-    def __init__(self, config: AcasSandboxConfig, image: str, identity: str) -> None:
-        super().__init__(config)
-        self.image = image
-        self.identity = identity
-        self.observed: list[str] = []
-
-    async def acquire(self, key: SandboxKey, spec: SandboxSpec) -> Any:
-        if spec.image != self.image or spec.image_id not in (None, self.identity):
-            raise ValueError("ACAS tool requested a different image")
-        # Draw.io takes only a registry reference. Pin the verified snapshot at acquisition.
-        sandbox = await super().acquire(key, replace(spec, image_id=self.identity))
-        self.observed.append(sandbox.instance_id)
-        return sandbox
 
 
 def verify_result(rendered: list[str], engine: str, version: str) -> None:
@@ -236,7 +204,10 @@ async def qualify(profile: str, image: str) -> None:
         ) as client,
     ):
         identity = await ensure_snapshot(client, config, image)
-        if profile == "shell":
+        if profile == "azure-diagrams":
+            await qualify_diagram_acas.qualify_snapshot(config, client, image, identity)
+            checked = "non-root Azure Diagrams PNGs and HTTPS denial"
+        elif profile == "shell":
             await qualify_shell_acas.qualify_snapshot(
                 {"cases": []}, config, client, image, identity
             )
@@ -273,7 +244,8 @@ def main() -> None:
     args = parser.parse_args()
     variable = ACAS_PROFILE_ENV[args.profile]
     previous = os.environ[variable]
-    if not previous or len(previous.splitlines()) != 1 or previous != previous.strip():
+    initial = args.profile == "azure-diagrams" and not previous
+    if not initial and (len(previous.splitlines()) != 1 or previous != previous.strip()):
         raise ValueError(f"Invalid live-verify setting for {variable}")
     selected = resolve(ROOT, revision(ROOT, "HEAD"), args.profile)
     image = selected["image"]

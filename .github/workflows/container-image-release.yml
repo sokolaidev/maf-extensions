@@ -616,7 +616,7 @@ jobs:
     needs: [reserve, deliver]
     if: >-
       !cancelled() && inputs.operation == 'release' &&
-      contains(fromJSON('["bicep","drawio","shell","terraform-random","opentofu-random"]'), inputs.profile) &&
+      contains(fromJSON('["azure-diagrams","bicep","drawio","shell","terraform-random","opentofu-random"]'), inputs.profile) &&
       needs.reserve.result == 'success' &&
       (needs.deliver.result == 'success' || needs.reserve.outputs.delivered == 'true')
     permissions:

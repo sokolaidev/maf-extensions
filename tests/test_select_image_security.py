@@ -39,6 +39,8 @@ def test_azure_diagram_recipe_and_sdk_select_their_own_profile():
         assert (ROOT / path).is_file()
         assert affected(path) == ("azure-diagrams",)
     assert affected(f"{image}/README.md") == ()
+    for path in ("scripts/publish_acas_image.py", "scripts/qualify_diagram_acas.py"):
+        assert affected(path) == ()
     assert "azure-diagrams" in select(ROOT, "schedule", "", "")[0]
 
 

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -16,6 +17,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+import acas_qualification as acas  # noqa: E402
 import publish_acas_image as publish  # noqa: E402
 import pull_live_image as images  # noqa: E402
 
@@ -25,6 +27,7 @@ DIGEST = "sha256:" + "a" * 64
 IMAGE = f"{publish.PREFIX}/{PROFILE}@{DIGEST}"
 WORKFLOWS = ROOT / ".github/workflows"
 TARGETS = {
+    "azure-diagrams": ("diagram-acas", "MAF_ACAS_DIAGRAM_IMAGE"),
     "bicep": ("sample-01", "BICEP_SANDBOX_IMAGE"),
     "drawio": ("sample-18", "DRAWIO_SANDBOX_IMAGE"),
     "shell": ("shell-acas", "MAF_SHELL_ACAS_IMAGE"),
@@ -58,6 +61,8 @@ def test_publication_requires_delivery_and_isolates_the_environment_writer():
     for profile, (_, variable) in TARGETS.items():
         assert images.ACAS_PROFILE_ENV[profile] == variable
         kind = "terraform" if profile.endswith("-random") else profile
+        if profile == "azure-diagrams":
+            kind = "diagram"
         assert images.PROFILE_PACKAGE[profile] == f"maf-sandbox-{kind}"
         assert qualify["steps"][-1]["env"][variable] == "${{ vars." + variable + " }}"
     assert "github.ref == 'refs/heads/main'" in qualify["if"]
@@ -80,8 +85,16 @@ def test_publication_requires_delivery_and_isolates_the_environment_writer():
     assert run.index('== "$PREVIOUS"') < run.index("--method PATCH") < run.rindex("--jq .value")
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="production Bash integration runs on Linux")
-@pytest.mark.parametrize("case", ["changed", "same", "race", "readback", "misrouted", "tag"])
+BASH = "bash"
+if sys.platform == "win32":
+    # The Windows system Bash launcher runs WSL, which cannot use the test's host paths.
+    BASH = str(Path(shutil.which("git") or "git").resolve().parents[1] / "bin/bash.exe")
+
+
+@pytest.mark.skipif(sys.platform == "win32" and not Path(BASH).exists(), reason="needs Git Bash")
+@pytest.mark.parametrize(
+    "case", ["changed", "same", "race", "readback", "misrouted", "tag", "initial", "concurrent"]
+)
 @pytest.mark.parametrize("profile", TARGETS)
 def test_promotion_only_writes_verified_image(tmp_path, case, profile):
     _, variable = TARGETS[profile]
@@ -90,7 +103,15 @@ def test_promotion_only_writes_verified_image(tmp_path, case, profile):
     run = workflow["jobs"]["promote"]["steps"][-1]["run"]
     stub = """
     gh() {
-        [[ "$1" == api && "$2" == repos/sokolaidev/maf-extensions/environments/live-verify/variables/$EXPECTED ]] || exit 2
+        local endpoint=repos/sokolaidev/maf-extensions/environments/live-verify/variables
+        if [[ "$4" == POST ]]; then
+            [[ "$1" == api && "$2" == "$endpoint" && "$6" == "name=$EXPECTED" && "$8" == "value=$IMAGE" ]] || exit 4
+            [[ ! -e current ]] || return 1
+            echo POST >> writes
+            echo "$IMAGE" > current
+            return
+        fi
+        [[ "$1" == api && "$2" == "$endpoint/$EXPECTED" ]] || exit 2
         if [[ "$3" == --jq ]]; then
             cat current
         else
@@ -101,16 +122,18 @@ def test_promotion_only_writes_verified_image(tmp_path, case, profile):
     }
     """
     current = {"same": image, "race": "another"}.get(case, "previous")
-    (tmp_path / "current").write_text(current)
+    if case != "initial":
+        (tmp_path / "current").write_text(current)
+    initial = case == "initial" and profile == "azure-diagrams"
     result = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-c", stub + run],
+        [BASH, "--noprofile", "--norc", "-c", stub + run],
         cwd=tmp_path,
         env=os.environ
         | {
             "CASE": case,
             "GITHUB_REPOSITORY": "sokolaidev/maf-extensions",
             "GITHUB_STEP_SUMMARY": "summary",
-            "PREVIOUS": "previous",
+            "PREVIOUS": "" if case in {"initial", "concurrent"} else "previous",
             "PROFILE": profile,
             "EXPECTED": variable,
             "IMAGE": image if case != "tag" else f"{publish.PREFIX}/{profile}:latest",
@@ -120,9 +143,11 @@ def test_promotion_only_writes_verified_image(tmp_path, case, profile):
         },
         capture_output=True,
     )
-    assert (result.returncode == 0) == (case in {"changed", "same"}), result.stderr
-    assert (tmp_path / "writes").exists() == (case in {"changed", "readback"})
-    assert (tmp_path / "summary").exists() == (case in {"changed", "same"})
+    assert (result.returncode == 0) == (initial or case in {"changed", "same"}), result.stderr
+    assert (tmp_path / "writes").exists() == (initial or case in {"changed", "readback"})
+    if case == "concurrent":
+        assert (tmp_path / "current").read_text() == current
+    assert (tmp_path / "summary").exists() == (initial or case in {"changed", "same"})
 
 
 @pytest.mark.parametrize("profile", publish.PROFILES)
@@ -235,7 +260,8 @@ def test_no_candidate_output_before_full_qualification(monkeypatch, tmp_path, fa
     monkeypatch.setattr(publish, "qualify", check)
     output = tmp_path / "candidate"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
-    monkeypatch.setenv(variable, "previous")
+    previous = "" if target == "azure-diagrams" else "previous"
+    monkeypatch.setenv(variable, previous)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -253,7 +279,7 @@ def test_no_candidate_output_before_full_qualification(monkeypatch, tmp_path, fa
         assert not output.exists()
     else:
         publish.main()
-        assert output.read_text() == f"variable={variable}\nimage={expected}\nprevious=previous\n"
+        assert output.read_text() == f"variable={variable}\nimage={expected}\nprevious={previous}\n"
     assert check.await_count == int(failure not in ("older", "undelivered", "evidence"))
 
 
@@ -342,11 +368,12 @@ def test_drawio_requires_actual_layout(monkeypatch, valid):
 
 
 @pytest.mark.parametrize("changed", [True, False])
-def test_shell_qualifies_candidate_and_rechecks_snapshot(monkeypatch, changed):
+@pytest.mark.parametrize("profile", ["shell", "azure-diagrams"])
+def test_profile_qualifies_candidate_and_rechecks_snapshot(monkeypatch, changed, profile):
     for key in ("ENDPOINT", "SUBSCRIPTION_ID", "RESOURCE_GROUP", "GROUP"):
         monkeypatch.setenv("ACAS_SANDBOX_" + key, "test")
-    image = f"{publish.PREFIX}/shell@{DIGEST}"
-    monkeypatch.setenv("MAF_SHELL_ACAS_IMAGE", "previous")
+    image = f"{publish.PREFIX}/{profile}@{DIGEST}"
+    monkeypatch.setenv(TARGETS[profile][1], "previous")
     monkeypatch.setattr(publish, "AzureCliCredential", MagicMock())
     monkeypatch.setattr(publish, "SandboxGroupClient", MagicMock())
     monkeypatch.setattr(publish, "ensure_snapshot", AsyncMock(return_value="id"))
@@ -354,12 +381,13 @@ def test_shell_qualifies_candidate_and_rechecks_snapshot(monkeypatch, changed):
         publish, "snapshot_id", AsyncMock(return_value="different" if changed else "id")
     )
     check = AsyncMock()
-    monkeypatch.setattr(publish.qualify_shell_acas, "qualify_snapshot", check)
+    module = publish.qualify_shell_acas if profile == "shell" else publish.qualify_diagram_acas
+    monkeypatch.setattr(module, "qualify_snapshot", check)
     if changed:
         with pytest.raises(ValueError, match="snapshot changed"):
-            asyncio.run(publish.qualify("shell", image))
+            asyncio.run(publish.qualify(profile, image))
     else:
-        asyncio.run(publish.qualify("shell", image))
+        asyncio.run(publish.qualify(profile, image))
     assert check.await_args.args[-2:] == (image, "id")
 
 
@@ -374,8 +402,8 @@ def test_acquisition_pins_only_the_selected_snapshot(monkeypatch, mismatch):
     )
     backend = publish.ObservedBackend(config, image, "id")
     acquire = AsyncMock(return_value=SimpleNamespace(instance_id="physical"))
-    monkeypatch.setattr(publish.AcasSandboxBackend, "acquire", acquire)
-    spec = publish.SandboxSpec(
+    monkeypatch.setattr(acas.AcasSandboxBackend, "acquire", acquire)
+    spec = acas.SandboxSpec(
         kind="drawio",
         image=IMAGE if mismatch == "image" else image,
         image_id="different" if mismatch == "snapshot" else None,
@@ -389,3 +417,31 @@ def test_acquisition_pins_only_the_selected_snapshot(monkeypatch, mismatch):
         asyncio.run(backend.acquire(key, spec))
         assert acquire.await_args.args[1].image_id == "id"
         assert backend.observed == ["physical"]
+
+
+@pytest.mark.parametrize("failure", [None, "missing", "changed", "tag"])
+def test_verify_diagram_only_uses_an_existing_immutable_snapshot(monkeypatch, failure):
+    module = publish.qualify_diagram_acas
+    image = f"{publish.PREFIX}/azure-diagrams@{DIGEST}"
+    for key in ("ENDPOINT", "SUBSCRIPTION_ID", "RESOURCE_GROUP", "GROUP"):
+        monkeypatch.setenv("ACAS_SANDBOX_" + key, "test")
+    monkeypatch.setenv("MAF_ACAS_DIAGRAM_IMAGE", "image:latest" if failure == "tag" else image)
+    monkeypatch.setattr(module, "AzureCliCredential", MagicMock())
+    monkeypatch.setattr(module, "SandboxGroupClient", MagicMock())
+    ids = [None if failure == "missing" else "id", "other" if failure == "changed" else "id"]
+    lookup = AsyncMock(side_effect=ids)
+    monkeypatch.setattr(module, "snapshot_id", lookup)
+    check = AsyncMock()
+    monkeypatch.setattr(module, "qualify_snapshot", check)
+    if failure:
+        with pytest.raises(ValueError):
+            asyncio.run(module.qualify())
+    else:
+        asyncio.run(module.qualify())
+    if failure in ("missing", "tag"):
+        check.assert_not_awaited()
+    else:
+        check.assert_awaited_once()
+        assert check.await_args and check.await_args.args[-2:] == (image, "id")
+    if failure == "tag":
+        lookup.assert_not_awaited()

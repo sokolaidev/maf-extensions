@@ -116,6 +116,7 @@ Set the first table under *Environment secrets* and the second under *Environmen
    |---|---|
    | `ACAS_SANDBOX_ENDPOINT` | the ACAS control plane. Microsoft-owned and the same for every tenant, so it names nothing of yours |
    | `AZURE_OPENAI_CHAT_MODEL` | the deployment name (Azure 5). A public model name — as a secret it would redact itself out of every sample's own output |
+   | `MAF_ACAS_DIAGRAM_IMAGE` | Full GHCR digest of the imported [Azure Diagrams image](../images/azure-diagrams-sandbox/Dockerfile) for direct PNG rendering. |
    | `DRAWIO_SANDBOX_IMAGE` | Full GHCR digest of the imported [editable draw.io image](../images/drawio-sandbox/Dockerfile) for sample 18. |
    | `BICEP_SANDBOX_IMAGE` | Full GHCR digest of the imported Bicep image for sample 01 and ACAS end-to-end checks. |
    | `MAF_SHELL_ACAS_IMAGE` | Full GHCR digest of the imported Shell image for the [Shell ACAS job](#shell-acas-qualification). |
@@ -144,17 +145,19 @@ After delivery of a supported container release, [Publish ACAS image](../.github
 
 | Profile | Variable in `live-verify` | Probe |
 | --- | --- | --- |
+| `azure-diagrams` | `MAF_ACAS_DIAGRAM_IMAGE` | Render `web`, `nested` and `fanout` as UID/GID 10001. Check the deny policy and an explicit HTTPS denial in each sandbox, confirm deletion and decode each bounded, nonblank PNG. |
 | `bicep` | `BICEP_SANDBOX_IMAGE` | Compile and lint sample 01. Require the missing SKU diagnostic and the configured unused-parameter error. |
 | `drawio` | `DRAWIO_SANDBOX_IMAGE` | Lay out an editable diagram and check its graph, labels and geometry. |
 | `shell` | `MAF_SHELL_ACAS_IMAGE` | Run all five Bash and PowerShell cases, including device checks and unchanged inputs. |
 | `terraform-random` | `TERRAFORM_SANDBOX_IMAGE` | Check sample 20 against the [pinned Terraform version](../images/terraform-sandbox/image.json), the missing `length` diagnostic and formatting. |
 | `opentofu-random` | `OPENTOFU_SANDBOX_IMAGE` | Run the same sample 20 check with the pinned OpenTofu version. |
 
-Configure a GitHub App installed on this repository with **Environments** write permission. Store both `ACAS_PUBLISH_APP_CLIENT_ID` and `ACAS_PUBLISH_APP_PRIVATE_KEY` as environment secrets in `live-verify`. The Azure OIDC identity needs permission to import images and run sandboxes. The selected image variable must already exist. For initial setup, create it with a placeholder such as `unconfigured` and run the workflow for that profile before enabling its live checks.
+Configure a GitHub App installed on this repository with **Environments** write permission. Store both `ACAS_PUBLISH_APP_CLIENT_ID` and `ACAS_PUBLISH_APP_PRIVATE_KEY` as environment secrets in `live-verify`. The Azure OIDC identity needs permission to import images and run sandboxes. The first successful Azure Diagrams qualification creates `MAF_ACAS_DIAGRAM_IMAGE`. If another writer creates it during the check, retry after reviewing the new value. The other profiles require an existing variable. For initial setup, create it with a placeholder such as `unconfigured` and run the workflow for that profile before enabling its live checks.
 
-Only after qualification does a separate job mint a repository-scoped App token, check the previous setting, update the corresponding image variable and read it back. The job summary records the previous reference. Older snapshots remain available. A failed ACAS job leaves the delivered container release intact. Check the current setting after a write or readback failure. To retry without republishing, dispatch the affected profile on `main`.
+Only after qualification does a separate job mint a repository-scoped App token, check the previous setting, update the corresponding image variable and read it back. The job summary records the previous reference. Older snapshots remain available. A failed ACAS job leaves the delivered container release intact. Check the current setting after a write or readback failure. To retry or qualify a previously delivered image without republishing, dispatch the affected profile on `main` after [Kind consumer qualification](../.github/workflows/kind-consumer-qualification.yml) has passed for that revision.
 
 ```bash
+gh workflow run publish-acas-image.yml --ref main -f profile=azure-diagrams
 gh workflow run publish-acas-image.yml --ref main -f profile=bicep
 gh workflow run publish-acas-image.yml --ref main -f profile=drawio
 gh workflow run publish-acas-image.yml --ref main -f profile=shell
@@ -162,7 +165,7 @@ gh workflow run publish-acas-image.yml --ref main -f profile=opentofu-random
 gh workflow run publish-acas-image.yml --ref main -f profile=terraform-random
 ```
 
-The shared ACAS preflight checks presence. In published mode, samples 01, 18 and 20 and the Shell ACAS job also authenticate the current release for the source commit and require the configured digest to match before their Azure sign-in. Branch mode keeps its configured snapshot for diagnosis. The optional non-root fixture remains independent of publication.
+The shared ACAS preflight checks presence. In published mode, samples 01, 18 and 20 and the Azure Diagrams and Shell ACAS jobs also authenticate the current release for the source commit and require the configured digest to match before their Azure sign-in. Branch mode keeps its configured snapshot for diagnosis. The optional non-root fixture remains independent of publication. To exercise the Azure Diagrams pin against published wheels, dispatch `verify-live.yml` with `package: maf-sandbox-diagram` and `source: published`. This check uses three billable sandboxes and never imports or promotes an image.
 
 Dispatch `verify-live.yml` with `package: maf-sandbox-terraform` and `source: published`, then dispatch with an empty package for all samples. Retain both run URLs when recording measurements in the [kind guide](sandbox/kinds/terraform.md). The publish workflow dispatches the four jobs after a Terraform-kind release.
 

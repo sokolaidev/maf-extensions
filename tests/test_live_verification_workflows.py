@@ -53,6 +53,7 @@ def test_release_filters_include_otel_shell_and_compaction_pair():
     assert filters[0] == filters[1] == filters[2]
     assert {
         "maf-sandbox-otel",
+        "maf-sandbox-diagram",
         "maf-sandbox-shell",
         "maf-sandbox-antivirus",
         "maf-sandbox-document",
@@ -201,3 +202,19 @@ def test_shell_setup_is_isolated_from_shared_and_daily_prerequisites():
     daily = yaml.safe_load((ROOT / ".github/workflows/conformance-live.yml").read_text("utf-8"))
     for step in daily["jobs"]["acas-conformance"]["steps"]:
         assert "MAF_SHELL_ACAS_IMAGE" not in step.get("env", {})
+
+
+def test_diagram_acas_probes_the_selected_packages_without_importing():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/verify-live.yml").read_text("utf-8"))
+    job = workflow["jobs"]["diagram-acas"]
+    packages = {"maf-sandbox", "maf-sandbox-acas", "maf-sandbox-diagram"}
+    assert selected(job["if"]) == packages and "inputs.package == ''" in job["if"]
+    assert job["environment"] == "live-verify"
+    steps = job["steps"]
+    run = next(s["run"] for s in steps if "qualify_diagram_acas.py" in s.get("run", ""))
+    assert 'if [ "$SOURCE" = branch ]' in run
+    assert all(f"--with ./packages/{name}" in run for name in packages)
+    assert 'uv run --no-project "${source_args[@]}"' in run
+    assert "import_disk_image" not in str(job)
+    assert any("check_live_versions.py" in step.get("run", "") for step in steps)
+    assert steps[-1]["if"] == "always()" and "diagram-acas.log" in steps[-1]["with"]["path"]

@@ -8,7 +8,7 @@ on:
         description: Current qualified image to import and validate
         required: true
         type: choice
-        options: [bicep, drawio, shell, opentofu-random, terraform-random]
+        options: [azure-diagrams, bicep, drawio, shell, opentofu-random, terraform-random]
   workflow_call:
     inputs:
       profile:
@@ -59,6 +59,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PROFILE: ${{ inputs.profile }}
           VERSION: ${{ inputs.version }}
+          MAF_ACAS_DIAGRAM_IMAGE: ${{ vars.MAF_ACAS_DIAGRAM_IMAGE }}
           BICEP_SANDBOX_IMAGE: ${{ vars.BICEP_SANDBOX_IMAGE }}
           DRAWIO_SANDBOX_IMAGE: ${{ vars.DRAWIO_SANDBOX_IMAGE }}
           MAF_SHELL_ACAS_IMAGE: ${{ vars.MAF_SHELL_ACAS_IMAGE }}
@@ -96,16 +97,23 @@ jobs:
         run: |
           set -euo pipefail
           case "$PROFILE:$VARIABLE" in
+            azure-diagrams:MAF_ACAS_DIAGRAM_IMAGE) ;;
             bicep:BICEP_SANDBOX_IMAGE|drawio:DRAWIO_SANDBOX_IMAGE|shell:MAF_SHELL_ACAS_IMAGE) ;;
             terraform-random:TERRAFORM_SANDBOX_IMAGE|opentofu-random:OPENTOFU_SANDBOX_IMAGE) ;;
             *) exit 1 ;;
           esac
           [[ "$IMAGE" =~ ^ghcr\.io/sokolaidev/maf-extensions/${PROFILE}@sha256:[0-9a-f]{64}$ ]]
           endpoint="repos/$GITHUB_REPOSITORY/environments/live-verify/variables/$VARIABLE"
-          current="$(gh api "$endpoint" --jq .value)"
-          if [[ "$current" != "$IMAGE" ]]; then
-            [[ -n "$PREVIOUS" && "$current" == "$PREVIOUS" ]] || { echo "::error::Image changed during validation"; exit 1; }
-            gh api "$endpoint" --method PATCH -f "name=$VARIABLE" -f "value=$IMAGE"
+          if [[ "$PROFILE" == azure-diagrams && -z "$PREVIOUS" ]]; then
+            # A concurrent creation must fail instead of overwriting the first pin.
+            gh api "${endpoint%/*}" --method POST -f "name=$VARIABLE" -f "value=$IMAGE"
+            current=unconfigured
+          else
+            current="$(gh api "$endpoint" --jq .value)"
+            if [[ "$current" != "$IMAGE" ]]; then
+              [[ -n "$PREVIOUS" && "$current" == "$PREVIOUS" ]] || { echo "::error::Image changed during validation"; exit 1; }
+              gh api "$endpoint" --method PATCH -f "name=$VARIABLE" -f "value=$IMAGE"
+            fi
           fi
           [[ "$(gh api "$endpoint" --jq .value)" == "$IMAGE" ]]
           printf 'Verified %s on ACAS. Previous reference: %s\n' "$IMAGE" "$current" >> "$GITHUB_STEP_SUMMARY"

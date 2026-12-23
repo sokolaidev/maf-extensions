@@ -23,6 +23,7 @@ PROFILE_ENV = {
     "opentofu-random": "OPENTOFU_SANDBOX_IMAGE",
 }
 ACAS_PROFILE_ENV = {
+    "azure-diagrams": "MAF_ACAS_DIAGRAM_IMAGE",
     "bicep": "BICEP_SANDBOX_IMAGE",
     "drawio": "DRAWIO_SANDBOX_IMAGE",
     "shell": "MAF_SHELL_ACAS_IMAGE",
