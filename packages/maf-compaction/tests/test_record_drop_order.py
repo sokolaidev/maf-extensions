@@ -126,9 +126,10 @@ async def test_a_drop_keeps_the_quoted_record_and_says_how_many_it_took_ahead(
         if r.getMessage().startswith("Compaction pass") and RECORDS_DROPPED_EVENT in r.getMessage()
     ]
     assert f"{RECORDS_DROPPED_EVENT}={dropped}" in line
-    assert f"{RECORDS_DROPPED_AHEAD_EVENT}=1" in line
+    # Every one of them went while record 0, older than all of them, was kept.
+    assert f"{RECORDS_DROPPED_AHEAD_EVENT}={dropped}" in line
     (warning,) = [r for r in caplog.records if "dropped its oldest records" in r.getMessage()]
-    assert "1 taken ahead of an older record" in warning.getMessage()
+    assert f"{dropped} taken ahead of an older record" in warning.getMessage()
 
     # The drop is kept by name, so stored originals lose the same records after a restore.
     restored = _strategy(budget, policy, drop_records_over_budget=True)

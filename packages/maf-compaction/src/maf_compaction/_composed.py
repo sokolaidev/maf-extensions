@@ -5971,9 +5971,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if not chosen:
             return False
         chosen.sort(key=lambda item: int(item[1]["start_index"]))
-        # Oldest first would have taken this many from the front and no other.
-        oldest = {id(group) for _, group in candidates[: len(chosen)]}
-        ahead = [group for _, group in chosen if id(group) not in oldest]
+        # Taken ahead: every dropped record behind the oldest candidate that was kept.
+        taken = {id(group) for _, group in chosen}
+        kept = next(
+            (at for at, (_, group) in enumerate(candidates) if id(group) not in taken),
+            len(candidates),
+        )
+        ahead = [group for _, group in candidates[kept:] if id(group) in taken]
         # Counted before the drop excludes them: a round of parallel recalls loses each record.
         groups = [group for _, group in chosen]
         taken_ahead = records_in(messages, ahead)
