@@ -306,6 +306,7 @@ __all__ = [
     "DEFAULT_RECORD_MERGE_PROMPT",
     "DEFAULT_REWRITE_GAIN_FRACTION",
     "RECORD_ANSWER_BUDGET_SHARE",
+    "SameAs",
     "ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy",
     "harder_record_prompt",
     "record_answer_budget",
@@ -721,6 +722,10 @@ class _BackgroundRequests:
         self._finished = False
         self._seconds = timeout_seconds
         self._deadlines: dict[asyncio.Timeout, float] = {}
+
+    def stop_admitting(self) -> None:
+        """Start no further request: someone now waits for the worker."""
+        self.closed = True
 
     def finish_run(self) -> None:
         if not self._finished:
@@ -1739,7 +1744,10 @@ class _RecordMergeWork:
             return False
         if self._stored and self._task is not None and not self._task.done():
             # The stored pass left its list over the budget for these answers, so a pass that
-            # sends waits for them as that pass would have. The worker's own deadlines bound it.
+            # sends waits for those in flight. What is left is its own chain's, under
+            # chain_seconds rather than the worker's longer deadline.
+            if self._worker is not None and self._worker._background_requests is not None:  # pyright: ignore[reportPrivateUsage]
+                self._worker._background_requests.stop_admitting()  # pyright: ignore[reportPrivateUsage]
             waited = monotonic()
             await asyncio.wait({self._task})
             logger.info(
@@ -1890,6 +1898,13 @@ _MergeStop = Literal["failed", "rate_limited"]
 
 #: Shared time allowance for the chain's merges, user fold and record rewrites.
 DEFAULT_CHAIN_SECONDS: Final[float] = 30.0
+
+
+class SameAs(StrEnum):
+    """A setting that takes the value of another setting of the same strategy."""
+
+    CHAIN_SECONDS = "chain_seconds"
+
 
 _DEFAULT_RECORD_WRITE_SECONDS: Final[float] = 5.0
 _DEFAULT_WORKER_RECORD_WRITE_SECONDS: Final[float] = 120.0
@@ -2633,6 +2648,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             fold and rewrite requests, including retries. Defaults to 30; ``None`` disables
             the admission deadline. In-flight requests may finish after it. Earlier user-turn
             summaries and local fallback work are outside it.
+        background_chain_seconds: The same admission deadline for a background worker: the
+            one a tool round starts and the one a stored pass hands its chain to. Positive
+            finite seconds, ``None`` for none, or :attr:`SameAs.CHAIN_SECONDS`, the default,
+            for ``chain_seconds``. A background worker blocks no call, so it can be given
+            longer than the foreground chain. A pass that sends while the stored pass's worker
+            is still running stops that worker starting requests, waits for those in flight,
+            and runs its own chain under ``chain_seconds``.
         record_merge_split_depth: Maximum recursive halvings of a lossy or truncated merge
             batch, or of one not asked because its required values cannot fit the answer
             budget, default two. Zero disables smaller retries. Every child holds at least
@@ -2791,6 +2813,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         estimate_margin: float = 0.0,
         record_budget_share: float | None = DEFAULT_RECORD_BUDGET_SHARE,
         chain_seconds: float | None = DEFAULT_CHAIN_SECONDS,
+        background_chain_seconds: float | SameAs | None = SameAs.CHAIN_SECONDS,
         record_merge_split_depth: int = 2,
         run_past_limit_factor: float | None = DEFAULT_RUN_PAST_LIMIT_FACTOR,
         record_request_input_tokens: int | None = None,
@@ -2873,6 +2896,18 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         ):
             raise ValueError("chain_seconds must be positive and finite or None.")
         if (
+            background_chain_seconds is not None
+            and background_chain_seconds is not SameAs.CHAIN_SECONDS
+        ) and (
+            isinstance(background_chain_seconds, (bool, str))
+            or not isfinite(background_chain_seconds)
+            or background_chain_seconds <= 0
+        ):
+            raise ValueError(
+                "background_chain_seconds must be positive and finite, None or "
+                "SameAs.CHAIN_SECONDS."
+            )
+        if (
             isinstance(record_write_seconds, bool)
             or not isfinite(record_write_seconds)
             or record_write_seconds <= 0
@@ -2908,6 +2943,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             raise ValueError("record_merge_max_records must be an integer of at least 2, or None.")
         self.record_merge_max_records = record_merge_max_records
         self.chain_seconds = chain_seconds
+        self.background_chain_seconds = background_chain_seconds
         self.record_write_seconds = record_write_seconds
         self.worker_record_write_seconds = worker_record_write_seconds
         self.merge_cache_seconds = merge_cache_seconds
@@ -3357,8 +3393,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         requests = self._background_requests
         outlives_run = requests is not None and requests.admits_after_run
         try:
-            if outlives_run and self.chain_seconds is not None:
-                self._chain_deadline.set(monotonic() + self.chain_seconds)
+            if outlives_run and (seconds := self._background_seconds()) is not None:
+                self._chain_deadline.set(monotonic() + seconds)
             if write_history is not None:
                 with _yielding_when(
                     over_budget=await off_loop(included_token_count, write_history) > self._budget,
@@ -3379,8 +3415,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         messages = self._background_records.messages
             if not search:
                 return
-            if not outlives_run and self.chain_seconds is not None:
-                self._chain_deadline.set(monotonic() + self.chain_seconds)
+            if not outlives_run and (seconds := self._background_seconds()) is not None:
+                self._chain_deadline.set(monotonic() + seconds)
             await off_loop(self._annotate_messages, messages)
             start = _ChainStart.take(messages) if await off_loop(self._over, messages) else None
             if start is None and self.record_budget_share is None:
@@ -3409,13 +3445,18 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             logger.info(
                 "Background record merge stopped at its %.3f-second deadline; ready answers "
                 "stay for the next pass and the search resumes on the next tool round.",
-                self.chain_seconds,
+                self._background_seconds(),
             )
         except Exception as error:
             self._merge_event("worker_failed")
             logger.warning("Background record merge stopped (%s).", type(error).__name__)
         finally:
             self._chain_deadline.reset(token)
+
+    def _background_seconds(self) -> float | None:
+        if self.background_chain_seconds is SameAs.CHAIN_SECONDS:
+            return self.chain_seconds
+        return self.background_chain_seconds
 
     def _discard_ready_answer(self, item: _PreparedMerge, reason: str, detail: str = "") -> None:
         """Drop a ready background answer the pass cannot apply, and say so in the log.

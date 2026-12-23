@@ -68,6 +68,7 @@ from ._composed import (
     ChainDecisions,
     CompactionBudgetExceeded,
     CompactionPendingResultBudgetExceeded,
+    SameAs,
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
 )
 from ._decision_roles import make_decision_role_judge
@@ -297,6 +298,7 @@ __all__ = [
     "ResourceTool",
     "ResultTextRewriter",
     "ResultTokenStore",
+    "SameAs",
     "SessionCompactionProvider",
     "SessionCompactionRegistry",
     "SessionPersistence",
