@@ -109,6 +109,7 @@ SCRIPT_INPUTS = {
     "scripts/antivirus_cdiff_check.py": ("antivirus",),
     "tests/test_antivirus_qualification.py": ("antivirus",),
     "scripts/check_azure_diagrams.py": ("azure-diagrams",),
+    "scripts/check_azure_diagrams_native.py": ("azure-diagrams",),
     "scripts/check_live_azure_pricing.py": ("azure-pricing",),
     ".github/actions/prepare-provider-cache/action.yml": (
         "terraform-random",

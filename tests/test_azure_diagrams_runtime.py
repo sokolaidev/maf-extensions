@@ -1,5 +1,6 @@
 """Portable runner and cross-kind contracts; native qualification is opt-in and separate."""
 
+import asyncio
 import dataclasses
 import importlib.metadata
 import json
@@ -13,14 +14,15 @@ from types import SimpleNamespace
 import pytest
 from maf_sandbox import (
     Capability,
+    ExecResult,
     Isolation,
     IsolationScope,
     OsFamily,
     SandboxRouter,
     make_file_system_sink,
 )
-from maf_sandbox.maf import list_no_files, make_caller_context
-from maf_sandbox.testing import FAKE_BACKEND_DECLARATIONS, InProcessSandboxBackend
+from maf_sandbox.maf import COMPLETED_TEXT, list_no_files, make_caller_context
+from maf_sandbox.testing import FAKE_BACKEND_DECLARATIONS, InProcessSandbox, InProcessSandboxBackend
 from maf_sandbox_diagram import _runner as runner
 from maf_sandbox_diagram import azure_diagram_sandbox_spec, make_azure_diagram_tools
 from maf_sandbox_drawio import drawio_sandbox_spec, make_drawio_tools
@@ -76,20 +78,40 @@ def test_release_probe_binds_nonroot_artifacts_and_cleanup_to_the_candidate(tmp_
                 check_container_release_image.check(profile, image, tmp_path)
 
 
-def test_both_kinds_expose_distinct_model_interfaces(tmp_path):
+def test_both_kinds_deliver_distinct_artifacts_to_one_destination(tmp_path):
+    class Guest(InProcessSandbox):
+        async def exec(self, command, *, working_directory, timeout):
+            directory = self._working_directory(working_directory)
+            if command[2] == "renderer.py":
+                self.contents[f"{directory}/diagram.drawio"] = self.contents[
+                    f"{directory}/input.xml"
+                ]
+            elif command[3] == "render":
+                self.contents[f"{directory}/azure-diagram.png"] = png_bytes
+            return ExecResult(exit_code=0)
+
+    png_bytes = (
+        Path(__file__).resolve().parents[1] / "docs/sandbox/assets/azure-diagrams/web.png"
+    ).read_bytes()
+    xml = '<mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/></root></mxGraphModel>'
+    graph = json.loads(
+        files("maf_sandbox_diagram").joinpath("examples", "web.json").read_text("utf-8")
+    )
     backend = InProcessSandboxBackend(
+        Guest(),
         declarations=dataclasses.replace(
             FAKE_BACKEND_DECLARATIONS,
             capabilities=FAKE_BACKEND_DECLARATIONS.capabilities | {Capability.FILES_OUT},
             isolation_scopes=frozenset(IsolationScope),
             os_families=frozenset({OsFamily.POSIX}),
-        )
+        ),
     )
     router = SandboxRouter([backend], min_isolation=Isolation.NONE)
     context = make_caller_context(list_no_files, lambda: "scope", lambda: "thread")
-    sink = make_file_system_sink(tmp_path)
+    sink = make_file_system_sink(tmp_path, existing="refuse")
     [png] = make_azure_diagram_tools(router, "designer", context, sink)
     [editable] = make_drawio_tools(router, "designer", context, sink)
+
     assert png.name == "create_azure_diagram" and editable.name == "create_drawio"
     assert azure_diagram_sandbox_spec().kind != drawio_sandbox_spec().kind
     assert "graph" in png.parameters()["properties"]
@@ -97,6 +119,22 @@ def test_both_kinds_expose_distinct_model_interfaces(tmp_path):
     assert not {"image", "direction", "timeout", "sink"} & png.parameters()["properties"].keys()
     assert "one call" in png.description and "Draw.io also has Azure icons" in png.description
     assert "export_drawio" in png.description and "editable" in png.description
+
+    async def create():
+        try:
+            for tool, arguments, name in (
+                (png, {"graph": graph}, "azure-diagram.png"),
+                (editable, {"xml": xml}, "diagram.drawio"),
+            ):
+                result = await tool.invoke(arguments=arguments)
+                assert [item.text for item in result[:2]] == [COMPLETED_TEXT, "Result: created"]
+                assert any(name in (item.text or "") for item in result[2:])
+        finally:
+            await router.dispose_scope("scope", "thread")
+
+    asyncio.run(create())
+    assert (tmp_path / "azure-diagram.png").read_bytes() == png_bytes
+    assert (tmp_path / "diagram.drawio").read_text("utf-8") == xml
 
 
 def test_internal_html_is_escaped_and_icon_source_is_host_owned():

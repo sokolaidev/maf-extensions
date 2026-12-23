@@ -113,6 +113,22 @@ def test_missing_fix_is_not_reported_as_proof_no_upstream_fix_exists():
     assert "does not prove no upstream fix exists" in row["reason"]
 
 
+def test_azure_pricing_reports_the_checked_executable_and_bundled_version():
+    row = finding(
+        "no-compatible-owner-fix",
+        "YamlDotNet",
+        profile="azure-pricing",
+        owner="azmcp",
+        installed="18.1.0",
+        fix={"versions": ["18.1.2"]},
+        checkedOwner="4.0.0-beta.14",
+        checkedDependency="18.1.0",
+    )
+    pending = report.pending({"plan.json": {"findings": [row]}}, "platform")
+    assert "Azure MCP 4.0.0-beta.14 (bundled version 18.1.0)" in pending[0]["reason"]
+    assert pending[0]["fix"]["versions"] == ["18.1.2"]
+
+
 def test_vendor_fixed_version_is_visible_when_scanner_has_none():
     row = finding("rebuild-required", fix={"versions": []}, vendorFix={"fixedVersion": "2.13.9-r3"})
     pending = report.pending({"plan.json": {"findings": [row]}}, "platform")

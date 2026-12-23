@@ -1,5 +1,17 @@
 """Render a packaged Azure graph through Docker, ACAS or Bubblewrap without a model."""
 
+# /// script
+# requires-python = ">=3.13,<3.15"
+# dependencies = [
+#   "maf-sandbox>=0.57",
+#   "maf-sandbox-acas>=0.35",
+#   "maf-sandbox-bubblewrap>=0.8; sys_platform == 'linux'",
+#   "maf-sandbox-diagram>=0.2",
+#   "maf-sandbox-docker>=0.33",
+#   "pillow>=13,<14",
+# ]
+# ///
+
 from __future__ import annotations
 
 import argparse
@@ -8,6 +20,7 @@ import hashlib
 import json
 import os
 from contextlib import AsyncExitStack
+from importlib.metadata import version
 from importlib.resources import files
 from io import BytesIO
 from pathlib import Path
@@ -145,6 +158,14 @@ async def run(args: argparse.Namespace) -> None:
         json.dumps(
             {
                 "backend": args.backend,
+                "packages": {
+                    name: version(name)
+                    for name in (
+                        "maf-sandbox",
+                        "maf-sandbox-diagram",
+                        f"maf-sandbox-{args.backend}",
+                    )
+                },
                 "fixture": args.fixture,
                 "call": call,
                 "disposal": "gone",

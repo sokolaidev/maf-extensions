@@ -14,6 +14,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import azmcp_remediation as azmcp
 import chrome_repository as chrome
 import replacement_image_request as replacement
 from container_release import REPOSITORY, ROOT, read, write
@@ -389,7 +390,14 @@ def owned(
         path = item["filename"]
         if branch == "bot/platform-image-remediation":
             previous = package_pins(path, raw)
-            following = package_pins(path, proposed(path))
+            candidate = proposed(path)
+            following = package_pins(path, candidate)
+            if (
+                path == azmcp.MANIFEST
+                and following == previous
+                and azmcp.pin(raw) != azmcp.pin(candidate)
+            ):
+                raise EvidenceChanging("The Azure MCP archive changed at the same version")
             if any(
                 name not in following or following[name] < pin for name, pin in previous.items()
             ):
@@ -503,7 +511,7 @@ def orphan(
 def valid_update_rehearsal(report: dict[str, Any], files: dict[str, bytes]) -> bool:
     """Historical update bytes can reach only the reviewed test fixture destinations."""
     if report.get("evidenceMode") == "current":
-        return set(files) <= {NUGET, *RUNTIME_RECIPES.values()}
+        return set(files) <= {NUGET, azmcp.MANIFEST, *RUNTIME_RECIPES.values()}
     if report.get("evidenceMode") != "controlled-positive-replay":
         return False
     case = report.get("fixtureCase")

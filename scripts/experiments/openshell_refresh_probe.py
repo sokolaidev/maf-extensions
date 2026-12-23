@@ -47,7 +47,7 @@ class TokenIssuer:
     def __init__(self, *, refresh_token=False):
         self.client_secret = secrets.token_hex(24)
         self.refresh_token = secrets.token_hex(24) if refresh_token else None
-        self.grant_number = 1 if refresh_token else 0
+        self.grant_number = 1
         self.lock = threading.Lock()
         self.mode = "ok"
         self.ttl = 90
@@ -75,8 +75,7 @@ class TokenIssuer:
                     valid = fields == {key: [value] for key, value in expected.items()}
                     mode = issuer.mode if valid else "invalid_client"
                     event = {"mode": mode, "valid_material": valid, "at": time.time()}
-                    if issuer.refresh_token:
-                        event["grant_number"] = issuer.grant_number if valid else None
+                    event["grant_number"] = issuer.grant_number if valid else None
                     if mode == "ok":
                         issuer.generation += 1
                         token = "spike-only-" + secrets.token_hex(24)
@@ -130,6 +129,14 @@ class TokenIssuer:
         if self.refresh_token:
             return {"client_id": "spike1797", "refresh_token": self.refresh_token}
         return {"client_id": "spike1797", "client_secret": self.client_secret}
+
+    def replace_client_secret(self):
+        """Only the replacement client secret may authorize the next mint."""
+        with self.lock:
+            if self.refresh_token:
+                raise RuntimeError("expected a client credentials grant")
+            self.client_secret = secrets.token_hex(24)
+            self.grant_number += 1
 
     def replace_grant(self):
         """Accept only a new synthetic grant after the previous one was rejected."""

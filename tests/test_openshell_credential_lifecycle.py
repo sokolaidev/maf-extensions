@@ -700,6 +700,7 @@ def test_grant_profiles_require_continuous_origin_history(probe, monkeypatch):
         "reauthorization",
         "reauthorization_after_expiry",
         "detached_rotation",
+        "detached_reconfiguration",
         "credentials",
     ]
 
@@ -1385,6 +1386,18 @@ def test_persistent_control_session_requires_finite_budget(probe, seconds):
         "detached_rotate_fresh_stale",
         "detached_rotate_late_revision",
         "detached_rotate_late_mint",
+        "detached_configure_refused",
+        "detached_configure_rebound",
+        "detached_configure_delayed",
+        "detached_configure_status",
+        "detached_configure_failure",
+        "detached_configure_early_mint",
+        "detached_configure_old_grant",
+        "detached_configure_stale",
+        "detached_configure_disconnect",
+        "detached_configure_origin",
+        "detached_configure_late_expiry",
+        "detached_configure_final_retry",
         "profile_no_revocation",
         "profile_transport",
         "profile_expiry_before",
@@ -1431,7 +1444,9 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
 
     reauthorize = str(fault).startswith("grant_")
     after_expiry = str(fault).startswith("grant_wait")
-    detached_rotation = str(fault).startswith("detached_rotate_")
+    reconfigure = str(fault).startswith("detached_configure_")
+    detached_refresh = reconfigure or str(fault).startswith("detached_rotate_")
+    section = "detached_reconfiguration" if reconfigure else "detached_rotation"
 
     async def transport(guest, profile, client, mint, ip, host, reconcile, record, *, detach=None):
         assert mint == state.issuer.latest
@@ -1534,6 +1549,12 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
             self.grant = 1
             self.events, self.latest, self.mode = [], {}, "ok"
 
+        def replace_client_secret(self):
+            assert reconfigure and not state.attached and state.attaches == 1
+            assert fixture.report[section]["barriers"][-1]["credential_cutover"]
+            assert self.grant == 1
+            self.grant = 2
+
         def replace_grant(self):
             assert self.mode == "invalid_grant"
             if after_expiry:
@@ -1562,6 +1583,8 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
                 expires_at=state.now + (120 if after_expiry and generation == 1 else 300),
                 authorization_sha256=str(generation),
             )
+            if fault == "detached_configure_old_grant" and generation == 2:
+                self.latest["grant_number"] = 1
             if fault == "detached_rotate_reused" and generation == 2:
                 self.latest["authorization_sha256"] = "1"
             self.events.append(self.latest)
@@ -1593,12 +1616,20 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
             pass
 
         def configure_refresh(self, client):
+            if reconfigure:
+                assert not state.attached and self.token_issuer.grant == 2
+                if fault == "detached_configure_early_mint":
+                    self.token_issuer.snapshot()
             state.epoch += 1
 
         def rotate(self, client):
-            if detached_rotation:
+            if detached_refresh:
                 assert not state.attached and state.attaches == 1
-                assert fixture.report["detached_rotation"]["barriers"][-1]["credential_cutover"]
+                barrier = fixture.report[section]["barriers"][-1]
+                assert barrier["client_reconfigured" if reconfigure else "credential_cutover"]
+                assert state.epoch == (2 if reconfigure else 1)
+                if fault == "detached_configure_late_expiry":
+                    state.now += 10
                 if fault != "detached_rotate_stale_revision":
                     cutover.provider.metadata.resource_version += 1
                 if fault == "detached_rotate_extra":
@@ -1615,6 +1646,14 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
                 raise Retryable()
 
         def refresh_status(self, client):
+            if reconfigure and state.epoch > state.issuer.latest["generation"]:
+                return NS(
+                    status="refreshed" if fault == "detached_configure_status" else "configured",
+                    failure_code="error" if fault == "detached_configure_failure" else "",
+                    recovery_action=0,
+                    HasField=lambda name: False,
+                    SerializeToString=lambda: b"synthetic-client-secret",
+                )
             if reauthorize:
                 rejected = state.issuer.mode == "invalid_grant"
                 configured = state.epoch > state.issuer.latest["generation"]
@@ -1710,6 +1749,8 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
                 cleanup.append("detach")
                 if fault == "detach_expiry":
                     state.now = state.issuer.latest["expires_at"] - 34
+                if fault == "detached_configure_final_retry" and state.attaches == 2:
+                    state.issuer.events.append(dict(mode="invalid_client"))
                 return NS(receipt_id="detached")
 
     class Guest:
@@ -1808,7 +1849,14 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
                 )
             ):
                 state.clock += 31
-            if reattaching and source == "original" and fault == "detached_rotate_disconnect":
+            recheck = reattaching and source == "original" and "capture" in state.reattach_actions
+            if recheck and fault == "detached_configure_late_expiry":
+                state.now = state.issuer.events[0]["expires_at"] - 34
+            if recheck and fault == "detached_configure_origin":
+                origin.append({"path": target.path})
+            if recheck and fault == "detached_configure_disconnect":
+                response = {"error": "RemoteDisconnected", "errno": None}
+            elif reattaching and source == "original" and fault == "detached_rotate_disconnect":
                 response = {"error": "RemoteDisconnected", "errno": None}
             elif reattaching and source == "original" and fault == "detached_rotate_refused":
                 response = dict(status=500, body='{"error":"credential_unavailable"}')
@@ -1833,6 +1881,10 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
                 or source == "original"
                 and state.epoch > 1
                 and fault not in ("grant_old_uses_new", "grant_wait_rebound")
+                and not (reattaching and fault == "detached_configure_rebound")
+                and not (
+                    recheck and fault in ("detached_configure_delayed", "detached_configure_stale")
+                )
             ):
                 if state.attaches == 2 and fault == "expiry_after":
                     state.now = state.recovered["expires_at"] - 34
@@ -1870,7 +1922,7 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
                     row["authorization_sha256"] = state.recovered["authorization_sha256"]
                 if reattaching and (
                     source == "original"
-                    and fault == "detached_rotate_stale_bearer"
+                    and fault in ("detached_rotate_stale_bearer", "detached_configure_stale")
                     or source == "current"
                     and fault == "detached_rotate_fresh_stale"
                 ):
@@ -1933,9 +1985,9 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
         acquire=acquire,
         dispose=dispose,
     )
-    if detached_rotation:
+    if detached_refresh:
         trial = probe.measure_credentials(
-            fixture, "10.23.45.67", tmp_path / "ca.pem", section="detached_rotation"
+            fixture, "10.23.45.67", tmp_path / "ca.pem", section=section
         )
         failures = {
             "detached_rotate_reused": "one distinct bearer",
@@ -1951,48 +2003,74 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
             "detached_rotate_fresh_stale": "unattributed credential propagation",
             "detached_rotate_late_revision": "provider changed during reattachment",
             "detached_rotate_late_mint": "unexpected issuer request",
+            "detached_configure_status": "configuration not confirmed",
+            "detached_configure_failure": "configuration not confirmed",
+            "detached_configure_early_mint": "configuration not confirmed",
+            "detached_configure_old_grant": "one distinct bearer",
+            "detached_configure_stale": "unattributed guest traffic",
+            "detached_configure_disconnect": "unattributed guest traffic",
+            "detached_configure_origin": "unattributed guest traffic",
+            "detached_configure_late_expiry": "expiry",
+            "detached_configure_final_retry": "unexpected issuer request during final detach",
         }
         if fault in failures:
             with pytest.raises(RuntimeError, match=failures[fault]):
                 asyncio.run(trial)
         else:
             asyncio.run(trial)
-            assert state.reattach_actions == ["original", "capture", "current"]
-            evidence = fixture.report["detached_rotation"]
+            actions = ["original", "capture", "current"]
+            if reconfigure:
+                actions.append("original")
+            assert state.reattach_actions == actions
+            evidence = fixture.report[section]
             cases = {row["case"]: row for row in evidence["cases"]}
-            assert len(cases) == 11 and all(row["passed"] for row in cases.values())
+            assert len(cases) == (12 if reconfigure else 11)
+            assert all(row["passed"] for row in cases.values())
             for name in (
                 "detach_refuses_launch_reference",
-                "detached_rotation_keeps_launch_reference_refused",
+                f"{section}_keeps_launch_reference_refused",
             ):
                 assert cases[name]["attempts"][0]["origin_events"] == []
             saved = cases["saved_reference_after_reattach"]
             assert saved["generation"] == 2
-            assert saved["outcome"] == (
-                "credential_unavailable"
-                if fault == "detached_rotate_refused"
-                else "bearer_delivered"
+            refused = fault in (
+                "detached_rotate_refused",
+                "detached_configure_refused",
+                "detached_configure_delayed",
             )
+            assert saved["outcome"] == ("credential_unavailable" if refused else "bearer_delivered")
             (attempt,) = saved["attempts"]
             assert attempt["observation"]["reference_sha256"] == "original"
             assert [e["authorization_sha256"] for e in attempt["origin_events"]] == (
-                [] if fault == "detached_rotate_refused" else ["2"]
+                [] if refused else ["2"]
             )
+            if reconfigure:
+                assert [e["grant_number"] for e in evidence["issuer_events"]] == [1, 2]
+                assert saved["fresh_reference_sha256"] == "current"
+                again = cases["saved_reference_after_fresh_delivery"]
+                (attempt,) = again["attempts"]
+                assert attempt["observation"]["reference_sha256"] == "original"
+                if fault == "detached_configure_refused":
+                    assert again["outcome"] == "credential_unavailable"
+                    assert not attempt["origin_events"]
+                else:
+                    assert again["outcome"] == "bearer_delivered"
+                    assert [e["authorization_sha256"] for e in attempt["origin_events"]] == ["2"]
+                assert "synthetic-client-secret" not in json.dumps(evidence)
             barriers = evidence["barriers"]
-            rotation = next(
-                row["detached_rotation"] for row in barriers if "detached_rotation" in row
-            )
+            rotation = next(row[section] for row in barriers if section in row)
             detaches = [
                 row["credential_cutover"] for row in barriers if "credential_cutover" in row
             ]
             assert [row["generation"] for row in detaches] == [1, 2]
             assert rotation["receipt_sha256"] == detaches[0]["receipt_sha256"]
-            assert rotation["before_rotation_sequence"] == detaches[0]["confirmed_sequence"] == 6
+            change = "reconfiguration" if reconfigure else "rotation"
+            assert rotation[f"before_{change}_sequence"] == detaches[0]["confirmed_sequence"] == 6
             assert rotation["after_controls_sequence"] == 7
             assert rotation["confirmed_sequence"] == 8
             assert rotation["previous_generation"] == 1 and rotation["generation"] == 2
             assert "synthetic-rotation-material" not in json.dumps(evidence)
-        evidence = fixture.report["detached_rotation"]
+        evidence = fixture.report[section]
         assert evidence["characterization_completed"] == (fault not in failures)
         assert not evidence["qualification_passed"]
         assert evidence["provider_and_profile_cleanup_verified"]
