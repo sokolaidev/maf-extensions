@@ -193,6 +193,7 @@ from ._summarizer_records import (
     WRITTEN_RECORDS_STATE,
     PreparedWrite,
     SummarizerRecord,
+    WriteSources,
     marked_occurrence_key,
     passed_over_key,
     pending_tool_group_keys,
@@ -3432,10 +3433,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self, messages: list[Message], prepared: Sequence[_PreparedMerge | PreparedWrite]
     ) -> bool:
         changed = False
-        for item in prepared:
+        writes: list[PreparedWrite] = []
+        for item in (*prepared, None):
             if isinstance(item, PreparedWrite):
-                changed = await off_loop(self._apply_prepared_write, messages, item) or changed
+                writes.append(item)
                 continue
+            if writes:
+                changed = await off_loop(self._apply_prepared_writes, messages, writes) or changed
+                writes = []
+            if item is None:
+                break
             if item.prompt != self.merge_prompt:
                 self._discard_ready_answer(item, "prompt_changed")
                 continue
@@ -6567,19 +6574,28 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if self.tool_results.recall_unanswered:
             self.tool_results.observe_model_record(messages)
 
-    def _apply_prepared_write(self, messages: list[Message], item: PreparedWrite) -> bool:
-        if not self._can_prepare_records():
-            self._discard_prepared_write(item, "writes_stopped", len(item.calls))
-            return False
-        eligible = self.tool_results.unrecorded_groups(messages)
-        batch = item.matching_batch(messages, eligible)
-        if not batch:
-            self._discard_prepared_write(item, *item.mismatch(messages, eligible))
-            return False
-        covered, _ = self._accept_written_record(
-            messages, batch, item.text, incomplete=item.incomplete, remember_refusal=False
-        )
-        return covered > 0
+    def _apply_prepared_writes(self, messages: list[Message], items: list[PreparedWrite]) -> bool:
+        """Apply a run of prepared writes in order, grouping the list once for all of them."""
+        changed = False
+        sources: WriteSources | None = None
+        for item in items:
+            if not self._can_prepare_records():
+                self._discard_prepared_write(item, "writes_stopped", len(item.calls))
+                continue
+            if sources is None:
+                sources = WriteSources.of(messages, self.tool_results.unrecorded_groups(messages))
+            batch = item.matching_batch(messages, sources.eligible, sources.unique)
+            if not batch:
+                reason, groups = item.mismatch(messages, sources.eligible, sources.unique)
+                self._discard_prepared_write(item, reason, groups)
+                continue
+            covered, _ = self._accept_written_record(
+                messages, batch, item.text, incomplete=item.incomplete, remember_refusal=False
+            )
+            if covered:
+                changed = True
+                sources = sources.moved(messages)
+        return changed
 
     async def _write_wave(
         self, messages: list[Message], pending: set[str], size: int
@@ -9762,25 +9778,47 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         prefix, incomplete = pending.pop(key, ((), False)) if key is not None else ((), False)
         parts = list(prefix)
         rows: list[PromptObservation] = []
-        try:
-            for part in transcripts[len(parts) :]:
-                answer = await self._ask(
-                    prompt=prompt, transcript=part, operation=operation, input_limit=input_limit
-                )
-                if answer is None:
-                    for row in rows:
-                        row.outcome = "not_applied"
-                    include_prompt_observations(tuple(rows))
-                    return None
-                usable = answer.usable_text()
-                assert isinstance(usable, str)
-                parts.append(usable)
-                rows.extend(answer.prompt_rows)
-                incomplete |= answer.incomplete
-        except (_ChainTimeSpent, SummaryRateLimited, PromptJudgmentRefused):
+
+        def discard() -> None:
             for row in rows:
                 row.outcome = "not_applied"
             include_prompt_observations(tuple(rows))
+
+        try:
+            while len(parts) < len(transcripts):
+                # Parts are independent requests, so one wave shares the limiter's capacity.
+                wave = transcripts[len(parts) :][: self._summary_parallelism()]
+                tasks = [
+                    asyncio.create_task(
+                        self._ask(
+                            prompt=prompt,
+                            transcript=part,
+                            operation=operation,
+                            input_limit=input_limit,
+                        )
+                    )
+                    for part in wave
+                ]
+                try:
+                    for task in tasks:
+                        # The first part to fail decides, and the parts before it stay resumable.
+                        answer = await task
+                        if answer is None:
+                            discard()
+                            return None
+                        usable = answer.usable_text()
+                        assert isinstance(usable, str)
+                        parts.append(usable)
+                        rows.extend(answer.prompt_rows)
+                        incomplete |= answer.incomplete
+                finally:
+                    # Nothing waits for a part whose answer the failure has already discarded.
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+        except (_ChainTimeSpent, SummaryRateLimited, PromptJudgmentRefused):
+            discard()
             if key is not None and parts:
                 # A pass may pause one batch per concurrent request.
                 pending[key] = (tuple(parts), incomplete)

@@ -3880,9 +3880,10 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             record: A written record, identified.
         """
         insertion = int(group["end_index"]) + 1
+        # Counted alone: the messages behind it keep their counts, so they are not retokenised.
+        annotate_token_counts([record], tokenizer=self.tokenizer, force_retokenize=True)
         messages.insert(insertion, record)
         annotate_message_groups(messages, from_index=insertion)
-        annotate_token_counts(messages, tokenizer=self.tokenizer, from_index=insertion)
         self._records = max(self._records, 1)
         records = _preserve_records(messages)
         self._records_in_conversation = max(self._records_in_conversation, records)
@@ -4319,6 +4320,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         uncovered: set[str] = set()
         unreachable: set[str] = set()
         trimmed: dict[int, str] = {}
+        rewritten = False
         keys = (
             self._coverage_keys(messages, group_messages(messages))
             if self._track_host_targets
@@ -4354,7 +4356,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                         }
                         quoted_rows = coverage.quoted_rows(group, own_rows)
                         if self._release_recorded_rows(members, quoted_rows):
-                            changed = True
+                            changed = rewritten = True
                             if self._track_host_targets:
                                 trimmed[id(members[0])] = group_id
                 # Held from the pass that finds it uncovered, not from the pass that gives up
@@ -4395,7 +4397,8 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             }
         self._uncovered = uncovered
         self._unreachable = unreachable
-        if changed:
+        # An exclusion leaves every count as it was; only released rows change a result's text.
+        if rewritten:
             annotate_token_counts(messages, tokenizer=self.tokenizer, force_retokenize=True)
         return changed
 
