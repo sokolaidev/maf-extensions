@@ -1201,9 +1201,10 @@ def make_session_record_merge_middleware(
         defer_stored_chain: Leave the summarizer work of an over-budget stored-history pass to
             a worker that outlives the run, so the run ends without waiting for it. That pass
             then asks nothing, sheds nothing and may leave the stored list over the budget; the
-            next pass that sends applies the worker's answers, waiting for it if it is still
-            running, and enforces the budget. The worker starts no request after
-            ``chain_seconds``, record writes included, and each request has its timeout.
+            next pass that sends applies the worker's answers and enforces the budget. The
+            worker starts no request after ``background_chain_seconds`` (``chain_seconds``
+            unless set), record writes included, and each request has its timeout. A pass that
+            sends while it runs stops it starting requests and waits for those in flight.
             On a registry with ``stored_view_covers_run=False`` and a view store it is given
             only what the host handed the turn: the finished run comes back in another form,
             which no answer about it would match (#3498).
