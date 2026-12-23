@@ -225,3 +225,22 @@ async def test_records_before_retained_reasoning_count_as_the_record_work_would_
 
     assert reachable is not None
     assert (reachable > 0) is (policy == "shed")
+
+
+async def test_a_best_case_that_fits_by_part_of_a_token_runs() -> None:
+    """The estimate is rounded up: it is the most the work could save, so a near tie runs."""
+    messages = _history(_RECORDS)
+    probe = _strategy(_Summarizer(), budget=1)
+    probe._best_record_shrink = 1.0  # pyright: ignore[reportPrivateUsage]
+    records = probe._estimate_reachable(messages, 1)  # pyright: ignore[reportPrivateUsage]
+    assert records is not None and records > 1
+    shrink = (records // 2 + 0.5) / records
+    strategy = _strategy(
+        _Summarizer(),
+        budget=_size(messages) - (records // 2 + 1),
+        harder_attempts=1,
+        skip_record_work_that_cannot_fit=True,
+    )
+    strategy._best_record_shrink = shrink  # pyright: ignore[reportPrivateUsage]
+
+    assert not strategy._records_cannot_fit(messages, 1)  # pyright: ignore[reportPrivateUsage]

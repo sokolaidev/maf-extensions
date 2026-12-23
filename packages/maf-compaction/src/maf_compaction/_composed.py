@@ -51,7 +51,7 @@ from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from functools import WRAPPER_ASSIGNMENTS, partial
 from itertools import accumulate
-from math import ceil, floor, isfinite
+from math import ceil, isfinite
 from time import monotonic, time
 from types import CodeType, ModuleType
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
@@ -9131,7 +9131,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             included_token_count(messages[int(group["start_index"]) : int(group["end_index"]) + 1])
             for group in groups
         )
-        self._reachable_savings = floor(records * (1 - (1 - self._best_record_shrink) ** shrinks))
+        # Rounded up: this is the most the work could save.
+        self._reachable_savings = ceil(records * (1 - (1 - self._best_record_shrink) ** shrinks))
         return self._reachable_savings
 
     def _records_cannot_fit(self, messages: list[Message], shrinks: int) -> bool:
