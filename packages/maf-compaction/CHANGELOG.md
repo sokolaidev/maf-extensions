@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.44.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.43.0...maf-compaction-v0.44.0) (2026-12-23)
+
+
+### Features
+
+* **maf-compaction:** count in the pass line what the walks of the record edits did ([#3636](https://github.com/sokolaidev/maf-extensions/issues/3636)) ([c970c7f](https://github.com/sokolaidev/maf-extensions/commit/c970c7fbf1ca2124407c4e2d4e03d5390117e87c))
+* **maf-compaction:** drop over-budget records the conversation quotes least, within the older half first ([#3657](https://github.com/sokolaidev/maf-extensions/issues/3657)) ([4964331](https://github.com/sokolaidev/maf-extensions/commit/4964331be77c4453bfecbb945c5dad989b7f4923))
+* **maf-compaction:** give background record workers their own admission deadline, background_chain_seconds ([#3664](https://github.com/sokolaidev/maf-extensions/issues/3664)) ([898275c](https://github.com/sokolaidev/maf-extensions/commit/898275c2c57a96f056a920dcfc5994643a1c93a9))
+* **maf-compaction:** have a worker ask for several summarizer-written records at once ([#3633](https://github.com/sokolaidev/maf-extensions/issues/3633)) ([29dee01](https://github.com/sokolaidev/maf-extensions/commit/29dee01a5b13e280d01e89a32690c96828778b06))
+* **maf-compaction:** let over-budget notices and record drops go on to a lower mark ([#3652](https://github.com/sokolaidev/maf-extensions/issues/3652)) ([0b7f3f1](https://github.com/sokolaidev/maf-extensions/commit/0b7f3f130800626db878fd89d811206473dbcba4))
+* **maf-compaction:** log how much of the standing records covers superseded reads ([#3626](https://github.com/sokolaidev/maf-extensions/issues/3626)) ([b6bb1ea](https://github.com/sokolaidev/maf-extensions/commit/b6bb1eab67c8046a0054c56f3e2b6008aea693a1))
+* **maf-compaction:** report what record work could still save, and optionally skip a chain that cannot fit ([#3654](https://github.com/sokolaidev/maf-extensions/issues/3654)) ([52fd3b9](https://github.com/sokolaidev/maf-extensions/commit/52fd3b97a3ef86135ef2460641e71338eee05265))
+* **maf-compaction:** send records dropped over budget again once the prompt has room ([#3627](https://github.com/sokolaidev/maf-extensions/issues/3627)) ([de80958](https://github.com/sokolaidev/maf-extensions/commit/de80958f92b6c7921e20d2048e86f35dcf0ff23d))
+
+
+### Fixes
+
+* **maf-compaction:** keep background merges across lossless reshapes and skip rewritten records ([#3643](https://github.com/sokolaidev/maf-extensions/issues/3643)) ([2a8bfb6](https://github.com/sokolaidev/maf-extensions/commit/2a8bfb6f2098658a435ec3a7576da1f91f603989))
+* **maf-compaction:** keep covered tool results out of rebuilt prompts below the trigger ([#3649](https://github.com/sokolaidev/maf-extensions/issues/3649)) ([199f1d5](https://github.com/sokolaidev/maf-extensions/commit/199f1d5dd9cf997ebac7877c940f98350b06d2d3))
+* **maf-compaction:** keep over-budget rewrites off records a background merge holds ([#3623](https://github.com/sokolaidev/maf-extensions/issues/3623)) ([728f8ba](https://github.com/sokolaidev/maf-extensions/commit/728f8bad03aafe8020c92d60f9e5d10a4c40cacf))
+
+
+### Performance
+
+* **compaction:** reuse settled rounds after an assistant reply and a user message ([#3641](https://github.com/sokolaidev/maf-extensions/issues/3641)) ([74e8a66](https://github.com/sokolaidev/maf-extensions/commit/74e8a661470aeed72eca860bb91c319473ef1784))
+* **maf-compaction:** apply a run of prepared record writes with one grouping of the list ([#3656](https://github.com/sokolaidev/maf-extensions/issues/3656)) ([5ec4ccf](https://github.com/sokolaidev/maf-extensions/commit/5ec4ccfbc63d058dcf46dd3f88876cf12863b326))
+* **maf-compaction:** do not walk the record edits again in the chain after an entry walk that changed nothing ([#3634](https://github.com/sokolaidev/maf-extensions/issues/3634)) ([218fd5c](https://github.com/sokolaidev/maf-extensions/commit/218fd5c60a6e873e3b043eecfae765bdc75aa9c1))
+* **maf-compaction:** reuse settled tool rounds after refetch notices bring a prompt under budget ([#3644](https://github.com/sokolaidev/maf-extensions/issues/3644)) ([f4a5447](https://github.com/sokolaidev/maf-extensions/commit/f4a544795d7489fe837b06a2a0141ba6d6ab3d95))
+* **maf-compaction:** send the parts of one merge or rewrite together ([#3653](https://github.com/sokolaidev/maf-extensions/issues/3653)) ([a9cb4a0](https://github.com/sokolaidev/maf-extensions/commit/a9cb4a007957b611af46a5fd89138f81c26eac0d))
+
 ## [0.43.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.42.1...maf-compaction-v0.43.0) (2026-12-21)
 
 
