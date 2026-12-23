@@ -843,6 +843,8 @@ def test_automatic_and_final_cleanup_share_one_detach_and_delete(probe, uncertai
     async def scenario():
         sandbox = NS(dispose=delete)
         cleanup = probe.ProviderCleanup(sandbox, NS(provider=detach))
+        with pytest.raises(RuntimeError, match="no measured detach"):
+            await cleanup.confirm_cutover()
         results = await asyncio.gather(sandbox.dispose(), cleanup.dispose(), return_exceptions=True)
         if uncertain:
             assert all(isinstance(result, RuntimeError) for result in results)

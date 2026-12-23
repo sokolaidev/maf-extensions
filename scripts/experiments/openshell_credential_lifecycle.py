@@ -292,23 +292,26 @@ class ProviderCleanup:
             raise RuntimeError("cleanup detach already started")
         transitions = self.transitions
 
-        self.cutover = CredentialCutover(transitions, mint)
+        cutover = CredentialCutover(transitions, mint)
+        self.cutover = cutover
 
         async def finish():
             response, acknowledged = await submission
             receipt = response.receipt
-            status, observed = await asyncio.to_thread(self.cutover.install)
+            status, observed = await asyncio.to_thread(cutover.install)
             window.update(revoked_observed_ns=observed, ack_to_revoked_ns=observed - acknowledged)
             transitions.record_provider(status, observed)
             return receipt
 
-        submission = asyncio.create_task(asyncio.to_thread(self.cutover.submit))
+        submission = asyncio.create_task(asyncio.to_thread(cutover.submit))
         self.detachment = asyncio.create_task(finish())
         response, acknowledged = await asyncio.shield(submission)
         window.update(receipt_id=response.receipt.receipt_id, acknowledged_ns=acknowledged)
         return self.detachment
 
     async def confirm_cutover(self):
+        if self.cutover is None:
+            raise RuntimeError("no measured detach to confirm")
         await asyncio.to_thread(self.cutover.confirm)
 
     async def reattach(self):
