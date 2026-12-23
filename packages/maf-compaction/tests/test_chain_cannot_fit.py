@@ -7,7 +7,7 @@ import logging
 from typing import Any
 
 import pytest
-from agent_framework import Message
+from agent_framework import Content, Message
 from agent_framework._compaction import set_excluded
 from test_background_record_merges import _base_prompt, merging_two
 from test_record_budget import (
@@ -123,20 +123,13 @@ def test_the_option_is_validated() -> None:
         _strategy(_Summarizer(), budget=1_000, skip_record_work_that_cannot_fit=1)
 
 
-class _Slow(_Summarizer):
-    async def get_response(self, messages: list[Message], **kwargs: Any) -> Any:
-        await asyncio.sleep(_SLOW_SECONDS)
-        return await super().get_response(messages, **kwargs)
-
-
-_SLOW_SECONDS = 0.05
 _MORE_RECORDS = 24
 
 
 async def test_a_chain_ended_by_its_deadline_still_reports_what_record_work_could_save() -> None:
-    summarizer, messages, budget, strategy = _merged_once(
-        skip=False, attempts=1, summarizer=_Slow(), chain_seconds=_SLOW_SECONDS / 5
-    )
+    summarizer, messages, budget, strategy = _merged_once(skip=False, attempts=1)
+    # The deadline runs out once the first merge is in, whatever the machine's speed.
+    setattr(strategy, "_chain_expired", lambda: strategy.records_merged > 0)
     messages.append(Message(role="user", contents=["word " * 4 * budget], message_id="huge"))
 
     with pytest.raises(CompactionBudgetExceeded):
@@ -213,3 +206,22 @@ async def test_each_shrink_a_pass_can_make_is_counted() -> None:
 
     assert strategy._records_cannot_fit(messages, 1)  # pyright: ignore[reportPrivateUsage]
     assert not strategy._records_cannot_fit(messages, 2)  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize("policy", ["shed", "raise"])
+async def test_records_before_retained_reasoning_count_as_the_record_work_would_see_them(
+    policy: str,
+) -> None:
+    """Under "shed" an over-budget chain edits in front of retained reasoning; under "raise" not."""
+    messages = _history(_RECORDS)
+    messages[-1:-1] = [
+        Message(role="assistant", contents=[Content.from_text_reasoning(text="thinking")]),
+        Message(role="assistant", contents=["Noted."], message_id="noted"),
+    ]
+    strategy = _strategy(_Summarizer(), budget=1, policy=policy)
+    strategy._best_record_shrink = 0.5  # pyright: ignore[reportPrivateUsage]
+
+    reachable = strategy._estimate_reachable(messages, 1)  # pyright: ignore[reportPrivateUsage]
+
+    assert reachable is not None
+    assert (reachable > 0) is (policy == "shed")

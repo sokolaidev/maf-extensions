@@ -9124,9 +9124,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if self._best_record_shrink is None:
             return None
         self._annotate_messages(messages)
+        # As the record work sees them: under "shed" it may edit in front of retained reasoning.
+        with _yielding_when(over_budget=True, policy=self.overflow_policy):
+            groups = consolidatable_record_groups(messages)
         records = sum(
             included_token_count(messages[int(group["start_index"]) : int(group["end_index"]) + 1])
-            for group in consolidatable_record_groups(messages)
+            for group in groups
         )
         self._reachable_savings = floor(records * (1 - (1 - self._best_record_shrink) ** shrinks))
         return self._reachable_savings
