@@ -79,6 +79,7 @@ def test_issuer_rotates_tokens_but_records_only_digests(probe, capsys):
             == hashlib.sha256(("Bearer " + second["access_token"]).encode()).hexdigest()
         )
         assert all(event["valid_material"] for event in issuer.events)
+        assert [event["grant_number"] for event in issuer.journal()] == [1, 1]
     evidence = json.dumps(issuer.events) + capsys.readouterr().out
     for secret in (issuer.client_secret, first["access_token"], second["access_token"]):
         assert secret not in evidence
@@ -107,8 +108,29 @@ def test_wrong_client_material_never_mints_a_token(probe):
         assert issuer.events[-1]["valid_material"] is False
 
 
+def test_reconfigured_client_rejects_the_previous_secret_and_redacts_both(probe, capsys):
+    with probe.TokenIssuer() as issuer:
+        original = issuer.client_secret
+        first = request_token(issuer)
+        before = issuer.snapshot()
+        issuer.replace_client_secret()
+        with pytest.raises(HTTPError) as rejected:
+            request_token(issuer, original)
+        assert json.load(rejected.value) == {"error": "invalid_client"}
+        assert issuer.snapshot() == before
+        second = request_token(issuer)
+        assert issuer.snapshot()["generation"] == 2
+        assert [event["valid_material"] for event in issuer.journal()] == [True, False, True]
+        assert [event["grant_number"] for event in issuer.journal()] == [1, None, 2]
+    evidence = json.dumps(issuer.journal()) + capsys.readouterr().out
+    for secret in (original, issuer.client_secret, first["access_token"], second["access_token"]):
+        assert secret not in evidence
+
+
 def test_refresh_grant_replacement_rejects_stale_material_and_redacts_evidence(probe, capsys):
     with probe.TokenIssuer(refresh_token=True) as issuer:
+        with pytest.raises(RuntimeError, match="client credentials"):
+            issuer.replace_client_secret()
 
         def exchange(token):
             body = urlencode(

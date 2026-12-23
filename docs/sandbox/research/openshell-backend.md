@@ -45,6 +45,12 @@ In the [OpenShell v0.1.7 native Linux lifecycle step](https://github.com/sokolai
 
 All 11 cases and lifecycle cleanup passed. The separate gateway-recovery step in that job stopped at a concurrent provider attachment conflict. These observations cover one guest and fresh connections. They establish that rotating the credential during detach did not retire that guest's reference.
 
+## Client secret replacement while the provider is detached
+
+The `detached_reconfiguration` trial repeats the [rotation trial](#rotation-while-the-provider-is-detached) with a separate provider and continuous guest. After confirmed detach, the synthetic issuer stops accepting the original client secret. The controller configures refresh with the replacement secret on the same provider and profile. It requires a clean `configured` status and no intervening issuer request before forcing one rotation. The issuer records which grant authorized each mint without recording either secret. Rotation alone uses grant 1 twice. Reconfiguration must use grant 2 for the second mint.
+
+Compare `saved_reference_after_reattach` and `saved_reference_after_fresh_delivery` in `credentials.json`. Both use the launch reference held in memory since before detach. Between them a fresh launch must supply a reference that delivers the replacement bearer at the owned HTTPS origin. Each saved-reference request must either deliver that same bearer or receive `credential_unavailable` without an origin event. A disconnect, delivery of the original bearer or expiry of either bearer invalidates the observation. Two refusals would establish only what happened on those requests.
+
 ## Diagnosing a failed credential check
 
 When a sampled request fails attribution or misses its deadline, search the native job log for `credential_observation_failure`. In the artifact's `credentials.json`, open the named section and case, then use the one-based attempt number and guest sequence to find the original observation. The case's `failure` field contains the same summary. The full attempt retains the guest response, origin events, timing and correlated relay closures.
