@@ -2711,6 +2711,15 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             dropped until a pass that decides a new edit ends with room for them under the record
             trigger, which sends them again and counts them in :attr:`records_restored`.
             :meth:`records_drop_allowed` lets a host choose the passes that may drop.
+        skip_record_work_that_cannot_fit: Off by default. On, once a record answer has been
+            accepted, a chain skips record work that even at its best would leave the prompt
+            over its budget: every record it may hand over, shrunk by the best share an accepted
+            answer has saved this session once for each shrink left (a foreground merge, then
+            each of ``harder_attempts``). It reads before the merges, before the rewrites on the
+            prompt the fold left, and before rewriting records a background merge holds.
+            :attr:`chain_stops_cannot_fit` counts such chains once each, and each sends one
+            ``chain_stopped`` merge event with reason ``cannot_fit``. The estimate is kept in
+            :attr:`reachable_savings` either way.
         over_budget_target_fraction: The share of the budget an over-budget step works
             down to once it has to edit. 1.0, the default, stops at the budget. Lower, the
             refetch notices and the record drop of a prompt over its budget go on until the
@@ -2792,6 +2801,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         supersede_key: SupersedeKey | None = None,
         refetchable_tools: Sequence[str] | Mapping[str, str] = (),
         drop_records_over_budget: bool = False,
+        skip_record_work_that_cannot_fit: bool = False,
         over_budget_target_fraction: float = _OVER_BUDGET_TARGET_OFF,
         resource_tools: Sequence[ResourceTool] = (),
         resource_key: ResourceKey | None = None,
@@ -2835,6 +2845,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             raise ValueError("overflow_policy must be 'shed' or 'raise'.")
         if type(drop_records_over_budget) is not bool:
             raise ValueError("drop_records_over_budget must be a bool.")
+        if type(skip_record_work_that_cannot_fit) is not bool:
+            raise ValueError("skip_record_work_that_cannot_fit must be a bool.")
         if (
             isinstance(over_budget_target_fraction, bool)
             or not 0.0 < over_budget_target_fraction <= 1.0
@@ -2974,6 +2986,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._last_resort_fallbacks = 0
         self._chain_targets_reached = 0
         self._chain_targets_missed = 0
+        self._chain_stops_cannot_fit = 0
+        # The largest share of what it replaced an accepted record answer has saved this session.
+        self._best_record_shrink: float | None = None
+        self._reachable_savings: int | None = None
+        self._chain_stopped = False
         self._decisions_kept = 0
         # The user half's wait for the record half; see ``_holds_for_record``. All of it is read
         # off the conversation or kept here, never in message annotations, because the copies'
@@ -3123,6 +3140,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._refetchable_results = 0
         # Private, so the configuration fingerprint names it only when it is on.
         self._drop_records = drop_records_over_budget
+        # It changes which requests are asked, not what a replay puts back.
+        self._skip_unfittable = skip_record_work_that_cannot_fit
         self._over_budget_target = float(over_budget_target_fraction)
         self._dropped_records: dict[str, int] = {}
         self._records_dropped = 0
@@ -3707,6 +3726,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         return self._drop_records
 
     @property
+    def skip_record_work_that_cannot_fit(self) -> bool:
+        """Whether a chain skips record merges and rewrites that cannot fit even at best."""
+        return self._skip_unfittable
+
+    @property
     def over_budget_target_fraction(self) -> float:
         """The share of the budget an over-budget step works down to once it edits."""
         return self._over_budget_target
@@ -3724,6 +3748,23 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     def records_restored(self) -> int:
         """Dropped records sent again, each counted on the pass that brought it back."""
         return self._records_restored
+
+    @property
+    def reachable_savings(self) -> int | None:
+        """The most tokens the next chain's record merges and rewrites could save, at best.
+
+        Every record the chain may hand over, shrunk by the best share an accepted record answer
+        has saved this session once for each shrink a chain makes: a foreground merge, then each
+        harder rewrite. Read again at the end of every chain, a deadline's included. ``None``
+        before any answer was accepted. A host still over its budget by more than this can go to
+        its last resort at once.
+        """
+        return self._reachable_savings
+
+    @property
+    def chain_stops_cannot_fit(self) -> int:
+        """Chains that skipped record merges and rewrites, as even their best case left it over."""
+        return self._chain_stops_cannot_fit
 
     @property
     def resource_results_shortened(self) -> int:
@@ -6255,10 +6296,15 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             kept = len(self._kept_records), self._user_summaries_merged
             deadline = None if self.chain_seconds is None else monotonic() + self.chain_seconds
             token = self._chain_deadline.set(deadline)
+            self._reachable_savings = None
+            self._chain_stopped = False
             try:
                 if self._background is None or self._host_strategies:
                     changed = await self._write_records(messages, start) or changed
-                if self._background is None or not self._background.defer_merges:
+                if await off_loop(self._records_cannot_fit, messages, self._record_shrinks()):
+                    # Merges that cannot close the gap only delay the last resort.
+                    pass
+                elif self._background is None or not self._background.defer_merges:
                     changed = await self._merge_records(messages, start) or changed
                 else:
                     self._merge_event("foreground_deferred")
@@ -6266,7 +6312,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 if self._short_of_target(messages, start):
                     changed = await self._merge_user_summaries(messages) or changed
                 self._check_chain_deadline()
-                if self._short_of_target(messages, start):
+                if self._short_of_target(messages, start) and not await off_loop(
+                    self._records_cannot_fit, messages, self.harder_attempts
+                ):
                     changed = await self._rewrite_records(messages, start) or changed
             except PartitionPaused:
                 changed = kept != (len(self._kept_records), self._user_summaries_merged) or changed
@@ -6284,6 +6332,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             changed = await self._fall_back(messages, start) or changed
         changed = await self._rewrite_held_records(messages, start, deadline) or changed
         self._rewrites_deferred = []
+        # What the next chain's record work could save, however this one ended.
+        await off_loop(self._estimate_reachable, messages, self._record_shrinks())
         if self._short_of_target(messages, start):
             self._chain_targets_missed += 1
         else:
@@ -9069,6 +9119,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._background is None
             or not self.harder_attempts
             or (deadline is not None and monotonic() >= deadline)
+            or await off_loop(self._records_cannot_fit, messages, self.harder_attempts)
         ):
             return False
         changed = False
@@ -9127,6 +9178,65 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 )
                 return index, min((size for size in sizes if size), default=0), len(groups)
         return None
+
+    def _record_shrinks(self) -> int:
+        """How many times a chain can shrink a record: a foreground merge, then each rewrite."""
+        merges = self._background is None or not self._background.defer_merges
+        return int(merges) + self.harder_attempts
+
+    def _estimate_reachable(self, messages: list[Message], shrinks: int) -> int | None:
+        """The most ``shrinks`` successive record answers could save, kept as reachable_savings.
+
+        Read off the best share an accepted answer has saved this session, applied to every
+        record the chain may hand over, once per shrink: a merge's output can be rewritten,
+        and each harder attempt rewrites the attempt before it. ``None`` without an accepted
+        answer to read it off.
+        """
+        if self._best_record_shrink is None:
+            return None
+        self._annotate_messages(messages)
+        # As the record work sees them: under "shed" it may edit in front of retained reasoning.
+        with _yielding_when(over_budget=True, policy=self.overflow_policy):
+            groups = consolidatable_record_groups(messages)
+        records = sum(
+            included_token_count(messages[int(group["start_index"]) : int(group["end_index"]) + 1])
+            for group in groups
+        )
+        # Rounded up: this is the most the work could save.
+        self._reachable_savings = ceil(records * (1 - (1 - self._best_record_shrink) ** shrinks))
+        return self._reachable_savings
+
+    def _records_cannot_fit(self, messages: list[Message], shrinks: int) -> bool:
+        """Whether ``shrinks`` record answers, at their best, would still leave the prompt over.
+
+        Only under ``skip_record_work_that_cannot_fit``, and only with work left to skip. Read
+        on the prompt as it stands, so a fold that made room lets the rewrites run. A chain is
+        counted as stopped once, however many of its steps this skips.
+        """
+        reachable = self._estimate_reachable(messages, shrinks)
+        if not self._skip_unfittable or not shrinks or reachable is None:
+            return False
+        prompt = included_token_count(messages)
+        if prompt - reachable <= self._budget:
+            return False
+        if not self._chain_stopped:
+            self._chain_stopped = True
+            self._chain_stops_cannot_fit += 1
+            self._merge_event(
+                "chain_stopped",
+                reason="cannot_fit",
+                prompt_tokens=prompt,
+                reachable_tokens=reachable,
+                budget=self._budget,
+            )
+            logger.info(
+                "Compaction skipped record work: at its best it saves %d of the %d tokens over "
+                "max_input_tokens=%s.",
+                reachable,
+                prompt - self._budget,
+                self._budget,
+            )
+        return True
 
     def _note_chain_timeout(self) -> None:
         self._merge_event("deadline")
@@ -9467,6 +9577,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._record_consolidations_by_coverage.get(bar, 0) + 1
         )
         self._record_values_omitted += total - kept
+        if replaced_tokens > 0:
+            shrink = saved / replaced_tokens
+            if self._best_record_shrink is None or shrink > self._best_record_shrink:
+                self._best_record_shrink = shrink
         if kept < total:
             logger.warning(
                 "Compaction accepted a batch of %d records at coverage=%g; "
