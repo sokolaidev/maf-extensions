@@ -770,12 +770,24 @@ async def test_parallel_sibling_refusal_finalizes_unapplied_generations(monkeypa
     judging = controller(judge)
     strategy.user_turns.prompt_judging = judging
     if expired:
-        # Both allowed requests have passed admission when the wave reads its first result.
-        monkeypatch.setattr(strategy, "_chain_expired", lambda: len(model.requests) == 2)
+        # The refused sibling also checks the deadline before reaching the judge.
+        ask = strategy._ask_records
+        finished = 0
+
+        async def track_completion(*args, **kwargs):
+            nonlocal finished
+            try:
+                return await ask(*args, **kwargs)
+            finally:
+                finished += 1
+
+        monkeypatch.setattr(strategy, "_ask_records", track_completion)
+        monkeypatch.setattr(strategy, "_chain_expired", lambda: finished == 3)
     with judging.scope():
         assert not await strategy._merge_batches(history, None, 0.001)
     generated = [row for row in judging.observations if row.action == "generate"]
-    assert len(generated) == len(model.requests) > 0
+    assert strategy._chain_expired() is expired
+    assert len(generated) == len(model.requests) == 2
     assert all(row.outcome == "not_applied" for row in generated)
     assert strategy.records_merged == 0
 
