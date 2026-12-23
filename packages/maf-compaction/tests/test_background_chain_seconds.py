@@ -114,3 +114,15 @@ async def test_a_sending_pass_stops_the_stored_passs_worker_starting_requests():
 def test_background_chain_seconds_must_be_positive_and_finite(seconds):
     with pytest.raises(ValueError, match="background_chain_seconds"):
         _stopped(_Summarizer(), budget=1000, background_chain_seconds=seconds)
+
+
+def test_background_chain_seconds_leaves_the_configuration_fingerprint_as_it_was():
+    """It decides which answers a worker prepares, so a view persisted before it still binds."""
+    fingerprints = {
+        _stopped(
+            _Summarizer(), budget=1000, background_chain_seconds=seconds
+        ).configuration_fingerprint()
+        for seconds in (SameAs.CHAIN_SECONDS, _LONG, None)
+    }
+    assert len(fingerprints) == 1
+    assert None not in fingerprints

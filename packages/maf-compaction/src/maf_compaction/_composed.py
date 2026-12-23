@@ -4724,7 +4724,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             # When a ready merge lands changes no view a pass writes, and the clock moves.
             del composed["merge_cache_seconds"], composed["last_call_at"]
             # Which answers a worker prepares; an applied one is a decision like any other.
-            del composed["merges_across_reasoning"]
+            del composed["merges_across_reasoning"], composed["background_chain_seconds"]
             if not self._summarizer_records:
                 composed[_SUMMARIZER_RECORDS_SETTING] = False
             if self._supersede_key is not None:
