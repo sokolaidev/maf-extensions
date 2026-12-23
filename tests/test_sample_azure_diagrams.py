@@ -324,7 +324,10 @@ def test_installed_interfaces_match_the_selection_experiment(selection, tmp_path
         (ROOT / "docs/sandbox/assets/azure-diagrams/selection-report.json").read_text("utf-8")
     )
     assert report["instructions"] == selection.INSTRUCTIONS
-    assert report["drawioValidation"] == "page structure, cells, geometry and edge endpoints"
+    assert (
+        report["drawioValidation"]
+        == "page structure, cells, geometry, edge endpoints and automatic layout eligibility"
+    )
     assert [(row["case"], row["prompt"], row["expected"]) for row in report["cases"]] == list(
         selection.CASES
     )
@@ -398,6 +401,47 @@ def test_selection_checks_every_drawio_page_without_running_layout(selection, ca
         f"<mxfile>{page}<diagram><mxGraphModel/></diagram></mxfile>",
         f"<mxfile>{page}<invalid/></mxfile>",
     ):
+        assert not _drawio_matches(selection, case, invalid)
+
+
+@pytest.mark.parametrize("case", ["editable", "outside"])
+def test_selection_rejects_pages_ineligible_for_automatic_layout(selection, case, monkeypatch):
+    from maf_sandbox_drawio import _renderer
+
+    monkeypatch.setattr(_renderer, "_dot", lambda *args: pytest.fail("unexpected Graphviz"))
+    vertex = '<mxCell id="a" parent="1" vertex="1"/>'
+    edge = '<mxCell id="e" parent="1" edge="1" source="a" target="b"/>'
+    flat = (
+        '<mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>'
+        f'{vertex}<mxCell id="b" parent="1" vertex="1"/>{edge}</root></mxGraphModel>'
+    )
+    grouped = flat.replace('parent="1"', 'parent="g"').replace(
+        "</root>", '<mxCell id="g" parent="1" vertex="1"/></root>'
+    )
+    complete = grouped.replace(
+        'vertex="1"/>', 'vertex="1"><mxGeometry as="geometry" width="100" height="50"/></mxCell>'
+    )
+    assert _renderer.convert(complete)
+    assert _drawio_matches(selection, case, complete)
+    for invalid in (
+        grouped,
+        f"<mxfile><diagram>{complete}</diagram><diagram>{grouped}</diagram></mxfile>",
+        flat.replace(vertex, vertex.replace("/>", ' collapsed="1"/>')),
+        flat.replace(vertex, vertex.replace("/>", ' style="rotation=bad;"/>')),
+        flat.replace(vertex, vertex[:-2] + '><mxGeometry as="geometry" relative="1"/></mxCell>'),
+        flat.replace(
+            edge,
+            '<mxCell id="e" parent="1" edge="1" source="a">'
+            '<mxGeometry as="geometry"><mxPoint as="targetPoint" x="0" y="0"/></mxGeometry></mxCell>',
+        ),
+        flat.replace(
+            "</root>",
+            "".join(f'<mxCell id="v{i}" parent="1" vertex="1"/>' for i in range(199)) + "</root>",
+        ),
+        flat.replace(edge, "".join(edge.replace('id="e"', f'id="e{i}"') for i in range(601))),
+    ):
+        with pytest.raises(_renderer.DiagramError):
+            _renderer.convert(invalid)
         assert not _drawio_matches(selection, case, invalid)
 
 

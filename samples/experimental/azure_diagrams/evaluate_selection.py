@@ -17,6 +17,7 @@ import json
 import os
 import platform
 import tempfile
+import xml.etree.ElementTree as ET
 from dataclasses import replace
 from importlib.metadata import version
 from pathlib import Path
@@ -36,7 +37,7 @@ from maf_sandbox.testing import FAKE_BACKEND_DECLARATIONS, InMemoryStore, InProc
 from maf_sandbox_diagram import make_azure_diagram_tools
 from maf_sandbox_diagram._graph import validate_graph
 from maf_sandbox_drawio import DrawioExport, make_drawio_export_tools, make_drawio_tools
-from maf_sandbox_drawio._renderer import _cells, _has_layout, _pages, _parse
+from maf_sandbox_drawio._renderer import _cells, _has_layout, _pages, _parse, _rotation
 from openai import OpenAI
 from openai.types.chat import ChatCompletionToolParam
 
@@ -111,6 +112,22 @@ def definitions(output: Path) -> list[ChatCompletionToolParam]:
     ]
 
 
+def _can_auto_layout(cells: dict[str, ET.Element]) -> bool:
+    """Check the renderer's flat-graph limits without starting Graphviz."""
+    vertices = {key: cell for key, cell in cells.items() if cell.get("vertex") == "1"}
+    edges = [cell for cell in cells.values() if cell.get("edge") == "1"]
+    if len(vertices) > 200 or len(edges) > 600:
+        return False
+    for cell in [*vertices.values(), *edges]:
+        if cells[cell.attrib["parent"]].get("parent") != "0" or cell.get("collapsed") == "1":
+            return False
+    for vertex in vertices.values():
+        if vertex.find("mxGeometry[@relative='1']") is not None:
+            return False
+        _rotation(vertex)
+    return all(edge.get(key) in vertices for edge in edges for key in ("source", "target"))
+
+
 def matches(case: str, expected: str, calls: list[tuple[str, str]]) -> bool:
     """Check routing and argument shape without treating a choice as a successful render."""
     if len(calls) != 1 or calls[0][0] != expected:
@@ -138,8 +155,9 @@ def matches(case: str, expected: str, calls: list[tuple[str, str]]) -> bool:
         matched = False
         for model in models:
             cells = _cells(model)
-            # This also rejects missing edge endpoints. Flat graphs can omit vertex geometry.
             complete = _has_layout(cells)
+            if not complete and not _can_auto_layout(cells):
+                return False
             vertices = [cell for cell in cells.values() if cell.get("vertex") == "1"]
             if case == "geometry":
                 matched |= complete and any(
@@ -223,7 +241,7 @@ def main() -> None:
                 "packages": versions,
                 "python": platform.python_version(),
                 "instructions": INSTRUCTIONS,
-                "drawioValidation": "page structure, cells, geometry and edge endpoints",
+                "drawioValidation": "page structure, cells, geometry, edge endpoints and automatic layout eligibility",
                 "cases": results,
             },
             indent=2,
