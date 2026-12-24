@@ -908,7 +908,11 @@ class _RecordMergeRunMiddleware(AgentMiddleware):
         if session.session_id in workers:
             raise RuntimeError("Overlapping agent runs for one compaction session are unsupported.")
         retained = self.registry._retained  # pyright: ignore[reportPrivateUsage]
-        work = retained.pop(session.session_id, None) or _RecordMergeWork()
+        work = retained.pop(session.session_id, None)
+        if work is None:
+            work = _RecordMergeWork()
+        else:
+            work.resume()
         work.defer_stored_chain = self.defer_stored_chain
         entry = session, work
         workers[session.session_id] = entry

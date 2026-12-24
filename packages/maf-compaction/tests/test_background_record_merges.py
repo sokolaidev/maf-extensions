@@ -899,6 +899,111 @@ async def test_next_run_matches_handed_history_after_a_background_survey(caplog,
     ]
 
 
+@pytest.mark.parametrize("ending", ["pending", "ready", "held", "replaced"])
+async def test_retained_work_uses_the_run_that_started_each_worker(caplog, ending):
+    run_id = ContextVar("run_id", default="outside")
+    entered, release = asyncio.Event(), asyncio.Event()
+    requests, events, closed, logs = [], [], [], []
+
+    def collect_close_log(record):
+        if record.getMessage().startswith("Background record merge closed"):
+            logs.append(run_id.get())
+        return True
+
+    class Summarizer(_Summarizer):
+        async def get_response(self, messages, **kwargs):
+            requests.append(run_id.get())
+            entered.set()
+            await release.wait()
+            return await super().get_response(messages, **kwargs)
+
+    def build():
+        stack = build_stack(Summarizer(), budget=100_000)
+        assert isinstance(
+            stack.strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+        )
+        stack.strategy.record_budget_share = 0.001
+        return stack
+
+    registry = SessionCompactionRegistry(build)
+    session = AgentSession()
+    messages = _history(4)
+    context = AgentContext(agent=Agent(client=Model()), messages=messages, session=session)
+    middleware = _RecordMergeRunMiddleware(registry)
+
+    async def start():
+        with registry.activate(session) as stack:
+            await stack.strategy(messages)
+        work = registry._merge_work[session.session_id][1]
+        await work.start(tool_reply())
+        await entered.wait()
+
+    async def resume():
+        work = registry._merge_work[session.session_id][1]
+        if ending == "pending":
+            raise ValueError("run failed")
+        release.set()
+        await running(work)
+        if ending == "ready":
+            raise ValueError("run failed")
+        if ending == "held":
+            await work.apply_ready(messages, hold=True)
+            work.remember(messages, 100_000)
+            await work.start(tool_reply())
+            await running(work)
+            raise ValueError("run failed")
+        entered.clear()
+        messages.extend(m for i in range(4, 8) for m in _record_pair(i))
+        await start()
+        await running(work)
+
+    async def run(name, call_next):
+        def observe(phase, event, details):
+            if event in {"worker_started", "answer_prepared"}:
+                events.append((event, name, run_id.get()))
+            if event == "worker_closed":
+                closed.append((name, run_id.get(), details))
+
+        token = run_id.set(name)
+        try:
+            with observe_record_merges(None if name == "second" and ending == "ready" else observe):
+                await middleware.process(context, call_next)
+        finally:
+            run_id.reset(token)
+
+    with (
+        caplog.at_level(logging.INFO, logger="maf_compaction"),
+        caplog.filtering(collect_close_log),
+    ):
+        async with asyncio.timeout(10):
+            await run("first", start)
+            if ending == "replaced":
+                await run("second", resume)
+                registry.release(session.session_id)
+            else:
+                with pytest.raises(ValueError, match="run failed"):
+                    await run("second", resume)
+
+    if ending != "replaced":
+        pending = int(ending == "pending")
+        expected = [("first", "first", {"pending": pending, "discarded": 1 - pending})]
+        if ending == "held":
+            expected.append(("second", "second", {"pending": 0, "discarded": 0}))
+        assert closed == expected
+        assert logs == ["first"]
+        return
+
+    assert closed == [("second", "second", {"pending": 0, "discarded": 1})]
+    assert logs == ["second"]
+    assert requests == ["first", "second"]
+    assert events == [
+        ("worker_started", "first", "first"),
+        ("answer_prepared", "first", "first"),
+        ("worker_started", "second", "second"),
+        ("answer_prepared", "second", "second"),
+    ]
+
+
 @pytest.mark.parametrize("early_close", [False, True])
 async def test_streamed_worker_uses_run_context(caplog, monkeypatch, early_close):
     if early_close:
