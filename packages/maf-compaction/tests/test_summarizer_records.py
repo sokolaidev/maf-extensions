@@ -1146,6 +1146,41 @@ async def test_groups_that_reuse_one_call_id_get_no_record_though_each_call_has_
     assert not any(_is_written_record(message) for message in sent)
 
 
+def _prose_anchor(own: str | None, result: str) -> list[Message]:
+    """Four groups whose third returns prose with no value to tell it by, its call id ``own``."""
+    messages = _history(4)
+    messages[6].contents[0].id = own
+    messages[7].contents[0].id = own
+    messages[7].contents[0].result = result
+    _size(messages)
+    return messages
+
+
+def test_a_record_is_not_put_behind_a_later_call_that_reuses_its_anchors_calls_under_another_id() -> (
+    None
+):
+    """The anchor is gone and a later call reuses its call id and tool: its own id tells it apart."""
+    original = _prose_anchor("af-call-first", "Deployment is prohibited in this region.")
+    anchor = list(unique_tool_groups(original))[2]
+    record = SummarizerRecord(anchor, "lookup_2: deployment is prohibited.", ("lookup_2",))
+    record.remember_inputs(original, [unique_tool_groups(original)[anchor]])
+    assert record.occurrences == ("af-call-first",)
+
+    def replays(messages: list[Message]) -> bool:
+        strategy = _stopped(_Summarizer(), budget=10_000)
+        strategy._written_records = {anchor: SummarizerRecord.from_dict(record.to_dict())}
+        return bool(strategy._replay_written_records(messages))
+
+    later = _prose_anchor("af-call-later", "Deployment is permitted in this region.")
+    assert anchor in unique_tool_groups(later), "the premise: the same calls, another occurrence"
+    assert not replays(later)
+    assert not any(_is_written_record(message) for message in later)
+
+    assert replays(_prose_anchor("af-call-first", "Deployment is prohibited in this region."))
+    rebuilt = _prose_anchor(None, "Deployment is prohibited in this region.")
+    assert replays(rebuilt), "a list rebuilt without the run's ids is matched by its calls"
+
+
 def test_a_record_is_not_put_behind_another_call_that_took_its_anchors_identity() -> None:
     """The anchor is gone and a later call reuses its ids: the record does not follow it."""
     strategy = _stopped(_Summarizer(), budget=10_000)

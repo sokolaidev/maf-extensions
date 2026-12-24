@@ -55,6 +55,7 @@ UNWRITTEN_GROUPS_STATE: Final[str] = "unwritten_groups"
 _LINEAGE_PREFIX: Final[str] = "summarizer:"
 _SHARED_FIELD: Final[str] = "shared"
 _CITES_FIELD: Final[str] = "cites"
+_OCCURRENCES_FIELD: Final[str] = "occurrences"
 
 #: Characters of a call's arguments the request shows. The model wrote them, so they only place
 #: the result; what the record must keep is in the result, which is sent whole.
@@ -180,6 +181,23 @@ def unique_tool_groups(messages: list[Message]) -> dict[str, dict[str, Any]]:
     ]
     counts = Counter(key for key, _ in keyed)
     return {key: group for key, group in keyed if counts[key] == 1}
+
+
+def call_occurrences(messages: list[Message], group: dict[str, Any]) -> tuple[str, ...]:
+    """The ids the framework gave the group's calls, sorted; empty where any call has none.
+
+    A list rebuilt from a client's history holds none, so they say which occurrence a group is
+    only between lists that kept them.
+    """
+    ids = [
+        content.id
+        for message in messages[group["start_index"] : group["end_index"] + 1]
+        for content in message.contents
+        if content.type == "function_call"
+    ]
+    if not ids or not all(ids):
+        return ()
+    return tuple(sorted(str(own) for own in ids))
 
 
 @dataclass(frozen=True)
@@ -468,6 +486,8 @@ class SummarizerRecord:
             was accepted, which tells that occurrence from a later call reusing its ids.
         source_calls: Ordered keys of every group shown to the summarizer.
         source_digest: Fingerprint of the accepted answer and its complete input batch.
+        occurrences: The :func:`call_occurrences` of the anchor when the record was accepted.
+            A later group with the anchor's calls whose own ids differ is another occurrence.
         record_id: The id of the message it is inserted as.
         lineage: That message's lineage, which no other record's anchor gives.
     """
@@ -479,6 +499,7 @@ class SummarizerRecord:
     cites: tuple[tuple[str, str], ...] = ()
     source_calls: tuple[str, ...] = ()
     source_digest: str = ""
+    occurrences: tuple[str, ...] = ()
     record_id: str = field(init=False, compare=False)
     lineage: str = field(init=False, compare=False)
 
@@ -495,6 +516,19 @@ class SummarizerRecord:
         """Keep evidence for uncovered groups too, without storing their result text."""
         self.source_calls = tuple(str(tool_group_key(messages, group)) for group in batch)
         self.source_digest = self._digest(messages, batch)
+        anchor = next(
+            (group for group in batch if tool_group_key(messages, group) == self.anchor), None
+        )
+        self.occurrences = () if anchor is None else call_occurrences(messages, anchor)
+
+    def another_occurrence(self, messages: list[Message], group: dict[str, Any]) -> bool:
+        """Whether ``group``, found by the anchor's calls, carries other ids than the anchor did.
+
+        False where either side holds none: a list rebuilt for the next turn is matched by
+        its calls and the values the record quotes.
+        """
+        found = call_occurrences(messages, group)
+        return bool(self.occurrences and found and found != self.occurrences)
 
     def verified_inputs(
         self, messages: list[Message], groups: dict[str, dict[str, Any]]
@@ -555,6 +589,8 @@ class SummarizerRecord:
             data[_SHARED_FIELD] = list(self.shared)
         if self.cites:
             data[_CITES_FIELD] = [list(cite) for cite in self.cites]
+        if self.occurrences:
+            data[_OCCURRENCES_FIELD] = list(self.occurrences)
         return data
 
     @classmethod
@@ -568,4 +604,5 @@ class SummarizerRecord:
             tuple((str(key), str(occurrence)) for key, occurrence in data.get(_CITES_FIELD, ())),
             tuple(str(key) for key in data.get("source_calls", ())),
             str(data.get("source_digest", "")),
+            tuple(str(own) for own in data.get(_OCCURRENCES_FIELD, ())),
         )
