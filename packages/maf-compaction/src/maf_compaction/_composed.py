@@ -6523,32 +6523,31 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             return []
         # By its lineage as well, for a host that stores a record without the id it was given.
         # Never by its text: two batches can be answered alike.
-        present = {message.message_id for message in messages} | {
-            message.additional_properties.get(LINEAGE_KEY)
+        present = {message.message_id: message for message in messages}
+        present.update(
+            (message.additional_properties[LINEAGE_KEY], message)
             for message in messages
-            if _is_written_record(message)
-        }
-        missing = [
-            record
-            for record in self._written_records.values()
-            if record.record_id not in present and record.lineage not in present
-        ]
-        if not missing:
-            return []
+            if _is_written_record(message) and LINEAGE_KEY in message.additional_properties
+        )
         groups = unique_tool_groups(messages)
         legacy = None
-        for index, record in enumerate(missing):
-            if record.anchor in groups or record.occurrences or not record.source_digest:
-                continue
-            if legacy is None:
-                legacy = unique_tool_groups(messages, legacy=True)
-            upgraded = record.rekeyed(messages, legacy, groups)
-            if upgraded is None or upgraded.anchor in self._written_records:
-                continue
-            del self._written_records[record.anchor]
-            self._written_records[upgraded.anchor] = upgraded
-            if upgraded.record_id not in present and upgraded.lineage not in present:
-                missing[index] = upgraded
+        missing: list[SummarizerRecord] = []
+        for record in list(self._written_records.values()):
+            if record.anchor not in groups and not record.occurrences and record.source_digest:
+                if legacy is None:
+                    legacy = unique_tool_groups(messages, legacy=True)
+                upgraded = record.rekeyed(messages, legacy, groups)
+                if upgraded is not None and upgraded.anchor not in self._written_records:
+                    del self._written_records[record.anchor]
+                    self._written_records[upgraded.anchor] = upgraded
+                    record = upgraded
+            output = present.get(record.record_id) or present.get(record.lineage)
+            if output is None:
+                missing.append(record)
+            elif record.output_anchor and _is_written_record(output):
+                record.translate_stored_marks(output, messages, groups)
+        if not missing:
+            return []
         # A later call can carry the calls of a group this list no longer holds. A group whose
         # calls carry other ids than the anchor's did, or that the record does not quote,
         # counting the values others quoted for its anchor when it was accepted, is another

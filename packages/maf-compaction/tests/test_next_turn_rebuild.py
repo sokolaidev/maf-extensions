@@ -23,7 +23,7 @@ from test_summarizer_records import _history as _write_history
 from maf_compaction import observe_record_merges
 from maf_compaction._composed import _RecordMergeWork
 from maf_compaction._summarizer_records import PreparedWrite, unique_tool_groups
-from maf_compaction._toolsummary import RECORD_CITES_KEY
+from maf_compaction._toolsummary import RECORD_CITES_KEY, active_record_groups
 
 pytestmark = pytest.mark.anyio
 
@@ -118,12 +118,64 @@ async def test_an_occurrence_keyed_record_survives_upgrade_and_the_next_restore(
     assert not summarizer.requests
 
 
-def test_upgrade_does_not_duplicate_a_record_already_present_under_its_new_id():
+@pytest.mark.parametrize("keep_id", [True, False])
+def test_upgrade_updates_a_stored_output_before_the_next_turn_loses_its_ids(keep_id):
     messages = _in_run(_write_history(3))
-    assert _legacy_strategy(_Summarizer())._replay_written_records(messages)
-    restored = _legacy_strategy(_Summarizer())
-    assert not restored._replay_written_records(messages)
-    assert len(_written(messages)) == 1
+    rebuilt = _rebuilt(messages)
+    keys = list(unique_tool_groups(messages))
+    strategy = _legacy_strategy(_Summarizer())
+    (original,) = strategy._written_records.values()
+    output = original.message()
+    if not keep_id:
+        output.message_id = None
+    messages.insert(8, output)
+
+    assert not strategy._replay_written_records(messages)
+    assert _written(messages) == [output]
+    assert output.additional_properties[RECORD_CITES_KEY] == keys[1:]
+    restored = _stopped(_Summarizer(), budget=10_000)
+    restored.restore_session_state(json.loads(json.dumps(strategy.session_state())))
+    assert restored._replay_written_records(rebuilt)
+    (replayed,) = _written(rebuilt)
+    assert replayed.message_id == original.record_id
+    assert replayed.additional_properties[RECORD_CITES_KEY] == keys[1:]
+
+
+def test_upgrade_preserves_a_saved_merge_of_two_occurrence_keyed_records():
+    strategy = _legacy_strategy(_Summarizer())
+    state = strategy.session_state()
+    key = "0d5879f0190cc25ba3ad037b2a492222c0aa473d8248037c72d1808f42af682a"
+    state["written_records"].append(
+        {
+            "anchor": key,
+            "text": "lookup_3 returned CODE-0003.",
+            "tools": ["lookup_3"],
+            "source_calls": [key],
+            "source_digest": "50051ec38533cb9dcd97750106b9a0204b8e0d1068ab6f35c131ec511abaa0b1",
+        }
+    )
+    strategy.restore_session_state(state)
+    first, second = strategy._written_records.values()
+    stored = _in_run(_write_history(4))
+    stored.insert(8, first.message())
+    stored.insert(11, second.message())
+    _size(stored)
+    merged = "Results: CODE-0001, CODE-0002 and CODE-0003."
+    assert strategy._accept_record(stored, active_record_groups(stored), merged, "lookups")
+
+    for _ in range(2):
+        state = json.loads(json.dumps(strategy.session_state()))
+        strategy = _stopped(_Summarizer(), budget=10_000)
+        strategy.restore_session_state(state)
+        messages = _in_run(_write_history(4))
+        assert len(strategy._replay_written_records(messages)) == 2
+        assert strategy._replay_record_edits(messages)
+        (output,) = _written(messages)
+        assert output.text.endswith(merged)
+        assert {record.record_id for record in strategy._written_records.values()} == {
+            first.record_id,
+            second.record_id,
+        }
 
 
 def test_upgrade_translates_only_marks_that_match_their_original_occurrence():

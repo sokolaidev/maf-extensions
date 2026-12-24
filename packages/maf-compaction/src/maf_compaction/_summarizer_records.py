@@ -501,6 +501,7 @@ class SummarizerRecord:
         source_digest: Fingerprint of the accepted answer and its complete input batch.
         occurrences: The :func:`call_occurrences` of the anchor when the record was accepted.
             A later group with the anchor's calls whose own ids differ is another occurrence.
+        output_anchor: The original anchor when saved edits depend on a migrated record.
         record_id: The id of the message it is inserted as.
         lineage: That message's lineage, which no other record's anchor gives.
     """
@@ -513,11 +514,12 @@ class SummarizerRecord:
     source_calls: tuple[str, ...] = ()
     source_digest: str = ""
     occurrences: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    output_anchor: str = ""
     record_id: str = field(init=False, compare=False)
     lineage: str = field(init=False, compare=False)
 
     def __post_init__(self) -> None:
-        self.lineage = f"{_LINEAGE_PREFIX}{self.anchor}"
+        self.lineage = f"{_LINEAGE_PREFIX}{self.output_anchor or self.anchor}"
         self.record_id = str(self.message().message_id)
 
     def _digest(self, members: tuple[str, ...]) -> str:
@@ -585,9 +587,28 @@ class SummarizerRecord:
             for old, mark in self.cites
             if old in keys and marked_occurrence_key(messages, legacy[old], legacy=True) == mark
         )
-        record = replace(self, anchor=keys[self.anchor], cites=cites)
+        record = replace(self, anchor=keys[self.anchor], cites=cites, output_anchor=self.anchor)
         record.remember_inputs(messages, batch)
         return record
+
+    def translate_stored_marks(
+        self, output: Message, messages: list[Message], groups: dict[str, dict[str, Any]]
+    ) -> None:
+        """Translate only marks still held by this output on their original groups."""
+        marks = output.additional_properties.get(RECORD_CITES_KEY)
+        if not marks or output.text != self.message().text:
+            return
+        translated = {
+            old: key
+            for key, occurrence in self.cites
+            if (group := groups.get(key)) is not None
+            and (old := tool_group_key(messages, group, legacy=True)) in marks
+            and marked_occurrence_key(messages, group) == occurrence
+        }
+        if translated:
+            output.additional_properties[RECORD_CITES_KEY] = [
+                translated.get(mark, mark) for mark in marks
+            ]
 
     def verified_inputs(
         self, messages: list[Message], groups: dict[str, dict[str, Any]]
@@ -644,6 +665,8 @@ class SummarizerRecord:
             data[_SHARED_FIELD] = list(self.shared)
         if self.cites:
             data[_CITES_FIELD] = [list(cite) for cite in self.cites]
+        if self.output_anchor:
+            data["output_anchor"] = self.output_anchor
         if self.occurrences:
             data[_OCCURRENCES_FIELD] = [[call_id, list(owns)] for call_id, owns in self.occurrences]
         return data
@@ -663,4 +686,5 @@ class SummarizerRecord:
                 (str(call_id), tuple(str(own) for own in owns))
                 for call_id, owns in data.get(_OCCURRENCES_FIELD, ())
             ),
+            str(data.get("output_anchor", "")),
         )
