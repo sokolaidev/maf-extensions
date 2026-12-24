@@ -1611,27 +1611,34 @@ def _control_message_gap(cells: Sequence[CellStats], control: str = "none") -> _
     ]
     if baseline is None or _incomplete(baseline) or not others:
         return None
-    # Each entry covers one user turn or probe. Record requests are internal to the strategy.
-    rows = [sorted(cell.records, key=lambda r: r.seed) for cell in [baseline, *others]]
-    traces = [
-        [(r.seed, (r.compaction_diagnostics or {}).get("workload_tools")) for r in row]
-        for row in rows
-    ]
-    if all(trace is not None for row in traces for _, trace in row):
-        if any(row != traces[0] for row in traces[1:]):
-            return "tools"
-        for row in rows[1:]:
-            for reference, record in zip(rows[0], row, strict=True):
+    # Resumed files can omit seeds or repeat them. Keep every observation of a shared seed.
+    references: dict[int, list[SeedRecord]] = {}
+    for reference in baseline.records:
+        references.setdefault(reference.seed, []).append(reference)
+    legacy = False
+    peak_gap = None
+    for cell in others:
+        for record in sorted(cell.records, key=lambda r: r.seed):
+            diagnostics = record.compaction_diagnostics or {}
+            trace = diagnostics.get("workload_tools")
+            for reference in references.get(record.seed, []):
+                expected = (reference.compaction_diagnostics or {}).get("workload_tools")
+                if trace is None or expected is None:
+                    legacy = True
+                    continue
+                if trace != expected:
+                    return "tools"
                 gap = reference.messages_peak - record.messages_peak
                 if gap < 0 and (
                     record.records_in_conversation
                     or record.user_compactions
-                    or (record.compaction_diagnostics or {}).get("forced_calls")
+                    or diagnostics.get("forced_calls")
                 ):
                     continue
-                if gap:
-                    return gap
-        return None
+                if gap and peak_gap is None:
+                    peak_gap = gap
+    if peak_gap is not None or not legacy:
+        return peak_gap
     gap = round(baseline.messages_peak) - round(min(cell.messages_peak for cell in others))
     return gap or None
 
@@ -3423,7 +3430,8 @@ def _coverage(cell: CellParams, records: Sequence[SeedRecord]) -> list[str]:
     lines = ["", f"Cell: {cell.label}", f"  seeds present: {present}"]
     missing = [name for name in intended if name not in seeds]
     short = [name for name, found in seeds.items() if len(found) < wanted]
-    if not missing and not short:
+    uneven = len({frozenset(found) for found in seeds.values()}) > 1
+    if not missing and not short and not uneven:
         return lines
     detail: list[str] = []
     if missing:
@@ -3435,6 +3443,8 @@ def _coverage(cell: CellParams, records: Sequence[SeedRecord]) -> list[str]:
         detail.append(
             f"{', '.join(sorted(short))} recorded fewer than the {wanted} seeds asked for"
         )
+    if uneven:
+        detail.append("seed numbers differ across rows")
     lines.append(f"  PARTIAL: {'; '.join(detail)}. Every mean below is over what is present.")
     return lines
 

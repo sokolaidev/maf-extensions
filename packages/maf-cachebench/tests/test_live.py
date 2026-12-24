@@ -718,6 +718,31 @@ async def test_excluded_strategy_cannot_withdraw_completed_comparisons() -> None
     assert _control_message_gap([control, completed, _aggregate("composed", [partial])]) == "tools"
 
 
+async def test_shared_seeds_still_detect_trace_and_peak_differences_in_partial_rows() -> None:
+    outcome, scenario = await _probed(
+        StubChatClient(usage=UsageDetails(input_token_count=1000)), repeats=1
+    )
+    base = replace(
+        _record(outcome, scenario),
+        strategy="none",
+        messages_peak=20,
+        records_in_conversation=0,
+        user_compactions=0,
+        compaction_diagnostics={"workload_tools": [["lookup_early"]]},
+    )
+    other = replace(base, seed=2, compaction_diagnostics={"workload_tools": [["lookup_late"]]})
+    control = _aggregate("none", [base, other])
+    name = "truncation"
+    shared = replace(other, strategy=name)
+    extra = replace(base, strategy=name, seed=3)
+    assert _control_message_gap([control, _aggregate(name, [extra, shared])]) is None
+    changed = replace(shared, compaction_diagnostics=base.compaction_diagnostics)
+    assert _control_message_gap([control, _aggregate(name, [changed])]) == "tools"
+    assert _control_message_gap([control, _aggregate(name, [changed, shared])]) == "tools"
+    taller = replace(shared, messages_peak=21)
+    assert _control_message_gap([control, _aggregate(name, [taller])]) == -1
+
+
 async def test_seed_peaks_require_evidence_only_for_the_seed_that_grew() -> None:
     outcome, scenario = await _probed(
         StubChatClient(usage=UsageDetails(input_token_count=1000)), repeats=1
@@ -8733,7 +8758,9 @@ async def test_a_partial_file_renders_and_says_it_is_partial(
     assert "seeds present: none 2/2, truncation 1/2" in printed
     assert "PARTIAL" in printed
     assert "fewer than the 2 seeds asked for" in printed
-    assert "VERDICT:" in printed, "a partial cell that still holds the control can still be ranked"
+    assert "seed numbers differ across rows" in printed
+    assert "CONTROL DIVERGED" not in printed
+    assert any(line.startswith("VERDICT:") for line in printed.splitlines())
 
 
 async def test_a_file_without_the_control_renders_without_a_verdict(
@@ -8820,6 +8847,8 @@ async def test_a_resumed_cell_reads_back_as_one_cell(
 
     assert len(group_by_cell(read_seed_records(path))) == 1
     assert "none 4/2, sliding_window 2/2, truncation 2/2" in printed
+    assert "CONTROL DIVERGED" not in printed
+    assert any(line.startswith("VERDICT:") for line in printed.splitlines())
 
 
 async def test_each_finished_seed_prints_a_line_of_its_own(
