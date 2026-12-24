@@ -11,6 +11,7 @@ from typing import Any, Literal
 
 import maf_compaction
 
+SUPPORTS_RECORD_RECOVERY = hasattr(maf_compaction, "SameAs")
 VIEW_MODES = ("default", "carried", "persisted")
 # Modes older records carry but this version no longer runs.
 RETIRED_VIEW_MODES = ("saved",)
@@ -250,7 +251,7 @@ class CompactionOptions:
             settings["skip_record_work_that_cannot_fit"] = True
         if self.over_budget_target_fraction != 1.0:
             settings["over_budget_target_fraction"] = self.over_budget_target_fraction
-        if settings and not hasattr(maf_compaction, "SameAs"):
+        if settings and not SUPPORTS_RECORD_RECOVERY:
             raise ValueError(f"{', '.join(settings)} requires maf-compaction 0.44 or later.")
         return settings
 

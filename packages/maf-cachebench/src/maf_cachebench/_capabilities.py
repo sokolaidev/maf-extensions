@@ -12,7 +12,6 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Any, cast
 
-import maf_compaction
 from agent_framework import AgentSession, CharacterEstimatorTokenizer, HistoryProvider, Message
 from agent_framework._compaction import EXCLUDED_KEY
 from maf_compaction import (
@@ -31,7 +30,7 @@ from maf_compaction import (
 )
 
 from ._capability_fixtures import FixtureClient, FixtureSummarizer, media_history, result_history
-from ._configuration import CompactionOptions
+from ._configuration import SUPPORTS_RECORD_RECOVERY, CompactionOptions
 from ._lifecycle import LiveBinding, SessionExperiment
 from ._live import UsageRecorder, build_live_agent
 from ._providers import ProviderRuntime
@@ -86,7 +85,7 @@ COMPARISONS = {
     "split_answers": split_answers,
     "forced_record_retry": forced_record_retry,
 }
-if hasattr(maf_compaction, "SameAs"):
+if SUPPORTS_RECORD_RECOVERY:
     COMPARISONS.update(record_recovery=record_recovery, reachable_savings=reachable_savings)
 
 SCENARIOS = (
