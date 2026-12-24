@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.16.0](https://github.com/sokolaidev/maf-extensions/compare/maf-cachebench-v0.15.1...maf-cachebench-v0.16.0) (2026-12-24)
+
+
+### Features
+
+* **cachebench:** benchmark record recovery, cache-aware merges and tool retention ([#3672](https://github.com/sokolaidev/maf-extensions/issues/3672)) ([8404247](https://github.com/sokolaidev/maf-extensions/commit/84042479cc9ddd3c71cca74c8082d189b9f762b5))
+
 ## [0.15.1](https://github.com/sokolaidev/maf-extensions/compare/maf-cachebench-v0.15.0...maf-cachebench-v0.15.1) (2026-12-23)
 
 
