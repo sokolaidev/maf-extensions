@@ -607,6 +607,40 @@ def test_mutation_targets_include_requested_edits(op: str, change: dict[str, Any
         assert original == file_tool_target(tool, args, planted.facts())
 
 
+def test_equivalent_line_edits_match_the_workspace() -> None:
+    name = "config.yaml"
+    tool = FileAccessProvider.REPLACE_LINES_TOOL_NAME
+    first = {"line_number": 1, "new_line": "changed\n", "expected_line": "first"}
+    second = {"line_number": 2, "new_line": "updated\n"}
+
+    def apply(edits: list[dict[str, Any]]) -> tuple[str, str]:
+        workspace = FileWorkspace()
+        workspace.files[name] = "first\nsecond\n"
+        replace_lines = next(fn for fn in workspace.tools() if fn.__name__ == tool)
+        replace_lines(name, edits)
+        target = file_tool_target(tool, {"file_name": name, "edits": edits}, ())
+        return workspace.files[name], target
+
+    expected, fingerprint = apply([first, second])
+    assert expected == "changed\nupdated\n"
+    for equivalent in (
+        [first, dict(second, expected_line=None)],
+        [dict(first, expected_line="first\n"), second],
+        [second, first],
+    ):
+        actual, target = apply(equivalent)
+        assert actual == expected
+        assert target == fingerprint
+    for different in (
+        [dict(first, new_line="changed"), second],
+        [first, dict(second, expected_line="")],
+        [dict(first, expected_line="first\r\n"), second],
+    ):
+        actual, target = apply(different)
+        assert actual != expected
+        assert target != fingerprint
+
+
 def test_retrieval_targets_follow_file_tool_defaults_and_search_validation() -> None:
     import inspect
 

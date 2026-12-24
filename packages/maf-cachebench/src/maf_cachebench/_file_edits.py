@@ -585,6 +585,11 @@ def _search_term(pattern: str, facts: Sequence[FileFact]) -> str | tuple[int, in
     return term
 
 
+def _expected_line(edit: LineEdit) -> str | None:
+    expected = edit.get("expected_line")
+    return None if expected is None else expected.rstrip("\n")
+
+
 def _edit_target(
     arguments: Mapping[str, Any], facts: Sequence[FileFact]
 ) -> list[str | tuple[int, int]]:
@@ -595,7 +600,14 @@ def _edit_target(
         for version, value in enumerate((fact.current, *fact.stale))
         if value is not None
     }
-    encoded = json.dumps(dict(arguments), sort_keys=True)
+    normalized = dict(arguments)
+    if "edits" in arguments:
+        # The tool checks all lines before replacing any and rejects duplicate targets.
+        normalized["edits"] = [
+            (edit["line_number"], _expected_line(edit), edit["new_line"])
+            for edit in sorted(arguments["edits"], key=lambda edit: edit["line_number"])
+        ]
+    encoded = json.dumps(normalized, sort_keys=True)
     parts = re.split(rf"({_VALUE_PREFIX}-[0-9A-F]{{{_MARKER_DIGITS}}})", encoded)
     return [values.get(part, part) for part in parts]
 
@@ -708,9 +720,9 @@ class FileWorkspace:
             if not numbers or len(set(numbers)) != len(numbers):
                 return _NOT_EDITED.format(name=file_name)
             for edit in edits:
-                number, expected = edit["line_number"], edit.get("expected_line")
+                number, expected = edit["line_number"], _expected_line(edit)
                 if not 1 <= number <= len(lines) or (
-                    expected is not None and lines[number - 1].rstrip("\n") != expected.rstrip("\n")
+                    expected is not None and lines[number - 1].rstrip("\n") != expected
                 ):
                     return _NOT_EDITED.format(name=file_name)
             for edit in edits:
