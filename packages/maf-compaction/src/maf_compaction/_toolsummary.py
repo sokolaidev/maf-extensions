@@ -2506,6 +2506,7 @@ class CoverageSources:
     origins: dict[tuple[str | None, str], str | None]
     forms: dict[int, str | None] | None = None
     edits: dict[int, Message] = field(default_factory=dict[int, Message])
+    legacy_cites: dict[str, dict[str, str]] = field(default_factory=dict[str, dict[str, str]])
 
     def editing(self, message: Message) -> None:
         if self.handed is not None:
@@ -2589,6 +2590,8 @@ def _coverage_prefixes(
     lengths: set[int],
     recalls: dict[int, str],
     sources: CoverageSources,
+    *,
+    legacy: bool = False,
 ) -> dict[int, str]:
     # Records can jointly cover a group. Bind the entire ordered prefix once, including
     # occurrence boundaries, rather than copying all the evidence onto each exclusion.
@@ -2618,14 +2621,24 @@ def _coverage_prefixes(
                     )
                 )
             )
+            lineage = props.get(LINEAGE_KEY)
+            cites = props.get(RECORD_CITES_KEY)
+            if legacy and isinstance(lineage, str) and lineage in sources.legacy_cites and cites:
+                aliases = sources.legacy_cites[lineage]
+                if not isinstance(cites, list):
+                    return found
+                cites = [
+                    aliases.get(key, key) if isinstance(key, str) else key
+                    for key in cast(list[object], cites)
+                ]
             parts.append(
                 (
                     message.role,
                     message.message_id if durable_message_id(message.message_id) else None,
                     digest,
                     bool(_record_identity(message, recalls) or replaced),
-                    props.get(RECORD_CITES_KEY),
-                    props.get(LINEAGE_KEY),
+                    cites,
+                    lineage,
                 )
             )
         try:
@@ -4459,7 +4472,20 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         prefixes = _coverage_prefixes(
             messages, groups, {b.length for b in pending}, recalls, sources
         )
-        accepted = [batch for batch in pending if batch.digest == prefixes.get(batch.length)]
+        # A saved prefix binds the citations as they appeared when coverage was accepted.
+        legacy: dict[int, str] = {}
+        if sources.legacy_cites:
+            lengths = {b.length for b in pending if b.digest != prefixes.get(b.length)}
+            if lengths:
+                legacy = _coverage_prefixes(
+                    messages, groups, lengths, recalls, sources, legacy=True
+                )
+        accepted = [
+            batch
+            for batch in pending
+            if batch.digest
+            and batch.digest in (prefixes.get(batch.length), legacy.get(batch.length))
+        ]
         starts = {groups[i]["start_index"] for batch in accepted for i in batch.positions}
         tables = {groups[i]["start_index"] for batch in accepted for i, _, _ in batch.tables}
         if not starts and not tables:

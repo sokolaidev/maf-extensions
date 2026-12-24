@@ -5712,15 +5712,21 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         Returns whether anything was put back, the shed groups this pass may lose, and the
         prompt's size as the pass began and the records awaiting verification.
         """
-        # First, so an edit that merged or rewrote one of these records finds it.
-        written = self._replay_written_records(messages)
-        # A writer's marks and input labels need the edited form. Once covered, a group
-        # is no longer visible to either edit planner.
-        if written and self.tool_results.has_coverage_exclusions:
+        replayed_inputs = False
+
+        def restore_inputs() -> bool:
+            nonlocal replayed_inputs
             replayed_inputs, _ = self._replay_result_edits(messages, plan_new=False)
             if replayed_inputs:
                 self._remeasured(messages)
-        replayed = bool(written)
+            return replayed_inputs
+
+        # A writer's marks and input labels need the edited form. Once covered, a group
+        # is no longer visible to either edit planner.
+        written = self._replay_written_records(messages, restore_inputs=restore_inputs)
+        if written and not replayed_inputs and self.tool_results.has_coverage_exclusions:
+            restore_inputs()
+        replayed = bool(written) or replayed_inputs
 
         def verify_before_trim() -> None:
             if written:
@@ -6523,7 +6529,40 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 self._unwritten_groups.remove(old)
                 self._unwritten_groups.add(str(passed_over_key(messages, group)))
 
-    def _replay_written_records(self, messages: list[Message]) -> _ReplayedRecords:
+    def _upgrade_written_records(
+        self,
+        messages: list[Message],
+        groups: dict[str, dict[str, Any]],
+        restore_inputs: Callable[[], bool] | None,
+    ) -> None:
+        candidates = [
+            record
+            for record in self._written_records.values()
+            if record.anchor not in groups and not record.occurrences and record.source_digest
+        ]
+        if not candidates:
+            return
+        legacy = unique_tool_groups(messages, legacy=True)
+
+        def upgrade(record: SummarizerRecord) -> bool:
+            upgraded = record.rekeyed(messages, legacy, groups)
+            if upgraded is None:
+                return False
+            if upgraded.anchor not in self._written_records:
+                self._rekey_unwritten_groups(messages, record, legacy)
+                del self._written_records[record.anchor]
+                self._written_records[upgraded.anchor] = upgraded
+            return True
+
+        # Writers can have seen either side of an accepted in-place result edit.
+        retry = [record for record in candidates if record.anchor in legacy and not upgrade(record)]
+        if retry and restore_inputs is not None and restore_inputs():
+            for record in retry:
+                upgrade(record)
+
+    def _replay_written_records(
+        self, messages: list[Message], *, restore_inputs: Callable[[], bool] | None = None
+    ) -> _ReplayedRecords:
         """Put back each summarizer-written record a list lacks, behind the group it follows.
 
         The chain writes one on the list a call sends, and the stored history is then passed
@@ -6543,18 +6582,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if _is_written_record(message) and LINEAGE_KEY in message.additional_properties
         )
         groups = unique_tool_groups(messages)
-        legacy = None
+        self._upgrade_written_records(messages, groups, restore_inputs)
+        sources = pass_coverage.get()
         missing: list[SummarizerRecord] = []
-        for record in list(self._written_records.values()):
-            if record.anchor not in groups and not record.occurrences and record.source_digest:
-                if legacy is None:
-                    legacy = unique_tool_groups(messages, legacy=True)
-                upgraded = record.rekeyed(messages, legacy, groups)
-                if upgraded is not None and upgraded.anchor not in self._written_records:
-                    self._rekey_unwritten_groups(messages, record, legacy)
-                    del self._written_records[record.anchor]
-                    self._written_records[upgraded.anchor] = upgraded
-                    record = upgraded
+        for record in self._written_records.values():
+            if record.output_anchor and record.cites and sources is not None:
+                sources.legacy_cites[record.lineage] = {
+                    key: old
+                    for key, _ in record.cites
+                    if (group := groups.get(key)) is not None
+                    and (old := tool_group_key(messages, group, legacy=True)) is not None
+                }
             output = present.get(record.record_id) or present.get(record.lineage)
             if output is None:
                 missing.append(record)

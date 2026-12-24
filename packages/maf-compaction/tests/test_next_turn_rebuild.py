@@ -13,14 +13,15 @@ from copy import deepcopy
 
 import pytest
 from agent_framework import Message
-from agent_framework._compaction import group_messages
+from agent_framework._compaction import EXCLUDED_KEY, group_messages
 from test_background_record_merges import running
 from test_merge_cache_timing import CACHE_SECONDS, NOW
 from test_record_budget import _size, _Summarizer, _tool_group
 from test_summarizer_records import _GROUPS, _record_of, _stopped, _written
 from test_summarizer_records import _history as _write_history
+from test_superseded import OMIT_TOOLS, _read, _write
 
-from maf_compaction import observe_record_merges
+from maf_compaction import maf_file_access_succeeded, observe_record_merges
 from maf_compaction._composed import _RecordMergeWork
 from maf_compaction._summarizer_records import PreparedWrite, passed_over_key, unique_tool_groups
 from maf_compaction._toolsummary import RECORD_CITES_KEY, active_record_groups
@@ -116,6 +117,60 @@ async def test_an_occurrence_keyed_record_survives_upgrade_and_the_next_restore(
         strategy = _stopped(summarizer, budget=10_000)
         strategy.restore_session_state(state)
     assert not summarizer.requests
+
+
+@pytest.mark.parametrize("edited", [False, True])
+async def test_upgrade_restores_coverage_below_the_trigger_even_after_a_saved_edit(edited):
+    state = _legacy_strategy(_Summarizer()).session_state()
+    original = _write_history(3)
+    _in_run(original[4:8] if edited else original)
+    prefix = "6386db257fd87e275d1ae4a24cf8d57b863ec70c960a1a002983db70106a86c8"
+    if edited:
+        original[2:4] = _read("read")
+        original[-1:-1] = _write("write")
+        record = state["written_records"][0]
+        record["source_calls"][0] = (
+            "5fbfd56a9a304c040f93a63a83c4fb00475b943cd36db4d767bb40038fcad72c"
+        )
+        record["source_digest"] = "2eee2132a5a9416096ea15c42278f7f96111a1a8331eaee3fd5b3d3168a775b4"
+        prefix = "155c3c4c1a5664cc6fa002334a9e9710bbf5fff3205d1fb81a47f4bd8a5bac6f"
+        state["decisions"]["resource_edits"] = [
+            [
+                '["result", "result-read", 0, "read", "418c80f33ba8c0f463d48b249e1d8adcab91fe51a23517ee346090f50442114d"]',
+                "write",
+            ]
+        ]
+    state["decisions"]["records"]["covered"] = [[4, prefix, [1, 2]]]
+    for _ in range(2):
+        messages = deepcopy(original)
+        strategy = _stopped(
+            _Summarizer(),
+            budget=10_000_000,
+            resource_tools=OMIT_TOOLS,
+            resource_succeeded=maf_file_access_succeeded,
+        )
+        strategy.restore_session_state(state)
+        await strategy(messages)
+        assert len(_written(messages)) == 1
+        assert [m.message_id for m in messages if m.additional_properties.get(EXCLUDED_KEY)] == [
+            "c1",
+            "r1",
+            "c2",
+            "r2",
+        ]
+        state = json.loads(json.dumps(strategy.session_state()))
+
+
+async def test_upgrade_does_not_restore_exclusions_from_a_mismatched_prefix():
+    strategy = _legacy_strategy(_Summarizer())
+    state = strategy.session_state()
+    state["decisions"]["records"]["covered"] = [[4, "0" * 64, [1, 2]]]
+    restored = _stopped(_Summarizer(), budget=10_000_000)
+    restored.restore_session_state(state)
+    messages = _in_run(_write_history(3))
+    await restored(messages)
+    assert len(_written(messages)) == 1
+    assert not any(m.additional_properties.get(EXCLUDED_KEY) for m in messages)
 
 
 @pytest.mark.parametrize("skipped", [True, False])
