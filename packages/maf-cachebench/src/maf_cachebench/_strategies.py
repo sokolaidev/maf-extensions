@@ -45,7 +45,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 from agent_framework import (
@@ -78,6 +78,8 @@ from maf_compaction import (
     AnchoredCompactionStrategy,
     MediaTokenEstimator,
     MinimumGainAnchoredCompactionStrategy,
+    ResourceTool,
+    SummaryRequestLimiter,
     SupersededResourceCompactionStrategy,
     SupersedeKey,
     ToolResultAnchoredSummarizationCompactionStrategy,
@@ -214,8 +216,20 @@ class StrategyOptions:
     token_budget_fraction: float = 0.5
     summarizer: SupportsChatGetResponse[Any] | None = None
     compaction: CompactionOptions = field(default_factory=CompactionOptions)
+    summary_limiter: SummaryRequestLimiter | None = field(
+        default=None, init=False, compare=False, repr=False
+    )
 
     def __post_init__(self) -> None:
+        if self.compaction.summary_tokens_per_minute is not None:
+            object.__setattr__(
+                self,
+                "summary_limiter",
+                SummaryRequestLimiter(
+                    self.compaction.summary_tokens_per_minute,
+                    max_parallel_summary_requests=self.compaction.max_parallel_summary_requests,
+                ),
+            )
         base = self.tokenizer
         if isinstance(base, MediaTokenEstimator) and isinstance(
             base.estimate_media, FixtureMediaEstimate
@@ -405,12 +419,13 @@ def _build_tool_summary_anchored(
         coverage_share=options.coverage_share,
         record_target_tokens=options.record_target_tokens,
         fallback=_build_anchored(options),
+        result_token_cache_bytes=options.compaction.result_token_cache_bytes,
         **options.rewrite_kwargs(),
     )
 
 
 def _build_user_summary_anchored(
-    options: StrategyOptions, *, remembered_requests: int = 1
+    options: StrategyOptions, *, composed: bool = False
 ) -> UserTurnAnchoredSummarizationCompactionStrategy:
     """Return the strategy that compacts the user's own turns.
 
@@ -425,8 +440,7 @@ def _build_user_summary_anchored(
     configured separately, so subtracting a second margin here would make the flag mean
     something other than what it says.
 
-    ``remembered_requests`` is the composed row's, and the single row leaves it at one: see the
-    user-turn strategy's constructor.
+    The composed row uses boundary summaries and remembers the two most recent requests.
 
     Raises:
         ValueError: If no summarizer client was configured.
@@ -444,23 +458,39 @@ def _build_user_summary_anchored(
         keep_tail_user_turns=options.keep_tail_user_turns,
         trigger_fraction=options.user_trigger_fraction,
         min_band_share=options.user_min_band_share,
-        summary_mode=options.user_summary_mode,
-        remembered_requests=remembered_requests,
+        summary_mode=SUMMARY_MODE_BOUNDARY if composed else options.user_summary_mode,
+        remembered_requests=2 if composed else 1,
+        summary_limiter=options.summary_limiter,
         **options.compaction.summary_kwargs(),
         **media_kwargs(options.compaction.media_profile),
     )
 
 
 def _resource_kwargs(options: StrategyOptions) -> dict[str, Any]:
-    """The composed row's superseded-stage arguments, or none at all when it is off."""
-    if options.compaction.resource_tools == ResourceToolSet.NONE:
-        return {}
-    return {
-        "resource_tools": MAF_FILE_ACCESS_TOOLS,
-        "resource_succeeded": maf_file_access_succeeded,
-        "resources_read": maf_file_access_resources_read,
-        "resources_changed": file_resources_changed,
-    }
+    """Combine the file preset and additional read-only tools for the composed row."""
+    controls = options.compaction
+    tools = [
+        ResourceTool(
+            name,
+            repeated_results=True,
+            repeated_result_min_chars=controls.repeated_result_min_chars,
+        )
+        for name in controls.repeated_result_tools.split(",")
+        if name
+    ]
+    hooks: dict[str, Any] = {}
+    if controls.resource_tools == ResourceToolSet.MAF_FILE_ACCESS:
+        tools.extend(MAF_FILE_ACCESS_TOOLS)
+        hooks.update(
+            resource_succeeded=maf_file_access_succeeded,
+            resources_read=maf_file_access_resources_read,
+            resources_changed=file_resources_changed,
+        )
+    return dict(
+        resource_tools=tuple(tools),
+        resource_max_reread_ratio=controls.resource_max_reread_ratio,
+        **hooks,
+    )
 
 
 def _build_superseded_resource(options: StrategyOptions) -> CompactionStrategy:
@@ -472,6 +502,7 @@ def _build_superseded_resource(options: StrategyOptions) -> CompactionStrategy:
     """
     return SupersededResourceCompactionStrategy(
         MAF_FILE_ACCESS_TOOLS,
+        max_reread_ratio=options.compaction.resource_max_reread_ratio,
         succeeded=maf_file_access_succeeded,
         resources_read=maf_file_access_resources_read,
         resources_changed=file_resources_changed,
@@ -516,9 +547,7 @@ def build_composed(
     return strategy_type(
         tokenizer=options.tokenizer,
         tool_results=_build_tool_summary_anchored(options),
-        user_turns=_build_user_summary_anchored(
-            replace(options, user_summary_mode=SUMMARY_MODE_BOUNDARY), remembered_requests=2
-        ),
+        user_turns=_build_user_summary_anchored(options, composed=True),
         harder_attempts=options.record_harder_attempts,
         chain_gain_fraction=options.chain_gain_fraction,
         overflow_policy=cast(Literal["shed", "raise"], options.compaction.overflow_policy),
@@ -531,6 +560,15 @@ def build_composed(
         supersede_key=supersede_key,
         record_request_input_tokens=options.compaction.record_request_input_tokens,
         rewrite_gain_fraction=options.compaction.rewrite_gain_fraction,
+        summarizer_records=options.compaction.summarizer_records,
+        record_write_seconds=options.compaction.record_write_seconds,
+        worker_record_write_seconds=options.compaction.worker_record_write_seconds,
+        merge_cache_seconds=options.compaction.merge_cache_seconds,
+        merges_across_reasoning=options.compaction.merges_across_reasoning,
+        drop_records_over_budget=options.compaction.drop_records_over_budget,
+        state_record_budget=options.compaction.state_record_budget,
+        refetchable_tools=tuple(filter(None, options.compaction.refetchable_tools.split(","))),
+        **options.compaction.record_pressure_kwargs(),
         **_resource_kwargs(options),
     )
 

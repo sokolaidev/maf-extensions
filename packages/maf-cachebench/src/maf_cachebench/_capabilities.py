@@ -30,13 +30,29 @@ from maf_compaction import (
 )
 
 from ._capability_fixtures import FixtureClient, FixtureSummarizer, media_history, result_history
-from ._configuration import CompactionOptions
+from ._configuration import SUPPORTS_RECORD_RECOVERY, CompactionOptions
 from ._lifecycle import LiveBinding, SessionExperiment
 from ._live import UsageRecorder, build_live_agent
 from ._providers import ProviderRuntime
 from ._recall_pressure import pending_record_pressure
+from ._record_scenarios import (
+    forced_record_retry,
+    parallel_rounds,
+    prompt_policy,
+    reachable_savings,
+    record_judgments,
+    record_pressure,
+    record_recovery,
+    record_writing,
+    skill_unload,
+    split_answers,
+    token_reuse,
+    tool_retention,
+    user_witness,
+)
 from ._strategies import StrategyOptions, build_strategy
 from ._view_scenarios import file_view_rollback, superseded_state
+from ._warm_merges import warm_merges
 
 PERSISTENCE_SCENARIOS = (
     "fenced",
@@ -56,7 +72,22 @@ COMPARISONS = {
     "file_view_rollback": file_view_rollback,
     "pending_record_pressure": pending_record_pressure,
     "superseded_state": superseded_state,
+    "tool_retention": tool_retention,
+    "record_pressure": record_pressure,
+    "token_reuse": token_reuse,
+    "skill_unload": skill_unload,
+    "record_judgments": record_judgments,
+    "prompt_policy": prompt_policy,
+    "user_witness": user_witness,
+    "warm_merges": warm_merges,
+    "parallel_rounds": parallel_rounds,
+    "record_writing": record_writing,
+    "split_answers": split_answers,
+    "forced_record_retry": forced_record_retry,
 }
+if SUPPORTS_RECORD_RECOVERY:
+    COMPARISONS.update(record_recovery=record_recovery, reachable_savings=reachable_savings)
+
 SCENARIOS = (
     *PERSISTENCE_SCENARIOS,
     "persisted_view",
@@ -535,7 +566,7 @@ async def run_capability_scenario(
     try:
         if scenario in COMPARISONS:
             resolved, observations, checks = await COMPARISONS[scenario]()
-            configuration = {"fixture_version": 1}
+            configuration = {"fixture_version": 2 if scenario == "file_view_rollback" else 1}
         elif scenario in PERSISTENCE_SCENARIOS:
             resolved, observations, checks = await _persistence(
                 scenario,

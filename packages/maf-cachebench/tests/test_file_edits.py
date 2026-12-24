@@ -53,9 +53,17 @@ from maf_cachebench._file_edits import (
     _arguments,
     _Planted,
     build_live_file_scenario,
+    file_tool_target,
 )
 from maf_cachebench._live import _strategy_notes
-from maf_cachebench._live_cli import _LEGEND, _aggregate, _flags, _workload_settings
+from maf_cachebench._live_cli import (
+    _LEGEND,
+    CellStats,
+    _aggregate,
+    _control_message_gap,
+    _flags,
+    _workload_settings,
+)
 from maf_cachebench._live_cli import build_parser as _live_parser
 from maf_cachebench._metrics import serialize_message
 from maf_cachebench._recall_cli import (
@@ -299,7 +307,7 @@ async def test_the_counts_reach_the_flags_the_record_and_the_legend() -> None:
     labels = {"RESSHORT", "ARGSHORT", "RESCHARS", "READHOOK", "CHANGEHOOK"}
     assert labels <= set(COUNTER_LABELS.values())
     assert all(any(f"{label}:<n>" in line for line in _LEGEND) for label in labels)
-    assert SCHEMA_VERSION == 31
+    assert SCHEMA_VERSION == 33
 
 
 async def test_seed_records_carry_the_counts_and_older_ones_read_zero() -> None:
@@ -560,6 +568,139 @@ def test_the_live_cli_selects_the_files_scenario_and_dry_runs_it(
     assert "scenario" not in _workload_settings(_live_parser().parse_args(["x"])).to_dict()
 
 
+def test_live_replacements_preserve_literal_line_endings() -> None:
+    scenario = build_live_file_scenario(salt="edits", body_tokens=200)
+    planted = _Planted.plant("edits", 200)
+    for position, (op, index, version) in enumerate(_PLAN):
+        if op.value in {"replace", "replace_line"}:
+            expected = _arguments(planted, op, index, version)
+            assert json.dumps(expected) in scenario.transcript.turns[position].request[0].text
+
+
+@pytest.mark.parametrize(
+    ("op", "change"),
+    [
+        ("batch", {"suffixes": {"a": "longer", "b": "second"}}),
+        ("replace_line", {"edits": [{"line_number": 2, "new_line": "x"}]}),
+        ("replace_line", {"edits": [{"line_number": n, "new_line": "x"} for n in (1, 2)]}),
+        ("replace_line", {"edits": [{"line_number": 1, "new_line": "y"}]}),
+        ("replace", {"new_string": "other"}),
+        ("replace", {"old_string": "other"}),
+        ("replace", {"replace_all": True}),
+        ("write", {"content": "other"}),
+        ("write", {"overwrite": False}),
+    ],
+)
+def test_mutation_targets_include_requested_edits(op: str, change: dict[str, Any]) -> None:
+    planted = _Planted.plant("mutations", 200)
+    item = next(item for item in _PLAN if item[0].value == op)
+    tool = FUNCTIONS[item[0]]
+    args = _arguments(planted, *item)
+    if op == "batch":
+        args["suffixes"] = {"b": "second", "a": "first"}
+    elif op == "replace_line":
+        args["edits"] = [{"line_number": 1, "new_line": "x"}]
+    original = file_tool_target(tool, args, planted.facts())
+    assert original != file_tool_target(tool, args | change, planted.facts())
+    if op == "batch":
+        args["suffixes"] = {"a": "first", "b": "second"}
+        assert original == file_tool_target(tool, args, planted.facts())
+
+
+def test_equivalent_line_edits_match_the_workspace() -> None:
+    name = "config.yaml"
+    tool = FileAccessProvider.REPLACE_LINES_TOOL_NAME
+    first = {"line_number": 1, "new_line": "changed\n", "expected_line": "first"}
+    second = {"line_number": 2, "new_line": "updated\n"}
+
+    def apply(edits: list[dict[str, Any]]) -> tuple[str, str]:
+        workspace = FileWorkspace()
+        workspace.files[name] = "first\nsecond\n"
+        replace_lines = next(fn for fn in workspace.tools() if fn.__name__ == tool)
+        replace_lines(name, edits)
+        target = file_tool_target(tool, {"file_name": name, "edits": edits}, ())
+        return workspace.files[name], target
+
+    expected, fingerprint = apply([first, second])
+    assert expected == "changed\nupdated\n"
+    for equivalent in (
+        [first, dict(second, expected_line=None)],
+        [dict(first, expected_line="first\n"), second],
+        [second, first],
+    ):
+        actual, target = apply(equivalent)
+        assert actual == expected
+        assert target == fingerprint
+    for different in (
+        [dict(first, new_line="changed"), second],
+        [first, dict(second, expected_line="")],
+        [dict(first, expected_line="first\r\n"), second],
+    ):
+        actual, target = apply(different)
+        assert actual != expected
+        assert target != fingerprint
+
+
+def test_retrieval_targets_follow_file_tool_defaults_and_search_validation() -> None:
+    import inspect
+
+    tools = {tool.__name__: tool for tool in FileWorkspace().tools()}
+
+    def target(tool: str, *args: Any, **kwargs: Any) -> str:
+        arguments = inspect.signature(tools[tool]).bind(*args, **kwargs).arguments
+        return file_tool_target(tool, arguments, ())
+
+    lines = FileAccessProvider.READ_LINES_TOOL_NAME
+    assert target(lines, "a", 3) == target(lines, file_name="a", start_line=3, end_line=None)
+    assert target(lines, "a", 3) != target(lines, "a", 3, 5)
+    grep = FileAccessProvider.GREP_TOOL_NAME
+    assert target(grep, "Needle", None, "/src/") == target(
+        grep, regex_pattern="needle", glob_pattern="*", directory="src"
+    )
+
+    def search(salt: str) -> str:
+        planted = _Planted.plant(salt, 200)
+        term = planted.values[0][0].split("-")[1]
+        return file_tool_target(grep, {"regex_pattern": term}, planted.facts())
+
+    # A leading digit causes the file tool to refuse the search.
+    assert search("control") != search("control1")
+
+
+async def test_retrieval_workloads_compare_ranges_and_salted_searches() -> None:
+    async def cell(salt: str, strategy: str, **changes: Any) -> CellStats:
+        scenario = build_live_file_scenario(salt=salt, body_tokens=200)
+        planted = _Planted.plant(salt, 200)
+        arguments = [_arguments(planted, op, index, version) for op, index, version in _PLAN]
+        search = next(args for args in arguments if "regex_pattern" in args)
+        search["regex_pattern"] = planted.values[0][0].split("-")[1]
+        lines = next(args for args in arguments if "start_line" in args)
+        for key, value in changes.items():
+            (lines if key in lines else search)[key] = value
+        outcome = await run_live(
+            ProviderRuntime(client=_FileModel(arguments, "answer"), model="stub"),
+            strategy_name="none",
+            options=_options(),
+            scenario=scenario,
+            probe_repeats=1,
+        )
+        assert outcome.error is None
+        return _aggregate(strategy, [_record(outcome, scenario, strategy=strategy)])
+
+    control = await cell("control1", "none")
+    equivalent = await cell("beta", "composed", directory="", glob_pattern="*")
+    assert _control_message_gap([control, equivalent]) is None
+    for changes in (
+        {"start_line": 2},
+        {"end_line": 6},
+        {"directory": "src"},
+        {"glob_pattern": "*.md"},
+        {"regex_pattern": "current_value"},
+    ):
+        changed = await cell("beta", "composed", **changes)
+        assert _control_message_gap([control, changed]) == "tools", changes
+
+
 async def test_every_probe_repeat_starts_from_the_seed_files() -> None:
     scenario = build_live_file_scenario(salt="probe", body_tokens=200)
     planted = _Planted.plant("probe", 200)
@@ -601,6 +742,13 @@ async def test_main_accuracy_scores_the_value_a_failed_edit_left() -> None:
     )
     assert outcome.error is None
     assert outcome.file_facts[1].current == kept, "the refused edit left the earlier value"
+    trace = outcome.compaction_diagnostics["workload_tools"]
+    (write,) = trace[0]
+    (refused,) = trace[last_edit]
+    assert write.startswith(f"file_access_write:{first.file_name}@")
+    assert write.endswith(f":{first.file_name}")
+    assert refused.startswith(f"file_access_replace_lines:{second.file_name}@")
+    assert refused.endswith(":")
     record = _record(outcome, scenario, strategy="none")
     assert record.correctness_samples == (1.0, 1.0)
     assert (record.files_current, record.files_stale, record.files_missing) == (6, 0, 0)

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -45,6 +46,7 @@ __all__ = [
     "build_file_edit_scenario",
     "build_live_file_scenario",
     "file_question",
+    "file_tool_target",
     "score_file_answer",
     "file_resources_changed",
 ]
@@ -370,8 +372,7 @@ def _instruction(planted: _Planted, op: _Op, index: int, version: int) -> str:
     """The user turn that directs the live model to make exactly this call."""
     file_name = _FILES[index]
     tool = _FUNCTIONS[op]
-    values = planted.values[index]
-    if op in (_Op.SEARCH, _Op.BATCH):
+    if op in (_Op.SEARCH, _Op.BATCH, _Op.REPLACE, _Op.REPLACE_LINE):
         arguments = _arguments(planted, op, index, version)
         return f"Call {tool} with these arguments: {json.dumps(arguments)}."
     if op in (_Op.WRITE, _Op.FAILED_WRITE):
@@ -383,15 +384,7 @@ def _instruction(planted: _Planted, op: _Op, index: int, version: int) -> str:
         )
     if op is _Op.READ:
         return f"Call {tool} to read `{file_name}`."
-    if op is _Op.SLICE:
-        return f"Call {tool} to read lines 1 to {_SLICE_END} of `{file_name}`."
-    old, new = (f"{_VALUE_KEY}={values[version - 1]}", f"{_VALUE_KEY}={values[version]}")
-    if op is _Op.REPLACE:
-        return f"Call {tool} on `{file_name}` with old_string `{old}` and new_string `{new}`."
-    return (
-        f"Call {tool} on `{file_name}` with one edit: line_number 1, expected_line `{old}` "
-        f"followed by a newline, new_line `{new}` followed by a newline."
-    )
+    return f"Call {tool} to read lines 1 to {_SLICE_END} of `{file_name}`."
 
 
 class _Script:
@@ -574,6 +567,73 @@ class LineEdit(TypedDict):
     expected_line: NotRequired[str | None]
 
 
+def _search_prefix(directory: str | None) -> str:
+    return directory.strip("/") + "/" if directory else ""
+
+
+def _search_term(pattern: str, facts: Sequence[FileFact]) -> str | tuple[int, int, str]:
+    # The identifier after the hyphen varies by row even for the same file version.
+    term = pattern.casefold()
+    for index, fact in enumerate(facts):
+        for version, value in enumerate((fact.current, *fact.stale)):
+            if value is not None:
+                marker = value.casefold()
+                if term == marker:
+                    return index, version, "marker"
+                if term == marker.removeprefix(f"{_VALUE_PREFIX}-".casefold()):
+                    return index, version, "identifier"
+    return term
+
+
+def _expected_line(edit: LineEdit) -> str | None:
+    expected = edit.get("expected_line")
+    return None if expected is None else expected.rstrip("\n")
+
+
+def _edit_target(
+    arguments: Mapping[str, Any], facts: Sequence[FileFact]
+) -> list[str | tuple[int, int]]:
+    # Keep literal text distinct from a planted value's stable file and version.
+    values = {
+        value: (index, version)
+        for index, fact in enumerate(facts)
+        for version, value in enumerate((fact.current, *fact.stale))
+        if value is not None
+    }
+    normalized = dict(arguments)
+    if "edits" in arguments:
+        # The tool checks all lines before replacing any and rejects duplicate targets.
+        normalized["edits"] = [
+            (edit["line_number"], _expected_line(edit), edit["new_line"])
+            for edit in sorted(arguments["edits"], key=lambda edit: edit["line_number"])
+        ]
+    encoded = json.dumps(normalized, sort_keys=True)
+    parts = re.split(rf"({_VALUE_PREFIX}-[0-9A-F]{{{_MARKER_DIGITS}}})", encoded)
+    return [values.get(part, part) for part in parts]
+
+
+def file_tool_target(tool: str, arguments: Mapping[str, Any], facts: Sequence[FileFact]) -> str:
+    """Identify file work without persisting arbitrary model-supplied strings."""
+    name = arguments.get("file_name")
+    if tool == FileAccessProvider.GREP_TOOL_NAME:
+        target = (
+            arguments["regex_pattern"].isidentifier(),
+            _search_term(arguments["regex_pattern"], facts),
+            arguments.get("glob_pattern") or "*",
+            _search_prefix(arguments.get("directory")),
+        )
+    elif tool == FileAccessProvider.READ_LINES_TOOL_NAME:
+        target = (name, arguments["start_line"], arguments.get("end_line"))
+    elif tool == FileAccessProvider.READ_TOOL_NAME:
+        target = (name,)
+    else:
+        target = _edit_target(arguments, facts)
+    digest = hashlib.sha256(json.dumps(target).encode()).hexdigest()
+    if any(f.file_name == name for f in facts):
+        return f"{name}@{digest}"
+    return digest
+
+
 class FileWorkspace:
     """An in-memory file store behind tools named and worded as ``FileAccessProvider``'s.
 
@@ -660,9 +720,9 @@ class FileWorkspace:
             if not numbers or len(set(numbers)) != len(numbers):
                 return _NOT_EDITED.format(name=file_name)
             for edit in edits:
-                number, expected = edit["line_number"], edit.get("expected_line")
+                number, expected = edit["line_number"], _expected_line(edit)
                 if not 1 <= number <= len(lines) or (
-                    expected is not None and lines[number - 1].rstrip("\n") != expected.rstrip("\n")
+                    expected is not None and lines[number - 1].rstrip("\n") != expected
                 ):
                     return _NOT_EDITED.format(name=file_name)
             for edit in edits:
@@ -677,7 +737,7 @@ class FileWorkspace:
             if not regex_pattern.isidentifier():
                 return "Could not search files: the benchmark supports literal identifiers."
             entries: list[dict[str, Any]] = []
-            prefix = directory.strip("/") + "/" if directory else ""
+            prefix = _search_prefix(directory)
             for name, body in self.files.items():
                 if not name.startswith(prefix) or not fnmatchcase(
                     name[len(prefix) :], glob_pattern or "*"

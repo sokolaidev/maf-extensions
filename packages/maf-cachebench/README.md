@@ -42,6 +42,8 @@ A provider is selected as `provider` or `provider:model`, so two models on one p
 | `mistral` | `MISTRAL_API_KEY`, `MISTRAL_CHAT_MODEL` |
 | `ollama` | `OLLAMA_MODEL`, optionally `OLLAMA_HOST` and `OLLAMA_API_KEY`; this provider caches and never reports it |
 
+For a local Ollama daemon, set `OLLAMA_HOST=http://127.0.0.1:11434` and use the full model tag. Cachebench lets Ollama select tools automatically. `--no-ollama-think` disables thinking on both the agent and summarizer unless the summary options override it. Check `nofetch` for missed lookups and `TOOLS` for workload differences. Pinned record merge qualification requires a provider that can require a named tool.
+
 Prices are passed as `--price-input`, `--price-cached` and `--price-output` per million tokens, except on OpenRouter where they are discovered.
 
 ## A first run
@@ -80,6 +82,13 @@ cachebench_live foundry:gpt-5.6-luna --dry-run \
 | Summary requests | `--summary-options-json`, `--retry-without-summary-options`, `--summary-timeout-seconds` |
 | Summary backoff | `--max-consecutive-summary-failures` and `--summary-backoff-seconds`, set together |
 | Summary prompts | `--user-summary-prompt`, `--user-fold-prompt`, `--record-merge-prompt` |
+| Recall and views | `--keep-record-ask`, `--no-stored-view-covers-run` with `--view-mode persisted` |
+| Record writing | `--no-summarizer-records`, `--record-write-seconds`, `--worker-record-write-seconds`, `--no-state-record-budget` |
+| With background merges | `--merge-cache-seconds`, `--merges-across-reasoning`, `--defer-stored-chain` |
+| Tool results | `--result-token-cache-bytes`, `--refetchable-tools`, `--repeated-result-tools`, `--repeated-result-min-chars`, `--resource-max-reread-ratio` |
+| Record pressure | `--drop-records-over-budget` permits dropping older records as a last resort. Off by default. |
+| Summarizer concurrency | `--summary-tokens-per-minute` with optional `--max-parallel-summary-requests`. Set an output cap in `--summary-options-json` to allow overlap. |
+| With compaction 0.44 | `--background-chain-seconds`, `--over-budget-target-fraction`, `--skip-record-work-that-cannot-fit` |
 | Composed overflow | `--overflow-policy shed\|raise`, `--estimate-margin` |
 | Request lifecycle | `--session-mode memory\|roundtrip\|restart`, `--history-mode incremental\|replay`, `--stream` |
 | Composed views | `--view-mode default\|carried\|persisted`, `--log-compaction` |
@@ -133,12 +142,26 @@ uv run cachebench_capabilities --scenario media_select_pdf --media-tokens 800
 uv run cachebench_capabilities --scenario result_invalid
 ```
 
-Choose a new output filename for each run. Each row identifies itself as `cachebench_capability`, schema 1, with its evidence type, fixture version, package/Python versions, resolved controls, observations and individual checks. The file-backed comparison records `offline_local_file` evidence. The other fixtures use `offline_simulated`. Live cost and cache records use schema 28. The reader accepts schemas 2–27 and preserves the settings recorded by each writer.
+Choose a new output filename for each run. Each row identifies itself as `cachebench_capability`, schema 1, with its evidence type, fixture version, package/Python versions, resolved controls, observations and individual checks. The file-backed comparison records `offline_local_file` evidence. The other fixtures use `offline_simulated`. Live cost and cache records use schema 33. The reader accepts schemas 2–33 and preserves the settings recorded by each writer.
 
 | Scenario | Observation |
 | --- | --- |
 | `fenced`, `stale` | Non-None token forwarding and atomic simulated stale-token rejection |
-| `file_view_rollback` | A file-backed restart, in-place host rewrite, warm reuse and rollback. Reports pass mode, shared prefix and elapsed compaction time. |
+| `tool_retention` | Compare full copies, identical read-only results, a zero reread limit and refetch notices. Count surviving values, held edits and estimated prompt tokens. |
+| `record_recovery` (0.44) | Compare two overflow targets, verify that a quoted older record survives, and count records restored after a large result becomes a notice. |
+| `reachable_savings` (0.44) | Compare requests made and skipped after learning how much a merge could save. |
+| `warm_merges` | Wait for a background answer during the lookup, then compare immediate application with a warm-cache hold. Both arms check the four values at the model input. |
+| `parallel_rounds` | Compare projected prompts and elapsed time for six rounds of paired tool calls with a carried view and a fresh strategy. |
+| `token_reuse` | Count writes and hits between two cold strategies sharing an in-memory token store, including the empty token set. |
+| `forced_record_retry` | Reject the first forced answer, then check whether the next request extends the successful record prompt with and without the trailing ask. |
+| `record_pressure` | Veto record drops, allow it on the next pass and check which values remain when replaying the decision. |
+| `record_writing` | Compare shedding with summarizer writes after recall stops. A fixture judge flags a record that reverses a tool finding. |
+| `split_answers` | Compare a rewrite and a merge that each need multiple capped answers to retain 72 inventory values. |
+| `skill_unload` | Unload a skill already covered by a record, then replay without the record and check that the skill stays hidden. |
+| `record_judgments` | Compare bounded role decisions, reuse after restoring verdicts, a changed host policy and separate field and prose decisions. A shadow veto leaves the merge in place. |
+| `user_witness` | Check whether the closing user field confirms an omitted value, with and without a competing assignment. |
+| `prompt_policy` | Compare observing a source directive with enforcing a host veto before generation. |
+| `file_view_rollback` | A one-call content item, a file-backed restart, in-place host rewrite, warm reuse and rollback. Reports pass mode, shared prefix and elapsed compaction time. |
 | `pending_record_pressure` | Forced calls, locally estimated sent tokens and retained lookup values with over-budget recall enabled and disabled. Use `--pending-record-share 0.1` or `--pending-record-share none` in the live runner. |
 | `superseded_state` | Current task-list retention and tokens occupied by older versions with and without a supersession key. |
 | `persisted_view` | Both parts written, the same compacted prefix sent on the next request, a stale write rejected, and both parts removed on invalidation |
@@ -151,6 +174,10 @@ Choose a new output filename for each run. Each row identifies itself as `cacheb
 
 `--stream` applies to persistence cases. `all` always exercises `interrupted_stream` with streaming enabled; selecting that case alone requires `--stream`. Media/result cases apply the strategy directly and do not measure provider streaming. The persistence model fixtures report no billable usage. No result here qualifies real storage durability, distributed lease enforcement, provider cache behavior, model quality or live multimodal handling. Live provider measurements still require `cachebench_live` and suitable provider/workload qualification.
 
+The 0.44 comparisons appear only with a compaction build that provides those features. With 0.43, dropped records stay out of subsequent prompts. With 0.44, the strategy can restore them when a new edit frees space. The live flags `RECRESTORED` and `CHAINCANNOTFIT` count restorations and chains that skipped record work. Look in `compaction_diagnostics` for `reachable_savings` and the configured limiter's peak concurrency.
+
+Use comma-separated tool names for `--refetchable-tools` and `--repeated-result-tools`. Only designate tools that can safely repeat. The composed row can replace refetchable results with instructions to call again, even outside the usual band under pressure. The repeated-result policy retains the newest identical result. Use `--resource-max-reread-ratio 0` to hold edits that would disturb a cached suffix while under budget. Watch `REFETCH`, `RESHELD`, `RECWRITTEN`, `RECDROPPED` and `RECREJECTED` in the flags and inspect `compaction_diagnostics` for counts. The offline judges use scripted answers and send no data to an external model.
+
 Programmatic callers pass `CompactionOptions(...)` through `StrategyOptions(compaction=...)`. Existing record, user-summary, fold, coverage and chain controls remain available. Each option and the installed CacheBench, compaction and framework versions become part of the recorded cell identity. Schema 23 records also contain `compaction_diagnostics`, including forced-call failures, ignored pins, summary replay/skips and final recall-disabled state. Older records remain readable with unknown new settings and diagnostics; they are grouped separately.
 
 Each completed provider attempt is metered, including an attempt rejected and retried by recall middleware. Independent probes restore the complete supported strategy, middleware and gate state, including pin disablement and summary backoff. Costs from older schemas can undercount internal retries and should not be pooled with new runs.
@@ -159,7 +186,7 @@ Each completed provider attempt is metered, including an attempt rejected and re
 
 The composed row supports `--record-budget-share` (default `0.5`, or `none` to disable the share), `--chain-seconds` (default `30`, or `none` to disable the admission deadline), `--record-merge-split-depth` (default `2`) and `--rewrite-gain-fraction` (default `0.1`). A rewrite must save that fraction of its source records and satisfy the existing value-coverage check. Zero gain permits any smaller answer. Zero split depth disables smaller retries after a lossy or truncated batch.
 
-Pass `--background-record-merges` to `cachebench_live` to prepare record merges during tools on `tool_and_user_summary_anchored`. Both agent kinds support it with memory, round-trip or restart sessions, original-history replay and streaming. Other strategy rows keep their existing execution path. The first model call, user summaries, harder rewrites and budget enforcement remain foreground work. Only completed answers accepted by a foreground pass enter persisted history; run completion, failure, cancellation and stream closure discard outstanding work. The synthetic tools require no approval, so the harness approval wrapper is disabled.
+Pass `--background-record-merges` to `cachebench_live` to prepare record merges during tools on `tool_and_user_summary_anchored`. Both agent kinds support it with memory, round-trip or restart sessions, original-history replay and streaming. Other strategy rows keep their existing execution path. A completed answer must still pass the foreground checks. A cached session can retain late work across runs. With `--defer-stored-chain` the next sending pass can wait for work handed off by the stored pass. The synthetic tools require no approval, so the harness approval wrapper is disabled.
 
 Use `--tool-delay-seconds 1` to give each synthetic lookup one second of asynchronous work during which a background merge can complete. The default is zero; immediate tool fixtures may leave little opportunity for overlap. The delay applies equally to every live comparison row and is recorded with the controls.
 

@@ -26,10 +26,11 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import inspect
 import random
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Final, cast
 
@@ -78,6 +79,7 @@ from ._file_edits import (
     FileFact,
     FileVerdict,
     FileWorkspace,
+    file_tool_target,
     score_file_answer,
 )
 from ._lifecycle import (
@@ -342,7 +344,7 @@ code would score as recall without the fact ever being in context.
 
 _INSTRUCTIONS: Final[str] = (
     "You are a meticulous engineering assistant. Follow every stated requirement exactly. "
-    "When the user asks you to look up deployment facts, call the lookup_deployment tool. "
+    "When the user asks for a deployment lookup, call the matching tool. "
     "Keep replies short unless asked otherwise."
 )
 
@@ -1199,13 +1201,8 @@ def _scope_tool(scope: str, result: str) -> Callable[[], str]:
 
     tool.__name__ = f"lookup_{scope}"
     tool.__doc__ = (
-        f"Look up the deployment facts for the {scope} deployment."
-        + chr(10)
-        + chr(10)
-        + "Returns:"
-        + chr(10)
-        + f"    The region code and fallback host for the {scope} deployment."
-        + chr(10)
+        f"Return the recorded identifiers and notes for the {scope} deployment. "
+        "Call only when the user explicitly requests this tool."
     )
     return tool
 
@@ -1384,6 +1381,7 @@ def build_live_agent(
     max_output_tokens: int,
     registry: SessionCompactionRegistry | None = None,
     background_record_merges: bool = True,
+    defer_stored_chain: bool = False,
 ) -> Agent[Any]:
     """Assemble the agent under test, with compaction wired the way the harness wires it.
 
@@ -1402,6 +1400,7 @@ def build_live_agent(
         max_context_window_tokens: Window the harness variant sizes its default against.
         max_output_tokens: Output reservation.
         registry: Session-owned compaction for per-call passes.
+        defer_stored_chain: Hand stored-pass requests to the session worker.
         background_record_merges: Prepare merges during tools when a registry is supplied.
 
     Returns:
@@ -1428,7 +1427,12 @@ def build_live_agent(
             *extra_middleware,
         ]
         if background_record_merges:
-            extra_middleware.insert(0, make_session_record_merge_middleware(registry))
+            extra_middleware.insert(
+                0,
+                make_session_record_merge_middleware(
+                    registry, defer_stored_chain=defer_stored_chain
+                ),
+            )
     request_middleware = CompactionMiddlewareProvider(
         [item for item in extra_middleware if isinstance(item, ChatMiddleware)] + [recorder]
     )
@@ -1875,6 +1879,7 @@ async def run_live(
     runtime_options = dict(runtime.options)
     if wants_client_side_history(runtime.client, allow_server_history=allow_server_history):
         runtime_options["store"] = False
+    # Each cell shares an allowance across rebuilt agents and independent probes.
     options = replace(options, record_target_tokens=record_target_tokens)
     merge_evidence = (
         MergeEvidence()
@@ -1893,6 +1898,7 @@ async def run_live(
     summarizer = options.summarizer if isinstance(options.summarizer, MeteredClient) else None
     tool_calls = 0
     scopes_called: list[str] = []
+    workload_tools: list[list[str]] = []
     checkpoint_index = (
         max(scenario.tool_turn_scopes, default=-1)
         if options.compaction.qualify_record_merges
@@ -1905,6 +1911,7 @@ async def run_live(
             nonlocal tool_calls
             tool_calls += 1
             scopes_called.append(scope)
+            workload_tools[-1].append(inner.__name__)
             if scope == checkpoint_scope:
                 if merge_evidence is not None and merge_evidence.checkpoint_turn:
                     merge_evidence.checkpoint_lookup_called = True
@@ -1945,11 +1952,24 @@ async def run_live(
     if workspace is not None:
 
         def _counted(inner: Callable[..., str]) -> Callable[..., str]:
+            signature = inspect.signature(inner)
+
             @functools.wraps(inner)
             def counted(*args: Any, **kwargs: Any) -> str:
                 nonlocal tool_calls
                 tool_calls += 1
-                return inner(*args, **kwargs)
+                bound = signature.bind(*args, **kwargs)
+                bound.apply_defaults()
+                name = file_tool_target(inner.__name__, bound.arguments, scenario.file_facts)
+                before = workspace.snapshot()
+                result = inner(*args, **kwargs)
+                changed = [
+                    f.file_name
+                    for f in scenario.file_facts
+                    if before.get(f.file_name) != workspace.files.get(f.file_name)
+                ]
+                workload_tools[-1].append(f"{inner.__name__}:{name}:{','.join(changed)}")
+                return result
 
             return counted
 
@@ -1982,6 +2002,7 @@ async def run_live(
                 forced_call_timeout_seconds=options.compaction.forced_call_timeout_seconds,
                 min_groups_before_repeat=options.compaction.min_groups_before_repeat,
                 pending_record_share=options.compaction.pending_record_share,
+                keep_record_ask=options.compaction.keep_record_ask,
                 trigger_fraction=recording.trigger_fraction,
                 record_max_tokens=record_max_tokens,
                 max_groups_before_record=max_groups_before_record,
@@ -1990,6 +2011,12 @@ async def run_live(
             )
 
         instructions = resolve_instructions(narration, retrieval_guidance=retrieval_guidance)
+        if workspace is not None:
+            instructions += (
+                " For each requested file operation, call the named tool exactly once."
+                " Do not retry failed operations. Answer the final question from history,"
+                " accounting for successful edits after the last read of each file."
+            )
         if cache_run_id is not None:
             cache_key = prompt_cache_key(cache_run_id)
             instructions = f"Benchmark run identifier {cache_key}.\n\n{instructions}"
@@ -2008,6 +2035,7 @@ async def run_live(
             max_output_tokens=options.max_output_tokens,
             registry=registry,
             background_record_merges=options.compaction.background_record_merges,
+            defer_stored_chain=options.compaction.defer_stored_chain,
         )
         return LiveBinding(agent, strategy, recall_middleware, gate)
 
@@ -2158,6 +2186,7 @@ async def run_live(
             The agent response, or None when the turn could not be sent at all.
         """
         nonlocal error, forced
+        workload_tools.append([])
         # Agent runs can persist incomplete tool exchanges before failing. Restore both
         # session and strategy state before retrying, so no unmatched tool call survives.
         before = snapshot_state(session)
@@ -2379,6 +2408,13 @@ async def run_live(
         replies=tuple(replies),
     )
     diagnostics: dict[str, Any] = {**experiment.totals, **experiment.observations}
+    if options.summary_limiter is not None and (
+        composed or strategy_name == "user_summary_anchored"
+    ):
+        diagnostics["summary_limiter"] = asdict(options.summary_limiter.stats)
+    if composed:
+        diagnostics["reachable_savings"] = getattr(strategy, "reachable_savings", None)
+    diagnostics["workload_tools"] = workload_tools
     diagnostics["background_record_merges"] = background
     diagnostics["view_mode"] = "carried" if background and view_mode == "default" else view_mode
     if experiment.view_store is not None:
@@ -2386,6 +2422,8 @@ async def run_live(
             "storage": "simulated_in_memory",
             "reads": dict(experiment.view_store.reads),
             "writes": dict(experiment.view_store.writes),
+            "read_seconds": experiment.view_store.read_seconds,
+            "write_seconds": experiment.view_store.write_seconds,
         }
     diagnostics["summarizer_requests_cancelled"] = summarizer.cancelled if summarizer else 0
     if merge_evidence is not None:
@@ -2509,6 +2547,7 @@ def build_live_scenario(
         filler_turns=filler_turns,
         filler_tokens=filler_tokens,
         bulk_in_user=True,
+        scoped_tools=True,
         tool_turns=tool_turns,
         filler_tool_turns=filler_tool_turns,
         narration=narration,

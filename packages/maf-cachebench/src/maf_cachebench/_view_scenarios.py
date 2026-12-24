@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 from typing import Any, cast
 
-from agent_framework import AgentSession, CharacterEstimatorTokenizer, ChatContext, Message
+from agent_framework import AgentSession, CharacterEstimatorTokenizer, ChatContext, Content, Message
 from agent_framework._compaction import apply_compaction
 from maf_compaction import (
     CompactionStack,
@@ -19,6 +19,7 @@ from maf_compaction import (
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     ToolResultRecallMiddleware,
     handed_form,
+    mark_per_call,
     set_preserved,
 )
 
@@ -74,6 +75,10 @@ async def file_view_rollback() -> tuple[dict[str, Any], dict[str, Any], dict[str
 
     async def run(registry: SessionCompactionRegistry, phase: str, *, rewrite: bool) -> None:
         context = ChatContext(model, deepcopy(raw), {}, session=session)
+        if phase == "seed":
+            context.messages[0].contents.append(
+                mark_per_call(Content.from_text("Only on this call."))
+            )
 
         async def send() -> None:
             async def compact(messages: list[Message]) -> bool:
@@ -140,6 +145,8 @@ async def file_view_rollback() -> tuple[dict[str, Any], dict[str, Any], dict[str
 
     final = [message.text for message in model.requests[-1]]
     checks = {
+        "per_call_only": "Only on this call." in model.requests[0][0].text
+        and all("Only on this call." not in request[0].text for request in model.requests[1:]),
         "pass_outcomes": [row["outcome"] for row in rows]
         == ["rebuilt", "restored", "carried", "rebuilt", "rebuilt", "restored"],
         "handed_rewrite_sent": any(m.text == "Ready for lookup." for m in model.requests[1]),

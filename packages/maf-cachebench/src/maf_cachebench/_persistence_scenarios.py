@@ -7,6 +7,7 @@ import json
 from collections import Counter
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from time import perf_counter
 from typing import Any, cast
 
 from maf_compaction import InMemoryViewStore, StoredView, ViewKey
@@ -19,14 +20,19 @@ class BenchmarkViewStore:
         self.parts = InMemoryViewStore()
         self.reads: Counter[str] = Counter()
         self.writes: Counter[str] = Counter()
+        self.read_seconds = self.write_seconds = 0.0
 
     async def read(self, key: ViewKey) -> StoredView | None:
+        start = perf_counter()
         value = await self.parts.read(key)
+        self.read_seconds += perf_counter() - start
         self.reads[str(key.part)] += 1
         return value
 
     async def write(self, key: ViewKey, data: dict[str, Any], *, etag: str | None) -> str:
+        start = perf_counter()
         version = await self.parts.write(key, data, etag=etag)
+        self.write_seconds += perf_counter() - start
         self.writes[str(key.part)] += 1
         return version
 
