@@ -2596,6 +2596,7 @@ def _coverage_prefixes(
     # Records can jointly cover a group. Bind the entire ordered prefix once, including
     # occurrence boundaries, rather than copying all the evidence onto each exclusion.
     prefix = hashlib.sha256()
+    carried: dict[str, str] = {}
     found: dict[int, str] = {}
     for length, group in enumerate(islice(groups, max(lengths)), 1):
         members = messages[group["start_index"] : group["end_index"] + 1]
@@ -2623,14 +2624,19 @@ def _coverage_prefixes(
             )
             lineage = props.get(LINEAGE_KEY)
             cites = props.get(RECORD_CITES_KEY)
-            if legacy and isinstance(lineage, str) and lineage in sources.legacy_cites and cites:
-                aliases = sources.legacy_cites[lineage]
-                if not isinstance(cites, list):
+            if legacy and isinstance(lineage, str) and cites:
+                if not isinstance(cites, list) or not all(
+                    isinstance(key, str) for key in cast(list[object], cites)
+                ):
                     return found
-                cites = [
-                    aliases.get(key, key) if isinstance(key, str) else key
-                    for key in cast(list[object], cites)
-                ]
+                cites = cast(list[str], cites)
+                if lineage in sources.legacy_cites:
+                    aliases = sources.legacy_cites[lineage]
+                    carried.update(aliases)
+                    cites = [aliases.get(key, key) for key in cites]
+                elif carried and _is_written_record(message) and cites == sorted(set(cites)):
+                    # A merge sorts its union after translating each source's marks.
+                    cites = sorted({carried.get(key, key) for key in cites})
             parts.append(
                 (
                     message.role,

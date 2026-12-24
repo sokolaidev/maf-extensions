@@ -5736,9 +5736,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         replayed = self.tool_results.replay_coverage(messages, before_trim=verify) or replayed
         # Those dropped before any edit; a walk drops the rest where each edit found them.
         dropped = self._keep_dropped(messages, before_edit=0, returned=False)
+        # A saved coverage prefix can include a merge carrying the translated marks.
+        sources = pass_coverage.get()
+        migrated = (
+            sources is not None
+            and bool(sources.legacy_cites)
+            and self.tool_results.has_coverage_exclusions
+        )
         edited, settled = (
             self._walk_record_edits(messages)
-            if _last_reasoning_index(messages) >= 0
+            if migrated or _last_reasoning_index(messages) >= 0
             else (False, False)
         )
         shed = self._keep_shedding(messages)

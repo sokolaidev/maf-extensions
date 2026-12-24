@@ -19,7 +19,7 @@ from test_merge_cache_timing import CACHE_SECONDS, NOW
 from test_record_budget import _size, _Summarizer, _tool_group
 from test_summarizer_records import _GROUPS, _record_of, _stopped, _written
 from test_summarizer_records import _history as _write_history
-from test_superseded import OMIT_TOOLS, _read, _write
+from test_superseded import OMIT_TOOLS, _read, _reasoning, _write
 
 from maf_compaction import maf_file_access_succeeded, observe_record_merges
 from maf_compaction._composed import _RecordMergeWork
@@ -222,7 +222,7 @@ def test_upgrade_updates_a_stored_output_before_the_next_turn_loses_its_ids(keep
     assert replayed.additional_properties[RECORD_CITES_KEY] == keys[1:]
 
 
-def test_upgrade_preserves_a_saved_merge_of_two_occurrence_keyed_records():
+def _legacy_merge():
     strategy = _legacy_strategy(_Summarizer())
     state = strategy.session_state()
     key = "0d5879f0190cc25ba3ad037b2a492222c0aa473d8248037c72d1808f42af682a"
@@ -243,7 +243,46 @@ def test_upgrade_preserves_a_saved_merge_of_two_occurrence_keyed_records():
     _size(stored)
     merged = "Results: CODE-0001, CODE-0002 and CODE-0003."
     assert strategy._accept_record(stored, active_record_groups(stored), merged, "lookups")
+    return strategy, first, second, merged
 
+
+@pytest.mark.parametrize("reasoning", [False, True])
+async def test_upgrade_replays_coverage_saved_after_a_merge_sorted_its_citations(reasoning):
+    strategy, _, _, _ = _legacy_merge()
+    state = strategy.session_state()
+    key = "7a853dea413f57ffc23e880278fa97e08b62a9488480f5d65565cd43958e07d1"
+    state["written_records"].append(
+        {
+            "anchor": key,
+            "text": "lookup_4 returned CODE-0004.",
+            "tools": ["lookup_4"],
+            "source_calls": [key],
+            "source_digest": "1c01ccde77553f8428d40c097383a83c882660b3ec190f32c5c806e2ef0e0211",
+        }
+    )
+    state["decisions"]["records"]["covered"] = [
+        [4, "6386db257fd87e275d1ae4a24cf8d57b863ec70c960a1a002983db70106a86c8", [1, 2]],
+        [6, "629a343a85107ababf2e8236f2e35a9e3680b5db1b4f43c76147455289fd2114", [4]],
+        [9, "735f0dcf4a3e552522822f9f11c76bf1af1a1c83a2cb8d1d15d9e3174137d58e", [7]],
+    ]
+    restored = _stopped(_Summarizer(), budget=10_000_000)
+    restored.restore_session_state(state)
+    messages = _in_run(_write_history(5))
+    if reasoning:
+        messages.append(_reasoning("think"))
+
+    await restored(messages)
+
+    assert len(_written(messages)) == 2
+    assert [
+        m.message_id
+        for m in messages
+        if m.role == "tool" and not m.additional_properties.get(EXCLUDED_KEY)
+    ] == ["r0"]
+
+
+def test_upgrade_preserves_a_saved_merge_of_two_occurrence_keyed_records():
+    strategy, first, second, merged = _legacy_merge()
     for _ in range(2):
         state = json.loads(json.dumps(strategy.session_state()))
         strategy = _stopped(_Summarizer(), budget=10_000)
