@@ -5726,7 +5726,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         written = self._replay_written_records(messages, restore_inputs=restore_inputs)
         if written and not replayed_inputs and self.tool_results.has_coverage_exclusions:
             restore_inputs()
-        replayed = bool(written) or replayed_inputs
+        sources = pass_coverage.get()
+        replayed = (
+            bool(written) or replayed_inputs or (sources is not None and sources.citations_changed)
+        )
 
         def verify_before_trim() -> None:
             if written:
@@ -5737,7 +5740,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # Those dropped before any edit; a walk drops the rest where each edit found them.
         dropped = self._keep_dropped(messages, before_edit=0, returned=False)
         # A saved coverage prefix can include a merge carrying the translated marks.
-        sources = pass_coverage.get()
         migrated = (
             sources is not None
             and bool(sources.legacy_cites)
@@ -6604,7 +6606,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if output is None:
                 missing.append(record)
             elif record.output_anchor and _is_written_record(output):
-                record.translate_stored_marks(output, messages, groups)
+                if record.translate_stored_marks(output, messages, groups) and sources is not None:
+                    sources.citations_changed = True
         if not missing:
             return []
         # A later call can carry the calls of a group this list no longer holds. A group whose

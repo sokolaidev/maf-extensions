@@ -199,6 +199,21 @@ async def test_upgrade_skips_an_uncovered_group_only_when_the_saved_batch_did(sk
     assert strategy.session_state()["unwritten_groups"] == [expected]
 
 
+async def test_updating_only_stored_citations_captures_the_changed_view_once():
+    strategy = _stopped(_Summarizer(), budget=10_000_000)
+    strategy.restore_session_state(_legacy_strategy(_Summarizer()).session_state())
+    messages = _in_run(_write_history(3))
+    keys = list(unique_tool_groups(messages))
+    (original,) = strategy._written_records.values()
+    messages.insert(8, original.message())
+
+    assert await strategy.compact_before(messages, options={})
+    assert strategy._carried is not None
+    (stored,) = _written(strategy._carried.view)
+    assert stored.additional_properties[RECORD_CITES_KEY] == keys[1:]
+    assert not await strategy.compact_before(messages, options={})
+
+
 @pytest.mark.parametrize("keep_id", [True, False])
 def test_upgrade_updates_a_stored_output_before_the_next_turn_loses_its_ids(keep_id):
     messages = _in_run(_write_history(3))

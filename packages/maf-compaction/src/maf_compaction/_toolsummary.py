@@ -2507,6 +2507,7 @@ class CoverageSources:
     forms: dict[int, str | None] | None = None
     edits: dict[int, Message] = field(default_factory=dict[int, Message])
     legacy_cites: dict[str, dict[str, str]] = field(default_factory=dict[str, dict[str, str]])
+    citations_changed: bool = False
 
     def editing(self, message: Message) -> None:
         if self.handed is not None:

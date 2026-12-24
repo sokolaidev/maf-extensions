@@ -593,22 +593,24 @@ class SummarizerRecord:
 
     def translate_stored_marks(
         self, output: Message, messages: list[Message], groups: dict[str, dict[str, Any]]
-    ) -> None:
-        """Translate only marks still held by this output on their original groups."""
+    ) -> bool:
+        """Translate marks still held on their original groups and report a metadata change."""
         marks = output.additional_properties.get(RECORD_CITES_KEY)
         if not marks or output.text != self.message().text:
-            return
+            return False
         translated = {
             old: key
             for key, occurrence in self.cites
             if (group := groups.get(key)) is not None
             and (old := tool_group_key(messages, group, legacy=True)) in marks
+            and old != key
             and marked_occurrence_key(messages, group) == occurrence
         }
         if translated:
             output.additional_properties[RECORD_CITES_KEY] = [
                 translated.get(mark, mark) for mark in marks
             ]
+        return bool(translated)
 
     def verified_inputs(
         self, messages: list[Message], groups: dict[str, dict[str, Any]]
