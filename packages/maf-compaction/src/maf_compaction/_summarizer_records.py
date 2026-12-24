@@ -14,14 +14,14 @@ import hashlib
 import json
 import re
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from agent_framework import Message
 from agent_framework._compaction import EXCLUDED_KEY, group_messages
 
 from ._occurrences import function_result_candidates
-from ._record_replay import source_message_key
+from ._record_replay import source_message_key, window_message_key
 from ._summary_input import fits_summary_input
 from ._toolsummary import (
     RECALL_VALUES_DESCRIPTION,
@@ -94,7 +94,9 @@ DEFAULT_SUMMARIZER_RECORD_PROMPT: Final[str] = (
 )
 
 
-def passed_over_key(messages: list[Message], group: dict[str, Any]) -> str | None:
+def passed_over_key(
+    messages: list[Message], group: dict[str, Any], *, legacy: bool = False
+) -> str | None:
     """Identify one occurrence of a tool group: its :func:`tool_group_key` and what it returned.
 
     What a decision not to ask for a group again is kept under. A later call that reuses the
@@ -104,7 +106,7 @@ def passed_over_key(messages: list[Message], group: dict[str, Any]) -> str | Non
     with its own id and those calls in the order they were made, which is what pairs them.
     None where the group has no key.
     """
-    key = tool_group_key(messages, group)
+    key = tool_group_key(messages, group, legacy=legacy)
     if key is None:
         return None
     # Each result with the call it answers, and apart from the next: two groups whose
@@ -137,7 +139,9 @@ def passed_over_key(messages: list[Message], group: dict[str, Any]) -> str | Non
     ).hexdigest()
 
 
-def marked_occurrence_key(messages: list[Message], group: dict[str, Any]) -> str | None:
+def marked_occurrence_key(
+    messages: list[Message], group: dict[str, Any], *, legacy: bool = False
+) -> str | None:
     """Identify the occurrence of a tool group a mark was made for.
 
     Its :func:`passed_over_key`, and each call in the order made with its call id and its
@@ -147,7 +151,7 @@ def marked_occurrence_key(messages: list[Message], group: dict[str, Any]) -> str
     only there, as the framework mints one per run and a list rebuilt for the next turn holds
     none. None where the group has no key.
     """
-    passed = passed_over_key(messages, group)
+    passed = passed_over_key(messages, group, legacy=legacy)
     if passed is None:
         return None
     contents = [
@@ -158,7 +162,9 @@ def marked_occurrence_key(messages: list[Message], group: dict[str, Any]) -> str
     ]
     shared = Counter(str(content.call_id) for content in contents)
     calls = [
-        [
+        [str(content.call_id), str(content.id or ""), str(content.name or "")]
+        if legacy
+        else [
             str(content.call_id),
             str(content.name or ""),
             *([str(content.id or "")] if shared[str(content.call_id)] > 1 else []),
@@ -168,7 +174,9 @@ def marked_occurrence_key(messages: list[Message], group: dict[str, Any]) -> str
     return hashlib.sha256(json.dumps([passed, calls]).encode()).hexdigest()
 
 
-def unique_tool_groups(messages: list[Message]) -> dict[str, dict[str, Any]]:
+def unique_tool_groups(
+    messages: list[Message], *, legacy: bool = False
+) -> dict[str, dict[str, Any]]:
     """Return each tool group whose :func:`tool_group_key` no other group shares, by that key.
 
     A provider that reuses call ids gives two groups one key; neither can then say where a
@@ -177,7 +185,8 @@ def unique_tool_groups(messages: list[Message]) -> dict[str, dict[str, Any]]:
     keyed = [
         (key, group)
         for group in group_messages(messages)
-        if group.get("kind") == "tool_call" and (key := tool_group_key(messages, group)) is not None
+        if group.get("kind") == "tool_call"
+        and (key := tool_group_key(messages, group, legacy=legacy)) is not None
     ]
     counts = Counter(key for key, _ in keyed)
     return {key: group for key, group in keyed if counts[key] == 1}
@@ -492,6 +501,7 @@ class SummarizerRecord:
         source_digest: Fingerprint of the accepted answer and its complete input batch.
         occurrences: The :func:`call_occurrences` of the anchor when the record was accepted.
             A later group with the anchor's calls whose own ids differ is another occurrence.
+        output_anchor: The original anchor when saved edits depend on a migrated record.
         record_id: The id of the message it is inserted as.
         lineage: That message's lineage, which no other record's anchor gives.
     """
@@ -504,22 +514,22 @@ class SummarizerRecord:
     source_calls: tuple[str, ...] = ()
     source_digest: str = ""
     occurrences: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    output_anchor: str = ""
     record_id: str = field(init=False, compare=False)
     lineage: str = field(init=False, compare=False)
 
     def __post_init__(self) -> None:
-        self.lineage = f"{_LINEAGE_PREFIX}{self.anchor}"
+        self.lineage = f"{_LINEAGE_PREFIX}{self.output_anchor or self.anchor}"
         self.record_id = str(self.message().message_id)
 
-    def _digest(self, messages: list[Message], batch: list[dict[str, Any]]) -> str:
-        members = PreparedWrite.source_members(messages, batch)
+    def _digest(self, members: tuple[str, ...]) -> str:
         payload = json.dumps([self.anchor, self.text, self.source_calls, members])
         return hashlib.sha256(payload.encode()).hexdigest()
 
     def remember_inputs(self, messages: list[Message], batch: list[dict[str, Any]]) -> None:
         """Keep evidence for uncovered groups too, without storing their result text."""
         self.source_calls = tuple(str(tool_group_key(messages, group)) for group in batch)
-        self.source_digest = self._digest(messages, batch)
+        self.source_digest = self._digest(PreparedWrite.source_members(messages, batch))
         anchor = next(
             (group for group in batch if tool_group_key(messages, group) == self.anchor), None
         )
@@ -537,19 +547,80 @@ class SummarizerRecord:
             call_id in found and found[call_id] != owns for call_id, owns in self.occurrences
         )
 
-    def verified_inputs(
-        self, messages: list[Message], groups: dict[str, dict[str, Any]]
-    ) -> Iterator[Message]:
-        """Yield live inputs only for an intact batch in its original order."""
+    def _source_batch(self, groups: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
         if not self.source_digest or self.anchor not in self.source_calls:
-            return
+            return []
         batch: list[dict[str, Any]] = []
         for key in self.source_calls:
             group = groups.get(key)
             if group is None or (batch and group["start_index"] <= batch[-1]["end_index"]):
-                return
+                return []
             batch.append(group)
-        if self._digest(messages, batch) != self.source_digest:
+        return batch
+
+    def rekeyed(
+        self,
+        messages: list[Message],
+        legacy: dict[str, dict[str, Any]],
+        current: dict[str, dict[str, Any]],
+    ) -> SummarizerRecord | None:
+        """Translate an occurrence-keyed record only on its complete, unchanged source batch."""
+        batch = self._source_batch(legacy)
+        if not batch:
+            return None
+        keys: dict[str, str] = {}
+        for old, group in zip(self.source_calls, batch, strict=True):
+            key = tool_group_key(messages, group)
+            if key is None or key not in current:
+                return None
+            keys[old] = key
+        members = tuple(
+            window_message_key(message)
+            for group in batch
+            for message in messages[group["start_index"] : group["end_index"] + 1]
+        )
+        if self._digest(members) != self.source_digest:
+            return None
+        # The digest binds the answer and inputs, but not the marks.
+        cites = tuple(
+            (keys[old], str(marked_occurrence_key(messages, legacy[old])))
+            for old, mark in self.cites
+            if old in keys and marked_occurrence_key(messages, legacy[old], legacy=True) == mark
+        )
+        record = replace(self, anchor=keys[self.anchor], cites=cites, output_anchor=self.anchor)
+        record.remember_inputs(messages, batch)
+        return record
+
+    def translate_stored_marks(
+        self, output: Message, messages: list[Message], groups: dict[str, dict[str, Any]]
+    ) -> bool:
+        """Translate marks still held on their original groups and report a metadata change."""
+        marks = output.additional_properties.get(RECORD_CITES_KEY)
+        if not marks or output.text != self.message().text:
+            return False
+        translated = {
+            old: key
+            for key, occurrence in self.cites
+            if (group := groups.get(key)) is not None
+            and (old := tool_group_key(messages, group, legacy=True)) in marks
+            and old != key
+            and marked_occurrence_key(messages, group) == occurrence
+        }
+        if translated:
+            output.additional_properties[RECORD_CITES_KEY] = [
+                translated.get(mark, mark) for mark in marks
+            ]
+        return bool(translated)
+
+    def verified_inputs(
+        self, messages: list[Message], groups: dict[str, dict[str, Any]]
+    ) -> Iterator[Message]:
+        """Yield live inputs only for an intact batch in its original order."""
+        batch = self._source_batch(groups)
+        if (
+            not batch
+            or self._digest(PreparedWrite.source_members(messages, batch)) != self.source_digest
+        ):
             return
         for group in batch:
             yield from messages[group["start_index"] : group["end_index"] + 1]
@@ -596,6 +667,8 @@ class SummarizerRecord:
             data[_SHARED_FIELD] = list(self.shared)
         if self.cites:
             data[_CITES_FIELD] = [list(cite) for cite in self.cites]
+        if self.output_anchor:
+            data["output_anchor"] = self.output_anchor
         if self.occurrences:
             data[_OCCURRENCES_FIELD] = [[call_id, list(owns)] for call_id, owns in self.occurrences]
         return data
@@ -615,4 +688,5 @@ class SummarizerRecord:
                 (str(call_id), tuple(str(own) for own in owns))
                 for call_id, owns in data.get(_OCCURRENCES_FIELD, ())
             ),
+            str(data.get("output_anchor", "")),
         )

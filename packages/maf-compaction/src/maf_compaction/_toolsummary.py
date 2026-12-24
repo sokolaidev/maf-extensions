@@ -1048,7 +1048,9 @@ class ToolAccounts:
                 yield name
 
 
-def tool_group_key(messages: list[Message], group: dict[str, Any]) -> str | None:
+def tool_group_key(
+    messages: list[Message], group: dict[str, Any], *, legacy: bool = False
+) -> str | None:
     """Identify a tool group by its calls, the same in every list that holds the group.
 
     Each call by its call id and the tool's name. A call's own ``id`` is not read: the
@@ -1056,12 +1058,14 @@ def tool_group_key(messages: list[Message], group: dict[str, Any]) -> str | None
     holds none. A provider that reuses call ids gives two groups one key, which tells neither
     apart. Nothing a pass rewrites in place is read, so a result shortened or an argument
     replaced since leaves the key as it was. None for a span with no identified call.
+    Only snapshots keyed by occurrence id need the legacy form.
     """
     calls = sorted(
-        (str(content.call_id), str(content.name or ""))
+        (str(identifier), str(content.name or ""))
         for message in messages[group["start_index"] : group["end_index"] + 1]
         for content in message.contents
-        if content.type == "function_call" and content.call_id
+        if content.type == "function_call"
+        and (identifier := (content.id if legacy else None) or content.call_id)
     )
     if not calls:
         return None
@@ -2502,6 +2506,10 @@ class CoverageSources:
     origins: dict[tuple[str | None, str], str | None]
     forms: dict[int, str | None] | None = None
     edits: dict[int, Message] = field(default_factory=dict[int, Message])
+    legacy_cites: dict[str, dict[str, str]] = field(default_factory=dict[str, dict[str, str]])
+    citations_changed: bool = False
+    pending_upgrades: set[str] = field(default_factory=set[str])
+    retry_after_trim: bool = False
 
     def editing(self, message: Message) -> None:
         if self.handed is not None:
@@ -2585,10 +2593,13 @@ def _coverage_prefixes(
     lengths: set[int],
     recalls: dict[int, str],
     sources: CoverageSources,
+    *,
+    legacy: bool = False,
 ) -> dict[int, str]:
     # Records can jointly cover a group. Bind the entire ordered prefix once, including
     # occurrence boundaries, rather than copying all the evidence onto each exclusion.
     prefix = hashlib.sha256()
+    carried: dict[str, str] = {}
     found: dict[int, str] = {}
     for length, group in enumerate(islice(groups, max(lengths)), 1):
         members = messages[group["start_index"] : group["end_index"] + 1]
@@ -2614,14 +2625,29 @@ def _coverage_prefixes(
                     )
                 )
             )
+            lineage = props.get(LINEAGE_KEY)
+            cites = props.get(RECORD_CITES_KEY)
+            if legacy and isinstance(lineage, str) and cites:
+                if not isinstance(cites, list) or not all(
+                    isinstance(key, str) for key in cast(list[object], cites)
+                ):
+                    return found
+                cites = cast(list[str], cites)
+                if lineage in sources.legacy_cites:
+                    aliases = sources.legacy_cites[lineage]
+                    carried.update(aliases)
+                    cites = [aliases.get(key, key) for key in cites]
+                elif carried and _is_written_record(message) and cites == sorted(set(cites)):
+                    # A merge sorts its union after translating each source's marks.
+                    cites = sorted({carried.get(key, key) for key in cites})
             parts.append(
                 (
                     message.role,
                     message.message_id if durable_message_id(message.message_id) else None,
                     digest,
                     bool(_record_identity(message, recalls) or replaced),
-                    props.get(RECORD_CITES_KEY),
-                    props.get(LINEAGE_KEY),
+                    cites,
+                    lineage,
                 )
             )
         try:
@@ -4455,7 +4481,20 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         prefixes = _coverage_prefixes(
             messages, groups, {b.length for b in pending}, recalls, sources
         )
-        accepted = [batch for batch in pending if batch.digest == prefixes.get(batch.length)]
+        # A saved prefix binds the citations as they appeared when coverage was accepted.
+        legacy: dict[int, str] = {}
+        if sources.legacy_cites:
+            lengths = {b.length for b in pending if b.digest != prefixes.get(b.length)}
+            if lengths:
+                legacy = _coverage_prefixes(
+                    messages, groups, lengths, recalls, sources, legacy=True
+                )
+        accepted = [
+            batch
+            for batch in pending
+            if batch.digest
+            and batch.digest in (prefixes.get(batch.length), legacy.get(batch.length))
+        ]
         starts = {groups[i]["start_index"] for batch in accepted for i in batch.positions}
         tables = {groups[i]["start_index"] for batch in accepted for i, _, _ in batch.tables}
         if not starts and not tables:
@@ -4506,8 +4545,12 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                     shortened = True
                     for member in members:
                         set_preserved(member, preserved=True, reason=PRESERVE_REASON_UNCOVERED)
+            if shortened and sources.pending_upgrades:
+                # A verified answer may change the next prefix and its group positions.
+                sources.retry_after_trim = True
+                break
         for start, members in partial.items():
-            if start in starts:
+            if start in starts and not sources.retry_after_trim:
                 changed |= _exclude_covered(members)
         if shortened:
             annotate_token_counts(messages, tokenizer=self.tokenizer, force_retokenize=True)

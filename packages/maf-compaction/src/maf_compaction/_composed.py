@@ -5712,27 +5712,50 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         Returns whether anything was put back, the shed groups this pass may lose, and the
         prompt's size as the pass began and the records awaiting verification.
         """
-        # First, so an edit that merged or rewrote one of these records finds it.
-        written = self._replay_written_records(messages)
-        # A writer's marks and input labels need the edited form. Once covered, a group
-        # is no longer visible to either edit planner.
-        if written and self.tool_results.has_coverage_exclusions:
+        replayed_inputs = False
+
+        def restore_inputs() -> bool:
+            nonlocal replayed_inputs
             replayed_inputs, _ = self._replay_result_edits(messages, plan_new=False)
             if replayed_inputs:
                 self._remeasured(messages)
-        replayed = bool(written)
+            return replayed_inputs
+
+        # A writer's marks and input labels need the edited form. Once covered, a group
+        # is no longer visible to either edit planner.
+        written = self._replay_written_records(messages, restore_inputs=restore_inputs)
+        if written and not replayed_inputs and self.tool_results.has_coverage_exclusions:
+            restore_inputs()
+        sources = pass_coverage.get()
+        replayed = (
+            bool(written) or replayed_inputs or (sources is not None and sources.citations_changed)
+        )
 
         def verify_before_trim() -> None:
             if written:
                 self._bind_replayed_records(messages, written, before_trim=True)
 
-        verify = verify_before_trim if written and collecting_inputs() else None
-        replayed = self.tool_results.replay_coverage(messages, before_trim=verify) or replayed
+        def restore_coverage() -> bool:
+            verify = verify_before_trim if collecting_inputs() else None
+            changed = self.tool_results.replay_coverage(messages, before_trim=verify)
+            while sources is not None and sources.retry_after_trim:
+                sources.retry_after_trim = False
+                written.extend(self._replay_written_records(messages, after_trim=True))
+                self.tool_results.replay_coverage(messages, before_trim=verify)
+            return changed
+
+        replayed = restore_coverage() or replayed
         # Those dropped before any edit; a walk drops the rest where each edit found them.
         dropped = self._keep_dropped(messages, before_edit=0, returned=False)
+        # A saved coverage prefix can include a merge carrying the translated marks.
+        migrated = (
+            sources is not None
+            and bool(sources.legacy_cites)
+            and self.tool_results.has_coverage_exclusions
+        )
         edited, settled = (
             self._walk_record_edits(messages)
-            if _last_reasoning_index(messages) >= 0
+            if migrated or _last_reasoning_index(messages) >= 0
             else (False, False)
         )
         shed = self._keep_shedding(messages)
@@ -5743,7 +5766,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         reshaped = self._reshape_records(messages, replay=True, walked=settled and not shed)
         # A later batch can have been judged with earlier stand-ins already in place.
         if reshaped or edited or dropped:
-            replayed = self.tool_results.replay_coverage(messages, before_trim=verify) or replayed
+            replayed = restore_coverage() or replayed
         if settled and not (shed or reshaped):
             self._entry_walk = self._journal_sizes()
         replayed = reshaped or replayed
@@ -6510,7 +6533,58 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 bind_summary(output, inputs)
         written[:] = pending
 
-    def _replay_written_records(self, messages: list[Message]) -> _ReplayedRecords:
+    def _rekey_unwritten_groups(
+        self, messages: list[Message], record: SummarizerRecord, legacy: dict[str, dict[str, Any]]
+    ) -> None:
+        """Carry saved refusals forward only for the verified batch that contained them."""
+        if not self._unwritten_groups:
+            return
+        for key in record.source_calls:
+            group = legacy[key]
+            old = passed_over_key(messages, group, legacy=True)
+            if old is not None and old in self._unwritten_groups:
+                self._unwritten_groups.remove(old)
+                self._unwritten_groups.add(str(passed_over_key(messages, group)))
+
+    def _upgrade_written_records(
+        self,
+        messages: list[Message],
+        groups: dict[str, dict[str, Any]],
+        restore_inputs: Callable[[], bool] | None,
+    ) -> None:
+        candidates = [
+            record
+            for record in self._written_records.values()
+            if record.anchor not in groups and not record.occurrences and record.source_digest
+        ]
+        if not candidates:
+            return
+        legacy = unique_tool_groups(messages, legacy=True)
+
+        def upgrade(record: SummarizerRecord) -> bool:
+            upgraded = record.rekeyed(messages, legacy, groups)
+            if upgraded is None:
+                return False
+            if upgraded.anchor not in self._written_records:
+                self._rekey_unwritten_groups(messages, record, legacy)
+                del self._written_records[record.anchor]
+                self._written_records[upgraded.anchor] = upgraded
+            return True
+
+        # Writers can have seen either side of an accepted in-place result edit.
+        retry = [record for record in candidates if record.anchor in legacy and not upgrade(record)]
+        if retry and restore_inputs is not None and restore_inputs():
+            retry = [record for record in retry if not upgrade(record)]
+        if (sources := pass_coverage.get()) is not None:
+            sources.pending_upgrades = {record.anchor for record in retry}
+
+    def _replay_written_records(
+        self,
+        messages: list[Message],
+        *,
+        restore_inputs: Callable[[], bool] | None = None,
+        after_trim: bool = False,
+    ) -> _ReplayedRecords:
         """Put back each summarizer-written record a list lacks, behind the group it follows.
 
         The chain writes one on the list a call sends, and the stored history is then passed
@@ -6518,24 +6592,41 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         values it was accepted on, and told present by its own id or lineage, so
         a list is given each record once. Coverage replay needs these records in place.
         """
-        self._marks_due, self._marks_standing = [], set()
+        sources = pass_coverage.get()
+        retry = sources.pending_upgrades if after_trim and sources is not None else None
+        if not after_trim:
+            self._marks_due, self._marks_standing = [], set()
         if not self._written_records:
             return []
         # By its lineage as well, for a host that stores a record without the id it was given.
         # Never by its text: two batches can be answered alike.
-        present = {message.message_id for message in messages} | {
-            message.additional_properties.get(LINEAGE_KEY)
+        present = {message.message_id: message for message in messages}
+        present.update(
+            (message.additional_properties[LINEAGE_KEY], message)
             for message in messages
-            if _is_written_record(message)
-        }
-        missing = [
-            record
-            for record in self._written_records.values()
-            if record.record_id not in present and record.lineage not in present
-        ]
+            if _is_written_record(message) and LINEAGE_KEY in message.additional_properties
+        )
+        groups = unique_tool_groups(messages)
+        self._upgrade_written_records(messages, groups, restore_inputs)
+        missing: list[SummarizerRecord] = []
+        for record in self._written_records.values():
+            if retry is not None and record.output_anchor not in retry:
+                continue
+            if record.output_anchor and record.cites and sources is not None:
+                sources.legacy_cites[record.lineage] = {
+                    key: old
+                    for key, _ in record.cites
+                    if (group := groups.get(key)) is not None
+                    and (old := tool_group_key(messages, group, legacy=True)) is not None
+                }
+            output = present.get(record.record_id) or present.get(record.lineage)
+            if output is None:
+                missing.append(record)
+            elif record.output_anchor and _is_written_record(output):
+                if record.translate_stored_marks(output, messages, groups) and sources is not None:
+                    sources.citations_changed = True
         if not missing:
             return []
-        groups = unique_tool_groups(messages)
         # A later call can carry the calls of a group this list no longer holds. A group whose
         # calls carry other ids than the anchor's did, or that the record does not quote,
         # counting the values others quoted for its anchor when it was accepted, is another
@@ -6571,8 +6662,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             output = record.message(marks)
             outputs.append((output, record))
             messages.insert(index, output)
-        self._marks_due = [record for _, record in insertions if record.cites] if waiting else []
-        self._marks_standing = standing if self._marks_due else set()
+        if waiting:
+            if not self._marks_due:
+                self._marks_standing = standing
+            self._marks_due.extend(record for _, record in insertions if record.cites)
         if insertions:
             annotate_message_groups(messages)
             annotate_token_counts(messages, tokenizer=self.tokenizer)
