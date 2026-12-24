@@ -375,6 +375,8 @@ async def measure_credential_recovery(fixture, ip, ca_file, gateway):
             "outcome": "not_started",
             "saved": "not_tested",
             "retired": "not_tested",
+            "outside": "not_tested",
+            "without_reference": "not_tested",
         },
         "attestations": [],
         "references": {},
@@ -639,6 +641,15 @@ async def measure_credential_recovery(fixture, ip, ca_file, gateway):
                 guest["saved"] = "delivered" if saved == bearer else saved
                 guest["retired"] = await check(
                     "retired_reference_before_restoration", "retired", ["credential_unavailable"]
+                )
+                refusals = ["credential_endpoint_mismatch"]
+                if saved == "credential_unavailable":
+                    refusals.append("credential_unavailable")
+                guest["outside"] = await check(
+                    "saved_reference_outside_before_restoration", "saved", refusals, path="/outside"
+                )
+                guest["without_reference"] = await check(
+                    "no_implicit_credential_before_restoration", None, ["anonymous"]
                 )
                 await attest()
                 if await capture("pre_restoration", allow_absent=True) is None:
