@@ -55,6 +55,18 @@ In the [OpenShell v0.1.7 native Linux run](https://github.com/sokolaidev/maf-ext
 
 Both detached controls used the same revoked receipt. The supervisor sequence advanced from 13 to 14 after the second pair of controls. The final detach blocked the fresh reference at request 11, and the anonymous request at 12 succeeded. All 12 reconfiguration cases and cleanup passed. These observations cover one guest and fresh HTTPS connections on the synthetic client credentials profile. They leave permanent retirement and behavior across supervisor handoff open.
 
+## Another rotation and reattachment after client secret replacement
+
+The `detached_reconfiguration` trial continues with the same guest and provider. While attached, the controller forces one more rotation under grant 2. The reference captured after client secret replacement must deliver generation 3 at the owned HTTPS origin. Only then does the guest try its original launch reference again. The issuer must record exactly three distinct bearers under grants 1, 2 and 2.
+
+A second detach must have a different receipt and attachment epoch on the same supervisor. Both references must be refused without an origin event, the anonymous route must work and a fresh supervisor report must confirm revocation. After reattachment the guest tries its original reference before and after a fresh launch delivers generation 3. Each of the three original-reference observations records either delivery of generation 3 or explicit refusal. The probe checks the earlier bearers' remaining lifetimes and confirms a final detach.
+
+In the [OpenShell v0.1.7 native Linux run](https://github.com/sokolaidev/maf-extensions/actions/runs/51457680240/attempts/1) for [`1a932ab37`](https://github.com/sokolaidev/maf-extensions/commit/1a932ab37c301d9b59b4daf86f61b7343a90bea8), **the original reference stayed refused after rotation and the second reattachment**. The [credential report](https://github.com/sokolaidev/maf-extensions/actions/runs/51457680240/artifacts/17715294819) shows 30 requests with the replacement reference still delivering generation 2 before guest request 41 delivered generation 3. Request 42 with the original reference returned HTTP 500 with `credential_unavailable` and no origin event.
+
+The second detach refused both references at 43 and 44. Anonymous access succeeded at 45, then the supervisor report sequence advanced from 29 to 30. After reattachment, requests 46 and 48 with the original reference were refused without origin events. Request 47 used a freshly captured reference with the same digest as the replacement used at 9 and delivered generation 3. The original bearer had 228.7 seconds left at 48. A final detach blocked the replacement reference at 49 while anonymous access succeeded at 50.
+
+All 20 reconfiguration cases and cleanup passed. This bounds the observation to one additional rotation and reattachment on fresh HTTPS connections. Permanent retirement and supervisor handoff remain open.
+
 ## Diagnosing a failed credential check
 
 When a sampled request fails attribution or misses its deadline, search the native job log for `credential_observation_failure`. In the artifact's `credentials.json`, open the named section and case, then use the one-based attempt number and guest sequence to find the original observation. The case's `failure` field contains the same summary. The full attempt retains the guest response, origin events, timing and correlated relay closures.

@@ -1221,23 +1221,143 @@ async def observe_saved_reference(label, issuer, saved, mint, source, *, sample,
 
 
 async def measure_reattachment(
-    guest, issuer, saved, mint, *, sample, check, record, source="current"
+    guest, issuer, saved, mint, *, sample, check, record, source="current", prefix="", recheck=False
 ):
     """Try the refused reference once before retrieving a fresh launch reference."""
     row = await observe_saved_reference(
-        "saved_reference_after_reattach", issuer, saved, mint, source, sample=sample, record=record
+        prefix + "saved_reference_after_reattach",
+        issuer,
+        saved,
+        mint,
+        source,
+        sample=sample,
+        record=record,
     )
     current = await guest.capture_current()
     row["fresh_reference_sha256"] = current
     await check(
-        "reattach_new_reference_reaches_origin",
+        prefix + "reattach_new_reference_reaches_origin",
         mint,
         source="current",
         revoked=mint,
         converge=True,
         prior_mints=[],
     )
+    if recheck:
+        # A refusal before the fresh launch alone could reflect propagation delay.
+        await observe_saved_reference(
+            prefix + "saved_reference_after_fresh_delivery",
+            issuer,
+            saved,
+            mint,
+            source,
+            sample=sample,
+            record=record,
+        )
     return current
+
+
+async def rotate_once(client, profile, before, grant, minted):
+    """Bind one forced rotation to a single new bearer under the expected grant."""
+    issuer = profile.token_issuer
+    if issuer.journal() != before:
+        raise RuntimeError("issuer changed before rotation")
+    response = await asyncio.to_thread(profile.rotate, client)
+    generation = before[-1]["generation"]
+    rotated = await minted(generation)
+    if (
+        issuer.journal() != [*before, rotated]
+        or rotated["generation"] != generation + 1
+        or rotated.get("grant_number") != grant
+        or rotated["mode"] != "ok"
+        or not rotated["valid_material"]
+        or any(rotated["authorization_sha256"] == e["authorization_sha256"] for e in before)
+    ):
+        raise RuntimeError("rotation did not mint one distinct bearer")
+    return response, rotated
+
+
+async def measure_repeat_reattachment(
+    client, profile, guest, cleanup, before, previous, target, *, minted, sample, check, record
+):
+    """Keep the original launch reference across an attached rotation and a second detach."""
+    issuer = profile.token_issuer
+    saved = guest.ready["reference_sha256"]
+    response, latest = await rotate_once(client, profile, before, 2, minted)
+    expected_events = [*before, latest]
+    updated = await asyncio.to_thread(previous.checked_target)
+    if updated[0] != target[0] or updated[1] == target[1]:
+        raise RuntimeError("unexpected provider revision or profile after attached rotation")
+    await check(
+        "replacement_reference_follows_rotation",
+        latest,
+        source="current",
+        revoked=latest,
+        converge=True,
+        prior_mints=[before[-1]],
+    )
+    await observe_saved_reference(
+        "saved_reference_after_attached_rotation",
+        issuer,
+        saved,
+        latest,
+        "original",
+        sample=sample,
+        record=record,
+    )
+    await cleanup.measured_detach(latest)
+    cutover = cleanup.cutover
+    if (
+        cutover.target != updated
+        or cutover.receipt.receipt_id == previous.receipt.receipt_id
+        or cutover.receipt.desired.attachment_epoch == previous.receipt.desired.attachment_epoch
+        or authority_identity(cutover.installed) != authority_identity(previous.installed)
+    ):
+        raise RuntimeError("repeat detach did not establish a fresh cutover on the same authority")
+    for source in ("original", "current"):
+        await check(
+            f"repeat_detach_refuses_{source}_reference",
+            source=source,
+            expected="credential_unavailable",
+            revoked=latest,
+        )
+    await check("anonymous_route_after_repeat_detach", source="none")
+    await cleanup.confirm_cutover()
+    for mint in before:
+        unexpired(mint)
+    if issuer.journal() != expected_events:
+        raise RuntimeError("unexpected issuer request during repeat detach")
+    record(
+        "barriers",
+        {
+            "attached_rotation": {
+                **protobuf_evidence(response, "rotation"),
+                **protobuf_evidence(cutover.receipt, "receipt"),
+                "generation": latest["generation"],
+                "confirmed_sequence": cutover.confirmed_sequence,
+            }
+        },
+    )
+    await cleanup.reattach()
+    await measure_reattachment(
+        guest,
+        issuer,
+        saved,
+        latest,
+        source="original",
+        prefix="repeat_",
+        recheck=True,
+        sample=sample,
+        check=check,
+        record=record,
+    )
+    for mint in before:
+        unexpired(mint)
+    if await asyncio.to_thread(cutover.checked_target) != cutover.target:
+        raise RuntimeError("provider changed during repeat reattachment")
+    if issuer.journal() != expected_events:
+        raise RuntimeError("unexpected issuer request during repeat reattachment")
+    return expected_events
 
 
 async def measure_detached_refresh(
@@ -1269,18 +1389,8 @@ async def measure_detached_refresh(
         ):
             raise RuntimeError("detached refresh configuration not confirmed")
         record("barriers", {"client_reconfigured": protobuf_evidence(configured, "status")})
-    response = await asyncio.to_thread(profile.rotate, client)
-    rotated = await minted(initial["generation"])
+    response, rotated = await rotate_once(client, profile, before, 2 if reconfigure else 1, minted)
     expected_events = [*before, rotated]
-    if (
-        issuer.journal() != expected_events
-        or rotated["generation"] != initial["generation"] + 1
-        or rotated.get("grant_number") != (2 if reconfigure else 1)
-        or rotated["mode"] != "ok"
-        or not rotated["valid_material"]
-        or rotated["authorization_sha256"] == initial["authorization_sha256"]
-    ):
-        raise RuntimeError("detached rotation did not mint one distinct bearer")
     target = await asyncio.to_thread(cutover.checked_target)
     if target[0] != cutover.target[0] or target[1] == cutover.target[1]:
         raise RuntimeError("unexpected provider revision or profile after detached rotation")
@@ -1321,27 +1431,31 @@ async def measure_detached_refresh(
         guest.ready["reference_sha256"],
         rotated,
         source="original",
+        recheck=reconfigure,
         sample=sample,
         check=check,
         record=record,
     )
-    if reconfigure:
-        # A refusal before the fresh launch alone could reflect propagation delay.
-        await observe_saved_reference(
-            "saved_reference_after_fresh_delivery",
-            issuer,
-            guest.ready["reference_sha256"],
-            rotated,
-            "original",
-            sample=sample,
-            record=record,
-        )
     unexpired(initial)
     if await asyncio.to_thread(cutover.checked_target) != target:
         raise RuntimeError("provider changed during reattachment")
     if issuer.journal() != expected_events:
         raise RuntimeError("unexpected issuer request during reattachment")
-    return rotated
+    if reconfigure:
+        return await measure_repeat_reattachment(
+            client,
+            profile,
+            guest,
+            cleanup,
+            expected_events,
+            cutover,
+            target,
+            minted=minted,
+            sample=sample,
+            check=check,
+            record=record,
+        )
+    return expected_events
 
 
 async def measure_credential_profiles(fixture, ip, ca_file):
@@ -1386,7 +1500,7 @@ async def measure_credentials(fixture, ip, ca_file, *, origin=None, section="cre
     if reauthorize:
         evidence["scope"] = "synthetic OAuth refresh grant replacement on one continuous guest"
     elif reconfigure:
-        evidence["scope"] = "synthetic client secret replacement and rotation while detached"
+        evidence["scope"] = "client secret replacement, rotation and repeated reattachment"
     elif detached_refresh:
         evidence["scope"] = "synthetic OAuth rotation while detached on one continuous guest"
     else:
@@ -1628,8 +1742,9 @@ async def measure_credentials(fixture, ip, ca_file, *, origin=None, section="cre
                 path="/outside",
             )
             if reauthorize or detached_refresh:
+                expected_events = None
                 if detached_refresh:
-                    replacement = await measure_detached_refresh(
+                    expected_events = await measure_detached_refresh(
                         fixture.client,
                         profile,
                         guest,
@@ -1641,6 +1756,7 @@ async def measure_credentials(fixture, ip, ca_file, *, origin=None, section="cre
                         check=check,
                         record=record,
                     )
+                    replacement = expected_events[-1]
                 else:
                     replacement = await measure_reauthorization(
                         fixture.client,
@@ -1664,7 +1780,7 @@ async def measure_credentials(fixture, ip, ca_file, *, origin=None, section="cre
                 )
                 await check("anonymous_route_after_replacement_detach", source="none")
                 await cleanup.confirm_cutover()
-                if detached_refresh and issuer.journal() != [initial, replacement]:
+                if expected_events is not None and issuer.journal() != expected_events:
                     raise RuntimeError("unexpected issuer request during final detach")
                 await guest.close()
                 guest = None

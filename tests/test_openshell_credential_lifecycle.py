@@ -1398,6 +1398,23 @@ def test_persistent_control_session_requires_finite_budget(probe, seconds):
         "detached_configure_origin",
         "detached_configure_late_expiry",
         "detached_configure_final_retry",
+        "repeat_revival",
+        "repeat_delayed",
+        "repeat_rotation_revival",
+        "repeat_grant",
+        "repeat_reused",
+        "repeat_revision",
+        "repeat_old_receipt",
+        "repeat_old_epoch",
+        "repeat_other_supervisor",
+        "repeat_detach_leak",
+        "repeat_extra",
+        "repeat_stale",
+        "repeat_disconnect",
+        "repeat_origin",
+        "repeat_expiry",
+        "repeat_fresh_stale",
+        "repeat_late_revision",
         "profile_no_revocation",
         "profile_transport",
         "profile_expiry_before",
@@ -1444,7 +1461,7 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
 
     reauthorize = str(fault).startswith("grant_")
     after_expiry = str(fault).startswith("grant_wait")
-    reconfigure = str(fault).startswith("detached_configure_")
+    reconfigure = str(fault).startswith(("detached_configure_", "repeat_"))
     detached_refresh = reconfigure or str(fault).startswith("detached_rotate_")
     section = "detached_reconfiguration" if reconfigure else "detached_rotation"
 
@@ -1472,6 +1489,7 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
         attached=False,
         attaches=0,
         reattach_actions=[],
+        repeat_actions=[],
         epoch=1,
         requests=0,
         winner_captures=0,
@@ -1585,6 +1603,10 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
             )
             if fault == "detached_configure_old_grant" and generation == 2:
                 self.latest["grant_number"] = 1
+            if fault == "repeat_grant" and generation == 3:
+                self.latest["grant_number"] = 1
+            if fault == "repeat_reused" and generation == 3:
+                self.latest["authorization_sha256"] = "1"
             if fault == "detached_rotate_reused" and generation == 2:
                 self.latest["authorization_sha256"] = "1"
             self.events.append(self.latest)
@@ -1623,6 +1645,14 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
             state.epoch += 1
 
         def rotate(self, client):
+            if reconfigure and state.attaches == 2:
+                assert state.attached and state.epoch == 2
+                assert state.issuer.latest["generation"] == 2
+                assert state.reattach_actions == ["original", "capture", "current", "original"]
+                if fault != "repeat_revision":
+                    cutover.provider.metadata.resource_version += 1
+                state.now += 20
+                return NS(SerializeToString=lambda: b"synthetic-rotation-material")
             if detached_refresh:
                 assert not state.attached and state.attaches == 1
                 barrier = fixture.report[section]["barriers"][-1]
@@ -1717,6 +1747,25 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
 
         def submit_timed(self, version, attached):
             assert version == 7 and not attached
+            if reconfigure and state.attaches >= 2:
+                cutover.response = deepcopy(cutover.response)
+                cutover.status = deepcopy(cutover.status)
+                receipt, status = cutover.response.receipt, cutover.status
+                if fault != "repeat_old_receipt":
+                    receipt.receipt_id = f"receipt-{state.attaches}"
+                receipt.SerializeToString = lambda: receipt.receipt_id.encode()
+                if fault != "repeat_old_epoch":
+                    receipt.desired.attachment_epoch = f"detached-{state.attaches}"
+                cutover.response.sandbox.spec.provider_attachment_epoch = (
+                    receipt.desired.attachment_epoch
+                )
+                status.receipt = deepcopy(receipt)
+                status.observed.attachment_epoch = receipt.desired.attachment_epoch
+                status.observed.sequence = self.sequence
+                status.operation.operation_id = receipt.receipt_id
+                status.operation.target_revision.provider_target = deepcopy(receipt.desired)
+                if fault == "repeat_other_supervisor":
+                    status.observed.session_id = "other"
             self.provider(False)
             return cutover.response, probe.time.monotonic_ns()
 
@@ -1749,7 +1798,7 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
                 cleanup.append("detach")
                 if fault == "detach_expiry":
                     state.now = state.issuer.latest["expires_at"] - 34
-                if fault == "detached_configure_final_retry" and state.attaches == 2:
+                if fault == "detached_configure_final_retry" and state.attaches == 3:
                     state.issuer.events.append(dict(mode="invalid_client"))
                 return NS(receipt_id="detached")
 
@@ -1777,6 +1826,8 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
             if slot == "current":
                 if state.attaches == 2:
                     state.reattach_actions.append("capture")
+                if state.attaches == 3:
+                    state.repeat_actions.append("capture")
                 self.current = (
                     "before-reattach"
                     if state.attaches == 1 or fault == "reattach_same_digest"
@@ -1790,8 +1841,12 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
         async def request(self, url, source):
             state.requests += 1
             target = urlsplit(url)
+            repeat = reconfigure and state.issuer.latest["generation"] == 3
+            if repeat:
+                state.repeat_actions.append(source)
             reattaching = (
                 state.attached
+                and not repeat
                 and state.attaches == 2
                 and state.path == "/provider/**"
                 and not state.restoring
@@ -1854,7 +1909,19 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
                 state.now = state.issuer.events[0]["expires_at"] - 34
             if recheck and fault == "detached_configure_origin":
                 origin.append({"path": target.path})
-            if recheck and fault == "detached_configure_disconnect":
+            second = repeat and state.attached and state.attaches == 3
+            last = second and source == "original" and "capture" in state.repeat_actions
+            if last and fault == "repeat_expiry":
+                state.now = state.issuer.events[0]["expires_at"] - 34
+            if last and fault == "repeat_origin":
+                origin.append({"path": target.path})
+            if last and fault == "repeat_late_revision":
+                cutover.provider.metadata.resource_version += 1
+            if repeat and not state.attached and state.attaches == 2 and fault == "repeat_extra":
+                state.issuer.events.append(dict(mode="invalid_client"))
+            if last and fault == "repeat_disconnect":
+                response = {"error": "RemoteDisconnected", "errno": None}
+            elif recheck and fault == "detached_configure_disconnect":
                 response = {"error": "RemoteDisconnected", "errno": None}
             elif reattaching and source == "original" and fault == "detached_rotate_disconnect":
                 response = {"error": "RemoteDisconnected", "errno": None}
@@ -1874,6 +1941,13 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
                 if fault == "reattach_refusal_hit":
                     origin.append({"path": target.path})
                 response = dict(status=500, body='{"error":"credential_unavailable"}')
+            elif (
+                repeat
+                and not state.attached
+                and source == "original"
+                and fault == "repeat_detach_leak"
+            ):
+                response = dict(status=200, body="unexpected")
             elif source != "none" and (
                 not state.attached
                 and fault != "detach_fresh_delivered"
@@ -1882,6 +1956,14 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
                 and state.epoch > 1
                 and fault not in ("grant_old_uses_new", "grant_wait_rebound")
                 and not (reattaching and fault == "detached_configure_rebound")
+                and not (second and fault == "repeat_revival")
+                and not (last and fault in ("repeat_delayed", "repeat_stale"))
+                and not (
+                    repeat
+                    and state.attached
+                    and state.attaches == 2
+                    and fault == "repeat_rotation_revival"
+                )
                 and not (
                     recheck and fault in ("detached_configure_delayed", "detached_configure_stale")
                 )
@@ -1918,6 +2000,10 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
                     if source == "none"
                     else state.issuer.latest["authorization_sha256"],
                 )
+                if (last and fault == "repeat_stale") or (
+                    second and source == "current" and fault == "repeat_fresh_stale"
+                ):
+                    row["authorization_sha256"] = "2"
                 if saved and fault == "reattach_wrong_bearer":
                     row["authorization_sha256"] = state.recovered["authorization_sha256"]
                 if reattaching and (
@@ -2012,6 +2098,20 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
             "detached_configure_origin": "unattributed guest traffic",
             "detached_configure_late_expiry": "expiry",
             "detached_configure_final_retry": "unexpected issuer request during final detach",
+            "repeat_grant": "one distinct bearer",
+            "repeat_reused": "one distinct bearer",
+            "repeat_revision": "unexpected provider revision",
+            "repeat_old_receipt": "fresh cutover",
+            "repeat_old_epoch": "fresh cutover",
+            "repeat_other_supervisor": "fresh cutover",
+            "repeat_detach_leak": "repeat_detach_refuses_original_reference",
+            "repeat_extra": "unexpected issuer request during repeat detach",
+            "repeat_stale": "unattributed guest traffic",
+            "repeat_disconnect": "unattributed guest traffic",
+            "repeat_origin": "unattributed guest traffic",
+            "repeat_expiry": "expiry",
+            "repeat_fresh_stale": "unattributed credential propagation",
+            "repeat_late_revision": "provider changed during repeat reattachment",
         }
         if fault in failures:
             with pytest.raises(RuntimeError, match=failures[fault]):
@@ -2024,7 +2124,7 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
             assert state.reattach_actions == actions
             evidence = fixture.report[section]
             cases = {row["case"]: row for row in evidence["cases"]}
-            assert len(cases) == (12 if reconfigure else 11)
+            assert len(cases) == len(evidence["cases"]) == (20 if reconfigure else 11)
             assert all(row["passed"] for row in cases.values())
             for name in (
                 "detach_refuses_launch_reference",
@@ -2033,7 +2133,7 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
                 assert cases[name]["attempts"][0]["origin_events"] == []
             saved = cases["saved_reference_after_reattach"]
             assert saved["generation"] == 2
-            refused = fault in (
+            refused = str(fault).startswith("repeat_") or fault in (
                 "detached_rotate_refused",
                 "detached_configure_refused",
                 "detached_configure_delayed",
@@ -2045,12 +2145,12 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
                 [] if refused else ["2"]
             )
             if reconfigure:
-                assert [e["grant_number"] for e in evidence["issuer_events"]] == [1, 2]
+                assert [e["grant_number"] for e in evidence["issuer_events"]] == [1, 2, 2]
                 assert saved["fresh_reference_sha256"] == "current"
                 again = cases["saved_reference_after_fresh_delivery"]
                 (attempt,) = again["attempts"]
                 assert attempt["observation"]["reference_sha256"] == "original"
-                if fault == "detached_configure_refused":
+                if fault == "detached_configure_refused" or str(fault).startswith("repeat_"):
                     assert again["outcome"] == "credential_unavailable"
                     assert not attempt["origin_events"]
                 else:
@@ -2062,7 +2162,47 @@ def test_measurement_reconciles_idle_intervals_and_brackets_old_epoch_expiry(
             detaches = [
                 row["credential_cutover"] for row in barriers if "credential_cutover" in row
             ]
-            assert [row["generation"] for row in detaches] == [1, 2]
+            assert [row["generation"] for row in detaches] == ([1, 3, 3] if reconfigure else [1, 2])
+            if reconfigure:
+                assert state.attaches == 3
+                assert state.repeat_actions == [
+                    "current",
+                    "original",
+                    "original",
+                    "current",
+                    "none",
+                    "original",
+                    "capture",
+                    "current",
+                    "original",
+                    "current",
+                    "none",
+                ]
+                attached = next(
+                    b["attached_rotation"] for b in barriers if "attached_rotation" in b
+                )
+                assert attached["generation"] == 3
+                assert attached["receipt_sha256"] == detaches[1]["receipt_sha256"]
+                assert attached["confirmed_sequence"] == detaches[1]["confirmed_sequence"]
+                assert len({d["receipt_sha256"] for d in detaches}) == 3
+                for name, delivered in (
+                    ("saved_reference_after_attached_rotation", fault == "repeat_rotation_revival"),
+                    ("repeat_saved_reference_after_reattach", fault == "repeat_revival"),
+                    (
+                        "repeat_saved_reference_after_fresh_delivery",
+                        fault in ("repeat_revival", "repeat_delayed"),
+                    ),
+                ):
+                    row = cases[name]
+                    (attempt,) = row["attempts"]
+                    assert row["generation"] == 3
+                    assert attempt["observation"]["reference_sha256"] == "original"
+                    assert row["outcome"] == (
+                        "bearer_delivered" if delivered else "credential_unavailable"
+                    )
+                    assert [e["authorization_sha256"] for e in attempt["origin_events"]] == (
+                        ["3"] if delivered else []
+                    )
             assert rotation["receipt_sha256"] == detaches[0]["receipt_sha256"]
             change = "reconfiguration" if reconfigure else "rotation"
             assert rotation[f"before_{change}_sequence"] == detaches[0]["confirmed_sequence"] == 6
