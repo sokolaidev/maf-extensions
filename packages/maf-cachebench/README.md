@@ -142,7 +142,7 @@ uv run cachebench_capabilities --scenario media_select_pdf --media-tokens 800
 uv run cachebench_capabilities --scenario result_invalid
 ```
 
-Choose a new output filename for each run. Each row identifies itself as `cachebench_capability`, schema 1, with its evidence type, fixture version, package/Python versions, resolved controls, observations and individual checks. The file-backed comparison records `offline_local_file` evidence. The other fixtures use `offline_simulated`. Live cost and cache records use schema 32. The reader accepts schemas 2–32 and preserves the settings recorded by each writer.
+Choose a new output filename for each run. Each row identifies itself as `cachebench_capability`, schema 1, with its evidence type, fixture version, package/Python versions, resolved controls, observations and individual checks. The file-backed comparison records `offline_local_file` evidence. The other fixtures use `offline_simulated`. Live cost and cache records use schema 33. The reader accepts schemas 2–33 and preserves the settings recorded by each writer.
 
 | Scenario | Observation |
 | --- | --- |
