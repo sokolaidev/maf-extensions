@@ -149,6 +149,31 @@ async def test_a_drop_goes_on_to_the_mark_after_the_notices_fit_the_budget() -> 
     assert _size(messages) <= mark
 
 
+async def test_a_drop_goes_on_to_the_mark_after_the_record_band_notices_fit_the_budget() -> None:
+    """The prompt enters over the budget and the record band's notices, written before the last
+    resorts run, bring it just under: the drop still takes it on to the mark."""
+    conversation = _recorded_then_searched()
+    edge = copy.deepcopy(conversation)
+    await _refetching(_size(conversation) - 1, "raise").compact_before(edge, options={})
+    budget = _size(edge) + 1
+    mark = int(budget * _MARK)
+    at_budget = copy.deepcopy(conversation)
+    stops_at_budget = _refetching(budget, "raise", drop_records_over_budget=True)
+    assert await stops_at_budget.compact_before(at_budget, options={})
+    assert _noticed(at_budget) and stops_at_budget.records_dropped == 0, "the premise"
+    assert _size(at_budget) > mark, "the premise: the notices leave it above the mark"
+    messages = copy.deepcopy(conversation)
+    strategy = _refetching(
+        budget, "raise", drop_records_over_budget=True, over_budget_target_fraction=_MARK
+    )
+
+    assert await strategy.compact_before(messages, options={})
+
+    assert _noticed(messages) == _noticed(at_budget)
+    assert strategy.records_dropped > 0
+    assert _size(messages) <= mark
+
+
 async def test_at_the_budget_itself_nothing_is_dropped_once_the_notices_fit() -> None:
     conversation = _recorded_then_searched()
     budget = await _left(conversation) + 1
