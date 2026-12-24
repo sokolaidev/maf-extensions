@@ -1122,30 +1122,28 @@ def _identified_group(index: int, call_id: str, code: str) -> list[Message]:
     ]
 
 
-async def test_reused_call_ids_are_told_apart_by_the_calls_own_ids_across_a_restore() -> None:
-    """A provider that numbers every call ``call_0`` still gets its records, and gets them back."""
+async def test_groups_that_reuse_one_call_id_get_no_record_though_each_call_has_its_own_id() -> (
+    None
+):
+    """A provider that numbers every call ``call_0`` gives its groups one key: none is offered.
+
+    The id the framework gives each call is minted per run, so it cannot tell the groups apart
+    in a later turn's list; what no list can tell apart, no record is written for.
+    """
     original = _history(0)
     closing = original.pop()
     for index in range(_GROUPS):
         original += _identified_group(index, "call_0", f"CODE-{index:04d}")
     original.append(closing)
     _size(original)
-    assert len(unique_tool_groups(original)) == _GROUPS
-    budget = _size(copy.deepcopy(original)) * 2 // 3
-    answer = lambda body: " ".join(f"lookup returned {code}." for code in _CODE.findall(body))  # noqa: E731
-    first = _stopped(_Summarizer(rewrite=answer), budget=budget)
+    assert unique_tool_groups(original) == {}
+    summarizer = _Summarizer()
+    strategy = _stopped(summarizer, budget=_size(copy.deepcopy(original)) * 2 // 3)
     sent = copy.deepcopy(original)
-    await first(sent)
-    assert first.records_written >= 1
+    await strategy(sent)
 
-    idle = _Summarizer()
-    second = _stopped(idle, budget=budget)
-    second.restore_session_state(copy.deepcopy(first.session_state()))
-    stored = copy.deepcopy(original)
-    await second(stored)
-
-    assert idle.requests == []
-    assert _sent_text(stored) == _sent_text(sent)
+    assert strategy.records_written == 0
+    assert not any(_is_written_record(message) for message in sent)
 
 
 def test_a_record_is_not_put_behind_another_call_that_took_its_anchors_identity() -> None:

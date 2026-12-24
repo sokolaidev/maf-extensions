@@ -918,6 +918,43 @@ def window_message_key(message: Message, *, users: bool = False) -> str:
     return _message_key(message, as_included=_is_pass_exclusion(message, users=users))
 
 
+def _source_content(content: Content) -> object:
+    """What the summarizer is shown of a tool group's content, and nothing a run alone holds."""
+    if content.type == "function_call":
+        arguments = content.arguments
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments or "{}")
+            except ValueError:
+                pass
+        return [content.type, content.call_id, content.name, arguments]
+    if content.type == "function_result":
+        items = [[item.type, getattr(item, "text", None)] for item in content.items or ()]
+        return [content.type, content.call_id, str(content.result), items]
+    return content.to_dict(exclude={"raw_representation", "id", "additional_properties"})
+
+
+def source_message_key(message: Message) -> str:
+    """Fingerprint a written record's source message as a later turn's list still holds it.
+
+    What :func:`window_message_key` reads, less what only the run that made the message holds:
+    the framework's own id on a call and its result, a call message's id, arguments sent as
+    a mapping rather than JSON, and a result's host metadata. A list rebuilt from a client's
+    history for the next turn holds none of them, so the same calls and results keep the key
+    the summarizer's answer was written for, while an edited result or argument changes it.
+    """
+    fields = [
+        message.role,
+        message.author_name,
+        message.additional_properties.get(STANDS_IN_KEY),
+        message.additional_properties.get(LINEAGE_KEY),
+        not _is_pass_exclusion(message)
+        and bool(message.additional_properties.get(EXCLUDED_KEY, False)),
+        [_source_content(content) for content in message.contents],
+    ]
+    return hashlib.sha256(json.dumps(fields, sort_keys=True, default=str).encode()).hexdigest()
+
+
 def _reasoning_key(message: Message) -> str | None:
     if durable_message_id(message.message_id):
         return hashlib.sha256(str(message.message_id).encode()).hexdigest()

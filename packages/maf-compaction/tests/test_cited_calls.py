@@ -474,8 +474,7 @@ def test_results_behind_calls_that_traded_call_ids_are_another_occurrence() -> N
         anchor=key, text="Both searches.", cites=((key, str(marked_occurrence_key(made, span))),)
     )
 
-    assert tool_group_key(traded, span) == key
-    assert passed_over_key(traded, span) == passed_over_key(made, span)
+    assert tool_group_key(traded, span) != key, "each call is known by its call id and tool"
     assert record.marks_on(made) == [key]
     assert record.marks_on(traded) == []
 

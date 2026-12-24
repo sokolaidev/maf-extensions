@@ -1051,17 +1051,17 @@ class ToolAccounts:
 def tool_group_key(messages: list[Message], group: dict[str, Any]) -> str | None:
     """Identify a tool group by its calls, the same in every list that holds the group.
 
-    Each call by the id the provider gave that occurrence of it, where it gave one, and by
-    its call id otherwise, with the tool's name: a provider that reuses call ids still tells
-    two occurrences apart by the first. Nothing a pass rewrites in place is read, so a result
-    shortened or an argument replaced since leaves the key as it was. None for a span with no
-    identified call.
+    Each call by its call id and the tool's name. A call's own ``id`` is not read: the
+    framework mints one per run, and a list rebuilt from a client's history for the next turn
+    holds none. A provider that reuses call ids gives two groups one key, which tells neither
+    apart. Nothing a pass rewrites in place is read, so a result shortened or an argument
+    replaced since leaves the key as it was. None for a span with no identified call.
     """
     calls = sorted(
-        (str(content.id or content.call_id), str(content.name or ""))
+        (str(content.call_id), str(content.name or ""))
         for message in messages[group["start_index"] : group["end_index"] + 1]
         for content in message.contents
-        if content.type == "function_call" and (content.id or content.call_id)
+        if content.type == "function_call" and content.call_id
     )
     if not calls:
         return None

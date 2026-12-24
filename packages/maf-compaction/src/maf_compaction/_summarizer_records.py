@@ -21,7 +21,7 @@ from agent_framework import Message
 from agent_framework._compaction import EXCLUDED_KEY, group_messages
 
 from ._occurrences import function_result_candidates
-from ._record_replay import window_message_key
+from ._record_replay import source_message_key
 from ._summary_input import fits_summary_input
 from ._toolsummary import (
     RECALL_VALUES_DESCRIPTION,
@@ -139,19 +139,30 @@ def passed_over_key(messages: list[Message], group: dict[str, Any]) -> str | Non
 def marked_occurrence_key(messages: list[Message], group: dict[str, Any]) -> str | None:
     """Identify the occurrence of a tool group a mark was made for.
 
-    Its :func:`passed_over_key`, and each call in the order made with its call id, its own id
-    and its tool: together they say which tool returned which result. The same results behind
-    calls that have traded call ids are another occurrence, which a mark was not made for.
-    None where the group has no key.
+    Its :func:`passed_over_key`, and each call in the order made with its call id and its
+    tool, and with its own id where another call of the group shares its call id: together
+    they say which tool returned which result. The same results behind calls that have traded
+    call ids are another occurrence, which a mark was not made for. A call's own id is read
+    only there, as the framework mints one per run and a list rebuilt for the next turn holds
+    none. None where the group has no key.
     """
     passed = passed_over_key(messages, group)
     if passed is None:
         return None
-    calls = [
-        [str(content.call_id), str(content.id or ""), str(content.name or "")]
+    contents = [
+        content
         for message in messages[group["start_index"] : group["end_index"] + 1]
         for content in message.contents
         if content.type == "function_call"
+    ]
+    shared = Counter(str(content.call_id) for content in contents)
+    calls = [
+        [
+            str(content.call_id),
+            str(content.name or ""),
+            *([str(content.id or "")] if shared[str(content.call_id)] > 1 else []),
+        ]
+        for content in contents
     ]
     return hashlib.sha256(json.dumps([passed, calls]).encode()).hexdigest()
 
@@ -159,8 +170,8 @@ def marked_occurrence_key(messages: list[Message], group: dict[str, Any]) -> str
 def unique_tool_groups(messages: list[Message]) -> dict[str, dict[str, Any]]:
     """Return each tool group whose :func:`tool_group_key` no other group shares, by that key.
 
-    A provider that reuses call ids and gives its calls no id of their own gives two groups
-    one key; neither can then say where a record belongs, so neither is offered.
+    A provider that reuses call ids gives two groups one key; neither can then say where a
+    record belongs, so neither is offered.
     """
     keyed = [
         (key, group)
@@ -374,9 +385,13 @@ class PreparedWrite:
 
     @staticmethod
     def source_members(messages: list[Message], groups: list[dict[str, Any]]) -> tuple[str, ...]:
-        """Fingerprint the full calls and results, including arguments shortened in the request."""
+        """Fingerprint the full calls and results, including arguments shortened in the request.
+
+        Each message by :func:`source_message_key`, so the next turn's list, which holds none of
+        what only the run held, still matches what the summarizer was shown.
+        """
         return tuple(
-            window_message_key(message)
+            source_message_key(message)
             for group in groups
             for message in messages[group["start_index"] : group["end_index"] + 1]
         )
@@ -414,7 +429,7 @@ class PreparedWrite:
 
         ``sources_unavailable``: a group is not in ``messages``, or another group shares its
         calls; counted are those groups. ``sources_edited``: every group is here, but a message
-        differs from what the summarizer was shown, an id included; counted are all groups, as
+        differs from what the summarizer was shown; counted are all groups, as
         the members are compared together. ``sources_ineligible``: every group is here unchanged,
         and one may no longer be written, as a group a record now covers; counted are those.
         """
