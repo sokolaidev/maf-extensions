@@ -45,7 +45,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
-from contextvars import Context, ContextVar, copy_context
+from contextvars import ContextVar, copy_context
 from copy import copy, deepcopy
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
@@ -1252,11 +1252,38 @@ class _WorkerWrites:
             work._asked = (self.generation, frozenset())  # pyright: ignore[reportPrivateUsage]
 
 
-def _in_run_context[**P, R](
-    context: Context, callback: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs
-) -> R:
-    """Isolate each hook's bindings from other callbacks and the worker task."""
-    return context.copy().run(callback, *args, **kwargs)
+class _RecordMergeRun:
+    """One run's identity and bindings, shared by its workers and their held answers."""
+
+    def __init__(self) -> None:
+        self.context = copy_context()
+
+    def call[**P, R](self, callback: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> R:
+        """Isolate each hook's bindings from other callbacks and the worker task."""
+        return self.context.copy().run(callback, *args, **kwargs)
+
+    def closed(
+        self,
+        strategy: ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
+        pending: int,
+        discarded: int,
+    ) -> None:
+        self.call(
+            strategy._merge_event,  # pyright: ignore[reportPrivateUsage]
+            "worker_closed",
+            phase="background",
+            pending=pending,
+            discarded=discarded,
+        )
+        if pending or discarded:
+            # Without an observer this line is the only trace of batches asked again later.
+            self.call(
+                logger.info,
+                "Background record merge closed with work unapplied: discarded=%d "
+                "pending=%d; those batches are asked again later.",
+                discarded,
+                pending,
+            )
 
 
 class _RecordMergeWork:
@@ -1264,7 +1291,9 @@ class _RecordMergeWork:
 
     def __init__(self) -> None:
         # Stream result and cleanup hooks can run in different readers' tasks.
-        self._run_context = copy_context()
+        self._run = _RecordMergeRun()
+        self._worker_run: _RecordMergeRun | None = None
+        self._held_runs: dict[int, _RecordMergeRun] = {}
         self.strategy: ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy | None = None
         self.expected_state: dict[str, Any] | None = None
         self.defer_merges = False
@@ -1323,26 +1352,13 @@ class _RecordMergeWork:
 
     def cancel(self) -> None:
         if self.strategy is not None and (self._task is not None or self._ready):
-            pending = int(self._task is not None and not self._task.done())
-            _in_run_context(
-                self._run_context,
-                self.strategy._merge_event,  # pyright: ignore[reportPrivateUsage]
-                "worker_closed",
-                phase="background",
-                pending=pending,
-                discarded=len(self._ready),
-            )
-            if pending or self._ready:
-                # Each is a batch the summarizer will be asked again; without an observer this
-                # line is the only trace of it.
-                _in_run_context(
-                    self._run_context,
-                    logger.info,
-                    "Background record merge closed with work unapplied: discarded=%d "
-                    "pending=%d; those batches are asked again later.",
-                    len(self._ready),
-                    pending,
-                )
+            owner = self._worker_run or self._run
+            discarded = Counter(self._held_runs.get(id(item), owner) for item in self._ready)
+            if self._task is not None:
+                discarded.setdefault(owner, 0)
+            for run, count in discarded.items():
+                pending = int(run is owner and self._task is not None and not self._task.done())
+                run.closed(self.strategy, pending, count)
         self._generation += 1
         for task in self._tasks:
             task.cancel()
@@ -1351,6 +1367,8 @@ class _RecordMergeWork:
         self._held_sweep = None
         self._history = None
         self._ready.clear()
+        self._worker_run = None
+        self._held_runs.clear()
         self.reshapes.clear()
         self.defer_merges = False
         self._stored = False
@@ -1366,7 +1384,7 @@ class _RecordMergeWork:
 
     def resume(self) -> None:
         """Capture the new run's context for its hooks and workers."""
-        self._run_context = copy_context()
+        self._run = _RecordMergeRun()
 
     def retain(self) -> bool:
         """Detach this run's answers; a worker a stored pass did not start admits no more."""
@@ -1501,7 +1519,7 @@ class _RecordMergeWork:
         if self._history is None or self.strategy is None:
             return
         # A late answer still belongs to the run that started this worker.
-        run_context = self._run_context
+        run = self._run
         generation = self._generation
         history, self._history = self._history, None
         strategy = self.strategy
@@ -1534,14 +1552,11 @@ class _RecordMergeWork:
                 return records, write_history, guarded
 
         try:
-            records, write_history, captured_guarded = await off_loop(
-                _in_run_context, run_context, snapshot
-            )
+            records, write_history, captured_guarded = await off_loop(run.call, snapshot)
         except Exception as error:
             self.defer_merges = False
-            _in_run_context(run_context, strategy._merge_event, "worker_failed", phase="background")  # pyright: ignore[reportPrivateUsage]
-            _in_run_context(
-                run_context,
+            run.call(strategy._merge_event, "worker_failed", phase="background")  # pyright: ignore[reportPrivateUsage]
+            run.call(
                 logger.warning,
                 "Background record snapshot failed (%s).",
                 type(error).__name__,
@@ -1550,7 +1565,7 @@ class _RecordMergeWork:
         if generation != self._generation or self._task is not None:
             return
         prompt = self.strategy.merge_prompt
-        _in_run_context(run_context, strategy._merge_event, "worker_started", phase="background")  # pyright: ignore[reportPrivateUsage]
+        run.call(strategy._merge_event, "worker_started", phase="background")  # pyright: ignore[reportPrivateUsage]
 
         def ready(
             sources: str,
@@ -1595,13 +1610,14 @@ class _RecordMergeWork:
 
         worker = self.strategy._record_worker(  # pyright: ignore[reportPrivateUsage]
             budget,
-            partial(_in_run_context, run_context, ready),
+            partial(run.call, ready),
             lambda: generation == self._generation,
             admits_after_run=stored,
             asked=asked,
         )
         worker._background_records = records  # pyright: ignore[reportPrivateUsage]
         self._worker = worker
+        self._worker_run = run
         self._asked = (self._generation, frozenset())
         self._shed = frozenset()
         self._merging = []
@@ -1623,7 +1639,7 @@ class _RecordMergeWork:
                 held=held,
                 writes=self.writes(),
             ),
-            context=run_context.copy(),
+            context=run.context.copy(),
         )
         self._tasks.add(self._task)
         self._task.add_done_callback(self._tasks.discard)
@@ -1726,10 +1742,10 @@ class _RecordMergeWork:
                 if id(item) not in waiting:
                     waiting.add(id(item))
                     strategy._merge_event("write_deferred", reason="recall_unanswered")  # pyright: ignore[reportPrivateUsage]
-        if reason is not None:
-            for item in prepared:
-                if isinstance(item, PreparedWrite):
-                    strategy._merge_event("write_applied", reason=reason)  # pyright: ignore[reportPrivateUsage]
+        for item in prepared:
+            self._held_runs.pop(id(item), None)
+            if reason is not None and isinstance(item, PreparedWrite):
+                strategy._merge_event("write_applied", reason=reason)  # pyright: ignore[reportPrivateUsage]
         merged = any(isinstance(item, _PreparedMerge) for item in prepared)
         changed = await strategy._apply_record_answers(messages, prepared)  # pyright: ignore[reportPrivateUsage]
         return changed, merged
@@ -1782,6 +1798,11 @@ class _RecordMergeWork:
             worker = self._worker
             self._worker = None
             self._task = None
+            if self._worker_run is not None:
+                # A warm cache can hold answers across several workers and runs.
+                for item in self._ready:
+                    self._held_runs.setdefault(id(item), self._worker_run)
+                self._worker_run = None
             if worker is not None:
                 # The worker can publish its last answers while the foreground applies the first.
                 if self._ready:
