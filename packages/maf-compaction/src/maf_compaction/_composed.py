@@ -6510,6 +6510,19 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 bind_summary(output, inputs)
         written[:] = pending
 
+    def _rekey_unwritten_groups(
+        self, messages: list[Message], record: SummarizerRecord, legacy: dict[str, dict[str, Any]]
+    ) -> None:
+        """Carry saved refusals forward only for the verified batch that contained them."""
+        if not self._unwritten_groups:
+            return
+        for key in record.source_calls:
+            group = legacy[key]
+            old = passed_over_key(messages, group, legacy=True)
+            if old is not None and old in self._unwritten_groups:
+                self._unwritten_groups.remove(old)
+                self._unwritten_groups.add(str(passed_over_key(messages, group)))
+
     def _replay_written_records(self, messages: list[Message]) -> _ReplayedRecords:
         """Put back each summarizer-written record a list lacks, behind the group it follows.
 
@@ -6538,6 +6551,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     legacy = unique_tool_groups(messages, legacy=True)
                 upgraded = record.rekeyed(messages, legacy, groups)
                 if upgraded is not None and upgraded.anchor not in self._written_records:
+                    self._rekey_unwritten_groups(messages, record, legacy)
                     del self._written_records[record.anchor]
                     self._written_records[upgraded.anchor] = upgraded
                     record = upgraded

@@ -22,7 +22,7 @@ from test_summarizer_records import _history as _write_history
 
 from maf_compaction import observe_record_merges
 from maf_compaction._composed import _RecordMergeWork
-from maf_compaction._summarizer_records import PreparedWrite, unique_tool_groups
+from maf_compaction._summarizer_records import PreparedWrite, passed_over_key, unique_tool_groups
 from maf_compaction._toolsummary import RECORD_CITES_KEY, active_record_groups
 
 pytestmark = pytest.mark.anyio
@@ -116,6 +116,32 @@ async def test_an_occurrence_keyed_record_survives_upgrade_and_the_next_restore(
         strategy = _stopped(summarizer, budget=10_000)
         strategy.restore_session_state(state)
     assert not summarizer.requests
+
+
+@pytest.mark.parametrize("skipped", [True, False])
+async def test_upgrade_skips_an_uncovered_group_only_when_the_saved_batch_did(skipped):
+    state = _legacy_strategy(_Summarizer()).session_state()
+    if skipped:
+        state["unwritten_groups"] = [
+            "4c16d3f4eb196fc6db2cd770ac922e8dcc9ee5a65d272876b56e0e0e6ada9338"
+        ]
+    messages = _in_run(_write_history(3))
+    first = next(iter(unique_tool_groups(messages).values()))
+    expected = passed_over_key(messages, first)
+    summarizer = _Summarizer()
+    strategy = _stopped(summarizer, budget=350)
+    strategy.user_turns.max_summary_input_tokens = 1_000
+    strategy.restore_session_state(state)
+
+    await strategy(messages)
+
+    assert len(_written(messages)) == 1
+    if skipped:
+        assert not summarizer.requests
+    else:
+        (request,) = summarizer.requests
+        assert "CODE-0000" in request[1]
+    assert strategy.session_state()["unwritten_groups"] == [expected]
 
 
 @pytest.mark.parametrize("keep_id", [True, False])
