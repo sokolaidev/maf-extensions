@@ -371,7 +371,11 @@ async def measure_credential_recovery(fixture, ip, ca_file, gateway):
         "barriers": [],
         "restarts": [],
         "pre_restoration_status": [],
-        "pre_restoration_guest": {"outcome": "not_started"},
+        "pre_restoration_guest": {
+            "outcome": "not_started",
+            "saved": "not_tested",
+            "retired": "not_tested",
+        },
         "attestations": [],
         "references": {},
         "characterization_completed": False,
@@ -379,7 +383,6 @@ async def measure_credential_recovery(fixture, ip, ca_file, gateway):
         "provider_and_profile_cleanup_verified": False,
         "unqualified": [
             "continuous process or transport survival",
-            "previously saved references before explicit restoration",
             "crash, database loss and network partitions",
             "persistent/in-flight traffic",
             "refresh-token reauthorization and production identity",
@@ -626,24 +629,30 @@ async def measure_credential_recovery(fixture, ip, ca_file, gateway):
             else:
                 replacement = [before, runtime, spec, boundary, accepted]
                 current_target = accepted.receipt.desired
+                active = await mint()
+                bearer = active["authorization_sha256"]
+                saved = await check(
+                    "saved_reference_before_restoration",
+                    "saved",
+                    [bearer, "credential_unavailable"],
+                )
+                guest["saved"] = "delivered" if saved == bearer else saved
+                guest["retired"] = await check(
+                    "retired_reference_before_restoration", "retired", ["credential_unavailable"]
+                )
                 await attest()
                 if await capture("pre_restoration", allow_absent=True) is None:
                     await attest()
                     guest["outcome"] = "no_launch_reference"
                 else:
-                    active = await mint()
                     result = await check(
                         "launch_reference_before_restoration",
                         "pre_restoration",
-                        [
-                            active["authorization_sha256"],
-                            "credential_unavailable",
-                            "credential_endpoint_mismatch",
-                        ],
+                        [bearer, "credential_unavailable", "credential_endpoint_mismatch"],
                     )
-                    guest["outcome"] = (
-                        "delivered" if result == active["authorization_sha256"] else result
-                    )
+                    guest["outcome"] = "delivered" if result == bearer else result
+                if issuer.journal()[-1:] != [active]:
+                    raise RuntimeError("issuer changed during pre-restoration observations")
             fixture.save()
             receipt, spec, accepted = await asyncio.to_thread(
                 authority.restore, receipt, before, runtime, spec, boundary, restart
