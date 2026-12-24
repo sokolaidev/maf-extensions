@@ -577,6 +577,36 @@ def test_live_replacements_preserve_literal_line_endings() -> None:
             assert json.dumps(expected) in scenario.transcript.turns[position].request[0].text
 
 
+@pytest.mark.parametrize(
+    ("op", "change"),
+    [
+        ("batch", {"suffixes": {"a": "longer", "b": "second"}}),
+        ("replace_line", {"edits": [{"line_number": 2, "new_line": "x"}]}),
+        ("replace_line", {"edits": [{"line_number": n, "new_line": "x"} for n in (1, 2)]}),
+        ("replace_line", {"edits": [{"line_number": 1, "new_line": "y"}]}),
+        ("replace", {"new_string": "other"}),
+        ("replace", {"old_string": "other"}),
+        ("replace", {"replace_all": True}),
+        ("write", {"content": "other"}),
+        ("write", {"overwrite": False}),
+    ],
+)
+def test_mutation_targets_include_requested_edits(op: str, change: dict[str, Any]) -> None:
+    planted = _Planted.plant("mutations", 200)
+    item = next(item for item in _PLAN if item[0].value == op)
+    tool = FUNCTIONS[item[0]]
+    args = _arguments(planted, *item)
+    if op == "batch":
+        args["suffixes"] = {"b": "second", "a": "first"}
+    elif op == "replace_line":
+        args["edits"] = [{"line_number": 1, "new_line": "x"}]
+    original = file_tool_target(tool, args, planted.facts())
+    assert original != file_tool_target(tool, args | change, planted.facts())
+    if op == "batch":
+        args["suffixes"] = {"a": "first", "b": "second"}
+        assert original == file_tool_target(tool, args, planted.facts())
+
+
 def test_retrieval_targets_follow_file_tool_defaults_and_search_validation() -> None:
     import inspect
 
@@ -679,8 +709,12 @@ async def test_main_accuracy_scores_the_value_a_failed_edit_left() -> None:
     assert outcome.error is None
     assert outcome.file_facts[1].current == kept, "the refused edit left the earlier value"
     trace = outcome.compaction_diagnostics["workload_tools"]
-    assert trace[0] == [f"file_access_write:{first.file_name}:{first.file_name}"]
-    assert trace[last_edit] == [f"file_access_replace_lines:{second.file_name}:"]
+    (write,) = trace[0]
+    (refused,) = trace[last_edit]
+    assert write.startswith(f"file_access_write:{first.file_name}@")
+    assert write.endswith(f":{first.file_name}")
+    assert refused.startswith(f"file_access_replace_lines:{second.file_name}@")
+    assert refused.endswith(":")
     record = _record(outcome, scenario, strategy="none")
     assert record.correctness_samples == (1.0, 1.0)
     assert (record.files_current, record.files_stale, record.files_missing) == (6, 0, 0)

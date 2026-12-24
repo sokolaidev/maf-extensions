@@ -683,6 +683,41 @@ async def test_workload_trace_distinguishes_tool_changes_from_summary_messages()
         assert "CONTROL DIVERGED" in _render(None, cells, set(), show_answers=False)
 
 
+async def test_excluded_strategy_cannot_withdraw_completed_comparisons() -> None:
+    outcome, scenario = await _probed(
+        StubChatClient(usage=UsageDetails(input_token_count=1000)), repeats=2
+    )
+    base = replace(
+        _record(outcome, scenario),
+        strategy="none",
+        compaction_diagnostics={"workload_tools": [["lookup_early"], [], []]},
+    )
+    control = _aggregate("none", [base])
+    completed = _aggregate("truncation", [replace(base, strategy="truncation")])
+    partial = replace(
+        base,
+        strategy="composed",
+        messages_peak=base.messages_peak - 1,
+        compaction_diagnostics={"workload_tools": [["lookup_early"], []]},
+    )
+    for failed in (
+        replace(partial, error="second probe failed"),
+        replace(partial, turns_completed=0),
+        replace(partial, summarizer_failures=1),
+        replace(partial, error="legacy", compaction_diagnostics=None),
+    ):
+        cells = [control, completed, _aggregate("composed", [failed])]
+        assert _excluded_cells(cells) == ({"composed"}, set(), set())
+        table = _render(None, cells, {"composed"}, show_answers=False)
+        assert "CONTROL DIVERGED" not in table
+        assert _column(table, "vs none$", 10, "composed") == "?"
+        assert _column(table, "vs none$", 10, "truncation") != "?"
+    oversized = _aggregate("composed", [replace(partial, disqualified=True)])
+    assert _excluded_cells([control, completed, oversized]) == (set(), {"composed"}, set())
+    assert _control_message_gap([control, completed, oversized]) is None
+    assert _control_message_gap([control, completed, _aggregate("composed", [partial])]) == "tools"
+
+
 async def test_seed_peaks_require_evidence_only_for_the_seed_that_grew() -> None:
     outcome, scenario = await _probed(
         StubChatClient(usage=UsageDetails(input_token_count=1000)), repeats=1

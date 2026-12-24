@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -584,6 +585,21 @@ def _search_term(pattern: str, facts: Sequence[FileFact]) -> str | tuple[int, in
     return term
 
 
+def _edit_target(
+    arguments: Mapping[str, Any], facts: Sequence[FileFact]
+) -> list[str | tuple[int, int]]:
+    # Keep literal text distinct from a planted value's stable file and version.
+    values = {
+        value: (index, version)
+        for index, fact in enumerate(facts)
+        for version, value in enumerate((fact.current, *fact.stale))
+        if value is not None
+    }
+    encoded = json.dumps(dict(arguments), sort_keys=True)
+    parts = re.split(rf"({_VALUE_PREFIX}-[0-9A-F]{{{_MARKER_DIGITS}}})", encoded)
+    return [values.get(part, part) for part in parts]
+
+
 def file_tool_target(tool: str, arguments: Mapping[str, Any], facts: Sequence[FileFact]) -> str:
     """Identify file work without persisting arbitrary model-supplied strings."""
     name = arguments.get("file_name")
@@ -596,13 +612,14 @@ def file_tool_target(tool: str, arguments: Mapping[str, Any], facts: Sequence[Fi
         )
     elif tool == FileAccessProvider.READ_LINES_TOOL_NAME:
         target = (name, arguments["start_line"], arguments.get("end_line"))
-    elif tool == _BATCH_TOOL:
-        target = tuple(sorted(arguments["suffixes"]))
-    elif any(f.file_name == name for f in facts):
-        return str(name)
-    else:
+    elif tool == FileAccessProvider.READ_TOOL_NAME:
         target = (name,)
-    return hashlib.sha256(json.dumps(target).encode()).hexdigest()
+    else:
+        target = _edit_target(arguments, facts)
+    digest = hashlib.sha256(json.dumps(target).encode()).hexdigest()
+    if any(f.file_name == name for f in facts):
+        return f"{name}@{digest}"
+    return digest
 
 
 class FileWorkspace:

@@ -1958,8 +1958,9 @@ async def run_live(
             def counted(*args: Any, **kwargs: Any) -> str:
                 nonlocal tool_calls
                 tool_calls += 1
-                arguments = signature.bind(*args, **kwargs).arguments
-                name = file_tool_target(inner.__name__, arguments, scenario.file_facts)
+                bound = signature.bind(*args, **kwargs)
+                bound.apply_defaults()
+                name = file_tool_target(inner.__name__, bound.arguments, scenario.file_facts)
                 before = workspace.snapshot()
                 result = inner(*args, **kwargs)
                 changed = [

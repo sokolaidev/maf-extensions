@@ -1587,15 +1587,29 @@ def _aggregate(strategy: str, records: Sequence[SeedRecord]) -> CellStats:
 type _ControlGap = int | Literal["tools"] | None
 
 
+def _incomplete(cell: CellStats) -> bool:
+    return any(
+        record.turns_completed < record.turns_total
+        or record.error is not None
+        or record.summarizer_failures > 0
+        for record in cell.records
+    )
+
+
 def _control_message_gap(cells: Sequence[CellStats], control: str = "none") -> _ControlGap:
     """Compare workload tools per turn and seed, falling back to peak messages.
 
+    Only eligible strategies can invalidate the control.
     A row that adds summaries or record exchanges can exceed the control's
     peak even when both performed the same work. Older records lack traces.
     """
     baseline = next((cell for cell in cells if cell.strategy == control), None)
-    others = [cell for cell in cells if cell.strategy != control]
-    if baseline is None or not others:
+    others = [
+        cell
+        for cell in cells
+        if cell.strategy != control and not _incomplete(cell) and not cell.disqualified
+    ]
+    if baseline is None or _incomplete(baseline) or not others:
         return None
     # Each entry covers one user turn or probe. Record requests are internal to the strategy.
     rows = [sorted(cell.records, key=lambda r: r.seed) for cell in [baseline, *others]]
@@ -1649,16 +1663,7 @@ def _excluded_cells(
         The names that did not finish, the names that were disqualified, and the name of the
         control when its conversation diverged from the strategy rows'.
     """
-    incomplete = {
-        cell.strategy
-        for cell in cells
-        if any(
-            record.turns_completed < record.turns_total
-            or record.error is not None
-            or record.summarizer_failures > 0
-            for record in cell.records
-        )
-    }
+    incomplete = {cell.strategy for cell in cells if _incomplete(cell)}
     oversized = {cell.strategy for cell in cells if cell.disqualified > 0}
     diverged = {control} if _control_message_gap(cells, control) is not None else set[str]()
     return incomplete, oversized, diverged
@@ -2340,6 +2345,8 @@ def _row(
     ranked, control_ranked = stats.seeding_cost, None if control is None else control.seeding_cost
     if control is None or stats.strategy == control.strategy or message_gap is not None:
         cost_delta = "-" if message_gap is None else "?"
+    elif _incomplete(stats) or _incomplete(control) or stats.disqualified:
+        cost_delta = "?"
     elif control.disqualified > 0:
         # A control over the limit is a conversation no model of this size would have run, so
         # not compacting is not an option and there is no affordable baseline to price against.
