@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.44.1](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.44.0...maf-compaction-v0.44.1) (2026-12-24)
+
+
+### Fixes
+
+* **compaction:** drop records on to over_budget_target_fraction once a step started over the budget ([#3676](https://github.com/sokolaidev/maf-extensions/issues/3676)) ([a0e125a](https://github.com/sokolaidev/maf-extensions/commit/a0e125a9cba56642bea6ef24506ba716d8a1424f))
+* **maf-compaction:** match written records and held writes on a rebuilt next-turn list ([#3678](https://github.com/sokolaidev/maf-extensions/issues/3678)) ([96d29e8](https://github.com/sokolaidev/maf-extensions/commit/96d29e8aaf52119051b4bd601ba04b2c573f0d35))
+
 ## [0.44.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.43.0...maf-compaction-v0.44.0) (2026-12-23)
 
 
