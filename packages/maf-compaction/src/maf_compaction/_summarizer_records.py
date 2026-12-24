@@ -21,7 +21,7 @@ from agent_framework import Message
 from agent_framework._compaction import EXCLUDED_KEY, group_messages
 
 from ._occurrences import function_result_candidates
-from ._record_replay import window_message_key
+from ._record_replay import source_message_key
 from ._summary_input import fits_summary_input
 from ._toolsummary import (
     RECALL_VALUES_DESCRIPTION,
@@ -55,6 +55,7 @@ UNWRITTEN_GROUPS_STATE: Final[str] = "unwritten_groups"
 _LINEAGE_PREFIX: Final[str] = "summarizer:"
 _SHARED_FIELD: Final[str] = "shared"
 _CITES_FIELD: Final[str] = "cites"
+_OCCURRENCES_FIELD: Final[str] = "occurrences"
 
 #: Characters of a call's arguments the request shows. The model wrote them, so they only place
 #: the result; what the record must keep is in the result, which is sent whole.
@@ -139,19 +140,30 @@ def passed_over_key(messages: list[Message], group: dict[str, Any]) -> str | Non
 def marked_occurrence_key(messages: list[Message], group: dict[str, Any]) -> str | None:
     """Identify the occurrence of a tool group a mark was made for.
 
-    Its :func:`passed_over_key`, and each call in the order made with its call id, its own id
-    and its tool: together they say which tool returned which result. The same results behind
-    calls that have traded call ids are another occurrence, which a mark was not made for.
-    None where the group has no key.
+    Its :func:`passed_over_key`, and each call in the order made with its call id and its
+    tool, and with its own id where another call of the group shares its call id: together
+    they say which tool returned which result. The same results behind calls that have traded
+    call ids are another occurrence, which a mark was not made for. A call's own id is read
+    only there, as the framework mints one per run and a list rebuilt for the next turn holds
+    none. None where the group has no key.
     """
     passed = passed_over_key(messages, group)
     if passed is None:
         return None
-    calls = [
-        [str(content.call_id), str(content.id or ""), str(content.name or "")]
+    contents = [
+        content
         for message in messages[group["start_index"] : group["end_index"] + 1]
         for content in message.contents
         if content.type == "function_call"
+    ]
+    shared = Counter(str(content.call_id) for content in contents)
+    calls = [
+        [
+            str(content.call_id),
+            str(content.name or ""),
+            *([str(content.id or "")] if shared[str(content.call_id)] > 1 else []),
+        ]
+        for content in contents
     ]
     return hashlib.sha256(json.dumps([passed, calls]).encode()).hexdigest()
 
@@ -159,8 +171,8 @@ def marked_occurrence_key(messages: list[Message], group: dict[str, Any]) -> str
 def unique_tool_groups(messages: list[Message]) -> dict[str, dict[str, Any]]:
     """Return each tool group whose :func:`tool_group_key` no other group shares, by that key.
 
-    A provider that reuses call ids and gives its calls no id of their own gives two groups
-    one key; neither can then say where a record belongs, so neither is offered.
+    A provider that reuses call ids gives two groups one key; neither can then say where a
+    record belongs, so neither is offered.
     """
     keyed = [
         (key, group)
@@ -169,6 +181,27 @@ def unique_tool_groups(messages: list[Message]) -> dict[str, dict[str, Any]]:
     ]
     counts = Counter(key for key, _ in keyed)
     return {key: group for key, group in keyed if counts[key] == 1}
+
+
+def call_occurrences(
+    messages: list[Message], group: dict[str, Any]
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """The ids the framework gave the group's calls, by call id, sorted.
+
+    A call id is left out where any of its calls has none. A list rebuilt from a client's
+    history holds none, so they say which occurrence a group is only between lists that kept
+    them, and only for the call ids both lists identify.
+    """
+    ids: dict[str, list[str | None]] = {}
+    for message in messages[group["start_index"] : group["end_index"] + 1]:
+        for content in message.contents:
+            if content.type == "function_call" and content.call_id:
+                ids.setdefault(str(content.call_id), []).append(content.id)
+    return tuple(
+        (call_id, tuple(sorted(str(own) for own in owns)))
+        for call_id, owns in sorted(ids.items())
+        if all(owns)
+    )
 
 
 @dataclass(frozen=True)
@@ -374,12 +407,24 @@ class PreparedWrite:
 
     @staticmethod
     def source_members(messages: list[Message], groups: list[dict[str, Any]]) -> tuple[str, ...]:
-        """Fingerprint the full calls and results, including arguments shortened in the request."""
-        return tuple(
-            window_message_key(message)
-            for group in groups
-            for message in messages[group["start_index"] : group["end_index"] + 1]
-        )
+        """Fingerprint the full calls and results, including arguments shortened in the request.
+
+        Each message by :func:`source_message_key`, so the next turn's list, which holds none of
+        what only the run held, still matches what the summarizer was shown. Calls of a group
+        that share a call id keep the ids that pair their results.
+        """
+        members: list[str] = []
+        for group in groups:
+            span = messages[group["start_index"] : group["end_index"] + 1]
+            calls = Counter(
+                str(content.call_id)
+                for message in span
+                for content in message.contents
+                if content.type == "function_call"
+            )
+            shared = {call_id for call_id, count in calls.items() if count > 1}
+            members += (source_message_key(message, shared) for message in span)
+        return tuple(members)
 
     def matching_batch(
         self,
@@ -414,7 +459,7 @@ class PreparedWrite:
 
         ``sources_unavailable``: a group is not in ``messages``, or another group shares its
         calls; counted are those groups. ``sources_edited``: every group is here, but a message
-        differs from what the summarizer was shown, an id included; counted are all groups, as
+        differs from what the summarizer was shown; counted are all groups, as
         the members are compared together. ``sources_ineligible``: every group is here unchanged,
         and one may no longer be written, as a group a record now covers; counted are those.
         """
@@ -445,6 +490,8 @@ class SummarizerRecord:
             was accepted, which tells that occurrence from a later call reusing its ids.
         source_calls: Ordered keys of every group shown to the summarizer.
         source_digest: Fingerprint of the accepted answer and its complete input batch.
+        occurrences: The :func:`call_occurrences` of the anchor when the record was accepted.
+            A later group with the anchor's calls whose own ids differ is another occurrence.
         record_id: The id of the message it is inserted as.
         lineage: That message's lineage, which no other record's anchor gives.
     """
@@ -456,6 +503,7 @@ class SummarizerRecord:
     cites: tuple[tuple[str, str], ...] = ()
     source_calls: tuple[str, ...] = ()
     source_digest: str = ""
+    occurrences: tuple[tuple[str, tuple[str, ...]], ...] = ()
     record_id: str = field(init=False, compare=False)
     lineage: str = field(init=False, compare=False)
 
@@ -472,6 +520,22 @@ class SummarizerRecord:
         """Keep evidence for uncovered groups too, without storing their result text."""
         self.source_calls = tuple(str(tool_group_key(messages, group)) for group in batch)
         self.source_digest = self._digest(messages, batch)
+        anchor = next(
+            (group for group in batch if tool_group_key(messages, group) == self.anchor), None
+        )
+        self.occurrences = () if anchor is None else call_occurrences(messages, anchor)
+
+    def another_occurrence(self, messages: list[Message], group: dict[str, Any]) -> bool:
+        """Whether ``group``, found by the anchor's calls, carries other ids than the anchor did.
+
+        Compared call id by call id, where both the anchor and ``group`` identify every call
+        under it: a list rebuilt for the next turn, which holds none, is matched by its calls
+        and the values the record quotes.
+        """
+        found = dict(call_occurrences(messages, group))
+        return any(
+            call_id in found and found[call_id] != owns for call_id, owns in self.occurrences
+        )
 
     def verified_inputs(
         self, messages: list[Message], groups: dict[str, dict[str, Any]]
@@ -532,6 +596,8 @@ class SummarizerRecord:
             data[_SHARED_FIELD] = list(self.shared)
         if self.cites:
             data[_CITES_FIELD] = [list(cite) for cite in self.cites]
+        if self.occurrences:
+            data[_OCCURRENCES_FIELD] = [[call_id, list(owns)] for call_id, owns in self.occurrences]
         return data
 
     @classmethod
@@ -545,4 +611,8 @@ class SummarizerRecord:
             tuple((str(key), str(occurrence)) for key, occurrence in data.get(_CITES_FIELD, ())),
             tuple(str(key) for key in data.get("source_calls", ())),
             str(data.get("source_digest", "")),
+            tuple(
+                (str(call_id), tuple(str(own) for own in owns))
+                for call_id, owns in data.get(_OCCURRENCES_FIELD, ())
+            ),
         )

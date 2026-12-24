@@ -1122,30 +1122,88 @@ def _identified_group(index: int, call_id: str, code: str) -> list[Message]:
     ]
 
 
-async def test_reused_call_ids_are_told_apart_by_the_calls_own_ids_across_a_restore() -> None:
-    """A provider that numbers every call ``call_0`` still gets its records, and gets them back."""
+async def test_groups_that_reuse_one_call_id_get_no_record_though_each_call_has_its_own_id() -> (
+    None
+):
+    """A provider that numbers every call ``call_0`` gives its groups one key: none is offered.
+
+    The id the framework gives each call is minted per run, so it cannot tell the groups apart
+    in a later turn's list; what no list can tell apart, no record is written for.
+    """
     original = _history(0)
     closing = original.pop()
     for index in range(_GROUPS):
         original += _identified_group(index, "call_0", f"CODE-{index:04d}")
     original.append(closing)
     _size(original)
-    assert len(unique_tool_groups(original)) == _GROUPS
-    budget = _size(copy.deepcopy(original)) * 2 // 3
-    answer = lambda body: " ".join(f"lookup returned {code}." for code in _CODE.findall(body))  # noqa: E731
-    first = _stopped(_Summarizer(rewrite=answer), budget=budget)
+    assert unique_tool_groups(original) == {}
+    summarizer = _Summarizer()
+    strategy = _stopped(summarizer, budget=_size(copy.deepcopy(original)) * 2 // 3)
     sent = copy.deepcopy(original)
-    await first(sent)
-    assert first.records_written >= 1
+    await strategy(sent)
 
-    idle = _Summarizer()
-    second = _stopped(idle, budget=budget)
-    second.restore_session_state(copy.deepcopy(first.session_state()))
-    stored = copy.deepcopy(original)
-    await second(stored)
+    assert strategy.records_written == 0
+    assert not any(_is_written_record(message) for message in sent)
 
-    assert idle.requests == []
-    assert _sent_text(stored) == _sent_text(sent)
+
+def _prose_anchor(own: str | None, result: str) -> list[Message]:
+    """Four groups whose third returns prose with no value to tell it by, its call id ``own``."""
+    messages = _history(4)
+    messages[6].contents[0].id = own
+    messages[7].contents[0].id = own
+    messages[7].contents[0].result = result
+    _size(messages)
+    return messages
+
+
+def test_a_record_is_not_put_behind_a_later_call_that_reuses_its_anchors_calls_under_another_id() -> (
+    None
+):
+    """The anchor is gone and a later call reuses its call id and tool: its own id tells it apart."""
+    original = _prose_anchor("af-call-first", "Deployment is prohibited in this region.")
+    anchor = list(unique_tool_groups(original))[2]
+    record = SummarizerRecord(anchor, "lookup_2: deployment is prohibited.", ("lookup_2",))
+    record.remember_inputs(original, [unique_tool_groups(original)[anchor]])
+    assert record.occurrences == (("call2", ("af-call-first",)),)
+
+    def replays(messages: list[Message]) -> bool:
+        strategy = _stopped(_Summarizer(), budget=10_000)
+        strategy._written_records = {anchor: SummarizerRecord.from_dict(record.to_dict())}
+        return bool(strategy._replay_written_records(messages))
+
+    later = _prose_anchor("af-call-later", "Deployment is permitted in this region.")
+    assert anchor in unique_tool_groups(later), "the premise: the same calls, another occurrence"
+    assert not replays(later)
+    assert not any(_is_written_record(message) for message in later)
+
+    assert replays(_prose_anchor("af-call-first", "Deployment is prohibited in this region."))
+    rebuilt = _prose_anchor(None, "Deployment is prohibited in this region.")
+    assert replays(rebuilt), "a list rebuilt without the run's ids is matched by its calls"
+
+
+def test_a_later_call_under_another_id_is_told_apart_though_another_call_of_its_group_has_none():
+    """Ids are compared call id by call id, so one call without an id hides no other's conflict."""
+
+    def two_calls(own: str | None, result: str) -> list[Message]:
+        messages = _prose_anchor(own, result)
+        messages[6].contents.append(
+            Content.from_function_call(call_id="call2b", name="lookup_2b", arguments="{}")
+        )
+        messages[7].contents.append(Content.from_function_result(call_id="call2b", result="ok"))
+        messages[6].contents[1].id = "af-call-second"
+        _size(messages)
+        return messages
+
+    original = two_calls("af-call-first", "Deployment is prohibited in this region.")
+    anchor = list(unique_tool_groups(original))[2]
+    record = SummarizerRecord(anchor, "lookup_2: deployment is prohibited.", ("lookup_2",))
+    record.remember_inputs(original, [unique_tool_groups(original)[anchor]])
+    later = two_calls("af-call-later", "Deployment is permitted in this region.")
+    later[6].contents[1].id = None
+    group = unique_tool_groups(later)[anchor]
+
+    assert record.another_occurrence(later, group)
+    assert not record.another_occurrence(original, unique_tool_groups(original)[anchor])
 
 
 def test_a_record_is_not_put_behind_another_call_that_took_its_anchors_identity() -> None:

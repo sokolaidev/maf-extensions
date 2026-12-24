@@ -6526,14 +6526,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if not missing:
             return []
         groups = unique_tool_groups(messages)
-        # A later call can carry the calls of a group this list no longer holds. A group the
-        # record does not quote, counting the values others quoted for its anchor when it was
-        # accepted, is another occurrence, and gets no record.
+        # A later call can carry the calls of a group this list no longer holds. A group whose
+        # calls carry other ids than the anchor's did, or that the record does not quote,
+        # counting the values others quoted for its anchor when it was accepted, is another
+        # occurrence, and gets no record.
         insertions = sorted(
             (
                 (int(group["end_index"]) + 1, record)
                 for record in missing
                 if (group := groups.get(record.anchor)) is not None
+                and not record.another_occurrence(messages, group)
                 and self.tool_results.quotes_group(
                     messages, group, record.text, shared=record.shared
                 )

@@ -421,6 +421,16 @@ def test_the_cut_finds_the_runs_first_message_in_a_copy_a_replay_put_in_its_plac
     assert _before(replayed, Message("assistant", ["Elsewhere."], message_id="msg_7")) == replayed
 
 
+def _edited_run() -> list[Message]:
+    """The rebuilt list with each of the run's results replaced since the write was prepared."""
+    rebuilt = _rebuilt_run(_two_turns(), _HANDED)
+    for message in rebuilt[_HANDED:]:
+        for content in message.contents:
+            if content.type == "function_result":
+                content.result = f"{content.result} (replaced)"
+    return rebuilt
+
+
 def _without_run() -> list[Message]:
     """The next list of a host that dropped the finished run's tool rounds."""
     turns = _two_turns()
@@ -430,12 +440,12 @@ def _without_run() -> list[Message]:
 @pytest.mark.parametrize(
     ("following", "stop_writes", "expected"),
     [
-        (lambda: _rebuilt_run(_two_turns(), _HANDED), False, "sources_edited"),
+        (_edited_run, False, "sources_edited"),
         (_without_run, False, "sources_unavailable"),
         (_two_turns, True, "writes_stopped"),
         (_two_turns, False, None),
     ],
-    ids=["other-ids", "groups-gone", "writes-stopped", "same-list"],
+    ids=["results-edited", "groups-gone", "writes-stopped", "same-list"],
 )
 async def test_a_prepared_write_the_pass_cannot_apply_is_counted_and_logged(
     caplog, following, stop_writes, expected
