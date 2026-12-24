@@ -23,6 +23,7 @@ from test_summarizer_records import _history as _write_history
 from maf_compaction import observe_record_merges
 from maf_compaction._composed import _RecordMergeWork
 from maf_compaction._summarizer_records import PreparedWrite, unique_tool_groups
+from maf_compaction._toolsummary import RECORD_CITES_KEY
 
 pytestmark = pytest.mark.anyio
 
@@ -65,6 +66,100 @@ def _rebuilt(messages: list[Message]) -> list[Message]:
         if calls and message.message_id:
             message.message_id = f"rebuilt-{message.message_id}"
     return rebuilt
+
+
+def _legacy_strategy(summarizer: _Summarizer):
+    """Restore a record written by 0.44.0 for the last two of three groups in one batch."""
+    strategy = _stopped(summarizer, budget=10_000)
+    state = strategy.session_state()
+    keys = [
+        "dd68af4e1abe16e4cc951f672b8ed55b5a6c030eccf531237ed290b4c72028b3",
+        "6ee920f139ab58f76ae2c2c811556f50131cd2c4928a4e56b354a84fd071efb5",
+        "3312aabfda35d1ca618b2b80e2b1a9ffffd51b850893a2c315128e591e0dd04d",
+    ]
+    state["written_records"] = [
+        {
+            "anchor": keys[2],
+            "text": "lookup_1 returned CODE-0001. lookup_2 returned CODE-0002.",
+            "tools": ["lookup_1", "lookup_2"],
+            "source_calls": keys,
+            "source_digest": "4f68c50008b7e4f6f829c8c18d15c8702daf978c0dd08c33020be7d030ef2a2a",
+            "cites": [
+                [keys[1], "e096495b52cd2be4644a0a08903203268724be7007c0695d01d86a7ca8e0b0fd"],
+                [keys[2], "5bf3687fde7d8ff973979e65549a09a66f7c8683719a4a092c05663ef34690f9"],
+            ],
+        }
+    ]
+    strategy.restore_session_state(state)
+    return strategy
+
+
+async def test_an_occurrence_keyed_record_survives_upgrade_and_the_next_restore():
+    summarizer = _Summarizer()
+    strategy = _legacy_strategy(summarizer)
+    original = _in_run(_write_history(3))
+    keys = list(unique_tool_groups(original))
+    for messages in (deepcopy(original), _rebuilt(original)):
+        await strategy(messages)
+        (output,) = _written(messages)
+        assert output.text.endswith("lookup_1 returned CODE-0001. lookup_2 returned CODE-0002.")
+        assert output.additional_properties[RECORD_CITES_KEY] == keys[1:]
+        (record,) = strategy._written_records.values()
+        assert strategy._written_records[keys[2]] is record
+        assert output.message_id == record.record_id
+        assert record.source_calls == tuple(keys)
+        assert record.occurrences == (("call2", ("af-call-call2",)),)
+        assert record.marks_on(messages) == keys[1:]
+        assert list(record.verified_inputs(messages, unique_tool_groups(messages))) == messages[2:8]
+        assert not strategy._replay_written_records(messages)
+        state = json.loads(json.dumps(strategy.session_state()))
+        strategy = _stopped(summarizer, budget=10_000)
+        strategy.restore_session_state(state)
+    assert not summarizer.requests
+
+
+def test_upgrade_does_not_duplicate_a_record_already_present_under_its_new_id():
+    messages = _in_run(_write_history(3))
+    assert _legacy_strategy(_Summarizer())._replay_written_records(messages)
+    restored = _legacy_strategy(_Summarizer())
+    assert not restored._replay_written_records(messages)
+    assert len(_written(messages)) == 1
+
+
+def test_upgrade_translates_only_marks_that_match_their_original_occurrence():
+    messages = _in_run(_write_history(3))
+    strategy = _legacy_strategy(_Summarizer())
+    (record,) = strategy._written_records.values()
+    first, second = record.cites
+    record.cites = ((first[0], second[1]), second)
+    (replay,) = strategy._replay_written_records(messages)
+    assert replay[1].marks_on(messages) == [list(unique_tool_groups(messages))[2]]
+
+
+@pytest.mark.parametrize(
+    "change", ["edit", "missing", "reordered", "ambiguous", "reused_id", "digest"]
+)
+def test_upgrade_requires_the_entire_original_batch(change):
+    strategy = _legacy_strategy(_Summarizer())
+    messages = _in_run(_write_history(3))
+    if change == "edit":
+        messages[2].contents[0].arguments = {"changed": True}
+    elif change == "missing":
+        del messages[2:4]
+    elif change == "reordered":
+        messages[2:6] = messages[4:6] + messages[2:4]
+    elif change == "ambiguous":
+        messages[2:2] = _tool_group(0)
+    elif change == "reused_id":
+        duplicate = _in_run(_tool_group(0))
+        for message in duplicate:
+            message.contents[0].call_id = "another-call"
+        messages[2:2] = duplicate
+    else:
+        next(iter(strategy._written_records.values())).source_digest = ""
+    before = strategy.session_state()["written_records"]
+    assert not strategy._replay_written_records(messages)
+    assert strategy.session_state()["written_records"] == before
 
 
 async def _next_turn(monkeypatch, *, held: bool, edit=None):

@@ -6536,6 +6536,19 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if not missing:
             return []
         groups = unique_tool_groups(messages)
+        legacy = None
+        for index, record in enumerate(missing):
+            if record.anchor in groups or record.occurrences or not record.source_digest:
+                continue
+            if legacy is None:
+                legacy = unique_tool_groups(messages, legacy=True)
+            upgraded = record.rekeyed(messages, legacy, groups)
+            if upgraded is None or upgraded.anchor in self._written_records:
+                continue
+            del self._written_records[record.anchor]
+            self._written_records[upgraded.anchor] = upgraded
+            if upgraded.record_id not in present and upgraded.lineage not in present:
+                missing[index] = upgraded
         # A later call can carry the calls of a group this list no longer holds. A group whose
         # calls carry other ids than the anchor's did, or that the record does not quote,
         # counting the values others quoted for its anchor when it was accepted, is another

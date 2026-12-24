@@ -1048,7 +1048,9 @@ class ToolAccounts:
                 yield name
 
 
-def tool_group_key(messages: list[Message], group: dict[str, Any]) -> str | None:
+def tool_group_key(
+    messages: list[Message], group: dict[str, Any], *, legacy: bool = False
+) -> str | None:
     """Identify a tool group by its calls, the same in every list that holds the group.
 
     Each call by its call id and the tool's name. A call's own ``id`` is not read: the
@@ -1056,12 +1058,14 @@ def tool_group_key(messages: list[Message], group: dict[str, Any]) -> str | None
     holds none. A provider that reuses call ids gives two groups one key, which tells neither
     apart. Nothing a pass rewrites in place is read, so a result shortened or an argument
     replaced since leaves the key as it was. None for a span with no identified call.
+    Only snapshots keyed by occurrence id need the legacy form.
     """
     calls = sorted(
-        (str(content.call_id), str(content.name or ""))
+        (str(identifier), str(content.name or ""))
         for message in messages[group["start_index"] : group["end_index"] + 1]
         for content in message.contents
-        if content.type == "function_call" and content.call_id
+        if content.type == "function_call"
+        and (identifier := (content.id if legacy else None) or content.call_id)
     )
     if not calls:
         return None
