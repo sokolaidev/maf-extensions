@@ -1164,7 +1164,7 @@ def test_a_record_is_not_put_behind_a_later_call_that_reuses_its_anchors_calls_u
     anchor = list(unique_tool_groups(original))[2]
     record = SummarizerRecord(anchor, "lookup_2: deployment is prohibited.", ("lookup_2",))
     record.remember_inputs(original, [unique_tool_groups(original)[anchor]])
-    assert record.occurrences == ("af-call-first",)
+    assert record.occurrences == (("call2", ("af-call-first",)),)
 
     def replays(messages: list[Message]) -> bool:
         strategy = _stopped(_Summarizer(), budget=10_000)
@@ -1179,6 +1179,31 @@ def test_a_record_is_not_put_behind_a_later_call_that_reuses_its_anchors_calls_u
     assert replays(_prose_anchor("af-call-first", "Deployment is prohibited in this region."))
     rebuilt = _prose_anchor(None, "Deployment is prohibited in this region.")
     assert replays(rebuilt), "a list rebuilt without the run's ids is matched by its calls"
+
+
+def test_a_later_call_under_another_id_is_told_apart_though_another_call_of_its_group_has_none():
+    """Ids are compared call id by call id, so one call without an id hides no other's conflict."""
+
+    def two_calls(own: str | None, result: str) -> list[Message]:
+        messages = _prose_anchor(own, result)
+        messages[6].contents.append(
+            Content.from_function_call(call_id="call2b", name="lookup_2b", arguments="{}")
+        )
+        messages[7].contents.append(Content.from_function_result(call_id="call2b", result="ok"))
+        messages[6].contents[1].id = "af-call-second"
+        _size(messages)
+        return messages
+
+    original = two_calls("af-call-first", "Deployment is prohibited in this region.")
+    anchor = list(unique_tool_groups(original))[2]
+    record = SummarizerRecord(anchor, "lookup_2: deployment is prohibited.", ("lookup_2",))
+    record.remember_inputs(original, [unique_tool_groups(original)[anchor]])
+    later = two_calls("af-call-later", "Deployment is permitted in this region.")
+    later[6].contents[1].id = None
+    group = unique_tool_groups(later)[anchor]
+
+    assert record.another_occurrence(later, group)
+    assert not record.another_occurrence(original, unique_tool_groups(original)[anchor])
 
 
 def test_a_record_is_not_put_behind_another_call_that_took_its_anchors_identity() -> None:

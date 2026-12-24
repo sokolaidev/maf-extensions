@@ -183,21 +183,25 @@ def unique_tool_groups(messages: list[Message]) -> dict[str, dict[str, Any]]:
     return {key: group for key, group in keyed if counts[key] == 1}
 
 
-def call_occurrences(messages: list[Message], group: dict[str, Any]) -> tuple[str, ...]:
-    """The ids the framework gave the group's calls, sorted; empty where any call has none.
+def call_occurrences(
+    messages: list[Message], group: dict[str, Any]
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """The ids the framework gave the group's calls, by call id, sorted.
 
-    A list rebuilt from a client's history holds none, so they say which occurrence a group is
-    only between lists that kept them.
+    A call id is left out where any of its calls has none. A list rebuilt from a client's
+    history holds none, so they say which occurrence a group is only between lists that kept
+    them, and only for the call ids both lists identify.
     """
-    ids = [
-        content.id
-        for message in messages[group["start_index"] : group["end_index"] + 1]
-        for content in message.contents
-        if content.type == "function_call"
-    ]
-    if not ids or not all(ids):
-        return ()
-    return tuple(sorted(str(own) for own in ids))
+    ids: dict[str, list[str | None]] = {}
+    for message in messages[group["start_index"] : group["end_index"] + 1]:
+        for content in message.contents:
+            if content.type == "function_call" and content.call_id:
+                ids.setdefault(str(content.call_id), []).append(content.id)
+    return tuple(
+        (call_id, tuple(sorted(str(own) for own in owns)))
+        for call_id, owns in sorted(ids.items())
+        if all(owns)
+    )
 
 
 @dataclass(frozen=True)
@@ -499,7 +503,7 @@ class SummarizerRecord:
     cites: tuple[tuple[str, str], ...] = ()
     source_calls: tuple[str, ...] = ()
     source_digest: str = ""
-    occurrences: tuple[str, ...] = ()
+    occurrences: tuple[tuple[str, tuple[str, ...]], ...] = ()
     record_id: str = field(init=False, compare=False)
     lineage: str = field(init=False, compare=False)
 
@@ -524,11 +528,14 @@ class SummarizerRecord:
     def another_occurrence(self, messages: list[Message], group: dict[str, Any]) -> bool:
         """Whether ``group``, found by the anchor's calls, carries other ids than the anchor did.
 
-        False where either side holds none: a list rebuilt for the next turn is matched by
-        its calls and the values the record quotes.
+        Compared call id by call id, where both the anchor and ``group`` identify every call
+        under it: a list rebuilt for the next turn, which holds none, is matched by its calls
+        and the values the record quotes.
         """
-        found = call_occurrences(messages, group)
-        return bool(self.occurrences and found and found != self.occurrences)
+        found = dict(call_occurrences(messages, group))
+        return any(
+            call_id in found and found[call_id] != owns for call_id, owns in self.occurrences
+        )
 
     def verified_inputs(
         self, messages: list[Message], groups: dict[str, dict[str, Any]]
@@ -590,7 +597,7 @@ class SummarizerRecord:
         if self.cites:
             data[_CITES_FIELD] = [list(cite) for cite in self.cites]
         if self.occurrences:
-            data[_OCCURRENCES_FIELD] = list(self.occurrences)
+            data[_OCCURRENCES_FIELD] = [[call_id, list(owns)] for call_id, owns in self.occurrences]
         return data
 
     @classmethod
@@ -604,5 +611,8 @@ class SummarizerRecord:
             tuple((str(key), str(occurrence)) for key, occurrence in data.get(_CITES_FIELD, ())),
             tuple(str(key) for key in data.get("source_calls", ())),
             str(data.get("source_digest", "")),
-            tuple(str(own) for own in data.get(_OCCURRENCES_FIELD, ())),
+            tuple(
+                (str(call_id), tuple(str(own) for own in owns))
+                for call_id, owns in data.get(_OCCURRENCES_FIELD, ())
+            ),
         )
