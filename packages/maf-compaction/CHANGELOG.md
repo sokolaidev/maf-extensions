@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.44.2](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.44.1...maf-compaction-v0.44.2) (2026-12-24)
+
+
+### Fixes
+
+* **compaction:** drop on to over_budget_target_fraction after a crossing the record band's notices fit ([#3683](https://github.com/sokolaidev/maf-extensions/issues/3683)) ([ee04226](https://github.com/sokolaidev/maf-extensions/commit/ee04226522e38b9cd75039cb8844133da0b675c8))
+
 ## [0.44.1](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.44.0...maf-compaction-v0.44.1) (2026-12-24)
 
 
