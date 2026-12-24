@@ -3153,6 +3153,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._entry_walk: tuple[object, ...] | None = None
         # Whether any part of the pass in hand has edited the list.
         self._pass_edited = False
+        # What the record-band notices the pass in hand wrote took off the prompt.
+        self._band_notice_savings = 0
         # What a pass the closing check refused without an edit leaves for the next to reuse.
         self._refused: tuple[SettledTools | None, list[tuple[str, list[Message]]], int] | None = (
             None
@@ -5527,6 +5529,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if self._host_strategies or self._superseded or refetch_due
             else None
         )
+        self._band_notice_savings = 0
         if refetch_due:
             with self._stage(PassStage.RECORDS):
                 refetched, refetch_replayed, entry_tokens = await off_loop(
@@ -5825,7 +5828,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 self._refetchable_results += new
                 if self._pass_handed is not None:
                     self._pass_handed.edited()
-                entry_tokens = self._remeasured(messages)
+                noticed = self._remeasured(messages)
+                # They can bring the prompt under the budget before the last resorts run, and the
+                # drop to a lower mark must still follow such a crossing.
+                self._band_notice_savings = entry_tokens - noticed
+                entry_tokens = noticed
         return bool(new) or replayed, replayed, entry_tokens
 
     def _supersede(
@@ -5955,9 +5962,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
 
         Refetch notices wherever a group qualifies, then the shed of unrecorded groups, then,
         when the host opts in, the oldest records, each only while the prompt is still over. A
-        step that started over the budget drops records on down to
-        :meth:`_over_budget_mark`, even once the notices or the shed have brought the prompt
-        under the budget itself.
+        prompt that would be over without the record-band notices this pass wrote, or that is
+        over here, has its records dropped on down to :meth:`_over_budget_mark`, even once those
+        notices, these or the shed have brought it under the budget itself.
 
         Without ``enforce`` the list is left at its size: a stored pass that handed its chain
         to a worker sends nothing, and the next pass that sends enforces the budget.
@@ -5965,7 +5972,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         changed = coalesce_shed_notes(messages)
         if not enforce:
             return changed
-        started_over = self._over(messages)
+        started_over = (
+            self._over(messages)
+            or included_token_count(messages) + self._band_notice_savings > self._budget
+        )
         # A notice keeps the call to repeat, where the shed below loses the whole group.
         if self._refetch_notices and self._over(messages):
             changed = self._refetch_over_budget(messages) or changed
