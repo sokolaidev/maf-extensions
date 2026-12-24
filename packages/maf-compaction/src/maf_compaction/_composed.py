@@ -5954,7 +5954,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """Fit an oversized prompt by its last resorts, in order, or refuse it.
 
         Refetch notices wherever a group qualifies, then the shed of unrecorded groups, then,
-        when the host opts in, the oldest records, each only while the prompt is still over.
+        when the host opts in, the oldest records, each only while the prompt is still over. A
+        step that started over the budget drops records on down to
+        :meth:`_over_budget_mark`, even once the notices or the shed have brought the prompt
+        under the budget itself.
 
         Without ``enforce`` the list is left at its size: a stored pass that handed its chain
         to a worker sends nothing, and the next pass that sends enforces the budget.
@@ -5962,6 +5965,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         changed = coalesce_shed_notes(messages)
         if not enforce:
             return changed
+        started_over = self._over(messages)
         # A notice keeps the call to repeat, where the shed below loses the whole group.
         if self._refetch_notices and self._over(messages):
             changed = self._refetch_over_budget(messages) or changed
@@ -6028,7 +6032,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     self._budget,
                     [message.message_id for message in lost],
                 )
-        if self._drop_records and self._over(messages) and self.records_drop_allowed():
+        if (
+            self._drop_records
+            and started_over
+            and included_token_count(messages) > self._over_budget_mark()
+            and self.records_drop_allowed()
+        ):
             changed = self._drop_oldest_records(messages) or changed
         if self._over(messages):
             self._pass_edited = self._pass_edited or changed
@@ -6097,9 +6106,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         The order is :func:`record_drop_order`'s: oldest first unless later messages quote a
         record's values. Stops at the first record that brings the prompt to
         :meth:`_over_budget_mark`, which is the budget unless the host set a lower one: the
-        caller runs this only over the budget. Each is decided once, kept with the count of
-        record edits accepted before it, and dropped again on every later list until
-        :meth:`_restore_dropped` brings it back.
+        caller runs this only in a step that started over the budget. Each is decided once,
+        kept with the count of record edits accepted before it, and dropped again on every
+        later list until :meth:`_restore_dropped` brings it back.
         """
         bounds = self._record_drop_bounds(messages)
         if bounds is None:

@@ -15,6 +15,7 @@ import pytest
 from agent_framework import Message
 from test_over_budget_last_resort import (
     _POLICIES,
+    _SEARCHES,
     NOTICE,
     _dropped,
     _fits,
@@ -30,7 +31,9 @@ from test_over_budget_last_resort import (
 from test_record_budget import _sent, _size
 from test_restored_records import _TRIGGER, _answer, _batch, _budget
 from test_restored_records import _strategy as _restoring
-from test_superseded import _result_of
+from test_superseded import _exchange, _result_of
+
+from maf_compaction import CompactionBudgetExceeded
 
 pytestmark = pytest.mark.anyio
 
@@ -106,6 +109,55 @@ async def test_forced_notices_go_on_to_the_mark() -> None:
     assert await _fits(_refetching(budget, "shed", over_budget_target_fraction=0.5), messages)
 
     assert _noticed(messages) == ["s0", "s1", "s2", "s3"]
+
+
+def _recorded_then_searched() -> list[Message]:
+    """Covered tool groups with their records, then search rounds a notice may stand in for."""
+    messages = _recorded()[:-1]
+    for index in range(_SEARCHES):
+        messages += _exchange(f"s{index}", "search", {"query": index}, f"hit {index} " * 120)
+    messages.append(Message(role="user", contents=["Now compare them."], message_id="last"))
+    return messages
+
+
+async def _left(conversation: list[Message], *, notices: bool = True) -> int:
+    """What a pass leaves once it is refused at a budget of one token."""
+    strategy = _refetching(1, "raise") if notices else _strategy(1, "raise", tail=3)
+    with pytest.raises(CompactionBudgetExceeded) as refused:
+        await strategy.compact_before(copy.deepcopy(conversation), options={})
+    return refused.value.tokens
+
+
+async def test_a_drop_goes_on_to_the_mark_after_the_notices_fit_the_budget() -> None:
+    """The notices alone bring the prompt under the budget but not to the mark; the step started
+    over the budget, so the drop takes it the rest of the way (sokolaidev/maf-extensions#3675)."""
+    conversation = _recorded_then_searched()
+    noticed = await _left(conversation)
+    budget = noticed + 1
+    mark = int(budget * _MARK)
+    assert budget < await _left(conversation, notices=False), "the premise: over at first"
+    assert mark < noticed, "the premise: the notices leave it above the mark"
+    messages = copy.deepcopy(conversation)
+    strategy = _refetching(
+        budget, "raise", drop_records_over_budget=True, over_budget_target_fraction=_MARK
+    )
+
+    assert await strategy.compact_before(messages, options={})
+
+    assert _noticed(messages), "the notices ran first"
+    assert strategy.records_dropped > 0
+    assert _size(messages) <= mark
+
+
+async def test_at_the_budget_itself_nothing_is_dropped_once_the_notices_fit() -> None:
+    conversation = _recorded_then_searched()
+    budget = await _left(conversation) + 1
+    messages = copy.deepcopy(conversation)
+    strategy = _refetching(budget, "raise", drop_records_over_budget=True)
+
+    assert await strategy.compact_before(messages, options={})
+
+    assert strategy.records_dropped == 0 and not _dropped(messages)
 
 
 @pytest.mark.parametrize("policy", _POLICIES)
