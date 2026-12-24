@@ -17,9 +17,11 @@ from agent_framework._compaction import EXCLUDED_KEY, group_messages
 from test_background_record_merges import running
 from test_merge_cache_timing import CACHE_SECONDS, NOW
 from test_record_budget import _size, _Summarizer, _tool_group
+from test_restored_records import _stack
 from test_summarizer_records import _GROUPS, _record_of, _stopped, _written
 from test_summarizer_records import _history as _write_history
 from test_superseded import OMIT_TOOLS, _read, _reasoning, _write
+from test_toolsummary import _TABLE_HEADER, _quota_rows
 
 from maf_compaction import maf_file_access_succeeded, observe_record_merges
 from maf_compaction._composed import _RecordMergeWork
@@ -161,6 +163,70 @@ async def test_upgrade_restores_coverage_below_the_trigger_even_after_a_saved_ed
         state = json.loads(json.dumps(strategy.session_state()))
 
 
+async def test_upgrade_retries_each_writer_on_the_table_left_by_earlier_coverage():
+    rows = _quota_rows(count=180)
+    original = [Message("system", "Compare.", message_id="sys"), *_tool_group(0)]
+    original[2].contents[0].result = _TABLE_HEADER + "".join(rows)
+    snapshot = _stack(1_000_000, "shed").to_dict()
+    state = snapshot["strategy"]
+    state["written_records"] = []
+    state["decisions"]["records"]["covered"] = []
+    # The 0.44.0 writers each saw five fewer rows and covered one additional lookup.
+    for index, (anchor, digest, prefix, table) in enumerate(
+        [
+            (
+                "6ee920f139ab58f76ae2c2c811556f50131cd2c4928a4e56b354a84fd071efb5",
+                "79b694ed776e26e35b70d2e20f50529e83d1f87ae1d62eebfc232614974f1f5f",
+                "0576f30374d2aa5b7fcc6728653165a24c50118f43e37211b411fecbedd1df4f",
+                "7c4d0d2b2c4d836c4373dbe33d5fc9a8de9dfb50637034e9039e800b8ea103f2",
+            ),
+            (
+                "3312aabfda35d1ca618b2b80e2b1a9ffffd51b850893a2c315128e591e0dd04d",
+                "f5a56c47645dd441c50c4c609d652e1ecd02a9890d820d64181d4259e78ad91a",
+                "8e70984d6ac5ce22743cefc9ac7b427afb9f7f0fc71404e19a4e15a30e68c662",
+                "cd64817bb074a0afa7112b7068e4e86d0a073b103591ff84f9c01d9acbedff21",
+            ),
+            (
+                "0d5879f0190cc25ba3ad037b2a492222c0aa473d8248037c72d1808f42af682a",
+                "dbff6485d978706569f25a610b48bcc38b913bfd204371f991317739bc2f195d",
+                "1309cd9dbd5aa5085e189ee8a74c1ccd2a077a740f781d8ba3dd06acc47a80c5",
+                "d55ee882dc1ac2eecc3aa7cae634bf43cfa81f602f0880dca2452fd278bec6d1",
+            ),
+        ],
+        1,
+    ):
+        original.extend(_in_run(_tool_group(index, chars=4000)))
+        answer = f"lookup_{index} returned CODE-{index:04d}.\n" + _TABLE_HEADER
+        state["written_records"].append(
+            {
+                "anchor": anchor,
+                "tools": [f"lookup_{index}"],
+                "text": answer + "".join(rows[5 * index - 5 : 5 * index]).rstrip(),
+                "source_digest": digest,
+                "source_calls": [
+                    "0ef91f571c453050b3543255c363991f924ca2564d0594137ed21bf286e5deec",
+                    anchor,
+                ],
+            }
+        )
+        lines = [2, 3, 4, 5, 6] if index == 1 else [3, 4, 5, 6, 7]
+        state["decisions"]["records"]["covered"].append(
+            [2 * index + 1, prefix, [2 * index - 1], [[0, table, lines]]]
+        )
+
+    for _ in range(2):
+        restored = _stack(1_000_000, "shed")
+        restored.restore(snapshot)
+        messages = deepcopy(original)
+        await restored.strategy(messages)
+        assert len(_written(messages)) == 3
+        assert [row for row in rows if row not in messages[2].contents[0].result] == rows[:15]
+        snapshot = json.loads(json.dumps(restored.to_dict()))
+        assert all(
+            record.get("output_anchor") for record in snapshot["strategy"]["written_records"]
+        )
+
+
 async def test_upgrade_does_not_restore_exclusions_from_a_mismatched_prefix():
     strategy = _legacy_strategy(_Summarizer())
     state = strategy.session_state()
@@ -206,6 +272,8 @@ async def test_updating_only_stored_citations_captures_the_changed_view_once():
     keys = list(unique_tool_groups(messages))
     (original,) = strategy._written_records.values()
     messages.insert(8, original.message())
+    assert messages[8].additional_properties[RECORD_CITES_KEY] == list(original.source_calls[1:])
+    assert original.anchor not in keys
 
     assert await strategy.compact_before(messages, options={})
     assert strategy._carried is not None

@@ -5735,8 +5735,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if written:
                 self._bind_replayed_records(messages, written, before_trim=True)
 
-        verify = verify_before_trim if written and collecting_inputs() else None
-        replayed = self.tool_results.replay_coverage(messages, before_trim=verify) or replayed
+        def restore_coverage() -> bool:
+            verify = verify_before_trim if collecting_inputs() else None
+            changed = self.tool_results.replay_coverage(messages, before_trim=verify)
+            while sources is not None and sources.retry_after_trim:
+                sources.retry_after_trim = False
+                written.extend(self._replay_written_records(messages, after_trim=True))
+                self.tool_results.replay_coverage(messages, before_trim=verify)
+            return changed
+
+        replayed = restore_coverage() or replayed
         # Those dropped before any edit; a walk drops the rest where each edit found them.
         dropped = self._keep_dropped(messages, before_edit=0, returned=False)
         # A saved coverage prefix can include a merge carrying the translated marks.
@@ -5758,7 +5766,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         reshaped = self._reshape_records(messages, replay=True, walked=settled and not shed)
         # A later batch can have been judged with earlier stand-ins already in place.
         if reshaped or edited or dropped:
-            replayed = self.tool_results.replay_coverage(messages, before_trim=verify) or replayed
+            replayed = restore_coverage() or replayed
         if settled and not (shed or reshaped):
             self._entry_walk = self._journal_sizes()
         replayed = reshaped or replayed
@@ -6566,11 +6574,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # Writers can have seen either side of an accepted in-place result edit.
         retry = [record for record in candidates if record.anchor in legacy and not upgrade(record)]
         if retry and restore_inputs is not None and restore_inputs():
-            for record in retry:
-                upgrade(record)
+            retry = [record for record in retry if not upgrade(record)]
+        if (sources := pass_coverage.get()) is not None:
+            sources.pending_upgrades = {record.anchor for record in retry}
 
     def _replay_written_records(
-        self, messages: list[Message], *, restore_inputs: Callable[[], bool] | None = None
+        self,
+        messages: list[Message],
+        *,
+        restore_inputs: Callable[[], bool] | None = None,
+        after_trim: bool = False,
     ) -> _ReplayedRecords:
         """Put back each summarizer-written record a list lacks, behind the group it follows.
 
@@ -6579,7 +6592,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         values it was accepted on, and told present by its own id or lineage, so
         a list is given each record once. Coverage replay needs these records in place.
         """
-        self._marks_due, self._marks_standing = [], set()
+        sources = pass_coverage.get()
+        retry = sources.pending_upgrades if after_trim and sources is not None else None
+        if not after_trim:
+            self._marks_due, self._marks_standing = [], set()
         if not self._written_records:
             return []
         # By its lineage as well, for a host that stores a record without the id it was given.
@@ -6592,9 +6608,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         )
         groups = unique_tool_groups(messages)
         self._upgrade_written_records(messages, groups, restore_inputs)
-        sources = pass_coverage.get()
         missing: list[SummarizerRecord] = []
         for record in self._written_records.values():
+            if retry is not None and record.output_anchor not in retry:
+                continue
             if record.output_anchor and record.cites and sources is not None:
                 sources.legacy_cites[record.lineage] = {
                     key: old
@@ -6645,8 +6662,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             output = record.message(marks)
             outputs.append((output, record))
             messages.insert(index, output)
-        self._marks_due = [record for _, record in insertions if record.cites] if waiting else []
-        self._marks_standing = standing if self._marks_due else set()
+        if waiting:
+            if not self._marks_due:
+                self._marks_standing = standing
+            self._marks_due.extend(record for _, record in insertions if record.cites)
         if insertions:
             annotate_message_groups(messages)
             annotate_token_counts(messages, tokenizer=self.tokenizer)

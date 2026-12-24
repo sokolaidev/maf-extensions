@@ -2508,6 +2508,8 @@ class CoverageSources:
     edits: dict[int, Message] = field(default_factory=dict[int, Message])
     legacy_cites: dict[str, dict[str, str]] = field(default_factory=dict[str, dict[str, str]])
     citations_changed: bool = False
+    pending_upgrades: set[str] = field(default_factory=set[str])
+    retry_after_trim: bool = False
 
     def editing(self, message: Message) -> None:
         if self.handed is not None:
@@ -4543,8 +4545,12 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                     shortened = True
                     for member in members:
                         set_preserved(member, preserved=True, reason=PRESERVE_REASON_UNCOVERED)
+            if shortened and sources.pending_upgrades:
+                # A verified answer may change the next prefix and its group positions.
+                sources.retry_after_trim = True
+                break
         for start, members in partial.items():
-            if start in starts:
+            if start in starts and not sources.retry_after_trim:
                 changed |= _exclude_covered(members)
         if shortened:
             annotate_token_counts(messages, tokenizer=self.tokenizer, force_retokenize=True)
