@@ -388,13 +388,21 @@ class PreparedWrite:
         """Fingerprint the full calls and results, including arguments shortened in the request.
 
         Each message by :func:`source_message_key`, so the next turn's list, which holds none of
-        what only the run held, still matches what the summarizer was shown.
+        what only the run held, still matches what the summarizer was shown. Calls of a group
+        that share a call id keep the ids that pair their results.
         """
-        return tuple(
-            source_message_key(message)
-            for group in groups
-            for message in messages[group["start_index"] : group["end_index"] + 1]
-        )
+        members: list[str] = []
+        for group in groups:
+            span = messages[group["start_index"] : group["end_index"] + 1]
+            calls = Counter(
+                str(content.call_id)
+                for message in span
+                for content in message.contents
+                if content.type == "function_call"
+            )
+            shared = {call_id for call_id, count in calls.items() if count > 1}
+            members += (source_message_key(message, shared) for message in span)
+        return tuple(members)
 
     def matching_batch(
         self,

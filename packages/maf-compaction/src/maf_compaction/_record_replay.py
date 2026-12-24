@@ -918,23 +918,29 @@ def window_message_key(message: Message, *, users: bool = False) -> str:
     return _message_key(message, as_included=_is_pass_exclusion(message, users=users))
 
 
-def _source_content(content: Content) -> object:
-    """What the summarizer is shown of a tool group's content, and nothing a run alone holds."""
+def _source_content(content: Content, shared: Collection[str]) -> object:
+    """What the summarizer is shown of a tool group's content, and nothing a run alone holds.
+
+    A call or result whose call id another call of its group shares keeps its own id: that id
+    is what pairs the result with its call in the summarizer's request.
+    """
+    pairing = [content.id] if content.call_id in shared else []
     if content.type == "function_call":
         arguments = content.arguments
         if isinstance(arguments, str):
             try:
                 arguments = json.loads(arguments or "{}")
             except ValueError:
+                # Arguments that are not JSON are compared as the text they are.
                 pass
-        return [content.type, content.call_id, content.name, arguments]
+        return [content.type, content.call_id, content.name, arguments, *pairing]
     if content.type == "function_result":
         items = [[item.type, getattr(item, "text", None)] for item in content.items or ()]
-        return [content.type, content.call_id, str(content.result), items]
+        return [content.type, content.call_id, str(content.result), items, *pairing]
     return content.to_dict(exclude={"raw_representation", "id", "additional_properties"})
 
 
-def source_message_key(message: Message) -> str:
+def source_message_key(message: Message, shared: Collection[str] = ()) -> str:
     """Fingerprint a written record's source message as a later turn's list still holds it.
 
     What :func:`window_message_key` reads, less what only the run that made the message holds:
@@ -942,6 +948,8 @@ def source_message_key(message: Message) -> str:
     a mapping rather than JSON, and a result's host metadata. A list rebuilt from a client's
     history for the next turn holds none of them, so the same calls and results keep the key
     the summarizer's answer was written for, while an edited result or argument changes it.
+    ``shared`` names the call ids that more than one call of the message's group carries; their
+    calls and results keep their own ids, so results that changed calls change the key.
     """
     fields = [
         message.role,
@@ -950,7 +958,7 @@ def source_message_key(message: Message) -> str:
         message.additional_properties.get(LINEAGE_KEY),
         not _is_pass_exclusion(message)
         and bool(message.additional_properties.get(EXCLUDED_KEY, False)),
-        [_source_content(content) for content in message.contents],
+        [_source_content(content, shared) for content in message.contents],
     ]
     return hashlib.sha256(json.dumps(fields, sort_keys=True, default=str).encode()).hexdigest()
 

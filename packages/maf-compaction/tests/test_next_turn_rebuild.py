@@ -13,6 +13,7 @@ from copy import deepcopy
 
 import pytest
 from agent_framework import Message
+from agent_framework._compaction import group_messages
 from test_background_record_merges import running
 from test_merge_cache_timing import CACHE_SECONDS, NOW
 from test_record_budget import _size, _Summarizer, _tool_group
@@ -21,7 +22,7 @@ from test_summarizer_records import _history as _write_history
 
 from maf_compaction import observe_record_merges
 from maf_compaction._composed import _RecordMergeWork
-from maf_compaction._summarizer_records import PreparedWrite
+from maf_compaction._summarizer_records import PreparedWrite, unique_tool_groups
 
 pytestmark = pytest.mark.anyio
 
@@ -123,3 +124,38 @@ async def test_a_held_write_is_discarded_once_a_result_it_read_was_replaced(monk
 
     assert ("write_discarded", "sources_edited") in events
     assert not _written(following)
+
+
+def _shared_call_id_group(first: str, second: str) -> list[Message]:
+    """Two calls under one call id, each result naming the call it answers by its own id."""
+    calls = [
+        {
+            "type": "function_call",
+            "id": own,
+            "call_id": "call_0",
+            "name": "search",
+            "arguments": query,
+        }
+        for own, query in (("x", '{"q": "scale rules"}'), ("y", '{"q": "limits"}'))
+    ]
+    results = [
+        {"type": "function_result", "id": own, "call_id": "call_0", "result": text}
+        for own, text in ((first, "Scales on demand."), (second, "Ten replicas at most."))
+    ]
+    return [
+        Message(role="user", contents=["Look both up."], message_id="task"),
+        Message(role="assistant", contents=calls, message_id="calls"),
+        Message(role="tool", contents=results, message_id="results"),
+    ]
+
+
+def test_a_held_write_is_discarded_once_results_under_a_shared_call_id_answer_the_other_call():
+    made = _shared_call_id_group("x", "y")
+    batch = [group for group in group_messages(made) if group["kind"] == "tool_call"]
+    write = PreparedWrite.capture(made, batch, "Both searches.", incomplete=False)
+    same, swapped = deepcopy(made), _shared_call_id_group("y", "x")
+
+    assert write.matching_batch(same, batch) == batch
+    assert set(unique_tool_groups(swapped)) == set(write.calls), "the premise: the same calls"
+    assert write.matching_batch(swapped, batch) == []
+    assert write.mismatch(swapped, batch) == ("sources_edited", 1)
