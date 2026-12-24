@@ -22,6 +22,17 @@ def test_pricing_qualification_uses_direct_calls_and_requires_probe_evidence():
     assert "--no-model" in checker and "--require-probes" in checker
 
 
+def test_shell_image_keeps_vendor_configuration_when_installing_mount():
+    fixture = ROOT / "packages/maf-sandbox-docker-sbx/tests/images/shell.Dockerfile"
+    install = next(
+        line
+        for line in fixture.read_text(encoding="utf-8").splitlines()
+        if "apt-get install" in line
+    )
+    assert "mount" in install.split()
+    assert "-o Dpkg::Options::=--force-confold" in install
+
+
 def test_workflow_loads_and_retains_the_selected_shell_image():
     workflow = yaml.safe_load((ROOT / ".github/workflows/sbx-live.yml").read_text(encoding="utf-8"))
     job = workflow["jobs"]["sbx-e2e"]
@@ -29,6 +40,7 @@ def test_workflow_loads_and_retains_the_selected_shell_image():
     steps = job["steps"]
     load = next(step for step in steps if step.get("name") == "Load the test templates")
     assert "for image in shell agent root; do" in load["run"]
+    assert "docker build --progress=plain" in load["run"]
     assert 'sbx template load "$RUNNER_TEMP/$image.tar"' in load["run"]
     assert 'docker image inspect "$MAF_SANDBOX_SBX_E2E_IMAGE" > shell-image.json' in load["run"]
     for name in ("Run the host-state refusals and faults", "Run the live suite"):

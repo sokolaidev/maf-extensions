@@ -66,7 +66,7 @@ jobs:
         run: |
           set -euo pipefail
           for image in shell agent root; do
-            docker build -q -t "maf-sbx-e2e-$image:local" \
+            docker build --progress=plain -t "maf-sbx-e2e-$image:local" \
               -f "packages/maf-sandbox-docker-sbx/tests/images/$image.Dockerfile" \
               packages/maf-sandbox-docker-sbx/tests/images
             docker save -o "$RUNNER_TEMP/$image.tar" "maf-sbx-e2e-$image:local"
