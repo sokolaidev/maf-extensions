@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import inspect
 import random
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
@@ -78,6 +79,7 @@ from ._file_edits import (
     FileFact,
     FileVerdict,
     FileWorkspace,
+    file_tool_target,
     score_file_answer,
 )
 from ._lifecycle import (
@@ -1950,12 +1952,14 @@ async def run_live(
     if workspace is not None:
 
         def _counted(inner: Callable[..., str]) -> Callable[..., str]:
+            signature = inspect.signature(inner)
+
             @functools.wraps(inner)
             def counted(*args: Any, **kwargs: Any) -> str:
                 nonlocal tool_calls
                 tool_calls += 1
-                target = kwargs.get("file_name", args[0] if args else None)
-                name = next((f.file_name for f in scenario.file_facts if f.file_name == target), "")
+                arguments = signature.bind(*args, **kwargs).arguments
+                name = file_tool_target(inner.__name__, arguments, scenario.file_facts)
                 before = workspace.snapshot()
                 result = inner(*args, **kwargs)
                 changed = [

@@ -683,6 +683,30 @@ async def test_workload_trace_distinguishes_tool_changes_from_summary_messages()
         assert "CONTROL DIVERGED" in _render(None, cells, set(), show_answers=False)
 
 
+async def test_seed_peaks_require_evidence_only_for_the_seed_that_grew() -> None:
+    outcome, scenario = await _probed(
+        StubChatClient(usage=UsageDetails(input_token_count=1000)), repeats=1
+    )
+    base = replace(
+        _record(outcome, scenario),
+        strategy="none",
+        messages_peak=20,
+        records_in_conversation=0,
+        user_compactions=0,
+        compaction_diagnostics={"workload_tools": [[]]},
+    )
+    control = _aggregate("none", [base, replace(base, seed=2)])
+    name = "tool_and_user_summary_anchored"
+    first = replace(base, strategy=name, user_compactions=1, messages_peak=24)
+    second = replace(base, strategy=name, seed=2)
+    assert _control_message_gap([control, _aggregate(name, [second, first])]) is None
+    legacy = replace(first, compaction_diagnostics=None)
+    assert _control_message_gap([control, _aggregate(name, [legacy, second])]) == -2
+    for peak in (16, 21):
+        changed = replace(second, messages_peak=peak)
+        assert _control_message_gap([control, _aggregate(name, [first, changed])]) == 20 - peak
+
+
 def test_scope_tools_are_one_per_scope_and_take_no_arguments() -> None:
     """Splitting the tool per scope is what makes forcing deterministic.
 
@@ -6431,12 +6455,21 @@ def _turn_list_cells(record: SeedRecord, control_peak: int) -> list[CellStats]:
 
     Returns:
         The control, a strategy that adds nothing of its own, and one that adds a record and
-        the call that fetches it -- which is a legitimate reason to sit above the turn list
-        and so the reason the guard reads the leanest row rather than every row.
+        the call that fetches it, which explains the larger peak.
     """
     peaks = {"none": control_peak, "truncation": 109, "tool_summary_anchored": 121}
     return [
-        _aggregate(name, [replace(record, strategy=name, messages_peak=peak)])
+        _aggregate(
+            name,
+            [
+                replace(
+                    record,
+                    strategy=name,
+                    messages_peak=peak,
+                    records_in_conversation=int(name == "tool_summary_anchored"),
+                )
+            ],
+        )
         for name, peak in peaks.items()
     ]
 

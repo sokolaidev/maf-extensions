@@ -45,6 +45,7 @@ __all__ = [
     "build_file_edit_scenario",
     "build_live_file_scenario",
     "file_question",
+    "file_tool_target",
     "score_file_answer",
     "file_resources_changed",
 ]
@@ -565,6 +566,45 @@ class LineEdit(TypedDict):
     expected_line: NotRequired[str | None]
 
 
+def _search_prefix(directory: str | None) -> str:
+    return directory.strip("/") + "/" if directory else ""
+
+
+def _search_term(pattern: str, facts: Sequence[FileFact]) -> str | tuple[int, int, str]:
+    # The identifier after the hyphen varies by row even for the same file version.
+    term = pattern.casefold()
+    for index, fact in enumerate(facts):
+        for version, value in enumerate((fact.current, *fact.stale)):
+            if value is not None:
+                marker = value.casefold()
+                if term == marker:
+                    return index, version, "marker"
+                if term == marker.removeprefix(f"{_VALUE_PREFIX}-".casefold()):
+                    return index, version, "identifier"
+    return term
+
+
+def file_tool_target(tool: str, arguments: Mapping[str, Any], facts: Sequence[FileFact]) -> str:
+    """Identify file work without persisting arbitrary model-supplied strings."""
+    name = arguments.get("file_name")
+    if tool == FileAccessProvider.GREP_TOOL_NAME:
+        target = (
+            arguments["regex_pattern"].isidentifier(),
+            _search_term(arguments["regex_pattern"], facts),
+            arguments.get("glob_pattern") or "*",
+            _search_prefix(arguments.get("directory")),
+        )
+    elif tool == FileAccessProvider.READ_LINES_TOOL_NAME:
+        target = (name, arguments["start_line"], arguments.get("end_line"))
+    elif tool == _BATCH_TOOL:
+        target = tuple(sorted(arguments["suffixes"]))
+    elif any(f.file_name == name for f in facts):
+        return str(name)
+    else:
+        target = (name,)
+    return hashlib.sha256(json.dumps(target).encode()).hexdigest()
+
+
 class FileWorkspace:
     """An in-memory file store behind tools named and worded as ``FileAccessProvider``'s.
 
@@ -668,7 +708,7 @@ class FileWorkspace:
             if not regex_pattern.isidentifier():
                 return "Could not search files: the benchmark supports literal identifiers."
             entries: list[dict[str, Any]] = []
-            prefix = directory.strip("/") + "/" if directory else ""
+            prefix = _search_prefix(directory)
             for name, body in self.files.items():
                 if not name.startswith(prefix) or not fnmatchcase(
                     name[len(prefix) :], glob_pattern or "*"

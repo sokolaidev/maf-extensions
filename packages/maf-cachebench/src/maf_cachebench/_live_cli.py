@@ -1598,28 +1598,26 @@ def _control_message_gap(cells: Sequence[CellStats], control: str = "none") -> _
     if baseline is None or not others:
         return None
     # Each entry covers one user turn or probe. Record requests are internal to the strategy.
+    rows = [sorted(cell.records, key=lambda r: r.seed) for cell in [baseline, *others]]
     traces = [
-        [
-            (r.seed, (r.compaction_diagnostics or {}).get("workload_tools"))
-            for r in sorted(cell.records, key=lambda r: r.seed)
-        ]
-        for cell in [baseline, *others]
+        [(r.seed, (r.compaction_diagnostics or {}).get("workload_tools")) for r in row]
+        for row in rows
     ]
     if all(trace is not None for row in traces for _, trace in row):
         if any(row != traces[0] for row in traces[1:]):
             return "tools"
-        # A summary or recall exchange can legitimately raise the strategy's peak.
-        if all(
-            cell.messages_peak >= baseline.messages_peak
-            and all(
-                r.records_in_conversation
-                or r.user_compactions
-                or (r.compaction_diagnostics or {}).get("forced_calls")
-                for r in cell.records
-            )
-            for cell in others
-        ):
-            return None
+        for row in rows[1:]:
+            for reference, record in zip(rows[0], row, strict=True):
+                gap = reference.messages_peak - record.messages_peak
+                if gap < 0 and (
+                    record.records_in_conversation
+                    or record.user_compactions
+                    or (record.compaction_diagnostics or {}).get("forced_calls")
+                ):
+                    continue
+                if gap:
+                    return gap
+        return None
     gap = round(baseline.messages_peak) - round(min(cell.messages_peak for cell in others))
     return gap or None
 
@@ -1932,25 +1930,8 @@ def _divergence_note(message_gap: _ControlGap, control: str) -> list[str]:
     direction = "fewer" if message_gap < 0 else "more"
     return [
         "",
-        (
-            f"CONTROL DIVERGED: {control!r} carried {abs(message_gap)} {direction} messages at its "
-            f"peak than the"
-        ),
-        "leanest strategy row, on the same user-side turn list. Compaction only ever adds to the",
-        "stored history, so those two counts have to match; they do not, which means the baseline",
-        (
-            "and the rows measured against it are two different conversations. Every cost "
-            "comparison in"
-        ),
-        (
-            "this cell is withdrawn and the control is out of the ranking. This is not "
-            "correctable after"
-        ),
-        (
-            "the fact -- the conversation the control ran is the one on the record -- so the cell "
-            "has to"
-        ),
-        "be re-run to be read on cost.",
+        f"CONTROL DIVERGED: {control!r} had {abs(message_gap)} {direction} messages at its peak.",
+        "The peak difference is unexplained. Cost comparisons are withdrawn for this cell.",
     ]
 
 

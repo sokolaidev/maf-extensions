@@ -53,9 +53,17 @@ from maf_cachebench._file_edits import (
     _arguments,
     _Planted,
     build_live_file_scenario,
+    file_tool_target,
 )
 from maf_cachebench._live import _strategy_notes
-from maf_cachebench._live_cli import _LEGEND, _aggregate, _flags, _workload_settings
+from maf_cachebench._live_cli import (
+    _LEGEND,
+    CellStats,
+    _aggregate,
+    _control_message_gap,
+    _flags,
+    _workload_settings,
+)
 from maf_cachebench._live_cli import build_parser as _live_parser
 from maf_cachebench._metrics import serialize_message
 from maf_cachebench._recall_cli import (
@@ -567,6 +575,66 @@ def test_live_replacements_preserve_literal_line_endings() -> None:
         if op.value in {"replace", "replace_line"}:
             expected = _arguments(planted, op, index, version)
             assert json.dumps(expected) in scenario.transcript.turns[position].request[0].text
+
+
+def test_retrieval_targets_follow_file_tool_defaults_and_search_validation() -> None:
+    import inspect
+
+    tools = {tool.__name__: tool for tool in FileWorkspace().tools()}
+
+    def target(tool: str, *args: Any, **kwargs: Any) -> str:
+        arguments = inspect.signature(tools[tool]).bind(*args, **kwargs).arguments
+        return file_tool_target(tool, arguments, ())
+
+    lines = FileAccessProvider.READ_LINES_TOOL_NAME
+    assert target(lines, "a", 3) == target(lines, file_name="a", start_line=3, end_line=None)
+    assert target(lines, "a", 3) != target(lines, "a", 3, 5)
+    grep = FileAccessProvider.GREP_TOOL_NAME
+    assert target(grep, "Needle", None, "/src/") == target(
+        grep, regex_pattern="needle", glob_pattern="*", directory="src"
+    )
+
+    def search(salt: str) -> str:
+        planted = _Planted.plant(salt, 200)
+        term = planted.values[0][0].split("-")[1]
+        return file_tool_target(grep, {"regex_pattern": term}, planted.facts())
+
+    # A leading digit causes the file tool to refuse the search.
+    assert search("control") != search("control1")
+
+
+async def test_retrieval_workloads_compare_ranges_and_salted_searches() -> None:
+    async def cell(salt: str, strategy: str, **changes: Any) -> CellStats:
+        scenario = build_live_file_scenario(salt=salt, body_tokens=200)
+        planted = _Planted.plant(salt, 200)
+        arguments = [_arguments(planted, op, index, version) for op, index, version in _PLAN]
+        search = next(args for args in arguments if "regex_pattern" in args)
+        search["regex_pattern"] = planted.values[0][0].split("-")[1]
+        lines = next(args for args in arguments if "start_line" in args)
+        for key, value in changes.items():
+            (lines if key in lines else search)[key] = value
+        outcome = await run_live(
+            ProviderRuntime(client=_FileModel(arguments, "answer"), model="stub"),
+            strategy_name="none",
+            options=_options(),
+            scenario=scenario,
+            probe_repeats=1,
+        )
+        assert outcome.error is None
+        return _aggregate(strategy, [_record(outcome, scenario, strategy=strategy)])
+
+    control = await cell("control1", "none")
+    equivalent = await cell("beta", "composed", directory="", glob_pattern="*")
+    assert _control_message_gap([control, equivalent]) is None
+    for changes in (
+        {"start_line": 2},
+        {"end_line": 6},
+        {"directory": "src"},
+        {"glob_pattern": "*.md"},
+        {"regex_pattern": "current_value"},
+    ):
+        changed = await cell("beta", "composed", **changes)
+        assert _control_message_gap([control, changed]) == "tools", changes
 
 
 async def test_every_probe_repeat_starts_from_the_seed_files() -> None:
