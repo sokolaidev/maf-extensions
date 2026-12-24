@@ -899,6 +899,73 @@ async def test_next_run_matches_handed_history_after_a_background_survey(caplog,
     ]
 
 
+async def test_retained_work_uses_the_run_that_started_each_worker():
+    run_id = ContextVar("run_id", default="outside")
+    entered, release = asyncio.Event(), asyncio.Event()
+    requests, events = [], []
+
+    class Summarizer(_Summarizer):
+        async def get_response(self, messages, **kwargs):
+            requests.append(run_id.get())
+            entered.set()
+            await release.wait()
+            return await super().get_response(messages, **kwargs)
+
+    def build():
+        stack = build_stack(Summarizer(), budget=100_000)
+        assert isinstance(
+            stack.strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+        )
+        stack.strategy.record_budget_share = 0.001
+        return stack
+
+    registry = SessionCompactionRegistry(build)
+    session = AgentSession()
+    messages = _history(4)
+    context = AgentContext(agent=Agent(client=Model()), messages=messages, session=session)
+    middleware = _RecordMergeRunMiddleware(registry)
+
+    async def start():
+        with registry.activate(session) as stack:
+            await stack.strategy(messages)
+        work = registry._merge_work[session.session_id][1]
+        await work.start(tool_reply())
+        await entered.wait()
+
+    async def resume():
+        work = registry._merge_work[session.session_id][1]
+        release.set()
+        await running(work)
+        entered.clear()
+        messages.extend(m for i in range(4, 8) for m in _record_pair(i))
+        await start()
+        await running(work)
+
+    async def run(name, call_next):
+        def observe(phase, event, details):
+            if event in {"worker_started", "answer_prepared"}:
+                events.append((event, name, run_id.get()))
+
+        token = run_id.set(name)
+        try:
+            with observe_record_merges(observe):
+                await middleware.process(context, call_next)
+        finally:
+            run_id.reset(token)
+
+    async with asyncio.timeout(10):
+        await run("first", start)
+        await run("second", resume)
+
+    assert requests == ["first", "second"]
+    assert events == [
+        ("worker_started", "first", "first"),
+        ("answer_prepared", "first", "first"),
+        ("worker_started", "second", "second"),
+        ("answer_prepared", "second", "second"),
+    ]
+
+
 @pytest.mark.parametrize("early_close", [False, True])
 async def test_streamed_worker_uses_run_context(caplog, monkeypatch, early_close):
     if early_close:
