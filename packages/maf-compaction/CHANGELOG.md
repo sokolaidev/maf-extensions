@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.44.4](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.44.3...maf-compaction-v0.44.4) (2026-12-25)
+
+
+### Fixes
+
+* **compaction:** a foreground pass no longer discards a background record merge's prompt judgment ([#3696](https://github.com/sokolaidev/maf-extensions/issues/3696)) ([6a0266d](https://github.com/sokolaidev/maf-extensions/commit/6a0266d7727d491e3e99f02efd35a1c1d2511d24))
+
 ## [0.44.3](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.44.2...maf-compaction-v0.44.3) (2026-12-25)
 
 
