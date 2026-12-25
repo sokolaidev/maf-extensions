@@ -678,11 +678,13 @@ async def test_every_cached_fingerprint_is_the_one_a_fresh_reading_gives(
     key = MessageKeyCache.key
     answers: Counter[str] = Counter()
 
-    def checked(self: MessageKeyCache, message: Message, *, retain: bool = True) -> str:
+    def checked(
+        self: MessageKeyCache, message: Message, *, as_included: bool = False, retain: bool = True
+    ) -> str:
         known = len(self.entries)
-        answer = key(self, message, retain=retain)
+        answer = key(self, message, as_included=as_included, retain=retain)
         answers["cached" if len(self.entries) == known else "read"] += 1
-        assert answer == _message_key(message)
+        assert answer == _message_key(message, as_included=as_included)
         return answer
 
     monkeypatch.setattr(MessageKeyCache, "key", checked)

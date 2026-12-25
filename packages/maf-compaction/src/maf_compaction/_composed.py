@@ -156,6 +156,7 @@ from ._record_replay import (
     RecordText,
     ReplayUndo,
     ReplayView,
+    _message_key,  # pyright: ignore[reportPrivateUsage]
     edit_state,
     edits_from_state,
     journal_edit_states,
@@ -2294,6 +2295,13 @@ def _same_tool_segment_ends(tools: list[frozenset[str]]) -> list[int]:
             ends[index] = end
         start = end
     return ends
+
+
+def _included_key(base: ReplayView, message: Message) -> str:
+    """Fingerprint an excluded ``message`` as it would read included, without a copy of it."""
+    if base.key_cache is None:
+        return _message_key(message, as_included=True)
+    return base.key_cache.key(message, as_included=True, retain=False)
 
 
 def _record_values(bodies: list[str]) -> set[str]:
@@ -7823,14 +7831,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 elif message.additional_properties.get(EXCLUDE_REASON_KEY) != (
                     CONSOLIDATE_EXCLUDE_REASON
                 ):
-                    candidate = copy(message)
-                    candidate.additional_properties = dict(message.additional_properties)
-                    set_excluded(candidate, excluded=False)
-                    base.available_members.add(
-                        ReplayView([candidate], key_cache=base.key_cache).message_key(
-                            0, retain=False
-                        )
-                    )
+                    base.available_members.add(_included_key(base, message))
         return base.available_members
 
     def _possible_record_members(self, base: ReplayView) -> set[str]:
@@ -7847,14 +7848,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     and message.additional_properties.get(EXCLUDE_REASON_KEY)
                     == CONSOLIDATE_EXCLUDE_REASON
                 ):
-                    candidate = copy(message)
-                    candidate.additional_properties = dict(message.additional_properties)
-                    set_excluded(candidate, excluded=False)
-                    base.possible_members.add(
-                        ReplayView([candidate], key_cache=base.key_cache).message_key(
-                            0, retain=False
-                        )
-                    )
+                    base.possible_members.add(_included_key(base, message))
         return base.possible_members
 
     def _index_record_replacements(self, base: ReplayView) -> RecordReplayIndex:

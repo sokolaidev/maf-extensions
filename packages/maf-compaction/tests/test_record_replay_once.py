@@ -249,6 +249,48 @@ async def test_available_members_are_read_from_the_fingerprints_of_the_replay(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("shared", [True, False])
+async def test_the_member_bounds_fingerprint_an_excluded_message_without_a_copy_of_it(
+    monkeypatch: pytest.MonkeyPatch, shared: bool
+) -> None:
+    """Each bound holds what a copy read as included would give, and no message is copied for it."""
+    strategy, _, messages, _ = await _applied(records=12, narration=8)
+
+    def as_included(message: Message) -> str:
+        twin = copy.copy(message)
+        twin.additional_properties = dict(message.additional_properties)
+        set_excluded(twin, excluded=False)
+        return replay_module._message_key(twin)
+
+    excluded = [m for m in messages if m.additional_properties.get(EXCLUDED_KEY)]
+    records = [
+        m
+        for m in excluded
+        if m.additional_properties.get(composed_module.EXCLUDE_REASON_KEY)
+        == composed_module.CONSOLIDATE_EXCLUDE_REASON
+    ]
+    assert records and len(records) < len(excluded), "the premise: both kinds of exclusion"
+    included = {
+        replay_module._message_key(m)
+        for m in messages
+        if not m.additional_properties.get(EXCLUDED_KEY)
+    }
+    calls: Counter[str] = Counter()
+    _counting(monkeypatch, composed_module, "copy", calls)
+    base = ReplayView(messages, key_cache=MessageKeyCache() if shared else None)
+
+    available = strategy._available_record_members(base)
+    possible = strategy._possible_record_members(base)
+
+    assert not calls
+    monkeypatch.undo()
+    released = {as_included(m) for m in excluded if m not in records}
+    assert available == included | released
+    assert possible == available | {as_included(m) for m in records}
+    assert possible > available
+
+
+@pytest.mark.anyio
 async def test_a_record_put_back_reads_its_lineage_from_the_fingerprints_of_the_replay(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
