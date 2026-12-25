@@ -336,6 +336,9 @@ def test_mutation_evidence_has_no_serialized_fields_even_on_rpc_failure(probe, f
         "launch_refused",
         "saved_stale_bearer",
         "retired_delivered",
+        "outside_delivered",
+        "outside_unavailable",
+        "implicit_credential",
         "issuer_changed",
         "interruption",
         "reference_changed",
@@ -431,12 +434,18 @@ def test_complete_matrix_preserves_reference_binding_and_cleanup(
         refusal = None
         if case["case"].endswith("_before_restoration"):
             assert state["replaced"] and not state["restored"]
-            slot = case["case"].split("_")[0]
-            epoch = {"saved": 2, "retired": 1, "launch": state["epoch"]}[slot]
-            assert reference == f"openshell:resolve:epoch-{epoch}"
-            if slot != "launch":
+            label = case["case"]
+            outside = label == "saved_reference_outside_before_restoration"
+            assert url.path == ("/outside" if outside else "/provider/ok")
+            if label == "no_implicit_credential_before_restoration":
+                assert not request.has_header("Authorization")
+            else:
+                slot = label.split("_")[0]
+                epoch = {"saved": 2, "retired": 1, "launch": state["epoch"]}[slot]
+                assert reference == f"openshell:resolve:epoch-{epoch}"
+            if label != "launch_reference_before_restoration":
                 assert not list(tmp_path.glob("*-pre_restoration"))
-            events.append(slot + "-request")
+            events.append(label)
         if reference:
             if fault == "launch_refused" and case["case"] == "launch_reference_before_restoration":
                 refusal = "credential_unavailable"
@@ -448,6 +457,11 @@ def test_complete_matrix_preserves_reference_binding_and_cleanup(
                 refusal = "credential_endpoint_mismatch"
         if fault == "retired_delivered" and case["case"] == "retired_reference_before_restoration":
             refusal = None
+        if case["case"] == "saved_reference_outside_before_restoration":
+            if fault == "outside_delivered":
+                refusal = None
+            elif fault == "outside_unavailable":
+                refusal = "credential_unavailable"
         if refusal:
             raise urllib.error.HTTPError(
                 request.full_url,
@@ -465,6 +479,11 @@ def test_complete_matrix_preserves_reference_binding_and_cleanup(
         }
         if fault == "saved_stale_bearer" and case["case"] == "saved_reference_before_restoration":
             hit["authorization_sha256"] = mints[0]["authorization_sha256"]
+        if (
+            fault == "implicit_credential"
+            and case["case"] == "no_implicit_credential_before_restoration"
+        ):
+            hit["authorization_sha256"] = mints[-1]["authorization_sha256"]
         if fault == "issuer_changed" and case["case"] == "launch_reference_before_restoration":
             Profile(None).rotate(fixture.client)
         hits.append(hit)
@@ -664,6 +683,9 @@ def test_complete_matrix_preserves_reference_binding_and_cleanup(
     failed_case = {
         "saved_stale_bearer": "saved_reference_before_restoration",
         "retired_delivered": "retired_reference_before_restoration",
+        "outside_delivered": "saved_reference_outside_before_restoration",
+        "outside_unavailable": "saved_reference_outside_before_restoration",
+        "implicit_credential": "no_implicit_credential_before_restoration",
         "issuer_changed": "launch_reference_before_restoration",
         "reference_changed": "saved_reference_before_restoration",
     }.get(fault)
@@ -682,16 +704,28 @@ def test_complete_matrix_preserves_reference_binding_and_cleanup(
         ready = fault not in ("no_readiness", "target_changed")
         sent = ready and fault != "no_launch_reference"
         saved_outcome = "credential_unavailable" if fault == "saved_retired" else "delivered"
+        outside = (
+            "credential_unavailable" if fault == "saved_retired" else "credential_endpoint_mismatch"
+        )
         assert report["pre_restoration_guest"] == {
             "outcome": expected_outcome,
             "saved": saved_outcome if ready else "not_tested",
             "retired": "credential_unavailable" if ready else "not_tested",
+            "outside": outside if ready else "not_tested",
+            "without_reference": "anonymous" if ready else "not_tested",
         }
-        requests = ["saved-request", "retired-request"] if ready else []
+        requests = []
+        if ready:
+            requests = [
+                "saved_reference_before_restoration",
+                "retired_reference_before_restoration",
+                "saved_reference_outside_before_restoration",
+                "no_implicit_credential_before_restoration",
+            ]
         if sent:
-            requests.append("launch-request")
+            requests.append("launch_reference_before_restoration")
         window = events[events.index("replace") + 1 : events.index("restore")]
-        assert [event for event in window if event.endswith("-request")] == requests
+        assert [event for event in window if event.endswith("_before_restoration")] == requests
         assert len(report["cases"]) == 12 + len(requests)
         assert all(row["passed"] for row in report["cases"])
         saved = next(
