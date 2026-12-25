@@ -45,6 +45,9 @@ class RecordEdit:
     shed_ids: list[str]
     shed_groups: list[str]
     members: list[str] = field(default_factory=list[str])
+    #: The window's :func:`window_key`, which the edit is matched by when it holds one. None on
+    #: an edit accepted before windows were kept, until a replay matches it by ``sources``.
+    window: str | None = field(default=None, compare=False)
 
 
 #: An edit's shed state in session state, as what changed since the edit before it. Each edit
@@ -108,6 +111,21 @@ JOURNAL_MEMBERS: Final[str] = "members"
 JOURNAL_EDITS: Final[str] = "edits"
 EDIT_TEXT: Final[str] = "text"
 EDIT_MEMBERS: Final[str] = "members"
+#: Each edit's window key by the edit's position, or null. Beside the edits and not in them: a
+#: digest of the decisions reads the edits, and a window learned on a replay decides nothing.
+JOURNAL_WINDOWS: Final[str] = "windows"
+
+
+def journal_windows(journal: dict[str, Any], edits: int) -> list[str | None]:
+    """The window keys a journal holds for its ``edits`` edits; none for a table that is not one."""
+    table = journal.get(JOURNAL_WINDOWS)
+    if (
+        not isinstance(table, list)
+        or len(cast("list[object]", table)) != edits
+        or not all(entry is None or isinstance(entry, str) for entry in cast("list[object]", table))
+    ):
+        return [None] * edits
+    return list(cast("list[str | None]", table))
 
 
 def journal_state(states: Iterable[dict[str, Any]]) -> dict[str, Any]:
@@ -478,7 +496,12 @@ class ReplayWindows:
     legacy: dict[tuple[object, int], dict[str, list[int]]] = field(
         default_factory=dict[tuple[object, int], dict[str, list[int]]]
     )
+    #: By :func:`window_key`, which reads a message between the records by what it is.
+    layout: dict[tuple[object, int], dict[str, list[int]]] = field(
+        default_factory=dict[tuple[object, int], dict[str, list[int]]]
+    )
     window_keys: dict[int, str] = field(default_factory=dict[int, str])
+    layout_keys: dict[int, str] = field(default_factory=dict[int, str])
     included_reasoning: dict[int, str | None] | None = None
     notes: list[int] | None = None
     split: tuple[list[Message], dict[int, int]] | None | bool = False
@@ -792,6 +815,10 @@ def _queue_index(queue: list[_Placed], placed: _Placed) -> int:
 SOURCE_KEY_VERSION: Final[str] = "v2"
 
 
+#: The version prefix of a :func:`window_key`.
+WINDOW_KEY_VERSION: Final[str] = "w1"
+
+
 def source_key_lineage(sources: str) -> str | None:
     """The batch lineage a :func:`source_key` was built on, or None for another version.
 
@@ -825,6 +852,36 @@ def source_key(
     return f"{SOURCE_KEY_VERSION}:{key}:" + ",".join(
         sorted(value for value in excluded_reasoning if value)
     )
+
+
+def window_key(
+    messages: list[Message],
+    groups: list[dict[str, Any]],
+    *,
+    keys: MessageKeyCache | None = None,
+    sources: str | None = None,
+) -> str | None:
+    """What a replay finds an accepted batch's window by, whatever was edited between its records.
+
+    :func:`source_key` with each message between the records read by what it is
+    (:func:`_between_key`) where it is a tool call or a tool result, and not by what it holds.
+    A result edit accepted after the batch rewrites such a message in place, and so does a
+    host that shortens an old result or answers an interrupted call late; neither changes
+    what the batch's records say, and a key that read their contents stopped finding the
+    batch from then on. The records themselves are fingerprinted whole, as in
+    :func:`source_key`, and so is every message between them that is not a call or a result.
+
+    ``sources`` is the batch's :func:`source_key` when the caller has it: the reasoning it
+    names is the same.
+    """
+    key = _source_key(messages, groups, {}, keys, layout_keys={})
+    if key is None:
+        return None
+    if sources is None:
+        sources = source_key(messages, groups, keys=keys)
+    if sources is None:
+        return None
+    return f"{WINDOW_KEY_VERSION}:{key}:" + sources.partition(":")[2].partition(":")[2]
 
 
 def source_members(
@@ -963,6 +1020,40 @@ def source_message_key(message: Message, shared: Collection[str] = ()) -> str:
     return hashlib.sha256(json.dumps(fields, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def _between_key(message: Message) -> str | None:
+    """Identify a tool call or result between a batch's records by its calls; None for any other.
+
+    Its role and author, its durable id or what it stands in for, the calls it makes or
+    answers, and whether something other than a pass excluded it. Not its contents: see
+    :func:`window_key`. Every other message keeps the fingerprint of its contents, a summary
+    of user turns among them: an edit is not put back across a summary that has changed.
+    """
+    properties = message.additional_properties
+    stands_in, lineage = properties.get(STANDS_IN_KEY), properties.get(LINEAGE_KEY)
+    named = (
+        message.message_id
+        if durable_message_id(message.message_id) and not stands_in and not lineage
+        else None
+    )
+    calls = [
+        [content.type, content.call_id]
+        for content in message.contents
+        if content.type in ("function_call", "function_result") and content.call_id
+    ]
+    if not calls:
+        return None
+    fields = [
+        message.role,
+        message.author_name,
+        named,
+        stands_in,
+        lineage,
+        not _is_pass_exclusion(message) and bool(properties.get(EXCLUDED_KEY, False)),
+        calls,
+    ]
+    return hashlib.sha256(json.dumps(fields, sort_keys=True, default=str).encode()).hexdigest()
+
+
 def _reasoning_key(message: Message) -> str | None:
     if durable_message_id(message.message_id):
         return hashlib.sha256(str(message.message_id).encode()).hexdigest()
@@ -977,8 +1068,12 @@ def _source_key(
     window_keys: dict[int, str] | None = None,
     *,
     skip_notes: bool = True,
+    layout_keys: dict[int, str] | None = None,
 ) -> str | None:
     """Fingerprint a batch: its records, the messages between them, and the layout.
+
+    With ``layout_keys``, which caches by index as ``window_keys`` does, a tool call or
+    result between the records is read by :func:`_between_key`: the key of :func:`window_key`.
 
     A message between the records that a pass excluded of its own accord
     (:func:`_is_pass_exclusion`) is fingerprinted as if included, so a later pass that covers or
@@ -1018,6 +1113,13 @@ def _source_key(
             if skip_notes and is_marker(message):
                 continue
             positions[index] = len(keys)
+            if layout_keys is not None:
+                between = layout_keys.get(index)
+                if between is None:
+                    between = layout_keys[index] = _between_key(message) or ""
+                if between:
+                    keys.append(between)
+                    continue
             window_key = window_keys.get(index)
             if window_key is None:
                 window_key = window_keys[index] = (
@@ -1075,11 +1177,13 @@ def replay_match(
     if windows is None:
         windows = ReplayWindows()
     certificates: dict[tuple[str, int], list[tuple[str, set[str]]]] = {}
+    layouts: dict[tuple[str, int], list[tuple[str, set[str]]]] = {}
     for certificate, count in accepted:
         version, _, payload = certificate.partition(":")
         key, separator, excluded = payload.partition(":")
-        if version == SOURCE_KEY_VERSION and separator and count > 0:
-            certificates.setdefault((key, count), []).append(
+        wanted = {SOURCE_KEY_VERSION: certificates, WINDOW_KEY_VERSION: layouts}.get(version)
+        if wanted is not None and separator and count > 0:
+            wanted.setdefault((key, count), []).append(
                 (certificate, set(excluded.split(",")) if excluded else set())
             )
     if windows.included_reasoning is None:
@@ -1112,6 +1216,22 @@ def replay_match(
         for start, key in hits:
             consider(wanted[(key, count)], groups[start : start + count], count)
 
+    for count in sorted({count for _, count in layouts}, reverse=True):
+        table = windows.layout.get((kind, count))
+        if table is None:
+            table = windows.layout[(kind, count)] = {}
+            for start in range(len(groups) - count + 1):
+                key = _source_key(
+                    messages,
+                    groups[start : start + count],
+                    message_keys,
+                    key_cache,
+                    windows.window_keys,
+                    layout_keys=windows.layout_keys,
+                )
+                if key is not None:
+                    table.setdefault(key, []).append(start)
+        look_up(layouts, count, table)
     for count in sorted({count for _, count in certificates}, reverse=True):
         table = windows.current.get((kind, count))
         if table is None:
@@ -1142,6 +1262,38 @@ def replay_match(
             )
         look_up(unmatched, count, table)
     return _unambiguous(matches)
+
+
+def match_edit(
+    messages: list[Message],
+    groups: list[dict[str, Any]],
+    edit: RecordEdit,
+    *,
+    message_keys: dict[int, str] | None = None,
+    key_cache: MessageKeyCache | None = None,
+    windows: ReplayWindows | None = None,
+    kind: object = None,
+) -> list[dict[str, Any]] | None:
+    """The window ``edit`` was accepted on: by its window key, and failing that its source key.
+
+    The source key is what an edit accepted before windows were kept is found by, and what
+    an edit is still found by where nothing between its records has changed.
+    """
+    for certificate in (edit.window, edit.sources):
+        if certificate is None:
+            continue
+        matched = replay_match(
+            messages,
+            groups,
+            {(certificate, edit.count)},
+            message_keys=message_keys,
+            key_cache=key_cache,
+            windows=windows,
+            kind=kind,
+        )
+        if matched is not None:
+            return matched[0]
+    return None
 
 
 def _legacy_windows(

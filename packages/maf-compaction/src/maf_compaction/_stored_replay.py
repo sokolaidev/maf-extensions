@@ -30,7 +30,13 @@ from ._carryover import (
     _host_state,  # pyright: ignore[reportPrivateUsage]
     _removals_unfit,  # pyright: ignore[reportPrivateUsage]
 )
-from ._record_replay import RecordEdit, ReplayView, replacement_identity, source_key
+from ._record_replay import (
+    RecordEdit,
+    ReplayView,
+    replacement_identity,
+    source_key,
+    window_key,
+)
 from ._tool_rounds import SettledDecline
 from ._toolsummary import RECALL_TOOL_NAME, reshapeable_record_groups
 
@@ -103,7 +109,10 @@ def prepare_stored_records(
     if (
         not groups
         or len(groups) != edits[0].count
-        or source_key(messages, groups) != edits[0].sources
+        or (
+            source_key(messages, groups) != edits[0].sources
+            and (edits[0].window is None or window_key(messages, groups) != edits[0].window)
+        )
     ):
         return None
     start, end = int(groups[0]["start_index"]), int(groups[-1]["end_index"]) + 1
