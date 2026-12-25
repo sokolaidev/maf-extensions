@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.44.3](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.44.2...maf-compaction-v0.44.3) (2026-12-25)
+
+
+### Fixes
+
+* **compaction:** keep background record merges in the context of the run that started them ([#3686](https://github.com/sokolaidev/maf-extensions/issues/3686)) ([90c3855](https://github.com/sokolaidev/maf-extensions/commit/90c38553b7f5cb3df62d75add3e3ee01c191d54a))
+* **compaction:** replay records saved under occurrence IDs after an upgrade ([#3685](https://github.com/sokolaidev/maf-extensions/issues/3685)) ([bdcc296](https://github.com/sokolaidev/maf-extensions/commit/bdcc2962ba3f776265a3dae587aab37a1c366623))
+
+
+### Performance
+
+* **maf-compaction:** read a record edit's member bounds without copying each excluded message ([#3692](https://github.com/sokolaidev/maf-extensions/issues/3692)) ([66c670b](https://github.com/sokolaidev/maf-extensions/commit/66c670bfc3819a374ec75db7172965d85aa50a48))
+
 ## [0.44.2](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.44.1...maf-compaction-v0.44.2) (2026-12-24)
 
 
