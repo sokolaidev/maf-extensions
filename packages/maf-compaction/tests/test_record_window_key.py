@@ -18,6 +18,7 @@ from agent_framework import Content, Message
 from test_combined_note_followups import _merge_first_two, _round
 from test_record_budget import _history, _record_pair, _sent, _strategy, _Summarizer
 
+from maf_compaction import ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
 from maf_compaction._composed import _view_decisions
 from maf_compaction._record_replay import (
     JOURNAL_WINDOWS,
@@ -61,7 +62,9 @@ def _rewrite_result(messages: list[Message], name: str, text: str) -> None:
     result.contents = [Content.from_function_result(call_id=name, result=text)]
 
 
-async def _merged() -> tuple[object, list[str]]:
+async def _merged() -> tuple[
+    ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy, list[str]
+]:
     """A strategy that merged the two records, and what the model is sent with the merge."""
     strategy = _strategy(_Summarizer(), budget=100_000, share=0.001, cap=None)
     messages = _conversation()
@@ -69,7 +72,9 @@ async def _merged() -> tuple[object, list[str]]:
     return strategy, [str(contents) for _, contents in _sent(messages)]
 
 
-def _restored(strategy, *, windows: bool = True):  # noqa: ANN001, ANN202
+def _restored(
+    strategy: ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy, *, windows: bool = True
+) -> ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     state = json.loads(json.dumps(strategy.session_state()))
     if not windows:
         state[RECORD_JOURNAL].pop(JOURNAL_WINDOWS)
