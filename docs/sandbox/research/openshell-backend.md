@@ -150,6 +150,14 @@ After readback, a fresh launch supplies an opaque reference with a digest distin
 
 Both clients started at revision 3 in [native run 45919896556](https://github.com/sokolaidev/maf-extensions/actions/runs/45919896556/attempts/1) on [implementation `e067adcf9`](https://github.com/sokolaidev/maf-extensions/commit/e067adcf92c29b953566c42f03bf6cccd9ce4af9). Their RPC intervals overlapped by 3.840 ms. The gateway accepted `/provider/second` at revision 4 and returned `ABORTED` naming revision 4 for `/provider/first`. The stored profile matched the winner. After 32 fresh launches still supplied the previous reference, the next launch supplied a digest distinct from every earlier guest case. The original guest received HTTP 200 on the winning path, and exactly one issuer-matched request reached the origin. The observation completed 9.581 seconds after acknowledgement. All 23 continuous-guest cases and cleanup passed. The [native artifact](https://github.com/sokolaidev/maf-extensions/actions/runs/45919896556/artifacts/15164636083) contains `credentials.json` and expires on 2026-12-11.
 
+## Automatic credential refresh after gateway restart
+
+The native `--credential-recovery` run uses a second sandbox, provider and synthetic issuer for `restart_worker_refresh`. The two trials share a continuous origin journal. The worker trial uses 300-second bearers and a 180-second refresh window so that the original bearer can remain valid through both refusal checks.
+
+Before an orderly restart, the guest saves a working reference and one retired by reconfiguration. After verified runtime replacement, the original provider target must be installed. Fresh guest processes use the files to deliver generation 2 and confirm refusal of the retired reference. Only then does the controller wait up to 180 seconds for a third issuer request. It submits no policy, attachment, configuration or rotation request during the observation.
+
+The probe requires three distinct bearers under one grant, an expiry matching the owned refresh status and an updated provider environment on the same replacement runtime. The saved reference must deliver generation 3 to the owned HTTPS origin. The retired reference must still return `credential_unavailable` with no origin traffic while its original bearer is unexpired.
+
 ## Saved references before explicit restoration
 
 The credential recovery probe reads two guest files after an orderly gateway restart replaces the runtime. It waits for advancing READY reports for the original provider target. With readiness unconfirmed or the target changed, both files remain untested.
