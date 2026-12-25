@@ -171,6 +171,7 @@ class _Pass:
     owner: PromptJudging
     epoch: int
     fingerprint: str
+    background: bool = False
     requests: int = 0
 
 
@@ -208,7 +209,10 @@ class PromptJudging:
         self.judge = judge
         self.identity = identity
         self.policy = policy or PromptPolicy()
+        # Foreground passes and the background worker's pass run side by side, so each kind
+        # has its own generation: a new pass supersedes only pending work of its own kind.
         self._epoch = 0
+        self._background_epoch = 0
         self._cache: OrderedDict[str, tuple[PromptDecision, float]] = OrderedDict()
         self._cache_policy = self.fingerprint
         self._observations: deque[PromptObservation] = deque(maxlen=256)
@@ -223,8 +227,20 @@ class PromptJudging:
         return tuple(replace(row) for row in self._observations)
 
     def invalidate(self) -> None:
-        """Invalidate pending work, including a transport that swallows cancellation."""
+        """Invalidate all pending work, including a transport that swallows cancellation."""
         self._epoch += 1
+        self._background_epoch += 1
+
+    def _supersede(self, background: bool) -> int:
+        """Start a new generation of one kind of pass, leaving the other kind's work current."""
+        if background:
+            self._background_epoch += 1
+        else:
+            self._epoch += 1
+        return self._generation(background)
+
+    def _generation(self, background: bool) -> int:
+        return self._background_epoch if background else self._epoch
 
     @contextmanager
     def scope(self, *, background: bool = False) -> Generator[None]:
@@ -232,31 +248,35 @@ class PromptJudging:
         if active is not None and active.owner is self and not background:
             yield
             return
-        self.invalidate()
+        epoch = self._supersede(background)
         fingerprint = self.fingerprint
         if fingerprint != self._cache_policy:
             self._cache.clear()
             self._cache_policy = fingerprint
-        token = _ACTIVE.set(_Pass(self, self._epoch, fingerprint))
+        token = _ACTIVE.set(_Pass(self, epoch, fingerprint, background))
         try:
             yield
         except asyncio.CancelledError:
-            self.invalidate()
+            self._supersede(background)
             raise
         finally:
             _ACTIVE.reset(token)
 
     @property
     def generation(self) -> int:
-        """Current pass generation, used to reject superseded source snapshots."""
-        return self._epoch
+        """Generation of the pass in progress here, used to reject superseded source snapshots."""
+        return self._generation(self._in_background())
+
+    def _in_background(self) -> bool:
+        active = _ACTIVE.get()
+        return active is not None and active.owner is self and active.background
 
     def current(self) -> bool:
         active = _ACTIVE.get()
         return (
             active is not None
             and active.owner is self
-            and active.epoch == self._epoch
+            and active.epoch == self._generation(active.background)
             and active.fingerprint == self.fingerprint
             and prompt_host_current()
         )
@@ -343,7 +363,7 @@ class PromptJudging:
                                 self._cache.popitem(last=False)
             except asyncio.CancelledError:
                 row.reason = "cancelled"
-                self.invalidate()
+                self._supersede(active.background)
                 raise
             except TimeoutError:
                 row.reason = "timeout"
@@ -490,6 +510,8 @@ async def source_guard(
     judging = configured(owner)
     if judging is None:
         return lambda: configured(owner) is None and prompt_host_current()
+    # Checked later from either kind of pass, so the kind is bound with the generation.
+    background = judging._in_background()  # pyright: ignore[reportPrivateUsage]
     epoch, fingerprint = judging.generation, judging.fingerprint
     ranges = [(span["start_index"], span["end_index"] + 1) for span in spans]
 
@@ -521,7 +543,7 @@ async def source_guard(
         and stamp() == original
         and (matches_request is None or matches_request())
         and configured(owner) is judging
-        and judging.generation == epoch
+        and judging._generation(background) == epoch  # pyright: ignore[reportPrivateUsage]
         and judging.fingerprint == fingerprint
         and prompt_host_current()
     )

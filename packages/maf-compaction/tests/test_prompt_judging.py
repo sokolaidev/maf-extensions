@@ -3,6 +3,7 @@
 import asyncio
 import json
 from contextlib import suppress
+from contextvars import Context
 from dataclasses import replace
 from typing import Any, cast
 
@@ -940,3 +941,101 @@ async def test_host_hold_on_already_preserved_source_refuses_generation(
     assert bool(calls) == (timing == "during_judgment")
     if calls:
         assert any(row.reason == "stale" for row in judging.observations)
+
+
+@pytest.mark.parametrize("overlap", ["judging", "generating"])
+async def test_foreground_pass_leaves_an_in_flight_background_merge_current(overlap):
+    """A foreground pass starts a new generation of its own kind only."""
+    strategy, work, history = await prepared()
+    entered, release = asyncio.Event(), asyncio.Event()
+    model = cast(Any, strategy.user_turns.client)
+
+    async def held(kind):
+        if kind == overlap:
+            entered.set()
+            await release.wait()
+
+    async def judge(request):
+        await held("judging")
+        return PromptVerdict("allow", 1, IDENTITY.model_id)
+
+    answer = model.get_response
+
+    async def get_response(*args, **kwargs):
+        await held("generating")
+        return await answer(*args, **kwargs)
+
+    model.get_response = get_response
+    judging = PromptJudging(judge, identity=IDENTITY, policy=PromptPolicy())
+    strategy.user_turns.prompt_judging = judging
+    requests = len(model.requests)
+    try:
+        await work.start(tool_reply())
+        task = running(work)
+        await asyncio.wait_for(entered.wait(), 5)
+        await strategy.compact_before(list(history), options={})
+        release.set()
+        await task
+        assert len(model.requests) == requests + 1
+        [row] = judging.observations
+        assert (row.reason, row.action, row.outcome) == ("decided", "generate", "prepared")
+        await strategy.compact_before(history, options={})
+        assert strategy.records_merged == 1
+    finally:
+        release.set()
+        await work.close()
+
+
+async def test_explicit_invalidation_still_stops_an_in_flight_background_merge():
+    strategy, work, history = await prepared()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def judge(request):
+        entered.set()
+        await release.wait()
+        return PromptVerdict("allow", 1, IDENTITY.model_id)
+
+    judging = PromptJudging(judge, identity=IDENTITY, policy=PromptPolicy())
+    strategy.user_turns.prompt_judging = judging
+    try:
+        await work.start(tool_reply())
+        task = running(work)
+        await asyncio.wait_for(entered.wait(), 5)
+        judging.invalidate()
+        release.set()
+        await task
+        assert not cast(Any, strategy.user_turns.client).requests
+        assert judging.observations[-1].reason == "stale"
+    finally:
+        release.set()
+        await work.close()
+
+
+async def test_each_kind_of_pass_supersedes_only_its_own_kind():
+    judging = PromptJudging(Judge(), identity=IDENTITY, policy=PromptPolicy())
+    state = {}
+
+    def elsewhere(pass_):
+        # Another pass is not nested in this one: it starts with no pass in its context.
+        return asyncio.create_task(pass_, context=Context())
+
+    async def foreground():
+        with judging.scope():
+            state["foreground"] = judging.current()
+
+    with judging.scope(background=True):
+        await elsewhere(foreground())
+        assert state["foreground"] and judging.current()
+        with judging.scope(background=True):
+            assert judging.current()
+        assert not judging.current(), "a newer background pass supersedes this one"
+
+    async def background():
+        with judging.scope(background=True):
+            state["background"] = judging.current()
+
+    with judging.scope():
+        await elsewhere(background())
+        assert state["background"] and judging.current()
+        await elsewhere(foreground())
+        assert not judging.current(), "a newer foreground pass supersedes this one"
