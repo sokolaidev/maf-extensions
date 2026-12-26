@@ -325,6 +325,30 @@ def test_mutation_evidence_has_no_serialized_fields_even_on_rpc_failure(probe, f
     assert secret.encode().hex() not in json.dumps(records)
 
 
+def test_only_restart_worker_uses_the_earlier_refresh_window(probe, monkeypatch):
+    base = importlib.import_module("openshell_refresh_probe").CredentialProfile
+
+    def declaration(*args):
+        refresh = NS(
+            material=NS(add=lambda **kwargs: None),
+            refresh_before=NS(),
+            max_lifetime=NS(),
+        )
+        return NS(credentials=[NS(refresh=refresh)])
+
+    monkeypatch.setattr(base, "__init__", lambda self: None)
+    monkeypatch.setattr(base, "build_profile", declaration)
+    client = NS(pb=NS(PROVIDER_CREDENTIAL_REFRESH_STRATEGY_OAUTH2_CLIENT_CREDENTIALS=4))
+    issuer = NS(refresh_token=False, url="https://issuer.test/token")
+    for profile, window in (
+        (probe.HTTPSRefreshProfile(issuer), 75),
+        (probe.RestartWorkerProfile(issuer), 180),
+    ):
+        refresh = profile.build_profile(client).credentials[0].refresh
+        assert refresh.refresh_before.seconds == window
+        assert refresh.max_lifetime.seconds == profile.initial_ttl == 300
+
+
 def test_recovery_profiles_share_one_origin_journal(probe, monkeypatch):
     trials = []
 
