@@ -37,7 +37,7 @@ def judging(judge, mode, **bounds):
         assert threading.get_ident() == loop
         return publish(*args)
 
-    controller.reused = on_the_loop
+    setattr(controller, "reused", on_the_loop)  # noqa: B010
     return controller
 
 
