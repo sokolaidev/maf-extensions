@@ -7853,15 +7853,18 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """Bound members a candidate can include before partial record-exclusion recovery.
 
         Candidate staging can release shed and user-summary exclusions, but never record
-        exclusions. Newly inserted user summaries and shed notes cannot be record members.
+        exclusions: neither a record a merge replaced nor one an over-budget pass dropped,
+        which only the walk itself puts back, on the list. Newly inserted user summaries and
+        shed notes cannot be record members.
         """
         if base.available_members is None:
             base.available_members = set()
             for index, message in enumerate(base.messages):
                 if not _is_excluded(message):
                     base.available_members.add(base.message_key(index, retain=False))
-                elif message.additional_properties.get(EXCLUDE_REASON_KEY) != (
-                    CONSOLIDATE_EXCLUDE_REASON
+                elif message.additional_properties.get(EXCLUDE_REASON_KEY) not in (
+                    CONSOLIDATE_EXCLUDE_REASON,
+                    RECORD_DROP_EXCLUDE_REASON,
                 ):
                     base.available_members.add(_included_key(base, message))
         return base.available_members
@@ -7870,7 +7873,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """Bound the members any candidate of ``base`` can include, record exclusions released.
 
         :meth:`_available_record_members` and, for the exclusions :meth:`_match_record_edit`
-        can release on a fork, each excluded record's fingerprint as included.
+        can release on a fork, each excluded record's fingerprint as included. A dropped
+        record is in neither: no copy releases it, so an edit that needs one is ruled out.
         """
         if base.possible_members is None:
             base.possible_members = set(self._available_record_members(base))
