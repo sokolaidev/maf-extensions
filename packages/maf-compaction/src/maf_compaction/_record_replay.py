@@ -869,7 +869,8 @@ def window_key(
     host that shortens an old result or answers an interrupted call late; neither changes
     what the batch's records say, and a key that read their contents stopped finding the
     batch from then on. The records themselves are fingerprinted whole, as in
-    :func:`source_key`, and so is every message between them that is not a call or a result.
+    :func:`source_key`, and so is every message between them that is not a call or a result,
+    and whatever a call's message carries beside the call.
 
     ``sources`` is the batch's :func:`source_key` when the caller has it: the reasoning it
     names is the same.
@@ -1024,9 +1025,11 @@ def _between_key(message: Message) -> str | None:
     """Identify a tool call or result between a batch's records by its calls; None for any other.
 
     Its role and author, its durable id or what it stands in for, the calls it makes or
-    answers, and whether something other than a pass excluded it. Not its contents: see
-    :func:`window_key`. Every other message keeps the fingerprint of its contents, a summary
-    of user turns among them: an edit is not put back across a summary that has changed.
+    answers, and whether something other than a pass excluded it. Not what a call or result
+    holds: see :func:`window_key`. Anything else the message carries beside them, text said
+    with a call among it, is read whole and in its place. Every other message keeps the
+    fingerprint of its contents, a summary of user turns among them: an edit is not put back
+    across a summary that has changed.
     """
     properties = message.additional_properties
     stands_in, lineage = properties.get(STANDS_IN_KEY), properties.get(LINEAGE_KEY)
@@ -1035,12 +1038,15 @@ def _between_key(message: Message) -> str | None:
         if durable_message_id(message.message_id) and not stands_in and not lineage
         else None
     )
-    calls = [
-        [content.type, content.call_id]
-        for content in message.contents
-        if content.type in ("function_call", "function_result") and content.call_id
-    ]
-    if not calls:
+    calls: list[object] = []
+    found = False
+    for content in message.contents:
+        if content.type in ("function_call", "function_result") and content.call_id:
+            found = True
+            calls.append([content.type, content.call_id])
+        else:
+            calls.append(content.to_dict(exclude={"raw_representation"}))
+    if not found:
         return None
     fields = [
         message.role,

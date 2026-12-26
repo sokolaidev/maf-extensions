@@ -7716,6 +7716,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         ):
             return 0
         merges: list[tuple[list[dict[str, Any]], list[Message]]] = []
+        found: list[tuple[RecordEdit, list[dict[str, Any]]]] = []
         end = -1
         for index in range(start, len(self._record_order)):
             edit = self._record_order[index]
@@ -7751,8 +7752,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 break
             end = groups[-1]["end_index"]
             merges.append((groups, merged_record_messages(edit.text, lineage)))
+            found.append((edit, groups))
         if len(merges) < 2 or (require_all and start + len(merges) != len(self._record_order)):
             return 0
+        for edit, groups in found:
+            self._keep_window(view, edit, groups)
         self.tool_results._apply_merges(  # pyright: ignore[reportPrivateUsage]
             view.messages, merges, active_record_groups(view.messages), {}, view.key_cache
         )

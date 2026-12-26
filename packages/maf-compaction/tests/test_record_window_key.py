@@ -130,7 +130,7 @@ async def test_an_edit_kept_without_a_window_key_is_given_one_by_the_replay_that
     assert _restored(cold)._replay_record_edits(later)
 
 
-@pytest.mark.parametrize("what", ["narration", "record", "another call"])
+@pytest.mark.parametrize("what", ["narration", "record", "another call", "text beside a call"])
 async def test_what_the_window_key_still_reads_refuses_the_merge(what: str) -> None:
     """Only a tool call or result between the records is read by its call."""
     strategy, _ = await _merged()
@@ -144,6 +144,9 @@ async def test_what_the_window_key_still_reads_refuses_the_merge(what: str) -> N
             for message in later[group["start_index"] : group["end_index"] + 1]
         )
         record.contents = [Content.from_text(str(record.contents[0].text) + " Edited since.")]
+    elif what == "text beside a call":
+        call = _message(later, "ta_call")
+        call.contents = [Content.from_text("Said with the call, since."), *call.contents]
     else:
         at = later.index(_message(later, "ta_call"))
         later[at : at + 2] = _round("tc")
