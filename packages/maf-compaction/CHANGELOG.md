@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.45.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.44.5...maf-compaction-v0.45.0) (2026-12-26)
+
+
+### Features
+
+* **maf-compaction:** an observing prompt policy reuses answered summarizer requests ([#3705](https://github.com/sokolaidev/maf-extensions/issues/3705)) ([a10f656](https://github.com/sokolaidev/maf-extensions/commit/a10f6564e655c083e94ab0da4cd58dcc73ef937b))
+
+
+### Performance
+
+* **maf-compaction:** a walk skips a record edit whose records an over-budget pass dropped ([#3703](https://github.com/sokolaidev/maf-extensions/issues/3703)) ([7be88b1](https://github.com/sokolaidev/maf-extensions/commit/7be88b1def9f3cf150287ec49166ea9f21993bd9))
+
 ## [0.44.5](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.44.4...maf-compaction-v0.44.5) (2026-12-26)
 
 
