@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.44.5](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.44.4...maf-compaction-v0.44.5) (2026-12-26)
+
+
+### Fixes
+
+* **maf-compaction:** a kept record merge is found again after a tool result between its records is rewritten ([#3698](https://github.com/sokolaidev/maf-extensions/issues/3698)) ([07cf0e5](https://github.com/sokolaidev/maf-extensions/commit/07cf0e5b03cfb8d71c0fe3866d072155433eef5b))
+* **maf-compaction:** restoring the session snapshot leaves a judged background merge current ([#3701](https://github.com/sokolaidev/maf-extensions/issues/3701)) ([7934e83](https://github.com/sokolaidev/maf-extensions/commit/7934e836e3509d1d27554f602aefa6bc914c1883))
+
 ## [0.44.4](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.44.3...maf-compaction-v0.44.4) (2026-12-25)
 
 
