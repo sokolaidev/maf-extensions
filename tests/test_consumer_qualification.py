@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -410,11 +411,103 @@ def test_signer_recomputes_transferred_inputs_and_attempt(repo, tmp_path, monkey
     record = claim(subject, source)
     write(directory / consumer.SUBJECT, subject)
     write(directory / "consumer-qualification.json", record)
-    workflow.validate_for_signing(root, directory, legacy.PACKAGE, "shell", "docker")
+    assert workflow.validate_for_signing(root, directory, legacy.PACKAGE, "shell", "docker")
     record["runAttempt"] = "2"
     write(directory / "consumer-qualification.json", record)
     with pytest.raises(ValueError, match="workflow attempt"):
         workflow.validate_for_signing(root, directory, legacy.PACKAGE, "shell", "docker")
+
+
+def test_retry_signs_only_new_transfers_and_requires_prior_proof(repo, tmp_path, monkeypatch):
+    root, source = repo
+    trusted(monkeypatch, root, source)
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    monkeypatch.setenv("QUALIFY_RESULT", "failure")
+    directory = tmp_path / "transfer"
+    subject = expected(root, source)
+    record = claim(subject, source)
+
+    def validate():
+        return workflow.validate_for_signing(root, directory, legacy.PACKAGE, "shell", "docker")
+
+    assert not validate()
+    monkeypatch.setenv("QUALIFY_RESULT", "success")
+    with pytest.raises(FileNotFoundError):
+        validate()
+    monkeypatch.setenv("QUALIFY_RESULT", "failure")
+    write(directory / consumer.SUBJECT, subject)
+    with pytest.raises(FileNotFoundError):
+        validate()
+    write(directory / "consumer-qualification.json", record)
+    claims = [record | {"runId": "456"}]
+    original = subprocess.run
+
+    def run(command, **kwargs):
+        if command[0] != "gh":
+            return original(command, **kwargs)
+        assert claims, "unexpected prior lookup"
+        assert kwargs["check"]
+        assert command[:3] == ["gh", "attestation", "verify"]
+        assert command[command.index("--repo") + 1] == consumer.REPOSITORY
+        assert command[command.index("--cert-identity") + 1] == consumer.SIGNER
+        assert command[command.index("--cert-oidc-issuer") + 1] == consumer.ISSUER
+        assert command[command.index("--source-ref") + 1] == "refs/heads/main"
+        assert command[command.index("--predicate-type") + 1] == consumer.PREDICATE
+        assert command[command.index("--source-digest") + 1] == source
+        assert command[command.index("--signer-digest") + 1] == source
+        assert "--deny-self-hosted-runners" in command
+        values = [attestation(Path(command[3]), item)[0] for item in claims]
+        return subprocess.CompletedProcess(command, 0, json.dumps(values))
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(ValueError, match="workflow attempt"):
+        validate()
+    record["runtime"]["dimensions"] = [[612.0, 792.0]]
+    write(directory / "consumer-qualification.json", record)
+    signed = copy.deepcopy(record)
+    signed["runtime"]["dimensions"] = [[612, 792]]
+    claims.append(signed)
+    assert not validate()
+    claims.clear()
+    write(directory / "consumer-qualification.json", record | {"runId": "456"})
+    with pytest.raises(ValueError, match="workflow attempt"):
+        validate()
+    write(directory / "consumer-qualification.json", record | {"runAttempt": "2"})
+    assert validate()
+
+
+@pytest.mark.parametrize(
+    "field,replacement",
+    [
+        ("_type", "other"),
+        ("predicateType", "other"),
+        ("subject", []),
+        ("predicate", {"runId": "123", "runAttempt": "1"}),
+        ("predicate", {"runId": "123", "runAttempt": "1", "anonymousPullVerified": 1}),
+    ],
+)
+def test_retained_attestation_requires_the_whole_statement(
+    tmp_path, monkeypatch, field, replacement
+):
+    path = tmp_path / consumer.SUBJECT
+    write(path, {})
+    record = {"runId": "123", "runAttempt": "1", "anonymousPullVerified": True}
+    values = attestation(path, record)
+    values[0]["verificationResult"]["statement"][field] = replacement
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout=json.dumps(values))
+    )
+    assert not workflow.retained_attestation(path, "a" * 40, record)
+
+
+@pytest.mark.parametrize("sign", [True, False])
+def test_validate_emits_explicit_signing_decision(tmp_path, monkeypatch, sign):
+    output = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setattr(sys, "argv", ["qualify_kind_consumers.py", "validate", "--directory", "."])
+    monkeypatch.setattr(workflow, "validate_for_signing", lambda *args, **kwargs: sign)
+    workflow.main()
+    assert output.read_text("utf-8") == f"sign={str(sign).lower()}\n"
 
 
 def test_selection_ignores_metadata_but_selects_backend_changes(repo, monkeypatch):
@@ -431,6 +524,50 @@ def test_selection_ignores_metadata_but_selects_backend_changes(repo, monkeypatc
     assert workflow.selection(root, base, "shell") == [
         {"package": legacy.PACKAGE, "profile": "shell", "backend": "docker"}
     ]
+
+
+@pytest.mark.parametrize("failure", [None, "run", "cp", "rm"])
+def test_antivirus_updates_are_verified_and_scoped_to_the_harness(monkeypatch, failure):
+    variable = "MAF_ANTIVIRUS_UPDATE_DIRECTORY"
+    monkeypatch.delenv(variable, raising=False)
+    commands = []
+
+    def docker(command, *, check, timeout):
+        assert check and timeout > 0
+        assert variable not in os.environ
+        commands.append(command)
+        if command[1] == failure:
+            raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(subprocess, "run", docker)
+    try:
+        with workflow.antivirus_updates("antivirus", CONFIG):
+            assert failure is None
+            directory = Path(os.environ[variable])
+            assert directory.is_dir()
+            assert commands[1][-1] == str(directory)
+    except subprocess.CalledProcessError as error:
+        assert failure and error.cmd[1] == failure
+    finally:
+        assert variable not in os.environ
+    run = commands[0]
+    assert run[:3] == ["docker", "run", "--name"]
+    assert run[4:-1] == ["--pull=never", "--entrypoint", "sh", CONFIG, "-ec"]
+    assert "ScriptedUpdates no" in run[-1]
+    assert run[-1].index("freshclam --config-file") < run[-1].index("sigtool --info")
+    assert commands[-1] == ["docker", "rm", "-f", run[3]]
+    if failure != "run":
+        assert commands[1][:3] == ["docker", "cp", f"{run[3]}:/opt/maf-antivirus/seed/."]
+        assert not Path(commands[1][-1]).exists()
+
+
+def test_supplied_antivirus_snapshot_needs_no_updater(monkeypatch, tmp_path):
+    variable = "MAF_ANTIVIRUS_UPDATE_DIRECTORY"
+    monkeypatch.setenv(variable, str(tmp_path))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("unexpected update"))
+    with workflow.antivirus_updates("antivirus", CONFIG):
+        assert os.environ[variable] == str(tmp_path)
+    assert os.environ[variable] == str(tmp_path)
 
 
 @pytest.mark.parametrize("changed_image", [False, True])
@@ -681,8 +818,14 @@ def test_workflow_separates_execution_from_signing_and_never_publishes_images():
         if step.get("uses", "").startswith("actions/download-artifact@")
     )
     assert upload["with"]["overwrite"] is True
-    assert upload["with"]["name"] == download["with"]["name"]
+    assert upload["with"]["name"] == download["with"]["pattern"]
+    assert download["with"]["merge-multiple"] is True
+    validate = jobs["attest"]["steps"][-2]
+    assert validate["id"] == "validate"
+    assert validate["env"]["QUALIFY_RESULT"] == "${{ needs.qualify.result }}"
+    assert validate["env"]["GH_TOKEN"] == "${{ github.token }}"
     assert not any(" qualify " in step.get("run", "") for step in jobs["attest"]["steps"])
     signer = jobs["attest"]["steps"][-1]
+    assert signer["if"] == "steps.validate.outputs.sign == 'true'"
     assert signer["with"]["predicate-type"] == consumer.PREDICATE
     assert "push-to-registry" not in signer["with"]

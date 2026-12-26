@@ -8,10 +8,14 @@ import os
 import platform
 import re
 import subprocess
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from uuid import uuid4
 
 import consumer_qualification as consumer
-from container_release import REPOSITORY, ROOT, decode, now, read, write
+from container_release import ISSUER, REPOSITORY, ROOT, decode, digest, now, read, write
 from container_release_history import GitHub, History
 from image_release_needed import release_evidence
 
@@ -142,6 +146,61 @@ write(Path(sys.argv[2]), {"runtime": runtime, "python": platform.python_version(
     return read(result)
 
 
+@contextmanager
+def antivirus_updates(profile: str, image_id: str) -> Iterator[None]:
+    """Prepare one host snapshot for the current or historical offline harness."""
+    variable = "MAF_ANTIVIRUS_UPDATE_DIRECTORY"
+    if profile != "antivirus" or os.environ.get(variable):
+        yield
+        return
+    # The directory provider consumes signed CVDs, not locally reconstructed CLDs.
+    refresh = """\
+cd /opt/maf-antivirus/seed
+cat > freshclam.conf <<'EOF'
+DatabaseMirror database.clamav.net
+DatabaseDirectory /opt/maf-antivirus/seed
+DatabaseOwner root
+ScriptedUpdates no
+Bytecode yes
+EOF
+freshclam --config-file="$PWD/freshclam.conf"
+for db in main daily bytecode; do
+    sigtool --info "$db.cvd"
+done
+"""
+    with tempfile.TemporaryDirectory(prefix="consumer-clamav-") as directory:
+        name = f"consumer-clamav-{uuid4().hex}"
+        try:
+            subprocess.run(
+                [
+                    "docker",
+                    "run",
+                    "--name",
+                    name,
+                    "--pull=never",
+                    "--entrypoint",
+                    "sh",
+                    image_id,
+                    "-ec",
+                    refresh,
+                ],
+                check=True,
+                timeout=600,
+            )
+            subprocess.run(
+                ["docker", "cp", f"{name}:/opt/maf-antivirus/seed/.", directory],
+                check=True,
+                timeout=120,
+            )
+        finally:
+            subprocess.run(["docker", "rm", "-f", name], check=True, timeout=30)
+        os.environ[variable] = directory
+        try:
+            yield
+        finally:
+            os.environ.pop(variable, None)
+
+
 def qualify(
     root: Path,
     package: str,
@@ -173,17 +232,18 @@ def qualify(
     release_url = release_evidence(client, record, evidence)
     published_runtime = qualified(evidence, record["candidate"])
     image_id = anonymous_pull(record["candidate"])
-    if tested == source:
-        runtime = check(profile, image_id, evidence, published_runtime=published_runtime)
-        distributions = sorted(
-            {(d.metadata["Name"], d.version) for d in importlib.metadata.distributions()}
-        )
-        python = platform.python_version()
-    else:
-        execution = historical_runtime(checkout, profile, image_id, evidence, published_runtime)
-        runtime = execution["runtime"]
-        distributions = execution["distributions"]
-        python = execution["python"]
+    with antivirus_updates(profile, image_id):
+        if tested == source:
+            runtime = check(profile, image_id, evidence, published_runtime=published_runtime)
+            distributions = sorted(
+                {(d.metadata["Name"], d.version) for d in importlib.metadata.distributions()}
+            )
+            python = platform.python_version()
+        else:
+            execution = historical_runtime(checkout, profile, image_id, evidence, published_runtime)
+            runtime = execution["runtime"]
+            distributions = execution["distributions"]
+            python = execution["python"]
     docker = decode(
         subprocess.check_output(
             ["docker", "version", "--format", "{{json .Server}}"], encoding="utf-8", timeout=30
@@ -215,6 +275,64 @@ def qualify(
     write(output / "consumer-qualification.json", value)
 
 
+def same_json(left: object, right: object) -> bool:
+    """GitHub can render integral floats as integers, but JSON booleans are distinct."""
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(same_json(left[k], right[k]) for k in left)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            same_json(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return isinstance(left, bool) == isinstance(right, bool) and left == right
+
+
+def retained_attestation(subject: Path, source: str, transfer: dict) -> bool:
+    """Match the retained claim under the known signer revision, regardless of result order."""
+    result = subprocess.run(
+        [
+            "gh",
+            "attestation",
+            "verify",
+            str(subject),
+            "--repo",
+            REPOSITORY,
+            "--cert-identity",
+            consumer.SIGNER,
+            "--cert-oidc-issuer",
+            ISSUER,
+            "--source-ref",
+            "refs/heads/main",
+            "--deny-self-hosted-runners",
+            "--predicate-type",
+            consumer.PREDICATE,
+            "--source-digest",
+            source,
+            "--signer-digest",
+            source,
+            "--limit",
+            "100",
+            "--format",
+            "json",
+        ],
+        check=True,
+        capture_output=True,
+        timeout=120,
+    )
+    expected = [
+        {"name": consumer.SUBJECT, "digest": {"sha256": digest(subject).removeprefix("sha256:")}}
+    ]
+    for row in decode(result.stdout):
+        statement = row["verificationResult"]["statement"]
+        if (
+            statement.get("_type") == "https://in-toto.io/Statement/v1"
+            and statement.get("predicateType") == consumer.PREDICATE
+            and statement.get("subject") == expected
+            and same_json(statement.get("predicate"), transfer)
+        ):
+            return True
+    return False
+
+
 def validate_for_signing(
     root: Path,
     directory: Path,
@@ -223,10 +341,13 @@ def validate_for_signing(
     backend: str,
     *,
     requested: str = "",
-) -> None:
-    """Recompute the input subject on a fresh runner before granting it a signature."""
+) -> bool:
+    """Return whether this attempt has a fresh, validated transfer to sign."""
     source = verified_source_commit(root)
     tested = consumer_revision(root, requested)
+    if os.environ.get("QUALIFY_RESULT") == "failure" and not any(directory.glob("*")):
+        print(f"No transfer for {profile}/{backend} after qualification failure")
+        return False
     value = read(directory / "consumer-qualification.json")
     subject = read(directory / consumer.SUBJECT)
     expected = consumer.inputs(root, tested, package, profile, backend, subject)
@@ -236,11 +357,19 @@ def validate_for_signing(
         or value["sourceCommit"] != source
         or value.get("consumerCommit", source) != tested
         or value["runId"] != os.environ["GITHUB_RUN_ID"]
-        or value["runAttempt"] != os.environ["GITHUB_RUN_ATTEMPT"]
     ):
         raise ValueError("Transferred consumer evidence differs from this workflow attempt")
     # Attestation lookup depends on canonical subject bytes on every platform.
-    write(directory / consumer.SUBJECT, expected)
+    path = directory / consumer.SUBJECT
+    write(path, expected)
+    attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+    if value["runAttempt"] != attempt:
+        # A failed-jobs rerun can retain successful siblings' transfers.
+        if int(value["runAttempt"]) < int(attempt) and retained_attestation(path, source, value):
+            print(f"Already attested {profile}/{backend} in attempt {value['runAttempt']}")
+            return False
+        raise ValueError("Evidence differs from this workflow attempt. Rerun qualification.")
+    return True
 
 
 def main() -> None:
@@ -277,7 +406,7 @@ def main() -> None:
                 requested=args.source,
             )
         else:
-            validate_for_signing(
+            sign = validate_for_signing(
                 ROOT,
                 args.directory,
                 args.package,
@@ -285,6 +414,8 @@ def main() -> None:
                 args.backend,
                 requested=args.source,
             )
+            with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+                output.write(f"sign={str(sign).lower()}\n")
 
 
 if __name__ == "__main__":
