@@ -8,7 +8,11 @@ import os
 import platform
 import re
 import subprocess
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from uuid import uuid4
 
 import consumer_qualification as consumer
 from container_release import REPOSITORY, ROOT, decode, now, read, write
@@ -142,6 +146,61 @@ write(Path(sys.argv[2]), {"runtime": runtime, "python": platform.python_version(
     return read(result)
 
 
+@contextmanager
+def antivirus_updates(profile: str, image_id: str) -> Iterator[None]:
+    """Prepare one host snapshot for the current or historical offline harness."""
+    variable = "MAF_ANTIVIRUS_UPDATE_DIRECTORY"
+    if profile != "antivirus" or os.environ.get(variable):
+        yield
+        return
+    # The directory provider consumes signed CVDs, not locally reconstructed CLDs.
+    refresh = """\
+cd /opt/maf-antivirus/seed
+cat > freshclam.conf <<'EOF'
+DatabaseMirror database.clamav.net
+DatabaseDirectory /opt/maf-antivirus/seed
+DatabaseOwner root
+ScriptedUpdates no
+Bytecode yes
+EOF
+freshclam --config-file="$PWD/freshclam.conf"
+for db in main daily bytecode; do
+    sigtool --info "$db.cvd"
+done
+"""
+    with tempfile.TemporaryDirectory(prefix="consumer-clamav-") as directory:
+        name = f"consumer-clamav-{uuid4().hex}"
+        try:
+            subprocess.run(
+                [
+                    "docker",
+                    "run",
+                    "--name",
+                    name,
+                    "--pull=never",
+                    "--entrypoint",
+                    "sh",
+                    image_id,
+                    "-ec",
+                    refresh,
+                ],
+                check=True,
+                timeout=600,
+            )
+            subprocess.run(
+                ["docker", "cp", f"{name}:/opt/maf-antivirus/seed/.", directory],
+                check=True,
+                timeout=120,
+            )
+        finally:
+            subprocess.run(["docker", "rm", "-f", name], check=True, timeout=30)
+        os.environ[variable] = directory
+        try:
+            yield
+        finally:
+            os.environ.pop(variable, None)
+
+
 def qualify(
     root: Path,
     package: str,
@@ -173,17 +232,18 @@ def qualify(
     release_url = release_evidence(client, record, evidence)
     published_runtime = qualified(evidence, record["candidate"])
     image_id = anonymous_pull(record["candidate"])
-    if tested == source:
-        runtime = check(profile, image_id, evidence, published_runtime=published_runtime)
-        distributions = sorted(
-            {(d.metadata["Name"], d.version) for d in importlib.metadata.distributions()}
-        )
-        python = platform.python_version()
-    else:
-        execution = historical_runtime(checkout, profile, image_id, evidence, published_runtime)
-        runtime = execution["runtime"]
-        distributions = execution["distributions"]
-        python = execution["python"]
+    with antivirus_updates(profile, image_id):
+        if tested == source:
+            runtime = check(profile, image_id, evidence, published_runtime=published_runtime)
+            distributions = sorted(
+                {(d.metadata["Name"], d.version) for d in importlib.metadata.distributions()}
+            )
+            python = platform.python_version()
+        else:
+            execution = historical_runtime(checkout, profile, image_id, evidence, published_runtime)
+            runtime = execution["runtime"]
+            distributions = execution["distributions"]
+            python = execution["python"]
     docker = decode(
         subprocess.check_output(
             ["docker", "version", "--format", "{{json .Server}}"], encoding="utf-8", timeout=30

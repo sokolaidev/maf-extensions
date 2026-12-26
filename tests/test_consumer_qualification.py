@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -431,6 +432,50 @@ def test_selection_ignores_metadata_but_selects_backend_changes(repo, monkeypatc
     assert workflow.selection(root, base, "shell") == [
         {"package": legacy.PACKAGE, "profile": "shell", "backend": "docker"}
     ]
+
+
+@pytest.mark.parametrize("failure", [None, "run", "cp", "rm"])
+def test_antivirus_updates_are_verified_and_scoped_to_the_harness(monkeypatch, failure):
+    variable = "MAF_ANTIVIRUS_UPDATE_DIRECTORY"
+    monkeypatch.delenv(variable, raising=False)
+    commands = []
+
+    def docker(command, *, check, timeout):
+        assert check and timeout > 0
+        assert variable not in os.environ
+        commands.append(command)
+        if command[1] == failure:
+            raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(subprocess, "run", docker)
+    try:
+        with workflow.antivirus_updates("antivirus", CONFIG):
+            assert failure is None
+            directory = Path(os.environ[variable])
+            assert directory.is_dir()
+            assert commands[1][-1] == str(directory)
+    except subprocess.CalledProcessError as error:
+        assert failure and error.cmd[1] == failure
+    finally:
+        assert variable not in os.environ
+    run = commands[0]
+    assert run[:3] == ["docker", "run", "--name"]
+    assert run[4:-1] == ["--pull=never", "--entrypoint", "sh", CONFIG, "-ec"]
+    assert "ScriptedUpdates no" in run[-1]
+    assert run[-1].index("freshclam --config-file") < run[-1].index("sigtool --info")
+    assert commands[-1] == ["docker", "rm", "-f", run[3]]
+    if failure != "run":
+        assert commands[1][:3] == ["docker", "cp", f"{run[3]}:/opt/maf-antivirus/seed/."]
+        assert not Path(commands[1][-1]).exists()
+
+
+def test_supplied_antivirus_snapshot_needs_no_updater(monkeypatch, tmp_path):
+    variable = "MAF_ANTIVIRUS_UPDATE_DIRECTORY"
+    monkeypatch.setenv(variable, str(tmp_path))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("unexpected update"))
+    with workflow.antivirus_updates("antivirus", CONFIG):
+        assert os.environ[variable] == str(tmp_path)
+    assert os.environ[variable] == str(tmp_path)
 
 
 @pytest.mark.parametrize("changed_image", [False, True])
