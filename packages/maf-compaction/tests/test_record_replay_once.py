@@ -36,6 +36,7 @@ from maf_compaction import _shed as shed_module
 from maf_compaction import _usersummary as usersummary_module
 from maf_compaction._composed import ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
 from maf_compaction._media import TokenCounts, annotate_token_counts
+from maf_compaction._pass_seconds import WalkCount
 from maf_compaction._record_replay import (
     LINEAGE_KEY,
     MessageKeyCache,
@@ -46,6 +47,7 @@ from maf_compaction._record_replay import (
 from maf_compaction._shed import ShedGroupKeys, unique_shed_groups
 from maf_compaction._toolsummary import (
     CONSOLIDATE_EXCLUDE_REASON,
+    RECORD_DROP_EXCLUDE_REASON,
     _reasoning_prefix_yields_to_budget,
     consolidatable_record_groups,
 )
@@ -289,6 +291,51 @@ async def test_the_member_bounds_fingerprint_an_excluded_message_without_a_copy_
     assert available == included | released
     assert possible == available | {as_included(m) for m in records}
     assert possible > available
+
+
+def _drop_every_other_replaced_record(messages: list[Message]) -> list[Message]:
+    """Mark half the records merges replaced as an over-budget pass marks the ones it drops."""
+    replaced = [
+        m
+        for m in messages
+        if m.additional_properties.get(EXCLUDE_REASON_KEY) == CONSOLIDATE_EXCLUDE_REASON
+    ]
+    dropped = replaced[::2]
+    for message in dropped:
+        message.additional_properties[EXCLUDE_REASON_KEY] = RECORD_DROP_EXCLUDE_REASON
+    return dropped
+
+
+@pytest.mark.anyio
+async def test_a_dropped_record_is_in_neither_member_bound() -> None:
+    """No copy of the list releases a dropped record, so no edit can be matched on one."""
+    strategy, _, messages, _ = await _applied(records=12, narration=8)
+    dropped = _drop_every_other_replaced_record(messages)
+    assert dropped
+    base = ReplayView(messages, key_cache=MessageKeyCache())
+
+    possible = strategy._possible_record_members(base)
+
+    keys = {replay_module._message_key(m, as_included=True) for m in dropped}
+    assert not keys & possible
+    assert not keys & strategy._available_record_members(base)
+
+
+@pytest.mark.anyio
+async def test_an_edit_whose_records_were_dropped_is_skipped_without_a_copy_of_the_list() -> None:
+    """Each walk of a long conversation staged a copy for such an edit, tried it and found nothing."""
+    strategy, _, messages, _ = await _applied(records=12, narration=8)
+    _drop_every_other_replaced_record(messages)
+    before = [m.to_dict() for m in messages]
+    strategy._walk_counts.clear()
+
+    assert not strategy._replay_record_candidates(messages, reshape_only=False)
+
+    counts = strategy._walk_counts
+    assert counts[WalkCount.EDITS] == len(strategy._record_order) > 3
+    assert not counts[WalkCount.STAGED] and not counts[WalkCount.TRIED]
+    assert counts[WalkCount.UNAVAILABLE] + counts[WalkCount.GONE] == counts[WalkCount.EDITS]
+    assert [m.to_dict() for m in messages] == before
 
 
 @pytest.mark.anyio
