@@ -391,7 +391,9 @@ class PromptJudging:
 
     def restore(self, data: object) -> None:
         """Discard malformed or differently configured cache data; never restore a client."""
-        self.invalidate()
+        # Every activation restores the snapshot, also while a background worker is out; that
+        # work is bound to its snapshot and cancelled by its owner when another one is restored.
+        self._supersede(background=False)
         self._cache.clear()
         self._cache_policy = self.fingerprint
         if not isinstance(data, dict):

@@ -8,9 +8,18 @@ from dataclasses import replace
 from typing import Any, cast
 
 import pytest
-from agent_framework import Content
+from agent_framework import AgentSession, Content, tool
 from role_qualification import _setup
-from test_background_record_merges import prepared, running, tool_reply
+from test_background_record_merges import (
+    ToolModel,
+    _history,
+    _Summarizer,
+    background_harness,
+    build_stack,
+    prepared,
+    running,
+    tool_reply,
+)
 from test_judgment_operation_scope import example
 from test_record_budget import _sent, _sent_text, _size
 from test_usersummary import _LARGE_SUMMARY_CHARS, _conversation, _fold_scenario, _three_standing
@@ -24,6 +33,7 @@ from maf_compaction import (
     PromptRubric,
     PromptVerdict,
     RecordRoleIdentity,
+    SessionCompactionRegistry,
     ToolResultAnchoredSummarizationCompactionStrategy,
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     make_systemone_prompt_judge,
@@ -1009,6 +1019,118 @@ async def test_explicit_invalidation_still_stops_an_in_flight_background_merge()
     finally:
         release.set()
         await work.close()
+
+
+@pytest.mark.parametrize("overlap", ["judging", "generating"])
+async def test_restoring_the_unchanged_snapshot_leaves_a_background_merge_current(overlap):
+    """Each activation restores the session's snapshot, also while a worker is out."""
+    strategy, work, history = await prepared()
+    entered, release = asyncio.Event(), asyncio.Event()
+    model = cast(Any, strategy.user_turns.client)
+
+    async def held(kind):
+        if kind == overlap:
+            entered.set()
+            await release.wait()
+
+    async def judge(request):
+        await held("judging")
+        return PromptVerdict("allow", 1, IDENTITY.model_id)
+
+    answer = model.get_response
+
+    async def get_response(*args, **kwargs):
+        await held("generating")
+        return await answer(*args, **kwargs)
+
+    model.get_response = get_response
+    judging = PromptJudging(judge, identity=IDENTITY, policy=PromptPolicy())
+    strategy.user_turns.prompt_judging = judging
+    snapshot = json.loads(json.dumps(strategy.session_state()))
+    requests = len(model.requests)
+    try:
+        await work.start(tool_reply())
+        task = running(work)
+        await asyncio.wait_for(entered.wait(), 5)
+        work.bind(strategy, None)
+        strategy.restore_session_state(snapshot)
+        release.set()
+        await task
+        assert len(model.requests) == requests + 1
+        [row] = judging.observations
+        assert (row.reason, row.action, row.outcome) == ("decided", "generate", "prepared")
+        await strategy.compact_before(history, options={})
+        assert strategy.records_merged == 1
+    finally:
+        release.set()
+        await work.close()
+
+
+async def test_agent_keeps_a_judged_merge_the_next_model_call_overlaps():
+    """The run's next model call activates the session while the worker's judge is out."""
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def judge(request):
+        entered.set()
+        await release.wait()
+        return PromptVerdict("allow", 1, IDENTITY.model_id)
+
+    summarizer = _Summarizer()
+
+    def build():
+        stack = build_stack(summarizer, budget=100_000)
+        strategy = cast(
+            ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy, stack.strategy
+        )
+        strategy.record_budget_share = 0.001
+        strategy.user_turns.prompt_judging = PromptJudging(
+            judge, identity=IDENTITY, policy=PromptPolicy()
+        )
+        return stack
+
+    registry = SessionCompactionRegistry(build)
+    session = AgentSession()
+    session.state["in_memory"] = {"messages": _history(4)}
+
+    @tool
+    async def lookup() -> str:
+        """Look up one fact."""
+        await asyncio.wait_for(entered.wait(), 2)
+        return "lookup complete"
+
+    class AnswersAfterTheWorker(ToolModel):
+        def _inner_get_response(self, *, messages, stream, options, **kwargs):
+            answer = super()._inner_get_response(
+                messages=messages, stream=stream, options=options, **kwargs
+            )
+            if len(self.prompts) == 1:
+                return answer
+
+            async def late():
+                release.set()
+                await running(registry._merge_work[session.session_id][1])
+                return await answer
+
+            return late()
+
+    agent = background_harness(registry, AnswersAfterTheWorker(), lookup)
+    await asyncio.wait_for(agent.run("Continue.", session=session), 10)
+    assert len(summarizer.requests) == 1
+    with registry.activate(session) as stack:
+        strategy = cast(
+            ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy, stack.strategy
+        )
+        assert strategy.records_merged == 1
+        [row] = cast(PromptJudging, strategy.user_turns.prompt_judging).observations
+        assert (row.reason, row.action) == ("decided", "generate")
+
+
+async def test_restore_supersedes_a_foreground_pass():
+    judging = PromptJudging(Judge(), identity=IDENTITY, policy=PromptPolicy())
+    with judging.scope():
+        assert judging.current()
+        judging.restore(judging.session_state())
+        assert not judging.current()
 
 
 async def test_each_kind_of_pass_supersedes_only_its_own_kind():
