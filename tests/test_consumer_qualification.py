@@ -439,22 +439,65 @@ def test_retry_signs_only_new_transfers_and_requires_prior_proof(repo, tmp_path,
     with pytest.raises(FileNotFoundError):
         validate()
     write(directory / "consumer-qualification.json", record)
-    monkeypatch.setattr(consumer, "verify", lambda _: record | {"runId": "456"})
+    claims = [record | {"runId": "456"}]
+    original = subprocess.run
+
+    def run(command, **kwargs):
+        if command[0] != "gh":
+            return original(command, **kwargs)
+        assert claims, "unexpected prior lookup"
+        assert kwargs["check"]
+        assert command[:3] == ["gh", "attestation", "verify"]
+        assert command[command.index("--repo") + 1] == consumer.REPOSITORY
+        assert command[command.index("--cert-identity") + 1] == consumer.SIGNER
+        assert command[command.index("--cert-oidc-issuer") + 1] == consumer.ISSUER
+        assert command[command.index("--source-ref") + 1] == "refs/heads/main"
+        assert command[command.index("--predicate-type") + 1] == consumer.PREDICATE
+        assert command[command.index("--source-digest") + 1] == source
+        assert command[command.index("--signer-digest") + 1] == source
+        assert "--deny-self-hosted-runners" in command
+        values = [attestation(Path(command[3]), item)[0] for item in claims]
+        return subprocess.CompletedProcess(command, 0, json.dumps(values))
+
+    monkeypatch.setattr(subprocess, "run", run)
     with pytest.raises(ValueError, match="workflow attempt"):
         validate()
-
-    def verified(inputs):
-        assert inputs == subject
-        return record
-
-    monkeypatch.setattr(consumer, "verify", verified)
+    record["runtime"]["dimensions"] = [[612.0, 792.0]]
+    write(directory / "consumer-qualification.json", record)
+    signed = copy.deepcopy(record)
+    signed["runtime"]["dimensions"] = [[612, 792]]
+    claims.append(signed)
     assert not validate()
-    monkeypatch.setattr(consumer, "verify", lambda _: pytest.fail("unexpected prior lookup"))
+    claims.clear()
     write(directory / "consumer-qualification.json", record | {"runId": "456"})
     with pytest.raises(ValueError, match="workflow attempt"):
         validate()
     write(directory / "consumer-qualification.json", record | {"runAttempt": "2"})
     assert validate()
+
+
+@pytest.mark.parametrize(
+    "field,replacement",
+    [
+        ("_type", "other"),
+        ("predicateType", "other"),
+        ("subject", []),
+        ("predicate", {"runId": "123", "runAttempt": "1"}),
+        ("predicate", {"runId": "123", "runAttempt": "1", "anonymousPullVerified": 1}),
+    ],
+)
+def test_retained_attestation_requires_the_whole_statement(
+    tmp_path, monkeypatch, field, replacement
+):
+    path = tmp_path / consumer.SUBJECT
+    write(path, {})
+    record = {"runId": "123", "runAttempt": "1", "anonymousPullVerified": True}
+    values = attestation(path, record)
+    values[0]["verificationResult"]["statement"][field] = replacement
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout=json.dumps(values))
+    )
+    assert not workflow.retained_attestation(path, "a" * 40, record)
 
 
 @pytest.mark.parametrize("sign", [True, False])

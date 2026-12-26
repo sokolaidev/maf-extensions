@@ -15,7 +15,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import consumer_qualification as consumer
-from container_release import REPOSITORY, ROOT, decode, now, read, write
+from container_release import ISSUER, REPOSITORY, ROOT, decode, digest, now, read, write
 from container_release_history import GitHub, History
 from image_release_needed import release_evidence
 
@@ -275,6 +275,64 @@ def qualify(
     write(output / "consumer-qualification.json", value)
 
 
+def same_json(left: object, right: object) -> bool:
+    """GitHub can render integral floats as integers, but JSON booleans are distinct."""
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(same_json(left[k], right[k]) for k in left)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            same_json(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return isinstance(left, bool) == isinstance(right, bool) and left == right
+
+
+def retained_attestation(subject: Path, source: str, transfer: dict) -> bool:
+    """Match the retained claim under the known signer revision, regardless of result order."""
+    result = subprocess.run(
+        [
+            "gh",
+            "attestation",
+            "verify",
+            str(subject),
+            "--repo",
+            REPOSITORY,
+            "--cert-identity",
+            consumer.SIGNER,
+            "--cert-oidc-issuer",
+            ISSUER,
+            "--source-ref",
+            "refs/heads/main",
+            "--deny-self-hosted-runners",
+            "--predicate-type",
+            consumer.PREDICATE,
+            "--source-digest",
+            source,
+            "--signer-digest",
+            source,
+            "--limit",
+            "100",
+            "--format",
+            "json",
+        ],
+        check=True,
+        capture_output=True,
+        timeout=120,
+    )
+    expected = [
+        {"name": consumer.SUBJECT, "digest": {"sha256": digest(subject).removeprefix("sha256:")}}
+    ]
+    for row in decode(result.stdout):
+        statement = row["verificationResult"]["statement"]
+        if (
+            statement.get("_type") == "https://in-toto.io/Statement/v1"
+            and statement.get("predicateType") == consumer.PREDICATE
+            and statement.get("subject") == expected
+            and same_json(statement.get("predicate"), transfer)
+        ):
+            return True
+    return False
+
+
 def validate_for_signing(
     root: Path,
     directory: Path,
@@ -301,15 +359,16 @@ def validate_for_signing(
         or value["runId"] != os.environ["GITHUB_RUN_ID"]
     ):
         raise ValueError("Transferred consumer evidence differs from this workflow attempt")
+    # Attestation lookup depends on canonical subject bytes on every platform.
+    path = directory / consumer.SUBJECT
+    write(path, expected)
     attempt = os.environ["GITHUB_RUN_ATTEMPT"]
     if value["runAttempt"] != attempt:
         # A failed-jobs rerun can retain successful siblings' transfers.
-        if int(value["runAttempt"]) < int(attempt) and consumer.verify(expected) == value:
+        if int(value["runAttempt"]) < int(attempt) and retained_attestation(path, source, value):
             print(f"Already attested {profile}/{backend} in attempt {value['runAttempt']}")
             return False
         raise ValueError("Evidence differs from this workflow attempt. Rerun qualification.")
-    # Attestation lookup depends on canonical subject bytes on every platform.
-    write(directory / consumer.SUBJECT, expected)
     return True
 
 
