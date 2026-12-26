@@ -158,7 +158,10 @@ async def test_an_edit_tried_and_not_found_is_named_after_the_pass_line(
     strategy, _, _, handed = await _applied()
     edits = len(strategy._record_order)
     lost = strategy._record_order[0]
-    strategy._record_order[0] = dataclasses.replace(lost, sources="v2:none:", window=None)
+    # A fingerprint kept twice is one record to find, not two.
+    strategy._record_order[0] = dataclasses.replace(
+        lost, sources="v2:none:", window=None, members=[*lost.members, lost.members[0]]
+    )
 
     with caplog.at_level(logging.INFO, logger=_LOGGER):
         await strategy.compact_before(copy.deepcopy(handed), options={})
@@ -172,7 +175,7 @@ async def test_an_edit_tried_and_not_found_is_named_after_the_pass_line(
         missed = messages[at]
         tries = _walked(line.replace("pass: ", "pass: ; "))[WalkCount.TRIED]
         kind = "reshape" if lost.text is None else "merge"
-        members = len(lost.members)
+        members = len(set(lost.members))
         again = f" x{tries}" if tries > 1 else ""
         assert (
             missed == f"{_MISSED}1 of {edits}: 0 {kind}:{lost.count} {members}/{members} s{again}"

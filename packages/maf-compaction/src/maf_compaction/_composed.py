@@ -3377,11 +3377,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         earlier = self._walk_misses.get(position)
         # The walk built the set to get this far with members, so counting them reads nothing.
         available = self._available_record_members(base) if edit.members else set[str]()
+        # Two records that read the same keep one fingerprint between them.
+        members = set(edit.members)
         self._walk_misses[position] = WalkMiss(
             "reshape" if edit.text is None else "merge",
             edit.count,
-            len(available.intersection(edit.members)),
-            len(edit.members),
+            len(available & members),
+            len(members),
             edit.window is not None,
             staged,
             released,

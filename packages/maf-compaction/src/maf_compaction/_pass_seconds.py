@@ -113,7 +113,7 @@ class WalkMiss:
     #: Of the records' fingerprints the edit keeps, how many the list held, included or
     #: excluded by something a staged copy releases.
     present: int
-    #: The fingerprints the edit keeps. The rest of them were records a merge had replaced.
+    #: The distinct fingerprints the edit keeps. The rest of them were records a merge had replaced.
     members: int
     #: The edit holds a window key.
     keyed: bool
