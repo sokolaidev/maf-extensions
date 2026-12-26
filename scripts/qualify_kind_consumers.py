@@ -72,15 +72,24 @@ def checked_consumer(root: Path, checkout: Path, requested: str) -> str:
 def selection(root: Path, before: str, requested: str, source: str = "") -> list[dict[str, str]]:
     """Select affected declared consumers with completed images; dispatch can refresh all."""
     snapshot = History().head()
+    rehearsal = requested == "retry-rehearsal"
+    if rehearsal:
+        selected = {"antivirus", "shell"}
+    elif requested == "all":
+        selected = set(consumer.BACKENDS)
+    elif requested in consumer.BACKENDS:
+        selected = {requested}
+    else:
+        raise ValueError("Unknown requested profile")
     if snapshot is None:
+        if rehearsal:
+            raise ValueError("Retry rehearsal requires a published image catalogue")
         return []
     source = source or consumer.git(root, "rev-parse", "HEAD")
-    if requested != "all" and requested not in consumer.BACKENDS:
-        raise ValueError("Unknown requested profile")
     result = []
     for package, profiles in consumer.KIND_IMAGES.items():
         for profile in profiles:
-            if requested not in {"all", profile}:
+            if profile not in selected:
                 continue
             name = snapshot.catalogue["current"].get(profile)
             if name is None:
@@ -88,6 +97,8 @@ def selection(root: Path, before: str, requested: str, source: str = "") -> list
                 continue
             record = snapshot.catalogue["releases"][name]
             for backend in consumer.BACKENDS[profile]:
+                if rehearsal and backend != "docker":
+                    continue
                 expected = consumer.inputs(root, source, package, profile, backend, record)
                 if re.fullmatch(r"[0-9a-f]{40}", before) and before != "0" * 40:
                     try:
@@ -97,6 +108,8 @@ def selection(root: Path, before: str, requested: str, source: str = "") -> list
                     if previous == expected:
                         continue
                 result.append({"package": package, "profile": profile, "backend": backend})
+    if rehearsal and {row["profile"] for row in result} != selected:
+        raise ValueError("Retry rehearsal requires both antivirus and shell Docker consumers")
     return result
 
 
