@@ -43,7 +43,7 @@ from maf_compaction._pass_seconds import (
     walk_misses_summary,
     walk_summary,
 )
-from maf_compaction._record_replay import MessageKeyCache
+from maf_compaction._record_replay import MessageKeyCache, ReplayView
 
 pytestmark = pytest.mark.anyio
 
@@ -178,6 +178,28 @@ async def test_an_edit_tried_and_not_found_is_named_after_the_pass_line(
             missed == f"{_MISSED}1 of {edits}: 0 {kind}:{lost.count} {members}/{members} s{again}"
         )
     assert strategy._walk_misses == {}
+
+
+async def test_only_a_second_comparison_is_flagged_as_one() -> None:
+    """A copy made to put an edit's excluded records back is counted either way.
+
+    It is a second comparison only when one of them is the edit's own.
+    """
+    strategy, _, applied, _ = await _applied()
+    merge = next(edit for edit in strategy._record_order if edit.text is not None)
+    view = ReplayView(applied)
+    on_the_list = strategy._available_record_members(view)
+    replaced = strategy._possible_record_members(view) - on_the_list
+    flagged: list[bool] = []
+
+    for member in (min(on_the_list), min(replaced)):
+        lost = dataclasses.replace(merge, sources="v2:none:", window=None, members={member})
+        strategy._walk_counts.clear()
+        assert strategy._match_record_edit(ReplayView(applied), lost) is None
+        assert strategy._walk_counts[WalkCount.RECOVERED] == 1
+        flagged.append(strategy._compared_released)
+
+    assert flagged == [False, True]
 
 
 async def test_a_pass_whose_tried_edits_were_all_found_names_none(

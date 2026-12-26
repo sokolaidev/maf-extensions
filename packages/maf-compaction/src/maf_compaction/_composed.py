@@ -3196,6 +3196,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._walk_counts: Counter[WalkCount] = Counter()
         # The edits those walks tried and did not find, by journal position, for a line of its own.
         self._walk_misses: dict[int, WalkMiss] = {}
+        # Whether the last edit compared was compared again with its excluded records put back.
+        self._compared_released = False
         self._saved_view: dict[str, Any] | None = None
         self._saved_view_source = PASS_MODE_SAVED
         self._calls_resumed = 0
@@ -7587,7 +7589,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         restored_summaries.clear()
                         changed = True
             counts[WalkCount.TRIED] += 1
-            released = counts[WalkCount.RECOVERED]
             matched = self._match_record_edit(view, edit)
             if matched is None:
                 self._note_walk_miss(
@@ -7595,7 +7596,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     edit_index,
                     edit,
                     staged=view is not base,
-                    released=counts[WalkCount.RECOVERED] > released,
+                    released=self._compared_released,
                 )
                 continue
             counts[WalkCount.MATCHED] += 1
@@ -7832,6 +7833,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             reshapeable_record_groups if edit.text is None else consolidatable_record_groups
         )
         reshape = edit.text is None
+        self._compared_released = False
         groups = view.record_groups.get(reshape)
         if groups is None:
             groups = view.record_groups[reshape] = groups_for(view.messages, replay=True)
@@ -7873,6 +7875,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 candidate.message_keys.pop(index, None)
         if not released:
             return None
+        self._compared_released = True
         annotate_message_groups(candidate.messages)
         matched = match_edit(
             candidate.messages,

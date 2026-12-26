@@ -119,7 +119,8 @@ class WalkMiss:
     keyed: bool
     #: It was compared on a staged copy of the list, not the list itself.
     staged: bool
-    #: It was compared again with the records merges had replaced put back.
+    #: It was compared again with those of its records that merges had replaced put back. A
+    #: copy made to look for them that found none of its own is not a second comparison.
     released: bool
     #: Walks of the pass that tried it.
     tries: int = 1
