@@ -387,18 +387,24 @@ class PromptJudging:
         """
         return self.policy.mode == "observe"
 
-    def reused(
+    def binding(
         self, operation: PromptOperation, attempt: int, instructions: str, source: str
-    ) -> PromptObservation:
-        """Record a request answered from memory: no decision request and no generation."""
-        fingerprint = self.fingerprint
+    ) -> str:
+        """The binding :meth:`evaluate` gives this exact request; hashes, so safe off the loop."""
         request = PromptInput(operation, attempt, instructions, source, self.policy.rubric)
+        return json_digest([self.fingerprint, asdict(request)])
+
+    def reused(self, operation: PromptOperation, attempt: int, binding: str) -> PromptObservation:
+        """Record a request answered from memory: no decision request and no generation.
+
+        Publishes the row, so call it on the event loop like :meth:`evaluate`.
+        """
         row = PromptObservation(
             operation,
             attempt,
-            json_digest([fingerprint, asdict(request)]),
+            binding,
             configuration_id=self.identity.configuration_id,
-            policy_fingerprint=fingerprint,
+            policy_fingerprint=self.fingerprint,
             reason="reused",
             action="reuse",
             outcome="reused",

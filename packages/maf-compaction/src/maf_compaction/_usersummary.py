@@ -1188,6 +1188,8 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
         transcript, source_key = rendered
         remembered = self._recall(self.prompt, transcript, source_key=source_key)
         replayed = remembered is not None
+        if replayed:
+            await self._reused("summary", self.prompt, transcript)
         if remembered is None:
             units = (
                 [
@@ -2234,8 +2236,9 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
         transcript = await off_loop(
             _format_turns, [messages[span["start_index"]] for span in standing], text=_summary_body
         )
-        remembered = self._recall(self.fold_prompt, transcript, operation="fold")
+        remembered = self._recall(self.fold_prompt, transcript)
         if remembered is not None:
+            await self._reused("fold", self.fold_prompt, transcript)
             # Identical text can describe new sources; a summary cannot supersede itself.
             if any(message.message_id == remembered.summary_id for message in messages):
                 remembered = remembered._replace(
@@ -2319,14 +2322,14 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
         )
         return True
 
-    def _recall(
-        self,
-        prompt: str,
-        transcript: str,
-        *,
-        source_key: str = "",
-        operation: PromptOperation = "summary",
-    ) -> _Remembered | None:
+    async def _reused(self, operation: PromptOperation, prompt: str, transcript: str) -> None:
+        """Record an answer taken from memory when an observing policy is attached."""
+        judging = self.prompt_judging
+        if judging is not None:
+            binding = await off_loop(judging.binding, operation, 0, prompt, transcript)
+            judging.reused(operation, 0, binding)
+
+    def _recall(self, prompt: str, transcript: str, *, source_key: str = "") -> _Remembered | None:
         """Return the remembered answer to exactly this request, or None if it was never asked.
 
         Byte-identical is the test, on the prompt and the transcript both: a fold's request
@@ -2349,8 +2352,6 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
                 and remembered.transcript == transcript
                 and remembered.source_key == source_key
             ):
-                if judging is not None:
-                    judging.reused(operation, 0, prompt, transcript)
                 return remembered
         return None
 
@@ -2525,8 +2526,7 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
         judging = self.prompt_judging
         if (judging is None or judging.reuses_answers) and key in self._chunk_answers:
             self._chunk_answers.move_to_end(key)
-            if judging is not None:
-                await off_loop(judging.reused, operation, 0, prompt, transcript)
+            await self._reused(operation, prompt, transcript)
             return self._chunk_answers[key]
         answer = await self._generate(
             transcript, prompt=prompt, progress=progress, prompt_operation=operation

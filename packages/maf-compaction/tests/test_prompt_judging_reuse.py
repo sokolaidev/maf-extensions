@@ -1,6 +1,7 @@
 """An observing prompt policy reuses answered summarizer requests; an enforcing one asks again."""
 
 import json
+import threading
 from copy import deepcopy
 
 import pytest
@@ -28,7 +29,16 @@ def judging(judge, mode, **bounds):
             **bounds,
         )
     )
-    return PromptJudging(judge, identity=IDENTITY, policy=policy)
+    controller = PromptJudging(judge, identity=IDENTITY, policy=policy)
+    publish, loop = controller.reused, threading.get_ident()
+
+    def on_the_loop(*args):
+        # A host may read ``observations`` on the loop while a row is published.
+        assert threading.get_ident() == loop
+        return publish(*args)
+
+    controller.reused = on_the_loop
+    return controller
 
 
 def reused(controller, operation):
@@ -165,6 +175,8 @@ async def test_an_interrupted_request_keeps_its_answered_parts_under_observation
     if mode == "observe":
         assert bodies.count(bodies[0]) == 1
         assert len(rows) == 1 and rows[0].outcome == "accepted"
+        # The fixture's requests carry the output cap sentence; the reuse names the same request.
+        assert rows[0].binding == strategy.user_turns.prompt_judging.observations[0].binding
     else:
         assert bodies.count(bodies[0]) == 2
         assert not rows

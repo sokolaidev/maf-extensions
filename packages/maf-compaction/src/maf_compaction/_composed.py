@@ -10187,10 +10187,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             attempt = current_prompt_attempt()
             answered = transcripts[: len(parts)]
 
-            def reused() -> list[PromptObservation]:
-                return [judging.reused(operation, attempt, prompt, part) for part in answered]
+            def bindings() -> list[str]:
+                # A part was judged under the instructions it was sent with, cap sentence included.
+                found: list[str] = []
+                for part in answered:
+                    tokens = summary_input_tokens(prompt, part, tokenizer=self.tokenizer)
+                    sent = self._budgeted_prompt(prompt, tokens) or prompt
+                    found.append(judging.binding(operation, attempt, sent, part))
+                return found
 
-            rows.extend(await off_loop(reused))
+            for binding in await off_loop(bindings):
+                rows.append(judging.reused(operation, attempt, binding))
 
         def discard() -> None:
             for row in rows:
