@@ -147,6 +147,7 @@ from ._record_diagnostics import (
 )
 from ._record_parts import PartitionPaused, PartitionSearch, numbered_records, record_parts
 from ._record_replay import (
+    JOURNAL_WINDOWS,
     LINEAGE_KEY,
     RECORD_EDITS,
     RECORD_JOURNAL,
@@ -164,13 +165,15 @@ from ._record_replay import (
     journal_text,
     journal_text_positions,
     journal_texts,
+    journal_windows,
     keeps_state_in_dict,
+    match_edit,
     replacement_identity,
-    replay_match,
     source_key,
     source_key_lineage,
     source_lineage,
     source_members,
+    window_key,
     with_whole_edits,
 )
 from ._record_role_cache import RecordRoleCache
@@ -3966,7 +3969,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         for index in range(kept, len(edits)):
             previous = edits[index - 1] if index else None
             states.append((edits[index], edit_state(edits[index], previous)))
-        return journal_state(state for _, state in states)
+        journal = journal_state(state for _, state in states)
+        # Written only once an edit holds one, so a journal without any keeps its earlier shape.
+        if any(edit.window for edit in edits):
+            journal[JOURNAL_WINDOWS] = [edit.window for edit in edits]
+        return journal
 
     def _merge_outcome_state(self) -> dict[str, Any]:
         """Search decisions that can arrive after the last phase saved the session."""
@@ -4143,6 +4150,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._kept_records = kept
         self._reshaped = set(data.get("reshaped_records", []))
         if journal is not None:
+            windows = journal_windows(data[RECORD_JOURNAL], len(journal))
+            for edit, window in zip(journal, windows, strict=True):
+                edit.window = window
             self._record_order = journal
         elif RECORD_EDITS in data:
             # Written before each text and member list was kept once.
@@ -7291,6 +7301,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             sorted(self._shed_ids & excluded),
             shed_groups,
             source_members(messages, groups, keys=keys),
+            window_key(messages, groups, keys=keys, sources=sources),
         )
 
     def _replay_record_edits(self, messages: list[Message], *, reshape_only: bool = False) -> bool:
@@ -7705,6 +7716,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         ):
             return 0
         merges: list[tuple[list[dict[str, Any]], list[Message]]] = []
+        found: list[tuple[RecordEdit, list[dict[str, Any]]]] = []
         end = -1
         for index in range(start, len(self._record_order)):
             edit = self._record_order[index]
@@ -7720,10 +7732,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if index != start:
                 # The first was compared and counted by the walk that found its window.
                 self._walk_counts[WalkCount.TRIED] += 1
-                match = replay_match(
+                match = match_edit(
                     view.messages,
                     eligible,
-                    {(edit.sources, edit.count)},
+                    edit,
                     message_keys=view.message_keys,
                     key_cache=view.key_cache,
                     windows=view.windows,
@@ -7731,7 +7743,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 )
                 if match is None:
                     break
-                groups = match[0]
+                groups = match
             if groups[0]["start_index"] <= end or not all(
                 group["start_index"] == group["end_index"]
                 and _preserved_reshape(view.messages[int(group["start_index"])])
@@ -7740,8 +7752,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 break
             end = groups[-1]["end_index"]
             merges.append((groups, merged_record_messages(edit.text, lineage)))
+            found.append((edit, groups))
         if len(merges) < 2 or (require_all and start + len(merges) != len(self._record_order)):
             return 0
+        for edit, groups in found:
+            self._keep_window(view, edit, groups)
         self.tool_results._apply_merges(  # pyright: ignore[reportPrivateUsage]
             view.messages, merges, active_record_groups(view.messages), {}, view.key_cache
         )
@@ -7769,17 +7784,18 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         groups = view.record_groups.get(reshape)
         if groups is None:
             groups = view.record_groups[reshape] = groups_for(view.messages, replay=True)
-        matched = replay_match(
+        matched = match_edit(
             view.messages,
             groups,
-            {(edit.sources, edit.count)},
+            edit,
             message_keys=view.message_keys,
             key_cache=view.key_cache,
             windows=view.windows,
             kind=reshape,
         )
         if matched is not None:
-            return view, matched[0]
+            self._keep_window(view, edit, matched)
+            return view, matched
         if view.owned_exclusions is None:
             view.owned_exclusions = self._owned_record_exclusions(view.messages)
         owned = view.owned_exclusions
@@ -7807,14 +7823,30 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if not released:
             return None
         annotate_message_groups(candidate.messages)
-        matched = replay_match(
+        matched = match_edit(
             candidate.messages,
             groups_for(candidate.messages, replay=True),
-            {(edit.sources, edit.count)},
+            edit,
             message_keys=candidate.message_keys,
             key_cache=candidate.key_cache,
         )
-        return None if matched is None else (candidate, matched[0])
+        if matched is None:
+            return None
+        self._keep_window(candidate, edit, matched)
+        return candidate, matched
+
+    @staticmethod
+    def _keep_window(view: ReplayView, edit: RecordEdit, groups: list[dict[str, Any]]) -> None:
+        """Give an edit matched by its source key the window key later replays find it by.
+
+        An edit accepted before windows were kept has none. The list it has just been found
+        on holds its window as it was accepted, so the key read here is the one it would
+        have been given then, and a result edited between its records later no longer loses it.
+        """
+        if edit.window is None:
+            edit.window = window_key(
+                view.messages, groups, keys=view.key_cache, sources=edit.sources
+            )
 
     @staticmethod
     def _available_record_members(base: ReplayView) -> set[str]:

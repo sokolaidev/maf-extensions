@@ -209,6 +209,7 @@ async def test_an_edit_with_a_member_gone_builds_no_candidate(
             sources=f"v2:{hashlib.sha256(str(index).encode()).hexdigest()}:",
             members=[*merged.members, GONE_MEMBER],
             shed_ids=[],
+            window=None,
         )
         for index in range(FEW)
     )

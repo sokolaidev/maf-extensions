@@ -82,6 +82,7 @@ from maf_compaction._preserve import (
     PRESERVE_REASON_KEY,
     set_preserved,
 )
+from maf_compaction._record_replay import JOURNAL_WINDOWS, RECORD_JOURNAL
 from maf_compaction._refetchable import notice_plan, notice_settings
 from maf_compaction._request import RECALL_PROMPT_KEY
 from maf_compaction._shed import positional_shed_sources
@@ -1254,6 +1255,32 @@ async def test_stored_merges_share_a_view_only_for_matching_windows(
         # A merge put back as one of a batch is counted as one matched alone is.
         matched = strategy._walk_counts[WalkCount.MATCHED]
         assert matched == full._walk_counts[WalkCount.MATCHED] > 1
+
+
+async def test_stored_merges_put_back_as_a_batch_are_each_given_a_window_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An edit kept before window keys existed gets one whichever way a replay finds it."""
+    transcript = _transcript(40, 90, 120)
+    budget = _budget(transcript, 0.6)
+    strategy = _strategy(_Summarizer(), budget=budget, policy="shed")
+    host = _Rebuilding(transcript)
+    await _run(host, strategy, calls=4)
+    actual = host.hand()
+    expected = copy.deepcopy(actual)
+    state = copy.deepcopy(strategy.session_state())
+    kept = state[RECORD_JOURNAL].pop(JOURNAL_WINDOWS)
+    assert None not in kept
+    batched = _strategy(_Summarizer(), budget=budget, policy="shed")
+    batched.restore_session_state(copy.deepcopy(state))
+    single = _strategy(_Summarizer(), budget=budget, policy="shed")
+    single.restore_session_state(state)
+    monkeypatch.setattr(single, "_replay_independent_merges", lambda *_: 0)
+    assert await batched.compact_stored(actual) == await single.compact_stored(expected)
+    assert batched._walk_counts[WalkCount.MATCHED] > 1
+    windows = batched.session_state()[RECORD_JOURNAL][JOURNAL_WINDOWS]
+    assert windows == single.session_state()[RECORD_JOURNAL][JOURNAL_WINDOWS]
+    assert sum(window is not None for window in windows) > 2
 
 
 @pytest.mark.parametrize(
