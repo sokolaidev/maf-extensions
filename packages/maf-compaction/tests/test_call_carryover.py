@@ -1269,7 +1269,8 @@ async def test_stored_merges_put_back_as_a_batch_are_each_given_a_window_key(
     actual = host.hand()
     expected = copy.deepcopy(actual)
     state = copy.deepcopy(strategy.session_state())
-    assert None not in state[RECORD_JOURNAL].pop(JOURNAL_WINDOWS)
+    kept = state[RECORD_JOURNAL].pop(JOURNAL_WINDOWS)
+    assert None not in kept
     batched = _strategy(_Summarizer(), budget=budget, policy="shed")
     batched.restore_session_state(copy.deepcopy(state))
     single = _strategy(_Summarizer(), budget=budget, policy="shed")
