@@ -146,6 +146,8 @@ async def test_do_not_disclose_out_of_scope_results(kind):
     )
     assert not report.observations
     assert report.oversize == int(kind == "oversize")
+    assert len(report.oversize_bytes) == report.oversize
+    assert all(size > 64 for size in report.oversize_bytes)
     assert report.budget_skips == int(kind == "budget")
 
 

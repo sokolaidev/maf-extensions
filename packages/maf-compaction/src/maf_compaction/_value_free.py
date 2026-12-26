@@ -68,13 +68,17 @@ class ValueFreeObservation:
 
 @dataclass(frozen=True)
 class ValueFreeReport:
-    """Measurements for one pass. Skips do not count as agreement or disagreement."""
+    """Measurements for one pass. Skips do not count as agreement or disagreement.
+
+    ``oversize_bytes`` holds the measured size of each group counted in ``oversize``.
+    """
 
     changed: bool
     identity: RecordRoleIdentity | None
     observations: tuple[ValueFreeObservation, ...]
     oversize: int
     budget_skips: int
+    oversize_bytes: tuple[int, ...] = ()
 
     @property
     def agreements(self) -> int:
@@ -140,6 +144,7 @@ class ValueFreePass:
         self.timeout_seconds = timeout_seconds
         self.pending: list[tuple[_Rule, ValueFreeInput]] = []
         self.oversize = self.budget_skips = 0
+        self.oversize_bytes: list[int] = []
 
     @contextmanager
     def capture(self) -> Generator[None]:
@@ -160,6 +165,7 @@ class ValueFreePass:
         )
         if size > self.max_text_bytes:
             self.oversize += 1
+            self.oversize_bytes.append(size)
             return
         self.pending.append(("mark" if marked else "account", ValueFreeInput(results, record)))
 
@@ -201,7 +207,14 @@ class ValueFreePass:
                 reason,
                 row.agrees,
             )
-        return ValueFreeReport(changed, identity, tuple(rows), self.oversize, self.budget_skips)
+        return ValueFreeReport(
+            changed,
+            identity,
+            tuple(rows),
+            self.oversize,
+            self.budget_skips,
+            tuple(self.oversize_bytes),
+        )
 
 
 def make_systemone_value_free_judge(
