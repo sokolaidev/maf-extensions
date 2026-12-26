@@ -325,41 +325,45 @@ def test_mutation_evidence_has_no_serialized_fields_even_on_rpc_failure(probe, f
     assert secret.encode().hex() not in json.dumps(records)
 
 
-@pytest.mark.parametrize(
-    "fault",
-    [
-        None,
-        "saved_retired",
-        "no_readiness",
-        "target_changed",
-        "no_launch_reference",
-        "launch_refused",
-        "saved_stale_bearer",
-        "retired_delivered",
-        "outside_delivered",
-        "outside_unavailable",
-        "implicit_credential",
-        "issuer_changed",
-        "interruption",
-        "reference_changed",
-        "expired",
-        "origin",
-        "replacement",
-        "attestation",
-        "detach",
-        "cleanup",
-    ],
-)
-def test_complete_matrix_preserves_reference_binding_and_cleanup(
-    probe, monkeypatch, tmp_path, fault
-):
+def test_recovery_profiles_share_one_origin_journal(probe, monkeypatch):
+    trials = []
+
+    async def trial(*args, origin, worker_refresh):
+        trials.append((origin, worker_refresh))
+
+    monkeypatch.setattr(probe, "measure_recovery_trial", trial)
+    asyncio.run(probe.measure_credential_recovery(object(), "192.0.2.1", "ca.pem", object()))
+    assert [worker for _, worker in trials] == [False, True]
+    assert trials[0][0] is trials[1][0]
+
+
+INTERRUPTED_CASES = {"saved_reference_before_restart", "replacement_reference_reaches_origin"}
+
+
+def run_trial(probe, monkeypatch, tmp_path, fault, *, worker_refresh, expected_error):
+    section = "restart_worker_refresh" if worker_refresh else "credential_recovery"
     state = {"epoch": 0, "attached": True, "replaced": False, "restored": False, "sequence": 0}
     events, hits, mints, snapshots = [], [], [], []
     owner = {"name": "owned", "sandbox_id": "identity", "containers": ["launch-supervisor"]}
     fixture = NS(client=NS(image="image"), owners=[owner], report={})
     detach_receipt = NS(receipt_id="detached")
-    interrupted_cases = {"saved_reference_before_restart", "replacement_reference_reaches_origin"}
     fixture.save = lambda: snapshots.append(copy.deepcopy(fixture.report))
+
+    def issue_token():
+        generation = len(mints) + 1
+        mints.append(
+            {
+                "mode": "ok",
+                "at": time.time(),
+                "grant_number": 1,
+                "generation": generation,
+                "authorization_sha256": f"token-{generation}",
+                "expires_at": time.time() + 300,
+            }
+        )
+
+    clock = NS(time=time.time, time_ns=time.time_ns, monotonic=time.monotonic)
+    monkeypatch.setattr(probe, "time", clock)
 
     class Issuer:
         def __enter__(self):
@@ -369,6 +373,16 @@ def test_complete_matrix_preserves_reference_binding_and_cleanup(
             events.append("issuer-closed")
 
         def snapshot(self):
+            if worker_refresh and state["replaced"] and len(mints) == 2:
+                if fault == "no_refresh":
+                    clock.monotonic = lambda: time.monotonic() + 181
+                else:
+                    events.append("worker-mint")
+                    issue_token()
+                    if fault == "reused_bearer":
+                        mints[-1]["authorization_sha256"] = "token-2"
+                    if fault == "wrong_grant":
+                        mints[-1]["grant_number"] = 2
             return dict(mints[-1])
 
         def journal(self):
@@ -385,21 +399,19 @@ def test_complete_matrix_preserves_reference_binding_and_cleanup(
             self.rotate(client)
 
         def configure_refresh(self, client):
+            assert not (worker_refresh and state["replaced"])
             state["epoch"] += 1
             monkeypatch.setenv(self.env_key, "openshell:resolve:epoch-" + str(state["epoch"]))
 
         def rotate(self, client):
-            mints.append(
-                {
-                    "mode": "ok",
-                    "generation": len(mints) + 1,
-                    "authorization_sha256": "token-" + str(len(mints) + 1),
-                    "expires_at": time.time() + 300,
-                }
-            )
+            assert not (worker_refresh and state["replaced"])
+            issue_token()
 
         def refresh_status(self, client):
             expires = mints[-1]["expires_at"]
+            if fault == "stale_status" and len(mints) == 3:
+                expires -= 60
+                clock.monotonic = lambda: time.monotonic() + 181
             return Message(status="refreshed", expiration_time=NS(seconds=int(expires), nanos=0))
 
         def endpoint(self, *args):
@@ -426,8 +438,8 @@ def test_complete_matrix_preserves_reference_binding_and_cleanup(
             return json.dumps(self.hit).encode()
 
     def urlopen(request, **kwargs):
-        case = fixture.report["credential_recovery"]["cases"][-1]
-        if fault == "interruption" and case["case"] in interrupted_cases and not case["attempts"]:
+        case = fixture.report[section]["cases"][-1]
+        if fault == "interruption" and case["case"] in INTERRUPTED_CASES and not case["attempts"]:
             raise http.client.RemoteDisconnected("supervisor disconnected")
         url = urlsplit(request.full_url)
         reference = request.get_header("Authorization", "").removeprefix("Bearer ")
@@ -455,6 +467,15 @@ def test_complete_matrix_preserves_reference_binding_and_cleanup(
                 refusal = "credential_unavailable"
             elif url.path == "/outside":
                 refusal = "credential_endpoint_mismatch"
+        if case["case"].endswith("_worker_refresh"):
+            assert state["replaced"] and not state["restored"]
+            events.append(case["case"])
+            if fault == "early_mint" and case["case"] == "retired_before_worker_refresh":
+                issue_token()
+            if fault == "worker_revived" and case["case"] == "retired_after_worker_refresh":
+                refusal = None
+            if fault == "extra_mint" and case["case"] == "retired_after_worker_refresh":
+                issue_token()
         if fault == "retired_delivered" and case["case"] == "retired_reference_before_restoration":
             refusal = None
         if case["case"] == "saved_reference_outside_before_restoration":
@@ -477,6 +498,8 @@ def test_complete_matrix_preserves_reference_binding_and_cleanup(
             "path": url.path + "?" + url.query,
             "authorization_sha256": mints[-1]["authorization_sha256"] if reference else None,
         }
+        if fault == "worker_stale" and case["case"] == "saved_after_worker_refresh":
+            hit["authorization_sha256"] = "token-2"
         if fault == "saved_stale_bearer" and case["case"] == "saved_reference_before_restoration":
             hit["authorization_sha256"] = mints[0]["authorization_sha256"]
         if (
@@ -522,6 +545,7 @@ def test_complete_matrix_preserves_reference_binding_and_cleanup(
             return NS(spec=Message(policy="owned"))
 
         def provider(self, attached):
+            assert not (worker_refresh and attached and state["replaced"])
             state["attached"] = attached
             events.append("attach" if attached else "detach")
             if not attached and fault == "detach":
@@ -564,6 +588,7 @@ def test_complete_matrix_preserves_reference_binding_and_cleanup(
             )
 
         def restore(self, *args):
+            assert not worker_refresh
             events.append("restore")
             state["restored"] = True
             if fault == "no_launch_reference":
@@ -583,11 +608,13 @@ def test_complete_matrix_preserves_reference_binding_and_cleanup(
             return state["sequence"]
 
         def rotation_target(self, receipt):
+            if worker_refresh:
+                assert receipt.desired == "original-target"
             events.append("rotation-target")
             return "pinned-target"
 
         def attest_current(self, target, before, runtime, spec, accepted, **kwargs):
-            if state["restored"]:
+            if state["restored"] or "rotation-target" in events:
                 assert target == "pinned-target"
             else:
                 assert target == before.receipt.desired
@@ -640,6 +667,7 @@ def test_complete_matrix_preserves_reference_binding_and_cleanup(
     monkeypatch.setattr(probe, "generation_interruption", interruption)
     monkeypatch.setattr(probe, "TokenIssuer", Issuer)
     monkeypatch.setattr(probe, "HTTPSRefreshProfile", Profile)
+    monkeypatch.setattr(probe, "RestartWorkerProfile", Profile)
     monkeypatch.setattr(probe, "CredentialRecovery", Authority)
     monkeypatch.setattr(
         probe.socket, "getaddrinfo", lambda *args: [(None, None, None, None, ("192.0.2.1", 8443))]
@@ -654,21 +682,19 @@ def test_complete_matrix_preserves_reference_binding_and_cleanup(
     monkeypatch.setattr(
         probe, "fixture_spec", lambda image: NS(policy=NS(network_policies=defaultdict(rule)))
     )
-    expected_failure = fault not in (
-        None,
-        "saved_retired",
-        "interruption",
-        "no_readiness",
-        "target_changed",
-        "no_launch_reference",
-        "launch_refused",
+    origin = probe.OriginJournal()
+    if worker_refresh:
+        hits.append({"path": "/previous-trial"})
+        origin.advance(list(hits))
+    trial = probe.measure_recovery_trial(
+        fixture, "192.0.2.1", "ca.pem", object(), origin=origin, worker_refresh=worker_refresh
     )
-    if expected_failure:
-        with pytest.raises(RuntimeError):
-            asyncio.run(probe.measure_credential_recovery(fixture, "192.0.2.1", "ca.pem", object()))
+    if expected_error is not None:
+        with pytest.raises(RuntimeError, match=expected_error):
+            asyncio.run(trial)
     else:
-        asyncio.run(probe.measure_credential_recovery(fixture, "192.0.2.1", "ca.pem", object()))
-    report = fixture.report["credential_recovery"]
+        asyncio.run(trial)
+    report = fixture.report[section]
     assert report["qualification_passed"] is False
     assert (
         "physical-cleanup" in events
@@ -679,7 +705,56 @@ def test_complete_matrix_preserves_reference_binding_and_cleanup(
     assert events.index("physical-cleanup") > events.index("detach")
     assert report["provider_and_profile_cleanup_verified"] is (fault != "cleanup")
     if fault not in ("cleanup",):
-        assert report["characterization_completed"] is (not expected_failure)
+        assert report["characterization_completed"] is (expected_error is None)
+    assert "openshell:resolve:" not in json.dumps(snapshots)
+    return report, events
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "saved_retired",
+        "no_readiness",
+        "target_changed",
+        "no_launch_reference",
+        "launch_refused",
+        "saved_stale_bearer",
+        "retired_delivered",
+        "outside_delivered",
+        "outside_unavailable",
+        "implicit_credential",
+        "issuer_changed",
+        "interruption",
+        "reference_changed",
+        "expired",
+        "origin",
+        "replacement",
+        "attestation",
+        "detach",
+        "cleanup",
+    ],
+)
+def test_complete_matrix_preserves_reference_binding_and_cleanup(
+    probe, monkeypatch, tmp_path, fault
+):
+    expected_failure = fault not in (
+        None,
+        "saved_retired",
+        "interruption",
+        "no_readiness",
+        "target_changed",
+        "no_launch_reference",
+        "launch_refused",
+    )
+    report, events = run_trial(
+        probe,
+        monkeypatch,
+        tmp_path,
+        fault,
+        worker_refresh=False,
+        expected_error="." if expected_failure else None,
+    )
     failed_case = {
         "saved_stale_bearer": "saved_reference_before_restoration",
         "retired_delivered": "retired_reference_before_restoration",
@@ -735,11 +810,55 @@ def test_complete_matrix_preserves_reference_binding_and_cleanup(
         assert saved["attempts"][0]["result"] == expected_saved
         if fault == "interruption":
             for row in report["cases"]:
-                if row["case"] in interrupted_cases:
+                if row["case"] in INTERRUPTED_CASES:
                     results = [attempt["result"] for attempt in row["attempts"]]
                     assert results == ["generation_interruption", "token-2"]
         assert len(report["references"]) == 3 + int(sent)
-    assert "openshell:resolve:" not in json.dumps(snapshots)
+
+
+@pytest.mark.parametrize(
+    ("fault", "error"),
+    [
+        (None, None),
+        ("no_readiness", "original provider target unconfirmed"),
+        ("target_changed", "original provider target unconfirmed"),
+        ("early_mint", "issuer changed before"),
+        ("no_refresh", "issuer and refresh status did not converge"),
+        ("stale_status", "issuer and refresh status did not converge"),
+        ("reused_bearer", "unexpected issuer history"),
+        ("wrong_grant", "unexpected issuer history"),
+        ("worker_stale", "saved_after_worker_refresh"),
+        ("worker_revived", "retired_after_worker_refresh"),
+        ("extra_mint", "issuer changed during worker delivery"),
+    ],
+)
+def test_restart_worker_requires_independent_mint_and_both_saved_files(
+    probe, monkeypatch, tmp_path, fault, error
+):
+    report, events = run_trial(
+        probe, monkeypatch, tmp_path, fault, worker_refresh=True, expected_error=error
+    )
+    assert "restore" not in events
+    assert {"path": "/previous-trial"} not in report["origin_journal"]
+    if error is None:
+        window = events[events.index("replace") + 1 : events.index("detach")]
+        assert [event for event in window if event != "attest"] == [
+            "saved_before_worker_refresh",
+            "retired_before_worker_refresh",
+            "worker-mint",
+            "rotation-target",
+            "saved_after_worker_refresh",
+            "retired_after_worker_refresh",
+        ]
+        assert report["restarts"][-1]["completed"]
+        assert report["worker_refresh"]["generation"] == 3
+        assert set(report["references"]) == {"saved", "retired"}
+        assert [case["attempts"][0]["result"] for case in report["cases"][-4:]] == [
+            "token-2",
+            "credential_unavailable",
+            "token-3",
+            "credential_unavailable",
+        ]
 
 
 def desired(revision=2):

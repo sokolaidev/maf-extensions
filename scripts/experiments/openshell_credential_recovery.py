@@ -361,23 +361,34 @@ class CredentialRecovery(RestartAuthority):
         return restored, restored_spec, accepted
 
 
+class RestartWorkerProfile(HTTPSRefreshProfile):
+    """Leave both pre-restart bearers unexpired through the worker sweep and guest checks."""
+
+    def build_profile(self, client):
+        profile = super().build_profile(client)
+        profile.credentials[0].refresh.refresh_before.seconds = 180
+        return profile
+
+
 async def measure_credential_recovery(fixture, ip, ca_file, gateway):
-    """Use fresh request processes and guest-saved references across one verified replacement."""
-    evidence = fixture.report["credential_recovery"] = {
-        "scope": "synthetic OAuth; saved guest references; explicit restoration after orderly gateway restart",
+    """Use separate providers and sandboxes for explicit restoration and automatic refresh."""
+    origin = OriginJournal()
+    for worker_refresh in (False, True):
+        await measure_recovery_trial(
+            fixture, ip, ca_file, gateway, origin=origin, worker_refresh=worker_refresh
+        )
+
+
+async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, worker_refresh):
+    """Bind guest-saved references to one verified runtime replacement."""
+    section = "restart_worker_refresh" if worker_refresh else "credential_recovery"
+    evidence = fixture.report[section] = {
         "cases": [],
         "controls": [],
         "mutations": [],
         "barriers": [],
         "restarts": [],
         "pre_restoration_status": [],
-        "pre_restoration_guest": {
-            "outcome": "not_started",
-            "saved": "not_tested",
-            "retired": "not_tested",
-            "outside": "not_tested",
-            "without_reference": "not_tested",
-        },
         "attestations": [],
         "references": {},
         "characterization_completed": False,
@@ -392,6 +403,22 @@ async def measure_credential_recovery(fixture, ip, ca_file, gateway):
         ],
     }
 
+    if worker_refresh:
+        evidence["scope"] = (
+            "synthetic OAuth worker refresh after restart without intent resubmission"
+        )
+    else:
+        evidence["scope"] = (
+            "synthetic OAuth; saved guest references; explicit restoration after orderly gateway restart"
+        )
+        evidence["pre_restoration_guest"] = {
+            "outcome": "not_started",
+            "saved": "not_tested",
+            "retired": "not_tested",
+            "outside": "not_tested",
+            "without_reference": "not_tested",
+        }
+
     def record(kind, row):
         evidence[kind].append(fingerprint_rows(row))
         fixture.save()
@@ -401,11 +428,11 @@ async def measure_credential_recovery(fixture, ip, ca_file, gateway):
     if {address[4][0] for address in addresses} != {ip}:
         raise RuntimeError("credential origin DNS did not resolve to the owned origin")
     context = ssl.create_default_context(cafile=str(ca_file))
-    origin = OriginJournal()
+    offset = len(origin.events)
 
     async def reconcile(*, expected=None):
         events = await asyncio.to_thread(origin_get, ip, "/__tls_events")
-        evidence["origin_journal"] = events
+        evidence["origin_journal"] = events[offset:]
         fixture.save()
         return origin.advance(events, expected=expected)
 
@@ -425,7 +452,7 @@ async def measure_credential_recovery(fixture, ip, ca_file, gateway):
         await reconcile(expected=[control])
 
     with TokenIssuer() as issuer:
-        profile = HTTPSRefreshProfile(issuer)
+        profile = RestartWorkerProfile(issuer) if worker_refresh else HTTPSRefreshProfile(issuer)
         profile.ip, profile.provider_host = ip, host
         cleanup = None
         try:
@@ -472,16 +499,19 @@ async def measure_credential_recovery(fixture, ip, ca_file, gateway):
                 fixture.save()
                 return digest
 
-            async def mint(after=0):
-                deadline = time.monotonic() + 30
+            async def mint(after=0, *, budget=30):
+                deadline = time.monotonic() + budget
                 while time.monotonic() < deadline:
                     value = issuer.snapshot()
+                    if value.get("generation", 0) <= after:
+                        await asyncio.sleep(0.2)
+                        continue
                     status = await asyncio.to_thread(profile.refresh_status, fixture.client)
                     expires = status.expiration_time.seconds + status.expiration_time.nanos / 1e9
                     if (
-                        value.get("generation", 0) > after
-                        and status.status == "refreshed"
+                        status.status == "refreshed"
                         and abs(expires - value["expires_at"]) < 2
+                        and time.monotonic() <= deadline
                     ):
                         unexpired(value)
                         guarded_mints.append(value)
@@ -623,6 +653,47 @@ async def measure_credential_recovery(fixture, ip, ca_file, gateway):
                     if container["Labels"].get("openshell.ai/isolation-role") == "supervisor"
                 ],
             }
+            if worker_refresh:
+                if accepted is None or accepted.receipt.desired != before.receipt.desired:
+                    raise RuntimeError("original provider target unconfirmed before worker refresh")
+                replacement = [before, runtime, spec, boundary, accepted]
+                current_target = accepted.receipt.desired
+                await check(
+                    "saved_before_worker_refresh", "saved", [current["authorization_sha256"]]
+                )
+                await check("retired_before_worker_refresh", "retired", ["credential_unavailable"])
+                started = time.time()
+                if issuer.journal() != [initial, current]:
+                    raise RuntimeError("issuer changed before the replacement baseline")
+                window = evidence["worker_refresh"] = {
+                    "started_at": started,
+                    "wait_budget_seconds": 180,
+                    "previous_generation": current["generation"],
+                }
+                fixture.save()
+                worker = await mint(current["generation"], budget=window["wait_budget_seconds"])
+                expected_mints = [initial, current, worker]
+                if (
+                    worker["at"] < started
+                    or issuer.journal() != expected_mints
+                    or len({event["authorization_sha256"] for event in expected_mints}) != 3
+                    or any(event["grant_number"] != 1 for event in expected_mints)
+                ):
+                    raise RuntimeError("unexpected issuer history during restart worker refresh")
+                window.update(generation=worker["generation"], minted_at=worker["at"])
+                current_target = await asyncio.to_thread(
+                    authority.rotation_target, accepted.receipt
+                )
+                await check("saved_after_worker_refresh", "saved", [worker["authorization_sha256"]])
+                await check("retired_after_worker_refresh", "retired", ["credential_unavailable"])
+                await reconcile(expected=[])
+                if issuer.journal() != expected_mints:
+                    raise RuntimeError("issuer changed during worker delivery checks")
+                restart["completed"] = True
+                evidence["characterization_completed"] = True
+                record("restarts", dict(restart))
+                return
+
             guest = evidence["pre_restoration_guest"]
             if accepted is None:
                 guest["outcome"] = "readiness_unconfirmed"
