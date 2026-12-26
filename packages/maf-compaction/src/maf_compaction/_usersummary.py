@@ -2234,7 +2234,7 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
         transcript = await off_loop(
             _format_turns, [messages[span["start_index"]] for span in standing], text=_summary_body
         )
-        remembered = self._recall(self.fold_prompt, transcript)
+        remembered = self._recall(self.fold_prompt, transcript, operation="fold")
         if remembered is not None:
             # Identical text can describe new sources; a summary cannot supersede itself.
             if any(message.message_id == remembered.summary_id for message in messages):
@@ -2319,7 +2319,14 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
         )
         return True
 
-    def _recall(self, prompt: str, transcript: str, *, source_key: str = "") -> _Remembered | None:
+    def _recall(
+        self,
+        prompt: str,
+        transcript: str,
+        *,
+        source_key: str = "",
+        operation: PromptOperation = "summary",
+    ) -> _Remembered | None:
         """Return the remembered answer to exactly this request, or None if it was never asked.
 
         Byte-identical is the test, on the prompt and the transcript both: a fold's request
@@ -2333,7 +2340,8 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
         Returns:
             The remembered request when it matches, else None.
         """
-        if self.prompt_judging is not None:
+        judging = self.prompt_judging
+        if judging is not None and not judging.reuses_answers:
             return None
         for remembered in reversed(self._remembered):
             if (
@@ -2341,6 +2349,8 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
                 and remembered.transcript == transcript
                 and remembered.source_key == source_key
             ):
+                if judging is not None:
+                    judging.reused(operation, 0, prompt, transcript)
                 return remembered
         return None
 
@@ -2512,8 +2522,11 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
         operation: PromptOperation = "summary",
     ) -> str:
         key = (prompt, transcript)
-        if self.prompt_judging is None and key in self._chunk_answers:
+        judging = self.prompt_judging
+        if (judging is None or judging.reuses_answers) and key in self._chunk_answers:
             self._chunk_answers.move_to_end(key)
+            if judging is not None:
+                await off_loop(judging.reused, operation, 0, prompt, transcript)
             return self._chunk_answers[key]
         answer = await self._generate(
             transcript, prompt=prompt, progress=progress, prompt_operation=operation

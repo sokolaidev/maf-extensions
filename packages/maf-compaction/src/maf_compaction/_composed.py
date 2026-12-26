@@ -10176,12 +10176,21 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 operation=operation,
                 input_limit=input_limit,
             )
-        if configured(self) is not None:
+        judging = configured(self)
+        if judging is not None and not judging.reuses_answers:
             key = None  # Unapplied historical parts have no prompt-judgment provenance.
         pending = self._partial_answers[operation]
         prefix, incomplete = pending.pop(key, ((), False)) if key is not None else ((), False)
         parts = list(prefix)
         rows: list[PromptObservation] = []
+        if judging is not None and parts:
+            attempt = current_prompt_attempt()
+            answered = transcripts[: len(parts)]
+
+            def reused() -> list[PromptObservation]:
+                return [judging.reused(operation, attempt, prompt, part) for part in answered]
+
+            rows.extend(await off_loop(reused))
 
         def discard() -> None:
             for row in rows:
