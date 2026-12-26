@@ -157,7 +157,7 @@ class PromptObservation:
     probability: float | None = None
     model_id: str | None = None
     reason: str = "unavailable"
-    action: Literal["generate", "retain_source"] = "retain_source"
+    action: Literal["generate", "reuse", "retain_source"] = "retain_source"
     outcome: str = "not_generated"
     requests: int = 0
     seconds: float = 0.0
@@ -376,6 +376,43 @@ class PromptJudging:
             or (row.decision == "allow" and row.reason in ("decided", "cache"))
         ):
             row.action, row.outcome = "generate", "generation_allowed"
+        return row
+
+    @property
+    def reuses_answers(self) -> bool:
+        """Whether an answer generated without a verdict may stand in for the same request.
+
+        Observation never holds a request back, so asking again buys nothing. Under
+        enforcement a stored answer carries no record of the judgment its source got.
+        """
+        return self.policy.mode == "observe"
+
+    def binding(
+        self, operation: PromptOperation, attempt: int, instructions: str, source: str
+    ) -> str:
+        """The binding :meth:`evaluate` gives this exact request; hashes, so safe off the loop."""
+        request = PromptInput(operation, attempt, instructions, source, self.policy.rubric)
+        return json_digest([self.fingerprint, asdict(request)])
+
+    def reused(self, operation: PromptOperation, attempt: int, binding: str) -> PromptObservation:
+        """Record a request answered from memory: no decision request and no generation.
+
+        Publishes the row, so call it on the event loop like :meth:`evaluate`.
+        """
+        row = PromptObservation(
+            operation,
+            attempt,
+            binding,
+            configuration_id=self.identity.configuration_id,
+            policy_fingerprint=self.fingerprint,
+            reason="reused",
+            action="reuse",
+            outcome="reused",
+        )
+        self._observations.append(row)
+        rows = _ROWS.get()
+        if rows is not None:
+            rows.append(row)
         return row
 
     def session_state(self) -> dict[str, Any]:
