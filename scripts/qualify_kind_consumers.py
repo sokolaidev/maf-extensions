@@ -283,10 +283,13 @@ def validate_for_signing(
     backend: str,
     *,
     requested: str = "",
-) -> None:
-    """Recompute the input subject on a fresh runner before granting it a signature."""
+) -> bool:
+    """Return whether this attempt has a fresh, validated transfer to sign."""
     source = verified_source_commit(root)
     tested = consumer_revision(root, requested)
+    if os.environ.get("QUALIFY_RESULT") == "failure" and not any(directory.glob("*")):
+        print(f"No transfer for {profile}/{backend} after qualification failure")
+        return False
     value = read(directory / "consumer-qualification.json")
     subject = read(directory / consumer.SUBJECT)
     expected = consumer.inputs(root, tested, package, profile, backend, subject)
@@ -296,11 +299,18 @@ def validate_for_signing(
         or value["sourceCommit"] != source
         or value.get("consumerCommit", source) != tested
         or value["runId"] != os.environ["GITHUB_RUN_ID"]
-        or value["runAttempt"] != os.environ["GITHUB_RUN_ATTEMPT"]
     ):
         raise ValueError("Transferred consumer evidence differs from this workflow attempt")
+    attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+    if value["runAttempt"] != attempt:
+        # A failed-jobs rerun can retain successful siblings' transfers.
+        if int(value["runAttempt"]) < int(attempt) and consumer.verify(expected) == value:
+            print(f"Already attested {profile}/{backend} in attempt {value['runAttempt']}")
+            return False
+        raise ValueError("Evidence differs from this workflow attempt. Rerun qualification.")
     # Attestation lookup depends on canonical subject bytes on every platform.
     write(directory / consumer.SUBJECT, expected)
+    return True
 
 
 def main() -> None:
@@ -337,7 +347,7 @@ def main() -> None:
                 requested=args.source,
             )
         else:
-            validate_for_signing(
+            sign = validate_for_signing(
                 ROOT,
                 args.directory,
                 args.package,
@@ -345,6 +355,8 @@ def main() -> None:
                 args.backend,
                 requested=args.source,
             )
+            with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+                output.write(f"sign={str(sign).lower()}\n")
 
 
 if __name__ == "__main__":

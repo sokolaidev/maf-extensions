@@ -411,11 +411,60 @@ def test_signer_recomputes_transferred_inputs_and_attempt(repo, tmp_path, monkey
     record = claim(subject, source)
     write(directory / consumer.SUBJECT, subject)
     write(directory / "consumer-qualification.json", record)
-    workflow.validate_for_signing(root, directory, legacy.PACKAGE, "shell", "docker")
+    assert workflow.validate_for_signing(root, directory, legacy.PACKAGE, "shell", "docker")
     record["runAttempt"] = "2"
     write(directory / "consumer-qualification.json", record)
     with pytest.raises(ValueError, match="workflow attempt"):
         workflow.validate_for_signing(root, directory, legacy.PACKAGE, "shell", "docker")
+
+
+def test_retry_signs_only_new_transfers_and_requires_prior_proof(repo, tmp_path, monkeypatch):
+    root, source = repo
+    trusted(monkeypatch, root, source)
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    monkeypatch.setenv("QUALIFY_RESULT", "failure")
+    directory = tmp_path / "transfer"
+    subject = expected(root, source)
+    record = claim(subject, source)
+
+    def validate():
+        return workflow.validate_for_signing(root, directory, legacy.PACKAGE, "shell", "docker")
+
+    assert not validate()
+    monkeypatch.setenv("QUALIFY_RESULT", "success")
+    with pytest.raises(FileNotFoundError):
+        validate()
+    monkeypatch.setenv("QUALIFY_RESULT", "failure")
+    write(directory / consumer.SUBJECT, subject)
+    with pytest.raises(FileNotFoundError):
+        validate()
+    write(directory / "consumer-qualification.json", record)
+    monkeypatch.setattr(consumer, "verify", lambda _: record | {"runId": "456"})
+    with pytest.raises(ValueError, match="workflow attempt"):
+        validate()
+
+    def verified(inputs):
+        assert inputs == subject
+        return record
+
+    monkeypatch.setattr(consumer, "verify", verified)
+    assert not validate()
+    monkeypatch.setattr(consumer, "verify", lambda _: pytest.fail("unexpected prior lookup"))
+    write(directory / "consumer-qualification.json", record | {"runId": "456"})
+    with pytest.raises(ValueError, match="workflow attempt"):
+        validate()
+    write(directory / "consumer-qualification.json", record | {"runAttempt": "2"})
+    assert validate()
+
+
+@pytest.mark.parametrize("sign", [True, False])
+def test_validate_emits_explicit_signing_decision(tmp_path, monkeypatch, sign):
+    output = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setattr(sys, "argv", ["qualify_kind_consumers.py", "validate", "--directory", "."])
+    monkeypatch.setattr(workflow, "validate_for_signing", lambda *args, **kwargs: sign)
+    workflow.main()
+    assert output.read_text("utf-8") == f"sign={str(sign).lower()}\n"
 
 
 def test_selection_ignores_metadata_but_selects_backend_changes(repo, monkeypatch):
@@ -726,8 +775,14 @@ def test_workflow_separates_execution_from_signing_and_never_publishes_images():
         if step.get("uses", "").startswith("actions/download-artifact@")
     )
     assert upload["with"]["overwrite"] is True
-    assert upload["with"]["name"] == download["with"]["name"]
+    assert upload["with"]["name"] == download["with"]["pattern"]
+    assert download["with"]["merge-multiple"] is True
+    validate = jobs["attest"]["steps"][-2]
+    assert validate["id"] == "validate"
+    assert validate["env"]["QUALIFY_RESULT"] == "${{ needs.qualify.result }}"
+    assert validate["env"]["GH_TOKEN"] == "${{ github.token }}"
     assert not any(" qualify " in step.get("run", "") for step in jobs["attest"]["steps"])
     signer = jobs["attest"]["steps"][-1]
+    assert signer["if"] == "steps.validate.outputs.sign == 'true'"
     assert signer["with"]["predicate-type"] == consumer.PREDICATE
     assert "push-to-registry" not in signer["with"]
