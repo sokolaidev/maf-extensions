@@ -170,6 +170,10 @@ The issuer returns HTTP 503 with `temporarily_unavailable` on the first schedule
 
 Only the issuer returns to normal. The controller waits up to 135 seconds for a distinct generation 3 under the same grant, checks its expiry against refresh status and requires another provider environment change on the same replacement runtime. The saved file must now deliver generation 3 and the retired file must still be refused while its bearer remains unexpired. These observations use fresh guest processes. They leave supervisor handoff and production identity unqualified.
 
+In the [OpenShell v0.1.7 native Linux run](https://github.com/sokolaidev/maf-extensions/actions/runs/52121535336/attempts/1) for [`a0a0641c2`](https://github.com/sokolaidev/maf-extensions/commit/a0a0641c2609d21916ec0243466bbd3f006c0a96), **the saved file delivered generation 2 during the failure and generation 3 after automatic retry**. The [recovery report](https://github.com/sokolaidev/maf-extensions/actions/runs/52121535336/artifacts/17981938213) records a retry scheduled for 60 seconds after the error. The issuer received the next request 120.00 seconds after the failed request. The saved file delivered the new bearer to the owned origin 10.14 seconds after that mint. These intervals describe one run.
+
+The retired file returned HTTP 500 with `credential_unavailable` and no origin event before, during and after the failure. Its original bearer had 132.9 seconds left at the last refusal. All nine retry cases and cleanup passed.
+
 ## Saved references before explicit restoration
 
 The credential recovery probe reads two guest files after an orderly gateway restart replaces the runtime. It waits for advancing READY reports for the original provider target. With readiness unconfirmed or the target changed, both files remain untested.
