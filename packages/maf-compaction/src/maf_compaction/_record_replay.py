@@ -500,6 +500,10 @@ class ReplayWindows:
     layout: dict[tuple[object, int], dict[str, list[int]]] = field(
         default_factory=dict[tuple[object, int], dict[str, list[int]]]
     )
+    #: For a group list (``kind``), the fingerprints of each group's included messages.
+    members: dict[object, list[tuple[str, ...]]] = field(
+        default_factory=dict[object, list[tuple[str, ...]]]
+    )
     window_keys: dict[int, str] = field(default_factory=dict[int, str])
     layout_keys: dict[int, str] = field(default_factory=dict[int, str])
     included_reasoning: dict[int, str | None] | None = None
@@ -1161,6 +1165,18 @@ def _notes_before(messages: list[Message]) -> list[int]:
     return counts
 
 
+def _included_reasoning(windows: ReplayWindows, messages: list[Message]) -> dict[int, str | None]:
+    """Where ``messages`` include reasoning, and each one's key: read once for ``windows``."""
+    if windows.included_reasoning is None:
+        windows.included_reasoning = {
+            index: _reasoning_key(message)
+            for index, message in enumerate(messages)
+            if not message.additional_properties.get(EXCLUDED_KEY, False)
+            and any(content.type == "text_reasoning" for content in message.contents)
+        }
+    return windows.included_reasoning
+
+
 def replay_match(
     messages: list[Message],
     groups: list[dict[str, Any]],
@@ -1192,14 +1208,7 @@ def replay_match(
             wanted.setdefault((key, count), []).append(
                 (certificate, set(excluded.split(",")) if excluded else set())
             )
-    if windows.included_reasoning is None:
-        windows.included_reasoning = {
-            index: _reasoning_key(message)
-            for index, message in enumerate(messages)
-            if not message.additional_properties.get(EXCLUDED_KEY, False)
-            and any(content.type == "text_reasoning" for content in message.contents)
-        }
-    included_reasoning = windows.included_reasoning
+    included_reasoning = _included_reasoning(windows, messages)
 
     def consider(found: list[tuple[str, set[str]]], run: list[dict[str, Any]], count: int) -> None:
         for certificate, excluded in found:
@@ -1300,6 +1309,64 @@ def match_edit(
         if matched is not None:
             return matched[0]
     return None
+
+
+def match_members(
+    view: ReplayView, groups: list[dict[str, Any]], edit: RecordEdit, kind: object
+) -> list[dict[str, Any]] | None:
+    """The one window whose records are exactly ``edit``'s, for an edit with no window key.
+
+    An edit accepted before windows were kept is found only by its source key, which reads
+    every message between its records whole. One result between them rewritten since, by a
+    result edit or by the host, changes that key for good, and the edit is given a window key
+    only on a match it can then never make. Its records still say which window it was: this
+    finds the run of ``edit.count`` groups whose included messages are, in order, the
+    fingerprints the edit kept, and returns it only when exactly one run is, every group in
+    it holds a record, and none of the reasoning the edit was accepted after excluding is
+    included behind it. What lies between the records is not read, which is what the window
+    key the caller then gives the edit reads from there on.
+
+    ``groups`` and ``kind`` are those :func:`match_edit` was given for ``view``.
+    """
+    wanted = edit.members
+    if (
+        edit.window is not None
+        # An older key names no reasoning, so nothing says what the edit may be put back behind.
+        or source_key_lineage(edit.sources) is None
+        or not wanted
+        or not 0 < edit.count <= len(groups)
+    ):
+        return None
+    members = view.windows.members.get(kind)
+    if members is None:
+        members = view.windows.members[kind] = [
+            tuple(
+                view.message_key(index)
+                for index in range(group["start_index"], group["end_index"] + 1)
+                if not view.messages[index].additional_properties.get(EXCLUDED_KEY)
+            )
+            for group in groups
+        ]
+    found: list[int] = []
+    for start in range(len(groups) - edit.count + 1):
+        first = members[start]
+        if not first or first[0] != wanted[0]:
+            continue
+        run = members[start : start + edit.count]
+        if all(run) and [key for group in run for key in group] == wanted:
+            found.append(start)
+    if len(found) != 1:
+        return None
+    window = groups[found[0] : found[0] + edit.count]
+    named = edit.sources.partition(":")[2].partition(":")[2]
+    excluded = set(named.split(",")) if named else set[str]()
+    if excluded and any(
+        identity in excluded
+        for index, identity in _included_reasoning(view.windows, view.messages).items()
+        if index > window[-1]["end_index"]
+    ):
+        return None
+    return window
 
 
 #: What :func:`miss_reason` says of an edit no window has the key of and that keeps no record

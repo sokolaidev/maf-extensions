@@ -77,6 +77,8 @@ class WalkCount(StrEnum):
     #: Edits not found as the list stood, for which a copy of it was made to look again with
     #: the records an earlier edit had excluded put back.
     RECOVERED = "recovered"
+    #: Edits with no window key whose window was found by their records alone, and given one.
+    REKEYED = "rekeyed"
     #: Edits whose window was found.
     MATCHED = "matched"
 
