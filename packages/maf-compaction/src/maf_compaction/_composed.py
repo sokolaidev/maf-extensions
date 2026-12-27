@@ -3201,6 +3201,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._walk_misses: dict[int, WalkMiss] = {}
         # Whether the last edit compared was compared again with its excluded records put back.
         self._compared_released = False
+        # The edits a walk in hand found by their records: keyed for good only once it stands.
+        self._rekeyed: list[RecordEdit] = []
         self._saved_view: dict[str, Any] | None = None
         self._saved_view_source = PASS_MODE_SAVED
         self._calls_resumed = 0
@@ -7438,6 +7440,28 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     def _walk_accepted_edits(
         self, messages: list[Message], *, reshape_only: bool = False
     ) -> tuple[bool, bool]:
+        self._rekeyed.clear()
+        try:
+            return self._walk_taken_back_if_refused(messages, reshape_only=reshape_only)
+        except BaseException:
+            self._forget_rekeyed()
+            raise
+
+    def _forget_rekeyed(self, edit: RecordEdit | None = None) -> None:
+        """Take back the window key a match by records gave, for a replay that did not stand.
+
+        The key was read off a list the edit was then not put back on, and an edit with a
+        key is no longer looked for by its records.
+        """
+        for found in self._rekeyed if edit is None else [edit]:
+            if any(found is kept for kept in self._rekeyed):
+                found.window = None
+        if edit is None:
+            self._rekeyed.clear()
+
+    def _walk_taken_back_if_refused(
+        self, messages: list[Message], *, reshape_only: bool = False
+    ) -> tuple[bool, bool]:
         key_cache = MessageKeyCache()
         if not self._record_order or not any(replacement_identity(message) for message in messages):
             walked = self._replay_record_candidates(
@@ -7461,6 +7485,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if not committed:
             undo.restore()
             state()
+            self._forget_rekeyed()
         else:
             bindings.commit()
         return bool(committed), committed is False
@@ -7479,6 +7504,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if not preview._replay_record_candidates(
                 candidate, reshape_only=reshape_only, required_outputs=set(), key_cache=key_cache
             ):
+                self._forget_rekeyed()
                 return False
         return bool(
             self._replay_record_candidates(messages, reshape_only=reshape_only, key_cache=key_cache)
@@ -7618,6 +7644,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             view, groups = matched
             plans = self._record_replacement_plans(view, edit, groups)
             if not self._record_replacement_positions(view, plans):
+                self._forget_rekeyed(edit)
                 if required_outputs is not None:
                     return None
                 continue
@@ -7750,11 +7777,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     def _finish_stored_records(self, messages: list[Message], stored: StoredRecords) -> bool:
         """Merge only after the record and user phases have seen the unmerged records."""
         view = ReplayView(messages[stored.start : stored.end])
+        self._rekeyed.clear()
         match = self._match_record_edit(view, self._record_order[1])
         if match is None or match[0] is not view:
+            self._forget_rekeyed()
             return False
         groups = match[1]
         if not self._replay_independent_merges(view, 1, groups, require_all=True):
+            self._forget_rekeyed()
             return False
         stored.commit(messages, view.messages, int(groups[-1]["end_index"]) + 1)
         return included_token_count(messages) <= self._budget
@@ -7865,6 +7895,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             matched = match_members(view, groups, edit, reshape)
             if matched is not None:
                 self._walk_counts[WalkCount.REKEYED] += 1
+                self._rekeyed.append(edit)
         if matched is not None:
             self._keep_window(view, edit, matched)
             return view, matched

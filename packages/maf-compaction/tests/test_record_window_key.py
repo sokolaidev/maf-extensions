@@ -165,6 +165,40 @@ async def test_an_edit_is_not_found_by_records_put_back_for_the_comparison() -> 
     assert cold._record_order[0].window is None
 
 
+@pytest.mark.parametrize("refused", ["placement", "error"])
+async def test_a_replay_that_does_not_stand_leaves_the_edit_to_be_found_by_its_records(
+    monkeypatch: pytest.MonkeyPatch, refused: str
+) -> None:
+    """A key read off a list the edit was not put back on would stop the records finding it."""
+    strategy, merged = await _merged()
+    cold = _restored(strategy, windows=False)
+    later = _conversation()
+    _rewrite_result(later, "ta", "[shortened: read this resource again if it is needed]")
+    with monkeypatch.context() as patched:
+        if refused == "placement":
+            patched.setattr(cold, "_record_replacement_positions", lambda *_: False)
+            assert not cold._replay_record_edits(later)
+        else:
+
+            def fail(*_: object, **__: object) -> None:
+                raise RuntimeError("stopped")
+
+            patched.setattr(cold.tool_results, "consolidate_records", fail)
+            with pytest.raises(RuntimeError):
+                cold._replay_record_edits(later)
+    assert cold._record_order[0].window is None
+
+    # Narration between the records has changed too, which a window key would not match.
+    again = _conversation()
+    _rewrite_result(again, "ta", "[shortened: read this resource again if it is needed]")
+    _message(again, _TALK).contents = [Content.from_text("Narration said otherwise.")]
+    cold._walk_counts.clear()
+    assert cold._replay_record_edits(again)
+    assert cold._walk_counts[WalkCount.REKEYED] == 1
+    assert cold._record_order[0].window is not None
+    assert len(_sent_texts(again)) == len(merged)
+
+
 @pytest.mark.parametrize("what", ["record", "a record between", "an older key", "a window key"])
 async def test_an_edit_is_not_found_by_its_records_when_they_do_not_say_which_window(
     what: str,
