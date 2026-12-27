@@ -8651,3 +8651,41 @@ The [scripted comparison](https://github.com/sokolaidev/maf-extensions/actions/r
 | [Fix](https://github.com/antsok/openclaw/commit/e77710fa2b354b4de4800f6a6d7182ab7594cfab) | `b0dfe187a4d79a4d06465e35f975424776f6a9c923700cacbc5747807f755a2f` | [Three attempts](https://github.com/sokolaidev/maf-extensions/actions/runs/52144306000/job/161240215977). The same-turn retry reached the compiler and the second turn repaired the source. Two compiler executions passed the lifecycle checks. |
 
 The diagnostic job accepted either a verified recovery or an explicit retry error with the required fault sequence. Its green status therefore includes the failed parent sample. An [earlier instrumented check](https://github.com/sokolaidev/maf-extensions/actions/runs/52143341963/job/161237178000) on the same fix saw a dispatcher error after restart before the observer understood the fork's result format. Its cause remains unresolved. Build digests identify individual prepared directories and can change across rebuilds. The paid three-attempt campaign remains open.
+
+## Real-model recovery on the OpenClaw fork, 2026-12-27 (UTC)
+
+**The model recovered in 3/3 attempts on the pinned fork.** In each attempt the first call failed before compiler admission. The model retried the same arguments on the original turn, obtained the expected invalid verdict, then repaired the source on the second turn. This qualifies the explicit initial retry policy for [#3371](https://github.com/sokolaidev/maf-extensions/issues/3371) on this Gateway build and workload. [#3024](https://github.com/sokolaidev/maf-extensions/issues/3024) remains open for recovery without that instruction.
+
+### Protocol
+
+The [campaign controller](https://github.com/sokolaidev/maf-extensions/actions/runs/52159319275/job/161288274749) declared exactly three sequential dispatches of the [Docker live workflow](https://github.com/sokolaidev/maf-extensions/blob/e7ff0061cf666d387f27cb66698d26ae34e334b6/.github/workflows/docker-live.yml) with `openclaw_bicep=true` and `openclaw_mode=fork-fix-restart-policy`. It checked `main` against `e7ff0061cf666d387f27cb66698d26ae34e334b6` before each dispatch and counted setup failures. The same candidate had passed [package validation](https://github.com/sokolaidev/maf-extensions/actions/runs/52155806277) and [published Gateway smoke](https://github.com/sokolaidev/maf-extensions/actions/runs/52155806357/job/161277076194) before the campaign. The earlier scripted comparison is separate.
+
+Each job built [OpenClaw 2026.12.21 at the fork fix](https://github.com/antsok/openclaw/commit/e77710fa2b354b4de4800f6a6d7182ab7594cfab), verified deterministic smoke on that build, then used Azure OpenAI with reasoning effort `none`. The relay stopped the worker after the model chose the first Bicep call and before compiler admission. It restarted the worker only after observing the failed tool message, then forwarded that message unchanged. The model had one opportunity to retry the identical arguments in the same turn. The next turn had to repair and validate the source. Qualification required three distinct calls, two authoritative verdicts, two completed Docker container lifecycles and full cleanup.
+
+The worker was `maf-sandbox-mcp==0.3.1` (wheel SHA-256 `36d1af36ef6ed6fc174eeedc34a2c5f9a5e6a670134e0f6682d9c35955b079b1`). The compiler image was `ghcr.io/sokolaidev/maf-extensions/bicep-avm@sha256:d4c5bb86d5fbadbd020abe3fc8dc24c14fd3ee49b442a0e68e1c7519b4294d04`. The relay checked the [initial retry instruction](https://github.com/sokolaidev/maf-extensions/blob/e7ff0061cf666d387f27cb66698d26ae34e334b6/samples/experimental/openclaw_bicep_e2e/_worker_restart.py) (SHA-256 `2754918c4213f03d550bc6bf4273ff3ad16f639ba48bb343bf7c35c2d1e45700`) and the fork's leading UTC context (SHA-256 `40f4d13402e4b4f2ccd68df50087ec4e2d6d7b4768d32b3ecdf5422590f55f7d`) before the first call.
+
+### Measured outcomes
+
+Times are Unix nanoseconds. The retry delay runs from the worker readiness check to the model selecting its retry, rounded to milliseconds. The Docker count comes from independent owner-scoped events.
+
+| Attempt | Model responses | Policy observed | Worker ready | Retry delay (s) | Compiler verdicts | Docker executions | Result |
+| --- | ---: | ---: | ---: | ---: | --- | ---: | --- |
+| [1](https://github.com/sokolaidev/maf-extensions/actions/runs/52159331476/job/161288329963) | 7 | 1798399892636388643 | 1798399896860922580 | 1.694 | invalid → valid | 2 | Passed |
+| [2](https://github.com/sokolaidev/maf-extensions/actions/runs/52160324289/job/161291499846) | 8 | 1798400382238811561 | 1798400387749963534 | 1.744 | invalid → valid | 2 | Passed |
+| [3](https://github.com/sokolaidev/maf-extensions/actions/runs/52161259287/job/161294508684) | 7 | 1798400879796287573 | 1798400884257222936 | 1.760 | invalid → valid | 2 | Passed |
+
+All three jobs ran on Linux with Node v26.8.1, Python 3.13.15 and uv 0.12.5. The deployment and response model fingerprints matched across attempts. Each policy observation preceded the worker stop. The failed call and retry had the same turn fingerprint and distinct call IDs. The repair used a new turn and call ID. The second attempt included one extra tool description request. Each attempt still dispatched Bicep exactly three times, with no operator message or scripted model response.
+
+The independent collector observed six compiler containers created and removed across the three attempts. Every final inventory was empty, all supervised processes stopped, every owner lock was released and no cleanup error was recorded.
+
+The [December 18 campaign](#exact-gateway-context-and-worker-retry-2026-12-18-utc) on published OpenClaw 2026.11.10 also selected a retry every time, but no retry reached the compiler. These campaigns used different Gateway versions and compiler images. The [scripted comparison](#fork-comparison-with-scripted-model-responses-2026-12-27-utc) used the same fork version on both sides and also recorded an earlier error on the fix. This real-model campaign tested only the fix. It cannot isolate the patch's effect, establish a reliability rate or qualify a published Gateway release.
+
+### Evidence fingerprints
+
+The table retains SHA-256 digests of the prepared Gateway, private model report and Docker event stream. Smoke and model used the same build within each attempt. The jobs rebuilt the same commit separately.
+
+| Attempt | Gateway build | Report | Docker events |
+| --- | --- | --- | --- |
+| 1 | `a6c2e754cd2fd01511a0dd0b969de97b430de5db4f554252acf82b681eed8306` | `ac01fcf4cf13b89f246ecb099456605cfe2c477f896f676c7832c558737484a4` | `3704578a733cace461a60c47090338b8c567fd9d82508d3044d6f8054ba4899e` |
+| 2 | `0ecad992d75a290de2973264643324391b5c0bc42a1391725ea47b29beba2802` | `87b66449000cbbc0ea3070df4f9126aa679a6ac4dd380d4678cd86131e8b30ec` | `d998f1997197e4e2034118aa15422ffaaa4a015f9fac1a85d2337e3822af2145` |
+| 3 | `f2ac7bb832602f38b34a28175934458a9cf72f2bfb3931443215ce83d57e8aa5` | `a27e2581eb87a4369633de2920c4b9043758f051c4668d72aa7d032906f48093` | `a73931a22419ecc377868d654cc36ed8db8f4dd37018b8fc695f9df3dcd85694` |
