@@ -906,13 +906,14 @@ def test_fork_uses_directory_dispatch_for_the_single_bicep_tool(provider, tmp_pa
     assert arguments["id"] == ("mcp:bicep:" if fork else "") + "bicep__bicep_validate"
 
 
-def test_fork_binds_the_returned_content_to_the_dispatched_tool(provider: Any) -> None:
+@pytest.mark.parametrize("warning", ["", ";" * 65536 + "\n\n\n"], ids=["bare", "long-warning"])
+def test_fork_binds_content_to_the_dispatched_tool(provider: Any, warning: str) -> None:
     provider.fork = True
     item = record()
     history = messages(item)
     history[1]["tool_calls"][0]["function"]["name"] = "dispatch_action"
     data = item["projected"]["result"]["details"]["structuredContent"]
-    frame = (
+    frame = warning + (
         '<<<EXTERNAL_UNTRUSTED_CONTENT id="0123456789abcdef">>>\n'
         "Source: API\n---\nstructuredContent:\n"
         + json.dumps(data)
@@ -923,7 +924,16 @@ def test_fork_binds_the_returned_content_to_the_dispatched_tool(provider: Any) -
     provider.observe({"messages": history})
     assert not provider.records
     history[-1]["tool_call_id"] = history[1]["tool_calls"][0]["id"]
-    for bad in (frame + frame, frame.replace("0123", "9999", 1), json.dumps(data)):
+    for bad in (
+        frame + frame,
+        frame.replace("0123", "9999", 1),
+        frame.replace("Source: API", "Source: Other"),
+        frame.replace(json.dumps(data), ""),
+        frame + "\n",
+        "bad<warning\n\n\n" + frame,
+        ";" * 65536,
+        json.dumps(data),
+    ):
         history[-1]["content"] = bad
         with pytest.raises((ValueError, RuntimeError)):
             provider.observe({"messages": history})

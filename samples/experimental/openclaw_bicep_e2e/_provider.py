@@ -57,21 +57,28 @@ def conversation_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]
 
 def fork_result(text: str, target: str) -> dict[str, Any]:
     """Bind the fork's unwrapped MCP content to its matching dispatcher call."""
-    match = re.fullmatch(
-        r"(?:[^\n{}<>]+\n\n\n)?"
-        r'<<<EXTERNAL_UNTRUSTED_CONTENT id="([a-f0-9]{16})">>>\n'
-        r"Source: API\n---\n(structuredContent:\n[^\n]+)\n"
-        r'<<<END_EXTERNAL_UNTRUSTED_CONTENT id="\1">>>',
-        text,
-    )
-    if match is None:
-        error = json.loads(text)
-        require(isinstance(error, dict) and error.get("error"), "Missing fork compiler result")
-        return {"dispatch_id": target, "error": error["error"]}
-    return {
-        "dispatch_id": target,
-        "result": {"content": [{"type": "text", "text": match[2]}]},
-    }
+    # Six frame lines, optionally preceded by a warning and two blank lines.
+    lines = text.split("\n", 9)
+    if (
+        len(lines) == 9
+        and lines[0]
+        and lines[1:3] == ["", ""]
+        and not any(char in lines[0] for char in "{}<>")
+    ):
+        lines = lines[3:]
+    marker = re.fullmatch(r'<<<EXTERNAL_UNTRUSTED_CONTENT id="([a-f0-9]{16})">>>', lines[0])
+    if (
+        marker
+        and len(lines) == 6
+        and lines[1:4] == ["Source: API", "---", "structuredContent:"]
+        and lines[4]
+        and lines[5] == f'<<<END_EXTERNAL_UNTRUSTED_CONTENT id="{marker[1]}">>>'
+    ):
+        block = {"type": "text", "text": "structuredContent:\n" + lines[4]}
+        return {"dispatch_id": target, "result": {"content": [block]}}
+    error = json.loads(text)
+    require(isinstance(error, dict) and error.get("error"), "Missing fork compiler result")
+    return {"dispatch_id": target, "error": error["error"]}
 
 
 class Provider:
