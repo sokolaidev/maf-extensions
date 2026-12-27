@@ -271,8 +271,33 @@ class CredentialRecovery(RestartAuthority):
                 raise RuntimeError("current credential target installation unconfirmed")
             time.sleep(0.1)
 
-    def replace(self, gateway, receipt):
-        before = self.wait_provider(receipt, True)
+    def wait_failed_installation(self, receipt):
+        """Use an observation receipt because the failure supersedes the attach target."""
+        target = self.refresh_target(receipt.desired, failed=True)
+        deadline = time.monotonic() + 30
+        while True:
+            status = self.current_status()
+            observation = status.receipt
+            if (
+                observation.desired != target
+                or not observation.receipt_id
+                or observation.kind != self.client.pb.PROVIDER_MUTATION_KIND_OBSERVE
+            ):
+                raise RuntimeError("failed refresh target changed before shutdown")
+            if receipt_installed(
+                status, observation, self.client.pb.PROVIDER_READINESS_STATE_READY
+            ):
+                return status
+            if time.monotonic() >= deadline:
+                raise RuntimeError("failed refresh installation unconfirmed before shutdown")
+            time.sleep(0.1)
+
+    def replace(self, gateway, receipt, *, pending_retry=None):
+        before = (
+            self.wait_provider(receipt, True)
+            if pending_retry is None
+            else self.wait_failed_installation(receipt)
+        )
         runtime = snapshot(self.identity)
         boundary = boundary_descriptor(self.identity, runtime)
         if before.observed.process_instance_id != boundary["session_id"]:
@@ -288,6 +313,10 @@ class CredentialRecovery(RestartAuthority):
             "graceful_shutdown": False,
         }
         self.record("restarts", row)
+        if pending_retry is not None:
+            row["shutdown_requested_at"] = time.time()
+            if row["shutdown_requested_at"] >= pending_retry["retry_at"]:
+                raise RuntimeError("retry already due before gateway shutdown")
         try:
             if gateway.process.poll() is not None:
                 raise RuntimeError("gateway exited before requested shutdown")
@@ -300,6 +329,8 @@ class CredentialRecovery(RestartAuthority):
             self.record("restarts", dict(row))
             gateway.start()
             wait_gateway(self.client)
+            if pending_retry is not None:
+                row["gateway_ready_at"] = time.time()
         if self.current().spec.SerializeToString(deterministic=True) != expected:
             raise RuntimeError("restart changed sandbox intent")
         after = snapshot(self.identity)
@@ -383,7 +414,7 @@ class RestartRetryProfile(RestartWorkerProfile):
 
 
 async def wait_for_retry_schedule(issuer, profile, client, baseline, window):
-    """Bind the retry status to the single failed issuer request on the replacement."""
+    """Bind the retry status to the single failed issuer request."""
     deadline = time.monotonic() + window["wait_budget_seconds"]
     while time.monotonic() < deadline:
         events = issuer.journal()
@@ -429,10 +460,17 @@ async def wait_for_retry_schedule(issuer, profile, client, baseline, window):
     raise RuntimeError("worker failure and retry schedule did not converge")
 
 
-async def measure_credential_recovery(fixture, ip, ca_file, gateway):
+async def measure_credential_recovery(fixture, ip, ca_file, gateway, *, admin_token):
     """Isolate explicit restoration, automatic refresh and retry on separate providers."""
     origin = OriginJournal()
-    for section in ("credential_recovery", "restart_worker_refresh", "restart_worker_retry"):
+    for section in (
+        "credential_recovery",
+        "restart_worker_refresh",
+        "restart_worker_retry",
+        "restart_pending_retry",
+    ):
+        # The four trials together can outlast the controller's 15-minute fixture token.
+        fixture.client.token = await asyncio.to_thread(admin_token)
         await measure_recovery_trial(fixture, ip, ca_file, gateway, origin=origin, section=section)
 
 
@@ -442,9 +480,11 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
         "credential_recovery": HTTPSRefreshProfile,
         "restart_worker_refresh": RestartWorkerProfile,
         "restart_worker_retry": RestartRetryProfile,
+        "restart_pending_retry": RestartRetryProfile,
     }[section]
     worker_refresh = section != "credential_recovery"
-    retry = section == "restart_worker_retry"
+    pending = section == "restart_pending_retry"
+    post_restart_failure = section == "restart_worker_retry"
     evidence = fixture.report[section] = {
         "cases": [],
         "controls": [],
@@ -466,7 +506,9 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
         ],
     }
 
-    if retry:
+    if pending:
+        evidence["scope"] = "synthetic OAuth retry scheduled before gateway restart"
+    elif post_restart_failure:
         evidence["scope"] = "synthetic OAuth worker retry after a post-restart HTTP 503"
     elif worker_refresh:
         evidence["scope"] = (
@@ -564,7 +606,7 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                 fixture.save()
                 return digest
 
-            async def mint(after=0, *, budget=30):
+            async def mint(after=0, *, budget: float = 30):
                 deadline = time.monotonic() + budget
                 while time.monotonic() < deadline:
                     value = issuer.snapshot()
@@ -706,9 +748,46 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                 [current["authorization_sha256"]],
                 converge=True,
             )
+
+            expected_events = [initial, current]
+            window = {}
+
+            def start_window():
+                evidence["worker_refresh"] = window
+                window.update(
+                    {
+                        "started_at": time.time(),
+                        "wait_budget_seconds": 180,
+                        "previous_generation": current["generation"],
+                    }
+                )
+                fixture.save()
+
+            async def fail_refresh():
+                issuer.configure(mode="temporarily_unavailable", ttl=profile.initial_ttl)
+                schedule = await wait_for_retry_schedule(
+                    issuer, profile, fixture.client, expected_events, window
+                )
+                expected_events.append(schedule["retryable_failure"])
+                record("barriers", schedule)
+                return schedule
+
+            def restore_issuer(schedule):
+                issuer.configure(ttl=profile.initial_ttl)
+                window["issuer_restored_at"] = time.time()
+                window["retry_budget_seconds"] = 135
+                deadline = time.monotonic() + window["retry_budget_seconds"]
+                fixture.save()
+                return max(window["issuer_restored_at"], schedule["retry_at"]), deadline
+
             receipt = await asyncio.to_thread(authority.provider, True)
+            schedule = None
+            retry_window = None
+            if pending:
+                start_window()
+                schedule = await fail_refresh()
             before, runtime, spec, boundary, accepted, restart = await asyncio.to_thread(
-                authority.replace, gateway, receipt
+                authority.replace, gateway, receipt, pending_retry=schedule
             )
             interruption_owner = {
                 "sandbox_id": sandbox.owner["sandbox_id"],
@@ -723,30 +802,29 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                     raise RuntimeError("original provider target unconfirmed before worker refresh")
                 replacement = [before, runtime, spec, boundary, accepted]
                 current_target = accepted.receipt.desired
+                if schedule is not None:
+                    status = await asyncio.to_thread(profile.refresh_status, fixture.client)
+                    retained = protobuf_evidence(status, "status")
+                    observed_at = time.time()
+                    if (
+                        retained["status_sha256"] != schedule["status_sha256"]
+                        or observed_at >= schedule["retry_at"]
+                        or issuer.journal() != expected_events
+                    ):
+                        raise RuntimeError("original pending retry unconfirmed after restart")
+                    window["pending_confirmed_at"] = observed_at
+                    record("barriers", {"retained_retry": retained})
+                    retry_window = restore_issuer(schedule)
                 await check(
                     "saved_before_worker_refresh", "saved", [current["authorization_sha256"]]
                 )
                 await check("retired_before_worker_refresh", "retired", ["credential_unavailable"])
-                expected_events = [initial, current]
                 if issuer.journal() != expected_events:
                     raise RuntimeError("issuer changed before the replacement baseline")
-                started = time.time()
-                if retry:
-                    issuer.configure(mode="temporarily_unavailable", ttl=profile.initial_ttl)
-                window = evidence["worker_refresh"] = {
-                    "started_at": started,
-                    "wait_budget_seconds": 180,
-                    "previous_generation": current["generation"],
-                }
-                fixture.save()
-                earliest = started
-                budget = window["wait_budget_seconds"]
-                if retry:
-                    schedule = await wait_for_retry_schedule(
-                        issuer, profile, fixture.client, expected_events, window
-                    )
-                    expected_events.append(schedule["retryable_failure"])
-                    record("barriers", schedule)
+                if not pending:
+                    start_window()
+                if post_restart_failure:
+                    schedule = await fail_refresh()
                     current_target = await asyncio.to_thread(
                         authority.refresh_target, current_target, failed=True
                     )
@@ -758,11 +836,13 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                     )
                     if issuer.journal() != expected_events:
                         raise RuntimeError("issuer changed during worker failure checks")
-                    window["issuer_restored_at"] = time.time()
-                    issuer.configure(ttl=profile.initial_ttl)
-                    earliest = max(window["issuer_restored_at"], schedule["retry_at"])
-                    budget = window["retry_budget_seconds"] = 135
-                    fixture.save()
+                    retry_window = restore_issuer(schedule)
+                if retry_window is None:
+                    earliest = window["started_at"]
+                    budget = window["wait_budget_seconds"]
+                else:
+                    earliest, retry_deadline = retry_window
+                    budget = retry_deadline - time.monotonic()
                 worker = await mint(current["generation"], budget=budget)
                 expected_events.append(worker)
                 mints = [initial, current, worker]

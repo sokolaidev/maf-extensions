@@ -618,9 +618,11 @@ def main() -> int:
     control = {}
     with signed_gateway(args.config, control=control) as issuer:
         workspace = "q1833-" + uuid.uuid4().hex[:12]
-        client = Client(
-            workspace, issuer.token("admin", role="spike-admin", scopes="openshell:all"), args.image
-        )
+
+        def admin_token():
+            return issuer.token("admin", role="spike-admin", scopes="openshell:all")
+
+        client = Client(workspace, admin_token(), args.image)
         client.expected_version = "0.1.7"
         fixture = Fixture(client, report, args.report)
         created = False
@@ -644,7 +646,11 @@ def main() -> int:
 
                 asyncio.run(
                     measure_credential_recovery(
-                        fixture, args.egress_origin_ip, args.https_ca, control["gateway"]
+                        fixture,
+                        args.egress_origin_ip,
+                        args.https_ca,
+                        control["gateway"],
+                        admin_token=admin_token,
                     )
                 )
             elif args.credential_lifecycle:

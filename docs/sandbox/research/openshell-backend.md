@@ -152,7 +152,7 @@ Both clients started at revision 3 in [native run 45919896556](https://github.co
 
 ## Automatic credential refresh after gateway restart
 
-The native `--credential-recovery` run uses a second sandbox, provider and synthetic issuer for `restart_worker_refresh`. The two trials share a continuous origin journal. The worker trial uses 300-second bearers and a 180-second refresh window so that the original bearer can remain valid through both refusal checks.
+The native `--credential-recovery` run uses a second sandbox, provider and synthetic issuer for `restart_worker_refresh`. All recovery trials share a continuous origin journal. The controller obtains a short-lived workspace token before each trial, independently of the synthetic provider credentials under test. The worker trial uses 300-second bearers and a 180-second refresh window so that the original bearer can remain valid through both refusal checks.
 
 Before an orderly restart, the guest saves a working reference and one retired by reconfiguration. After verified runtime replacement, the original provider target must be installed. Fresh guest processes use the files to deliver generation 2 and confirm refusal of the retired reference. Only then does the controller wait up to 180 seconds for a third issuer request. It submits no policy, attachment, configuration or rotation request during the observation.
 
@@ -173,6 +173,14 @@ Only the issuer returns to normal. The controller waits up to 135 seconds for a 
 In the [OpenShell v0.1.7 native Linux run](https://github.com/sokolaidev/maf-extensions/actions/runs/52121535336/attempts/1) for [`a0a0641c2`](https://github.com/sokolaidev/maf-extensions/commit/a0a0641c2609d21916ec0243466bbd3f006c0a96), **the saved file delivered generation 2 during the failure and generation 3 after automatic retry**. The [recovery report](https://github.com/sokolaidev/maf-extensions/actions/runs/52121535336/artifacts/17981938213) records a retry scheduled for 60 seconds after the error. The issuer received the next request 120.00 seconds after the failed request. The saved file delivered the new bearer to the owned origin 10.14 seconds after that mint. These intervals describe one run.
 
 The retired file returned HTTP 500 with `credential_unavailable` and no origin event before, during and after the failure. Its original bearer had 132.9 seconds left at the last refusal. All nine retry cases and cleanup passed.
+
+## Pending credential retry across gateway restart
+
+The `restart_pending_retry` trial in `credential-recovery.json` reverses the order of the [post-restart failure trial](#automatic-retry-after-a-post-restart-refresh-failure). The synthetic issuer returns HTTP 503 to the original gateway’s scheduled refresh. Before shutdown the probe requires a retryable error with a future retry time and verifies installation of the environment for that failure. It uses a current observation receipt because recording the failure supersedes the earlier attachment target.
+
+The replacement must report the same installed provider target and the same refresh status before the original retry is due. Compare the status fingerprints in `retryable_failure` and `retained_retry` barriers. A different deadline, a cleared error or another issuer request during restart fails the trial. The controller restores only the synthetic issuer. It submits no further attachment, policy, configuration or rotation request to recover the credential.
+
+On the replacement, the saved guest file must deliver generation 2 before retry and a distinct generation 3 after a new issuer request under the same grant. The retired file must receive `credential_unavailable` at both checkpoints with no origin request while its bearer remains unexpired. Fresh guest processes make these observations. They leave continuous-guest handoff across gateways open.
 
 ## Saved references before explicit restoration
 
