@@ -50,7 +50,7 @@ from copy import copy, deepcopy
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from functools import WRAPPER_ASSIGNMENTS, partial
-from itertools import accumulate
+from itertools import accumulate, islice
 from math import ceil, isfinite
 from time import monotonic, time
 from types import CodeType, ModuleType
@@ -103,6 +103,7 @@ from ._media import MediaTokenEstimator, annotate_token_counts, structural_count
 from ._merge_coverage import LossyMerge, MergeCoverage
 from ._offload import off_loop, steps_locked
 from ._pass_seconds import (
+    WALK_MISSES_NAMED,
     PassSeconds,
     PassStage,
     WalkCount,
@@ -175,6 +176,7 @@ from ._record_replay import (
     journal_windows,
     keeps_state_in_dict,
     match_edit,
+    miss_reason,
     replacement_identity,
     source_key,
     source_key_lineage,
@@ -3372,9 +3374,24 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             logger.info("Compaction record edits tried and not found: %s", missed)
 
     def _note_walk_miss(
-        self, base: ReplayView, position: int, edit: RecordEdit, *, staged: bool, released: bool
+        self,
+        base: ReplayView,
+        view: ReplayView,
+        position: int,
+        edit: RecordEdit,
+        *,
+        released: bool,
     ) -> None:
+        # What is noted only feeds a line at INFO, and saying why reads the groups again.
+        if not logger.isEnabledFor(logging.INFO):
+            return
         earlier = self._walk_misses.get(position)
+        # The line names the lowest positions and counts the rest, so the rest need no reason.
+        lower = (other for other in self._walk_misses if other < position)
+        named = sum(1 for _ in islice(lower, WALK_MISSES_NAMED)) < WALK_MISSES_NAMED
+        # Before the count below, which can fingerprint messages the comparison had not.
+        reshape = edit.text is None
+        why = miss_reason(view, view.record_groups.get(reshape, []), edit, reshape) if named else ""
         # The walk built the set to get this far with members, so counting them reads nothing.
         available = self._available_record_members(base) if edit.members else set[str]()
         # Two records that read the same keep one fingerprint between them.
@@ -3385,9 +3402,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             len(available & members),
             len(members),
             edit.window is not None,
-            staged,
+            view is not base,
             released,
             1 if earlier is None else earlier.tries + 1,
+            why,
         )
 
     def _walk_note(self) -> str:
@@ -7593,13 +7611,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             counts[WalkCount.TRIED] += 1
             matched = self._match_record_edit(view, edit)
             if matched is None:
-                self._note_walk_miss(
-                    base,
-                    edit_index,
-                    edit,
-                    staged=view is not base,
-                    released=self._compared_released,
-                )
+                self._note_walk_miss(base, view, edit_index, edit, released=self._compared_released)
                 continue
             counts[WalkCount.MATCHED] += 1
             view, groups = matched

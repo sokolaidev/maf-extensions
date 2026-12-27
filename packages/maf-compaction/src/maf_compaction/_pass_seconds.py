@@ -124,14 +124,17 @@ class WalkMiss:
     released: bool
     #: Walks of the pass that tried it.
     tries: int = 1
+    #: Why the first comparison did not find it, as counts; empty when it cannot be said.
+    why: str = ""
 
 
 def walk_misses_summary(misses: dict[int, WalkMiss], edits: int) -> str:
     """The edits a pass tried and did not find, as its log line names them; nothing for none.
 
     Each as its journal position, ``kind:records``, ``present/members`` and its flags
-    (``k`` keyed, ``s`` staged, ``r`` released, ``-`` for none), and ``xN`` when more than one
-    walk tried it. After :data:`WALK_MISSES_NAMED` of them the rest are counted.
+    (``k`` keyed, ``s`` staged, ``r`` released, ``-`` for none), ``xN`` when more than one
+    walk tried it, and why it was not found. After :data:`WALK_MISSES_NAMED` of them the rest
+    are counted.
     """
     if not misses:
         return ""
@@ -144,9 +147,10 @@ def walk_misses_summary(misses: dict[int, WalkMiss], edits: int) -> str:
             if held
         )
         again = f" x{miss.tries}" if miss.tries > 1 else ""
+        why = f" {miss.why}" if miss.why else ""
         named.append(
             f"{position} {miss.kind}:{miss.records} {miss.present}/{miss.members} "
-            f"{flags or '-'}{again}"
+            f"{flags or '-'}{again}{why}"
         )
     more = len(misses) - len(named)
     return f"{len(misses)} of {edits}: " + ", ".join(named) + (f", +{more} more" if more else "")

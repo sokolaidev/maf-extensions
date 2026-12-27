@@ -11,7 +11,8 @@ from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
 
 import pytest
-from agent_framework import AgentSession, Message, create_harness_agent
+from agent_framework import AgentSession, Content, Message, create_harness_agent
+from agent_framework._compaction import EXCLUDED_KEY
 from test_call_carryover import (
     _HARNESS_CALLS,
     _budget,
@@ -43,7 +44,13 @@ from maf_compaction._pass_seconds import (
     walk_misses_summary,
     walk_summary,
 )
-from maf_compaction._record_replay import MessageKeyCache, ReplayView
+from maf_compaction._record_replay import (
+    MISS_NO_WINDOW,
+    MessageKeyCache,
+    RecordEdit,
+    ReplayView,
+    miss_reason,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -134,10 +141,12 @@ async def test_a_pass_line_counts_what_its_walks_of_the_record_edits_did(
 def test_unmatched_edits_are_named_by_position_with_what_the_walk_saw() -> None:
     misses = {
         7: WalkMiss("reshape", 30, 0, 60, keyed=False, staged=False, released=False),
-        2: WalkMiss("merge", 5, 4, 5, keyed=True, staged=True, released=True, tries=3),
+        2: WalkMiss("merge", 5, 4, 5, keyed=True, staged=True, released=True, tries=3, why="w=1"),
     }
 
-    assert walk_misses_summary(misses, 210) == "2 of 210: 2 merge:5 4/5 ksr x3, 7 reshape:30 0/60 -"
+    assert walk_misses_summary(misses, 210) == (
+        "2 of 210: 2 merge:5 4/5 ksr x3 w=1, 7 reshape:30 0/60 -"
+    )
     assert walk_misses_summary({}, 210) == ""
 
 
@@ -179,8 +188,120 @@ async def test_an_edit_tried_and_not_found_is_named_after_the_pass_line(
         again = f" x{tries}" if tries > 1 else ""
         assert (
             missed == f"{_MISSED}1 of {edits}: 0 {kind}:{lost.count} {members}/{members} s{again}"
+            f" groups={lost.count}/{lost.count}"
         )
     assert strategy._walk_misses == {}
+
+
+def _lost(sources: str, members: list[str], window: str | None = None) -> RecordEdit:
+    return RecordEdit(sources, 2, "merged", [], [], [], members, window)
+
+
+def test_an_edit_whose_key_several_windows_share_is_said_to_be_ambiguous() -> None:
+    view = ReplayView([])
+    groups = [{"start_index": index, "end_index": index} for index in range(9)]
+    view.windows.current[(False, 2)] = {"key": [0, 3, 7]}
+
+    assert miss_reason(view, groups, _lost("v2:key:", ["a"]), False) == "ambiguous=3"
+    # Another group list's windows, or another width's, are not this edit's, and an edit
+    # that keeps no fingerprints has nothing to place.
+    assert miss_reason(view, [], _lost("v2:key:", []), True) == MISS_NO_WINDOW
+
+
+async def test_an_edit_the_line_only_counts_is_given_no_reason(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    strategy, _, applied, _ = await _applied()
+    view = ReplayView(applied)
+    edit = strategy._record_order[0]
+    asked: list[RecordEdit] = []
+
+    order: list[str] = []
+    counted = type(strategy)._available_record_members
+
+    def reason(view: ReplayView, groups: object, edit: RecordEdit, kind: object) -> str:
+        asked.append(edit)
+        order.append("reason")
+        return "asked"
+
+    def count(base: ReplayView) -> set[str]:
+        order.append("count")
+        return counted(base)
+
+    assert edit.members
+    monkeypatch.setattr(_composed, "miss_reason", reason)
+    monkeypatch.setattr(type(strategy), "_available_record_members", staticmethod(count))
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        for position in range(WALK_MISSES_NAMED + 2):
+            strategy._note_walk_miss(view, view, position, edit, released=False)
+        assert len(asked) == WALK_MISSES_NAMED
+        # The reason reads what the comparison cached, so it is asked before the count adds to it.
+        assert order[:2] == ["reason", "count"]
+        assert [miss.why for miss in strategy._walk_misses.values()].count("") == 2
+        # A lower position tried again is still one of those named.
+        strategy._note_walk_miss(view, view, 3, edit, released=False)
+    assert len(asked) == WALK_MISSES_NAMED + 1 and strategy._walk_misses[3].tries == 2
+
+
+def test_windows_refused_over_reasoning_are_not_counted_as_ambiguous() -> None:
+    """Two windows hold the key and reasoning the edit excluded is included behind both."""
+    view = ReplayView([])
+    groups = [{"start_index": index, "end_index": index} for index in range(8)]
+    view.windows.current[(False, 2)] = {"key": [0, 3]}
+    view.windows.included_reasoning = {6: "thought"}
+
+    assert miss_reason(view, groups, _lost("v2:key:thought", ["a"]), False) == "reasoning"
+    # Behind the first of three only, the other two stand.
+    view.windows.current[(False, 2)] = {"key": [0, 3, 6]}
+    view.windows.included_reasoning = {2: "thought"}
+    assert miss_reason(view, groups, _lost("v2:key:thought", ["a"]), False) == "ambiguous=2"
+    # Reasoning the edit did not exclude refuses nothing.
+    view.windows.included_reasoning = {7: "another"}
+    assert miss_reason(view, groups, _lost("v2:key:thought", ["a"]), False) == "ambiguous=3"
+
+
+def test_an_older_key_is_counted_only_when_no_window_stood() -> None:
+    view = ReplayView([])
+    groups = [{"start_index": index, "end_index": index} for index in range(8)]
+    view.windows.current[(False, 2)] = {"key": [0, 3]}
+    view.windows.legacy[(False, 2)] = {"key": [5, 6]}
+
+    assert miss_reason(view, groups, _lost("v2:key:", ["a"]), False) == "ambiguous=2"
+    del view.windows.current[(False, 2)]
+    view.windows.legacy[(False, 2)]["key"].append(1)
+    assert miss_reason(view, groups, _lost("v2:key:", ["a"]), False) == "ambiguous=3"
+
+
+async def test_nothing_is_collected_for_the_line_when_info_is_off(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    strategy, _, _, handed = await _applied()
+    lost = strategy._record_order[0]
+    strategy._record_order[0] = dataclasses.replace(lost, sources="v2:none:", window=None)
+    strategy._walk_counts.clear()
+
+    with caplog.at_level(logging.WARNING, logger=_LOGGER):
+        strategy._replay_record_edits(copy.deepcopy(handed))
+
+    assert strategy._walk_counts[WalkCount.TRIED] > strategy._walk_counts[WalkCount.MATCHED]
+    assert strategy._walk_misses == {}
+
+
+def test_an_edit_no_window_holds_says_how_its_records_lie() -> None:
+    """Fingerprints are read from what the comparison cached: an unread message is not looked at."""
+    messages = [Message("assistant", [f"record {index}"]) for index in range(6)]
+    messages[1] = Message("tool", [Content.from_function_result(call_id="call", result="read")])
+    for hidden in (messages[1], messages[5]):
+        hidden.additional_properties[EXCLUDED_KEY] = True
+    view = ReplayView(messages)
+    view.message_keys.update({0: "a", 1: "other", 2: "b", 3: "a", 5: "b"})
+    groups = [{"start_index": index, "end_index": index} for index in range(6)]
+
+    said = miss_reason(view, groups, _lost("v2:key:", ["a", "b", "gone"]), False)
+
+    assert said == "groups=3/2 span=4 outside=1 copies=1 between=1 hidden=1 calls=1"
+    assert set(view.message_keys) == {0, 1, 2, 3, 5}
+    assert miss_reason(view, groups[2:3], _lost("v2:key:", ["b"]), False) == "groups=1/2"
 
 
 async def test_only_a_second_comparison_is_flagged_as_one() -> None:
