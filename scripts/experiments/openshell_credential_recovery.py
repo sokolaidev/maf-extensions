@@ -604,7 +604,7 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                 fixture.save()
                 return digest
 
-            async def mint(after=0, *, budget=30):
+            async def mint(after=0, *, budget: float = 30):
                 deadline = time.monotonic() + budget
                 while time.monotonic() < deadline:
                     value = issuer.snapshot()
@@ -770,16 +770,17 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                 record("barriers", schedule)
                 return schedule
 
-            def restore_issuer():
+            def restore_issuer(schedule):
                 issuer.configure(ttl=profile.initial_ttl)
                 window["issuer_restored_at"] = time.time()
                 window["retry_budget_seconds"] = 135
                 deadline = time.monotonic() + window["retry_budget_seconds"]
                 fixture.save()
-                return deadline
+                return max(window["issuer_restored_at"], schedule["retry_at"]), deadline
 
             receipt = await asyncio.to_thread(authority.provider, True)
             schedule = None
+            retry_window = None
             if pending:
                 start_window()
                 schedule = await fail_refresh()
@@ -811,7 +812,7 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                         raise RuntimeError("original pending retry unconfirmed after restart")
                     window["pending_confirmed_at"] = observed_at
                     record("barriers", {"retained_retry": retained})
-                    retry_deadline = restore_issuer()
+                    retry_window = restore_issuer(schedule)
                 await check(
                     "saved_before_worker_refresh", "saved", [current["authorization_sha256"]]
                 )
@@ -833,12 +834,12 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                     )
                     if issuer.journal() != expected_events:
                         raise RuntimeError("issuer changed during worker failure checks")
-                    retry_deadline = restore_issuer()
-                if schedule is None:
+                    retry_window = restore_issuer(schedule)
+                if retry_window is None:
                     earliest = window["started_at"]
                     budget = window["wait_budget_seconds"]
                 else:
-                    earliest = max(window["issuer_restored_at"], schedule["retry_at"])
+                    earliest, retry_deadline = retry_window
                     budget = retry_deadline - time.monotonic()
                 worker = await mint(current["generation"], budget=budget)
                 expected_events.append(worker)

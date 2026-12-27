@@ -651,15 +651,17 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
                 raise RuntimeError("detach failed")
             return NS(receipt_id="receipt") if attached else detach_receipt
 
-        def replace(self, *args, pending_retry=None):
+        def replace(self, *args, pending_retry: dict | None = None):
             target = "original-target"
             if pending:
+                assert pending_retry is not None
                 assert pending_retry["retryable_failure"] == failures[0]
                 target = self.refresh_target(target, failed=True)
                 if fault == "retry_during_restart":
                     failures.append(dict(failures[0]))
                 if fault == "late_restart":
-                    clock.time = lambda: pending_retry["retry_at"]
+                    retry_at = pending_retry["retry_at"]
+                    clock.time = lambda: retry_at
             else:
                 assert pending_retry is None
             events.append("replace")
