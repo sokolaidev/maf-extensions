@@ -7896,6 +7896,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             return None
         self._compared_released = True
         annotate_message_groups(candidate.messages)
+        # Not by its records here: another edit may have excluded the ones put back.
         matched = match_edit(
             candidate.messages,
             groups_for(candidate.messages, replay=True),

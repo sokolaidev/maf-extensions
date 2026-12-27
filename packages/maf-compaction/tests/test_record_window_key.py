@@ -10,13 +10,14 @@ one by the first replay that finds it.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from dataclasses import replace
 
 import pytest
 from agent_framework import Content, Message
-from agent_framework._compaction import EXCLUDED_KEY
+from agent_framework._compaction import EXCLUDED_KEY, set_excluded
 from test_combined_note_followups import _merge_first_two, _round
 from test_record_budget import _history, _record_pair, _sent, _strategy, _Summarizer
 
@@ -135,6 +136,33 @@ async def test_without_a_window_key_the_same_rewrite_is_found_by_its_records() -
     warm._walk_counts.clear()
     assert warm._replay_record_edits(again)
     assert not warm._walk_counts[WalkCount.REKEYED]
+
+
+async def test_an_edit_is_not_found_by_records_put_back_for_the_comparison() -> None:
+    """Records put back for the second comparison may be another edit's to exclude.
+
+    One of the merge's records is included again on a list that still excludes the other. With
+    its window key the merge is found on the copy that puts both back; without one it is not,
+    because records another edit excluded would name that edit's window as this one's.
+    """
+    strategy = _strategy(_Summarizer(), budget=100_000, share=0.001, cap=None)
+    messages = _conversation()
+    assert await _merge_first_two(strategy, messages) == "accepted"
+    later = copy.deepcopy(messages)
+    _rewrite_result(later, "ta", "[shortened: read this resource again if it is needed]")
+    set_excluded(_message(later, "rec0_call"), excluded=False)
+    keyed = _restored(strategy)
+    keyed._walk_counts.clear()
+    assert keyed._replay_record_edits(copy.deepcopy(later))
+    assert keyed._walk_counts[WalkCount.RECOVERED] == 1
+    cold = _restored(strategy, windows=False)
+    cold._walk_counts.clear()
+
+    assert not cold._replay_record_edits(later)
+
+    assert cold._walk_counts[WalkCount.RECOVERED] == 1
+    assert not cold._walk_counts[WalkCount.REKEYED]
+    assert cold._record_order[0].window is None
 
 
 @pytest.mark.parametrize("what", ["record", "a record between", "an older key", "a window key"])
