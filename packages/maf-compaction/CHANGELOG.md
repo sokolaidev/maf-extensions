@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.46.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.45.0...maf-compaction-v0.46.0) (2026-12-27)
+
+
+### Features
+
+* **maf-compaction:** name the record edits a pass tried and did not find ([#3714](https://github.com/sokolaidev/maf-extensions/issues/3714)) ([b18d5e7](https://github.com/sokolaidev/maf-extensions/commit/b18d5e74ddca8ec82bf4ad20205d2f6c6d008809))
+* **maf-compaction:** the value-free report carries each oversize group's size ([#3716](https://github.com/sokolaidev/maf-extensions/issues/3716)) ([ea1fdbc](https://github.com/sokolaidev/maf-extensions/commit/ea1fdbc9775469cace8e99e8a3d294e469cb67d7))
+
 ## [0.45.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.44.5...maf-compaction-v0.45.0) (2026-12-26)
 
 
