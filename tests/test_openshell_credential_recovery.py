@@ -340,36 +340,44 @@ def test_only_restart_worker_uses_the_earlier_refresh_window(probe, monkeypatch)
     monkeypatch.setattr(base, "build_profile", declaration)
     client = NS(pb=NS(PROVIDER_CREDENTIAL_REFRESH_STRATEGY_OAUTH2_CLIENT_CREDENTIALS=4))
     issuer = NS(refresh_token=False, url="https://issuer.test/token")
-    for profile, window in (
-        (probe.HTTPSRefreshProfile(issuer), 75),
-        (probe.RestartWorkerProfile(issuer), 180),
+    for profile, window, lifetime in (
+        (probe.HTTPSRefreshProfile(issuer), 75, 300),
+        (probe.RestartWorkerProfile(issuer), 180, 300),
+        (probe.RestartRetryProfile(issuer), 300, 420),
     ):
         refresh = profile.build_profile(client).credentials[0].refresh
         assert refresh.refresh_before.seconds == window
-        assert refresh.max_lifetime.seconds == profile.initial_ttl == 300
+        assert refresh.max_lifetime.seconds == profile.initial_ttl == lifetime
 
 
 def test_recovery_profiles_share_one_origin_journal(probe, monkeypatch):
     trials = []
 
-    async def trial(*args, origin, worker_refresh):
-        trials.append((origin, worker_refresh))
+    async def trial(*args, origin, section):
+        trials.append((origin, section))
 
     monkeypatch.setattr(probe, "measure_recovery_trial", trial)
     asyncio.run(probe.measure_credential_recovery(object(), "192.0.2.1", "ca.pem", object()))
-    assert [worker for _, worker in trials] == [False, True]
-    assert trials[0][0] is trials[1][0]
+    assert [section for _, section in trials] == [
+        "credential_recovery",
+        "restart_worker_refresh",
+        "restart_worker_retry",
+    ]
+    assert all(origin is trials[0][0] for origin, _ in trials)
 
 
 INTERRUPTED_CASES = {"saved_reference_before_restart", "replacement_reference_reaches_origin"}
 
 
-def run_trial(probe, monkeypatch, tmp_path, fault, *, worker_refresh, expected_error):
-    section = "restart_worker_refresh" if worker_refresh else "credential_recovery"
+def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
+    worker_refresh = section != "credential_recovery"
+    retry = section == "restart_worker_retry"
+    failures = []
     state = {"epoch": 0, "attached": True, "replaced": False, "restored": False, "sequence": 0}
     events, hits, mints, snapshots = [], [], [], []
     owner = {"name": "owned", "sandbox_id": "identity", "containers": ["launch-supervisor"]}
-    fixture = NS(client=NS(image="image"), owners=[owner], report={})
+    pb = NS(PROVIDER_CREDENTIAL_REFRESH_RECOVERY_ACTION_RETRY=1)
+    fixture = NS(client=NS(image="image", pb=pb), owners=[owner], report={})
     detach_receipt = NS(receipt_id="detached")
     fixture.save = lambda: snapshots.append(copy.deepcopy(fixture.report))
 
@@ -378,11 +386,11 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, worker_refresh, expected_e
         mints.append(
             {
                 "mode": "ok",
-                "at": time.time(),
+                "at": clock.time(),
                 "grant_number": 1,
                 "generation": generation,
                 "authorization_sha256": f"token-{generation}",
-                "expires_at": time.time() + 300,
+                "expires_at": clock.time() + (420 if retry else 300),
             }
         )
 
@@ -390,17 +398,31 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, worker_refresh, expected_e
     monkeypatch.setattr(probe, "time", clock)
 
     class Issuer:
+        mode = "ok"
+
         def __enter__(self):
             return self
 
         def __exit__(self, *args):
             events.append("issuer-closed")
 
+        def configure(self, *, mode="ok", ttl):
+            assert retry and ttl == 420 and state["replaced"] and len(mints) == 2
+            if mode == "ok":
+                assert self.mode == "temporarily_unavailable" and len(failures) == 1
+                events.append("issuer-restored")
+            self.mode = mode
+
         def snapshot(self):
             if worker_refresh and state["replaced"] and len(mints) == 2:
                 if fault == "no_refresh":
                     clock.monotonic = lambda: time.monotonic() + 181
                 else:
+                    if retry:
+                        assert events[-1] == "issuer-restored"
+                        if fault != "early_retry":
+                            clock.time = lambda: time.time() + 61
+                            clock.time_ns = lambda: time.time_ns() + 61_000_000_000
                     events.append("worker-mint")
                     issue_token()
                     if fault == "reused_bearer":
@@ -410,9 +432,23 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, worker_refresh, expected_e
             return dict(mints[-1])
 
         def journal(self):
-            return list(mints)
+            if self.mode == "temporarily_unavailable" and not failures:
+                if fault == "missing_failure":
+                    clock.monotonic = lambda: time.monotonic() + 181
+                    return list(mints)
+                events.append("worker-failure")
+                failures.append(
+                    {
+                        "mode": self.mode,
+                        "valid_material": True,
+                        "grant_number": 2 if fault == "failed_grant" else 1,
+                        "at": clock.time(),
+                    }
+                )
+            return [*mints[:2], *failures, *mints[2:]]
 
     class Profile:
+        initial_ttl = 420 if retry else 300
         env_key = "TEST_RECOVERY_REFERENCE"
 
         def __init__(self, issuer):
@@ -432,6 +468,20 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, worker_refresh, expected_e
             issue_token()
 
         def refresh_status(self, client):
+            if failures and len(mints) == 2:
+                at = int(failures[0]["at"])
+                return Message(
+                    status="error",
+                    failure_code="oauth_token_endpoint_retryable",
+                    recovery_action=0 if fault == "permanent_failure" else 1,
+                    HasField=lambda name: (
+                        not (name == "next_refresh_time" and fault == "no_schedule")
+                    ),
+                    last_error_time=NS(
+                        seconds=at - (60 if fault == "stale_failure" else 0), nanos=0
+                    ),
+                    next_refresh_time=NS(seconds=at + 60, nanos=0),
+                )
             expires = mints[-1]["expires_at"]
             if fault == "stale_status" and len(mints) == 3:
                 expires -= 60
@@ -491,6 +541,15 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, worker_refresh, expected_e
                 refusal = "credential_unavailable"
             elif url.path == "/outside":
                 refusal = "credential_endpoint_mismatch"
+        if case["case"].endswith("_during_worker_failure"):
+            assert failures and "issuer-restored" not in events
+            events.append(case["case"])
+            if reference.endswith("epoch-2") and fault == "saved_lost":
+                refusal = "credential_unavailable"
+            if reference.endswith("epoch-1") and fault == "retired_revived":
+                refusal = None
+            if fault == "second_failure" and case["case"] == "retired_during_worker_failure":
+                failures.append(dict(failures[0]))
         if case["case"].endswith("_worker_refresh"):
             assert state["replaced"] and not state["restored"]
             events.append(case["case"])
@@ -619,7 +678,7 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, worker_refresh, expected_e
                 monkeypatch.setenv(
                     Profile.env_key, "openshell:resolve:epoch-" + str(state["epoch"])
                 )
-            return NS(receipt_id="new"), "spec", state["sequence"]
+            return NS(receipt_id="new", desired="restored-target"), "spec", state["sequence"]
 
         def attest(self, receipt, attached, before, runtime, spec, accepted, **kwargs):
             events.append("attest")
@@ -631,15 +690,21 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, worker_refresh, expected_e
                 raise RuntimeError("stale authority")
             return state["sequence"]
 
-        def rotation_target(self, receipt):
+        def refresh_target(self, previous, *, failed=False):
+            if failed:
+                assert retry and previous == "original-target" and len(failures) == 1
+                events.append("failure-target")
+                return "failed-target"
             if worker_refresh:
-                assert receipt.desired == "original-target"
+                assert previous == ("failed-target" if retry else "original-target")
             events.append("rotation-target")
             return "pinned-target"
 
         def attest_current(self, target, before, runtime, spec, accepted, **kwargs):
             if state["restored"] or "rotation-target" in events:
                 assert target == "pinned-target"
+            elif failures:
+                assert target == "failed-target"
             else:
                 assert target == before.receipt.desired
                 if isinstance(accepted, NS):
@@ -692,6 +757,7 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, worker_refresh, expected_e
     monkeypatch.setattr(probe, "TokenIssuer", Issuer)
     monkeypatch.setattr(probe, "HTTPSRefreshProfile", Profile)
     monkeypatch.setattr(probe, "RestartWorkerProfile", Profile)
+    monkeypatch.setattr(probe, "RestartRetryProfile", Profile)
     monkeypatch.setattr(probe, "CredentialRecovery", Authority)
     monkeypatch.setattr(
         probe.socket, "getaddrinfo", lambda *args: [(None, None, None, None, ("192.0.2.1", 8443))]
@@ -711,7 +777,7 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, worker_refresh, expected_e
         hits.append({"path": "/previous-trial"})
         origin.advance(list(hits))
     trial = probe.measure_recovery_trial(
-        fixture, "192.0.2.1", "ca.pem", object(), origin=origin, worker_refresh=worker_refresh
+        fixture, "192.0.2.1", "ca.pem", object(), origin=origin, section=section
     )
     if expected_error is not None:
         with pytest.raises(RuntimeError, match=expected_error):
@@ -776,7 +842,7 @@ def test_complete_matrix_preserves_reference_binding_and_cleanup(
         monkeypatch,
         tmp_path,
         fault,
-        worker_refresh=False,
+        section="credential_recovery",
         expected_error="." if expected_failure else None,
     )
     failed_case = {
@@ -860,7 +926,7 @@ def test_restart_worker_requires_independent_mint_and_both_saved_files(
     probe, monkeypatch, tmp_path, fault, error
 ):
     report, events = run_trial(
-        probe, monkeypatch, tmp_path, fault, worker_refresh=True, expected_error=error
+        probe, monkeypatch, tmp_path, fault, section="restart_worker_refresh", expected_error=error
     )
     assert "restore" not in events
     assert {"path": "/previous-trial"} not in report["origin_journal"]
@@ -877,6 +943,63 @@ def test_restart_worker_requires_independent_mint_and_both_saved_files(
         assert report["restarts"][-1]["completed"]
         assert report["worker_refresh"]["generation"] == 3
         assert set(report["references"]) == {"saved", "retired"}
+        assert [case["attempts"][0]["result"] for case in report["cases"][-4:]] == [
+            "token-2",
+            "credential_unavailable",
+            "token-3",
+            "credential_unavailable",
+        ]
+
+
+@pytest.mark.parametrize(
+    ("fault", "error"),
+    [
+        (None, None),
+        ("missing_failure", "worker failure and retry schedule did not converge"),
+        ("failed_grant", "unexpected issuer history before worker retry"),
+        ("permanent_failure", "worker did not schedule a retry"),
+        ("no_schedule", "worker did not schedule a retry"),
+        ("stale_failure", "schedule does not match the failure"),
+        ("saved_lost", "saved_during_worker_failure"),
+        ("retired_revived", "retired_during_worker_failure"),
+        ("second_failure", "issuer changed during worker failure checks"),
+        ("early_retry", "unexpected issuer history during restart worker refresh"),
+        ("no_refresh", "issuer and refresh status did not converge"),
+        ("wrong_grant", "unexpected issuer history during restart worker refresh"),
+        ("worker_stale", "saved_after_worker_refresh"),
+        ("worker_revived", "retired_after_worker_refresh"),
+    ],
+)
+def test_restart_retry_requires_one_failure_and_fresh_delivery(
+    probe, monkeypatch, tmp_path, fault, error
+):
+    report, events = run_trial(
+        probe, monkeypatch, tmp_path, fault, section="restart_worker_retry", expected_error=error
+    )
+    if error is None:
+        window = events[events.index("replace") + 1 : events.index("detach")]
+        assert [event for event in window if event != "attest"] == [
+            "saved_before_worker_refresh",
+            "retired_before_worker_refresh",
+            "worker-failure",
+            "failure-target",
+            "saved_during_worker_failure",
+            "retired_during_worker_failure",
+            "issuer-restored",
+            "worker-mint",
+            "rotation-target",
+            "saved_after_worker_refresh",
+            "retired_after_worker_refresh",
+        ]
+        assert [event["mode"] for event in report["issuer_events"]] == [
+            "ok",
+            "ok",
+            "temporarily_unavailable",
+            "ok",
+        ]
+        (schedule,) = [b for b in report["barriers"] if "retryable_failure" in b]
+        assert schedule["retryable_failure"] == report["issuer_events"][2]
+        assert schedule["retry_at"] <= report["worker_refresh"]["minted_at"]
         assert [case["attempts"][0]["result"] for case in report["cases"][-4:]] == [
             "token-2",
             "credential_unavailable",
@@ -1015,9 +1138,18 @@ def test_pre_restoration_requires_two_timely_reports_for_one_installed_target(
 
 @pytest.mark.parametrize(
     "fault",
-    [None, "attachment_epoch", "config_revision", "policy_hash", "provider_id", "unchanged"],
+    [
+        None,
+        "attachment_epoch",
+        "config_revision",
+        "policy_hash",
+        "provider_id",
+        "unchanged",
+        "provider_resource_version",
+    ],
 )
-def test_rotation_pins_only_a_new_environment_target(probe, monkeypatch, fault):
+@pytest.mark.parametrize("failed", [False, True])
+def test_refresh_pins_only_a_new_environment_target(probe, monkeypatch, fault, failed):
     records = []
     authority = probe.CredentialRecovery(
         NS(client=NS(), owners=[{"name": "owned-name", "sandbox_id": "owned"}]),
@@ -1026,16 +1158,19 @@ def test_rotation_pins_only_a_new_environment_target(probe, monkeypatch, fault):
         lambda kind, row: records.append(row),
     )
     previous, current = desired(1), desired(1 if fault == "unchanged" else 2)
+    if failed and fault != "provider_resource_version":
+        current.provider_resource_version = previous.provider_resource_version
     if fault in ("attachment_epoch", "config_revision", "policy_hash", "provider_id"):
         setattr(current, fault, "foreign")
     authority.current_status = lambda: NS(receipt=NS(desired=current))
     ticks = iter([0, 31])
     monkeypatch.setattr(probe.time, "monotonic", lambda: next(ticks))
-    if fault:
+    if fault and (failed or fault != "provider_resource_version"):
         with pytest.raises(RuntimeError):
-            authority.rotation_target(NS(desired=previous))
+            authority.refresh_target(previous, failed=failed)
     else:
-        assert authority.rotation_target(NS(desired=previous)) == current
+        assert authority.refresh_target(previous, failed=failed) == current
+        assert ("failure_target" if failed else "rotation_target") in records[0]
         assert records[0]["previous_env_revision"] == 1
         assert records[0]["current_env_revision"] == 2
 

@@ -162,6 +162,18 @@ In the [OpenShell v0.1.7 native Linux run](https://github.com/sokolaidev/maf-ext
 
 All seven worker cases, all 17 explicit restoration cases and cleanup passed. The separate HTTP policy transition step failed when a concurrent modification prevented a policy write. This observation covers one scheduled refresh with synthetic client credentials and fresh guest processes. It leaves continuous-guest handoff across gateways open.
 
+## Automatic retry after a post-restart refresh failure
+
+The `restart_worker_retry` trial in `credential-recovery.json` uses its own provider, sandbox and synthetic issuer. Both saved references must give the same baseline results as in the [successful worker trial](#automatic-credential-refresh-after-gateway-restart). A 420-second bearer lifetime and a 300-second refresh window keep the first refresh due after 120 seconds and leave time for a retry before either original bearer expires.
+
+The issuer returns HTTP 503 with `temporarily_unavailable` on the first scheduled request after replacement. The trial requires exactly one valid request under the original grant and a matching retryable error with a later scheduled retry. OpenShell [persists the failed refresh](https://github.com/ai-openshell/openshell/blob/5d25211b25a8fc887e8d5c606d57d6ab22f1d76c/crates/openshell-server/src/provider_refresh.rs#L782-L815) and [includes the refresh state version in the environment revision](https://github.com/ai-openshell/openshell/blob/5d25211b25a8fc887e8d5c606d57d6ab22f1d76c/crates/openshell-server/src/grpc/policy.rs#L3429-L3457). The probe requires installation of that changed environment with the provider version, attachment and policy unchanged. While the issuer is unavailable, the saved file must deliver generation 2 at the owned HTTPS origin. The retired file must receive `credential_unavailable` with no origin request.
+
+Only the issuer returns to normal. The controller waits up to 135 seconds for a distinct generation 3 under the same grant, checks its expiry against refresh status and requires another provider environment change on the same replacement runtime. The saved file must now deliver generation 3 and the retired file must still be refused while its bearer remains unexpired. These observations use fresh guest processes. They leave supervisor handoff and production identity unqualified.
+
+In the [OpenShell v0.1.7 native Linux run](https://github.com/sokolaidev/maf-extensions/actions/runs/52121535336/attempts/1) for [`a0a0641c2`](https://github.com/sokolaidev/maf-extensions/commit/a0a0641c2609d21916ec0243466bbd3f006c0a96), **the saved file delivered generation 2 during the failure and generation 3 after automatic retry**. The [recovery report](https://github.com/sokolaidev/maf-extensions/actions/runs/52121535336/artifacts/17981938213) records a retry scheduled for 60 seconds after the error. The issuer received the next request 120.00 seconds after the failed request. The saved file delivered the new bearer to the owned origin 10.14 seconds after that mint. These intervals describe one run.
+
+The retired file returned HTTP 500 with `credential_unavailable` and no origin event before, during and after the failure. Its original bearer had 132.9 seconds left at the last refusal. All nine retry cases and cleanup passed.
+
 ## Saved references before explicit restoration
 
 The credential recovery probe reads two guest files after an orderly gateway restart replaces the runtime. It waits for advancing READY reports for the original provider target. With readiness unconfirmed or the target changed, both files remain untested.
