@@ -678,7 +678,7 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
                 monkeypatch.setenv(
                     Profile.env_key, "openshell:resolve:epoch-" + str(state["epoch"])
                 )
-            return NS(receipt_id="new"), "spec", state["sequence"]
+            return NS(receipt_id="new", desired="restored-target"), "spec", state["sequence"]
 
         def attest(self, receipt, attached, before, runtime, spec, accepted, **kwargs):
             events.append("attest")
@@ -690,15 +690,21 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
                 raise RuntimeError("stale authority")
             return state["sequence"]
 
-        def rotation_target(self, receipt):
+        def refresh_target(self, previous, *, failed=False):
+            if failed:
+                assert retry and previous == "original-target" and len(failures) == 1
+                events.append("failure-target")
+                return "failed-target"
             if worker_refresh:
-                assert receipt.desired == "original-target"
+                assert previous == ("failed-target" if retry else "original-target")
             events.append("rotation-target")
             return "pinned-target"
 
         def attest_current(self, target, before, runtime, spec, accepted, **kwargs):
             if state["restored"] or "rotation-target" in events:
                 assert target == "pinned-target"
+            elif failures:
+                assert target == "failed-target"
             else:
                 assert target == before.receipt.desired
                 if isinstance(accepted, NS):
@@ -976,6 +982,7 @@ def test_restart_retry_requires_one_failure_and_fresh_delivery(
             "saved_before_worker_refresh",
             "retired_before_worker_refresh",
             "worker-failure",
+            "failure-target",
             "saved_during_worker_failure",
             "retired_during_worker_failure",
             "issuer-restored",
@@ -1131,9 +1138,18 @@ def test_pre_restoration_requires_two_timely_reports_for_one_installed_target(
 
 @pytest.mark.parametrize(
     "fault",
-    [None, "attachment_epoch", "config_revision", "policy_hash", "provider_id", "unchanged"],
+    [
+        None,
+        "attachment_epoch",
+        "config_revision",
+        "policy_hash",
+        "provider_id",
+        "unchanged",
+        "provider_resource_version",
+    ],
 )
-def test_rotation_pins_only_a_new_environment_target(probe, monkeypatch, fault):
+@pytest.mark.parametrize("failed", [False, True])
+def test_refresh_pins_only_a_new_environment_target(probe, monkeypatch, fault, failed):
     records = []
     authority = probe.CredentialRecovery(
         NS(client=NS(), owners=[{"name": "owned-name", "sandbox_id": "owned"}]),
@@ -1142,16 +1158,19 @@ def test_rotation_pins_only_a_new_environment_target(probe, monkeypatch, fault):
         lambda kind, row: records.append(row),
     )
     previous, current = desired(1), desired(1 if fault == "unchanged" else 2)
+    if failed and fault != "provider_resource_version":
+        current.provider_resource_version = previous.provider_resource_version
     if fault in ("attachment_epoch", "config_revision", "policy_hash", "provider_id"):
         setattr(current, fault, "foreign")
     authority.current_status = lambda: NS(receipt=NS(desired=current))
     ticks = iter([0, 31])
     monkeypatch.setattr(probe.time, "monotonic", lambda: next(ticks))
-    if fault:
+    if fault and (failed or fault != "provider_resource_version"):
         with pytest.raises(RuntimeError):
-            authority.rotation_target(NS(desired=previous))
+            authority.refresh_target(previous, failed=failed)
     else:
-        assert authority.rotation_target(NS(desired=previous)) == current
+        assert authority.refresh_target(previous, failed=failed) == current
+        assert ("failure_target" if failed else "rotation_target") in records[0]
         assert records[0]["previous_env_revision"] == 1
         assert records[0]["current_env_revision"] == 2
 

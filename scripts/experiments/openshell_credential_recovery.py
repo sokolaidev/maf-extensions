@@ -126,12 +126,12 @@ class CredentialRecovery(RestartAuthority):
         self.current()
         return current_provider_status(self.client, self.name, self.identity, self.profile)
 
-    def rotation_target(self, receipt):
-        """Pin the new environment target without treating the superseded receipt as installed."""
+    def refresh_target(self, previous, *, failed=False):
+        """Pin the environment after a refresh state change, including a recorded failure."""
         deadline = time.monotonic() + 30
         while True:
             status = self.current_status()
-            target, previous = status.receipt.desired, receipt.desired
+            target = status.receipt.desired
             unchanged = (
                 "sandbox_id",
                 "sandbox",
@@ -140,8 +140,10 @@ class CredentialRecovery(RestartAuthority):
                 "config_revision",
                 "policy_hash",
             )
+            if failed:
+                unchanged += ("provider_resource_version",)
             if any(getattr(target, field) != getattr(previous, field) for field in unchanged):
-                raise RuntimeError("rotation changed authority outside the provider environment")
+                raise RuntimeError("refresh changed authority outside the provider environment")
             if (
                 target.provider_env_revision
                 and target.provider_env_revision != previous.provider_env_revision
@@ -149,14 +151,16 @@ class CredentialRecovery(RestartAuthority):
                 self.record(
                     "barriers",
                     {
-                        "rotation_target": protobuf_evidence(target, "desired"),
+                        "failure_target" if failed else "rotation_target": protobuf_evidence(
+                            target, "desired"
+                        ),
                         "previous_env_revision": previous.provider_env_revision,
                         "current_env_revision": target.provider_env_revision,
                     },
                 )
                 return target
             if time.monotonic() >= deadline:
-                raise RuntimeError("rotation environment target did not change")
+                raise RuntimeError("refresh environment target did not change")
             time.sleep(0.1)
 
     def observe_before_restoration(self, before, runtime, spec, boundary):
@@ -743,6 +747,9 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                     )
                     expected_events.append(schedule["retryable_failure"])
                     record("barriers", schedule)
+                    current_target = await asyncio.to_thread(
+                        authority.refresh_target, current_target, failed=True
+                    )
                     await check(
                         "saved_during_worker_failure", "saved", [current["authorization_sha256"]]
                     )
@@ -768,9 +775,7 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                 ):
                     raise RuntimeError("unexpected issuer history during restart worker refresh")
                 window.update(generation=worker["generation"], minted_at=worker["at"])
-                current_target = await asyncio.to_thread(
-                    authority.rotation_target, accepted.receipt
-                )
+                current_target = await asyncio.to_thread(authority.refresh_target, current_target)
                 await check("saved_after_worker_refresh", "saved", [worker["authorization_sha256"]])
                 await check("retired_after_worker_refresh", "retired", ["credential_unavailable"])
                 await reconcile(expected=[])
@@ -853,7 +858,7 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
             await check("no_implicit_credential", None, ["anonymous"])
             await asyncio.to_thread(profile.rotate, fixture.client)
             rotated = await mint(recovered["generation"])
-            current_target = await asyncio.to_thread(authority.rotation_target, receipt)
+            current_target = await asyncio.to_thread(authority.refresh_target, receipt.desired)
             await check(
                 "rotation_after_recovery",
                 "replacement",
