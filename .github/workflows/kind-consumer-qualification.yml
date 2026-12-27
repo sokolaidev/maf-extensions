@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: Published image profile to requalify
+        description: Published profile or retry-rehearsal (intentionally fails Shell on attempt 1)
         type: choice
-        options: [all, azure-diagrams, azure-pricing, antivirus, document, document-export, drawio, drawio-export, shell, bicep, bicep-avm, terraform-random, opentofu-random, terraform-avm]
+        options: [all, azure-diagrams, azure-pricing, antivirus, document, document-export, drawio, drawio-export, shell, bicep, bicep-avm, terraform-random, opentofu-random, terraform-avm, retry-rehearsal]
         default: all
       source:
         description: Full merged consumer commit SHA (empty uses this main revision)
@@ -59,6 +59,13 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.select.outputs.matrix) }}
     steps:
+      - name: Rehearse a qualification failure before any Shell transfer
+        if: >-
+          github.event_name == 'workflow_dispatch' && inputs.profile == 'retry-rehearsal' &&
+          github.run_attempt == '1' && matrix.profile == 'shell'
+        run: |
+          echo "::error::Intentional Shell failure. Wait for antivirus signing, then rerun failed jobs."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}

@@ -510,6 +510,26 @@ def test_validate_emits_explicit_signing_decision(tmp_path, monkeypatch, sign):
     assert output.read_text("utf-8") == f"sign={str(sign).lower()}\n"
 
 
+@pytest.mark.workflow
+def test_retry_rehearsal_selects_only_two_published_docker_profiles(monkeypatch, tmp_path):
+    current = {name: name for name in ("antivirus", "shell", "document")}
+    catalogue = {"current": current, "releases": {name: CANDIDATE for name in current}}
+    monkeypatch.setattr(
+        workflow,
+        "History",
+        lambda: SimpleNamespace(head=lambda: SimpleNamespace(catalogue=catalogue)),
+    )
+    monkeypatch.setattr(consumer, "inputs", lambda *args: {})
+    monkeypatch.setitem(consumer.BACKENDS, "shell", ("docker", "wslc"))
+    assert workflow.selection(tmp_path, "", "retry-rehearsal", "a" * 40) == [
+        {"package": "maf-sandbox-antivirus", "profile": "antivirus", "backend": "docker"},
+        {"package": "maf-sandbox-shell", "profile": "shell", "backend": "docker"},
+    ]
+    del current["antivirus"]
+    with pytest.raises(ValueError, match="requires both"):
+        workflow.selection(tmp_path, "", "retry-rehearsal", "a" * 40)
+
+
 def test_selection_ignores_metadata_but_selects_backend_changes(repo, monkeypatch):
     root, base = repo
     catalogue = {"current": {"shell": "shell/0.1.0"}, "releases": {"shell/0.1.0": CANDIDATE}}
@@ -791,8 +811,9 @@ def test_workflow_separates_execution_from_signing_and_never_publishes_images():
     value = yaml.safe_load((root / consumer.WORKFLOW).read_text("utf-8"))
     events = value.get("on", value.get(True))
     assert set(events) == {"push", "workflow_run", "workflow_dispatch"}
-    options = events["workflow_dispatch"]["inputs"]["profile"]["options"]
-    assert set(options) == {"all", *consumer.BACKENDS}
+    profile = events["workflow_dispatch"]["inputs"]["profile"]
+    assert profile["default"] == "all"
+    assert set(profile["options"]) == {"all", "retry-rehearsal", *consumer.BACKENDS}
     assert consumer.KIND_IMAGES["maf-sandbox-diagram"] == ("azure-diagrams",)
     assert events["push"]["branches"] == ["main"]
     assert "id-token" not in value["permissions"]
@@ -807,6 +828,17 @@ def test_workflow_separates_execution_from_signing_and_never_publishes_images():
             assert permissions["attestations"] == "read"
     assert jobs["attest"]["permissions"]["id-token"] == "write"
     assert jobs["attest"]["needs"] == ["select", "qualify"]
+    assert jobs["qualify"]["strategy"]["fail-fast"] is False
+    rehearsal = jobs["qualify"]["steps"][0]
+    assert (
+        rehearsal["if"].split()
+        == (
+            "github.event_name == 'workflow_dispatch' && inputs.profile == 'retry-rehearsal' "
+            "&& github.run_attempt == '1' && matrix.profile == 'shell'"
+        ).split()
+    )
+    assert rehearsal["run"].strip().endswith("exit 1")
+    assert not rehearsal.get("continue-on-error")
     upload = next(
         step
         for step in jobs["qualify"]["steps"]
