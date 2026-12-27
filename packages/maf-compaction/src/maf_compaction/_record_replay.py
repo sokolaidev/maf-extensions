@@ -1165,6 +1165,18 @@ def _notes_before(messages: list[Message]) -> list[int]:
     return counts
 
 
+def _included_reasoning(windows: ReplayWindows, messages: list[Message]) -> dict[int, str | None]:
+    """Where ``messages`` include reasoning, and each one's key: read once for ``windows``."""
+    if windows.included_reasoning is None:
+        windows.included_reasoning = {
+            index: _reasoning_key(message)
+            for index, message in enumerate(messages)
+            if not message.additional_properties.get(EXCLUDED_KEY, False)
+            and any(content.type == "text_reasoning" for content in message.contents)
+        }
+    return windows.included_reasoning
+
+
 def replay_match(
     messages: list[Message],
     groups: list[dict[str, Any]],
@@ -1196,14 +1208,7 @@ def replay_match(
             wanted.setdefault((key, count), []).append(
                 (certificate, set(excluded.split(",")) if excluded else set())
             )
-    if windows.included_reasoning is None:
-        windows.included_reasoning = {
-            index: _reasoning_key(message)
-            for index, message in enumerate(messages)
-            if not message.additional_properties.get(EXCLUDED_KEY, False)
-            and any(content.type == "text_reasoning" for content in message.contents)
-        }
-    included_reasoning = windows.included_reasoning
+    included_reasoning = _included_reasoning(windows, messages)
 
     def consider(found: list[tuple[str, set[str]]], run: list[dict[str, Any]], count: int) -> None:
         for certificate, excluded in found:
@@ -1356,10 +1361,9 @@ def match_members(
     named = edit.sources.partition(":")[2].partition(":")[2]
     excluded = set(named.split(",")) if named else set[str]()
     if excluded and any(
-        _reasoning_key(message) in excluded
-        for message in view.messages[window[-1]["end_index"] + 1 :]
-        if not message.additional_properties.get(EXCLUDED_KEY, False)
-        and any(content.type == "text_reasoning" for content in message.contents)
+        identity in excluded
+        for index, identity in _included_reasoning(view.windows, view.messages).items()
+        if index > window[-1]["end_index"]
     ):
         return None
     return window
