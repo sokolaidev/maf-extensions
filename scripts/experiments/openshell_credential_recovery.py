@@ -460,7 +460,7 @@ async def wait_for_retry_schedule(issuer, profile, client, baseline, window):
     raise RuntimeError("worker failure and retry schedule did not converge")
 
 
-async def measure_credential_recovery(fixture, ip, ca_file, gateway):
+async def measure_credential_recovery(fixture, ip, ca_file, gateway, *, admin_token):
     """Isolate explicit restoration, automatic refresh and retry on separate providers."""
     origin = OriginJournal()
     for section in (
@@ -469,6 +469,8 @@ async def measure_credential_recovery(fixture, ip, ca_file, gateway):
         "restart_worker_retry",
         "restart_pending_retry",
     ):
+        # The four trials together can outlast the controller's 15-minute fixture token.
+        fixture.client.token = await asyncio.to_thread(admin_token)
         await measure_recovery_trial(fixture, ip, ca_file, gateway, origin=origin, section=section)
 
 

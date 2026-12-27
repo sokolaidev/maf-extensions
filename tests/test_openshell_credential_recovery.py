@@ -357,14 +357,23 @@ def test_only_restart_worker_uses_the_earlier_refresh_window(probe, monkeypatch)
         assert refresh.max_lifetime.seconds == profile.initial_ttl == lifetime
 
 
-def test_recovery_profiles_share_one_origin_journal(probe, monkeypatch):
+def test_recovery_profiles_share_one_origin_journal_and_renew_controller_auth(probe, monkeypatch):
     trials = []
+    fixture = NS(client=NS())
+    identities = iter(range(4))
 
-    async def trial(*args, origin, section):
+    async def trial(current, *args, origin, section):
+        assert current is fixture
+        assert current.client.token == len(trials)
         trials.append((origin, section))
 
     monkeypatch.setattr(probe, "measure_recovery_trial", trial)
-    asyncio.run(probe.measure_credential_recovery(object(), "192.0.2.1", "ca.pem", object()))
+    asyncio.run(
+        probe.measure_credential_recovery(
+            fixture, "192.0.2.1", "ca.pem", object(), admin_token=lambda: next(identities)
+        )
+    )
+    assert fixture.client.token == 3
     assert [section for _, section in trials] == [
         "credential_recovery",
         "restart_worker_refresh",

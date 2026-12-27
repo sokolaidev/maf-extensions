@@ -152,7 +152,7 @@ Both clients started at revision 3 in [native run 45919896556](https://github.co
 
 ## Automatic credential refresh after gateway restart
 
-The native `--credential-recovery` run uses a second sandbox, provider and synthetic issuer for `restart_worker_refresh`. All recovery trials share a continuous origin journal. The worker trial uses 300-second bearers and a 180-second refresh window so that the original bearer can remain valid through both refusal checks.
+The native `--credential-recovery` run uses a second sandbox, provider and synthetic issuer for `restart_worker_refresh`. All recovery trials share a continuous origin journal. The controller obtains a short-lived workspace token before each trial, independently of the synthetic provider credentials under test. The worker trial uses 300-second bearers and a 180-second refresh window so that the original bearer can remain valid through both refusal checks.
 
 Before an orderly restart, the guest saves a working reference and one retired by reconfiguration. After verified runtime replacement, the original provider target must be installed. Fresh guest processes use the files to deliver generation 2 and confirm refusal of the retired reference. Only then does the controller wait up to 180 seconds for a third issuer request. It submits no policy, attachment, configuration or rotation request during the observation.
 
