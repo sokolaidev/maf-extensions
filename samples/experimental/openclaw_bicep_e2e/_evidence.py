@@ -71,6 +71,7 @@ def projection_observation(projected: Any) -> dict[str, str]:
         "error": shape(envelope, "error"),
         "identity": "match"
         if tool == {"id": "mcp:bicep:" + TOOL, "name": TOOL, "source": "mcp"}
+        or envelope.get("dispatch_id") in (TOOL, "mcp:bicep:" + TOOL)
         else "mismatch",
         "result_error": (
             "missing"
@@ -112,7 +113,13 @@ def projection_observation(projected: Any) -> dict[str, str]:
 
 
 def check_turn(
-    records: list[dict[str, Any]], turn: str, *, repaired: bool, image: str, config_hash: str
+    records: list[dict[str, Any]],
+    turn: str,
+    *,
+    repaired: bool,
+    image: str,
+    config_hash: str,
+    fork: bool = False,
 ) -> dict[str, Any]:
     selected = [record for record in records if record["turn"] == turn]
     require(bool(selected), "No observed Bicep tool result for this turn")
@@ -123,10 +130,17 @@ def check_turn(
         source = files[0].get("content")
         require(isinstance(source, str), "Missing submitted source")
         projected = record["projected"]
-        require(
-            projected.get("tool") == {"id": "mcp:bicep:" + TOOL, "name": TOOL, "source": "mcp"},
-            "Result belongs to another tool",
-        )
+        if fork:
+            require(
+                projected.get("dispatch_id") in {TOOL, "mcp:bicep:" + TOOL},
+                "Result belongs to another tool",
+            )
+            require("error" not in projected, "Tool returned an error")
+        else:
+            require(
+                projected.get("tool") == {"id": "mcp:bicep:" + TOOL, "name": TOOL, "source": "mcp"},
+                "Result belongs to another tool",
+            )
         result = projected["result"]
         require(not result.get("isError", False), "Tool returned an error")
         require(len(result["content"]) == 1, "Expected one projected result item")

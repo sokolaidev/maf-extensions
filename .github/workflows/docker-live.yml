@@ -15,9 +15,9 @@ on:
         type: boolean
         default: false
       openclaw_mode:
-        description: "OpenClaw provider (model uses live-verify Azure OpenAI and incurs inference charges)"
+        description: "OpenClaw provider (model and restart-policy modes incur Azure OpenAI charges)"
         type: choice
-        options: [smoke, model, model-restart, model-restart-policy, model-operator-resume, owner-loss]
+        options: [smoke, model, model-restart, model-restart-policy, model-operator-resume, owner-loss, fork-parent-smoke, fork-fix-smoke, fork-parent-restart-policy, fork-fix-restart-policy]
         default: smoke
 
 permissions:
@@ -347,9 +347,11 @@ jobs:
 
   openclaw-bicep:
     name: OpenClaw Gateway-to-Docker on native Linux
-    if: github.event_name != 'workflow_dispatch' || !inputs.openclaw_bicep || inputs.openclaw_mode == 'smoke'
+    if: github.event_name != 'workflow_dispatch' || !inputs.openclaw_bicep || contains(fromJSON('["smoke", "fork-parent-smoke", "fork-fix-smoke"]'), inputs.openclaw_mode)
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: ${{ inputs.openclaw_bicep && startsWith(inputs.openclaw_mode, 'fork-') && 60 || 25 }}
+    env:
+      FORK: ${{ github.event_name == 'workflow_dispatch' && inputs.openclaw_bicep && (inputs.openclaw_mode == 'fork-parent-smoke' && 'parent' || inputs.openclaw_mode == 'fork-fix-smoke' && 'fix') || '' }}
     permissions:
       contents: read
       attestations: read
@@ -372,20 +374,64 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26.8.1'
+      - name: Download verified published worker and prepared compiler
+        if: env.FORK != ''
+        run: &worker-download |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/openclaw-wheel"
+          wheel="$RUNNER_TEMP/openclaw-wheel/maf_sandbox_mcp-0.3.1-py3-none-any.whl"
+          curl --fail --silent --show-error --location \
+            'https://files.pythonhosted.org/packages/b9/2f/7958be1bb8a8bcfdca8b14817f6ea8bc74a0e4bd432a24eb591c1c7a0a53/maf_sandbox_mcp-0.3.1-py3-none-any.whl' --output "$wheel"
+          printf '%s  %s\n' '36d1af36ef6ed6fc174eeedc34a2c5f9a5e6a670134e0f6682d9c35955b079b1' "$wheel" | sha256sum --check --status
+          docker pull "$BICEP_IMAGE"
+      - &fork-build
+        name: Build reviewed OpenClaw revision
+        if: env.FORK != ''
+        timeout-minutes: 35
+        run: |
+          python3 samples/experimental/openclaw_bicep_e2e/_fork.py build "$FORK" "$RUNNER_TEMP/gateway"
+      - &fork-smoke
+        name: Verify the selected Gateway before model access
+        if: env.FORK != ''
+        timeout-minutes: 18
+        run: |
+          uv run --no-project --python 3.13.15 samples/experimental/openclaw_bicep_e2e/agent.py \
+            --fork "$FORK" --openclaw "$RUNNER_TEMP/gateway" --image "$BICEP_IMAGE" \
+            --wheel "$RUNNER_TEMP/openclaw-wheel/maf_sandbox_mcp-0.3.1-py3-none-any.whl" \
+            --output "$RUNNER_TEMP/fork-smoke/openclaw-bicep-private"
+      - &fork-report
+        name: Check fork smoke evidence
+        if: always() && env.FORK != ''
+        run: |
+          status=0
+          RUNNER_TEMP="$RUNNER_TEMP/fork-smoke" python3 scripts/report_openclaw_hosted.py \
+            --fork "$FORK" --openclaw "$RUNNER_TEMP/gateway" --output "$RUNNER_TEMP/fork-smoke.md" || status=$?
+          cat "$RUNNER_TEMP/fork-smoke.md" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - &fork-upload
+        name: Retain fork smoke evidence
+        if: always() && env.FORK != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: openclaw-${{ inputs.openclaw_mode }}-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fork-smoke.md
+          if-no-files-found: error
+          retention-days: 30
       - name: Run the installed sample
+        if: env.FORK == ''
         timeout-minutes: 18
         run: |
           uv run --no-project --python 3.13.15 samples/24_openclaw_bicep/agent.py --image "$BICEP_IMAGE" \
             --output "$RUNNER_TEMP/openclaw-bicep-private"
       - name: Record bounded evidence and independently check owner scope
-        if: always()
+        if: always() && env.FORK == ''
         run: |
           status=0
           python3 scripts/report_openclaw_hosted.py --published --output "$RUNNER_TEMP/openclaw-bicep-evidence.md" || status=$?
           cat "$RUNNER_TEMP/openclaw-bicep-evidence.md" | tee -a "$GITHUB_STEP_SUMMARY"
           exit "$status"
       - name: Retain bounded Markdown evidence
-        if: always()
+        if: always() && env.FORK == ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: openclaw-bicep-${{ github.run_id }}-${{ github.run_attempt }}
@@ -395,17 +441,18 @@ jobs:
 
   openclaw-bicep-model:
     name: OpenClaw real-model Gateway-to-Docker
-    if: github.event_name == 'workflow_dispatch' && inputs.openclaw_bicep && contains(fromJSON('["model", "model-restart", "model-restart-policy", "model-operator-resume"]'), inputs.openclaw_mode)
+    if: github.event_name == 'workflow_dispatch' && inputs.openclaw_bicep && contains(fromJSON('["model", "model-restart", "model-restart-policy", "model-operator-resume", "fork-parent-restart-policy", "fork-fix-restart-policy"]'), inputs.openclaw_mode)
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: ${{ startsWith(inputs.openclaw_mode, 'fork-') && 80 || 25 }}
     environment: live-verify
     permissions:
       contents: read
       attestations: read
       id-token: write
     env:
+      FORK: ${{ inputs.openclaw_mode == 'fork-parent-restart-policy' && 'parent' || inputs.openclaw_mode == 'fork-fix-restart-policy' && 'fix' || '' }}
       WORKER_RESTART: ${{ inputs.openclaw_mode == 'model-restart' && 'true' || 'false' }}
-      INITIAL_RETRY_POLICY: ${{ inputs.openclaw_mode == 'model-restart-policy' && 'true' || 'false' }}
+      INITIAL_RETRY_POLICY: ${{ endsWith(inputs.openclaw_mode, '-restart-policy') && 'true' || 'false' }}
       OPERATOR_RESUME: ${{ inputs.openclaw_mode == 'model-operator-resume' && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -426,6 +473,12 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26.8.1'
+      - name: Download verified published worker and prepared compiler
+        run: *worker-download
+      - *fork-build
+      - *fork-smoke
+      - *fork-report
+      - *fork-upload
       - name: Check model configuration
         env:
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
@@ -447,15 +500,6 @@ jobs:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-      - name: Download verified published worker and prepared compiler
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/openclaw-wheel"
-          wheel="$RUNNER_TEMP/openclaw-wheel/maf_sandbox_mcp-0.3.1-py3-none-any.whl"
-          curl --fail --silent --show-error --location \
-            'https://files.pythonhosted.org/packages/b9/2f/7958be1bb8a8bcfdca8b14817f6ea8bc74a0e4bd432a24eb591c1c7a0a53/maf_sandbox_mcp-0.3.1-py3-none-any.whl' --output "$wheel"
-          printf '%s  %s\n' '36d1af36ef6ed6fc174eeedc34a2c5f9a5e6a670134e0f6682d9c35955b079b1' "$wheel" | sha256sum --check --status
-          docker pull "$BICEP_IMAGE"
       - name: Run the installed sample with Azure OpenAI
         timeout-minutes: 18
         env:
@@ -470,6 +514,7 @@ jobs:
           printf '::add-mask::%s\n' "$OPENAI_API_KEY"
           export OPENAI_API_KEY
           restart_args=()
+          if [ -n "$FORK" ]; then restart_args+=(--fork "$FORK" --openclaw "$RUNNER_TEMP/gateway"); fi
           if [ "$WORKER_RESTART" = true ]; then restart_args+=(--worker-restart); fi
           if [ "$OPERATOR_RESUME" = true ]; then restart_args+=(--operator-resume); fi
           if [ "$INITIAL_RETRY_POLICY" = true ]; then restart_args+=(--initial-retry-policy); fi
@@ -480,6 +525,7 @@ jobs:
         if: always()
         run: |
           restart_args=()
+          if [ -n "$FORK" ]; then restart_args+=(--fork "$FORK" --openclaw "$RUNNER_TEMP/gateway"); fi
           if [ "$WORKER_RESTART" = true ]; then restart_args+=(--worker-restart); fi
           if [ "$OPERATOR_RESUME" = true ]; then restart_args+=(--operator-resume); fi
           if [ "$INITIAL_RETRY_POLICY" = true ]; then restart_args+=(--initial-retry-policy); fi

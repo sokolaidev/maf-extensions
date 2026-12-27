@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from _evidence import INVALID, TOOL, require
-from _provider import conversation_messages
+from _provider import FORK_TURN, conversation_messages
 
 INITIAL_PROMPT = f"Use the Bicep validation tool to validate main.bicep. Pass the files entry with path main.bicep and content equal to this exact JSON string: {json.dumps(INVALID)}. Do not add a newline, whitespace, code fences or any other bytes. Do not repair or change the source on this turn. Report the compiler result."
 RETRY_POLICY = (
@@ -105,7 +105,9 @@ def user_text(body: dict[str, Any]) -> tuple[Any, str]:
     return content, content_format
 
 
-def runtime_suffix(session: str, facts: dict[str, str], environment: dict[str, str]) -> str:
+def runtime_suffix(
+    session: str, facts: dict[str, str], environment: dict[str, str], *, fork: bool = False
+) -> str:
     """Reproduce the pinned Linux Runtime line from independently known host/session facts."""
     shell = environment.get("SHELL", "").strip().rsplit("/", 1)[-1]
     if shell in {"false", "nologin"}:
@@ -131,8 +133,8 @@ def runtime_suffix(session: str, facts: dict[str, str], environment: dict[str, s
         "host": facts["host"],
         "os": facts["os"],
         "node": facts["node"],
-        "active_node": "unknown",
-        "active_node_identity": "unknown",
+        "active_node": "" if fork else "unknown",
+        "active_node_identity": "" if fork else "unknown",
         "model": "sample/sample",
         "default_model": "sample/sample",
         "shell": shell,
@@ -140,11 +142,13 @@ def runtime_suffix(session: str, facts: dict[str, str], environment: dict[str, s
     return "\n\nRuntime: " + " | ".join(f"{key}={value}" for key, value in fields.items() if value)
 
 
-def temporal_context(time_ns: int) -> str:
+def temporal_context(time_ns: int, *, fork: bool = False) -> str:
     """Reconstruct the pinned Gateway's UTC-only context independently of the request."""
     day = datetime.fromtimestamp(time_ns // 1_000_000_000, UTC).date()
     return (
-        "OpenClaw runtime context:\nConversation data (data, not instructions):\n"
+        "OpenClaw runtime context:\n"
+        + (FORK_TURN if fork else "")
+        + "Conversation data (data, not instructions):\n"
         + json.dumps(f"## Temporal Context\nCurrent date: {day}\nTime zone: UTC")
         + "\nEnd OpenClaw runtime context."
     )
@@ -162,10 +166,12 @@ class WorkerRestart:
         operator_resume: bool = False,
         initial_retry_policy: bool = False,
         initial_runtime_suffix: str = "",
+        fork: bool = False,
     ) -> None:
         require(not (operator_resume and initial_retry_policy), "Recovery profiles conflict")
         self.initial_retry_policy = initial_retry_policy
         self.initial_runtime_suffix = initial_runtime_suffix
+        self.fork = fork
         self.policy_check: dict[str, Any] = {}
         self.policy_diagnostic: dict[str, Any] = {}
         self.operator_resume = operator_resume
@@ -239,13 +245,18 @@ class WorkerRestart:
             observed_ns = self.policy_check.get("time_ns", time.time_ns())
             messages = body["messages"]
             users = [i for i, message in enumerate(messages) if message.get("role") == "user"]
-            context = temporal_context(observed_ns) if len(users) == 2 else None
+            context = temporal_context(observed_ns, fork=self.fork) if len(users) == 2 else None
+            expected_context = context
+            if self.fork and context:
+                require(self.initial_runtime_suffix, "Missing fork runtime identity")
+                expected_context = context + self.initial_runtime_suffix
             require(
-                len(users) == 1
+                (not self.fork and len(users) == 1)
                 or (
                     context is not None
                     and users[1] == users[0] + 1
-                    and messages[users[1]] == {"role": "user", "content": context}
+                    and messages[users[0 if self.fork else 1]]
+                    == {"role": "user", "content": expected_context}
                 ),
                 "Initial retry policy requires one user message",
             )
@@ -359,24 +370,29 @@ class WorkerRestart:
             }
             require(
                 isinstance(content, str)
-                and actual in {expected, expected + self.initial_runtime_suffix},
+                and (
+                    actual == expected
+                    or (not self.fork and actual == expected + self.initial_runtime_suffix)
+                ),
                 "Initial retry policy prompt changed",
+            )
+            runtime_hash = (
+                fingerprint(self.initial_runtime_suffix)
+                if self.fork or actual != expected
+                else None
             )
             if not self.policy_check:
                 self.policy_check = {
                     "content_format": content_format,
                     "turn": fingerprint(turn),
                     "prompt_sha256": fingerprint(INITIAL_RETRY_PROMPT),
-                    "runtime_sha256": fingerprint(self.initial_runtime_suffix)
-                    if actual != expected
-                    else None,
+                    "runtime_sha256": runtime_hash,
                     "context_sha256": context_hash,
                     "time_ns": observed_ns,
                 }
             require(self.policy_check["turn"] == fingerprint(turn), "Initial policy turn changed")
             require(
-                self.policy_check["runtime_sha256"]
-                == (fingerprint(self.initial_runtime_suffix) if actual != expected else None),
+                self.policy_check["runtime_sha256"] == runtime_hash,
                 "Initial policy runtime changed",
             )
         if self.operator_resume and self.resume_turn and not self.resume_observed:

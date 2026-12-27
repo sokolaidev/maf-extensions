@@ -27,6 +27,7 @@ from typing import Any, TextIO
 from urllib.parse import urlsplit
 
 from _evidence import INVALID, check_turn, require
+from _fork import REVISIONS, verified
 from _provider import Provider
 from _windows_job import Job
 from _worker_restart import (
@@ -234,6 +235,15 @@ class Processes:
         return errors
 
 
+def gateway_environment(*, fork: bool) -> dict[str, str]:
+    """The fork needs no runner credentials or model provider configuration."""
+    if fork:
+        return {"PATH": os.environ["PATH"], "SHELL": "/bin/bash"}
+    return {
+        k: v for k, v in os.environ.items() if not k.startswith("OPENCLAW_") and k not in MODEL_ENV
+    }
+
+
 def worker_environment() -> dict[str, str]:
     """Keep source-path overrides out of the installed console's imports."""
     return {
@@ -296,6 +306,13 @@ print(json.dumps({'versions':{d.metadata['Name']:d.version for d in m.distributi
     require(identity["modules"] == expected, "Installed modules differ from the wheel")
     identity["wheel_sha256"] = hashlib.sha256(args.wheel.read_bytes()).hexdigest()
     claw = args.openclaw
+    if args.fork:
+        if claw is None:
+            raise ValueError("--fork requires a prepared --openclaw directory")
+        report["phase"] = "openclaw-build"
+        report["openclaw_build"] = verified(claw, args.fork)
+        report["openclaw"] = report["openclaw_build"]["version"]
+        return python, claw, identity
     if claw is None:
         target = root / "openclaw"
         report["phase"] = "openclaw-install"
@@ -330,8 +347,14 @@ def configuration(
     gateway_port: int,
     worker_token: str,
     gateway_token: str,
+    *,
+    fork: bool = False,
 ) -> dict[str, Any]:
     """Keep all model-visible authority in the single Bicep tool."""
+    tools: dict[str, Any] = {"allow": ["bicep__bicep_validate"]}
+    if fork:
+        # Keep small MCP inventories on the dispatcher used by the retry observer.
+        tools["toolSearch"] = {"mode": "directory"}
     return {
         "agents": {
             "defaults": {
@@ -361,7 +384,7 @@ def configuration(
             "http": {"endpoints": {"chatCompletions": {"enabled": True}}},
         },
         "plugins": {"enabled": False},
-        "tools": {"allow": ["bicep__bicep_validate"]},
+        "tools": tools,
         "discovery": {"mdns": {"mode": "off"}},
         "models": {
             "mode": "replace",
@@ -489,8 +512,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         config_file = root / "bicepconfig.json"
         config_file.write_bytes((HERE / "bicepconfig.json").read_bytes())
         config_hash = hashlib.sha256(config_file.read_bytes()).hexdigest()
+        fork = "openclaw_build" in report
         provider = Provider(
-            root / "tool-evidence.jsonl", upstream, model, key, args.reasoning_effort
+            root / "tool-evidence.jsonl", upstream, model, key, args.reasoning_effort, fork
         )
         provider.start()
         worker_port, gateway_port = free_port(), free_port()
@@ -525,17 +549,19 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         config.write_text(
             json.dumps(
                 configuration(
-                    root, provider, worker_port, gateway_port, worker_token, gateway_token
+                    root,
+                    provider,
+                    worker_port,
+                    gateway_port,
+                    worker_token,
+                    gateway_token,
+                    fork=fork,
                 )
             ),
             encoding="utf-8",
         )
         config.chmod(0o600)
-        env = {
-            k: v
-            for k, v in os.environ.items()
-            if not k.startswith("OPENCLAW_") and k not in MODEL_ENV
-        }
+        env = gateway_environment(fork=fork)
         env.update(
             OPENCLAW_CONFIG_PATH=str(config),
             OPENCLAW_STATE_DIR=str(root / "state"),
@@ -567,7 +593,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     root,
                 )
             )
-            initial_runtime_suffix = runtime_suffix(session, facts, env)
+            initial_runtime_suffix = runtime_suffix(session, facts, env, fork=fork)
         if worker_restart:
             original_worker, worker_log = processes.children[0]
 
@@ -603,6 +629,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 operator_resume=operator_resume,
                 initial_retry_policy=initial_retry_policy,
                 initial_runtime_suffix=initial_runtime_suffix,
+                fork=fork,
             )
             provider.before_request = recovery.request
             provider.before_response = recovery.response
@@ -653,7 +680,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     recovery.complete_turn(turn, session, 0)
                     continue
             measured = check_turn(
-                provider.records, turn, repaired=repaired, image=image, config_hash=config_hash
+                provider.records,
+                turn,
+                repaired=repaired,
+                image=image,
+                config_hash=config_hash,
+                fork=fork,
             )
             if operator_resume:
                 assert recovery is not None
@@ -833,9 +865,14 @@ def main() -> None:
         "--output", type=Path, required=True, help="New private directory outside the checkout"
     )
     parser.add_argument(
-        "--openclaw", type=Path, help="Reuse this pinned OpenClaw package instead of installing it"
+        "--openclaw",
+        type=Path,
+        help="Reuse the pinned package or supply the prepared directory for --fork",
     )
+    parser.add_argument("--fork", choices=REVISIONS, help="Verify and run this reviewed fork build")
     args = parser.parse_args()
+    if args.fork and not args.openclaw:
+        parser.error("--fork requires --openclaw")
     args.wheel, args.output = args.wheel.resolve(), args.output.resolve()
     if args.openclaw:
         args.openclaw = args.openclaw.resolve()
