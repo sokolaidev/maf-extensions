@@ -2053,6 +2053,57 @@ async def test_a_lost_carried_view_only_unmaps_later_passes_of_the_same_run(
     assert _modes(caplog) == ["persisted view restored"]
 
 
+_UNBOUND_STATE = "search_prompt"
+_RELEASED_BY_SNAPSHOT = (
+    "Compaction released the carried view: a session snapshot other than the one in force was "
+    f"restored; differing state: {_UNBOUND_STATE}."
+)
+
+
+@pytest.mark.parametrize("snapshot_differs", [True, False])
+async def test_a_run_that_resumes_a_turn_whose_view_a_snapshot_released_writes_a_view_the_next_turn_restores(
+    caplog: pytest.LogCaptureFixture, snapshot_differs: bool
+) -> None:
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    store = InMemoryViewStore()
+    built: list[_Composed] = []
+    registry = _registry(budget, built, view_store=store)
+    session = AgentSession(session_id="resumed")
+    key = ViewKey(session.session_id, "agent", ViewPart.CURRENT)
+    with caplog.at_level(logging.DEBUG, logger=_LOGGER):
+        with _run_identity_scope(object()):
+            await _run_pass(registry, session, copy.deepcopy(transcript))
+        first = await store.read(key)
+        assert first is not None and built[0].carries_view
+        if snapshot_differs:
+            state = session.state[registry.state_key]["strategy"]
+            state[_UNBOUND_STATE] = f"{state[_UNBOUND_STATE]} "
+
+        with _run_identity_scope(object()):
+            live = _call_pair(None, "{}", "af-call-1", size=20_000)
+            await _run_pass(registry, session, [*copy.deepcopy(transcript), *live])
+        registry.release_carried_view(session.session_id)
+
+    current = await store.read(key)
+    assert current is not None and current.data["end"] == first.data["end"]
+    released = [
+        r.getMessage() for r in caplog.records if "released the carried view" in r.getMessage()
+    ]
+    assert (_RELEASED_BY_SNAPSHOT in released) is snapshot_differs
+    assert len(_turn_lines(caplog)) == (2 if snapshot_differs else 1)
+
+    stored = _call_pair("stored-call", '{"a": 1}', None, size=20_000)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _run_pass(
+            _registry(budget, [], view_store=store),
+            session,
+            [*transcript, *stored, Message("user", ["Continue."], message_id="next")],
+        )
+    assert _modes(caplog) == ["persisted view restored"]
+
+
 async def test_turns_ended_through_release_carried_view_each_log_their_own_line(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

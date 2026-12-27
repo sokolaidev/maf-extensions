@@ -90,10 +90,15 @@ async def test_restoring_another_snapshot_logs_the_release(
     strategy.restore_session_state(strategy.session_state())
     assert strategy.carries_view is held
 
-    strategy.restore_session_state(_fresh().session_state())
+    other = _fresh().session_state()
+    differing = sorted(
+        key for key, value in strategy.session_state().items() if other[key] != value
+    )
+    strategy.restore_session_state(other)
 
-    assert not strategy.carries_view
-    assert _released(debug) == ([ViewReleaseReason.STATE_RESTORED] if held else [])
+    assert not strategy.carries_view and (differing or not held)
+    named = f"{ViewReleaseReason.STATE_RESTORED.value}; differing state: {', '.join(differing)}"
+    assert _released(debug) == ([named] if held else [])
 
 
 @pytest.mark.parametrize("held", [True, False])

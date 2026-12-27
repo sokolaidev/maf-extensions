@@ -479,10 +479,13 @@ def log_view_release(
     outcome: SavedLayoutOutcome | None = None,
     *,
     session_id: str | None = None,
+    state_keys: Sequence[str] | None = None,
 ) -> None:
     """Log at DEBUG on the carryover logger, which every carried-view line shares.
 
     Only the two enums are accepted as text, so a caller cannot write arbitrary text to the log.
+    ``state_keys`` names the entries of the strategy's own session state that a restored
+    snapshot held differently: names this package writes, never a snapshot's own.
     ``session_id`` names the session whose view is released when that is not the session whose
     phase is running, as when the registry evicts or caps another session's view. It is a host's
     string, so it is logged as its ``repr``: quoted, with line breaks and other control
@@ -493,6 +496,8 @@ def log_view_release(
         details.append(outcome.value)
     if session_id is not None:
         details.append(f"session={session_id!r}")
+    if state_keys is not None:
+        details.append(f"differing state: {', '.join(state_keys) or 'none it writes'}")
     _carryover_logger.debug("Compaction released the carried view: %s.", "; ".join(details))
 
 
@@ -4206,9 +4211,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             else None
         )
         kept = self._stored_kept(data)
-        if self._carried is not None and data != self.session_state():
+        if self._carried is not None and data != (held := self.session_state()):
             self._carried = None
-            log_view_release(ViewReleaseReason.STATE_RESTORED)
+            log_view_release(
+                ViewReleaseReason.STATE_RESTORED,
+                state_keys=sorted(key for key, value in held.items() if data.get(key) != value),
+            )
         self._role_verdicts.restore(data)
         self._put_decisions(ChainDecisions.from_dict(data["decisions"]))
         self.user_turns.restore_session_state(data["user_turns"])
