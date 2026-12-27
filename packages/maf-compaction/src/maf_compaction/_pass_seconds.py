@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from enum import StrEnum
 from time import monotonic
 from typing import Final
@@ -91,6 +92,64 @@ def walk_summary(counts: Counter[WalkCount]) -> str:
     return " ".join(
         f"{count.value}={counts[count]}" for count in WalkCount if count in always or counts[count]
     )
+
+
+#: Unmatched edits a line names before it counts the rest.
+WALK_MISSES_NAMED: Final[int] = 40
+
+
+@dataclass
+class WalkMiss:
+    """One record edit a pass's walks compared against the list and did not find.
+
+    Counts and flags only, as the last walk that tried it saw them: nothing of what a record
+    or a message says.
+    """
+
+    #: ``merge`` or ``reshape``.
+    kind: str
+    #: Records the edit replaced.
+    records: int
+    #: Of the records' fingerprints the edit keeps, how many the list held, included or
+    #: excluded by something a staged copy releases.
+    present: int
+    #: The distinct fingerprints the edit keeps. The rest of them were records a merge had replaced.
+    members: int
+    #: The edit holds a window key.
+    keyed: bool
+    #: It was compared on a staged copy of the list, not the list itself.
+    staged: bool
+    #: It was compared again with those of its records that merges had replaced put back. A
+    #: copy made to look for them that found none of its own is not a second comparison.
+    released: bool
+    #: Walks of the pass that tried it.
+    tries: int = 1
+
+
+def walk_misses_summary(misses: dict[int, WalkMiss], edits: int) -> str:
+    """The edits a pass tried and did not find, as its log line names them; nothing for none.
+
+    Each as its journal position, ``kind:records``, ``present/members`` and its flags
+    (``k`` keyed, ``s`` staged, ``r`` released, ``-`` for none), and ``xN`` when more than one
+    walk tried it. After :data:`WALK_MISSES_NAMED` of them the rest are counted.
+    """
+    if not misses:
+        return ""
+    named: list[str] = []
+    for position in sorted(misses)[:WALK_MISSES_NAMED]:
+        miss = misses[position]
+        flags = "".join(
+            flag
+            for flag, held in (("k", miss.keyed), ("s", miss.staged), ("r", miss.released))
+            if held
+        )
+        again = f" x{miss.tries}" if miss.tries > 1 else ""
+        named.append(
+            f"{position} {miss.kind}:{miss.records} {miss.present}/{miss.members} "
+            f"{flags or '-'}{again}"
+        )
+    more = len(misses) - len(named)
+    return f"{len(misses)} of {edits}: " + ", ".join(named) + (f", +{more} more" if more else "")
 
 
 def format_seconds(seconds: float) -> str:

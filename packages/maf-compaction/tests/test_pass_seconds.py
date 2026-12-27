@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import logging
 import re
 from collections import Counter
@@ -33,8 +34,16 @@ from maf_compaction import (
     _composed,
     _session,
 )
-from maf_compaction._pass_seconds import PassSeconds, PassStage, WalkCount, walk_summary
-from maf_compaction._record_replay import MessageKeyCache
+from maf_compaction._pass_seconds import (
+    WALK_MISSES_NAMED,
+    PassSeconds,
+    PassStage,
+    WalkCount,
+    WalkMiss,
+    walk_misses_summary,
+    walk_summary,
+)
+from maf_compaction._record_replay import MessageKeyCache, ReplayView
 
 pytestmark = pytest.mark.anyio
 
@@ -42,6 +51,7 @@ _LOGGER = "maf_compaction"
 _PASS = "Compaction pass: mode="
 _STORED_PASS = "Compaction stored pass: "
 _TURN = "Compaction persisted view turn:"
+_MISSED = "Compaction record edits tried and not found: "
 _SECONDS = re.compile(r"total=\d+\.\d( [a-z_]+=\d+\.\d)*")
 _WALKED = re.compile(r"; record edits: ((?:[a-z]+=\d+ ?)+)[.;]")
 _STAGES = [stage.value for stage in PassStage]
@@ -119,6 +129,96 @@ async def test_a_pass_line_counts_what_its_walks_of_the_record_edits_did(
     assert WalkCount.TRIED not in steady and WalkCount.MATCHED not in steady
     assert put_back[WalkCount.MATCHED] >= 1
     assert put_back[WalkCount.TRIED] >= put_back[WalkCount.MATCHED]
+
+
+def test_unmatched_edits_are_named_by_position_with_what_the_walk_saw() -> None:
+    misses = {
+        7: WalkMiss("reshape", 30, 0, 60, keyed=False, staged=False, released=False),
+        2: WalkMiss("merge", 5, 4, 5, keyed=True, staged=True, released=True, tries=3),
+    }
+
+    assert walk_misses_summary(misses, 210) == "2 of 210: 2 merge:5 4/5 ksr x3, 7 reshape:30 0/60 -"
+    assert walk_misses_summary({}, 210) == ""
+
+
+def test_unmatched_edits_past_the_named_ones_are_counted() -> None:
+    miss = WalkMiss("merge", 2, 2, 2, keyed=True, staged=False, released=False)
+    misses = dict.fromkeys(range(WALK_MISSES_NAMED + 3), miss)
+
+    line = walk_misses_summary(misses, 100)
+
+    assert line.count(" merge:2 2/2 k") == WALK_MISSES_NAMED
+    assert line.endswith(f", {WALK_MISSES_NAMED - 1} merge:2 2/2 k, +3 more")
+
+
+async def test_an_edit_tried_and_not_found_is_named_after_the_pass_line(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An edit whose records are all on the list but whose window is not: tried on every walk."""
+    strategy, _, _, handed = await _applied()
+    edits = len(strategy._record_order)
+    lost = strategy._record_order[0]
+    # A fingerprint kept twice is one record to find, not two.
+    strategy._record_order[0] = dataclasses.replace(
+        lost, sources="v2:none:", window=None, members=[*lost.members, lost.members[0]]
+    )
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await strategy.compact_before(copy.deepcopy(handed), options={})
+        await strategy.compact_stored(copy.deepcopy(handed))
+
+    messages = [r.getMessage() for r in caplog.records]
+    after = [at for at, message in enumerate(messages) if message.startswith(_MISSED)]
+    for prefix, at in zip((_PASS, _STORED_PASS), after, strict=True):
+        (line,) = _lines(caplog, prefix)
+        assert messages[at - 1] == line
+        missed = messages[at]
+        tries = _walked(line.replace("pass: ", "pass: ; "))[WalkCount.TRIED]
+        kind = "reshape" if lost.text is None else "merge"
+        members = len(set(lost.members))
+        again = f" x{tries}" if tries > 1 else ""
+        assert (
+            missed == f"{_MISSED}1 of {edits}: 0 {kind}:{lost.count} {members}/{members} s{again}"
+        )
+    assert strategy._walk_misses == {}
+
+
+async def test_only_a_second_comparison_is_flagged_as_one() -> None:
+    """A copy made to put an edit's excluded records back is counted either way.
+
+    It is a second comparison only when one of them is the edit's own.
+    """
+    strategy, _, applied, _ = await _applied()
+    merge = next(edit for edit in strategy._record_order if edit.text is not None)
+    view = ReplayView(applied)
+    on_the_list = strategy._available_record_members(view)
+    replaced = strategy._possible_record_members(view) - on_the_list
+    flagged: list[bool] = []
+
+    for member in (min(on_the_list), min(replaced)):
+        lost = dataclasses.replace(merge, sources="v2:none:", window=None, members={member})
+        strategy._walk_counts.clear()
+        assert strategy._match_record_edit(ReplayView(applied), lost) is None
+        assert strategy._walk_counts[WalkCount.RECOVERED] == 1
+        flagged.append(strategy._compared_released)
+
+    assert flagged == [False, True]
+
+
+async def test_a_pass_whose_tried_edits_were_all_found_names_none(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A merge a batch stopped at is tried again on its own, so only that try can miss."""
+    strategy, _, applied, handed = await _applied()
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await strategy.compact_before(applied, options={})
+        await strategy.compact_before(handed, options={})
+        await strategy.compact_stored(handed)
+
+    put_back = _walked(_lines(caplog, _PASS)[1])
+    assert put_back[WalkCount.MATCHED] >= 1
+    assert not _lines(caplog, _MISSED)
 
 
 async def test_a_pass_with_no_record_edit_says_nothing_of_walks(
@@ -259,6 +359,7 @@ async def test_a_background_worker_keeps_out_of_the_pass_it_runs_beside() -> Non
 
     assert worker._pass_seconds is None
     assert worker._walk_counts is not strategy._walk_counts
+    assert worker._walk_misses is not strategy._walk_misses
 
 
 async def test_a_stored_pass_logs_its_stages_on_one_line(

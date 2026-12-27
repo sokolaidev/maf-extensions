@@ -102,7 +102,14 @@ from ._judge_policy import RecordRoleIdentity, RecordRolePolicy
 from ._media import MediaTokenEstimator, annotate_token_counts, structural_counter
 from ._merge_coverage import LossyMerge, MergeCoverage
 from ._offload import off_loop, steps_locked
-from ._pass_seconds import PassSeconds, PassStage, WalkCount, walk_summary
+from ._pass_seconds import (
+    PassSeconds,
+    PassStage,
+    WalkCount,
+    WalkMiss,
+    walk_misses_summary,
+    walk_summary,
+)
 from ._persisted_view import (
     join_layouts,
     names_sources,
@@ -3187,6 +3194,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._pass_seconds: PassSeconds | None = None
         # What the walks of the record edits did in the pass in hand, for its log line.
         self._walk_counts: Counter[WalkCount] = Counter()
+        # The edits those walks tried and did not find, by journal position, for a line of its own.
+        self._walk_misses: dict[int, WalkMiss] = {}
+        # Whether the last edit compared was compared again with its excluded records put back.
+        self._compared_released = False
         self._saved_view: dict[str, Any] | None = None
         self._saved_view_source = PASS_MODE_SAVED
         self._calls_resumed = 0
@@ -3298,6 +3309,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         worker._carried = None
         worker._pass_seconds = None
         worker._walk_counts = Counter()
+        worker._walk_misses = {}
         worker._saved_view = None
         worker._request_budget = ContextVar("background_record_budget", default=budget)
         worker._chain_deadline = ContextVar("background_record_deadline", default=None)
@@ -3334,6 +3346,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """Time the stored-history pass run inside and log its stages on one INFO line."""
         seconds = self._pass_seconds = PassSeconds()
         self._walk_counts = Counter()
+        self._walk_misses = {}
         try:
             yield
         finally:
@@ -3344,6 +3357,38 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 f"{walked}; " if walked else "",
                 seconds.summary(),
             )
+            self._log_walk_misses()
+
+    def _log_walk_misses(self) -> None:
+        """Log, at INFO, the record edits the pass's walks tried and did not find.
+
+        The pass line counts them. This names each by its place in the journal with what the
+        walk saw of it, so a host can tell an edit that is retried on every pass from one a
+        rebuild has yet to reach. Positions, counts and flags only, never values.
+        """
+        missed = walk_misses_summary(self._walk_misses, len(self._record_order))
+        self._walk_misses = {}
+        if missed:
+            logger.info("Compaction record edits tried and not found: %s", missed)
+
+    def _note_walk_miss(
+        self, base: ReplayView, position: int, edit: RecordEdit, *, staged: bool, released: bool
+    ) -> None:
+        earlier = self._walk_misses.get(position)
+        # The walk built the set to get this far with members, so counting them reads nothing.
+        available = self._available_record_members(base) if edit.members else set[str]()
+        # Two records that read the same keep one fingerprint between them.
+        members = set(edit.members)
+        self._walk_misses[position] = WalkMiss(
+            "reshape" if edit.text is None else "merge",
+            edit.count,
+            len(available & members),
+            len(members),
+            edit.window is not None,
+            staged,
+            released,
+            1 if earlier is None else earlier.tries + 1,
+        )
 
     def _walk_note(self) -> str:
         """What the pass's walks of the record edits did, as its log line names it."""
@@ -3396,6 +3441,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 self._settled_note,
                 timed,
             )
+            self._log_walk_misses()
 
     def _merge_event(
         self,
@@ -5018,6 +5064,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         held = self.resource_edits_held
         seconds = self._pass_seconds = PassSeconds()
         self._walk_counts = Counter()
+        self._walk_misses = {}
         try:
             # Bound before a view is resumed, which reads the marks of what it hides.
             async with handed_form(messages) if self._host_strategies else nullcontext():
@@ -7546,6 +7593,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             counts[WalkCount.TRIED] += 1
             matched = self._match_record_edit(view, edit)
             if matched is None:
+                self._note_walk_miss(
+                    base,
+                    edit_index,
+                    edit,
+                    staged=view is not base,
+                    released=self._compared_released,
+                )
                 continue
             counts[WalkCount.MATCHED] += 1
             view, groups = matched
@@ -7781,6 +7835,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             reshapeable_record_groups if edit.text is None else consolidatable_record_groups
         )
         reshape = edit.text is None
+        self._compared_released = False
         groups = view.record_groups.get(reshape)
         if groups is None:
             groups = view.record_groups[reshape] = groups_for(view.messages, replay=True)
@@ -7822,6 +7877,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 candidate.message_keys.pop(index, None)
         if not released:
             return None
+        self._compared_released = True
         annotate_message_groups(candidate.messages)
         matched = match_edit(
             candidate.messages,
