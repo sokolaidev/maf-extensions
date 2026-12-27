@@ -366,22 +366,81 @@ class RestartWorkerProfile(HTTPSRefreshProfile):
 
     def build_profile(self, client):
         profile = super().build_profile(client)
-        profile.credentials[0].refresh.refresh_before.seconds = 180
+        refresh = profile.credentials[0].refresh
+        refresh.max_lifetime.seconds = self.initial_ttl
+        refresh.refresh_before.seconds = self.initial_ttl - 120
         return profile
 
 
+class RestartRetryProfile(RestartWorkerProfile):
+    """Allow another retry interval and worker sweep before either original bearer expires."""
+
+    initial_ttl = 420
+
+
+async def wait_for_retry_schedule(issuer, profile, client, baseline, window):
+    """Bind the retry status to the single failed issuer request on the replacement."""
+    deadline = time.monotonic() + window["wait_budget_seconds"]
+    while time.monotonic() < deadline:
+        events = issuer.journal()
+        if events == baseline:
+            await asyncio.sleep(0.2)
+            continue
+        if (
+            events[:-1] != baseline
+            or events[-1]["mode"] != "temporarily_unavailable"
+            or not events[-1]["valid_material"]
+            or events[-1]["grant_number"] != baseline[-1]["grant_number"]
+            or events[-1]["at"] < window["started_at"]
+        ):
+            raise RuntimeError("unexpected issuer history before worker retry")
+        status = await asyncio.to_thread(profile.refresh_status, client)
+        if status.status != "error":
+            await asyncio.sleep(0.2)
+            continue
+        if (
+            status.failure_code != "oauth_token_endpoint_retryable"
+            or status.recovery_action != client.pb.PROVIDER_CREDENTIAL_REFRESH_RECOVERY_ACTION_RETRY
+            or not status.HasField("last_error_time")
+            or not status.HasField("next_refresh_time")
+        ):
+            raise RuntimeError("worker did not schedule a retry")
+        error = status.last_error_time
+        retry = status.next_refresh_time
+        failed_at = error.seconds + error.nanos / 1e9
+        retry_at = retry.seconds + retry.nanos / 1e9
+        if (
+            abs(failed_at - events[-1]["at"]) >= 2
+            or retry_at <= failed_at
+            or time.monotonic() > deadline
+        ):
+            raise RuntimeError("worker retry schedule does not match the failure")
+        return {
+            "retryable_failure": events[-1],
+            "failure_code": status.failure_code,
+            "failed_at": failed_at,
+            "retry_at": retry_at,
+            **protobuf_evidence(status, "status"),
+        }
+    raise RuntimeError("worker failure and retry schedule did not converge")
+
+
 async def measure_credential_recovery(fixture, ip, ca_file, gateway):
-    """Use separate providers and sandboxes for explicit restoration and automatic refresh."""
+    """Isolate explicit restoration, automatic refresh and retry on separate providers."""
     origin = OriginJournal()
-    for worker_refresh in (False, True):
-        await measure_recovery_trial(
-            fixture, ip, ca_file, gateway, origin=origin, worker_refresh=worker_refresh
-        )
+    for section in ("credential_recovery", "restart_worker_refresh", "restart_worker_retry"):
+        await measure_recovery_trial(fixture, ip, ca_file, gateway, origin=origin, section=section)
 
 
-async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, worker_refresh):
+async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, section):
     """Bind guest-saved references to one verified runtime replacement."""
-    section = "restart_worker_refresh" if worker_refresh else "credential_recovery"
+    profile_type = {
+        "credential_recovery": HTTPSRefreshProfile,
+        "restart_worker_refresh": RestartWorkerProfile,
+        "restart_worker_retry": RestartRetryProfile,
+    }[section]
+    worker_refresh = section != "credential_recovery"
+    retry = section == "restart_worker_retry"
     evidence = fixture.report[section] = {
         "cases": [],
         "controls": [],
@@ -403,7 +462,9 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, worke
         ],
     }
 
-    if worker_refresh:
+    if retry:
+        evidence["scope"] = "synthetic OAuth worker retry after a post-restart HTTP 503"
+    elif worker_refresh:
         evidence["scope"] = (
             "synthetic OAuth worker refresh after restart without intent resubmission"
         )
@@ -452,7 +513,7 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, worke
         await reconcile(expected=[control])
 
     with TokenIssuer() as issuer:
-        profile = RestartWorkerProfile(issuer) if worker_refresh else HTTPSRefreshProfile(issuer)
+        profile = profile_type(issuer)
         profile.ip, profile.provider_host = ip, host
         cleanup = None
         try:
@@ -662,22 +723,48 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, worke
                     "saved_before_worker_refresh", "saved", [current["authorization_sha256"]]
                 )
                 await check("retired_before_worker_refresh", "retired", ["credential_unavailable"])
-                started = time.time()
-                if issuer.journal() != [initial, current]:
+                expected_events = [initial, current]
+                if issuer.journal() != expected_events:
                     raise RuntimeError("issuer changed before the replacement baseline")
+                started = time.time()
+                if retry:
+                    issuer.configure(mode="temporarily_unavailable", ttl=profile.initial_ttl)
                 window = evidence["worker_refresh"] = {
                     "started_at": started,
                     "wait_budget_seconds": 180,
                     "previous_generation": current["generation"],
                 }
                 fixture.save()
-                worker = await mint(current["generation"], budget=window["wait_budget_seconds"])
-                expected_mints = [initial, current, worker]
+                earliest = started
+                budget = window["wait_budget_seconds"]
+                if retry:
+                    schedule = await wait_for_retry_schedule(
+                        issuer, profile, fixture.client, expected_events, window
+                    )
+                    expected_events.append(schedule["retryable_failure"])
+                    record("barriers", schedule)
+                    await check(
+                        "saved_during_worker_failure", "saved", [current["authorization_sha256"]]
+                    )
+                    await check(
+                        "retired_during_worker_failure", "retired", ["credential_unavailable"]
+                    )
+                    if issuer.journal() != expected_events:
+                        raise RuntimeError("issuer changed during worker failure checks")
+                    window["issuer_restored_at"] = time.time()
+                    issuer.configure(ttl=profile.initial_ttl)
+                    earliest = max(window["issuer_restored_at"], schedule["retry_at"])
+                    budget = window["retry_budget_seconds"] = 135
+                    fixture.save()
+                worker = await mint(current["generation"], budget=budget)
+                expected_events.append(worker)
+                mints = [initial, current, worker]
                 if (
-                    worker["at"] < started
-                    or issuer.journal() != expected_mints
-                    or len({event["authorization_sha256"] for event in expected_mints}) != 3
-                    or any(event["grant_number"] != 1 for event in expected_mints)
+                    worker["at"] < earliest
+                    or worker["generation"] != current["generation"] + 1
+                    or issuer.journal() != expected_events
+                    or len({event["authorization_sha256"] for event in mints}) != 3
+                    or any(event["grant_number"] != 1 for event in mints)
                 ):
                     raise RuntimeError("unexpected issuer history during restart worker refresh")
                 window.update(generation=worker["generation"], minted_at=worker["at"])
@@ -687,7 +774,7 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, worke
                 await check("saved_after_worker_refresh", "saved", [worker["authorization_sha256"]])
                 await check("retired_after_worker_refresh", "retired", ["credential_unavailable"])
                 await reconcile(expected=[])
-                if issuer.journal() != expected_mints:
+                if issuer.journal() != expected_events:
                     raise RuntimeError("issuer changed during worker delivery checks")
                 restart["completed"] = True
                 evidence["characterization_completed"] = True

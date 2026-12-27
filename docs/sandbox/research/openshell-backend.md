@@ -162,6 +162,14 @@ In the [OpenShell v0.1.7 native Linux run](https://github.com/sokolaidev/maf-ext
 
 All seven worker cases, all 17 explicit restoration cases and cleanup passed. The separate HTTP policy transition step failed when a concurrent modification prevented a policy write. This observation covers one scheduled refresh with synthetic client credentials and fresh guest processes. It leaves continuous-guest handoff across gateways open.
 
+## Automatic retry after a post-restart refresh failure
+
+The `restart_worker_retry` trial in `credential-recovery.json` uses its own provider, sandbox and synthetic issuer. Both saved references must give the same baseline results as in the [successful worker trial](#automatic-credential-refresh-after-gateway-restart). A 420-second bearer lifetime and a 300-second refresh window keep the first refresh due after 120 seconds and leave time for a retry before either original bearer expires.
+
+The issuer returns HTTP 503 with `temporarily_unavailable` on the first scheduled request after replacement. The trial requires exactly one valid request under the original grant and a matching retryable error with a later scheduled retry. While the issuer is unavailable, the saved file must deliver generation 2 at the owned HTTPS origin. The retired file must receive `credential_unavailable` with no origin request.
+
+Only the issuer returns to normal. The controller waits up to 135 seconds for a distinct generation 3 under the same grant, checks its expiry against refresh status and requires a new provider environment on the same replacement runtime. The saved file must now deliver generation 3 and the retired file must still be refused while its bearer remains unexpired. These observations use fresh guest processes. They leave supervisor handoff and production identity unqualified.
+
 ## Saved references before explicit restoration
 
 The credential recovery probe reads two guest files after an orderly gateway restart replaces the runtime. It waits for advancing READY reports for the original provider target. With readiness unconfirmed or the target changed, both files remain untested.
