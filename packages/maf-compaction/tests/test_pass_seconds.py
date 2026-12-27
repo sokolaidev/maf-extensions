@@ -216,15 +216,27 @@ async def test_an_edit_the_line_only_counts_is_given_no_reason(
     edit = strategy._record_order[0]
     asked: list[RecordEdit] = []
 
+    order: list[str] = []
+    counted = type(strategy)._available_record_members
+
     def reason(view: ReplayView, groups: object, edit: RecordEdit, kind: object) -> str:
         asked.append(edit)
+        order.append("reason")
         return "asked"
 
+    def count(base: ReplayView) -> set[str]:
+        order.append("count")
+        return counted(base)
+
+    assert edit.members
     monkeypatch.setattr(_composed, "miss_reason", reason)
+    monkeypatch.setattr(type(strategy), "_available_record_members", staticmethod(count))
     with caplog.at_level(logging.INFO, logger=_LOGGER):
         for position in range(WALK_MISSES_NAMED + 2):
             strategy._note_walk_miss(view, view, position, edit, released=False)
         assert len(asked) == WALK_MISSES_NAMED
+        # The reason reads what the comparison cached, so it is asked before the count adds to it.
+        assert order[:2] == ["reason", "count"]
         assert [miss.why for miss in strategy._walk_misses.values()].count("") == 2
         # A lower position tried again is still one of those named.
         strategy._note_walk_miss(view, view, 3, edit, released=False)

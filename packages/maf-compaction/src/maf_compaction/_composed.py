@@ -50,7 +50,7 @@ from copy import copy, deepcopy
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from functools import WRAPPER_ASSIGNMENTS, partial
-from itertools import accumulate
+from itertools import accumulate, islice
 from math import ceil, isfinite
 from time import monotonic, time
 from types import CodeType, ModuleType
@@ -3387,7 +3387,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             return
         earlier = self._walk_misses.get(position)
         # The line names the lowest positions and counts the rest, so the rest need no reason.
-        named = sum(1 for other in self._walk_misses if other < position) < WALK_MISSES_NAMED
+        lower = (other for other in self._walk_misses if other < position)
+        named = sum(1 for _ in islice(lower, WALK_MISSES_NAMED)) < WALK_MISSES_NAMED
+        # Before the count below, which can fingerprint messages the comparison had not.
+        reshape = edit.text is None
+        why = miss_reason(view, view.record_groups.get(reshape, []), edit, reshape) if named else ""
         # The walk built the set to get this far with members, so counting them reads nothing.
         available = self._available_record_members(base) if edit.members else set[str]()
         # Two records that read the same keep one fingerprint between them.
@@ -3401,11 +3405,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             view is not base,
             released,
             1 if earlier is None else earlier.tries + 1,
-            miss_reason(
-                view, view.record_groups.get(edit.text is None, []), edit, edit.text is None
-            )
-            if named
-            else "",
+            why,
         )
 
     def _walk_note(self) -> str:
