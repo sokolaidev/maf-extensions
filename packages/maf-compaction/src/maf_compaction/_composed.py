@@ -175,6 +175,7 @@ from ._record_replay import (
     journal_windows,
     keeps_state_in_dict,
     match_edit,
+    miss_reason,
     replacement_identity,
     source_key,
     source_key_lineage,
@@ -3372,7 +3373,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             logger.info("Compaction record edits tried and not found: %s", missed)
 
     def _note_walk_miss(
-        self, base: ReplayView, position: int, edit: RecordEdit, *, staged: bool, released: bool
+        self,
+        base: ReplayView,
+        view: ReplayView,
+        position: int,
+        edit: RecordEdit,
+        *,
+        released: bool,
     ) -> None:
         earlier = self._walk_misses.get(position)
         # The walk built the set to get this far with members, so counting them reads nothing.
@@ -3385,9 +3392,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             len(available & members),
             len(members),
             edit.window is not None,
-            staged,
+            view is not base,
             released,
             1 if earlier is None else earlier.tries + 1,
+            miss_reason(
+                view, view.record_groups.get(edit.text is None, []), edit, edit.text is None
+            ),
         )
 
     def _walk_note(self) -> str:
@@ -7593,13 +7603,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             counts[WalkCount.TRIED] += 1
             matched = self._match_record_edit(view, edit)
             if matched is None:
-                self._note_walk_miss(
-                    base,
-                    edit_index,
-                    edit,
-                    staged=view is not base,
-                    released=self._compared_released,
-                )
+                self._note_walk_miss(base, view, edit_index, edit, released=self._compared_released)
                 continue
             counts[WalkCount.MATCHED] += 1
             view, groups = matched

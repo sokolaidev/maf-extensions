@@ -11,7 +11,8 @@ from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
 
 import pytest
-from agent_framework import AgentSession, Message, create_harness_agent
+from agent_framework import AgentSession, Content, Message, create_harness_agent
+from agent_framework._compaction import EXCLUDED_KEY
 from test_call_carryover import (
     _HARNESS_CALLS,
     _budget,
@@ -43,7 +44,7 @@ from maf_compaction._pass_seconds import (
     walk_misses_summary,
     walk_summary,
 )
-from maf_compaction._record_replay import MessageKeyCache, ReplayView
+from maf_compaction._record_replay import MessageKeyCache, RecordEdit, ReplayView, miss_reason
 
 pytestmark = pytest.mark.anyio
 
@@ -134,10 +135,12 @@ async def test_a_pass_line_counts_what_its_walks_of_the_record_edits_did(
 def test_unmatched_edits_are_named_by_position_with_what_the_walk_saw() -> None:
     misses = {
         7: WalkMiss("reshape", 30, 0, 60, keyed=False, staged=False, released=False),
-        2: WalkMiss("merge", 5, 4, 5, keyed=True, staged=True, released=True, tries=3),
+        2: WalkMiss("merge", 5, 4, 5, keyed=True, staged=True, released=True, tries=3, why="w=1"),
     }
 
-    assert walk_misses_summary(misses, 210) == "2 of 210: 2 merge:5 4/5 ksr x3, 7 reshape:30 0/60 -"
+    assert walk_misses_summary(misses, 210) == (
+        "2 of 210: 2 merge:5 4/5 ksr x3 w=1, 7 reshape:30 0/60 -"
+    )
     assert walk_misses_summary({}, 210) == ""
 
 
@@ -179,8 +182,47 @@ async def test_an_edit_tried_and_not_found_is_named_after_the_pass_line(
         again = f" x{tries}" if tries > 1 else ""
         assert (
             missed == f"{_MISSED}1 of {edits}: 0 {kind}:{lost.count} {members}/{members} s{again}"
+            f" groups={lost.count}/{lost.count}"
         )
     assert strategy._walk_misses == {}
+
+
+def _lost(sources: str, members: list[str], window: str | None = None) -> RecordEdit:
+    return RecordEdit(sources, 2, "merged", [], [], [], members, window)
+
+
+def test_an_edit_whose_key_several_windows_share_is_said_to_be_ambiguous() -> None:
+    view = ReplayView([])
+    view.windows.current[(False, 2)] = {"key": [0, 3, 7]}
+
+    assert miss_reason(view, [], _lost("v2:key:", ["a"]), False) == "ambiguous=3"
+    # Another group list's windows, or another width's, are not this edit's.
+    assert miss_reason(view, [], _lost("v2:key:", []), True) == ""
+
+
+def test_an_edit_whose_one_window_was_refused_is_said_to_be_held_by_reasoning() -> None:
+    view = ReplayView([])
+    view.windows.current[(False, 2)] = {"key": [0, 3]}
+    view.windows.layout[(False, 2)] = {"layout": [4]}
+
+    assert miss_reason(view, [], _lost("v2:key:", ["a"], "w1:layout:"), False) == "reasoning"
+
+
+def test_an_edit_no_window_holds_says_how_its_records_lie() -> None:
+    """Fingerprints are read from what the comparison cached: an unread message is not looked at."""
+    messages = [Message("assistant", [f"record {index}"]) for index in range(6)]
+    messages[1] = Message("tool", [Content.from_function_result(call_id="call", result="read")])
+    for hidden in (messages[1], messages[5]):
+        hidden.additional_properties[EXCLUDED_KEY] = True
+    view = ReplayView(messages)
+    view.message_keys.update({0: "a", 1: "other", 2: "b", 3: "a", 5: "b"})
+    groups = [{"start_index": index, "end_index": index} for index in range(6)]
+
+    said = miss_reason(view, groups, _lost("v2:key:", ["a", "b", "gone"]), False)
+
+    assert said == "groups=3/2 span=4 outside=1 copies=1 between=1 hidden=1 calls=1"
+    assert set(view.message_keys) == {0, 1, 2, 3, 5}
+    assert miss_reason(view, groups[2:3], _lost("v2:key:", ["b"]), False) == "groups=1/2"
 
 
 async def test_only_a_second_comparison_is_flagged_as_one() -> None:
