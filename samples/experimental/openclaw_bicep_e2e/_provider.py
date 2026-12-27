@@ -21,6 +21,12 @@ LIMIT = 4 * 1024 * 1024
 MAX_REQUESTS = 32
 MAX_COMPLETION_TOKENS = 4096
 
+FORK_TURN = (
+    "## Turn Environment\n"
+    "Reasoning=off; hidden unless on/stream. Toggle /reasoning; /status shows when enabled.\n"
+    "This turn: active_node=unknown | active_node_identity=unknown\n\n"
+)
+
 
 def conversation_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Exclude the pinned Gateway's runtime envelope from fixture turn accounting."""
@@ -32,14 +38,40 @@ def conversation_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]
             and isinstance(content, str)
             and content.startswith("OpenClaw runtime context:\n")
         ):
+            envelope = content
+            if content.startswith("OpenClaw runtime context:\n" + FORK_TURN):
+                envelope, _, runtime = content.partition("\n\nRuntime: ")
+                require(
+                    not runtime or (runtime.startswith("agent=main | ") and "\n" not in runtime),
+                    "Invalid runtime context envelope",
+                )
             require(
-                content.endswith("\nEnd OpenClaw runtime context.")
+                envelope.endswith("\nEnd OpenClaw runtime context.")
                 and "sample-turn=" not in content,
                 "Invalid runtime context envelope",
             )
             continue
         result.append(message)
     return result
+
+
+def fork_result(text: str, target: str) -> dict[str, Any]:
+    """Bind the fork's unwrapped MCP content to its matching dispatcher call."""
+    match = re.fullmatch(
+        r"(?:[^\n{}<>]+\n\n\n)?"
+        r'<<<EXTERNAL_UNTRUSTED_CONTENT id="([a-f0-9]{16})">>>\n'
+        r"Source: API\n---\n(structuredContent:\n[^\n]+)\n"
+        r'<<<END_EXTERNAL_UNTRUSTED_CONTENT id="\1">>>',
+        text,
+    )
+    if match is None:
+        error = json.loads(text)
+        require(isinstance(error, dict) and error.get("error"), "Missing fork compiler result")
+        return {"dispatch_id": target, "error": error["error"]}
+    return {
+        "dispatch_id": target,
+        "result": {"content": [{"type": "text", "text": match[2]}]},
+    }
 
 
 class Provider:
@@ -50,8 +82,10 @@ class Provider:
         model: str,
         key: str,
         reasoning_effort: str = "provider-default",
+        fork: bool = False,
     ) -> None:
         require(reasoning_effort in {"provider-default", "none"}, "Unknown reasoning profile")
+        self.fork = fork
         self.reasoning_effort = reasoning_effort
         self.evidence, self.upstream, self.model, self.key = evidence, upstream, model, key
         self.token = secrets.token_hex(32)
@@ -153,6 +187,8 @@ class Provider:
         turn = marker[1]
         calls: dict[str, Any] = {}
         call_turns: dict[str, str] = {}
+        targets: dict[str, str] = {}
+        ids: set[str] = set()
         current_turn = ""
         for message in messages:
             if message["role"] == "user":
@@ -162,6 +198,9 @@ class Provider:
                 current_turn = marker[1] if marker else ""
             if message["role"] == "assistant":
                 for call in message.get("tool_calls", []):
+                    if self.fork:
+                        require(call["id"] not in ids, "Ambiguous fork tool identity")
+                        ids.add(call["id"])
                     function = call["function"]
                     name = function["name"]
                     self.function_calls[call["id"]] = (
@@ -176,6 +215,7 @@ class Provider:
                             self.bicep_identifiers[call["id"]] = (
                                 "short" if args["id"] == TOOL else "canonical"
                             )
+                            targets[call["id"]] = args["id"]
                             calls[call["id"]] = args["args"]
                             call_turns[call["id"]] = current_turn
             if message["role"] == "tool" and message.get("tool_call_id") in calls:
@@ -183,7 +223,11 @@ class Provider:
                 if call_id in self.ignored_calls:
                     continue
                 text = message["content"]
-                projected = json.loads(text[text.index("{") : text.rindex("}") + 1])
+                if self.fork:
+                    require(self.function_calls[call_id] == "dispatch_action", "Wrong dispatcher")
+                    projected = fork_result(text, targets[call_id])
+                else:
+                    projected = json.loads(text[text.index("{") : text.rindex("}") + 1])
                 fingerprint = json.dumps([calls[call_id], projected], sort_keys=True)
                 if call_id in self.seen:
                     require(self.seen[call_id] == fingerprint, "Tool identity was reused")
@@ -209,7 +253,7 @@ class Provider:
             dispatcher = "dispatch_action" if "dispatch_action" in offered else "tool_call"
             require("tools" not in body or dispatcher in offered, "Missing tool dispatcher")
             args = {
-                "id": TOOL,
+                "id": "mcp:bicep:" + TOOL if self.fork else TOOL,
                 "args": {
                     "files": [{"path": "main.bicep", "content": VALID if repair else INVALID}]
                 },

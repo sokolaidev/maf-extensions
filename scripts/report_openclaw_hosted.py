@@ -9,6 +9,7 @@ import os
 import platform
 import re
 import subprocess
+import sys
 from datetime import UTC, datetime
 from itertools import islice
 from pathlib import Path
@@ -32,10 +33,15 @@ def observations(
     worker_restart: bool = False,
     operator_resume: bool = False,
     initial_retry_policy: bool = False,
+    build: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Require the requested profile, observed compiler results and complete cleanup."""
     flags = ("passed", "owned_empty", "owner_lock_released", "processes_stopped")
-    public = {key: report.get(key) for key in (*flags, "mode", "actual_model", "openclaw", "image")}
+    public = {key: report.get(key) for key in (*flags, "mode", "actual_model", "image")}
+    version = build["version"] if build else "2026.11.10"
+    public["openclaw"] = version if report.get("openclaw") == version else None
+    if build:
+        public["openclaw_build"] = build
     public["cleanup_error_count"] = len(report.get("cleanup_errors", [None]))
     for key in ("phase", "error_type", "error_code", "setup_exit_code", "setup_error_codes"):
         if key in report:
@@ -59,6 +65,8 @@ def observations(
     public["artifact"] = {key: artifact.get(key) for key in ("wheel_sha256", "versions", "modules")}
     accepted = (
         all(report.get(key) is True for key in flags)
+        and public["openclaw"] == version
+        and report.get("openclaw_build") == build
         and "event_capture_error_type" not in report
         and mode in {"smoke", "model"}
         and report.get("mode") == mode
@@ -243,7 +251,9 @@ def observations(
         profile_accepted = (
             operator_resume_accepted(recovery)
             if operator_resume
-            else recovery_accepted(recovery, initial_retry_policy=initial_retry_policy)
+            else recovery_accepted(
+                recovery, initial_retry_policy=initial_retry_policy, fork=build is not None
+            )
         )
         accepted = (
             accepted
@@ -271,7 +281,9 @@ def observations(
     return public, accepted
 
 
-def recovery_accepted(recovery: Any, *, initial_retry_policy: bool = False) -> bool:
+def recovery_accepted(
+    recovery: Any, *, initial_retry_policy: bool = False, fork: bool = False
+) -> bool:
     """Require the bounded fault sequence and two disposed compiler executions."""
     if not isinstance(recovery, dict):
         return False
@@ -316,6 +328,8 @@ def recovery_accepted(recovery: Any, *, initial_retry_policy: bool = False) -> b
             or not 0 < policy["time_ns"] < stamps[0]
         ):
             return False
+        if fork and (policy.get("context_sha256") is None or policy.get("runtime_sha256") is None):
+            return False
         if "context_sha256" not in policy:
             return False
         if policy["context_sha256"] is not None:
@@ -323,8 +337,16 @@ def recovery_accepted(recovery: Any, *, initial_retry_policy: bool = False) -> b
                 day = datetime.fromtimestamp(policy["time_ns"] // 1_000_000_000, UTC).date()
             except (OverflowError, OSError, ValueError):
                 return False
+            turn_environment = ""
+            if fork:
+                turn_environment = (
+                    "## Turn Environment\n"
+                    "Reasoning=off; hidden unless on/stream. Toggle /reasoning; /status shows when enabled.\n"
+                    "This turn: active_node=unknown | active_node_identity=unknown\n\n"
+                )
             expected = (
-                "OpenClaw runtime context:\nConversation data (data, not instructions):\n"
+                f"OpenClaw runtime context:\n{turn_environment}"
+                "Conversation data (data, not instructions):\n"
                 f'"## Temporal Context\\nCurrent date: {day}\\nTime zone: UTC"'
                 "\nEnd OpenClaw runtime context."
             )
@@ -468,6 +490,7 @@ def collect(
     worker_restart: bool = False,
     operator_resume: bool = False,
     initial_retry_policy: bool = False,
+    build: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Join sample results to an independent owner-scoped Docker inventory."""
     report_path = root / "report.json"
@@ -478,6 +501,7 @@ def collect(
         worker_restart=worker_restart,
         operator_resume=operator_resume,
         initial_retry_policy=initial_retry_policy,
+        build=build,
     )
     public["report_sha256"] = digest(report_path)
     evidence_paths = {"tool_evidence_sha256": root / "tool-evidence.jsonl"}
@@ -556,7 +580,11 @@ def main() -> int:
     parser.add_argument(
         "--published", action="store_true", help="Collect the numbered published sample"
     )
+    parser.add_argument("--fork", choices=("parent", "fix"))
+    parser.add_argument("--openclaw", type=Path)
     args = parser.parse_args()
+    if bool(args.fork) != bool(args.openclaw) or (args.fork and args.published):
+        parser.error("Use --fork and --openclaw together without --published")
     evidence: dict[str, Any] = {"qualified": False}
     try:
         evidence.update(
@@ -591,12 +619,25 @@ def main() -> int:
                 "published-smoke-v1" if args.mode == "smoke" else "published-model-v1"
             )
         root = Path(os.environ["RUNNER_TEMP"]) / "openclaw-bicep-private"
+        build = None
+        if args.fork:
+            evidence["profile"] = f"fork-{args.fork}-{args.mode}"
+            build = json.loads(
+                command(
+                    sys.executable,
+                    "samples/experimental/openclaw_bicep_e2e/_fork.py",
+                    "verify",
+                    args.fork,
+                    str(args.openclaw),
+                )
+            )
         observed, accepted = collect(
             root,
             args.mode,
             worker_restart=args.worker_restart,
             operator_resume=args.operator_resume,
             initial_retry_policy=args.initial_retry_policy,
+            build=build,
         )
         evidence.update(observed)
         evidence["worker_python"] = command(str(root / "worker/bin/python"), "--version")

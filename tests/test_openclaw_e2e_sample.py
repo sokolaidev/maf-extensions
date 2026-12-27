@@ -24,7 +24,7 @@ SAMPLE = Path(__file__).resolve().parents[1] / "samples/experimental/openclaw_bi
 def load_sample() -> Any:
     saved = {
         name: sys.modules.get(name)
-        for name in ("_evidence", "_provider", "_windows_job", "_worker_restart")
+        for name in ("_evidence", "_fork", "_provider", "_windows_job", "_worker_restart")
     }
     sys.path.insert(0, str(SAMPLE))
     try:
@@ -818,3 +818,127 @@ def test_supervisor_does_not_add_installed_bytecode(
         errors = controller.close()
     assert errors == []
     assert not list(site.rglob("*.pyc"))
+
+
+@pytest.mark.parametrize("selection", ["parent", "fix"])
+def test_openclaw_fork_binds_source_catalog_and_runtime(tmp_path, monkeypatch, selection):
+    helper = agent.verified.__globals__
+    revision = agent.REVISIONS[selection]
+    repo = "https://github.com/antsok/openclaw.git"
+    source = {"remote": repo, "rev-parse": revision, "status": ""}
+    monkeypatch.setitem(helper, "git", lambda _root, command, *args: source[command])
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "package.json").write_text('{"name":"openclaw","version":"2026.12.21"}')
+    (tmp_path / "openclaw.mjs").write_text("launcher")
+    (tmp_path / "pnpm-lock.yaml").write_text("lock")
+    (dist / "entry.js").write_text("entry")
+    runtime = dist / "mcp.mjs"
+    runtime.write_text("before")
+    info = dist / "build-info.json"
+    info.write_text(json.dumps({"commit": revision, "version": "2026.12.21"}))
+    digest = helper["identity"](tmp_path, selection)["build_sha256"]
+    (tmp_path / ".git/openclaw.sha256").write_text(digest)
+    assert agent.verified(tmp_path, selection) == {
+        "repository": repo,
+        "version": "2026.12.21",
+        "commit": revision,
+        "build_sha256": digest,
+    }
+    other = "fix" if selection == "parent" else "parent"
+    with pytest.raises(ValueError, match="source"):
+        agent.verified(tmp_path, other)
+    for key, changed in (("remote", "other"), ("rev-parse", "a" * 40), ("status", "M file")):
+        previous, source[key] = source[key], changed
+        with pytest.raises(ValueError, match="source"):
+            agent.verified(tmp_path, selection)
+        source[key] = previous
+    runtime.write_text("after")
+    with pytest.raises(ValueError, match="changed"):
+        agent.verified(tmp_path, selection)
+    info.write_text(json.dumps({"commit": agent.REVISIONS[other], "version": "2026.12.21"}))
+    with pytest.raises(ValueError, match="build"):
+        agent.verified(tmp_path, selection)
+
+
+def test_openclaw_fork_build_uses_frozen_dependencies_without_credentials(tmp_path, monkeypatch):
+    helper = agent.verified.__globals__
+    commands = []
+    monkeypatch.setitem(helper, "identity", lambda *_args: {"build_sha256": "a" * 64})
+    monkeypatch.setenv("OPENAI_API_KEY", "private")
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "private")
+    assert agent.gateway_environment(fork=True) == {
+        "PATH": os.environ["PATH"],
+        "SHELL": "/bin/bash",
+    }
+
+    def capture(command, **kwargs):
+        commands.append(command)
+        assert set(kwargs["env"]) == {"HOME", "PATH", "CI"}
+        assert kwargs["check"] is True
+
+    monkeypatch.setattr(subprocess, "run", capture)
+    root = tmp_path / "checkout"
+    monkeypatch.setitem(helper, "git", lambda root, *args: (root / ".git").mkdir(exist_ok=True))
+    helper["build"](root, "fix")
+    assert ["pnpm", "install", "--frozen-lockfile"] in commands
+    assert commands[-1] == ["pnpm", "build:runtime"]
+    with pytest.raises(FileExistsError):
+        helper["build"](root, "fix")
+
+
+@pytest.mark.parametrize("fork", [False, True])
+def test_fork_uses_directory_dispatch_for_the_single_bicep_tool(provider, tmp_path, fork):
+    provider.fork = fork
+    config = agent.configuration(tmp_path, provider, 10001, 10002, "worker", "gateway", fork=fork)
+    expected: dict[str, Any] = {"allow": ["bicep__bicep_validate"]}
+    if fork:
+        expected["toolSearch"] = {"mode": "directory"}
+    assert config["tools"] == expected
+    body = {
+        "messages": messages(record())[:1],
+        "tools": [{"function": {"name": "dispatch_action"}}],
+    }
+    payload = provider.smoke(body, TURN, False)
+    delta = json.loads(payload.splitlines()[0].removeprefix(b"data: "))["choices"][0]["delta"]
+    arguments = json.loads(delta["tool_calls"][0]["function"]["arguments"])
+    assert arguments["id"] == ("mcp:bicep:" if fork else "") + "bicep__bicep_validate"
+
+
+def test_fork_binds_the_returned_content_to_the_dispatched_tool(provider: Any) -> None:
+    provider.fork = True
+    item = record()
+    history = messages(item)
+    history[1]["tool_calls"][0]["function"]["name"] = "dispatch_action"
+    data = item["projected"]["result"]["details"]["structuredContent"]
+    frame = (
+        '<<<EXTERNAL_UNTRUSTED_CONTENT id="0123456789abcdef">>>\n'
+        "Source: API\n---\nstructuredContent:\n"
+        + json.dumps(data)
+        + '\n<<<END_EXTERNAL_UNTRUSTED_CONTENT id="0123456789abcdef">>>'
+    )
+    history[-1]["content"] = frame
+    history[-1]["tool_call_id"] = "different"
+    provider.observe({"messages": history})
+    assert not provider.records
+    history[-1]["tool_call_id"] = history[1]["tool_calls"][0]["id"]
+    for bad in (frame + frame, frame.replace("0123", "9999", 1), json.dumps(data)):
+        history[-1]["content"] = bad
+        with pytest.raises((ValueError, RuntimeError)):
+            provider.observe({"messages": history})
+    history[-1]["content"] = frame
+    provider.observe({"messages": history})
+    provider.observe({"messages": history})
+    assert len(provider.records) == 1
+    with pytest.raises(RuntimeError, match="another tool"):
+        check(provider.records)
+    result = agent.check_turn(
+        provider.records, TURN, repaired=False, image=IMAGE, config_hash=CONFIG, fork=True
+    )
+    assert result["verdict"] == "invalid"
+    provider.records[0]["projected"]["dispatch_id"] = "other"
+    with pytest.raises(RuntimeError, match="another tool"):
+        agent.check_turn(
+            provider.records, TURN, repaired=False, image=IMAGE, config_hash=CONFIG, fork=True
+        )

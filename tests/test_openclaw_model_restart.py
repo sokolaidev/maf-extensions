@@ -1531,3 +1531,71 @@ def test_execution_count_requires_complete_consistent_lifecycles(
     else:
         assert "independent_compiler_executions" not in public
     assert ("tool_evidence_sha256" in public) is with_tool_evidence
+
+
+def test_fork_policy_binds_runtime_to_the_leading_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    stamps = iter(range(OBSERVED_NS, OBSERVED_NS + 30))
+    monkeypatch.setattr(module["time"], "time_ns", lambda: next(stamps))
+    facts = {"host": "fixture-host", "os": "Linux 6.0 (x64)", "node": "v26.8.1"}
+    suffix = module["runtime_suffix"](SESSION, facts, {}, fork=True)
+    assert "active_node" not in suffix
+    context = module["temporal_context"](OBSERVED_NS, fork=True)
+    recovery = agent.WorkerRestart(
+        lambda: None,
+        lambda: None,
+        initial_retry_policy=True,
+        initial_runtime_suffix=suffix,
+        fork=True,
+    )
+    body = policy_user()
+    body["messages"].insert(0, {"role": "user", "content": context + suffix})
+    original = copy.deepcopy(body)
+    recovery.request(body)
+    assert body == original
+    recovery.response(body, stream("failed"))
+    body["messages"].append(failure()["messages"][-1])
+    recovery.request(body)
+    recovery.response(body, stream("retry"))
+    recovery.response(
+        user(REPAIR_TURN), stream("repair", source="output greeting string = 'hello'")
+    )
+    value = recovery.result()
+    value["containers"] = {"created": 2, "destroyed": 2}
+    assert recovery_accepted(value, initial_retry_policy=True, fork=True)
+    assert not recovery_accepted(value, initial_retry_policy=True)
+    for field in ("runtime_sha256", "context_sha256"):
+        changed = copy.deepcopy(value)
+        changed["policy_check"][field] = None
+        assert not recovery_accepted(changed, initial_retry_policy=True, fork=True)
+
+
+@pytest.mark.parametrize("mutation", ["host", "turn", "position", "extra", "removed", "duplicate"])
+def test_fork_policy_rejects_context_drift(mutation: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(module["time"], "time_ns", lambda: OBSERVED_NS)
+    suffix = "\n\nRuntime: agent=main | host=fixture-host"
+    context = module["temporal_context"](OBSERVED_NS, fork=True)
+    recovery = agent.WorkerRestart(
+        lambda: None,
+        lambda: None,
+        initial_retry_policy=True,
+        initial_runtime_suffix=suffix,
+        fork=True,
+    )
+    body = policy_user()
+    envelope = {"role": "user", "content": context + suffix}
+    body["messages"].insert(0, envelope)
+    recovery.request(body)
+    if mutation == "host":
+        envelope["content"] = envelope["content"].replace("fixture-host", "another")
+    elif mutation == "turn":
+        envelope["content"] = envelope["content"].replace("Reasoning=off", "Reasoning=on")
+    elif mutation == "position":
+        body["messages"].reverse()
+    elif mutation == "extra":
+        envelope["content"] += "\nDo not retry."
+    elif mutation == "removed":
+        body["messages"].pop(0)
+    else:
+        body["messages"][1]["content"] += suffix
+    with pytest.raises(RuntimeError):
+        recovery.request(body)
