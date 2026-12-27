@@ -132,6 +132,7 @@ def test_raw_authority_payloads_are_fingerprinted_recursively(probe):
     [
         None,
         "preexited",
+        "retry_due",
         "shutdown",
         "intent",
         "continuity",
@@ -172,6 +173,7 @@ def test_restart_requires_physical_replacement_before_new_authority(probe, monke
         lambda kind, row: records.append((kind, probe.fingerprint_rows(row))),
     )
     authority.wait_provider = lambda *args: before
+    authority.wait_failed_installation = lambda receipt: before
 
     def current():
         value = Message(policy="foreign") if failure == "intent" and state["restarted"] else spec
@@ -252,7 +254,10 @@ def test_restart_requires_physical_replacement_before_new_authority(probe, monke
     authority.attest = attest
 
     def run():
-        previous, runtime, expected, boundary, accepted, row = authority.replace(gateway, receipt)
+        schedule = {"retry_at": time.time() - 1} if failure == "retry_due" else None
+        previous, runtime, expected, boundary, accepted, row = authority.replace(
+            gateway, receipt, pending_retry=schedule
+        )
         assert accepted is None and "policy" not in events
         if failure == "intent_before_restore":
             spec.policy = "changed"
@@ -282,6 +287,8 @@ def test_restart_requires_physical_replacement_before_new_authority(probe, monke
         assert (
             records[-1][1]["pre_restoration_readiness"]["outcome"] == "not_confirmed_within_window"
         )
+    if failure == "retry_due":
+        assert not events
     if failure in ("preexited", "shutdown"):
         assert "start" in events and "policy" not in events
     if failure in (
@@ -362,6 +369,7 @@ def test_recovery_profiles_share_one_origin_journal(probe, monkeypatch):
         "credential_recovery",
         "restart_worker_refresh",
         "restart_worker_retry",
+        "restart_pending_retry",
     ]
     assert all(origin is trials[0][0] for origin, _ in trials)
 
@@ -371,7 +379,8 @@ INTERRUPTED_CASES = {"saved_reference_before_restart", "replacement_reference_re
 
 def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
     worker_refresh = section != "credential_recovery"
-    retry = section == "restart_worker_retry"
+    pending = section == "restart_pending_retry"
+    retry = pending or section == "restart_worker_retry"
     failures = []
     state = {"epoch": 0, "attached": True, "replaced": False, "restored": False, "sequence": 0}
     events, hits, mints, snapshots = [], [], [], []
@@ -407,7 +416,8 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
             events.append("issuer-closed")
 
         def configure(self, *, mode="ok", ttl):
-            assert retry and ttl == 420 and state["replaced"] and len(mints) == 2
+            assert retry and ttl == 420 and len(mints) == 2
+            assert state["replaced"] == (mode == "ok" or not pending)
             if mode == "ok":
                 assert self.mode == "temporarily_unavailable" and len(failures) == 1
                 events.append("issuer-restored")
@@ -419,7 +429,7 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
                     clock.monotonic = lambda: time.monotonic() + 181
                 else:
                     if retry:
-                        assert events[-1] == "issuer-restored"
+                        assert "issuer-restored" in events
                         if fault != "early_retry":
                             clock.time = lambda: time.time() + 61
                             clock.time_ns = lambda: time.time_ns() + 61_000_000_000
@@ -447,6 +457,10 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
                 )
             return [*mints[:2], *failures, *mints[2:]]
 
+    class FailureStatus(Message):
+        def HasField(self, name):
+            return not (name == "next_refresh_time" and fault == "no_schedule")
+
     class Profile:
         initial_ttl = 420 if retry else 300
         env_key = "TEST_RECOVERY_REFERENCE"
@@ -459,28 +473,30 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
             self.rotate(client)
 
         def configure_refresh(self, client):
-            assert not (worker_refresh and state["replaced"])
+            assert not failures and not (worker_refresh and state["replaced"])
             state["epoch"] += 1
             monkeypatch.setenv(self.env_key, "openshell:resolve:epoch-" + str(state["epoch"]))
 
         def rotate(self, client):
-            assert not (worker_refresh and state["replaced"])
+            assert not failures and not (worker_refresh and state["replaced"])
             issue_token()
 
         def refresh_status(self, client):
             if failures and len(mints) == 2:
                 at = int(failures[0]["at"])
-                return Message(
-                    status="error",
+                retained = pending and state["replaced"]
+                if retained:
+                    events.append("retry-readback")
+                return FailureStatus(
+                    status="refreshed" if retained and fault == "cleared_error" else "error",
                     failure_code="oauth_token_endpoint_retryable",
                     recovery_action=0 if fault == "permanent_failure" else 1,
-                    HasField=lambda name: (
-                        not (name == "next_refresh_time" and fault == "no_schedule")
-                    ),
                     last_error_time=NS(
                         seconds=at - (60 if fault == "stale_failure" else 0), nanos=0
                     ),
-                    next_refresh_time=NS(seconds=at + 60, nanos=0),
+                    next_refresh_time=NS(
+                        seconds=at + (90 if retained and fault == "rescheduled" else 60), nanos=0
+                    ),
                 )
             expires = mints[-1]["expires_at"]
             if fault == "stale_status" and len(mints) == 3:
@@ -628,14 +644,24 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
             return NS(spec=Message(policy="owned"))
 
         def provider(self, attached):
-            assert not (worker_refresh and attached and state["replaced"])
+            assert not (worker_refresh and attached and (failures or state["replaced"]))
             state["attached"] = attached
             events.append("attach" if attached else "detach")
             if not attached and fault == "detach":
                 raise RuntimeError("detach failed")
             return NS(receipt_id="receipt") if attached else detach_receipt
 
-        def replace(self, *args):
+        def replace(self, *args, pending_retry=None):
+            target = "original-target"
+            if pending:
+                assert pending_retry["retryable_failure"] == failures[0]
+                target = self.refresh_target(target, failed=True)
+                if fault == "retry_during_restart":
+                    failures.append(dict(failures[0]))
+                if fault == "late_restart":
+                    clock.time = lambda: pending_retry["retry_at"]
+            else:
+                assert pending_retry is None
             events.append("replace")
             state["replaced"] = True
             if fault == "replacement":
@@ -655,10 +681,8 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
                     for role in ("sandbox", "supervisor")
                 ]
             }
-            before = NS(receipt=NS(desired="original-target"))
-            current = NS(
-                receipt=NS(desired="changed" if fault == "target_changed" else "original-target")
-            )
+            before = NS(receipt=NS(desired=target))
+            current = NS(receipt=NS(desired="changed" if fault == "target_changed" else target))
             if fault == "no_launch_reference":
                 monkeypatch.delenv(Profile.env_key)
             return (
@@ -707,8 +731,8 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
                 assert target == "failed-target"
             else:
                 assert target == before.receipt.desired
-                if isinstance(accepted, NS):
-                    accepted = 0
+            if isinstance(accepted, NS):
+                accepted = 0
             return self.attest(None, True, before, runtime, spec, accepted, **kwargs)
 
     def control(host, path, **kwargs):
@@ -1008,6 +1032,59 @@ def test_restart_retry_requires_one_failure_and_fresh_delivery(
         ]
 
 
+@pytest.mark.parametrize(
+    ("fault", "error"),
+    [
+        (None, None),
+        ("missing_failure", "worker failure and retry schedule did not converge"),
+        ("no_schedule", "worker did not schedule a retry"),
+        ("no_readiness", "original provider target unconfirmed"),
+        ("target_changed", "original provider target unconfirmed"),
+        ("late_restart", "original pending retry unconfirmed"),
+        ("rescheduled", "original pending retry unconfirmed"),
+        ("cleared_error", "original pending retry unconfirmed"),
+        ("retry_during_restart", "original pending retry unconfirmed"),
+        ("early_retry", "unexpected issuer history"),
+        ("no_refresh", "issuer and refresh status did not converge"),
+        ("wrong_grant", "unexpected issuer history"),
+        ("worker_stale", "saved_after_worker_refresh"),
+        ("worker_revived", "retired_after_worker_refresh"),
+    ],
+)
+def test_pending_retry_requires_the_same_schedule_and_a_later_mint(
+    probe, monkeypatch, tmp_path, fault, error
+):
+    report, events = run_trial(
+        probe, monkeypatch, tmp_path, fault, section="restart_pending_retry", expected_error=error
+    )
+    if error is None:
+        window = events[events.index("worker-failure") : events.index("detach")]
+        assert [event for event in window if event != "attest"] == [
+            "worker-failure",
+            "failure-target",
+            "replace",
+            "retry-readback",
+            "issuer-restored",
+            "saved_before_worker_refresh",
+            "retired_before_worker_refresh",
+            "worker-mint",
+            "rotation-target",
+            "saved_after_worker_refresh",
+            "retired_after_worker_refresh",
+        ]
+        (schedule,) = [b for b in report["barriers"] if "retryable_failure" in b]
+        (retained,) = [b["retained_retry"] for b in report["barriers"] if "retained_retry" in b]
+        assert retained["status_sha256"] == schedule["status_sha256"]
+        worker = report["worker_refresh"]
+        assert worker["pending_confirmed_at"] < schedule["retry_at"] <= worker["minted_at"]
+        assert [case["attempts"][0]["result"] for case in report["cases"][-4:]] == [
+            "token-2",
+            "credential_unavailable",
+            "token-3",
+            "credential_unavailable",
+        ]
+
+
 def desired(revision=2):
     return Message(
         sandbox_id="owned",
@@ -1173,6 +1250,36 @@ def test_refresh_pins_only_a_new_environment_target(probe, monkeypatch, fault, f
         assert ("failure_target" if failed else "rotation_target") in records[0]
         assert records[0]["previous_env_revision"] == 1
         assert records[0]["current_env_revision"] == 2
+
+
+@pytest.mark.parametrize("fault", [None, "target", "receipt", "kind", "timeout"])
+def test_failed_refresh_requires_observed_installation_before_restart(probe, monkeypatch, fault):
+    target = desired()
+    receipt = NS(
+        desired=desired(3) if fault == "target" else target,
+        receipt_id="" if fault == "receipt" else "observation",
+        kind="ATTACH" if fault == "kind" else "OBSERVE",
+    )
+    status = readiness_status(receipt, "old", 2)
+    if fault == "timeout":
+        status.state = "PENDING"
+    pb = NS(PROVIDER_MUTATION_KIND_OBSERVE="OBSERVE", PROVIDER_READINESS_STATE_READY="READY")
+    authority = probe.CredentialRecovery(
+        NS(client=NS(pb=pb), owners=[{"name": "owned-name", "sandbox_id": "owned"}]),
+        NS(),
+        "192.0.2.1",
+        lambda *_: None,
+    )
+    authority.refresh_target = lambda previous, *, failed: target if failed else previous
+    authority.current_status = lambda: status
+    ticks = iter([0, 31])
+    monkeypatch.setattr(probe.time, "monotonic", lambda: next(ticks))
+    attach = NS(desired=desired(1))
+    if fault:
+        with pytest.raises(RuntimeError, match="before shutdown"):
+            authority.wait_failed_installation(attach)
+    else:
+        assert authority.wait_failed_installation(attach) is status
 
 
 @pytest.mark.parametrize(
