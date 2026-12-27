@@ -176,6 +176,7 @@ from ._record_replay import (
     journal_windows,
     keeps_state_in_dict,
     match_edit,
+    match_members,
     miss_reason,
     replacement_identity,
     source_key,
@@ -7860,6 +7861,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             windows=view.windows,
             kind=reshape,
         )
+        if matched is None:
+            matched = match_members(view, groups, edit, reshape)
+            if matched is not None:
+                self._walk_counts[WalkCount.REKEYED] += 1
         if matched is not None:
             self._keep_window(view, edit, matched)
             return view, matched

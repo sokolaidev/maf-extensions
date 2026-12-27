@@ -169,7 +169,7 @@ async def test_an_edit_tried_and_not_found_is_named_after_the_pass_line(
     lost = strategy._record_order[0]
     # A fingerprint kept twice is one record to find, not two.
     strategy._record_order[0] = dataclasses.replace(
-        lost, sources="v2:none:", window=None, members=[*lost.members, lost.members[0]]
+        lost, sources="v2:none:", window="w1:none:", members=[*lost.members, lost.members[0]]
     )
 
     with caplog.at_level(logging.INFO, logger=_LOGGER):
@@ -187,7 +187,7 @@ async def test_an_edit_tried_and_not_found_is_named_after_the_pass_line(
         members = len(set(lost.members))
         again = f" x{tries}" if tries > 1 else ""
         assert (
-            missed == f"{_MISSED}1 of {edits}: 0 {kind}:{lost.count} {members}/{members} s{again}"
+            missed == f"{_MISSED}1 of {edits}: 0 {kind}:{lost.count} {members}/{members} ks{again}"
             f" groups={lost.count}/{lost.count}"
         )
     assert strategy._walk_misses == {}
@@ -277,7 +277,7 @@ async def test_nothing_is_collected_for_the_line_when_info_is_off(
 ) -> None:
     strategy, _, _, handed = await _applied()
     lost = strategy._record_order[0]
-    strategy._record_order[0] = dataclasses.replace(lost, sources="v2:none:", window=None)
+    strategy._record_order[0] = dataclasses.replace(lost, sources="v2:none:", window="w1:none:")
     strategy._walk_counts.clear()
 
     with caplog.at_level(logging.WARNING, logger=_LOGGER):
@@ -317,7 +317,7 @@ async def test_only_a_second_comparison_is_flagged_as_one() -> None:
     flagged: list[bool] = []
 
     for member in (min(on_the_list), min(replaced)):
-        lost = dataclasses.replace(merge, sources="v2:none:", window=None, members={member})
+        lost = dataclasses.replace(merge, sources="v2:none:", window="w1:none:", members={member})
         strategy._walk_counts.clear()
         assert strategy._match_record_edit(ReplayView(applied), lost) is None
         assert strategy._walk_counts[WalkCount.RECOVERED] == 1
