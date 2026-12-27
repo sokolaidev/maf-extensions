@@ -8636,3 +8636,18 @@ From the repository root on Linux, run the following with Node 26.8.1 and npm. T
   done
 )
 ```
+
+## Fork comparison with scripted model responses, 2026-12-27 (UTC)
+
+**The fork fix completed one scripted recovery. The parent returned `not connected` on retry.** An earlier diagnostic on the fix also returned a tool error. This small comparison supports continuing [#3371](https://github.com/sokolaidev/maf-extensions/issues/3371). It establishes neither reliable recovery nor real-model behavior.
+
+[The experimental launcher](../../../samples/experimental/openclaw_bicep_e2e/README.md#compare-the-openclaw-recovery-fix) in [#3729](https://github.com/sokolaidev/maf-extensions/issues/3729) distinguishes two commits that both report 2026.12.21. The [Linux Docker checks](https://github.com/sokolaidev/maf-extensions/actions/runs/52144189315) checked out `052d5bd040405efde11e4c9c2b6efa46db58116e`. Published 2026.11.10, the fork parent and the fix each produced one invalid verdict and one valid repair with cleanup confirmed. The fork uses directory mode to keep the Bicep call behind the dispatcher. Its Gateway puts the runtime line on a leading context message and returns the MCP content directly. The observer checks the context independently and binds the returned content to the matching dispatcher call before checking the compiler evidence.
+
+The [scripted comparison](https://github.com/sokolaidev/maf-extensions/actions/runs/52144306000) built each commit afresh and repeated smoke before the fault. The worker wheel was `maf-sandbox-mcp 0.3.1` with SHA-256 `36d1af36ef6ed6fc174eeedc34a2c5f9a5e6a670134e0f6682d9c35955b079b1`. Both jobs used the Bicep AVM image at `sha256:d4c5bb86d5fbadbd020abe3fc8dc24c14fd3ee49b442a0e68e1c7519b4294d04`. A temporary loopback Chat Completions fixture chose the invalid source, repeated the same arguments with a fresh call ID after the worker returned, then selected the repair only if the retry succeeded. The Gateway, worker outage, restart and compiler were real. The fixture chose the retry deterministically. Both jobs checked process shutdown, empty owner scope and lock release.
+
+| Gateway | Prepared build SHA-256 for the scripted comparison | Observed outcome |
+| --- | --- | --- |
+| [Parent](https://github.com/antsok/openclaw/commit/9e3104fe861e0a374e7ed9bad16d0b3cc154a814) | `32c8c5d81cf3670c28c13fa07e2717a1f66c092436a21199a84fb558eaee042d` | [Two attempts](https://github.com/sokolaidev/maf-extensions/actions/runs/52144306000/job/161240215643). The retry returned `not connected` and the sample failed before repair. |
+| [Fix](https://github.com/antsok/openclaw/commit/e77710fa2b354b4de4800f6a6d7182ab7594cfab) | `b0dfe187a4d79a4d06465e35f975424776f6a9c923700cacbc5747807f755a2f` | [Three attempts](https://github.com/sokolaidev/maf-extensions/actions/runs/52144306000/job/161240215977). The same-turn retry reached the compiler and the second turn repaired the source. Two compiler executions passed the lifecycle checks. |
+
+The diagnostic job accepted either a verified recovery or an explicit retry error with the required fault sequence. Its green status therefore includes the failed parent sample. An [earlier instrumented check](https://github.com/sokolaidev/maf-extensions/actions/runs/52143341963/job/161237178000) on the same fix saw a dispatcher error after restart before the observer understood the fork's result format. Its cause remains unresolved. Build digests identify individual prepared directories and can change across rebuilds. The paid three-attempt campaign remains open.

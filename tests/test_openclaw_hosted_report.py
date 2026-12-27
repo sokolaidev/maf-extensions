@@ -49,6 +49,7 @@ _spec.loader.exec_module(report)
 def sample():
     return {
         "passed": True,
+        "openclaw": "2026.11.10",
         "owned_empty": True,
         "owner_lock_released": True,
         "processes_stopped": True,
@@ -304,3 +305,26 @@ def test_failed_compiler_diagnostics_are_bounded_and_do_not_qualify(tmp_path, mo
         item["failure_signals"] == ["exec-failed"] for item in public["compiler_diagnostics"]
     )
     assert "PRIVATE_SENTINEL" not in json.dumps(public)
+
+
+def test_collector_requires_the_independently_verified_build_and_filters_untrusted_fields():
+    value = sample()
+    build = {
+        "version": "2026.12.21",
+        "commit": "a" * 40,
+        "repository": "https://github.com/antsok/openclaw.git",
+        "build_sha256": "b" * 64,
+    }
+    assert not report.observations(value, build=build)[1]
+    value.update(openclaw=build["version"], openclaw_build=build.copy())
+    public, accepted = report.observations(value, build=build)
+    assert accepted and public["openclaw_build"] == build
+    assert not report.observations(value)[1]
+    for key in (*build, "extra"):
+        value["openclaw_build"] = {**build, key: "private-sentinel"}
+        public, accepted = report.observations(value, build=build)
+        assert not accepted and "private-sentinel" not in json.dumps(public)
+    value["openclaw_build"] = build
+    value["openclaw"] = "2026.11.10"
+    assert not report.observations(value, build=build)[1]
+    assert not report.observations(value)[1]

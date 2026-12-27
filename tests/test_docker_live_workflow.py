@@ -105,7 +105,7 @@ def test_published_openclaw_smoke_runs_routinely_and_only_uploads_bounded_eviden
     job = live["jobs"]["openclaw-bicep"]
     assert job["if"] == (
         "github.event_name != 'workflow_dispatch' || !inputs.openclaw_bicep "
-        "|| inputs.openclaw_mode == 'smoke'"
+        '|| contains(fromJSON(\'["smoke", "fork-parent-smoke", "fork-fix-smoke"]\'), inputs.openclaw_mode)'
     )
     assert "environment" not in job
     assert job["permissions"] == {"contents": "read", "attestations": "read"}
@@ -119,9 +119,10 @@ def test_published_openclaw_smoke_runs_routinely_and_only_uploads_bounded_eviden
         "--published" in steps["Record bounded evidence and independently check owner scope"]["run"]
     )
     upload = steps["Retain bounded Markdown evidence"]
-    assert upload["if"] == "always()"
+    assert upload["if"] == "always() && env.FORK == ''"
     assert upload["with"]["path"] == "${{ runner.temp }}/openclaw-bicep-evidence.md"
-    assert steps["Record bounded evidence and independently check owner scope"]["if"] == "always()"
+    collector = steps["Record bounded evidence and independently check owner scope"]
+    assert collector["if"] == upload["if"]
 
 
 def test_failure_reporter_serializes_the_shared_tracker_without_locking_workloads():
@@ -151,24 +152,29 @@ def test_real_model_requires_explicit_dispatch_and_isolates_credentials():
         "model-restart-policy",
         "model-operator-resume",
         "owner-loss",
+        "fork-parent-smoke",
+        "fork-fix-smoke",
+        "fork-parent-restart-policy",
+        "fork-fix-restart-policy",
     ]
     job = live["jobs"]["openclaw-bicep-model"]
     assert job["if"] == (
         "github.event_name == 'workflow_dispatch' && inputs.openclaw_bicep "
-        '&& contains(fromJSON(\'["model", "model-restart", "model-restart-policy", "model-operator-resume"]\'), inputs.openclaw_mode)'
+        '&& contains(fromJSON(\'["model", "model-restart", "model-restart-policy", "model-operator-resume", "fork-parent-restart-policy", "fork-fix-restart-policy"]\'), inputs.openclaw_mode)'
     )
     assert job["env"]["WORKER_RESTART"] == (
         "${{ inputs.openclaw_mode == 'model-restart' && 'true' || 'false' }}"
     )
     assert job["env"]["INITIAL_RETRY_POLICY"] == (
-        "${{ inputs.openclaw_mode == 'model-restart-policy' && 'true' || 'false' }}"
+        "${{ endsWith(inputs.openclaw_mode, '-restart-policy') && 'true' || 'false' }}"
     )
     assert job["env"]["OPERATOR_RESUME"] == (
         "${{ inputs.openclaw_mode == 'model-operator-resume' && 'true' || 'false' }}"
     )
     assert job["environment"] == "live-verify"
     assert job["permissions"] == {"contents": "read", "attestations": "read", "id-token": "write"}
-    assert job["runs-on"] == "ubuntu-24.04" and job["timeout-minutes"] == 25
+    assert job["runs-on"] == "ubuntu-24.04"
+    assert job["timeout-minutes"] == "${{ startsWith(inputs.openclaw_mode, 'fork-') && 80 || 25 }}"
     steps = {step.get("name"): step for step in job["steps"]}
     download = steps["Download verified published worker and prepared compiler"]["run"]
     assert "maf_sandbox_mcp-0.3.1-py3-none-any.whl" in download
@@ -232,3 +238,40 @@ def test_smoke_collector_publishes_evidence_before_preserving_exit_status(
     )
     assert result.returncode == collector_status
     assert result.stdout == summary.read_text() == "bounded evidence\n"
+
+
+def test_fork_smoke_precedes_model_access_and_uses_the_same_checkout():
+    jobs = workflow("docker-live.yml")["jobs"]
+    cases = (("openclaw-bicep", "smoke"), ("openclaw-bicep-model", "restart-policy"))
+    for job_name, suffix in cases:
+        job = jobs[job_name]
+        selection = job["env"]["FORK"]
+        for revision in ("parent", "fix"):
+            mode = f"fork-{revision}-{suffix}"
+            assert f"inputs.openclaw_mode == '{mode}' && '{revision}'" in selection
+        steps = {step.get("name"): step for step in job["steps"]}
+        build = steps["Build reviewed OpenClaw revision"]
+        smoke = steps["Verify the selected Gateway before model access"]
+        report = steps["Check fork smoke evidence"]
+        assert build["if"] == smoke["if"] == "env.FORK != ''"
+        assert '_fork.py build "$FORK" "$RUNNER_TEMP/gateway"' in build["run"]
+        assert report["if"] == "always() && env.FORK != ''"
+        for step in (smoke, report):
+            assert '--fork "$FORK" --openclaw "$RUNNER_TEMP/gateway"' in step["run"]
+        assert "fork-smoke" in report["run"] and "--published" not in report["run"]
+        assert "fork-smoke/openclaw-bicep-private" in smoke["run"]
+        order = job["steps"].index
+        assert order(build) < order(smoke) < order(report)
+        if suffix == "smoke":
+            assert "inputs.openclaw_bicep &&" in selection
+            assert job["timeout-minutes"] == (
+                "${{ inputs.openclaw_bicep && startsWith(inputs.openclaw_mode, 'fork-') && 60 || 25 }}"
+            )
+            assert steps["Run the installed sample"]["if"] == "env.FORK == ''"
+        else:
+            assert order(report) < order(steps["Sign in to Azure with OIDC"])
+            for name in (
+                "Run the installed sample with Azure OpenAI",
+                "Record bounded evidence and independently check owner scope",
+            ):
+                assert '--fork "$FORK" --openclaw "$RUNNER_TEMP/gateway"' in steps[name]["run"]
