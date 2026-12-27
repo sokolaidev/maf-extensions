@@ -44,7 +44,13 @@ from maf_compaction._pass_seconds import (
     walk_misses_summary,
     walk_summary,
 )
-from maf_compaction._record_replay import MessageKeyCache, RecordEdit, ReplayView, miss_reason
+from maf_compaction._record_replay import (
+    MISS_NO_WINDOW,
+    MessageKeyCache,
+    RecordEdit,
+    ReplayView,
+    miss_reason,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -197,8 +203,32 @@ def test_an_edit_whose_key_several_windows_share_is_said_to_be_ambiguous() -> No
     view.windows.current[(False, 2)] = {"key": [0, 3, 7]}
 
     assert miss_reason(view, groups, _lost("v2:key:", ["a"]), False) == "ambiguous=3"
-    # Another group list's windows, or another width's, are not this edit's.
-    assert miss_reason(view, [], _lost("v2:key:", []), True) == ""
+    # Another group list's windows, or another width's, are not this edit's, and an edit
+    # that keeps no fingerprints has nothing to place.
+    assert miss_reason(view, [], _lost("v2:key:", []), True) == MISS_NO_WINDOW
+
+
+async def test_an_edit_the_line_only_counts_is_given_no_reason(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    strategy, _, applied, _ = await _applied()
+    view = ReplayView(applied)
+    edit = strategy._record_order[0]
+    asked: list[RecordEdit] = []
+
+    def reason(view: ReplayView, groups: object, edit: RecordEdit, kind: object) -> str:
+        asked.append(edit)
+        return "asked"
+
+    monkeypatch.setattr(_composed, "miss_reason", reason)
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        for position in range(WALK_MISSES_NAMED + 2):
+            strategy._note_walk_miss(view, view, position, edit, released=False)
+        assert len(asked) == WALK_MISSES_NAMED
+        assert [miss.why for miss in strategy._walk_misses.values()].count("") == 2
+        # A lower position tried again is still one of those named.
+        strategy._note_walk_miss(view, view, 3, edit, released=False)
+    assert len(asked) == WALK_MISSES_NAMED + 1 and strategy._walk_misses[3].tries == 2
 
 
 def test_windows_refused_over_reasoning_are_not_counted_as_ambiguous() -> None:

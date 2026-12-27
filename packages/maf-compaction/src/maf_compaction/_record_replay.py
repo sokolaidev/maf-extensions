@@ -1302,6 +1302,11 @@ def match_edit(
     return None
 
 
+#: What :func:`miss_reason` says of an edit no window has the key of and that keeps no record
+#: fingerprints to place.
+MISS_NO_WINDOW: Final[str] = "no-window"
+
+
 def miss_reason(
     view: ReplayView, groups: list[dict[str, Any]], edit: RecordEdit, kind: object
 ) -> str:
@@ -1315,10 +1320,13 @@ def miss_reason(
       is put back only on a window that is the only one.
     - ``reasoning``: every window with its key was refused, because reasoning the edit was
       accepted after excluding is included again behind the window.
-    - otherwise no window has its key, and the rest says how its records lie. ``groups=G/C``:
-      the groups they were found in against the groups the edit replaced. ``span=S``: the
-      groups from the first of those to the last, when others lie among them. ``outside=M``:
-      its fingerprints found in no group. ``copies=N``: places beyond one where a fingerprint
+    - otherwise no window has its key, and the rest says where this view's cached fingerprints
+      put its records. It is what the comparison saw, not proof of the layout the edit was
+      accepted on: groups that changed places still count as found, and a record in a group
+      the comparison never fingerprinted counts as not found. ``groups=G/C``: the groups they
+      were found in against the groups the edit replaced. ``span=S``: the groups from the
+      first of those to the last, when others lie among them. ``outside=M``: its fingerprints
+      found in no group the comparison read. ``copies=N``: places beyond one where a fingerprint
       was found. ``between=B``: the messages among its records that are not its own,
       ``hidden=H`` how many of those are excluded and ``calls=N`` how many hold a tool call or
       a tool result, which a result edit or a host rewrites in place.
@@ -1359,7 +1367,8 @@ def miss_reason(
         return "reasoning"
     members = set(edit.members)
     if not members:
-        return ""
+        # An edit restored from before members were kept: there is nothing to look for.
+        return MISS_NO_WINDOW
     places: dict[str, list[int]] = {}
     holding: set[int] = set()
     for ordinal, group in enumerate(groups):

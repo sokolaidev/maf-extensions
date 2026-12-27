@@ -103,6 +103,7 @@ from ._media import MediaTokenEstimator, annotate_token_counts, structural_count
 from ._merge_coverage import LossyMerge, MergeCoverage
 from ._offload import off_loop, steps_locked
 from ._pass_seconds import (
+    WALK_MISSES_NAMED,
     PassSeconds,
     PassStage,
     WalkCount,
@@ -3385,6 +3386,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if not logger.isEnabledFor(logging.INFO):
             return
         earlier = self._walk_misses.get(position)
+        # The line names the lowest positions and counts the rest, so the rest need no reason.
+        named = sum(1 for other in self._walk_misses if other < position) < WALK_MISSES_NAMED
         # The walk built the set to get this far with members, so counting them reads nothing.
         available = self._available_record_members(base) if edit.members else set[str]()
         # Two records that read the same keep one fingerprint between them.
@@ -3400,7 +3403,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             1 if earlier is None else earlier.tries + 1,
             miss_reason(
                 view, view.record_groups.get(edit.text is None, []), edit, edit.text is None
-            ),
+            )
+            if named
+            else "",
         )
 
     def _walk_note(self) -> str:
