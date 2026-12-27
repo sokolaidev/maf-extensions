@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.1](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.46.0...maf-compaction-v0.46.1) (2026-12-27)
+
+
+### Fixes
+
+* **maf-compaction:** say why a record edit a pass tried was not found ([#3723](https://github.com/sokolaidev/maf-extensions/issues/3723)) ([0917f23](https://github.com/sokolaidev/maf-extensions/commit/0917f23415f41ae1495920a73eb5cf11bf7e8642))
+
 ## [0.46.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.45.0...maf-compaction-v0.46.0) (2026-12-27)
 
 
