@@ -193,19 +193,56 @@ def _lost(sources: str, members: list[str], window: str | None = None) -> Record
 
 def test_an_edit_whose_key_several_windows_share_is_said_to_be_ambiguous() -> None:
     view = ReplayView([])
+    groups = [{"start_index": index, "end_index": index} for index in range(9)]
     view.windows.current[(False, 2)] = {"key": [0, 3, 7]}
 
-    assert miss_reason(view, [], _lost("v2:key:", ["a"]), False) == "ambiguous=3"
+    assert miss_reason(view, groups, _lost("v2:key:", ["a"]), False) == "ambiguous=3"
     # Another group list's windows, or another width's, are not this edit's.
     assert miss_reason(view, [], _lost("v2:key:", []), True) == ""
 
 
-def test_an_edit_whose_one_window_was_refused_is_said_to_be_held_by_reasoning() -> None:
+def test_windows_refused_over_reasoning_are_not_counted_as_ambiguous() -> None:
+    """Two windows hold the key and reasoning the edit excluded is included behind both."""
     view = ReplayView([])
+    groups = [{"start_index": index, "end_index": index} for index in range(8)]
     view.windows.current[(False, 2)] = {"key": [0, 3]}
-    view.windows.layout[(False, 2)] = {"layout": [4]}
+    view.windows.included_reasoning = {6: "thought"}
 
-    assert miss_reason(view, [], _lost("v2:key:", ["a"], "w1:layout:"), False) == "reasoning"
+    assert miss_reason(view, groups, _lost("v2:key:thought", ["a"]), False) == "reasoning"
+    # Behind the first of three only, the other two stand.
+    view.windows.current[(False, 2)] = {"key": [0, 3, 6]}
+    view.windows.included_reasoning = {2: "thought"}
+    assert miss_reason(view, groups, _lost("v2:key:thought", ["a"]), False) == "ambiguous=2"
+    # Reasoning the edit did not exclude refuses nothing.
+    view.windows.included_reasoning = {7: "another"}
+    assert miss_reason(view, groups, _lost("v2:key:thought", ["a"]), False) == "ambiguous=3"
+
+
+def test_an_older_key_is_counted_only_when_no_window_stood() -> None:
+    view = ReplayView([])
+    groups = [{"start_index": index, "end_index": index} for index in range(8)]
+    view.windows.current[(False, 2)] = {"key": [0, 3]}
+    view.windows.legacy[(False, 2)] = {"key": [5, 6]}
+
+    assert miss_reason(view, groups, _lost("v2:key:", ["a"]), False) == "ambiguous=2"
+    del view.windows.current[(False, 2)]
+    view.windows.legacy[(False, 2)]["key"].append(1)
+    assert miss_reason(view, groups, _lost("v2:key:", ["a"]), False) == "ambiguous=3"
+
+
+async def test_nothing_is_collected_for_the_line_when_info_is_off(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    strategy, _, _, handed = await _applied()
+    lost = strategy._record_order[0]
+    strategy._record_order[0] = dataclasses.replace(lost, sources="v2:none:", window=None)
+    strategy._walk_counts.clear()
+
+    with caplog.at_level(logging.WARNING, logger=_LOGGER):
+        strategy._replay_record_edits(copy.deepcopy(handed))
+
+    assert strategy._walk_counts[WalkCount.TRIED] > strategy._walk_counts[WalkCount.MATCHED]
+    assert strategy._walk_misses == {}
 
 
 def test_an_edit_no_window_holds_says_how_its_records_lie() -> None:

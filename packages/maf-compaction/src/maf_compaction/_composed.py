@@ -3381,6 +3381,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         *,
         released: bool,
     ) -> None:
+        # What is noted only feeds a line at INFO, and saying why reads the groups again.
+        if not logger.isEnabledFor(logging.INFO):
+            return
         earlier = self._walk_misses.get(position)
         # The walk built the set to get this far with members, so counting them reads nothing.
         available = self._available_record_members(base) if edit.members else set[str]()

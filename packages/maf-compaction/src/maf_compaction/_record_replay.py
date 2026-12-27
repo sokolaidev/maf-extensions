@@ -1311,10 +1311,10 @@ def miss_reason(
     window tables and the fingerprints the comparison cached and computes none, so it costs a
     pass over the groups and nothing of a message is serialized for it. Counts only:
 
-    - ``ambiguous=N``: one of the edit's keys is the key of N windows, and an edit is put back
-      only on a window that is the only one.
-    - ``reasoning``: its key is the key of one window, and reasoning it was accepted after
-      excluding is included again behind it.
+    - ``ambiguous=N``: one of the edit's keys is the key of N windows that stand, and an edit
+      is put back only on a window that is the only one.
+    - ``reasoning``: every window with its key was refused, because reasoning the edit was
+      accepted after excluding is included again behind the window.
     - otherwise no window has its key, and the rest says how its records lie. ``groups=G/C``:
       the groups they were found in against the groups the edit replaced. ``span=S``: the
       groups from the first of those to the last, when others lie among them. ``outside=M``:
@@ -1323,25 +1323,40 @@ def miss_reason(
       ``hidden=H`` how many of those are excluded and ``calls=N`` how many hold a tool call or
       a tool result, which a result edit or a host rewrites in place.
     """
-    found = 0
-    alone = False
+    included_reasoning = view.windows.included_reasoning or {}
+    ambiguous = 0
+    refused = False
     for certificate in (edit.window, edit.sources):
         if certificate is None:
             continue
         version, _, payload = certificate.partition(":")
-        key = payload.partition(":")[0]
+        key, _, named = payload.partition(":")
+        excluded = set(named.split(",")) if named else set[str]()
+        # As replay_match reads them: an older key's windows only when no other window stood.
         tables = {
             SOURCE_KEY_VERSION: (view.windows.current, view.windows.legacy),
             WINDOW_KEY_VERSION: (view.windows.layout,),
         }.get(version, ())
+        standing = 0
         for table in tables:
-            windows = len(table.get((kind, edit.count), {}).get(key, ()))
-            alone = alone or windows == 1
-            found = max(found, windows)
-    if alone:
+            if standing:
+                break
+            for start in table.get((kind, edit.count), {}).get(key, ()):
+                end = groups[start + edit.count - 1]["end_index"]
+                if any(
+                    identity in excluded
+                    for index, identity in included_reasoning.items()
+                    if index > end
+                ):
+                    refused = True
+                else:
+                    standing += 1
+        ambiguous = max(ambiguous, standing)
+    # One window standing is a match, which the comparison this follows did not make.
+    if ambiguous > 1:
+        return f"ambiguous={ambiguous}"
+    if refused:
         return "reasoning"
-    if found:
-        return f"ambiguous={found}"
     members = set(edit.members)
     if not members:
         return ""
@@ -1360,11 +1375,11 @@ def miss_reason(
             said.append(f"span={span}")
     if len(places) != len(members):
         said.append(f"outside={len(members) - len(places)}")
-    at = sorted(index for indices in places.values() for index in indices)
+    at = {index for indices in places.values() for index in indices}
     if len(at) != len(places):
         said.append(f"copies={len(at) - len(places)}")
     if at:
-        between = [view.messages[index] for index in range(at[0], at[-1] + 1) if index not in at]
+        between = [view.messages[index] for index in range(min(at), max(at) + 1) if index not in at]
         if between:
             said.append(f"between={len(between)}")
             hidden = sum(1 for m in between if m.additional_properties.get(EXCLUDED_KEY))
