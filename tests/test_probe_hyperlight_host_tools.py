@@ -124,6 +124,77 @@ def test_request_eof_is_not_qualified_by_the_previous_runtime_boundary(size: int
     assert probe.validate_reports([report]) == [name]
 
 
+@pytest.mark.parametrize("size", [8191, 8192, 8193])
+def test_request_policy_counts_encoded_bytes_before_dispatch(size):
+    allowed = size <= probe.APPLICATION_LIMIT
+    name = f"policy-request-{size}"
+    events = [{"stage": "request_bytes", "utf8": size}, {"stage": "worker_prepared"}]
+    if allowed:
+        events.insert(1, {"stage": "policy_enter"})
+        events.append({"stage": "core_observation", "outcome": "delivery_uncertain", "bytes": 0})
+    stdout = "accepted\n" if allowed else "Error: request exceeds transport limit\n"
+    report = {
+        "case": name,
+        "initialized": True,
+        "reaped": True,
+        "events": events,
+        "result": {"exit_code": 0, "stdout": stdout},
+    }
+    assert probe.validate_reports([report]) == []
+    events.append({"stage": "policy_enter"})
+    assert probe.validate_reports([report]) == [name]
+    events.pop()
+    events[0]["utf8"] = size - 1
+    assert probe.validate_reports([report]) == [name]
+
+
+@pytest.mark.parametrize("size", [8191, 8192, 8193])
+def test_response_budget_requires_matching_core_decision(size):
+    name = f"policy-response-{size}"
+    allowed = size <= probe.APPLICATION_LIMIT
+    events = [
+        {"stage": "core_prepared", "ok": allowed},
+        {"stage": "worker_prepared"},
+        {"stage": "core_observation", "outcome": "delivery_uncertain", "bytes": 0},
+    ]
+    report = {
+        "case": name,
+        "initialized": True,
+        "reaped": True,
+        "events": events,
+        "result": {"exit_code": 0, "stdout": "accepted\n" if allowed else "response-capped\n"},
+    }
+    assert probe.validate_reports([report]) == []
+    events[0]["ok"] = not allowed
+    assert probe.validate_reports([report]) == [name]
+
+
+@pytest.mark.parametrize("kind", ["response", "refusal"])
+def test_raw_reply_requires_complete_envelope_and_uncertain_delivery(kind):
+    name = f"native-{kind}-8000"
+    options = next(options for case, _, options in probe.case_specs() if case == name)
+    size = len(options["raw_response"].encode())
+    events = [
+        {"stage": "response_bytes", "utf8": size},
+        {"stage": "worker_prepared"},
+        {"stage": "core_observation", "outcome": "delivery_uncertain", "bytes": 0},
+    ]
+    report = {
+        "case": name,
+        "initialized": True,
+        "reaped": True,
+        "bypasses_response_policy": True,
+        "events": events,
+        "result": {"exit_code": 0, "stdout": "8000\n"},
+    }
+    assert probe.validate_reports([report]) == []
+    events[-1]["outcome"] = "delivered"
+    assert probe.validate_reports([report]) == [name]
+    events[-1]["outcome"] = "delivery_uncertain"
+    events.pop()
+    assert probe.validate_reports([report]) == [name]
+
+
 def test_cli_saves_failed_evidence_and_exits_nonzero_for_request_regression(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

@@ -46,6 +46,7 @@ PACKAGES = (
 )
 WIRE_LIMIT = 512 * 1024
 APPLICATION_LIMIT = 8 * 1024
+FRAMING_BYTES = 32
 CONTEXT = contextvars.ContextVar("probe_run", default="unbound")
 SHARED_PROGRAM = """import maf_host_tools as h
 print(h.echo(value={"nested": [1, True, None, "é"]}))
@@ -479,7 +480,10 @@ class Policy:
         try:
             task = asyncio.create_task(
                 self.run.call(
-                    request["name"], request["arguments"], framing_bytes=32, publish=publish
+                    request["name"],
+                    request["arguments"],
+                    framing_bytes=FRAMING_BYTES,
+                    publish=publish,
                 )
             )
             self.pending.add(task)
@@ -732,7 +736,34 @@ def case_specs() -> list[tuple[str, str, dict[str, Any]]]:
             {"fail_before_return": True},
         ),
     ]
-    for size in (8000, 16300, 20000, 64000, 256000, 400000):
+    for size in (APPLICATION_LIMIT - 1, APPLICATION_LIMIT, APPLICATION_LIMIT + 1):
+        cases.append(
+            (
+                f"policy-request-{size}",
+                f"""import json
+value = ['é"\\\\', {{"text": "line\\n"}}]
+payload = json.dumps({{"name": "echo", "arguments": {{"value": value}}}}, ensure_ascii=False)
+payload += " " * ({size} - len(payload.encode("utf-8")))
+answer = json.loads(call_tool("maf_dispatch", payload=payload))
+print("accepted" if answer == {{"value": value}} else answer.get("refusal"))""",
+                {},
+            )
+        )
+        # A JSON string adds two quotes before the core reserves framing bytes.
+        count = size - FRAMING_BYTES - 2
+        cases.append(
+            (
+                f"policy-response-{size}",
+                f"""import maf_host_tools as h
+try:
+    value = h.call("payload", size={count})
+    print("accepted" if value == "x" * {count} else "wrong value")
+except h.HostToolError as error:
+    print("response-capped" if "per-response cap" in str(error) else "other refusal")""",
+                {},
+            )
+        )
+    for size in (8000, 16300, 20000, 32000, 32768, 48000, 64000, 256000, 400000):
         cases.append(
             (
                 f"native-response-{size}",
@@ -740,7 +771,21 @@ def case_specs() -> list[tuple[str, str, dict[str, Any]]]:
                 {"raw_response": "x" * size},
             )
         )
-    for size in (8000, 12000, 16000, 16100, 16200, 16300, 20000, 64000, 256000, 400000):
+    for size in (
+        8000,
+        12000,
+        16000,
+        16100,
+        16200,
+        16300,
+        20000,
+        32000,
+        32768,
+        48000,
+        64000,
+        256000,
+        400000,
+    ):
         cases.append(
             (
                 f"native-request-{size}",
@@ -750,13 +795,14 @@ def case_specs() -> list[tuple[str, str, dict[str, Any]]]:
                 {"request_limit": WIRE_LIMIT},
             )
         )
-    cases.append(
-        (
-            "native-refusal-64000",
-            "import maf_host_tools as h\ntry:\n h.echo(value=0)\nexcept h.HostToolError as error:\n print(len(str(error)))",
-            {"raw_response": json.dumps({"refusal": "x" * 64000})},
+    for size in (8000, 20000, 32000, 32768, 48000, 64000):
+        cases.append(
+            (
+                f"native-refusal-{size}",
+                "import maf_host_tools as h\ntry:\n h.echo(value=0)\nexcept h.HostToolError as error:\n print(len(str(error)))",
+                {"raw_response": json.dumps({"refusal": "x" * size})},
+            )
         )
-    )
     return cases
 
 
@@ -774,6 +820,58 @@ async def run_probes(selected: list[str], docker: bool) -> list[dict[str, Any]]:
     return reports
 
 
+def valid_envelope(report: dict[str, Any]) -> bool:
+    """Check policy decisions against both the guest result and independent worker events."""
+    name = report["case"]
+    case, _, suffix = name.rpartition("-")
+    size = int(suffix)
+    events = report.get("events", [])
+    stdout = report.get("result", {}).get("stdout")
+    if report.get("initialized") is not True:
+        return False
+    if sum(e["stage"] == "worker_prepared" for e in events) != 1:
+        return False
+    observations = [
+        (e.get("outcome"), e.get("bytes")) for e in events if e["stage"] == "core_observation"
+    ]
+    refused_before_dispatch = case == "policy-request" and size > APPLICATION_LIMIT
+    if observations != ([] if refused_before_dispatch else [("delivery_uncertain", 0)]):
+        return False
+
+    if case == "policy-request":
+        expected = (
+            "accepted\n"
+            if size <= APPLICATION_LIMIT
+            else "Error: request exceeds transport limit\n"
+        )
+        measured = [e.get("utf8") for e in events if e["stage"] == "request_bytes"]
+        return (
+            measured == [size]
+            and stdout == expected
+            and sum(e["stage"] == "policy_enter" for e in events) == int(size <= APPLICATION_LIMIT)
+        )
+    if case in {"native-response", "native-refusal"}:
+        overhead = len(json.dumps({"refusal": ""})) if case == "native-refusal" else 0
+        measured = [e.get("utf8") for e in events if e["stage"] == "response_bytes"]
+        return (
+            report.get("bypasses_response_policy") is True
+            and measured == [size + overhead]
+            and stdout == f"{size}\n"
+        )
+    if case == "native-request":
+        overhead = len(json.dumps({"name": "echo", "arguments": {"value": ""}}))
+        if [e.get("utf8") for e in events if e["stage"] == "request_bytes"] != [size + overhead]:
+            return False
+        size += FRAMING_BYTES + 2
+    elif case != "policy-response":
+        return False
+    allowed = size <= APPLICATION_LIMIT
+    expected = "accepted\n" if allowed else "response-capped\n"
+    return stdout == expected and [
+        e.get("ok") for e in events if e["stage"] == "core_prepared"
+    ] == [allowed]
+
+
 def validate_reports(reports: list[dict[str, Any]]) -> list[str]:
     """Keep missing prerequisites and unexpected failures from becoming passing evidence."""
     failures = []
@@ -786,7 +884,6 @@ def validate_reports(reports: list[dict[str, Any]]) -> list[str]:
         "request-cap": "capped\n",
         "invalid-arguments": "refused\n",
         "escaping": "True\n",
-        "native-refusal-64000": "64000\n",
     }
     for report in reports:
         name = report["case"]
@@ -811,14 +908,8 @@ def validate_reports(reports: list[dict[str, Any]]) -> list[str]:
         else:
             valid &= "error" not in report and result.get("exit_code") == 0
             expected = expected_stdout.get(name)
-            if name.startswith("native-response-"):
-                expected = name.removeprefix("native-response-") + "\n"
-            elif name.startswith("native-request-"):
-                size = int(name.removeprefix("native-request-"))
-                expected = "accepted\n" if size <= 8000 else "response-capped\n"
-                valid &= any(
-                    e.get("utf8", 0) >= size for e in events if e["stage"] == "request_bytes"
-                )
+            if name.startswith(("native-", "policy-")):
+                valid &= valid_envelope(report)
             if expected is not None:
                 valid &= result.get("stdout") == expected
             if name == "shared-api":
