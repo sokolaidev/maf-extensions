@@ -435,7 +435,9 @@ class PromptJudging:
 
         A verdict decided under the current policy since ``data`` was saved is kept beside the
         restored ones: a background worker's judge answers between two phases, after the
-        session's state was written, and a verdict is bound to its request alone.
+        session's state was written, and a verdict is bound to its request alone. The live
+        entries go last, in their own order, so the limit drops what the snapshot alone holds
+        before anything judged or judged again since.
         """
         # Every activation restores the snapshot, also while a background worker is out; that
         # work is bound to its snapshot and cancelled by its owner when another one is restored.
@@ -474,7 +476,8 @@ class PromptJudging:
                 return
             self._cache[key] = (decision, number)
         for key, verdict in decided_since.items():
-            self._cache.setdefault(key, verdict)
+            self._cache[key] = verdict
+            self._cache.move_to_end(key)
         self._trim_cache()
 
 

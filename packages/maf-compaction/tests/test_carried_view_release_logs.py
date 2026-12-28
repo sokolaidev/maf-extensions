@@ -128,10 +128,12 @@ async def test_a_verdict_judged_since_the_snapshot_was_saved_keeps_the_view_and_
     judging = controller(Judge())
     strategy.user_turns.prompt_judging = judging
     saved = strategy.session_state()
+    bound = strategy.view_decisions_digest()
     # What a background worker's judge does between two phases: it shares this controller.
     assert (await judging.evaluate("merge", 0, "instructions", "source")).reason == "decided"
     [verdict] = judging.session_state()["entries"]
     assert strategy.session_state() != saved
+    assert strategy.view_decisions_digest() == bound, "a stored view stays bound"
 
     strategy.restore_session_state(saved)
 

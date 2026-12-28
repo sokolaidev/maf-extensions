@@ -896,9 +896,13 @@ def _without(state: dict[str, Any], *keys: str) -> dict[str, Any]:
 
 
 def _view_decisions(state: dict[str, Any]) -> dict[str, Any]:
-    """Bind applied edits and policy. A later pass can advance a search or wait on its own."""
+    """Bind applied edits and policy. A later pass can advance a search or wait on its own.
+
+    A verdict a judge returns, for a record's role or for a prompt, is no decision either: it
+    can arrive after the view was written and changes nothing the view lays out.
+    """
     kept = _without(
-        with_whole_edits(state),
+        with_whole_edits(_without_prompt_verdicts(state)),
         "searched_records",
         "search_prompt",
         "record_input_fits",
@@ -5084,10 +5088,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if carried is None:
             return None
         decisions = self.session_state()
-        if (
-            carried.decisions_before_storage is not None
-            and carried.decisions_before_storage != decisions
-        ):
+        if carried.decisions_before_storage is not None and _without_prompt_verdicts(
+            carried.decisions_before_storage
+        ) != _without_prompt_verdicts(decisions):
             log_view_release(reason, SavedLayoutOutcome.MOVED)
             return None
         saved = save_view(carried, decisions)
