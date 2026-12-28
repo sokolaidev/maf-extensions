@@ -496,7 +496,7 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
             issue_token()
 
         def refresh_status(self, client):
-            if failures and len(mints) == 2:
+            if retry and failures and len(mints) == 2:
                 at = int(failures[0]["at"])
                 retained = pending and state["replaced"]
                 if retained:

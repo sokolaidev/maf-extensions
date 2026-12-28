@@ -741,13 +741,8 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                         raise RuntimeError("credential recovery case failed: " + label)
                     await asyncio.sleep(0.2)
 
-            async def replace_runtime(failure):
-                nonlocal interruption_owner
-                result = await asyncio.to_thread(
-                    authority.replace, gateway, receipt, failed_refresh=failure
-                )
-                runtime = result[1]
-                interruption_owner = {
+            def replacement_owner(runtime):
+                return {
                     "sandbox_id": sandbox.owner["sandbox_id"],
                     "containers": [
                         container["Id"]
@@ -755,7 +750,6 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                         if container["Labels"].get("openshell.ai/isolation-role") == "supervisor"
                     ],
                 }
-                return result
 
             initial = await mint()
             if reauthorize:
@@ -764,7 +758,10 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                 await check("saved_before_rejection", "saved", [initial["authorization_sha256"]])
                 failed, status = await reject_grant(client, profile, initial, record=record)
                 failure = protobuf_evidence(status, "status")
-                before, runtime, spec, boundary, accepted, restart = await replace_runtime(failure)
+                before, runtime, spec, boundary, accepted, restart = await asyncio.to_thread(
+                    authority.replace, gateway, receipt, failed_refresh=failure
+                )
+                interruption_owner = replacement_owner(runtime)
                 if accepted is None or accepted.receipt.desired != before.receipt.desired:
                     raise RuntimeError("rejected grant target unconfirmed after restart")
                 replacement = [before, runtime, spec, boundary, accepted]
@@ -883,7 +880,10 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
             if pending:
                 start_window()
                 schedule = await fail_refresh()
-            before, runtime, spec, boundary, accepted, restart = await replace_runtime(schedule)
+            before, runtime, spec, boundary, accepted, restart = await asyncio.to_thread(
+                authority.replace, gateway, receipt, failed_refresh=schedule
+            )
+            interruption_owner = replacement_owner(runtime)
             if worker_refresh:
                 if accepted is None or accepted.receipt.desired != before.receipt.desired:
                     raise RuntimeError("original provider target unconfirmed before worker refresh")
