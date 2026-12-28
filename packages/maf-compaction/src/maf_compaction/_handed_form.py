@@ -23,9 +23,21 @@ class _Forms:
     def __init__(self) -> None:
         self.items: dict[int, tuple[Content, Any]] = {}
         self.messages: dict[int, tuple[Message, str | None]] = {}
+        self.open = True
+
+    def release(self) -> None:
+        """Drop the noted list once the block ends, though a context copied inside it lives on."""
+        self.open = False
+        self.items = {}
+        self.messages = {}
 
 
 _current: ContextVar[_Forms | None] = ContextVar("maf_compaction_handed_form", default=None)
+
+
+def _active() -> _Forms | None:
+    forms = _current.get()
+    return forms if forms is not None and forms.open else None
 
 
 class _Carried:
@@ -97,13 +109,16 @@ async def handed_form(messages: Sequence[Message]) -> AsyncGenerator[None]:
     declines rather than matching something else. The history is read, on entry and exit, off
     the event loop.
     """
-    forms = await off_loop(_note, list(messages), _current.get())
+    forms = await off_loop(_note, list(messages), _active())
     token = _current.set(forms)
     try:
         yield
     finally:
         _current.reset(token)
-        await off_loop(_leave, forms)
+        try:
+            await off_loop(_leave, forms)
+        finally:
+            forms.release()
 
 
 def _note(messages: list[Message], enclosing: _Forms | None) -> _Forms:
@@ -146,12 +161,12 @@ def _digest(forms: list[Any]) -> str | None:
 
 def noting() -> bool:
     """Whether a :func:`handed_form` block is active, so a handed form can differ from contents."""
-    return _current.get() is not None
+    return _active() is not None
 
 
 def handed_contents_digest(items: Sequence[Content], *, carried: bool = False) -> str | None:
     """Digest the active handed form, optionally recognizing items left by an earlier pass."""
-    forms = _current.get()
+    forms = _active()
     if not carried and (forms is None or not forms.items):
         return content_digest(items)
     try:
@@ -172,7 +187,7 @@ def handed_contents_digest(items: Sequence[Content], *, carried: bool = False) -
 
 def handed_digest(message: Message, *, current: str | None) -> str | None:
     """``message``'s digest as handed, or ``current``, its digest now, when no host noted it."""
-    forms = _current.get()
+    forms = _active()
     entry = None if forms is None else forms.messages.get(id(message))
     if entry is not None and entry[0] is message:
         return entry[1]

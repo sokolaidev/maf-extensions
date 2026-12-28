@@ -2510,6 +2510,17 @@ class CoverageSources:
     citations_changed: bool = False
     pending_upgrades: set[str] = field(default_factory=set[str])
     retry_after_trim: bool = False
+    released: bool = False
+
+    def release(self) -> None:
+        """Drop the pass's list once it ends, though a context copied during it lives on."""
+        self.released = True
+        self.handed = None
+        self.origins = {}
+        self.forms = None
+        self.edits = {}
+        self.legacy_cites = {}
+        self.pending_upgrades = set()
 
     def editing(self, message: Message) -> None:
         if self.handed is not None:
@@ -2555,6 +2566,12 @@ class CoverageSources:
 
 
 pass_coverage: ContextVar[CoverageSources | None] = ContextVar("pass_coverage", default=None)
+
+
+def active_coverage() -> CoverageSources | None:
+    """The running pass's coverage sources; a context copied during an ended pass has none."""
+    sources = pass_coverage.get()
+    return None if sources is None or sources.released else sources
 
 
 def _source_rows(messages: list[Message]) -> Counter[tuple[str, str]]:
@@ -4460,7 +4477,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         self, messages: list[Message], *, before_trim: Callable[[], None] | None = None
     ) -> bool:
         """Restore accepted whole-group exclusions and quoted rows before size-triggered edits."""
-        sources = pass_coverage.get()
+        sources = active_coverage()
         if not self._covered or sources is None:
             return False
         spans = group_messages(messages)
@@ -4724,7 +4741,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             if _exclude_covered(members):
                 accepted.add(group["start_index"])
                 changed = True
-        if (accepted or tables) and (sources := pass_coverage.get()) is not None:
+        if (accepted or tables) and (sources := active_coverage()) is not None:
             self._remember_coverage(messages, anchor, accepted, tables, recall_results, sources)
         if trimmed:
             edited = host_occurrence_keys(messages, group_messages(messages), current=True)
@@ -4779,7 +4796,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 items = plan_result_items(content, shortened, self.rewrite_result_text)
                 if items is None:
                     continue
-                if (sources := pass_coverage.get()) is not None:
+                if (sources := active_coverage()) is not None:
                     sources.note(message)
                     if removed is not None:
                         removed.append((_result_digest(original).hex(), tuple(sorted(omitted))))
