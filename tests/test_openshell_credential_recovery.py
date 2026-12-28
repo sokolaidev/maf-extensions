@@ -838,6 +838,7 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
             return "pinned-target"
 
         def attest_current(self, target, before, runtime, spec, accepted, **kwargs):
+            assert kwargs["expired"] == (reauthorize and clock.time() >= mints[-1]["expires_at"])
             if state["restored"] or "rotation-target" in events:
                 assert target == "pinned-target"
             elif failures:
@@ -1497,13 +1498,19 @@ def test_failed_refresh_requires_observed_installation_before_restart(probe, mon
         "runtime",
     ],
 )
-def test_current_target_requires_exact_installed_and_advancing_evidence(probe, monkeypatch, fault):
+@pytest.mark.parametrize("expired", [False, True])
+def test_current_target_requires_exact_advancing_evidence(probe, monkeypatch, fault, expired):
     target = desired()
     receipt = NS(desired=target)
 
     before = readiness_status(receipt, "old", 1)
     accepted = readiness_status(receipt, "new", 2)
     current = readiness_status(receipt, "new", 3)
+    if expired:
+        current.state = "WITHHELD"
+        current.reason = current.observed.reason = "CREDENTIAL_EXPIRED"
+        current.observed.credentials_installed = False
+        current.observed.launch_environment_installed = False
     current.receipt = copy.deepcopy(receipt)
     if fault == "target":
         current.receipt.desired.provider_env_revision = 9
@@ -1517,7 +1524,10 @@ def test_current_target_requires_exact_installed_and_advancing_evidence(probe, m
     fixture = NS(
         client=NS(
             pb=NS(
-                PROVIDER_READINESS_STATE_READY="READY", PROVIDER_READINESS_STATE_PENDING="PENDING"
+                PROVIDER_READINESS_STATE_READY="READY",
+                PROVIDER_READINESS_STATE_PENDING="PENDING",
+                PROVIDER_READINESS_STATE_WITHHELD="WITHHELD",
+                PROVIDER_READINESS_REASON_CREDENTIAL_EXPIRED="CREDENTIAL_EXPIRED",
             )
         ),
         owners=[{"name": "owned-name", "sandbox_id": "owned"}],
@@ -1559,16 +1569,52 @@ def test_current_target_requires_exact_installed_and_advancing_evidence(probe, m
     ticks = iter([0, 1] if fault == "pending-process" else [0, 31])
     monkeypatch.setattr(probe.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(probe.time, "monotonic", lambda: next(ticks))
+
+    def attest():
+        return authority.attest_current(
+            target, before, {}, "spec", accepted, boundary=boundary, expired=expired
+        )
+
     if fault not in (None, "pending-process"):
         with pytest.raises(RuntimeError):
-            authority.attest_current(target, before, {}, "spec", accepted, boundary=boundary)
+            attest()
     else:
-        assert (
-            authority.attest_current(target, before, {}, "spec", accepted, boundary=boundary)
-            is current
-        )
+        assert attest() is current
     assert records and "status_hex" not in records[0]
     assert records[0]["accepted_sequence"] == 2
+    assert records[0]["expect_expired"] == expired
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("state", "READY"),
+        ("reason", "CREDENTIALS_WITHHELD"),
+        ("observed.reason", "CREDENTIALS_WITHHELD"),
+        ("observed.attachment_epoch", "foreign"),
+        ("observed.config_revision", 8),
+        ("observed.policy_hash", "foreign"),
+        ("observed.policy_active", False),
+        ("observed.credentials_installed", True),
+        ("observed.launch_environment_installed", True),
+    ],
+)
+def test_expiry_requires_specific_withholding_on_the_active_policy(probe, field, value):
+    target = desired()
+    status = readiness_status(NS(desired=target), "new", 3)
+    status.state = "WITHHELD"
+    status.reason = status.observed.reason = "CREDENTIAL_EXPIRED"
+    status.observed.credentials_installed = status.observed.launch_environment_installed = False
+    pb = NS(
+        PROVIDER_READINESS_STATE_WITHHELD="WITHHELD",
+        PROVIDER_READINESS_REASON_CREDENTIAL_EXPIRED="CREDENTIAL_EXPIRED",
+    )
+    assert probe.expired_target(status, target, pb)
+    if field.startswith("observed."):
+        setattr(status.observed, field.removeprefix("observed."), value)
+    else:
+        setattr(status, field, value)
+    assert not probe.expired_target(status, target, pb)
 
 
 @pytest.mark.parametrize(

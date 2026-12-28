@@ -107,6 +107,22 @@ def classify(observed, events, request, mints):
     raise RuntimeError("unattributed credential recovery traffic")
 
 
+def expired_target(status, target, pb):
+    """Expiry withdraws credential and launch readiness while the same policy remains active."""
+    observed = status.observed
+    return (
+        status.state == pb.PROVIDER_READINESS_STATE_WITHHELD
+        and status.reason == observed.reason == pb.PROVIDER_READINESS_REASON_CREDENTIAL_EXPIRED
+        and observed.attachment_epoch == target.attachment_epoch
+        and observed.provider_env_revision == target.provider_env_revision
+        and observed.config_revision == target.config_revision
+        and observed.policy_hash == target.policy_hash
+        and observed.policy_active
+        and not observed.credentials_installed
+        and not observed.launch_environment_installed
+    )
+
+
 class CredentialRecovery(RestartAuthority):
     """Restore the same owned policy and bind credential traffic to replacement authority."""
 
@@ -235,7 +251,7 @@ class CredentialRecovery(RestartAuthority):
             "samples_within_window": samples,
         }, accepted
 
-    def attest_current(self, target, before, runtime, spec, accepted, *, boundary):
+    def attest_current(self, target, before, runtime, spec, accepted, *, boundary, expired=False):
         """Bracket traffic against one pinned reconstructed target and advancing runtime reports."""
         deadline = time.monotonic() + 30
         while True:
@@ -245,6 +261,8 @@ class CredentialRecovery(RestartAuthority):
                 {
                     **protobuf_evidence(status, "status"),
                     "state": status.state,
+                    "reason": status.reason,
+                    "expect_expired": expired,
                     "authority_identity": list(authority_identity(status)),
                     "accepted_identity": list(authority_identity(accepted)),
                     "sequence": status.observed.sequence,
@@ -265,13 +283,19 @@ class CredentialRecovery(RestartAuthority):
             )
             if identity != previous and not pending_process:
                 raise RuntimeError("replacement authority identity changed")
-            if receipt_installed(
-                status, status.receipt, self.client.pb.PROVIDER_READINESS_STATE_READY
-            ) and fresh_authority(
+            pb = self.client.pb
+            confirmed = (
+                expired_target(status, target, pb)
+                if expired
+                else receipt_installed(status, status.receipt, pb.PROVIDER_READINESS_STATE_READY)
+            )
+            if confirmed and fresh_authority(
                 before, status, accepted, boundary_session=boundary["session_id"]
             ):
                 return status
             if time.monotonic() >= deadline:
+                if expired:
+                    raise RuntimeError("credential expiry unconfirmed on the replacement")
                 raise RuntimeError("current credential target installation unconfirmed")
             time.sleep(0.1)
 
@@ -641,7 +665,7 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                     await asyncio.sleep(0.2)
                 raise RuntimeError("issuer and refresh status did not converge")
 
-            async def attest():
+            async def attest(*, expired=False):
                 if replacement is None:
                     await asyncio.to_thread(authority.current)
                 else:
@@ -655,6 +679,7 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                             spec,
                             accepted,
                             boundary=boundary,
+                            expired=expired,
                         )
                     else:
                         replacement[-1] = await asyncio.to_thread(
@@ -668,7 +693,9 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                             boundary=boundary,
                         )
 
-            async def check(label, slot, expected, *, path="/provider/ok", converge=False):
+            async def check(
+                label, slot, expected, *, path="/provider/ok", converge=False, expired=False
+            ):
                 row = {"case": label, "attempts": [], "passed": False}
                 evidence["cases"].append(row)
                 fixture.save()
@@ -676,7 +703,7 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                 while True:
                     for value in guarded_mints:
                         unexpired(value)
-                    await attest()
+                    await attest(expired=expired)
                     await reconcile(expected=[])
                     target = path + "?case=" + uuid.uuid4().hex
                     started = time.time_ns()
@@ -729,8 +756,8 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                         actual = "generation_interruption"
                     attempt["result"] = actual
                     # Two advancing post-traffic reports exclude a cached pre-traffic receipt.
-                    await attest()
-                    await attest()
+                    await attest(expired=expired)
+                    await attest(expired=expired)
                     timely = time.monotonic() <= deadline
                     attempt["matched"] = actual in expected and timely
                     row["passed"] = attempt["matched"]
@@ -779,10 +806,10 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                     if mint is not None:
                         await check(label, "saved", [mint["authorization_sha256"]])
                     elif source == "none":
-                        await check(label, None, ["anonymous"])
+                        await check(label, None, ["anonymous"], expired=True)
                     else:
                         guarded_mints.remove(initial)
-                        await check(label, "saved", [expected])
+                        await check(label, "saved", [expected], expired=True)
 
                 # Leave room for advancing runtime reports and the 35-second expiry guard.
                 await observe_grant_expiry(
