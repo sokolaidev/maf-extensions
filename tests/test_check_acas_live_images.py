@@ -419,6 +419,11 @@ def test_daily_check_covers_all_images_before_any_sandbox_is_created():
         i for i, step in enumerate(steps) if step.get("uses", "").startswith("azure/login@")
     )
     suite = next(i for i, step in enumerate(steps) if "pytest" in step.get("run", ""))
+    managed = next(step for step in steps if "--profile python-nonroot" in step.get("run", ""))
+    assert steps.index(managed) < login
+    assert "--check-acas" in managed["run"]
+    assert "startsWith(vars.ACAS_SANDBOX_NONROOT_IMAGE" in managed["if"]
+    assert workflow["jobs"]["acas-conformance"]["permissions"]["attestations"] == "read"
     assert login < preflight < suite
     assert "--package" not in steps[preflight]["run"]
     assert "continue-on-error" not in steps[preflight]

@@ -137,11 +137,10 @@ def validate_version_line(reference: str, path: Path) -> None:
         raise ValueError("Expected a tagged digest")
     lines = {
         "cgr.dev/chainguard/wolfi-base": r"latest",
-        "python": (
-            ANTIVIRUS_PYTHON_TAG
-            if path.parent.name == "antivirus-sandbox"
-            else r"3\.13(?:\.\d+)?-slim-trixie"
-        ),
+        "python": {
+            "antivirus-sandbox": ANTIVIRUS_PYTHON_TAG,
+            "python-nonroot": r"3\.14\.\d+-slim-trixie",
+        }.get(path.parent.name, r"3\.13(?:\.\d+)?-slim-trixie"),
         "golang": r"1\.26\.\d+-alpine" if "packages" in path.parts else r"1\.27\.\d+-alpine",
         "mcr.microsoft.com/dotnet/sdk": r"10\.0\.\d+",
         "alpine": r"3\.24(?:\.\d+)?",

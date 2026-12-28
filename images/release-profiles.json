@@ -9,6 +9,7 @@
     "bicep-avm",
     "bicep-docker-sbx",
     "codeact-tools",
+    "python-nonroot",
     "graphviz",
     "document",
     "document-export",

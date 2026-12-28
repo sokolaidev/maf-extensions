@@ -112,6 +112,7 @@ updates:
       - "/images/egress-proxy"
       - "/images/graphviz-sandbox"
       - "/images/hyperlight-sandbox"
+      - "/images/python-nonroot"
       - "/images/sbx-template"
       - "/images/shell-sandbox"
       - "/images/shell-sandbox/fixtures"

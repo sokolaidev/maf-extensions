@@ -13,6 +13,7 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast
 
+import python_nonroot
 import qualify_diagram_acas
 import qualify_shell_acas
 from acas_qualification import ObservedBackend, require_absent, snapshot_id
@@ -24,8 +25,11 @@ from container_release_history import GitHub, History
 from drawio_qualification import geometry
 from maf_sandbox import (
     CallerContext,
+    Capability,
     Egress,
+    SandboxKey,
     SandboxRouter,
+    SandboxSpec,
     make_file_system_sink,
 )
 from maf_sandbox.maf import COMPLETED_TEXT
@@ -185,6 +189,39 @@ async def probe(
     return f"{engine} {version}, sample 20 provider validation"
 
 
+async def qualify_nonroot(
+    config: AcasSandboxConfig, client: SandboxGroupClient, image: str, identity: str
+) -> None:
+    """Run the conformance fixture as its configured user in a guest-created directory."""
+    backend = ObservedBackend(config, image, identity)
+    key = SandboxKey(scope="acas-image-" + uuid.uuid4().hex, thread_id="check", agent_id="probe")
+    spec = SandboxSpec(
+        kind="e2e-nonroot",
+        image=image,
+        image_id=identity,
+        work_dir=f"/tmp/{key.scope}/nested",  # nosec B108: unique directory inside the guest
+        requires=frozenset({Capability.EXEC}),
+    )
+    try:
+        try:
+            guest = await backend.acquire(key, spec)
+            result = await guest.exec(
+                ["python3", "-I", "-c", python_nonroot.PROBE],
+                working_directory=spec.work_dir,
+                timeout=30,
+            )
+            if result.exit_code != 0:
+                raise ValueError("ACAS non-root Python probe failed")
+            python_nonroot.evidence(result.stdout)
+        finally:
+            if await backend.dispose(key) is not None:
+                raise ValueError("ACAS non-root sandbox disposal failed")
+            if backend.observed:
+                await require_absent(client, backend.observed)
+    finally:
+        await backend.aclose()
+
+
 async def qualify(profile: str, image: str) -> None:
     """Validate the selected snapshot and verify service-side cleanup before promotion."""
     config = AcasSandboxConfig(
@@ -204,7 +241,10 @@ async def qualify(profile: str, image: str) -> None:
         ) as client,
     ):
         identity = await ensure_snapshot(client, config, image)
-        if profile == "azure-diagrams":
+        if profile == "python-nonroot":
+            await qualify_nonroot(config, client, image, identity)
+            checked = "Python 3.14 as 10001:10001 and guest directory permissions"
+        elif profile == "azure-diagrams":
             await qualify_diagram_acas.qualify_snapshot(config, client, image, identity)
             checked = "non-root Azure Diagrams PNGs and HTTPS denial"
         elif profile == "shell":

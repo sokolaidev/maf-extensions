@@ -19,6 +19,7 @@ RUNTIME_RECIPES = {
     "bicep": "images/bicep-sandbox/source.Dockerfile",
     "bicep-avm": "images/bicep-sandbox/source.Dockerfile",
     "bicep-docker-sbx": "images/bicep-sandbox/source.Dockerfile",
+    "python-nonroot": "images/python-nonroot/Dockerfile",
     "graphviz": "images/graphviz-sandbox/Dockerfile",
     "hyperlight-aks-probe": "images/hyperlight-sandbox/Dockerfile",
     "document": "images/document-sandbox/Dockerfile",

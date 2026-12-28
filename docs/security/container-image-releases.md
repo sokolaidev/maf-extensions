@@ -49,6 +49,7 @@ The [release catalogue configuration](../../images/release-profiles.json) lists 
 | `bicep-docker-sbx` | [Bicep and workspace utilities for Docker Sandboxes](../../images/bicep-docker-sbx/README.md) |
 | `codeact-tools` | [Python, Bash, jq and PowerShell for CodeAct](../sandbox/kinds/codeact.md#codeact-tools-image) |
 | `azure-diagrams` | [Python Diagrams, Azure icons and native Graphviz for offline PNG rendering](../../images/azure-diagrams-sandbox/README.md) |
+| `python-nonroot` | [Non-root Python guest for ACAS conformance](../../images/python-nonroot/README.md) |
 | `graphviz` | [Graphviz DOT rendering](../../images/graphviz-sandbox/README.md) |
 | `drawio` | [Editable Draw.io authoring with Python and Graphviz](../../images/drawio-sandbox/README.md) |
 | `drawio-export` | Draw.io Desktop export runtime |

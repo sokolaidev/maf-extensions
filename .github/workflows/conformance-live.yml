@@ -50,6 +50,7 @@ jobs:
       # Mints the OIDC token azure/login exchanges. No secret is involved.
       id-token: write
       contents: read
+      attestations: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -84,6 +85,14 @@ jobs:
             echo "::error::the live-verify environment is missing: ${missing[*]}. See docs/maintainers.md."
             exit 1
           fi
+
+      - name: Check the managed non-root fixture against the qualified published image
+        if: >-
+          startsWith(vars.ACAS_SANDBOX_NONROOT_IMAGE, 'ghcr.io/sokolaidev/maf-extensions/python-nonroot')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACAS_SANDBOX_NONROOT_IMAGE: ${{ vars.ACAS_SANDBOX_NONROOT_IMAGE }}
+        run: python3 scripts/pull_live_image.py --check-acas --profile python-nonroot
 
       - name: Sign in to Azure with OIDC
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
