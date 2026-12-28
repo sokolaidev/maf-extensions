@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.46.3](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.46.2...maf-compaction-v0.46.3) (2026-12-28)
+
+
+### Fixes
+
+* **maf-compaction:** empty the pass's coverage sources and handed-form notes when they end ([#3744](https://github.com/sokolaidev/maf-extensions/issues/3744)) ([0c35f9f](https://github.com/sokolaidev/maf-extensions/commit/0c35f9f28b2152b56d8c61cd3eef2ffec5226903))
+* **maf-compaction:** keep the carried view and the verdict when a background judge answers between phases ([#3747](https://github.com/sokolaidev/maf-extensions/issues/3747)) ([ad3fe16](https://github.com/sokolaidev/maf-extensions/commit/ad3fe16da9621239a6acdc37b8976b8f20657ee1))
+* **maf-compaction:** put a set-aside record back before what followed a rebuilt note ([#3748](https://github.com/sokolaidev/maf-extensions/issues/3748)) ([b6e6e1c](https://github.com/sokolaidev/maf-extensions/commit/b6e6e1c9c2be75ebaf6382ff84909b51bca40465))
+
 ## [0.46.2](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.46.1...maf-compaction-v0.46.2) (2026-12-28)
 
 
