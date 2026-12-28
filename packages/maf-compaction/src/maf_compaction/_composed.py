@@ -8285,6 +8285,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             (messages[index], messages[index + 1] if index + 1 < len(messages) else None)
             for index in sorted(staged_indices)
         ]
+        past_notes: dict[int, Message] = {}
+        for index in staged_indices:
+            note = index + 1
+            while (
+                note + 1 < len(messages)
+                and note not in staged_indices
+                and _is_marker(messages[note])
+            ):
+                past_notes[id(messages[note])] = messages[note + 1]
+                note += 1
         messages[:] = [
             message for index, message in enumerate(messages) if index not in staged_indices
         ]
@@ -8308,6 +8318,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             shed_groups=base.shed_groups if not staged_indices and not restored else None,
             exclusions=exclusions,
             deferred=deferred,
+            past_notes=past_notes,
             summary_preview=preview,
             invalid_summary_ids=invalid_summaries,
             record_replacements=staged_record_ids,

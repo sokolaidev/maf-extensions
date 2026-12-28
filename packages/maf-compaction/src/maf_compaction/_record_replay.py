@@ -528,6 +528,9 @@ class ReplayView:
     deferred: list[tuple[Message, Message | None]] = field(
         default_factory=list[tuple[Message, Message | None]]
     )
+    #: For a note a deferred message was followed by, the message after the note: a pass
+    #: rebuilds its notes, so the note itself may not be there to put the message back before.
+    past_notes: dict[int, Message] = field(default_factory=dict[int, Message])
     summary_preview: UserTurnAnchoredSummarizationCompactionStrategy | None = None
     record_replacements: set[int] = field(default_factory=set[int])
     restored_summary_ids: set[str] = field(default_factory=set[str])
@@ -578,6 +581,10 @@ class ReplayView:
                 for message, after in self.deferred
             ],
             record_replacements={id(copies[identity]) for identity in self.record_replacements},
+            past_notes={
+                id(copies[note]) if note in copies else note: copies.get(id(after), after)
+                for note, after in self.past_notes.items()
+            },
             summary_preview=copy(self.summary_preview),
             summary_cache=self.summary_cache.fork(),
             record_index=None,
@@ -669,21 +676,26 @@ class ReplayView:
             sources = message.additional_properties.get(GROUP_ANNOTATION_KEY, {}).get(
                 SUMMARY_OF_MESSAGE_IDS_KEY, []
             )
-            insertion = next(
-                (
-                    index
-                    for index, item in enumerate(self.messages)
-                    if item is following
-                    or (
-                        following is not None
-                        and following.message_id is not None
-                        and item.message_id == following.message_id
-                    )
-                    or item.message_id in sources
-                ),
-                len(self.messages),
-            )
-            self.messages.insert(insertion, message)
+            insertion = None
+            while insertion is None:
+                insertion = next(
+                    (
+                        index
+                        for index, item in enumerate(self.messages)
+                        if item is following
+                        or (
+                            following is not None
+                            and following.message_id is not None
+                            and item.message_id == following.message_id
+                        )
+                        or item.message_id in sources
+                    ),
+                    None,
+                )
+                following = None if following is None else self.past_notes.get(id(following))
+                if following is None:
+                    break
+            self.messages.insert(len(self.messages) if insertion is None else insertion, message)
 
     def _place_deferred(self) -> bool:
         """Put the deferred messages back where :meth:`_scan_for_deferred` would, in one pass.
@@ -763,6 +775,12 @@ class ReplayView:
                     matches.extend(by_id.get(following.message_id, ()))
             for source in sources:
                 matches.extend(by_id.get(source, ()))
+            while not matches and following is not None:
+                following = self.past_notes.get(id(following))
+                if following is not None:
+                    matches.extend(by_object.get(id(following), ()))
+                    if _plain_id(following.message_id) and following.message_id is not None:
+                        matches.extend(by_id.get(following.message_id, ()))
             anchor = min(matches, key=place, default=None)
             placed = _Placed(message, count if anchor is None else anchor.home, original=False)
             queue = queued[placed.home]
