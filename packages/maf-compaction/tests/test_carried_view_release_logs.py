@@ -113,9 +113,9 @@ async def test_a_restored_snapshot_names_entries_either_side_lacks_and_counts_un
 
     strategy.restore_session_state(other)
 
+    named = "batch_resume, record_write_deadlines, 1 unknown to this strategy"
     assert _released(debug) == [
-        f"{ViewReleaseReason.STATE_RESTORED.value}; differing state: batch_resume, "
-        "record_write_deadlines, 1 unknown to this strategy"
+        f"{ViewReleaseReason.STATE_RESTORED.value}; differing state: {named}"
     ]
 
 
