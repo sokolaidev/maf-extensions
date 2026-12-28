@@ -38,6 +38,7 @@ from maf_compaction import (
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     make_systemone_prompt_judge,
 )
+from maf_compaction import _prompt_judging as prompt_judging_module
 from maf_compaction._toolsummary import consolidatable_record_groups, record_bodies
 
 pytestmark = pytest.mark.anyio
@@ -1123,6 +1124,49 @@ async def test_agent_keeps_a_judged_merge_the_next_model_call_overlaps():
         assert strategy.records_merged == 1
         [row] = cast(PromptJudging, strategy.user_turns.prompt_judging).observations
         assert (row.reason, row.action) == ("decided", "generate")
+
+
+async def test_restore_keeps_a_verdict_decided_since_the_state_was_saved():
+    judge = Judge()
+    judging = controller(judge)
+    earlier = ("summary", 0, "instructions", "earlier-source")
+    since = ("merge", 0, "instructions", "later-source")
+    await judging.evaluate(*earlier)
+    state = json.loads(json.dumps(judging.session_state()))
+    await judging.evaluate(*since)
+    [first, second] = judging.session_state()["entries"]
+
+    judging.restore(state)
+
+    assert judging.session_state()["entries"] == [first, second]
+    assert [(await judging.evaluate(*request)).reason for request in (earlier, since)] == [
+        "cache",
+        "cache",
+    ]
+    assert len(judge.calls) == 2
+    judging.policy = replace(judging.policy, rubric=PromptRubric(version="new-rubric"))
+    judging.restore(state)
+    assert not judging.session_state()["entries"]
+
+
+async def test_restore_keeps_a_saved_verdict_judged_again_since_over_older_saved_ones():
+    judge = Judge()
+    judging = controller(judge)
+    limit = prompt_judging_module._CACHE_ENTRIES
+    requests = [("summary", 0, "instructions", f"source-{index}") for index in range(limit + 1)]
+    for request in requests[:limit]:
+        await judging.evaluate(*request)
+    state = json.loads(json.dumps(judging.session_state()))
+    assert len(state["entries"]) == limit
+    # One more evicts the oldest, which is then judged again and is the newest entry held.
+    await judging.evaluate(*requests[limit])
+    assert (await judging.evaluate(*requests[0])).reason == "decided"
+
+    judging.restore(state)
+
+    assert len(judging.session_state()["entries"]) == limit
+    assert (await judging.evaluate(*requests[0])).reason == "cache"
+    assert (await judging.evaluate(*requests[limit])).reason == "cache"
 
 
 async def test_restore_supersedes_a_foreground_pass():

@@ -236,6 +236,7 @@ DEFAULT_MIN_BAND_SHARE: Final[float] = 0.1
 #:
 #: Re-read it and replace it, so one message stands for everything behind it.
 SUMMARY_MODE_RECOMPACT: Final[str] = "recompact"
+PROMPT_VERDICTS_STATE: Final[str] = "prompt_verdicts"
 
 #: Leave it standing as a boundary, never re-read and never replaced. Each pass emits a new
 #: summary beside the standing ones; the prefix up to the newest boundary is byte-identical
@@ -823,7 +824,7 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
         """Return JSON-safe behavioral state for session persistence."""
         return {
             **(
-                {"prompt_verdicts": self.prompt_judging.session_state()}
+                {PROMPT_VERDICTS_STATE: self.prompt_judging.session_state()}
                 if self.prompt_judging
                 else {}
             ),
@@ -845,7 +846,7 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
     def restore_session_state(self, data: dict[str, Any]) -> None:
         """Replace behavioral state with a snapshot from :meth:`session_state`."""
         if self.prompt_judging is not None:
-            self.prompt_judging.restore(data.get("prompt_verdicts"))
+            self.prompt_judging.restore(data.get(PROMPT_VERDICTS_STATE))
         self._remembered = [_Remembered(**entry) for entry in data["remembered"]]
         self._replacements = {
             entry["summary_id"]: _Replacement(**entry) for entry in data.get("replacements", [])
