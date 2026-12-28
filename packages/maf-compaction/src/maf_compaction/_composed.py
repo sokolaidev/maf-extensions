@@ -497,7 +497,8 @@ def _without_prompt_verdicts(state: dict[str, Any]) -> dict[str, Any]:
     """``state`` without the prompt verdicts remembered in its user-turn entry.
 
     A verdict is bound to its request, not to the list a pass left, and a background worker's
-    judge adds one between two phases: a snapshot that differs only there is the one in force.
+    judge adds one between two phases: a snapshot that differs only there is the one in force,
+    and a layout saved before the verdict arrived is still bound to these decisions.
     """
     user_turns = state.get(_USER_TURNS_STATE)
     if not isinstance(user_turns, dict) or PROMPT_VERDICTS_STATE not in user_turns:
@@ -4965,7 +4966,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         return {
             "version": SAVED_VIEW_VERSION,
             "layout": joined,
-            "digest": _layout_digest(self.session_state(), joined),
+            "digest": _layout_digest(_without_prompt_verdicts(self.session_state()), joined),
         }
 
     async def compact_stored(
@@ -5093,7 +5094,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         ) != _without_prompt_verdicts(decisions):
             log_view_release(reason, SavedLayoutOutcome.MOVED)
             return None
-        saved = save_view(carried, decisions)
+        saved = save_view(carried, _without_prompt_verdicts(decisions))
         log_view_release(
             reason,
             SavedLayoutOutcome.UNREPRESENTABLE if saved is None else SavedLayoutOutcome.RETURNED,
@@ -5192,7 +5193,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             )
             if carried is None and saved_view is not None:
                 resumed = await off_loop(
-                    resume_saved_view, saved_view, self.session_state(), messages, handed
+                    resume_saved_view,
+                    saved_view,
+                    _without_prompt_verdicts(self.session_state()),
+                    messages,
+                    handed,
                 )
         if resumed is not None and resumed.restored:
             self._calls_resumed += 1

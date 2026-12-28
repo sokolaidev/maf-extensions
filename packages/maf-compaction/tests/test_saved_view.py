@@ -91,6 +91,35 @@ async def test_first_call_with_a_fresh_strategy_matches_full_replay(durable: boo
     assert restored.calls_resumed == 1
 
 
+async def test_a_saved_layout_resumes_when_a_prompt_verdict_arrived_after_it_was_saved() -> None:
+    from test_prompt_judging import Judge, controller
+
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    first = _strategy(_Summarizer(), budget=budget, policy="shed")
+    first.user_turns.prompt_judging = controller(Judge())
+    host = _Rebuilding(transcript)
+    await _call(first, host.hand())
+    host.answered(1)
+    await _call(first, host.hand())
+    host.answered(2)
+    decisions = json.loads(json.dumps(first.session_state()))
+    saved = first.take_saved_view()
+    assert saved
+
+    restored = _strategy(_Summarizer(), budget=budget, policy="shed")
+    judging = controller(Judge())
+    restored.user_turns.prompt_judging = judging
+    assert (await judging.evaluate("merge", 0, "instructions", "source")).reason == "decided"
+    [late] = judging.session_state()["entries"]
+    restored.restore_session_state(copy.deepcopy(decisions))
+    assert late in judging.session_state()["entries"]
+
+    await _call(restored, _reload(host.hand()), json.loads(json.dumps(saved)))
+
+    assert restored.calls_resumed == 1
+
+
 #: Large enough for a full replay of the summarized history to fit, so the two can be compared.
 _FITS_A_FULL_REPLAY = 6000
 
