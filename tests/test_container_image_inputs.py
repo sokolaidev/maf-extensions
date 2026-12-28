@@ -165,6 +165,7 @@ def test_native_minor_updates_do_not_widen_image_compatibility_lines():
         "bicep-sandbox/source.Dockerfile",
         "drawio-sandbox/Dockerfile",
         "drawio-export/Dockerfile",
+        "python-nonroot/Dockerfile",
         "graphviz-sandbox/Dockerfile",
         "document-sandbox/Dockerfile",
         "document-export/Dockerfile",
@@ -182,6 +183,13 @@ def test_acas_runtime_layers_exclude_build_time_devices(recipe):
     assert "COPY --from=assembled --exclude=" not in source
     assert "ENV PATH=" in final[1]
     assert "SSL_CERT_FILE=" in final[1]
+
+
+def test_nonroot_python_fixture_pins_the_guest_and_compatibility_line():
+    path = ROOT / "images/python-nonroot/Dockerfile"
+    recipe = path.read_text()
+    assert "python-3.14=3.14." in recipe
+    assert "USER 10001:10001" in recipe.split("FROM scratch")[1]
 
 
 def test_diagram_runtime_is_nonroot_on_both_backends():

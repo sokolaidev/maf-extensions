@@ -16,6 +16,7 @@ from uuid import uuid4
 import bicep_avm_qualification
 import bicep_qualification
 import opentofu_random_qualification
+import python_nonroot
 import terraform_avm_qualification
 import terraform_random_qualification
 from build_hyperlight_aks_image import _smoke_output, verify_image
@@ -218,6 +219,8 @@ def check(
             "-c",
             (ROOT / "images/shell-sandbox/test_runner.py").read_text(encoding="utf-8"),
         ]
+    elif profile == "python-nonroot":
+        command = ["python3", "-I", "-c", python_nonroot.PROBE]
     elif profile == "graphviz":
         command = [
             "sh",
@@ -241,7 +244,10 @@ def check(
     output = _run_smoke(profile, image_id, command)
     result = None
     evidence_key = "bicepAvm" if profile == "bicep-avm" else "terraformAvm"
-    if profile == "bicep":
+    if profile == "python-nonroot":
+        evidence_key = "pythonNonroot"
+        result = python_nonroot.evidence(output)
+    elif profile == "bicep":
         evidence_key = "bicep"
         result = bicep_qualification.evidence(output, published=published)
     elif profile == "bicep-avm":

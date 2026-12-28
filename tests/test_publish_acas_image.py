@@ -27,6 +27,7 @@ DIGEST = "sha256:" + "a" * 64
 IMAGE = f"{publish.PREFIX}/{PROFILE}@{DIGEST}"
 WORKFLOWS = ROOT / ".github/workflows"
 TARGETS = {
+    "python-nonroot": ("acas-images", "ACAS_SANDBOX_NONROOT_IMAGE"),
     "azure-diagrams": ("diagram-acas", "MAF_ACAS_DIAGRAM_IMAGE"),
     "bicep": ("sample-01", "BICEP_SANDBOX_IMAGE"),
     "drawio": ("sample-18", "DRAWIO_SANDBOX_IMAGE"),
@@ -63,7 +64,10 @@ def test_publication_requires_delivery_and_isolates_the_environment_writer():
         kind = "terraform" if profile.endswith("-random") else profile
         if profile == "azure-diagrams":
             kind = "diagram"
-        assert images.PROFILE_PACKAGE[profile] == f"maf-sandbox-{kind}"
+        if profile == "python-nonroot":
+            assert profile not in images.PROFILE_PACKAGE
+        else:
+            assert images.PROFILE_PACKAGE[profile] == f"maf-sandbox-{kind}"
         assert qualify["steps"][-1]["env"][variable] == "${{ vars." + variable + " }}"
     assert "github.ref == 'refs/heads/main'" in qualify["if"]
     assert qualify["environment"] == promote["environment"] == "live-verify"
@@ -155,7 +159,8 @@ def test_published_sample_compares_authenticated_digest_before_login(profile, mo
     workflow = yaml.safe_load((WORKFLOWS / "verify-live.yml").read_text())
     name, variable = TARGETS[profile]
     job = workflow["jobs"][name]
-    assert job["steps"][0]["with"]["fetch-depth"] == 0
+    if profile != "python-nonroot":
+        assert job["steps"][0]["with"]["fetch-depth"] == 0
     assert job["permissions"]["attestations"] == "read"
     steps = job["steps"]
     check = next(s for s in steps if "--check-acas" in s.get("run", ""))
@@ -165,7 +170,11 @@ def test_published_sample_compares_authenticated_digest_before_login(profile, mo
     if "sparse-checkout" in harness["with"]:
         assert {"scripts", "images"} <= set(harness["with"]["sparse-checkout"].splitlines())
     assert (job.get("env", {}) | check["env"])[variable] == "${{ vars." + variable + " }}"
-    assert check["if"] == "env.SOURCE == 'published'"
+    if profile == "python-nonroot":
+        assert "startsWith(vars.ACAS_SANDBOX_NONROOT_IMAGE" in check["if"]
+        assert "inputs.package == 'maf-sandbox-acas'" in check["if"]
+    else:
+        assert check["if"] == "env.SOURCE == 'published'"
     assert f"--profile {profile}" in check["run"]
     assert steps.index(check) < next(
         i for i, s in enumerate(steps) if "azure/login@" in s.get("uses", "")
@@ -368,7 +377,7 @@ def test_drawio_requires_actual_layout(monkeypatch, valid):
 
 
 @pytest.mark.parametrize("changed", [True, False])
-@pytest.mark.parametrize("profile", ["shell", "azure-diagrams"])
+@pytest.mark.parametrize("profile", ["shell", "azure-diagrams", "python-nonroot"])
 def test_profile_qualifies_candidate_and_rechecks_snapshot(monkeypatch, changed, profile):
     for key in ("ENDPOINT", "SUBSCRIPTION_ID", "RESOURCE_GROUP", "GROUP"):
         monkeypatch.setenv("ACAS_SANDBOX_" + key, "test")
@@ -382,13 +391,71 @@ def test_profile_qualifies_candidate_and_rechecks_snapshot(monkeypatch, changed,
     )
     check = AsyncMock()
     module = publish.qualify_shell_acas if profile == "shell" else publish.qualify_diagram_acas
-    monkeypatch.setattr(module, "qualify_snapshot", check)
+    if profile == "python-nonroot":
+        monkeypatch.setattr(publish, "qualify_nonroot", check)
+    else:
+        monkeypatch.setattr(module, "qualify_snapshot", check)
     if changed:
         with pytest.raises(ValueError, match="snapshot changed"):
             asyncio.run(publish.qualify(profile, image))
     else:
         asyncio.run(publish.qualify(profile, image))
     assert check.await_args.args[-2:] == (image, "id")
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        None,
+        "exit",
+        "uid",
+        "gid",
+        "python",
+        "rootWritable",
+        "workDirWritable",
+        "dispose",
+        "remaining",
+    ],
+)
+def test_nonroot_probe_requires_guest_permissions_and_confirmed_disposal(monkeypatch, failure):
+    image = f"{publish.PREFIX}/python-nonroot@{DIGEST}"
+    report = {
+        "python": "3.14.11",
+        "uid": 10001,
+        "gid": 10001,
+        "rootWritable": False,
+        "workDirWritable": True,
+    }
+    if failure in report:
+        report[failure] = {"python": "3.13.12", "rootWritable": True, "workDirWritable": False}.get(
+            failure, 0
+        )
+    guest = AsyncMock()
+    guest.exec.return_value = SimpleNamespace(
+        exit_code=int(failure == "exit"), stdout=json.dumps(report)
+    )
+    backend = AsyncMock(observed=["instance"])
+    backend.acquire.return_value = guest
+    backend.dispose.return_value = "failed" if failure == "dispose" else None
+    monkeypatch.setattr(publish, "ObservedBackend", MagicMock(return_value=backend))
+    absent = AsyncMock(side_effect=ValueError("still there") if failure == "remaining" else None)
+    monkeypatch.setattr(publish, "require_absent", absent)
+    client = MagicMock()
+    probe = publish.qualify_nonroot(MagicMock(), client, image, "snapshot")
+    if failure:
+        with pytest.raises(ValueError):
+            asyncio.run(probe)
+    else:
+        asyncio.run(probe)
+    key, spec = backend.acquire.await_args.args
+    assert spec.image_id == "snapshot" and spec.image == image
+    assert spec.work_dir == f"/tmp/{key.scope}/nested"  # nosec B108: guest path assertion
+    assert guest.exec.await_args.kwargs["working_directory"] == spec.work_dir
+    assert guest.exec.await_args.args[0] == ["python3", "-I", "-c", publish.python_nonroot.PROBE]
+    backend.dispose.assert_awaited_once_with(key)
+    backend.aclose.assert_awaited_once()
+    if failure != "dispose":
+        absent.assert_awaited_once_with(client, ["instance"])
 
 
 @pytest.mark.parametrize("mismatch", [None, "image", "snapshot"])

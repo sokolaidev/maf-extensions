@@ -18,6 +18,7 @@ ACAS_PROFILES = frozenset(
         "document-export",
         "drawio",
         "drawio-export",
+        "python-nonroot",
         "graphviz",
         "shell",
         "terraform-random",

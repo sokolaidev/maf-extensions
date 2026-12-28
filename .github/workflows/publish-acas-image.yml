@@ -8,7 +8,7 @@ on:
         description: Current qualified image to import and validate
         required: true
         type: choice
-        options: [azure-diagrams, bicep, drawio, shell, opentofu-random, terraform-random]
+        options: [azure-diagrams, python-nonroot, bicep, drawio, shell, opentofu-random, terraform-random]
   workflow_call:
     inputs:
       profile:
@@ -59,6 +59,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PROFILE: ${{ inputs.profile }}
           VERSION: ${{ inputs.version }}
+          ACAS_SANDBOX_NONROOT_IMAGE: ${{ vars.ACAS_SANDBOX_NONROOT_IMAGE }}
           MAF_ACAS_DIAGRAM_IMAGE: ${{ vars.MAF_ACAS_DIAGRAM_IMAGE }}
           BICEP_SANDBOX_IMAGE: ${{ vars.BICEP_SANDBOX_IMAGE }}
           DRAWIO_SANDBOX_IMAGE: ${{ vars.DRAWIO_SANDBOX_IMAGE }}
@@ -97,7 +98,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$PROFILE:$VARIABLE" in
-            azure-diagrams:MAF_ACAS_DIAGRAM_IMAGE) ;;
+            azure-diagrams:MAF_ACAS_DIAGRAM_IMAGE|python-nonroot:ACAS_SANDBOX_NONROOT_IMAGE) ;;
             bicep:BICEP_SANDBOX_IMAGE|drawio:DRAWIO_SANDBOX_IMAGE|shell:MAF_SHELL_ACAS_IMAGE) ;;
             terraform-random:TERRAFORM_SANDBOX_IMAGE|opentofu-random:OPENTOFU_SANDBOX_IMAGE) ;;
             *) exit 1 ;;

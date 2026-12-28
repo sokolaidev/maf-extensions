@@ -121,7 +121,7 @@ Set the first table under *Environment secrets* and the second under *Environmen
    | `BICEP_SANDBOX_IMAGE` | Full GHCR digest of the imported Bicep image for sample 01 and ACAS end-to-end checks. |
    | `MAF_SHELL_ACAS_IMAGE` | Full GHCR digest of the imported Shell image for the [Shell ACAS job](#shell-acas-qualification). |
    | `TERRAFORM_SANDBOX_IMAGE`, `OPENTOFU_SANDBOX_IMAGE` | Full GHCR digest references for the two imported sample 20 images. See [Terraform and OpenTofu images](#terraform-and-opentofu-images). |
-   | `ACAS_SANDBOX_NONROOT_IMAGE` | **optional.** `repository:tag` of an imported image whose `USER` is not root. Nothing else in the live suites needs one, and unset is a supported state: the leg that measures the acquire-time non-root gate skips and names itself in the `-ra` summary. Set it and that leg costs two more billable sandboxes per run — the class fixture's, and one the cold-refusal test creates and deletes to prove a refused acquire leaks nothing |
+   | `ACAS_SANDBOX_NONROOT_IMAGE` | **Optional.** Full GHCR digest of the imported [non-root Python fixture](../images/python-nonroot/README.md). An existing private registry tag can remain until promotion. Unset skips the non-root tests. Enabling them creates additional billable sandboxes. |
 
 Each pair shares one assertion script, which is what keeps the two sides comparable. **None of them reads the model's prose for anything the run is being gated on**. Samples 01–06 and 09 each print a fenced block of what their tool returned — the framework records that beside the call, so the model does not write it — closed by a line the sample tagged `[measured]`. The samples pass every reply through `quoted` in `_scaffold.py` first, which turns any line of it beginning with that tag into a quotation, so a model can write the heading and cannot close the block.
 
@@ -145,6 +145,7 @@ After delivery of a supported container release, [Publish ACAS image](../.github
 
 | Profile | Variable in `live-verify` | Probe |
 | --- | --- | --- |
+| `python-nonroot` | `ACAS_SANDBOX_NONROOT_IMAGE` | Run Python as UID/GID 10001 in a guest-created directory under `/tmp`, round-trip a file and check that `/` is protected. |
 | `azure-diagrams` | `MAF_ACAS_DIAGRAM_IMAGE` | Render `web`, `nested` and `fanout` as UID/GID 10001. Check the deny policy and an explicit HTTPS denial in each sandbox, confirm deletion and decode each bounded, nonblank PNG. |
 | `bicep` | `BICEP_SANDBOX_IMAGE` | Compile and lint sample 01. Require the missing SKU diagnostic and the configured unused-parameter error. |
 | `drawio` | `DRAWIO_SANDBOX_IMAGE` | Lay out an editable diagram and check its graph, labels and geometry. |
@@ -157,6 +158,7 @@ Configure a GitHub App installed on this repository with **Environments** write 
 Only after qualification does a separate job mint a repository-scoped App token, check the previous setting, update the corresponding image variable and read it back. The job summary records the previous reference. Older snapshots remain available. A failed ACAS job leaves the delivered container release intact. Check the current setting after a write or readback failure. To retry or qualify a previously delivered image without republishing, dispatch the affected profile on `main` after [Kind consumer qualification](../.github/workflows/kind-consumer-qualification.yml) has passed for that revision.
 
 ```bash
+gh workflow run publish-acas-image.yml --ref main -f profile=python-nonroot
 gh workflow run publish-acas-image.yml --ref main -f profile=azure-diagrams
 gh workflow run publish-acas-image.yml --ref main -f profile=bicep
 gh workflow run publish-acas-image.yml --ref main -f profile=drawio
@@ -165,7 +167,7 @@ gh workflow run publish-acas-image.yml --ref main -f profile=opentofu-random
 gh workflow run publish-acas-image.yml --ref main -f profile=terraform-random
 ```
 
-The shared ACAS preflight checks presence. In published mode, samples 01, 18 and 20 and the Azure Diagrams and Shell ACAS jobs also authenticate the current release for the source commit and require the configured digest to match before their Azure sign-in. Branch mode keeps its configured snapshot for diagnosis. The optional non-root fixture remains independent of publication. To exercise the Azure Diagrams pin against published wheels, dispatch `verify-live.yml` with `package: maf-sandbox-diagram` and `source: published`. This check uses three billable sandboxes and never imports or promotes an image.
+The shared ACAS preflight checks presence. In published mode, samples 01, 18 and 20 and the Azure Diagrams and Shell ACAS jobs also authenticate the current release for the source commit and require the configured digest to match before their Azure sign-in. Branch mode keeps its configured snapshot for diagnosis. When the non-root fixture uses the managed GHCR repository, both scheduled conformance and the shared preflight for conformance jobs authenticate that pin before Azure sign-in. Upgrade the [fixture](../images/python-nonroot/README.md) through a container release and let promotion set the digest. To exercise the Azure Diagrams pin against published wheels, dispatch `verify-live.yml` with `package: maf-sandbox-diagram` and `source: published`. This check uses three billable sandboxes and never imports or promotes an image.
 
 Dispatch `verify-live.yml` with `package: maf-sandbox-terraform` and `source: published`, then dispatch with an empty package for all samples. Retain both run URLs when recording measurements in the [kind guide](sandbox/kinds/terraform.md). The publish workflow dispatches the four jobs after a Terraform-kind release.
 

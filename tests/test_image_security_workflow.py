@@ -248,6 +248,7 @@ def test_hyperlight_release_transition_defers_the_entire_scan_evidence_chain():
     for profile in (
         "terraform-avm",
         "azure-diagrams",
+        "python-nonroot",
         "graphviz",
         "document",
         "document-export",

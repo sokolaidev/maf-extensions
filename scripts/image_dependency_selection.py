@@ -15,6 +15,7 @@ ROOTS = {
     "bicep": (),
     "bicep-avm": (),
     "codeact-tools": ("maf-sandbox-codeact", "maf-sandbox-docker"),
+    "python-nonroot": (),
     "graphviz": (),
     "terraform-random": (),
     "terraform-avm": (),

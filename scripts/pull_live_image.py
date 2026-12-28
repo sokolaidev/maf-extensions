@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+import python_nonroot
 from check_kind_release_images import KIND_IMAGES, compatibility, qualified, revision
 from container_release import PREFIX
 from container_release_history import GitHub, History
@@ -23,6 +24,7 @@ PROFILE_ENV = {
     "opentofu-random": "OPENTOFU_SANDBOX_IMAGE",
 }
 ACAS_PROFILE_ENV = {
+    "python-nonroot": "ACAS_SANDBOX_NONROOT_IMAGE",
     "azure-diagrams": "MAF_ACAS_DIAGRAM_IMAGE",
     "bicep": "BICEP_SANDBOX_IMAGE",
     "drawio": "DRAWIO_SANDBOX_IMAGE",
@@ -51,11 +53,18 @@ def resolve(root: Path, head: str, profile: str) -> dict[str, Any]:
     record = snapshot.catalogue["releases"][name]
     if record["profile"] != profile:
         raise ValueError("Current catalogue entry identifies another profile")
-    consumer_evidence = compatibility(root, head, PROFILE_PACKAGE[profile], profile, record)
+    # The conformance fixture has no kind package. Its consumer is the live backend probe.
+    consumer_evidence = (
+        []
+        if profile == "python-nonroot"
+        else compatibility(root, head, PROFILE_PACKAGE[profile], profile, record)
+    )
     with tempfile.TemporaryDirectory(prefix="live-image-") as temporary:
         directory = Path(temporary)
         evidence = release_evidence(client, record, directory)
-        qualified(directory, record["candidate"])
+        runtime = qualified(directory, record["candidate"])
+        if profile == "python-nonroot":
+            python_nonroot.validate(runtime.get("pythonNonroot", {}))
         manifest_size = (directory / "manifest.json").stat().st_size
     latest = history.head()
     if latest is None or latest.catalogue["current"].get(profile) != name:
@@ -76,7 +85,9 @@ def resolve(root: Path, head: str, profile: str) -> dict[str, Any]:
 def main() -> None:
     """Compare an ACAS pin or export an authenticated image after a successful Docker pull."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", choices=PROFILE_PACKAGE, required=True)
+    parser.add_argument(
+        "--profile", choices=PROFILE_ENV.keys() | ACAS_PROFILE_ENV.keys(), required=True
+    )
     parser.add_argument("--root", type=Path, default=Path.cwd())
     parser.add_argument("--head", default="HEAD")
     parser.add_argument("--check-acas", action="store_true")

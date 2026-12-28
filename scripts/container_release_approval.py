@@ -69,6 +69,10 @@ PROFILE_GUIDES = {
         "Bicep validation and staged configuration through the Docker Sandboxes backend.",
         "images/bicep-docker-sbx/README.md",
     ),
+    "python-nonroot": (
+        "Python guest for ACAS non-root permissions and file conformance.",
+        "images/python-nonroot/README.md",
+    ),
     "graphviz": (
         "Offline graph rendering with Graphviz and fonts.",
         "images/graphviz-sandbox/README.md",
@@ -212,6 +216,8 @@ def evidence_rows(reports: dict[str, Any], candidate: dict[str, Any]) -> list[tu
         ("Database built at (UTC)", database.get("built", UNAVAILABLE)),
         ("Database valid", database.get("valid", UNAVAILABLE)),
     ]
+    if candidate["profile"] == "python-nonroot":
+        rows.append(("Non-root Python guest", runtime.get("pythonNonroot", UNAVAILABLE)))
     if candidate["profile"] == "azure-diagrams":
         diagrams = runtime.get("azureDiagrams", {})
         for label, key in (

@@ -260,6 +260,8 @@ def test_release_with_image_change_selects_that_image(repository):
             "packages/maf-sandbox-docker-sbx/src/maf_sandbox_docker_sbx/_backend.py",
             ["bicep-docker-sbx"],
         ),
+        ("images/python-nonroot/Dockerfile", ["python-nonroot"]),
+        ("scripts/python_nonroot.py", ["python-nonroot"]),
         ("images/graphviz-sandbox/Dockerfile", ["graphviz"]),
         ("images/drawio-sandbox/render.py", ["drawio"]),
         ("images/drawio-export/export.py", ["drawio-export"]),

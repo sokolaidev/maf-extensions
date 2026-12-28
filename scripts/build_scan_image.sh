@@ -31,6 +31,9 @@ case "$1" in
   codeact-tools)
     docker build --pull --platform linux/amd64 --target codeact-tools -t maf-image-scan:target images/shell-sandbox
     ;;
+  python-nonroot)
+    docker build --pull --platform linux/amd64 --provenance=false -t maf-image-scan:target images/python-nonroot
+    ;;
   graphviz)
     docker build --pull --platform linux/amd64 -t maf-image-scan:target images/graphviz-sandbox
     docker run --rm --network none maf-image-scan:target sh -ec 'printf "digraph { a -> b }" | dot -Tpng -o /tmp/render.png; test -s /tmp/render.png'

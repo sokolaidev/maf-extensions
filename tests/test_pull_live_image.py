@@ -86,6 +86,26 @@ def published(request, monkeypatch):
     )
 
 
+@pytest.mark.parametrize("published", ["python-nonroot"], indirect=True)
+def test_fixture_requires_authenticated_guest_evidence_without_a_kind(published):
+    runtime = published.qualification["runtime"]
+    with pytest.raises(ValueError, match="non-root Python"):
+        images.resolve(ROOT, HEAD, published.profile)
+    runtime["pythonNonroot"] = {
+        "python": "3.14.11",
+        "uid": 10001,
+        "gid": 10001,
+        "workDirWritable": True,
+        "rootWritable": False,
+    }
+    result = images.resolve(ROOT, HEAD, published.profile)
+    assert result["image"] == f"{images.PREFIX}/python-nonroot@{DIGEST}"
+    assert published.comparisons == []
+    runtime["containersRemaining"] = ["leftover"]
+    with pytest.raises(ValueError, match="qualification"):
+        images.resolve(ROOT, HEAD, published.profile)
+
+
 def test_resolves_matching_authenticated_qualified_digest(published):
     result = images.resolve(ROOT, HEAD, published.profile)
     assert result["image"] == f"{images.PREFIX}/{published.profile}@{DIGEST}"

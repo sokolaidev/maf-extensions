@@ -476,7 +476,35 @@ def test_retention_uses_converted_configuration_and_checks_reload(
     assert commands[3][:3] == ["docker", "load", "--input"]
 
 
-@pytest.mark.parametrize("profile", ["graphviz", "azure-diagrams"])
+def test_nonroot_release_checks_the_selected_image_and_records_guest_identity(
+    tmp_path, monkeypatch
+):
+    import check_container_release_image as runtime
+    import python_nonroot
+
+    report = {
+        "python": "3.14.11",
+        "uid": 10001,
+        "gid": 10001,
+        "rootWritable": False,
+        "workDirWritable": True,
+    }
+
+    def smoke(profile, image_id, command):
+        assert (profile, image_id) == ("python-nonroot", DIGEST)
+        assert command == ["python3", "-I", "-c", python_nonroot.PROBE]
+        return json.dumps(report).encode()
+
+    monkeypatch.setattr(runtime, "_run_smoke", smoke)
+    result = runtime.check("python-nonroot", DIGEST, tmp_path)
+    assert result["pythonNonroot"] == report
+    assert result["liveDeploymentVerified"] is False
+    report["uid"] = 0
+    with pytest.raises(ValueError, match="non-root Python"):
+        runtime.check("python-nonroot", DIGEST, tmp_path)
+
+
+@pytest.mark.parametrize("profile", ["graphviz", "azure-diagrams", "python-nonroot"])
 def test_preparation_scans_and_tests_reloaded_image(tmp_path, monkeypatch, profile):
     output = tmp_path / "candidate"
     retained_id = "sha256:" + "c" * 64
