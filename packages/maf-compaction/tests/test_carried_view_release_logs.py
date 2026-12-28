@@ -90,10 +90,33 @@ async def test_restoring_another_snapshot_logs_the_release(
     strategy.restore_session_state(strategy.session_state())
     assert strategy.carries_view is held
 
-    strategy.restore_session_state(_fresh().session_state())
+    other = _fresh().session_state()
+    differing = sorted(
+        key for key, value in strategy.session_state().items() if other[key] != value
+    )
+    strategy.restore_session_state(other)
 
-    assert not strategy.carries_view
-    assert _released(debug) == ([ViewReleaseReason.STATE_RESTORED] if held else [])
+    assert not strategy.carries_view and (differing or not held)
+    named = f"{ViewReleaseReason.STATE_RESTORED.value}; differing state: {', '.join(differing)}"
+    assert _released(debug) == ([named] if held else [])
+
+
+async def test_a_restored_snapshot_names_entries_either_side_lacks_and_counts_unknown_ones(
+    debug: pytest.LogCaptureFixture,
+) -> None:
+    strategy = await _carrying()
+    held = strategy.session_state()
+    assert held["batch_resume"] is None and "record_write_deadlines" not in held
+    other = {key: value for key, value in held.items() if key != "batch_resume"}
+    other["record_write_deadlines"] = {}
+    other["a host's own\nname"] = 1
+
+    strategy.restore_session_state(other)
+
+    named = "batch_resume, record_write_deadlines, 1 unknown to this strategy"
+    assert _released(debug) == [
+        f"{ViewReleaseReason.STATE_RESTORED.value}; differing state: {named}"
+    ]
 
 
 @pytest.mark.parametrize("held", [True, False])

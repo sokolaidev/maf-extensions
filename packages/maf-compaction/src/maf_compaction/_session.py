@@ -209,6 +209,14 @@ class CompactionStack:
         self.middleware.restore_session_state(data["middleware"])
 
 
+def _carries_view(stack: CompactionStack) -> bool:
+    strategy = stack.strategy
+    return (
+        isinstance(strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy)
+        and strategy.carries_view
+    )
+
+
 @dataclass
 class _Binding:
     session: AgentSession | None
@@ -282,6 +290,9 @@ class SessionCompactionRegistry:
         # Per session, how many sources the running turn's first pass was handed: what the
         # host has stored. Dropped with the turn's carried view, so bounded by running turns.
         self._handed: dict[str, _TurnSources] = {}
+        # Per session, the handed count of a turn closed as interrupted after a restored
+        # snapshot took its view; the turn that follows counts no more sources than that.
+        self._handed_ceiling: dict[str, int] = {}
         # Per session, the running turn's view-store outcomes, logged once when it ends (#3094).
         self._view_turns: dict[str, _ViewTurn] = {}
         self._cache: OrderedDict[str, CompactionStack] = OrderedDict()
@@ -324,7 +335,14 @@ class SessionCompactionRegistry:
                 raise ValueError("Background record merging requires a composed strategy.")
             work.bind(stack.strategy, data)
         if data is not None:
+            carried = _carries_view(stack)
             stack.restore(data)
+            if (
+                carried
+                and not _carries_view(stack)
+                and (turn := self._handed.get(session.session_id))
+            ):
+                turn.snapshot_took_view = True
         stack.middleware._bind_session_id(session.session_id)  # pyright: ignore[reportPrivateUsage]
         binding = _Binding(session, stack)
         self._active[session.session_id] = binding
@@ -406,6 +424,7 @@ class SessionCompactionRegistry:
 
     def _release_carried_view(self, session_id: str, *, reason: ViewReleaseReason) -> None:
         self._handed.pop(session_id, None)
+        self._handed_ceiling.pop(session_id, None)
         stack = self._cache.get(session_id)
         if stack is None or not isinstance(
             stack.strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
@@ -507,6 +526,10 @@ class SessionCompactionRegistry:
             and previous.run_identity is not run
         ):
             self.release_carried_view(session_id)
+            if previous.snapshot_took_view:
+                # The host did not let go of the view, so nothing says its run ended or that
+                # it stored what the run produced: this run may be resuming the same turn.
+                self._handed_ceiling[session_id] = previous.count
         turn = self._view_turns.setdefault(session_id, _ViewTurn())
         # An offer stands for this pass only: one an earlier pass never matched is offered again
         # below, and a read that fails now offers nothing.
@@ -610,6 +633,7 @@ class SessionCompactionRegistry:
         if turn is None:
             counted = strategy.carried_source_count
             count = counted if counted is not None else sum(not _is_transient(m) for m in handed)
+            count = min(count, self._handed_ceiling.pop(session_id, count))
             turn = self._handed[session_id] = _TurnSources(count)
         elif turn.carried and not strategy.pass_continued_view:
             # After a rebuild, even an earlier pass's inserts can count as sources.
@@ -617,6 +641,7 @@ class SessionCompactionRegistry:
                 turn.declined = strategy.carry_decline
             turn.mapped = False
         turn.run_identity = current_run_identity()
+        turn.snapshot_took_view = False
         turn.carried = strategy.carries_view
         if not turn.mapped:
             await self._skip_unmapped_view(session_id, turn, strategy)
@@ -1150,6 +1175,8 @@ class _TurnSources:
     declined: CarryDecline | None = None
     #: Current part restored or written while mapped. A later store read cannot replace it.
     current_etag: str | None = None
+    #: A snapshot restored at the start of a phase released the view the last pass carried.
+    snapshot_took_view: bool = False
 
 
 @dataclass

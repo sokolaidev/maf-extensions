@@ -474,15 +474,51 @@ def _marks_for_one_occurrence(records: Iterable[SummarizerRecord]) -> set[str]:
     return {key for key, marked in occurrences.items() if len(marked) == 1}
 
 
+_RECORD_WRITE_DEADLINES_STATE: Final[str] = "record_write_deadlines"
+_TIMED_OUT_MERGES_STATE: Final[str] = "timed_out_merges"
+_ROLE_VERDICTS_STATE: Final[str] = "record_role_verdicts"
+#: Entries :meth:`session_state` writes only once set, so a snapshot can hold one it lacks.
+_CONDITIONAL_STATE: Final[frozenset[str]] = frozenset(
+    {
+        WRITTEN_RECORDS_STATE,
+        UNWRITTEN_GROUPS_STATE,
+        _RECORD_WRITE_DEADLINES_STATE,
+        _TIMED_OUT_MERGES_STATE,
+        _ROLE_VERDICTS_STATE,
+    }
+)
+_ABSENT: Final[object] = object()
+
+
+def _differing_state(held: dict[str, Any], restored: dict[str, Any]) -> list[str]:
+    """Name the state entries the two hold differently, by this package's names only.
+
+    An entry one side lacks differs, a None one included. An entry only ``restored`` holds is
+    named when it is one the strategy writes once set; any other is counted, not named, since
+    its name is the snapshot's own text.
+    """
+    names = sorted(
+        key
+        for key in held.keys() | (_CONDITIONAL_STATE & restored.keys())
+        if held.get(key, _ABSENT) != restored.get(key, _ABSENT)
+    )
+    unknown = len(restored.keys() - held.keys() - _CONDITIONAL_STATE)
+    return [*names, f"{unknown} unknown to this strategy"] if unknown else names
+
+
 def log_view_release(
     reason: ViewReleaseReason,
     outcome: SavedLayoutOutcome | None = None,
     *,
     session_id: str | None = None,
+    state_keys: Sequence[str] | None = None,
 ) -> None:
     """Log at DEBUG on the carryover logger, which every carried-view line shares.
 
     Only the two enums are accepted as text, so a caller cannot write arbitrary text to the log.
+    ``state_keys`` names the entries of the strategy's own session state that a restored
+    snapshot held differently (:func:`_differing_state`): names this package writes, never a
+    snapshot's own.
     ``session_id`` names the session whose view is released when that is not the session whose
     phase is running, as when the registry evicts or caps another session's view. It is a host's
     string, so it is logged as its ``repr``: quoted, with line breaks and other control
@@ -493,6 +529,8 @@ def log_view_release(
         details.append(outcome.value)
     if session_id is not None:
         details.append(f"session={session_id!r}")
+    if state_keys is not None:
+        details.append(f"differing state: {', '.join(state_keys)}")
     _carryover_logger.debug("Compaction released the carried view: %s.", "; ".join(details))
 
 
@@ -854,9 +892,9 @@ def _view_decisions(state: dict[str, Any]) -> dict[str, Any]:
         "partition_searches",
         "refused_merges",
         "split_merges",
-        "timed_out_merges",
-        "record_role_verdicts",
-        "record_write_deadlines",
+        _TIMED_OUT_MERGES_STATE,
+        _ROLE_VERDICTS_STATE,
+        _RECORD_WRITE_DEADLINES_STATE,
         UNWRITTEN_GROUPS_STATE,
     )
     if isinstance(coverage := state.get("merge_coverage"), dict):
@@ -4049,7 +4087,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             "split_merges": _refusal_states(self._split_merges),
         }
         if self._timed_out_merges:
-            state["timed_out_merges"] = [
+            state[_TIMED_OUT_MERGES_STATE] = [
                 [*key, seconds] for key, seconds in sorted(self._timed_out_merges.items())
             ]
         return state
@@ -4074,7 +4112,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if self._unwritten_groups:
             written[UNWRITTEN_GROUPS_STATE] = sorted(self._unwritten_groups)
         if self._write_deadlines != _RecordWriteDeadlines():
-            written["record_write_deadlines"] = asdict(self._write_deadlines)
+            written[_RECORD_WRITE_DEADLINES_STATE] = asdict(self._write_deadlines)
         return {
             **written,
             "decisions": self.decision_state().to_dict(),
@@ -4206,9 +4244,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             else None
         )
         kept = self._stored_kept(data)
-        if self._carried is not None and data != self.session_state():
+        if self._carried is not None and data != (held := self.session_state()):
             self._carried = None
-            log_view_release(ViewReleaseReason.STATE_RESTORED)
+            log_view_release(
+                ViewReleaseReason.STATE_RESTORED,
+                state_keys=_differing_state(held, data),
+            )
         self._role_verdicts.restore(data)
         self._put_decisions(ChainDecisions.from_dict(data["decisions"]))
         self.user_turns.restore_session_state(data["user_turns"])
@@ -4271,7 +4312,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             for record in map(SummarizerRecord.from_dict, data.get(WRITTEN_RECORDS_STATE, []))
         }
         self._unwritten_groups = set(data.get(UNWRITTEN_GROUPS_STATE, []))
-        deadlines = data.get("record_write_deadlines", {})
+        deadlines = data.get(_RECORD_WRITE_DEADLINES_STATE, {})
         ratio = deadlines.get("output_ratio")
         if type(ratio) is not float or not isfinite(ratio) or ratio <= 0:
             ratio = _INITIAL_WRITE_RATIO
@@ -4283,7 +4324,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         )
         self._timed_out_merges = {
             (digest, count, policy): seconds
-            for digest, count, policy, seconds in data.get("timed_out_merges", [])
+            for digest, count, policy, seconds in data.get(_TIMED_OUT_MERGES_STATE, [])
         }
         self._refused_merges = _stored_refusals(data["refused_merges"])
         self._split_merges = (
