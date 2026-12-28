@@ -21,6 +21,7 @@ from agent_framework._compaction import (
     EXCLUDE_REASON_KEY,
     EXCLUDED_KEY,
     GROUP_ANNOTATION_KEY,
+    SUMMARY_OF_GROUP_IDS_KEY,
     SUMMARY_OF_MESSAGE_IDS_KEY,
     annotate_message_groups,
     group_messages,
@@ -34,12 +35,14 @@ from maf_compaction import _composed as composed_module
 from maf_compaction import _record_replay as replay_module
 from maf_compaction import _shed as shed_module
 from maf_compaction import _usersummary as usersummary_module
+from maf_compaction._artifacts import MARKER_ID_PREFIX, SHED_NOTES, TOOL_CALL
 from maf_compaction._composed import ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
 from maf_compaction._media import TokenCounts, annotate_token_counts
 from maf_compaction._pass_seconds import WalkCount
 from maf_compaction._record_replay import (
     LINEAGE_KEY,
     MessageKeyCache,
+    RecordEdit,
     ReplayUndo,
     ReplayView,
     replacement_identity,
@@ -649,6 +652,71 @@ def test_placing_deferred_messages_agrees_with_a_walk_for_each(seed: int) -> Non
     indexed = _places(_deferred_case(seed), lambda view: view._place_deferred() or pytest.fail())
 
     assert indexed == walked
+
+
+@pytest.mark.parametrize("placer", ["indexed", "walked"])
+@pytest.mark.parametrize("notes", [1, 2])
+def test_a_record_deferred_before_a_note_that_was_rebuilt_goes_before_what_followed_it(
+    placer: str, notes: int
+) -> None:
+    """A pass rebuilds its notes, so the note a deferred record stood before may be gone.
+
+    The record then went to the end of the history, in reverse order with the others like
+    it, and no edit accepted on it could be found again.
+    """
+    whole = _conversation(6)
+    first, second = (Message("assistant", [f"Record {index}."]) for index in range(2))
+    for index, record in enumerate((first, second)):
+        record.message_id = f"record{index}"
+        record.additional_properties[LINEAGE_KEY] = f"lineage{index}"
+    gone = [Message("assistant", ["Note."], message_id=f"note{index}") for index in range(notes)]
+    after = whole[5]
+    chain = [first, second, *gone, after]
+    view = ReplayView(
+        [*whole[:5], Message("assistant", ["Note."], message_id="rebuilt"), *whole[5:]],
+        deferred=[(first, second), (second, gone[0])],
+        past_notes={id(note): chain[index + 3] for index, note in enumerate(gone)},
+        record_replacements={id(first), id(second)},
+    )
+
+    if placer == "indexed":
+        assert view._place_deferred()
+    else:
+        view._scan_for_deferred()
+
+    ids = [message.message_id for message in view.messages]
+    assert ids[5:9] == ["rebuilt", "record0", "record1", after.message_id]
+    assert view.fork().past_notes.keys() == view.past_notes.keys()
+
+
+def test_a_staged_view_keeps_what_followed_the_note_after_a_held_record() -> None:
+    strategy = _strategy(_Summarizer(), budget=100_000, share=0.5)
+    messages = _conversation(3)
+    record = Message("assistant", ["Record."], message_id="record")
+    record.additional_properties[LINEAGE_KEY] = "lineage"
+    note = Message(
+        "assistant",
+        [SHED_NOTES[TOOL_CALL]],
+        message_id=f"{MARKER_ID_PREFIX}g0_1",
+        additional_properties={
+            GROUP_ANNOTATION_KEY: {
+                SUMMARY_OF_MESSAGE_IDS_KEY: ["shed0"],
+                SUMMARY_OF_GROUP_IDS_KEY: ["g0"],
+            }
+        },
+    )
+    messages[3:3] = [record, note]
+    annotate_message_groups(messages)
+    edit = RecordEdit("staged", 1, "CODE-123", [], [], [])
+
+    view = strategy._record_replay_view(ReplayView(messages), edit, {3})
+
+    assert [message.message_id for message, _ in view.deferred] == ["record"]
+    (after,) = view.past_notes.values()
+    assert after.message_id == messages[5].message_id
+    view.messages[:] = [m for m in view.messages if m.message_id != note.message_id]
+    view.restore_later()
+    assert [m.message_id for m in view.messages[3:5]] == ["record", messages[5].message_id]
 
 
 @pytest.mark.parametrize("oddity", ["numeric-id", "numeric-source", "sources-not-a-list"])
