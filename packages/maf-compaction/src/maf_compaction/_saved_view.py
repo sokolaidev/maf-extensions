@@ -24,6 +24,7 @@ from agent_framework._compaction import (
 from ._anchored import EXCLUDE_REASON
 from ._artifacts import ECHO_EXCLUDE_REASON, is_compaction_echo, is_generated_message
 from ._carryover import (
+    REPLACED_SOURCES_KEY,
     SUPERSEDED_ARGUMENTS_KEY,
     SUPERSEDED_RESULTS_KEY,
     CarriedView,
@@ -98,6 +99,7 @@ def _state(state: tuple[Any, ...]) -> str:
     props.pop(HOST_CLAIM_KEY, None)
     props.pop(SUPERSEDED_RESULTS_KEY, None)
     props.pop(SUPERSEDED_ARGUMENTS_KEY, None)
+    props.pop(REPLACED_SOURCES_KEY, None)
     # A fresh pass derives its own holds. Host holds and exclusions remain part of identity.
     if props.get(PRESERVE_REASON_KEY) in _OWN_HOLDS:
         props.pop(PRESERVED_KEY, None)

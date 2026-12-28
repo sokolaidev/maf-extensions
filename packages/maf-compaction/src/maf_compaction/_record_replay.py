@@ -1020,14 +1020,25 @@ def source_message_key(message: Message, shared: Collection[str] = ()) -> str:
 
 def source_message_parts(
     message: Message, shared: Collection[str] = ()
-) -> tuple[str, tuple[str, ...]]:
+) -> tuple[str, tuple[tuple[str, str], ...]]:
     """:func:`source_message_key` in parts: the message's own fields, then each content's.
 
-    So a later difference can be told apart content by content.
+    So a later difference can be told apart content by content. Each content gives its digest
+    as the key reads it, and its :func:`source_content_digest`.
     """
     return _json_sha(_source_fields(message)), tuple(
-        _json_sha(_source_content(content, shared)) for content in message.contents
+        (_json_sha(_source_content(content, shared)), source_content_digest(content))
+        for content in message.contents
     )
+
+
+def source_content_digest(content: Content) -> str:
+    """Digest one call or result as :func:`source_message_key` reads it, without pairing ids.
+
+    What the superseded-resource stage records of a content before it replaces it, where it
+    does not know the content's group.
+    """
+    return _json_sha(_source_content(content, ()))
 
 
 def _source_fields(message: Message) -> list[object]:

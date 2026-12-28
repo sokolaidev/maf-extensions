@@ -11,7 +11,7 @@ from __future__ import annotations
 from copy import deepcopy
 
 import pytest
-from agent_framework import Message
+from agent_framework import Content, Message
 from agent_framework._compaction import group_messages
 from test_background_record_merges import running
 from test_merge_cache_timing import CACHE_SECONDS, NOW
@@ -36,6 +36,7 @@ from maf_compaction import (
     maf_file_access_succeeded,
     observe_record_merges,
 )
+from maf_compaction._carryover import REPLACED_SOURCES_KEY
 from maf_compaction._composed import _RecordMergeWork
 from maf_compaction._summarizer_records import PreparedWrite
 
@@ -100,6 +101,62 @@ def test_a_stand_in_the_host_rewrote_afterwards_still_discards_the_write():
     write, batch = _prepared(messages)
     assert _strategy().apply(messages)
     _result_of(messages, "r1").result = "value=" + "x" * 400
+
+    assert write.matching_batch(messages, batch) == []
+    assert write.mismatch(messages, batch) == ("sources_edited", len(batch))
+
+
+def _call_of(messages: list[Message], call_id: str):
+    return next(
+        content
+        for message in messages
+        for content in message.contents
+        if content.type == "function_call" and content.call_id == call_id
+    )
+
+
+def test_a_kept_argument_the_host_changed_before_the_stage_omitted_content_discards():
+    messages = _edited_files()
+    write, batch = _prepared(messages)
+    call = _call_of(messages, "w1")
+    call.arguments = {**call.arguments, "overwrite": False}
+
+    assert _strategy().apply(messages)
+    assert "content" not in _arguments_of(messages, "w1"), "the premise: arguments omitted"
+    assert write.matching_batch(messages, batch) == []
+    assert write.mismatch(messages, batch) == ("sources_edited", len(batch))
+
+
+def test_a_result_the_host_corrected_before_the_stage_replaced_it_discards():
+    messages = _edited_files()
+    write, batch = _prepared(messages)
+    _result_of(messages, "r1").result = "value=" + "w" * 400
+
+    assert _strategy().apply(messages)
+    assert _stale(messages, "r1", by="w2"), "the premise: the corrected read is a stand-in"
+    assert write.matching_batch(messages, batch) == []
+    assert write.mismatch(messages, batch) == ("sources_edited", len(batch))
+
+
+def test_items_the_host_changed_under_a_stand_in_discard():
+    messages = _edited_files()
+    result = _result_of(messages, "r1")
+    result.items = [Content.from_text(result.result)]
+    write, batch = _prepared(messages)
+    assert _strategy().apply(messages)
+    assert _stale(messages, "r1", by="w2"), "the premise"
+    result.items = [Content.from_text("value=" + "x" * 400)]
+
+    assert write.matching_batch(messages, batch) == []
+    assert write.mismatch(messages, batch) == ("sources_edited", len(batch))
+
+
+def test_a_stand_in_without_the_record_of_what_it_replaced_discards():
+    messages = _edited_files()
+    write, batch = _prepared(messages)
+    assert _strategy().apply(messages)
+    for message in messages:
+        message.additional_properties.pop(REPLACED_SOURCES_KEY, None)
 
     assert write.matching_batch(messages, batch) == []
     assert write.mismatch(messages, batch) == ("sources_edited", len(batch))

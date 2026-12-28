@@ -51,6 +51,7 @@ from agent_framework import Content, FileAccessProvider, Message
 from agent_framework._compaction import EXCLUDED_KEY
 
 from ._carryover import (
+    REPLACED_SOURCES_KEY,
     SUPERSEDED_ARGUMENTS_KEY,
     SUPERSEDED_RESULTS_KEY,
     _drop_token_count,  # pyright: ignore[reportPrivateUsage]
@@ -58,6 +59,7 @@ from ._carryover import (
 from ._occurrences import function_result_candidates
 from ._offload import off_loop
 from ._preserve import _marked as _host_preserved  # pyright: ignore[reportPrivateUsage]
+from ._record_replay import source_content_digest
 from ._repeated_results import (
     REPEAT_KEY,
     RepeatCandidate,
@@ -393,13 +395,16 @@ def resource_replaced(message: Message, content: Content) -> bool:
 
     Recognised by the provenance the replacement recorded on ``message``, as
     :func:`_is_stand_in` does, so a genuine result that reads like a notice is not taken for one.
+    A result counts only while its items hold that notice too, as the stage leaves them.
     """
     if content.type == "function_result":
         marks = message.additional_properties.get(SUPERSEDED_RESULTS_KEY)
+        items = content.items or []
         return (
             isinstance(marks, list)
             and _marked_occurrence(message, content) in marks
             and is_superseded_stand_in(content.result)
+            and (not items or [item.text for item in items] == [content.result])
         )
     if content.type == "function_call":
         marks = message.additional_properties.get(SUPERSEDED_ARGUMENTS_KEY)
@@ -409,6 +414,33 @@ def resource_replaced(message: Message, content: Content) -> bool:
         digests = cast(dict[str, str], marks)
         return occurrence in digests and digests[occurrence] == item_digest(content)
     return False
+
+
+def replaced_source(message: Message, content: Content) -> str | None:
+    """The :func:`source_content_digest` ``content`` had before this stage first replaced it.
+
+    None where the stage recorded none, as on a message a host stored without the record.
+    """
+    sources = message.additional_properties.get(REPLACED_SOURCES_KEY)
+    occurrence = _marked_occurrence(message, content)
+    if not isinstance(sources, dict) or occurrence is None:
+        return None
+    source = cast(dict[str, object], sources).get(occurrence)
+    return source if isinstance(source, str) else None
+
+
+def _remember_source(message: Message, content: Content, source: str) -> None:
+    """Record ``source`` for ``content`` unless an earlier replacement recorded one.
+
+    A notice the stage points at another call is still a replacement of the first content.
+    """
+    occurrence = _marked_occurrence(message, content)
+    if occurrence is None:
+        return
+    sources = message.additional_properties.get(REPLACED_SOURCES_KEY)
+    known = cast(dict[str, str], sources) if isinstance(sources, dict) else {}
+    if occurrence not in known:
+        message.additional_properties[REPLACED_SOURCES_KEY] = {**known, occurrence: source}
 
 
 def _edit_key(owner: _Owner, accepted: Mapping[str, str] | None = None) -> str | None:
@@ -1337,6 +1369,7 @@ class SupersededResourceCompactionStrategy:
         properties = dict(items[0].additional_properties or {}) if items else {}
         if before_edit is not None:
             before_edit(owner.message)
+        _remember_source(owner.message, content, source_content_digest(content))
         content.result = text
         if content.items is not None:
             content.items = [Content.from_text(text, additional_properties=properties or None)]
@@ -1386,6 +1419,7 @@ class SupersededResourceCompactionStrategy:
             reclaimed = len(original) - len(candidate)
         if before_edit is not None:
             before_edit(owner.message)
+        _remember_source(owner.message, owner.content, source_content_digest(owner.content))
         owner.content.arguments = candidate
         occurrence = _marked_occurrence(owner.message, owner.content)
         if occurrence is not None and (digest := item_digest(owner.content)) is not None:
