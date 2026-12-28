@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.46.2](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.46.1...maf-compaction-v0.46.2) (2026-12-28)
+
+
+### Fixes
+
+* **maf-compaction:** find a record edit kept without a window key by its records ([#3728](https://github.com/sokolaidev/maf-extensions/issues/3728)) ([37292e1](https://github.com/sokolaidev/maf-extensions/commit/37292e1418b658bfab931b8448dd30a11a64fb0b))
+* **maf-compaction:** stop a view at the turn's handed sources after a restored snapshot released it mid-turn ([#3738](https://github.com/sokolaidev/maf-extensions/issues/3738)) ([0cf6d42](https://github.com/sokolaidev/maf-extensions/commit/0cf6d42d16b892cefc55acbb6b37e17f609b0afa))
+* **maf-compaction:** take in a held record write whose source the superseded-resource stage replaced since ([#3739](https://github.com/sokolaidev/maf-extensions/issues/3739)) ([dc6d007](https://github.com/sokolaidev/maf-extensions/commit/dc6d00756f3428abb3595f3e1d3bbc0eee3a4c80))
+
 ## [0.46.1](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.46.0...maf-compaction-v0.46.1) (2026-12-27)
 
 
