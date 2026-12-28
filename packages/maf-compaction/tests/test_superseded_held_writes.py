@@ -1,0 +1,152 @@
+"""A prepared record write over calls the superseded-resource stage replaced since (#3735).
+
+A write is bound to what the summarizer was shown. The stage can later replace a read a newer
+change made stale, or a result repeating a newer one, with its notice, and leave a write's
+superseded content arguments out of its call. Those are the package's own replacements: the
+write is still taken in. Any other difference still discards it.
+"""
+
+from __future__ import annotations
+
+from copy import deepcopy
+
+import pytest
+from agent_framework import Message
+from agent_framework._compaction import group_messages
+from test_background_record_merges import running
+from test_merge_cache_timing import CACHE_SECONDS, NOW
+from test_record_budget import _size, _Summarizer, _tool_group
+from test_repeated_results import TOOL as REPEATED_TOOL
+from test_repeated_results import _read as _repeated_read
+from test_summarizer_records import _GROUPS, _record_of, _stopped, _written
+from test_summarizer_records import _history as _write_history
+from test_superseded import (
+    OMIT_TOOLS,
+    _arguments_of,
+    _read,
+    _result_of,
+    _stale,
+    _strategy,
+    _write,
+)
+
+from maf_compaction import (
+    SUPERSEDED_RESULT_TEMPLATE,
+    SupersededResourceCompactionStrategy,
+    maf_file_access_succeeded,
+    observe_record_merges,
+)
+from maf_compaction._composed import _RecordMergeWork
+from maf_compaction._summarizer_records import PreparedWrite
+
+pytestmark = pytest.mark.anyio
+
+#: What a host might put in a result itself, worded as the stage words its stand-in.
+_LOOKS_LIKE_A_STAND_IN = SUPERSEDED_RESULT_TEMPLATE.format(call_id="w2")
+
+
+def _prepared(messages: list[Message]) -> tuple[PreparedWrite, list[dict]]:
+    batch = [group for group in group_messages(messages) if group["kind"] == "tool_call"]
+    return PreparedWrite.capture(messages, batch, "Read a.txt and wrote it twice.", False), batch
+
+
+def _edited_files() -> list[Message]:
+    """A write, a read of what it wrote, and a later whole write that makes both out of date."""
+    return [*_write("w1"), *_read("r1"), *_write("w2")]
+
+
+def test_a_write_is_taken_in_after_the_stage_replaced_a_stale_read_and_omitted_arguments():
+    messages = _edited_files()
+    write, batch = _prepared(messages)
+
+    assert _strategy().apply(messages)
+    assert _stale(messages, "r1", by="w2"), "the premise: the read is now a stand-in"
+    assert "content" not in _arguments_of(messages, "w1"), "the premise: arguments omitted"
+    assert write.matching_batch(messages, batch) == batch
+
+
+def test_a_write_is_taken_in_after_the_stage_pointed_a_result_at_a_newer_identical_one():
+    messages = [*_repeated_read("a"), *_repeated_read("b")]
+    write, batch = _prepared(messages)
+
+    assert SupersededResourceCompactionStrategy([REPEATED_TOOL]).apply(messages)
+    assert _result_of(messages, "a").result.startswith("[Identical result"), "the premise"
+    assert write.matching_batch(messages, batch) == batch
+
+
+def test_a_result_the_host_changed_to_read_like_a_stand_in_still_discards_the_write():
+    messages = _edited_files()
+    write, batch = _prepared(messages)
+    result = _result_of(messages, "r1")
+    result.result = _LOOKS_LIKE_A_STAND_IN
+    result.items = None
+
+    assert write.matching_batch(messages, batch) == []
+    assert write.mismatch(messages, batch) == ("sources_edited", len(batch))
+
+
+def test_a_result_changed_beside_a_stage_replacement_still_discards_the_write():
+    messages = _edited_files()
+    write, batch = _prepared(messages)
+    assert _strategy().apply(messages)
+    _result_of(messages, "w2").result = "File 'a.txt' written, then reverted."
+
+    assert write.matching_batch(messages, batch) == []
+    assert write.mismatch(messages, batch) == ("sources_edited", len(batch))
+
+
+def test_a_stand_in_the_host_rewrote_afterwards_still_discards_the_write():
+    messages = _edited_files()
+    write, batch = _prepared(messages)
+    assert _strategy().apply(messages)
+    _result_of(messages, "r1").result = "value=" + "x" * 400
+
+    assert write.matching_batch(messages, batch) == []
+    assert write.mismatch(messages, batch) == ("sources_edited", len(batch))
+
+
+async def test_a_held_write_over_a_read_a_later_write_made_stale_is_applied(monkeypatch):
+    monkeypatch.setattr("maf_compaction._composed.time", lambda: NOW)
+    messages = [
+        *_write_history()[:2],
+        *_write("w1"),
+        *_read("r1", body="code=CODE-0090 " + "x" * 400),
+        *_write_history()[2:],
+    ]
+    strategy = _stopped(
+        _Summarizer(rewrite=_record_of),
+        budget=_size(messages) + 60,
+        resource_tools=OMIT_TOOLS,
+        resource_succeeded=maf_file_access_succeeded,
+    )
+    strategy.user_turns.max_summary_input_tokens = 650
+    work = _RecordMergeWork()
+    work.bind(strategy, None)
+    call, result = _tool_group(_GROUPS)
+    events: list[tuple[str, object]] = []
+    with observe_record_merges(lambda _p, event, data: events.append((event, data.get("reason")))):
+        await strategy(messages)
+        await work.start([call])
+        await running(work)
+        held = [item for item in work._ready if isinstance(item, PreparedWrite)]
+        assert held, "the premise: a write was prepared"
+        strategy.merge_cache_seconds = CACHE_SECONDS
+        strategy.last_call_at = NOW - 1
+        await strategy._apply_ready_merges([*deepcopy(messages), call, result], over=False)
+        assert ("write_deferred", "warm_cache") in events, "the premise: the write was held"
+        following = [*messages, call, result, *_write("w2")]
+        strategy.last_call_at = NOW - CACHE_SECONDS
+        await strategy(following)
+    await work.close()
+
+    assert _stale(following, "r1", by="w2"), "the premise: the read it covers is now a stand-in"
+    assert ("write_applied", "cold_cache") in events
+    assert ("write_discarded", "sources_edited") not in events
+    assert "CODE-0090" in " ".join(m.text for m in _written(following))
+
+
+def test_an_unchanged_batch_still_matches():
+    messages = _edited_files()
+    write, batch = _prepared(messages)
+
+    assert write.matching_batch(deepcopy(messages), batch) == batch

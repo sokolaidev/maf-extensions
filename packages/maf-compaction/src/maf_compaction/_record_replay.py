@@ -1013,16 +1013,36 @@ def source_message_key(message: Message, shared: Collection[str] = ()) -> str:
     ``shared`` names the call ids that more than one call of the message's group carries; their
     calls and results keep their own ids, so results that changed calls change the key.
     """
-    fields = [
+    return _json_sha(
+        [*_source_fields(message), [_source_content(c, shared) for c in message.contents]]
+    )
+
+
+def source_message_parts(
+    message: Message, shared: Collection[str] = ()
+) -> tuple[str, tuple[str, ...]]:
+    """:func:`source_message_key` in parts: the message's own fields, then each content's.
+
+    So a later difference can be told apart content by content.
+    """
+    return _json_sha(_source_fields(message)), tuple(
+        _json_sha(_source_content(content, shared)) for content in message.contents
+    )
+
+
+def _source_fields(message: Message) -> list[object]:
+    properties = message.additional_properties
+    return [
         message.role,
         message.author_name,
-        message.additional_properties.get(STANDS_IN_KEY),
-        message.additional_properties.get(LINEAGE_KEY),
-        not _is_pass_exclusion(message)
-        and bool(message.additional_properties.get(EXCLUDED_KEY, False)),
-        [_source_content(content, shared) for content in message.contents],
+        properties.get(STANDS_IN_KEY),
+        properties.get(LINEAGE_KEY),
+        not _is_pass_exclusion(message) and bool(properties.get(EXCLUDED_KEY, False)),
     ]
-    return hashlib.sha256(json.dumps(fields, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _json_sha(value: object) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
 
 
 def _between_key(message: Message) -> str | None:

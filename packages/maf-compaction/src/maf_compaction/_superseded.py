@@ -384,26 +384,30 @@ def _marked_occurrence(message: Message, result: Content) -> str | None:
 
 def has_resource_edit(message: Message) -> bool:
     """Whether the handed contents still carry a resource replacement."""
-    result_marks = message.additional_properties.get(SUPERSEDED_RESULTS_KEY, ())
-    argument_marks = message.additional_properties.get(SUPERSEDED_ARGUMENTS_KEY, {})
-    if not (result_marks or argument_marks):
-        return False
-    for slot, part in enumerate(p for p in message.contents if not is_per_call(p)):
-        occurrence = f"{slot}:{part.call_id}"
-        if (
-            part.type == "function_result"
-            and isinstance(result_marks, list)
-            and occurrence in result_marks
-        ):
-            if is_superseded_stand_in(part.result):
-                return True
-        if (
-            part.type == "function_call"
-            and isinstance(argument_marks, dict)
-            and occurrence in argument_marks
-        ):
-            if argument_marks[occurrence] == item_digest(part):
-                return True
+    return any(resource_replaced(message, part) for part in message.contents)
+
+
+def resource_replaced(message: Message, content: Content) -> bool:
+    """Whether ``content`` still holds this stage's replacement: a stand-in or a repeat notice
+    for a result, superseded content arguments left out of a call.
+
+    Recognised by the provenance the replacement recorded on ``message``, as
+    :func:`_is_stand_in` does, so a genuine result that reads like a notice is not taken for one.
+    """
+    if content.type == "function_result":
+        marks = message.additional_properties.get(SUPERSEDED_RESULTS_KEY)
+        return (
+            isinstance(marks, list)
+            and _marked_occurrence(message, content) in marks
+            and is_superseded_stand_in(content.result)
+        )
+    if content.type == "function_call":
+        marks = message.additional_properties.get(SUPERSEDED_ARGUMENTS_KEY)
+        occurrence = _marked_occurrence(message, content)
+        if not isinstance(marks, dict) or occurrence is None:
+            return False
+        digests = cast(dict[str, str], marks)
+        return occurrence in digests and digests[occurrence] == item_digest(content)
     return False
 
 
