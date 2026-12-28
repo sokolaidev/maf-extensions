@@ -1020,7 +1020,9 @@ def require_reauthorization(client, status, events, initial):
         raise RuntimeError("expected an owned invalid_grant without a scheduled retry")
 
 
-async def observe_grant_expiry(client, profile, initial, failed, status, *, check, record):
+async def observe_grant_expiry(
+    client, profile, initial, failed, status, *, check, record, lead_seconds=20
+):
     """Keep the original grant installed across the refresh window and both expiry clocks."""
     issuer = profile.token_issuer
     gateway = status.expiration_time.seconds + status.expiration_time.nanos / 1e9
@@ -1047,7 +1049,7 @@ async def observe_grant_expiry(client, profile, initial, failed, status, *, chec
             await asyncio.sleep(min(2, remaining))
 
     # The worker would normally refresh 75 seconds before expiry.
-    await wait_until(earlier - 20)
+    await wait_until(earlier - lead_seconds)
     await check("saved_reference_in_refresh_window", initial)
     if time.time() >= earlier:
         raise RuntimeError("pre-expiry request exceeded the original lifetime")
@@ -1076,10 +1078,8 @@ async def observe_grant_expiry(client, profile, initial, failed, status, *, chec
     )
 
 
-async def measure_reauthorization(
-    client, profile, guest, initial, *, after_expiry, minted, sample, check, record
-):
-    """Track the original guest across explicit grant replacement before or after expiry."""
+async def reject_grant(client, profile, initial, *, record):
+    """Force one rejected exchange and verify the gateway has stopped scheduling retries."""
     issuer = profile.token_issuer
     unexpired(initial)
     issuer.configure(mode="invalid_grant")
@@ -1105,6 +1105,43 @@ async def measure_reauthorization(
             **protobuf_evidence(status, "status"),
         },
     )
+    return failed, status
+
+
+async def replace_rejected_grant(client, profile, initial, failed, *, minted, record):
+    """Require explicit configuration before minting the replacement bearer."""
+    issuer = profile.token_issuer
+    issuer.replace_grant()
+    await asyncio.to_thread(profile.configure_refresh, client)
+    configured = await asyncio.to_thread(profile.refresh_status, client)
+    if (
+        configured.status != "configured"
+        or configured.failure_code
+        or configured.recovery_action
+        or configured.HasField("last_error_time")
+        or issuer.journal() != failed
+    ):
+        raise RuntimeError("replacement grant configuration not confirmed")
+    record("barriers", {"grant_configured": 2, **protobuf_evidence(configured, "status")})
+    await asyncio.to_thread(profile.rotate, client)
+    replacement = await minted(initial["generation"])
+    if (
+        issuer.journal() != [*failed, replacement]
+        or replacement.get("grant_number") != 2
+        or replacement["mode"] != "ok"
+        or not replacement["valid_material"]
+        or replacement["authorization_sha256"] == initial["authorization_sha256"]
+    ):
+        raise RuntimeError("replacement grant did not mint a distinct bearer")
+    return replacement
+
+
+async def measure_reauthorization(
+    client, profile, guest, initial, *, after_expiry, minted, sample, check, record
+):
+    """Track the original guest across explicit grant replacement before or after expiry."""
+    issuer = profile.token_issuer
+    failed, status = await reject_grant(client, profile, initial, record=record)
     attempt, request = await sample(
         initial, "original", "/provider/ok", initial, track_interruptions=False
     )
@@ -1130,28 +1167,9 @@ async def measure_reauthorization(
         )
     else:
         unexpired(initial)
-    issuer.replace_grant()
-    await asyncio.to_thread(profile.configure_refresh, client)
-    configured = await asyncio.to_thread(profile.refresh_status, client)
-    if (
-        configured.status != "configured"
-        or configured.failure_code
-        or configured.recovery_action
-        or configured.HasField("last_error_time")
-        or issuer.journal() != failed
-    ):
-        raise RuntimeError("replacement grant configuration not confirmed")
-    record("barriers", {"grant_configured": 2, **protobuf_evidence(configured, "status")})
-    await asyncio.to_thread(profile.rotate, client)
-    replacement = await minted(initial["generation"])
-    if (
-        issuer.journal() != [*failed, replacement]
-        or replacement.get("grant_number") != 2
-        or replacement["mode"] != "ok"
-        or not replacement["valid_material"]
-        or replacement["authorization_sha256"] == initial["authorization_sha256"]
-    ):
-        raise RuntimeError("replacement grant did not mint a distinct bearer")
+    replacement = await replace_rejected_grant(
+        client, profile, initial, failed, minted=minted, record=record
+    )
 
     if not after_expiry:
         await check(

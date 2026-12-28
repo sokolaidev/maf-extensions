@@ -4,7 +4,7 @@
 
 ## Restricted HTTPS credential profile
 
-The continuous-guest and gateway-recovery experiments use one required bearer credential in the Authorization header. The original lifecycle and recovery profiles use OAuth client credentials. A separate continuous guest exercises the refresh token grant with a synthetic client ID and a secret supplied only to the gateway. Before configuring refresh or submitting a profile edit, the probe reads the workspace catalogue and compares the complete profile with the definition it builds for the owned issuer, HTTPS endpoint and current path. It requires a user profile in the owned workspace with a nonzero revision. The revision and description can vary between reads.
+The continuous-guest and gateway-recovery experiments use one required bearer credential in the Authorization header. The original lifecycle and recovery profiles use OAuth client credentials. Separate continuous-guest and gateway-restart trials exercise the refresh token grant with a synthetic client ID and a secret supplied only to the gateway. Before configuring refresh or submitting a profile edit, the probe reads the workspace catalogue and compares the complete profile with the definition it builds for the owned issuer, HTTPS endpoint and current path. It requires a user profile in the owned workspace with a nonzero revision. The revision and description can vary between reads.
 
 A different credential count, authentication style, header, token URL, refresh strategy, material declaration or lifetime stops the operation before submission. The error omits the returned profile. Path and description edits also carry the observed revision and require exact readback. The preflight check gives no guarantee about later changes to the profile or when guest traffic reflects a change. Attached identity and broader credential profiles remain unqualified under [#1835](https://github.com/sokolaidev/maf-extensions/issues/1835).
 
@@ -181,6 +181,16 @@ The `restart_pending_retry` trial in `credential-recovery.json` reverses the ord
 The replacement must report the same installed provider target and the same refresh status before the original retry is due. Compare the status fingerprints in `retryable_failure` and `retained_retry` barriers. A different deadline, a cleared error or another issuer request during restart fails the trial. The controller restores only the synthetic issuer. It submits no further attachment, policy, configuration or rotation request to recover the credential.
 
 On the replacement, the saved guest file must deliver generation 2 before retry and a distinct generation 3 after a new issuer request under the same grant. The retired file must receive `credential_unavailable` at both checkpoints with no origin request while its bearer remains unexpired. Fresh guest processes make these observations. They leave continuous-guest handoff across gateways open.
+
+In the [OpenShell v0.1.7 native Linux run](https://github.com/sokolaidev/maf-extensions/actions/runs/52154553191/attempts/2) for [#3732](https://github.com/sokolaidev/maf-extensions/pull/3732), the replacement reported the original retry status 52.52 seconds before the scheduled retry. The issuer received the retry 61.92 seconds after the failed request, 1.92 seconds after the scheduled time. The saved file delivered generation 2 before retry and generation 3 at the origin 10.11 seconds after minting. The retired file was refused both times, with 193.7 seconds remaining on its original bearer at the last refusal. All seven pending-retry cases and cleanup passed.
+
+## Refresh grant rejection across gateway restart
+
+The `restart_reauthorization` trial in `credential-recovery.json` uses a synthetic refresh token and a 180-second access token. The guest saves a working reference. A forced refresh receives `invalid_grant` from the issuer. Before an orderly restart, the controller requires `reauthorization_required`, the `reauthorize` action, no scheduled retry and an installed provider environment for the rejection.
+
+The replacement must report the same installed target and refresh status without a new attachment or policy change. The saved file must deliver the original bearer after replacement and again inside the 75-second refresh window. After both the issuer and gateway expiry times, the file must receive `credential_unavailable` without origin traffic while an anonymous request still succeeds. The issuer journal must contain only the initial mint and rejection through these checks.
+
+The controller then configures a replacement grant and requests a new bearer. A fresh launch must supply a different reference that delivers the new bearer to the owned HTTPS origin and fails outside the profile. The expired file must remain unusable. Expiry alone cannot establish early revocation. These requests use fresh guest processes and leave continuous-guest handoff across gateways open.
 
 ## Saved references before explicit restoration
 
