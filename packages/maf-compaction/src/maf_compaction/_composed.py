@@ -266,6 +266,7 @@ from ._toolsummary import (
     _reasoning_prefix_guarded,  # pyright: ignore[reportPrivateUsage]
     _reasoning_prefix_yields_to_budget,  # pyright: ignore[reportPrivateUsage]
     _record_has_external_hold,  # pyright: ignore[reportPrivateUsage]
+    active_coverage,
     active_record_groups,
     build_record_message,
     consolidatable_record_groups,
@@ -5644,6 +5645,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         finally:
             pass_host_sources.reset(source_token)
             pass_coverage.reset(coverage_token)
+            coverage.release()
         if normalized:
             self._list_edits = (ListEdit.PREPARE, *self._list_edits)
         return changed or normalized, sources, entry_tokens
@@ -5886,7 +5888,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         written = self._replay_written_records(messages, restore_inputs=restore_inputs)
         if written and not replayed_inputs and self.tool_results.has_coverage_exclusions:
             restore_inputs()
-        sources = pass_coverage.get()
+        sources = active_coverage()
         replayed = (
             bool(written) or replayed_inputs or (sources is not None and sources.citations_changed)
         )
@@ -5953,7 +5955,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         )
 
     def _before_edit(self) -> Callable[[Message], None] | None:
-        sources = pass_coverage.get()
+        sources = active_coverage()
         if sources is not None:
             return sources.editing
         return None if self._pass_handed is None else self._pass_handed.editing
@@ -6735,7 +6737,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         retry = [record for record in candidates if record.anchor in legacy and not upgrade(record)]
         if retry and restore_inputs is not None and restore_inputs():
             retry = [record for record in retry if not upgrade(record)]
-        if (sources := pass_coverage.get()) is not None:
+        if (sources := active_coverage()) is not None:
             sources.pending_upgrades = {record.anchor for record in retry}
 
     def _replay_written_records(
@@ -6752,7 +6754,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         values it was accepted on, and told present by its own id or lineage, so
         a list is given each record once. Coverage replay needs these records in place.
         """
-        sources = pass_coverage.get()
+        sources = active_coverage()
         retry = sources.pending_upgrades if after_trim and sources is not None else None
         if not after_trim:
             self._marks_due, self._marks_standing = [], set()
