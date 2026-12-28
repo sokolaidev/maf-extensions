@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, field, replace
 from functools import wraps
 from time import monotonic
 from types import CoroutineType
-from typing import Any, Literal, cast
+from typing import Any, Final, Literal, cast
 
 from agent_framework import Message
 from agent_framework._compaction import EXCLUDED_KEY
@@ -175,6 +175,7 @@ class _Pass:
     requests: int = 0
 
 
+_CACHE_ENTRIES: Final[int] = 128
 _ACTIVE: ContextVar[_Pass | None] = ContextVar("prompt_judging_pass", default=None)
 _ROWS: ContextVar[list[PromptObservation] | None] = ContextVar("prompt_judging_rows", default=None)
 _SOURCE: ContextVar[Callable[[], bool] | None] = ContextVar("prompt_judging_source", default=None)
@@ -359,8 +360,7 @@ class PromptJudging:
                         )
                         if row.reason == "decided":
                             self._cache[binding] = (verdict.decision, probability)
-                            while len(self._cache) > 128:
-                                self._cache.popitem(last=False)
+                            self._trim_cache()
             except asyncio.CancelledError:
                 row.reason = "cancelled"
                 self._supersede(active.background)
@@ -426,11 +426,21 @@ class PromptJudging:
             else [],
         }
 
+    def _trim_cache(self) -> None:
+        while len(self._cache) > _CACHE_ENTRIES:
+            self._cache.popitem(last=False)
+
     def restore(self, data: object) -> None:
-        """Discard malformed or differently configured cache data; never restore a client."""
+        """Discard malformed or differently configured cache data; never restore a client.
+
+        A verdict decided under the current policy since ``data`` was saved is kept beside the
+        restored ones: a background worker's judge answers between two phases, after the
+        session's state was written, and a verdict is bound to its request alone.
+        """
         # Every activation restores the snapshot, also while a background worker is out; that
         # work is bound to its snapshot and cancelled by its owner when another one is restored.
         self._supersede(background=False)
+        decided_since = dict(self._cache) if self._cache_policy == self.fingerprint else {}
         self._cache.clear()
         self._cache_policy = self.fingerprint
         if not isinstance(data, dict):
@@ -443,7 +453,7 @@ class PromptJudging:
         ):
             return
         entries: Any = data.get("entries")
-        if not isinstance(entries, list) or len(cast(list[Any], entries)) > 128:
+        if not isinstance(entries, list) or len(cast(list[Any], entries)) > _CACHE_ENTRIES:
             return
         for entry in cast(list[Any], entries):
             if not isinstance(entry, list) or len(cast(list[Any], entry)) != 3:
@@ -463,6 +473,9 @@ class PromptJudging:
                 self._cache.clear()
                 return
             self._cache[key] = (decision, number)
+        for key, verdict in decided_since.items():
+            self._cache.setdefault(key, verdict)
+        self._trim_cache()
 
 
 def configured(owner: Any) -> PromptJudging | None:

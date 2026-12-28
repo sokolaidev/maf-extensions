@@ -1125,6 +1125,29 @@ async def test_agent_keeps_a_judged_merge_the_next_model_call_overlaps():
         assert (row.reason, row.action) == ("decided", "generate")
 
 
+async def test_restore_keeps_a_verdict_decided_since_the_state_was_saved():
+    judge = Judge()
+    judging = controller(judge)
+    earlier = ("summary", 0, "instructions", "earlier-source")
+    since = ("merge", 0, "instructions", "later-source")
+    await judging.evaluate(*earlier)
+    state = json.loads(json.dumps(judging.session_state()))
+    await judging.evaluate(*since)
+    [first, second] = judging.session_state()["entries"]
+
+    judging.restore(state)
+
+    assert judging.session_state()["entries"] == [first, second]
+    assert [(await judging.evaluate(*request)).reason for request in (earlier, since)] == [
+        "cache",
+        "cache",
+    ]
+    assert len(judge.calls) == 2
+    judging.policy = replace(judging.policy, rubric=PromptRubric(version="new-rubric"))
+    judging.restore(state)
+    assert not judging.session_state()["entries"]
+
+
 async def test_restore_supersedes_a_foreground_pass():
     judging = PromptJudging(Judge(), identity=IDENTITY, policy=PromptPolicy())
     with judging.scope():

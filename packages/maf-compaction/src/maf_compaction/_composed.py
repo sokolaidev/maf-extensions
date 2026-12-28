@@ -293,6 +293,7 @@ from ._toolsummary import (
 )
 from ._toolsummary import _tokens as _record_tokens  # pyright: ignore[reportPrivateUsage]
 from ._usersummary import (
+    PROMPT_VERDICTS_STATE,
     SUMMARY_MODE_RECOMPACT,
     SummaryWorkStopped,
     UserTurnAnchoredSummarizationCompactionStrategy,
@@ -478,6 +479,7 @@ def _marks_for_one_occurrence(records: Iterable[SummarizerRecord]) -> set[str]:
 _RECORD_WRITE_DEADLINES_STATE: Final[str] = "record_write_deadlines"
 _TIMED_OUT_MERGES_STATE: Final[str] = "timed_out_merges"
 _ROLE_VERDICTS_STATE: Final[str] = "record_role_verdicts"
+_USER_TURNS_STATE: Final[str] = "user_turns"
 #: Entries :meth:`session_state` writes only once set, so a snapshot can hold one it lacks.
 _CONDITIONAL_STATE: Final[frozenset[str]] = frozenset(
     {
@@ -489,6 +491,19 @@ _CONDITIONAL_STATE: Final[frozenset[str]] = frozenset(
     }
 )
 _ABSENT: Final[object] = object()
+
+
+def _without_prompt_verdicts(state: dict[str, Any]) -> dict[str, Any]:
+    """``state`` without the prompt verdicts remembered in its user-turn entry.
+
+    A verdict is bound to its request, not to the list a pass left, and a background worker's
+    judge adds one between two phases: a snapshot that differs only there is the one in force.
+    """
+    user_turns = state.get(_USER_TURNS_STATE)
+    if not isinstance(user_turns, dict) or PROMPT_VERDICTS_STATE not in user_turns:
+        return state
+    kept = _without(cast(dict[str, Any], user_turns), PROMPT_VERDICTS_STATE)
+    return {**state, _USER_TURNS_STATE: kept}
 
 
 def _differing_state(held: dict[str, Any], restored: dict[str, Any]) -> list[str]:
@@ -4117,7 +4132,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         return {
             **written,
             "decisions": self.decision_state().to_dict(),
-            "user_turns": self.user_turns.session_state(),
+            _USER_TURNS_STATE: self.user_turns.session_state(),
             "merge_coverage": self._merge_coverage.snapshot(),
             **self._role_verdicts.session_state(),
             "kept_records": self._kept_states(journal),
@@ -4245,15 +4260,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             else None
         )
         kept = self._stored_kept(data)
-        if self._carried is not None and data != (held := self.session_state()):
+        if self._carried is not None and (restored := _without_prompt_verdicts(data)) != (
+            held := _without_prompt_verdicts(self.session_state())
+        ):
             self._carried = None
             log_view_release(
                 ViewReleaseReason.STATE_RESTORED,
-                state_keys=_differing_state(held, data),
+                state_keys=_differing_state(held, restored),
             )
         self._role_verdicts.restore(data)
         self._put_decisions(ChainDecisions.from_dict(data["decisions"]))
-        self.user_turns.restore_session_state(data["user_turns"])
+        self.user_turns.restore_session_state(data[_USER_TURNS_STATE])
         self._sync_merge_coverage()
         self._merge_coverage.restore(data.get("merge_coverage", {}))
         self._kept_records = kept
