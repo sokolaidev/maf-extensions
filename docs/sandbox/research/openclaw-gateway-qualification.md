@@ -8689,3 +8689,37 @@ The table retains SHA-256 digests of the prepared Gateway, private model report 
 | 1 | `a6c2e754cd2fd01511a0dd0b969de97b430de5db4f554252acf82b681eed8306` | `ac01fcf4cf13b89f246ecb099456605cfe2c477f896f676c7832c558737484a4` | `3704578a733cace461a60c47090338b8c567fd9d82508d3044d6f8054ba4899e` |
 | 2 | `0ecad992d75a290de2973264643324391b5c0bc42a1391725ea47b29beba2802` | `87b66449000cbbc0ea3070df4f9126aa679a6ac4dd380d4678cd86131e8b30ec` | `d998f1997197e4e2034118aa15422ffaaa4a015f9fac1a85d2337e3822af2145` |
 | 3 | `f2ac7bb832602f38b34a28175934458a9cf72f2bfb3931443215ce83d57e8aa5` | `a27e2581eb87a4369633de2920c4b9043758f051c4668d72aa7d032906f48093` | `a73931a22419ecc377868d654cc36ed8db8f4dd37018b8fc695f9df3dcd85694` |
+
+## Unassisted retry on the OpenClaw fork, 2026-12-28 (UTC)
+
+**The model selected no retry in any of the three attempts.** The worker was ready again before the model received the failure. Each first turn ended without a compiler result, so the repair turn never started. The same fork with an explicit initial retry instruction recovered in 3/3 attempts. The unassisted attempts stopped before exercising the Gateway's retry path, so #3024 remains open.
+
+### Comparison
+
+The [three-attempt campaign](https://github.com/sokolaidev/maf-extensions/actions/runs/52190926563/job/161390328643) tested [#3024](https://github.com/sokolaidev/maf-extensions/issues/3024) against the [same fork fix](https://github.com/antsok/openclaw/commit/e77710fa2b354b4de4800f6a6d7182ab7594cfab) as the [policy-assisted campaign](#real-model-recovery-on-the-openclaw-fork-2026-12-27-utc). The controller checked the [candidate commit](https://github.com/sokolaidev/maf-extensions/blob/12fd1a5a457d0c9d1916847ec87f843ad2eecb71/.github/workflows/docker-live.yml) before each sequential dispatch of `openclaw_bicep=true` and `openclaw_mode=fork-fix-restart`. The limit included setup failures. Each job built OpenClaw 2026.12.21 and passed deterministic smoke on that build before starting Azure OpenAI.
+
+The [launcher](https://github.com/sokolaidev/maf-extensions/blob/12fd1a5a457d0c9d1916847ec87f843ad2eecb71/samples/experimental/openclaw_bicep_e2e/agent.py#L640) selected the [original validation prompt](https://github.com/sokolaidev/maf-extensions/blob/12fd1a5a457d0c9d1916847ec87f843ad2eecb71/samples/experimental/openclaw_bicep_e2e/_worker_restart.py#L16) with `--worker-restart`. Its source fingerprint is `63bdcc4b56459548376b30c7c672c95d13fc8893329ae81314d00fe11ecb95c3` using the harness's SHA-256 of the JSON-encoded string. Only the policy profile appends the retry instruction and checks it on the wire. The relay stopped the worker before admission, observed the failed tool message, restarted the worker and forwarded the failure unchanged. Recovery required an identical retry in the first turn and a successful repair in the second, with no operator message.
+
+The launcher, harness modules, installed worker modules and dependency versions matched across all six jobs. Each used `maf-sandbox-mcp==0.3.1` (wheel SHA-256 `36d1af36ef6ed6fc174eeedc34a2c5f9a5e6a670134e0f6682d9c35955b079b1`), `ghcr.io/sokolaidev/maf-extensions/bicep-avm@sha256:d4c5bb86d5fbadbd020abe3fc8dc24c14fd3ee49b442a0e68e1c7519b4294d04`, Node v26.8.1, Python 3.13.15 and uv 0.12.5. The Azure OpenAI deployment and response model fingerprints also matched (`9a7e60cd1c7bb9d5493832103af02aca05272564b29e49852a9a0b5d8d96ec2c` and `b8be814ffed8fd2f3fc7c660d5f2038c33c02a1d0ed3a6a31e542bb97c23813a`). Reasoning effort was `none`, with limits of 32 requests and 4,096 completion tokens per request. The jobs rebuilt the pinned source separately. These small, sequential campaigns cannot establish a general retry rate or isolate the code change from its parent.
+
+### Observations
+
+Times are UTC on December 28, truncated to milliseconds. Each model run recorded one Bicep call. The worker stop and failed tool message shared the same call and turn identifiers.
+
+| Attempt | Worker stopped | Failure observed | Worker ready | Model responses | Outcome |
+| --- | --- | --- | --- | ---: | --- |
+| [1](https://github.com/sokolaidev/maf-extensions/actions/runs/52190974094/job/161390377927) | 00:00:53.977 | 00:00:54.216 | 00:00:55.235 | 4 | No retry |
+| [2](https://github.com/sokolaidev/maf-extensions/actions/runs/52191894111/job/161393325976) | 00:08:15.386 | 00:08:15.585 | 00:08:16.098 | 4 | No retry |
+| [3](https://github.com/sokolaidev/maf-extensions/actions/runs/52192769799/job/161396172422) | 00:15:10.580 | 00:15:10.687 | 00:15:11.202 | 3 | No retry |
+
+All 11 provider requests completed without error. The first two attempts each included one extra tool description request. All three jobs failed with `missing-tool-result` on the invalid turn. The collector found no tool-evidence file (`FileNotFoundError`) and an empty Docker event stream. It observed no compiler container creation during the model phase. The missing tool evidence prevents a complete execution history. Independent final owner inventories were empty, all supervised processes stopped, the owner locks were released and no cleanup error was reported.
+
+### Retained SHA-256 fingerprints
+
+| Attempt | Gateway build | Failure message | Private report |
+| --- | --- | --- | --- |
+| 1 | `5c67be82cd24f140e67aa64032c93bfd2ec92020bd0984f58c4346d8e6f25ce7` | `8e13e2777e7d1dde1e4147517aa3054007f21abaa0f8e121cfd51eb9a0c07c5f` | `99e2f536000d05831b753169ca6479e52f5f66731c9d24d2d30fd0d8bd034a5c` |
+| 2 | `b63567935c58171b326128e165f4961ebd1809c2b1988626416e27289373eedf` | `3df1a0969c8a31d0e2830e6b9c24f82ba020571b92658d10020311e6a9d1f825` | `4e2fd98687c42cec2b69d2f976401057ba96b6a57655710fa8d6f29cf7b058a4` |
+| 3 | `97a5fd1ea8f8f63ef3640e1be1c34ef44d9cb5412ab37ff00cb06977332de69a` | `679f2a2aefa95c4ef6750fba285e5291125127caec33d19317b2abb9648bf31b` | `f6ddcacc165b12db02160f7b1b57cee1e6a4d28cf72ec106b197295213326e9c` |
+
+Use the [explicit initial retry policy](#real-model-recovery-on-the-openclaw-fork-2026-12-27-utc) for this controlled pre-admission case on the pinned fork. Revisit automatic retry when the model or Gateway behavior changes. This evidence does not justify replay after an uncertain execution or adopting a published OpenClaw release.
