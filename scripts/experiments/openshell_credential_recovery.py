@@ -17,7 +17,11 @@ from openshell_credential_lifecycle import (
     ProviderCleanup,
     current_provider_status,
     generation_interruption,
+    observe_grant_expiry,
     protobuf_evidence,
+    reject_grant,
+    replace_rejected_grant,
+    require_reauthorization,
     unexpired,
 )
 from openshell_credentials_probe import credential_observation
@@ -101,6 +105,22 @@ def classify(observed, events, request, mints):
     ):
         return "anonymous"
     raise RuntimeError("unattributed credential recovery traffic")
+
+
+def expired_target(status, target, pb):
+    """Expiry withdraws credential and launch readiness while the same policy remains active."""
+    observed = status.observed
+    return (
+        status.state == pb.PROVIDER_READINESS_STATE_WITHHELD
+        and status.reason == observed.reason == pb.PROVIDER_READINESS_REASON_CREDENTIAL_EXPIRED
+        and observed.attachment_epoch == target.attachment_epoch
+        and observed.provider_env_revision == target.provider_env_revision
+        and observed.config_revision == target.config_revision
+        and observed.policy_hash == target.policy_hash
+        and observed.policy_active
+        and not observed.credentials_installed
+        and not observed.launch_environment_installed
+    )
 
 
 class CredentialRecovery(RestartAuthority):
@@ -231,7 +251,7 @@ class CredentialRecovery(RestartAuthority):
             "samples_within_window": samples,
         }, accepted
 
-    def attest_current(self, target, before, runtime, spec, accepted, *, boundary):
+    def attest_current(self, target, before, runtime, spec, accepted, *, boundary, expired=False):
         """Bracket traffic against one pinned reconstructed target and advancing runtime reports."""
         deadline = time.monotonic() + 30
         while True:
@@ -241,6 +261,8 @@ class CredentialRecovery(RestartAuthority):
                 {
                     **protobuf_evidence(status, "status"),
                     "state": status.state,
+                    "reason": status.reason,
+                    "expect_expired": expired,
                     "authority_identity": list(authority_identity(status)),
                     "accepted_identity": list(authority_identity(accepted)),
                     "sequence": status.observed.sequence,
@@ -261,13 +283,19 @@ class CredentialRecovery(RestartAuthority):
             )
             if identity != previous and not pending_process:
                 raise RuntimeError("replacement authority identity changed")
-            if receipt_installed(
-                status, status.receipt, self.client.pb.PROVIDER_READINESS_STATE_READY
-            ) and fresh_authority(
+            pb = self.client.pb
+            confirmed = (
+                expired_target(status, target, pb)
+                if expired
+                else receipt_installed(status, status.receipt, pb.PROVIDER_READINESS_STATE_READY)
+            )
+            if confirmed and fresh_authority(
                 before, status, accepted, boundary_session=boundary["session_id"]
             ):
                 return status
             if time.monotonic() >= deadline:
+                if expired:
+                    raise RuntimeError("credential expiry unconfirmed on the replacement")
                 raise RuntimeError("current credential target installation unconfirmed")
             time.sleep(0.1)
 
@@ -292,10 +320,10 @@ class CredentialRecovery(RestartAuthority):
                 raise RuntimeError("failed refresh installation unconfirmed before shutdown")
             time.sleep(0.1)
 
-    def replace(self, gateway, receipt, *, pending_retry=None):
+    def replace(self, gateway, receipt, *, failed_refresh=None):
         before = (
             self.wait_provider(receipt, True)
-            if pending_retry is None
+            if failed_refresh is None
             else self.wait_failed_installation(receipt)
         )
         runtime = snapshot(self.identity)
@@ -313,9 +341,10 @@ class CredentialRecovery(RestartAuthority):
             "graceful_shutdown": False,
         }
         self.record("restarts", row)
-        if pending_retry is not None:
+        if failed_refresh is not None:
             row["shutdown_requested_at"] = time.time()
-            if row["shutdown_requested_at"] >= pending_retry["retry_at"]:
+            retry_at = failed_refresh.get("retry_at")
+            if retry_at is not None and row["shutdown_requested_at"] >= retry_at:
                 raise RuntimeError("retry already due before gateway shutdown")
         try:
             if gateway.process.poll() is not None:
@@ -329,7 +358,7 @@ class CredentialRecovery(RestartAuthority):
             self.record("restarts", dict(row))
             gateway.start()
             wait_gateway(self.client)
-            if pending_retry is not None:
+            if failed_refresh is not None:
                 row["gateway_ready_at"] = time.time()
         if self.current().spec.SerializeToString(deterministic=True) != expected:
             raise RuntimeError("restart changed sandbox intent")
@@ -461,15 +490,16 @@ async def wait_for_retry_schedule(issuer, profile, client, baseline, window):
 
 
 async def measure_credential_recovery(fixture, ip, ca_file, gateway, *, admin_token):
-    """Isolate explicit restoration, automatic refresh and retry on separate providers."""
+    """Use a separate provider and sandbox for each recovery trial."""
     origin = OriginJournal()
     for section in (
         "credential_recovery",
         "restart_worker_refresh",
         "restart_worker_retry",
         "restart_pending_retry",
+        "restart_reauthorization",
     ):
-        # The four trials together can outlast the controller's 15-minute fixture token.
+        # The trials together can outlast the controller's 15-minute fixture token.
         fixture.client.token = await asyncio.to_thread(admin_token)
         await measure_recovery_trial(fixture, ip, ca_file, gateway, origin=origin, section=section)
 
@@ -481,8 +511,10 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
         "restart_worker_refresh": RestartWorkerProfile,
         "restart_worker_retry": RestartRetryProfile,
         "restart_pending_retry": RestartRetryProfile,
+        "restart_reauthorization": HTTPSRefreshProfile,
     }[section]
-    worker_refresh = section != "credential_recovery"
+    reauthorize = section == "restart_reauthorization"
+    worker_refresh = section != "credential_recovery" and not reauthorize
     pending = section == "restart_pending_retry"
     post_restart_failure = section == "restart_worker_retry"
     evidence = fixture.report[section] = {
@@ -501,12 +533,16 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
             "continuous process or transport survival",
             "crash, database loss and network partitions",
             "persistent/in-flight traffic",
-            "refresh-token reauthorization and production identity",
+            "interactive reauthorization and production identity"
+            if reauthorize
+            else "refresh-token reauthorization and production identity",
             "backend adoption",
         ],
     }
 
-    if pending:
+    if reauthorize:
+        evidence["scope"] = "synthetic refresh grant rejection across restart and bearer expiry"
+    elif pending:
         evidence["scope"] = "synthetic OAuth retry scheduled before gateway restart"
     elif post_restart_failure:
         evidence["scope"] = "synthetic OAuth worker retry after a post-restart HTTP 503"
@@ -558,8 +594,10 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
         record("controls", control)
         await reconcile(expected=[control])
 
-    with TokenIssuer() as issuer:
+    with TokenIssuer(refresh_token=reauthorize) as issuer:
         profile = profile_type(issuer)
+        if reauthorize:
+            profile.initial_ttl = 180
         profile.ip, profile.provider_host = ip, host
         cleanup = None
         try:
@@ -627,7 +665,7 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                     await asyncio.sleep(0.2)
                 raise RuntimeError("issuer and refresh status did not converge")
 
-            async def attest():
+            async def attest(*, expired=False):
                 if replacement is None:
                     await asyncio.to_thread(authority.current)
                 else:
@@ -641,6 +679,7 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                             spec,
                             accepted,
                             boundary=boundary,
+                            expired=expired,
                         )
                     else:
                         replacement[-1] = await asyncio.to_thread(
@@ -654,7 +693,9 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                             boundary=boundary,
                         )
 
-            async def check(label, slot, expected, *, path="/provider/ok", converge=False):
+            async def check(
+                label, slot, expected, *, path="/provider/ok", converge=False, expired=False
+            ):
                 row = {"case": label, "attempts": [], "passed": False}
                 evidence["cases"].append(row)
                 fixture.save()
@@ -662,7 +703,7 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                 while True:
                     for value in guarded_mints:
                         unexpired(value)
-                    await attest()
+                    await attest(expired=expired)
                     await reconcile(expected=[])
                     target = path + "?case=" + uuid.uuid4().hex
                     started = time.time_ns()
@@ -715,8 +756,8 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                         actual = "generation_interruption"
                     attempt["result"] = actual
                     # Two advancing post-traffic reports exclude a cached pre-traffic receipt.
-                    await attest()
-                    await attest()
+                    await attest(expired=expired)
+                    await attest(expired=expired)
                     timely = time.monotonic() <= deadline
                     attempt["matched"] = actual in expected and timely
                     row["passed"] = attempt["matched"]
@@ -727,7 +768,87 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                         raise RuntimeError("credential recovery case failed: " + label)
                     await asyncio.sleep(0.2)
 
+            def replacement_owner(runtime):
+                return {
+                    "sandbox_id": sandbox.owner["sandbox_id"],
+                    "containers": [
+                        container["Id"]
+                        for container in runtime["containers"]
+                        if container["Labels"].get("openshell.ai/isolation-role") == "supervisor"
+                    ],
+                }
+
             initial = await mint()
+            if reauthorize:
+                client = fixture.client
+                await capture("saved")
+                await check("saved_before_rejection", "saved", [initial["authorization_sha256"]])
+                failed, status = await reject_grant(client, profile, initial, record=record)
+                failure = protobuf_evidence(status, "status")
+                before, runtime, spec, boundary, accepted, restart = await asyncio.to_thread(
+                    authority.replace, gateway, receipt, failed_refresh=failure
+                )
+                interruption_owner = replacement_owner(runtime)
+                if accepted is None or accepted.receipt.desired != before.receipt.desired:
+                    raise RuntimeError("rejected grant target unconfirmed after restart")
+                replacement = [before, runtime, spec, boundary, accepted]
+                current_target = accepted.receipt.desired
+                retained = await asyncio.to_thread(profile.refresh_status, client)
+                journal = issuer.journal()
+                require_reauthorization(client, retained, journal, initial)
+                observed = protobuf_evidence(retained, "status")
+                if journal != failed or observed != failure:
+                    raise RuntimeError("rejected grant status changed across restart")
+                record("barriers", {"retained_rejection": observed, "observed_at": time.time()})
+                await check("saved_after_restart", "saved", [initial["authorization_sha256"]])
+
+                async def expiry_check(label, mint=None, *, expected=None, source="original"):
+                    if mint is not None:
+                        await check(label, "saved", [mint["authorization_sha256"]])
+                    elif source == "none":
+                        await check(label, None, ["anonymous"], expired=True)
+                    else:
+                        guarded_mints.remove(initial)
+                        await check(label, "saved", [expected], expired=True)
+
+                # Leave room for advancing runtime reports and the 35-second expiry guard.
+                await observe_grant_expiry(
+                    client,
+                    profile,
+                    initial,
+                    failed,
+                    retained,
+                    check=expiry_check,
+                    record=record,
+                    lead_seconds=65,
+                )
+                fresh = await replace_rejected_grant(
+                    client, profile, initial, failed, minted=mint, record=record
+                )
+                current_target = await asyncio.to_thread(authority.refresh_target, current_target)
+                await attest()
+                if await capture("replacement") == evidence["references"]["saved"]:
+                    raise RuntimeError("reauthorization reused the saved reference")
+                await check(
+                    "replacement_grant_reaches_origin",
+                    "replacement",
+                    [fresh["authorization_sha256"]],
+                )
+                await check(
+                    "replacement_grant_confined_to_profile",
+                    "replacement",
+                    ["credential_endpoint_mismatch"],
+                    path="/outside",
+                )
+                await check("expired_after_reauthorization", "saved", ["credential_unavailable"])
+                await reconcile(expected=[])
+                if issuer.journal() != [*failed, fresh]:
+                    raise RuntimeError("unexpected issuer request after reauthorization")
+                restart["completed"] = True
+                evidence["characterization_completed"] = True
+                record("restarts", dict(restart))
+                return
+
             await capture("retired")
             await check("initial_reference", "retired", [initial["authorization_sha256"]])
             await asyncio.to_thread(profile.configure_refresh, fixture.client)
@@ -787,16 +908,9 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                 start_window()
                 schedule = await fail_refresh()
             before, runtime, spec, boundary, accepted, restart = await asyncio.to_thread(
-                authority.replace, gateway, receipt, pending_retry=schedule
+                authority.replace, gateway, receipt, failed_refresh=schedule
             )
-            interruption_owner = {
-                "sandbox_id": sandbox.owner["sandbox_id"],
-                "containers": [
-                    container["Id"]
-                    for container in runtime["containers"]
-                    if container["Labels"].get("openshell.ai/isolation-role") == "supervisor"
-                ],
-            }
+            interruption_owner = replacement_owner(runtime)
             if worker_refresh:
                 if accepted is None or accepted.receipt.desired != before.receipt.desired:
                     raise RuntimeError("original provider target unconfirmed before worker refresh")
