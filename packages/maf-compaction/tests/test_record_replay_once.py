@@ -661,8 +661,8 @@ def test_a_record_deferred_before_a_note_that_was_rebuilt_goes_before_what_follo
 ) -> None:
     """A pass rebuilds its notes, so the note a deferred record stood before may be gone.
 
-    The record then went to the end of the history, in reverse order with the others like
-    it, and no edit accepted on it could be found again.
+    The record goes back before the message that followed the note, after the rebuilt note,
+    and records deferred together keep their order.
     """
     whole = _conversation(6)
     first, second = (Message("assistant", [f"Record {index}."]) for index in range(2))
