@@ -72,6 +72,9 @@ _EXCLUSION_PROPERTIES: Final[frozenset[str]] = frozenset({EXCLUDED_KEY, EXCLUDE_
 #: is sent.
 SUPERSEDED_RESULTS_KEY: Final[str] = "maf_compaction_superseded_results"
 SUPERSEDED_ARGUMENTS_KEY: Final[str] = "maf_compaction_superseded_arguments"
+#: On the same messages: per replaced call or result, a digest of what it held before the stage
+#: first replaced it, so a record write prepared on that content can still be matched (#3735).
+REPLACED_SOURCES_KEY: Final[str] = "maf_compaction_replaced_sources"
 _PER_CALL_ANNOTATIONS: Final[frozenset[str]] = frozenset(
     {
         GROUP_ID_KEY,

@@ -21,8 +21,9 @@ from agent_framework import Message
 from agent_framework._compaction import EXCLUDED_KEY, group_messages
 
 from ._occurrences import function_result_candidates
-from ._record_replay import source_message_key, window_message_key
+from ._record_replay import source_message_key, source_message_parts, window_message_key
 from ._summary_input import fits_summary_input
+from ._superseded import replaced_sources, resource_replaced
 from ._toolsummary import (
     RECALL_VALUES_DESCRIPTION,
     RECORD_CITES_KEY,
@@ -397,12 +398,31 @@ def write_transcript(
     return tool_transcript(messages, groups)
 
 
+def _source_messages(
+    messages: list[Message], groups: list[dict[str, Any]]
+) -> list[tuple[Message, set[str]]]:
+    """Each message of ``groups`` in order, with the call ids more than one call of its group
+    carries."""
+    sources: list[tuple[Message, set[str]]] = []
+    for group in groups:
+        span = messages[group["start_index"] : group["end_index"] + 1]
+        calls = Counter(
+            str(content.call_id)
+            for message in span
+            for content in message.contents
+            if content.type == "function_call"
+        )
+        shared = {call_id for call_id, count in calls.items() if count > 1}
+        sources += ((message, shared) for message in span)
+    return sources
+
+
 @dataclass(frozen=True)
 class PreparedWrite:
     """A speculative answer bound to the ordered calls and the input the summarizer saw."""
 
     calls: tuple[str, ...]
-    members: tuple[str, ...]
+    members: tuple[tuple[str, tuple[tuple[str, str, str], ...]], ...]
     text: str
     incomplete: bool
 
@@ -412,7 +432,11 @@ class PreparedWrite:
     ) -> PreparedWrite:
         """Bind the answer before acceptance changes the batch's message positions."""
         calls = tuple(str(tool_group_key(messages, group)) for group in batch)
-        return cls(calls, cls.source_members(messages, batch), text, incomplete)
+        members = tuple(
+            source_message_parts(message, shared)
+            for message, shared in _source_messages(messages, batch)
+        )
+        return cls(calls, members, text, incomplete)
 
     @staticmethod
     def source_members(messages: list[Message], groups: list[dict[str, Any]]) -> tuple[str, ...]:
@@ -422,18 +446,45 @@ class PreparedWrite:
         what only the run held, still matches what the summarizer was shown. Calls of a group
         that share a call id keep the ids that pair their results.
         """
-        members: list[str] = []
-        for group in groups:
-            span = messages[group["start_index"] : group["end_index"] + 1]
-            calls = Counter(
-                str(content.call_id)
-                for message in span
-                for content in message.contents
-                if content.type == "function_call"
-            )
-            shared = {call_id for call_id, count in calls.items() if count > 1}
-            members += (source_message_key(message, shared) for message in span)
-        return tuple(members)
+        return tuple(
+            source_message_key(message, shared)
+            for message, shared in _source_messages(messages, groups)
+        )
+
+    def _sources_unchanged(self, messages: list[Message], groups: list[dict[str, Any]]) -> bool:
+        """Whether ``groups`` still hold what the summarizer was shown, as :meth:`source_members`
+        reads it, but for contents the superseded-resource stage has since replaced (#3735).
+
+        That stage replaces a read a later change made stale, and a result repeating a newer
+        one, with its notice, and can leave superseded content arguments out of a call. A
+        record already standing over such a call keeps standing; one written before the stage
+        replaced it is taken in the same way, rather than discarding an answer already paid for.
+        Only where the content still holds the stage's last replacement, what the summarizer was
+        shown is one the stage's chain of replacements passed through, and an own id pairing it
+        under a shared call id is unchanged: an edit before, between or after the replacements
+        still counts.
+        """
+        sources = _source_messages(messages, groups)
+        if len(sources) != len(self.members):
+            return False
+        for (message, shared), (fields, contents) in zip(sources, self.members, strict=True):
+            now_fields, now_contents = source_message_parts(message, shared)
+            if now_fields != fields or len(now_contents) != len(contents):
+                return False
+            for content, (now, held, pairs), (then, shown, paired) in zip(
+                message.contents, now_contents, contents, strict=True
+            ):
+                if now == then:
+                    continue
+                chain = replaced_sources(message, content)
+                if not (
+                    pairs == paired
+                    and resource_replaced(message, content)
+                    and chain[-1:] == (held,)
+                    and shown in chain
+                ):
+                    return False
+        return True
 
     def matching_batch(
         self,
@@ -456,7 +507,7 @@ class PreparedWrite:
         if tuple(matched) != self.calls:
             return []
         batch = list(matched.values())
-        return batch if self.source_members(messages, batch) == self.members else []
+        return batch if self._sources_unchanged(messages, batch) else []
 
     def mismatch(
         self,
@@ -468,7 +519,8 @@ class PreparedWrite:
 
         ``sources_unavailable``: a group is not in ``messages``, or another group shares its
         calls; counted are those groups. ``sources_edited``: every group is here, but a message
-        differs from what the summarizer was shown; counted are all groups, as
+        differs from what the summarizer was shown, as :meth:`_sources_unchanged` reads it;
+        counted are all groups, as
         the members are compared together. ``sources_ineligible``: every group is here unchanged,
         and one may no longer be written, as a group a record now covers; counted are those.
         """
@@ -478,7 +530,7 @@ class PreparedWrite:
         if missing:
             return "sources_unavailable", missing
         groups = [unique[call] for call in self.calls]
-        if self.source_members(messages, groups) != self.members:
+        if not self._sources_unchanged(messages, groups):
             return "sources_edited", len(groups)
         keys = {tool_group_key(messages, group) for group in eligible}
         return "sources_ineligible", sum(call not in keys for call in self.calls) or len(groups)

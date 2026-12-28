@@ -51,6 +51,7 @@ from agent_framework import Content, FileAccessProvider, Message
 from agent_framework._compaction import EXCLUDED_KEY
 
 from ._carryover import (
+    REPLACED_SOURCES_KEY,
     SUPERSEDED_ARGUMENTS_KEY,
     SUPERSEDED_RESULTS_KEY,
     _drop_token_count,  # pyright: ignore[reportPrivateUsage]
@@ -58,6 +59,7 @@ from ._carryover import (
 from ._occurrences import function_result_candidates
 from ._offload import off_loop
 from ._preserve import _marked as _host_preserved  # pyright: ignore[reportPrivateUsage]
+from ._record_replay import source_content_digest
 from ._repeated_results import (
     REPEAT_KEY,
     RepeatCandidate,
@@ -384,27 +386,75 @@ def _marked_occurrence(message: Message, result: Content) -> str | None:
 
 def has_resource_edit(message: Message) -> bool:
     """Whether the handed contents still carry a resource replacement."""
-    result_marks = message.additional_properties.get(SUPERSEDED_RESULTS_KEY, ())
-    argument_marks = message.additional_properties.get(SUPERSEDED_ARGUMENTS_KEY, {})
-    if not (result_marks or argument_marks):
-        return False
-    for slot, part in enumerate(p for p in message.contents if not is_per_call(p)):
-        occurrence = f"{slot}:{part.call_id}"
-        if (
-            part.type == "function_result"
-            and isinstance(result_marks, list)
-            and occurrence in result_marks
-        ):
-            if is_superseded_stand_in(part.result):
-                return True
-        if (
-            part.type == "function_call"
-            and isinstance(argument_marks, dict)
-            and occurrence in argument_marks
-        ):
-            if argument_marks[occurrence] == item_digest(part):
-                return True
+    return any(resource_replaced(message, part) for part in message.contents)
+
+
+def resource_replaced(message: Message, content: Content) -> bool:
+    """Whether ``content`` still holds this stage's replacement: a stand-in or a repeat notice
+    for a result, superseded content arguments left out of a call.
+
+    Recognised by the provenance the replacement recorded on ``message``, as
+    :func:`_is_stand_in` does, so a genuine result that reads like a notice is not taken for one.
+    A result counts only while its items hold that notice too, as one text item, as the stage
+    leaves them.
+    """
+    if content.type == "function_result":
+        marks = message.additional_properties.get(SUPERSEDED_RESULTS_KEY)
+        items = content.items or []
+        return (
+            isinstance(marks, list)
+            and _marked_occurrence(message, content) in marks
+            and is_superseded_stand_in(content.result)
+            and (not items or [(i.type, i.text) for i in items] == [("text", content.result)])
+        )
+    if content.type == "function_call":
+        marks = message.additional_properties.get(SUPERSEDED_ARGUMENTS_KEY)
+        occurrence = _marked_occurrence(message, content)
+        if not isinstance(marks, dict) or occurrence is None:
+            return False
+        digests = cast(dict[str, str], marks)
+        return occurrence in digests and digests[occurrence] == item_digest(content)
     return False
+
+
+def replaced_sources(message: Message, content: Content) -> tuple[str, ...]:
+    """What ``content`` held through this stage's replacements, by :func:`source_content_digest`.
+
+    The content before the first of them, then each replacement in turn, the last being what
+    the stage left in place. Empty where the stage recorded nothing, as on a message a host
+    stored without the record.
+    """
+    chains = message.additional_properties.get(REPLACED_SOURCES_KEY)
+    occurrence = _marked_occurrence(message, content)
+    if not isinstance(chains, dict) or occurrence is None:
+        return ()
+    chain = cast(dict[str, object], chains).get(occurrence)
+    if not isinstance(chain, list):
+        return ()
+    digests = cast(list[object], chain)
+    if not all(isinstance(digest, str) for digest in digests):
+        return ()
+    return tuple(cast(list[str], digests))
+
+
+def _record_replacement(message: Message, content: Content, before: str) -> None:
+    """Extend ``content``'s :func:`replaced_sources` from ``before`` to what it holds now.
+
+    A replacement of the stage's own last replacement, as a notice pointed at another call,
+    continues the chain. Anything else held before it, a host's edit, starts a new one.
+    """
+    occurrence = _marked_occurrence(message, content)
+    if occurrence is None:
+        return
+    chains = message.additional_properties.get(REPLACED_SOURCES_KEY)
+    known = cast(dict[str, list[str]], chains) if isinstance(chains, dict) else {}
+    chain = list(replaced_sources(message, content))
+    if not chain or chain[-1] != before:
+        chain = [before]
+    after = source_content_digest(content)
+    if after != chain[-1]:
+        chain.append(after)
+    message.additional_properties[REPLACED_SOURCES_KEY] = {**known, occurrence: chain}
 
 
 def _edit_key(owner: _Owner, accepted: Mapping[str, str] | None = None) -> str | None:
@@ -1333,9 +1383,11 @@ class SupersededResourceCompactionStrategy:
         properties = dict(items[0].additional_properties or {}) if items else {}
         if before_edit is not None:
             before_edit(owner.message)
+        before = source_content_digest(content)
         content.result = text
         if content.items is not None:
             content.items = [Content.from_text(text, additional_properties=properties or None)]
+        _record_replacement(owner.message, content, before)
         marked = cast(
             list[str], owner.message.additional_properties.get(SUPERSEDED_RESULTS_KEY, [])
         )
@@ -1382,7 +1434,9 @@ class SupersededResourceCompactionStrategy:
             reclaimed = len(original) - len(candidate)
         if before_edit is not None:
             before_edit(owner.message)
+        before = source_content_digest(owner.content)
         owner.content.arguments = candidate
+        _record_replacement(owner.message, owner.content, before)
         occurrence = _marked_occurrence(owner.message, owner.content)
         if occurrence is not None and (digest := item_digest(owner.content)) is not None:
             marks = owner.message.additional_properties.get(SUPERSEDED_ARGUMENTS_KEY)

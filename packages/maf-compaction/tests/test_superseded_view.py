@@ -37,7 +37,7 @@ from maf_compaction import (
     ToolResultRecallMiddleware,
     handed_form,
 )
-from maf_compaction._carryover import LayoutGap
+from maf_compaction._carryover import REPLACED_SOURCES_KEY, LayoutGap
 from maf_compaction._composed import ViewWriteSkip
 
 pytestmark = pytest.mark.anyio
@@ -480,5 +480,7 @@ async def test_a_state_decline_names_the_handed_properties_and_no_value(
         await _pass(_stage_registry(store), session, history)
     (line,) = [r.getMessage() for r in caplog.records if "saved view declined" in r.getMessage()]
     assert "host state is not one the layout accepts" in line
-    assert line.endswith(f"properties=host_note,{SUPERSEDED_RESULTS_KEY}"), line
+    assert line.endswith(f"properties=host_note,{REPLACED_SOURCES_KEY},{SUPERSEDED_RESULTS_KEY}"), (
+        line
+    )
     assert "private text" not in line
