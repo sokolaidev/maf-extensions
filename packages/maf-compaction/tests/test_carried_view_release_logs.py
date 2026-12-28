@@ -119,6 +119,28 @@ async def test_a_restored_snapshot_names_entries_either_side_lacks_and_counts_un
     ]
 
 
+async def test_a_verdict_judged_since_the_snapshot_was_saved_keeps_the_view_and_the_verdict(
+    debug: pytest.LogCaptureFixture,
+) -> None:
+    from test_prompt_judging import Judge, controller
+
+    strategy = await _carrying()
+    judging = controller(Judge())
+    strategy.user_turns.prompt_judging = judging
+    saved = strategy.session_state()
+    bound = strategy.view_decisions_digest()
+    # What a background worker's judge does between two phases: it shares this controller.
+    assert (await judging.evaluate("merge", 0, "instructions", "source")).reason == "decided"
+    [verdict] = judging.session_state()["entries"]
+    assert strategy.session_state() != saved
+    assert strategy.view_decisions_digest() == bound, "a stored view stays bound"
+
+    strategy.restore_session_state(saved)
+
+    assert strategy.carries_view and not _released(debug)
+    assert judging.session_state()["entries"] == [verdict]
+
+
 @pytest.mark.parametrize("held", [True, False])
 async def test_offering_a_saved_layout_logs_the_release(
     debug: pytest.LogCaptureFixture, held: bool
