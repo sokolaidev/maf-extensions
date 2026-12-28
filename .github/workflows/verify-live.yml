@@ -240,7 +240,7 @@ jobs:
         run: python3 "$HARNESS"/scripts/pull_live_image.py --check-acas --profile python-nonroot --root "$GITHUB_WORKSPACE"
 
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -347,7 +347,7 @@ jobs:
           BICEP_SANDBOX_IMAGE: ${{ vars.BICEP_SANDBOX_IMAGE }}
         run: python3 "$HARNESS"/scripts/pull_live_image.py --check-acas --profile bicep --root "$GITHUB_WORKSPACE"
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -495,7 +495,7 @@ jobs:
           python3 "$HARNESS"/scripts/await_live_version.py "$PACKAGE" "$VERSION"
 
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -610,7 +610,7 @@ jobs:
           python3 "$HARNESS"/scripts/await_live_version.py "$PACKAGE" "$VERSION"
 
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -716,7 +716,7 @@ jobs:
           python3 "$HARNESS"/scripts/await_live_version.py "$PACKAGE" "$VERSION"
 
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -820,7 +820,7 @@ jobs:
           python3 "$HARNESS"/scripts/await_live_version.py "$PACKAGE" "$VERSION"
 
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -933,7 +933,7 @@ jobs:
           python3 "$HARNESS"/scripts/await_live_version.py "$PACKAGE" "$VERSION"
 
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -1044,7 +1044,7 @@ jobs:
           python3 "$HARNESS"/scripts/await_live_version.py "$PACKAGE" "$VERSION"
 
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -1143,7 +1143,7 @@ jobs:
           python3 "$HARNESS"/scripts/await_live_version.py "$PACKAGE" "$VERSION"
 
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -1271,7 +1271,7 @@ jobs:
           python3 "$HARNESS"/scripts/await_live_version.py "$PACKAGE" "$VERSION"
 
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -1478,7 +1478,7 @@ jobs:
           python3 "$HARNESS"/scripts/await_live_version.py "$PACKAGE" "$VERSION"
 
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -1670,7 +1670,7 @@ jobs:
           python3 "$HARNESS"/scripts/await_live_version.py "$PACKAGE" "$VERSION"
 
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -1799,7 +1799,7 @@ jobs:
           python3 "$HARNESS"/scripts/await_live_version.py "$PACKAGE" "$VERSION"
 
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -1932,7 +1932,7 @@ jobs:
           python3 "$HARNESS"/scripts/await_live_version.py "$PACKAGE" "$VERSION"
 
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -2042,7 +2042,7 @@ jobs:
           python3 "$HARNESS"/scripts/await_live_version.py "$PACKAGE" "$VERSION"
 
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -2146,7 +2146,7 @@ jobs:
           python3 "$HARNESS"/scripts/await_live_version.py "$PACKAGE" "$VERSION"
 
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -2263,7 +2263,7 @@ jobs:
           python3 "$HARNESS"/scripts/await_live_version.py "$PACKAGE" "$VERSION"
 
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -2370,7 +2370,7 @@ jobs:
           python3 "$HARNESS"/scripts/await_live_version.py "$PACKAGE" "$VERSION"
 
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -2467,7 +2467,7 @@ jobs:
           fi
 
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -2570,7 +2570,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 "$HARNESS"/scripts/pull_live_image.py --check-acas --profile drawio --root "$GITHUB_WORKSPACE"
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -2670,7 +2670,7 @@ jobs:
           python3 "$HARNESS"/scripts/await_live_version.py "$PACKAGE" "$VERSION"
 
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -2780,7 +2780,7 @@ jobs:
         if: env.SOURCE == 'branch'
         run: python3 images/terraform-sandbox/build_image.py --engine "$SAMPLE_ENGINE" --profile random --tag "$TERRAFORM_SANDBOX_IMAGE"
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -2879,7 +2879,7 @@ jobs:
         if: env.SOURCE == 'branch'
         run: python3 images/terraform-sandbox/build_image.py --engine "$SAMPLE_ENGINE" --profile random --tag "$OPENTOFU_SANDBOX_IMAGE"
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -2983,7 +2983,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 "$HARNESS"/scripts/pull_live_image.py --check-acas --profile terraform-random --root "$GITHUB_WORKSPACE"
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -3087,7 +3087,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 "$HARNESS"/scripts/pull_live_image.py --check-acas --profile opentofu-random --root "$GITHUB_WORKSPACE"
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -3225,7 +3225,7 @@ jobs:
           set -euo pipefail
           python "$HARNESS"/scripts/await_live_version.py "$PACKAGE" "$VERSION"
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -3320,7 +3320,7 @@ jobs:
           set -euo pipefail
           python "$HARNESS"/scripts/await_live_version.py "$PACKAGE" "$VERSION"
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -3400,7 +3400,7 @@ jobs:
           set -euo pipefail
           python3 "$HARNESS"/scripts/await_live_version.py "$PACKAGE" "$VERSION"
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -3469,7 +3469,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 "$HARNESS"/scripts/pull_live_image.py --check-acas --profile shell --root "$GITHUB_WORKSPACE"
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -3596,7 +3596,7 @@ jobs:
         if: env.SOURCE == 'branch'
         run: docker build --platform linux/amd64 -t "$SHELL_SANDBOX_IMAGE" images/shell-sandbox
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -3682,7 +3682,7 @@ jobs:
           set -euo pipefail
           python3 "$HARNESS"/scripts/await_live_version.py "$PACKAGE" "$VERSION"
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -3778,7 +3778,7 @@ jobs:
             echo "$name=$(docker image inspect "${!name}" --format '{{.Id}}')" >> "$GITHUB_ENV"
           done
       - name: Sign in to Azure with OIDC
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
