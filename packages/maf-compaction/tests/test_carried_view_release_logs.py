@@ -101,6 +101,24 @@ async def test_restoring_another_snapshot_logs_the_release(
     assert _released(debug) == ([named] if held else [])
 
 
+async def test_a_restored_snapshot_names_entries_either_side_lacks_and_counts_unknown_ones(
+    debug: pytest.LogCaptureFixture,
+) -> None:
+    strategy = await _carrying()
+    held = strategy.session_state()
+    assert held["batch_resume"] is None and "record_write_deadlines" not in held
+    other = {key: value for key, value in held.items() if key != "batch_resume"}
+    other["record_write_deadlines"] = {}
+    other["a host's own\nname"] = 1
+
+    strategy.restore_session_state(other)
+
+    assert _released(debug) == [
+        f"{ViewReleaseReason.STATE_RESTORED.value}; differing state: batch_resume, "
+        "record_write_deadlines, 1 unknown to this strategy"
+    ]
+
+
 @pytest.mark.parametrize("held", [True, False])
 async def test_offering_a_saved_layout_logs_the_release(
     debug: pytest.LogCaptureFixture, held: bool
