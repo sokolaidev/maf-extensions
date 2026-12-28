@@ -156,14 +156,15 @@ def test_real_model_requires_explicit_dispatch_and_isolates_credentials():
         "fork-fix-smoke",
         "fork-parent-restart-policy",
         "fork-fix-restart-policy",
+        "fork-fix-restart",
     ]
     job = live["jobs"]["openclaw-bicep-model"]
     assert job["if"] == (
         "github.event_name == 'workflow_dispatch' && inputs.openclaw_bicep "
-        '&& contains(fromJSON(\'["model", "model-restart", "model-restart-policy", "model-operator-resume", "fork-parent-restart-policy", "fork-fix-restart-policy"]\'), inputs.openclaw_mode)'
+        '&& contains(fromJSON(\'["model", "model-restart", "model-restart-policy", "model-operator-resume", "fork-parent-restart-policy", "fork-fix-restart-policy", "fork-fix-restart"]\'), inputs.openclaw_mode)'
     )
     assert job["env"]["WORKER_RESTART"] == (
-        "${{ inputs.openclaw_mode == 'model-restart' && 'true' || 'false' }}"
+        "${{ endsWith(inputs.openclaw_mode, '-restart') && 'true' || 'false' }}"
     )
     assert job["env"]["INITIAL_RETRY_POLICY"] == (
         "${{ endsWith(inputs.openclaw_mode, '-restart-policy') && 'true' || 'false' }}"
@@ -242,13 +243,9 @@ def test_smoke_collector_publishes_evidence_before_preserving_exit_status(
 
 def test_fork_smoke_precedes_model_access_and_uses_the_same_checkout():
     jobs = workflow("docker-live.yml")["jobs"]
-    cases = (("openclaw-bicep", "smoke"), ("openclaw-bicep-model", "restart-policy"))
-    for job_name, suffix in cases:
+    for job_name in ("openclaw-bicep", "openclaw-bicep-model"):
         job = jobs[job_name]
         selection = job["env"]["FORK"]
-        for revision in ("parent", "fix"):
-            mode = f"fork-{revision}-{suffix}"
-            assert f"inputs.openclaw_mode == '{mode}' && '{revision}'" in selection
         steps = {step.get("name"): step for step in job["steps"]}
         build = steps["Build reviewed OpenClaw revision"]
         smoke = steps["Verify the selected Gateway before model access"]
@@ -262,13 +259,20 @@ def test_fork_smoke_precedes_model_access_and_uses_the_same_checkout():
         assert "fork-smoke/openclaw-bicep-private" in smoke["run"]
         order = job["steps"].index
         assert order(build) < order(smoke) < order(report)
-        if suffix == "smoke":
+        if job_name == "openclaw-bicep":
+            for revision in ("parent", "fix"):
+                mode = f"fork-{revision}-smoke"
+                assert f"inputs.openclaw_mode == '{mode}' && '{revision}'" in selection
             assert "inputs.openclaw_bicep &&" in selection
             assert job["timeout-minutes"] == (
                 "${{ inputs.openclaw_bicep && startsWith(inputs.openclaw_mode, 'fork-') && 60 || 25 }}"
             )
             assert steps["Run the installed sample"]["if"] == "env.FORK == ''"
         else:
+            assert selection == (
+                "${{ inputs.openclaw_mode == 'fork-parent-restart-policy' && 'parent' || "
+                "startsWith(inputs.openclaw_mode, 'fork-fix-') && 'fix' || '' }}"
+            )
             assert order(report) < order(steps["Sign in to Azure with OIDC"])
             for name in (
                 "Run the installed sample with Azure OpenAI",
