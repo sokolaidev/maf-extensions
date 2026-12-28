@@ -38,7 +38,7 @@ async function stop(server) {
   await closed;
 }
 
-function fixture() {
+function fixture({ early, survives, lostResponse }) {
   const calls = [];
   const lists = [];
   const notifications = [];
@@ -55,7 +55,9 @@ function fixture() {
     }
     if (req.method === "GET") {
       notifications.push(session);
-      if (restarted && session === "s1") {
+      if (restarted && session === "s1" && !survives) {
+        // Keep expiry unobserved even if the SDK reconnects before the next POST.
+        if (early) return;
         res.writeHead(404).end("Session not found");
       } else {
         res.writeHead(200, { "content-type": "text/event-stream" });
@@ -94,7 +96,11 @@ function fixture() {
       assert.equal(params.name, "probe");
       if (session === "s2") assert.ok(released, "Call reached the server before list release");
       calls.push([session, params.arguments.attempt]);
-      if (session === "s1") res.writeHead(404).end("Session not found");
+      if (lostResponse && params.arguments.attempt === "interrupted") {
+        req.socket.destroy();
+        return;
+      }
+      if (session === "s1" && !survives) res.writeHead(404).end("Session not found");
       else reply({ content: [{ type: "text", text: params.arguments.attempt }] });
     }
   });
@@ -108,7 +114,17 @@ function fixture() {
       release.resolve();
     },
     assertSessions() {
+      if (survives) {
+        assert.equal(generation, 1);
+        assert.deepEqual(lists, ["s1"]);
+        assert.ok(notifications.every((session) => session === "s1"));
+        return;
+      }
       assert.equal(generation, 2);
+      if (early) {
+        assert.deepEqual(notifications, notifications.length === 2 ? ["s1", "s2"] : ["s1", "s1", "s2"]);
+        return;
+      }
       assert.deepEqual(notifications, restarted ? ["s1", "s1", "s2"] : ["s1", "s2"]);
     },
     async restart(port) {
@@ -118,9 +134,19 @@ function fixture() {
   };
 }
 
-for (const scenario of ["dispatch starts refresh", "dispatch during refresh", "POST 404 control"]) {
+for (const scenario of [
+  "dispatch starts refresh",
+  "dispatch during refresh",
+  "POST 404 control",
+  "retry before expiry",
+  "session survives",
+  "lost response",
+]) {
   test(scenario, { timeout: 30_000 }, async (t) => {
-    const peer = fixture();
+    const early = scenario === "retry before expiry";
+    const lostResponse = scenario === "lost response";
+    const survives = lostResponse || scenario === "session survives";
+    const peer = fixture({ early, survives, lostResponse });
     const port = await listen(peer.server, 0);
     const url = "http://127.0.0.1:" + port + "/mcp";
     t.after(() => stop(peer.server));
@@ -134,8 +160,20 @@ for (const scenario of ["dispatch starts refresh", "dispatch during refresh", "P
       issued.push(attempt);
       return runtime.callTool("lab", "probe", { attempt });
     };
+    const interrupted = () =>
+      assert.rejects(call("interrupted"), (error) => {
+        assert.match(error.message, /fetch failed/);
+        const code = error.cause?.code;
+        if (code === "ECONNREFUSED" || code === "UND_ERR_SOCKET") t.diagnostic(code);
+        return true;
+      });
+    const checkCalls = (attempts, received) => {
+      assert.deepEqual(issued, attempts);
+      assert.deepEqual(peer.calls, received);
+      t.diagnostic("Issued " + issued.length + ", received " + received.map((pair) => pair.join("/")).join(", "));
+    };
     const control = scenario === "POST 404 control";
-    const expected = control ? [["s1", "interrupted"]] : [];
+    const expected = control || lostResponse ? [["s1", "interrupted"]] : [];
     const listed = () => assert.deepEqual(peer.lists, ["s1", "s2"]);
     const wait = (check) => t.waitFor(check, { timeout: 8_000, interval: 10 });
     try {
@@ -143,12 +181,23 @@ for (const scenario of ["dispatch starts refresh", "dispatch during refresh", "P
       await wait(() => assert.deepEqual(peer.notifications, ["s1"]));
       if (control) {
         await assert.rejects(call("interrupted"), /Session not found/);
+      } else if (lostResponse) {
+        await interrupted();
       } else {
         await stop(peer.server);
-        await assert.rejects(call("interrupted"), /fetch failed/);
+        await interrupted();
         await peer.restart(port);
-        await wait(() => assert.deepEqual(peer.notifications, ["s1", "s1"]));
-        await wait(() => assert.ok(runtime.peekCatalog()?.diagnostics?.length));
+        if (!early && !survives) {
+          await wait(() => assert.deepEqual(peer.notifications, ["s1", "s1"]));
+          await wait(() => assert.ok(runtime.peekCatalog()?.diagnostics?.length));
+        }
+      }
+
+      if (survives) {
+        assert.equal((await call("next")).content[0].text, "next");
+        peer.assertSessions();
+        checkCalls(["interrupted", "next"], [...expected, ["s1", "next"]]);
+        return;
       }
 
       if (scenario === "dispatch during refresh") {
@@ -156,8 +205,14 @@ for (const scenario of ["dispatch starts refresh", "dispatch during refresh", "P
         await wait(listed);
       }
       // A call must never be replayed by the runtime. Only the test initiates new calls.
+      if (early) {
+        assert.deepEqual(peer.calls, []);
+        assert.deepEqual(peer.lists, ["s1"]);
+        await assert.rejects(call("early"), /Session not found/);
+        expected.push(["s1", "early"]);
+      }
       const next = call("next");
-      if (control) {
+      if (control || early) {
         await wait(listed);
         assert.deepEqual(peer.calls, expected);
         peer.release();
@@ -183,9 +238,9 @@ for (const scenario of ["dispatch starts refresh", "dispatch during refresh", "P
     }
     peer.assertSessions();
     listed();
-    assert.deepEqual(issued, ["interrupted", "next", "after"]);
-    assert.deepEqual(peer.calls, [...expected, ["s2", "after"]]);
-    const received = peer.calls.map((pair) => pair.join("/")).join(", ");
-    t.diagnostic("Issued " + issued.length + ", received " + received);
+    checkCalls(
+      ["interrupted", ...(early ? ["early"] : []), "next", "after"],
+      [...expected, ["s2", "after"]],
+    );
   });
 }
