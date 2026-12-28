@@ -75,13 +75,15 @@ Select `openclaw_bicep=true` on a reviewed branch of `docker-live.yml`. Use the 
 | [Fork parent](https://github.com/antsok/openclaw/commit/9e3104fe861e0a374e7ed9bad16d0b3cc154a814) | `fork-parent-smoke` | `fork-parent-restart-policy` |
 | [Fork fix](https://github.com/antsok/openclaw/commit/e77710fa2b354b4de4800f6a6d7182ab7594cfab) | `fork-fix-smoke` | `fork-fix-restart-policy` |
 
+For [#3024](https://github.com/sokolaidev/maf-extensions/issues/3024), select `fork-fix-restart` to test the same fix with the original prompt. This mode passes `--worker-restart` to both the launcher and the collector. The model must retry the interrupted call in the same turn without a retry instruction or operator message. Compare it with `fork-fix-restart-policy` to measure the effect of the instruction.
+
 Both fork builds report 2026.12.21. Compare the parent with the fix to isolate the code change. The published baseline also differs in version. Each fork run fetches one fixed commit into a fresh directory, uses the repository's pinned pnpm with a frozen lockfile and builds the Gateway runtime. The launcher and collector check the source, generated build metadata and a SHA-256 digest covering the launcher, lockfile, build metadata and JavaScript under `dist`. The digest detects changes to a prepared build. It does not authenticate a build supplied by someone else. Use a fresh directory you control.
 
 OpenClaw 2026.12.21 exposes small MCP inventories directly by default. Both fork profiles select directory mode to keep Bicep behind the same dispatcher as the published control. The policy observer checks the fork's leading turn context and runtime line independently of the user prompt. It forwards the original messages unchanged.
 
 For local Linux smoke, prepare a new directory outside the checkout with `python3 samples/experimental/openclaw_bicep_e2e/_fork.py build fix "$HOME/openclaw-fix"` from the repository root. Add `--fork fix --openclaw "$HOME/openclaw-fix"` to the experimental launcher command above. Use `parent` and a different directory for the control. Pass the same pair to the hosted evidence collector. Without `--fork`, `--openclaw` still requires the published pin.
 
-The fork policy modes run smoke and independently check cleanup on the same build before Azure sign-in. They incur inference charges. Each run retains bounded smoke evidence in `fork-smoke.md` and separate model evidence when applicable. A smoke pass only demonstrates the two normal Bicep turns. The [#3371](https://github.com/sokolaidev/maf-extensions/issues/3371) campaign still requires a genuine same-turn retry, repair and Docker observations.
+All real-model fork modes run smoke and independently check cleanup on the same build before Azure sign-in. They incur inference charges. Each run retains bounded smoke evidence in `fork-smoke.md` and separate model evidence when applicable. A smoke pass only demonstrates the two normal Bicep turns. Each recovery profile requires a genuine same-turn retry, repair and Docker observations.
 
 ## Optional real model
 
