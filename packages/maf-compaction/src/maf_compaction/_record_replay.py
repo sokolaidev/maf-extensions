@@ -1020,14 +1020,19 @@ def source_message_key(message: Message, shared: Collection[str] = ()) -> str:
 
 def source_message_parts(
     message: Message, shared: Collection[str] = ()
-) -> tuple[str, tuple[tuple[str, str], ...]]:
+) -> tuple[str, tuple[tuple[str, str, str], ...]]:
     """:func:`source_message_key` in parts: the message's own fields, then each content's.
 
     So a later difference can be told apart content by content. Each content gives its digest
-    as the key reads it, and its :func:`source_content_digest`.
+    as the key reads it, its :func:`source_content_digest`, and the own id that pairs it under
+    a call id in ``shared`` (empty for any other).
     """
     return _json_sha(_source_fields(message)), tuple(
-        (_json_sha(_source_content(content, shared)), source_content_digest(content))
+        (
+            _json_sha(_source_content(content, shared)),
+            source_content_digest(content),
+            str(content.id or "") if content.call_id in shared else "",
+        )
         for content in message.contents
     )
 

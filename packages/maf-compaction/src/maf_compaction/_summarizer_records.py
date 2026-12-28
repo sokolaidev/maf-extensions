@@ -23,7 +23,7 @@ from agent_framework._compaction import EXCLUDED_KEY, group_messages
 from ._occurrences import function_result_candidates
 from ._record_replay import source_message_key, source_message_parts, window_message_key
 from ._summary_input import fits_summary_input
-from ._superseded import replaced_source, resource_replaced
+from ._superseded import replaced_sources, resource_replaced
 from ._toolsummary import (
     RECALL_VALUES_DESCRIPTION,
     RECORD_CITES_KEY,
@@ -422,7 +422,7 @@ class PreparedWrite:
     """A speculative answer bound to the ordered calls and the input the summarizer saw."""
 
     calls: tuple[str, ...]
-    members: tuple[tuple[str, tuple[tuple[str, str], ...]], ...]
+    members: tuple[tuple[str, tuple[tuple[str, str, str], ...]], ...]
     text: str
     incomplete: bool
 
@@ -459,8 +459,10 @@ class PreparedWrite:
         one, with its notice, and can leave superseded content arguments out of a call. A
         record already standing over such a call keeps standing; one written before the stage
         replaced it is taken in the same way, rather than discarding an answer already paid for.
-        Only where the content still holds that replacement and the stage recorded replacing
-        what the summarizer was shown: an edit before or after the replacement still counts.
+        Only where the content still holds the stage's last replacement, what the summarizer was
+        shown is one the stage's chain of replacements passed through, and an own id pairing it
+        under a shared call id is unchanged: an edit before, between or after the replacements
+        still counts.
         """
         sources = _source_messages(messages, groups)
         if len(sources) != len(self.members):
@@ -469,12 +471,17 @@ class PreparedWrite:
             now_fields, now_contents = source_message_parts(message, shared)
             if now_fields != fields or len(now_contents) != len(contents):
                 return False
-            for content, (now, _), (then, shown) in zip(
+            for content, (now, held, pairs), (then, shown, paired) in zip(
                 message.contents, now_contents, contents, strict=True
             ):
-                if now != then and not (
-                    resource_replaced(message, content)
-                    and replaced_source(message, content) == shown
+                if now == then:
+                    continue
+                chain = replaced_sources(message, content)
+                if not (
+                    pairs == paired
+                    and resource_replaced(message, content)
+                    and chain[-1:] == (held,)
+                    and shown in chain
                 ):
                     return False
         return True

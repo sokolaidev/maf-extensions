@@ -395,7 +395,8 @@ def resource_replaced(message: Message, content: Content) -> bool:
 
     Recognised by the provenance the replacement recorded on ``message``, as
     :func:`_is_stand_in` does, so a genuine result that reads like a notice is not taken for one.
-    A result counts only while its items hold that notice too, as the stage leaves them.
+    A result counts only while its items hold that notice too, as one text item, as the stage
+    leaves them.
     """
     if content.type == "function_result":
         marks = message.additional_properties.get(SUPERSEDED_RESULTS_KEY)
@@ -404,7 +405,7 @@ def resource_replaced(message: Message, content: Content) -> bool:
             isinstance(marks, list)
             and _marked_occurrence(message, content) in marks
             and is_superseded_stand_in(content.result)
-            and (not items or [item.text for item in items] == [content.result])
+            and (not items or [(i.type, i.text) for i in items] == [("text", content.result)])
         )
     if content.type == "function_call":
         marks = message.additional_properties.get(SUPERSEDED_ARGUMENTS_KEY)
@@ -416,31 +417,44 @@ def resource_replaced(message: Message, content: Content) -> bool:
     return False
 
 
-def replaced_source(message: Message, content: Content) -> str | None:
-    """The :func:`source_content_digest` ``content`` had before this stage first replaced it.
+def replaced_sources(message: Message, content: Content) -> tuple[str, ...]:
+    """What ``content`` held through this stage's replacements, by :func:`source_content_digest`.
 
-    None where the stage recorded none, as on a message a host stored without the record.
+    The content before the first of them, then each replacement in turn, the last being what
+    the stage left in place. Empty where the stage recorded nothing, as on a message a host
+    stored without the record.
     """
-    sources = message.additional_properties.get(REPLACED_SOURCES_KEY)
+    chains = message.additional_properties.get(REPLACED_SOURCES_KEY)
     occurrence = _marked_occurrence(message, content)
-    if not isinstance(sources, dict) or occurrence is None:
-        return None
-    source = cast(dict[str, object], sources).get(occurrence)
-    return source if isinstance(source, str) else None
+    if not isinstance(chains, dict) or occurrence is None:
+        return ()
+    chain = cast(dict[str, object], chains).get(occurrence)
+    if not isinstance(chain, list):
+        return ()
+    digests = cast(list[object], chain)
+    if not all(isinstance(digest, str) for digest in digests):
+        return ()
+    return tuple(cast(list[str], digests))
 
 
-def _remember_source(message: Message, content: Content, source: str) -> None:
-    """Record ``source`` for ``content`` unless an earlier replacement recorded one.
+def _record_replacement(message: Message, content: Content, before: str) -> None:
+    """Extend ``content``'s :func:`replaced_sources` from ``before`` to what it holds now.
 
-    A notice the stage points at another call is still a replacement of the first content.
+    A replacement of the stage's own last replacement, as a notice pointed at another call,
+    continues the chain. Anything else held before it, a host's edit, starts a new one.
     """
     occurrence = _marked_occurrence(message, content)
     if occurrence is None:
         return
-    sources = message.additional_properties.get(REPLACED_SOURCES_KEY)
-    known = cast(dict[str, str], sources) if isinstance(sources, dict) else {}
-    if occurrence not in known:
-        message.additional_properties[REPLACED_SOURCES_KEY] = {**known, occurrence: source}
+    chains = message.additional_properties.get(REPLACED_SOURCES_KEY)
+    known = cast(dict[str, list[str]], chains) if isinstance(chains, dict) else {}
+    chain = list(replaced_sources(message, content))
+    if not chain or chain[-1] != before:
+        chain = [before]
+    after = source_content_digest(content)
+    if after != chain[-1]:
+        chain.append(after)
+    message.additional_properties[REPLACED_SOURCES_KEY] = {**known, occurrence: chain}
 
 
 def _edit_key(owner: _Owner, accepted: Mapping[str, str] | None = None) -> str | None:
@@ -1369,10 +1383,11 @@ class SupersededResourceCompactionStrategy:
         properties = dict(items[0].additional_properties or {}) if items else {}
         if before_edit is not None:
             before_edit(owner.message)
-        _remember_source(owner.message, content, source_content_digest(content))
+        before = source_content_digest(content)
         content.result = text
         if content.items is not None:
             content.items = [Content.from_text(text, additional_properties=properties or None)]
+        _record_replacement(owner.message, content, before)
         marked = cast(
             list[str], owner.message.additional_properties.get(SUPERSEDED_RESULTS_KEY, [])
         )
@@ -1419,8 +1434,9 @@ class SupersededResourceCompactionStrategy:
             reclaimed = len(original) - len(candidate)
         if before_edit is not None:
             before_edit(owner.message)
-        _remember_source(owner.message, owner.content, source_content_digest(owner.content))
+        before = source_content_digest(owner.content)
         owner.content.arguments = candidate
+        _record_replacement(owner.message, owner.content, before)
         occurrence = _marked_occurrence(owner.message, owner.content)
         if occurrence is not None and (digest := item_digest(owner.content)) is not None:
             marks = owner.message.additional_properties.get(SUPERSEDED_ARGUMENTS_KEY)

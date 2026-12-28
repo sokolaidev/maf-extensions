@@ -12,7 +12,7 @@ from copy import deepcopy
 
 import pytest
 from agent_framework import Content, Message
-from agent_framework._compaction import group_messages
+from agent_framework._compaction import group_messages, set_excluded
 from test_background_record_merges import running
 from test_merge_cache_timing import CACHE_SECONDS, NOW
 from test_record_budget import _size, _Summarizer, _tool_group
@@ -22,6 +22,7 @@ from test_summarizer_records import _GROUPS, _record_of, _stopped, _written
 from test_summarizer_records import _history as _write_history
 from test_superseded import (
     OMIT_TOOLS,
+    READ,
     _arguments_of,
     _read,
     _result_of,
@@ -35,6 +36,9 @@ from maf_compaction import (
     SupersededResourceCompactionStrategy,
     maf_file_access_succeeded,
     observe_record_merges,
+)
+from maf_compaction import (
+    is_superseded_stand_in as _is_stand_in,
 )
 from maf_compaction._carryover import REPLACED_SOURCES_KEY
 from maf_compaction._composed import _RecordMergeWork
@@ -157,6 +161,77 @@ def test_a_stand_in_without_the_record_of_what_it_replaced_discards():
     assert _strategy().apply(messages)
     for message in messages:
         message.additional_properties.pop(REPLACED_SOURCES_KEY, None)
+
+    assert write.matching_batch(messages, batch) == []
+    assert write.mismatch(messages, batch) == ("sources_edited", len(batch))
+
+
+def test_a_write_taken_between_two_notices_is_taken_in_once_the_stage_points_it_elsewhere():
+    messages = [*_repeated_read("a"), *_repeated_read("b")]
+    stage = SupersededResourceCompactionStrategy([REPEATED_TOOL])
+    assert stage.apply(messages)
+    assert "call b." in _result_of(messages, "a").result, "the premise: a points at b"
+    write, batch = _prepared(messages[:2])
+    for message in messages[2:]:
+        set_excluded(message, excluded=True, reason="test")
+    messages += _repeated_read("c")
+
+    assert stage.apply(messages)
+    assert "call c." in _result_of(messages, "a").result, "the premise: a now points at c"
+    assert write.matching_batch(messages, batch) == batch
+
+
+def test_a_notice_item_the_host_turned_into_another_type_discards():
+    messages = _edited_files()
+    result = _result_of(messages, "r1")
+    result.items = [Content.from_text(result.result)]
+    write, batch = _prepared(messages)
+    assert _strategy().apply(messages)
+    notice = _result_of(messages, "r1").result
+    result.items = [Content.from_text_reasoning(text=notice)]
+
+    assert write.matching_batch(messages, batch) == []
+    assert write.mismatch(messages, batch) == ("sources_edited", len(batch))
+
+
+def _shared_reads() -> list[Message]:
+    """Two reads under one call id, each result naming its call by its own id, then a write."""
+    calls = Message(
+        role="assistant",
+        contents=[
+            Content.from_function_call(call_id="call_0", name=READ, arguments={"file_name": name})
+            for name in ("a.txt", "b.txt")
+        ],
+        message_id="calls",
+    )
+    results = Message(
+        role="tool",
+        contents=[
+            Content.from_function_result(call_id="call_0", result=f"value={'v' * 400} {name}")
+            for name in ("a.txt", "b.txt")
+        ],
+        message_id="results",
+    )
+    for call, result, own in zip(calls.contents, results.contents, "xy", strict=True):
+        call.id = result.id = own
+    return [calls, results, *_write("w1"), *_write("w2", "b.txt")]
+
+
+def test_results_under_a_shared_call_id_both_replaced_still_match():
+    messages = _shared_reads()
+    write, batch = _prepared(messages)
+
+    assert _strategy().apply(messages)
+    assert all(_is_stand_in(c.result) for c in messages[1].contents), "the premise"
+    assert write.matching_batch(messages, batch) == batch
+
+
+def test_replaced_results_under_a_shared_call_id_that_traded_ids_discard():
+    messages = _shared_reads()
+    write, batch = _prepared(messages)
+    assert _strategy().apply(messages)
+    first, second = messages[1].contents
+    first.id, second.id = second.id, first.id
 
     assert write.matching_batch(messages, batch) == []
     assert write.mismatch(messages, batch) == ("sources_edited", len(batch))
