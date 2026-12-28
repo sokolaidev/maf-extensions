@@ -8587,7 +8587,7 @@ This suggests a race between reconnecting and dispatching the model's next call.
 
 ## Streamable HTTP reconnect test, 2026-12-23 (UTC)
 
-**A new call can fail locally while OpenClaw rebuilds its MCP session.** The [loopback test](../../../tests/fixtures/openclaw_mcp_reconnect.test.mjs) exercises the installed OpenClaw agent runtime directly. It exposes one synthetic tool and holds the replacement session's `tools/list` response until the test releases it. The server records each `tools/call` by session and argument. Three distinct client calls make a replay or a duplicate visible.
+**A new call can fail locally while OpenClaw rebuilds its MCP session.** The [loopback test](../../../tests/fixtures/openclaw_mcp_reconnect.test.mjs) exercises the installed OpenClaw agent runtime directly. It exposes one synthetic tool and holds the replacement session's `tools/list` response until the test releases it. The server records each `tools/call` by session and argument. The three original cases below use distinct arguments to expose a replay or duplicate. The [early retry and delivery controls](#retrying-before-the-old-session-expires-2026-12-28-utc) exercise the interval before the runtime learns that a session expired.
 
 | Fault and timing | Interrupted call | Next explicit call | After catalog refresh | Calls received in order |
 | --- | --- | --- | --- | --- |
@@ -8723,3 +8723,45 @@ All 11 provider requests completed without error. The first two attempts each in
 | 3 | `97a5fd1ea8f8f63ef3640e1be1c34ef44d9cb5412ab37ff00cb06977332de69a` | `679f2a2aefa95c4ef6750fba285e5291125127caec33d19317b2abb9648bf31b` | `f6ddcacc165b12db02160f7b1b57cee1e6a4d28cf72ec106b197295213326e9c` |
 
 Use the [explicit initial retry policy](#real-model-recovery-on-the-openclaw-fork-2026-12-27-utc) for this controlled pre-admission case on the pinned fork. Revisit automatic retry when the model or Gateway behavior changes. This evidence does not justify replay after an uncertain execution or adopting a published OpenClaw release.
+
+## Retrying before the old session expires (2026-12-28 UTC)
+
+**A ready worker can reject the next tool call because the Gateway still has the old session ID.** [#3753](https://github.com/sokolaidev/maf-extensions/issues/3753) separates that case from [OpenClaw #235016](https://github.com/openclaw/openclaw/issues/235016). [OpenClaw PR #235017](https://github.com/openclaw/openclaw/pull/235017) waits for the replacement tool catalog once the notification stream has reported expiry. An earlier call can leave the Gateway before it knows that recovery is needed.
+
+### Built Gateway comparison
+
+The [initial run](https://github.com/antsok/openclaw/actions/runs/52389605122) failed on immediate retry. A second run recorded HTTP methods, ordering and status codes outside each build. The [Bicep sample](https://github.com/sokolaidev/maf-extensions/tree/5b0d3cc65a9428172a2e4c6b39eb68a941f2ed5e/samples/experimental/openclaw_bicep_e2e) used separate processes per ordering on Ubuntu 24.04 with Node 26.8.1. A local fixture chose when to retry. The Gateway, published `maf-sandbox-mcp` 0.3.1 worker and Docker compiler were real. The compiler image was `ghcr.io/sokolaidev/maf-extensions/bicep-avm@sha256:d4c5bb86d5fbadbd020abe3fc8dc24c14fd3ee49b442a0e68e1c7519b4294d04`.
+
+| Observation | [Parent job](https://github.com/antsok/openclaw/actions/runs/52390873646/job/162054786457) | [Notification fix job](https://github.com/antsok/openclaw/actions/runs/52390873646/job/162054785955) |
+| --- | --- | --- |
+| Source | [`ce151021`](https://github.com/openclaw/openclaw/commit/ce151021eb9f6f60910ed274aace3088759ca0ef) | [`42a769eb`](https://github.com/antsok/openclaw/commit/42a769ebeddb7ff8149b217846724c0c44445637) |
+| Gateway build SHA-256 | `08b917783c4f48dd022696a547a15db3f4f62252b745cb8cf5d7e2b7084d7478` | `bcb244a7f0ae6be1ce50007df198ceb531c1a8a6460ff14d9e30306717b68505` |
+| Ordinary two-turn smoke test | Passed | Passed |
+| Retry at worker readiness, before notification GET 404 | POST 404 | POST 404 |
+| Retry after notification GET 404 | Rejected locally as “not connected” | Validation found the invalid input, then repair succeeded. Both compiler containers were removed. |
+
+The initial tool POST failed during the outage in all four restart cases. Each timing was observed once per build. The controller accepted negative outcomes, so a green job alone says nothing about recovery. Processes stopped, owner inventories were empty and locks were released. A final DELETE transport error during teardown in the post-expiry cases leaves remote session termination unconfirmed. No model ran. The earlier [policy-assisted](#real-model-recovery-on-the-openclaw-fork-2026-12-27-utc) and [unassisted](#unassisted-retry-on-the-openclaw-fork-2026-12-28-utc) results used a different fork commit.
+
+### Deterministic early call and delivery controls
+
+The [extended loopback test](../../../tests/fixtures/openclaw_mcp_reconnect.test.mjs) withholds any reconnecting notification GET response for the old session in the early case. It can therefore issue `early` before expiry is known regardless of the reconnect timer. After the POST 404 it holds the replacement `tools/list` response and checks that no tool reaches session 2 until the list is released. Each argument names a separate caller decision.
+
+| Scenario | Caller attempts in order | Tool requests received in order |
+| --- | --- | --- |
+| Listener down, old session expires | `interrupted` fails, `early` gets 404, `next` and `after` succeed | `s1/early`, `s2/next`, `s2/after` |
+| Listener down, session survives | `interrupted` fails, `next` succeeds | `s1/next` |
+| Server records the request, then drops the response | `interrupted` fails, `next` succeeds | `s1/interrupted`, `s1/next` |
+
+The [2026.11.10 job](https://github.com/sokolaidev/maf-extensions/actions/runs/52399122123/job/162082773402) and [2026.12.18 job](https://github.com/sokolaidev/maf-extensions/actions/runs/52399122123/job/162082773038) each ran [six cases](https://github.com/sokolaidev/maf-extensions/blob/8d370ef6f28ec0b0c37f81d26b4f59885eb4c752/tests/fixtures/openclaw_mcp_reconnect.test.mjs) in three fresh Node 26.8.1 processes on Ubuntu 24.04. Both resolved `@modelcontextprotocol/client` 2.4.0 and matched the [December 23 runtime hashes](#streamable-http-reconnect-test-2026-12-23-utc). All 36 observations matched expectations, including the three earlier controls and all six early failures. Neither runtime replayed the interrupted call.
+
+**A socket failure proves neither non-delivery nor expiry.** Both clients reported `UND_ERR_SOCKET` with the listener down and after the server had received the tool request. Discarding every session on this error would disrupt the surviving session. Replaying a request could repeat an effect. Keep the interrupted call failed.
+
+### Checking the session before a new call
+
+An [authenticated worker probe](https://github.com/sokolaidev/maf-extensions/actions/runs/52399452717/job/162083913752) used the same 0.3.1 wheel (SHA-256 `36d1af36ef6ed6fc174eeedc34a2c5f9a5e6a670134e0f6682d9c35955b079b1`) with `mcp` 2.2.0. An MCP [ping](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/ping) returned HTTP 200 on the live session. After killing and restarting the worker on the same port with the same owner and credentials, a ping using the old ID returned 404 despite readiness. A newly initialized session returned 200. This check sent no tool requests. The probe can check session validity. Whether an earlier tool ran remains unknown.
+
+The [separate fork prototype](https://github.com/antsok/openclaw/compare/3aa74f45eb8b5f41426b1070e370e68a08a47c5b...468bbd7f23ee1a9a1d22a329975f1b0fd1272192) changes the [agent runtime](https://github.com/antsok/openclaw/blob/468bbd7f23ee1a9a1d22a329975f1b0fd1272192/src/agents/agent-bundle-mcp-runtime.ts). After a stateful Streamable HTTP tool request fails with `UND_ERR_SOCKET` or `ECONNREFUSED`, the prototype marks the session for a ping before the next explicit tool call, subject to the existing backoff. A successful ping preserves the session. A recognized expiry goes through the existing catalog recovery path. Any other ping error fails that call before dispatch and clears the pending check. The check never resends the interrupted request.
+
+The [fork test](https://github.com/antsok/openclaw/actions/runs/52400937534/job/162088934109) drops a response after recording the request, then either keeps or expires the session. With the [original runtime](https://github.com/openclaw/openclaw/commit/3aa74f45eb8b5f41426b1070e370e68a08a47c5b) the expired case sent the next tool request to session 1 and got HTTP 404. The surviving case succeeded without a ping. With the prototype both cases delivered the new call once, on session 2 and session 1 respectively. Neither repeated the lost request. A third case rejected ping with HTTP 405 and verified that the blocked call never arrived and a later explicit call could proceed. The four focused suites passed (101 tests), along with formatting, lint and core type checking.
+
+**Keep this as a separate experiment.** Ping is optional and costs a round trip. It cannot guarantee that a session will survive until dispatch. Before proposing the change upstream, repeat the early ordering on a built Gateway with the published worker, check concurrent calls and cancellation during the probe, and test the interaction with notification expiry. The isolated runtime and worker checks do not qualify automatic model retry under [#3024](https://github.com/sokolaidev/maf-extensions/issues/3024).
