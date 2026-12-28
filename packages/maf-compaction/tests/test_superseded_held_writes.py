@@ -119,7 +119,7 @@ def test_a_kept_argument_the_host_changed_before_the_stage_omitted_content_disca
     messages = _edited_files()
     write, batch = _prepared(messages)
     call = _call_of(messages, "w1")
-    call.arguments = {**call.arguments, "overwrite": False}
+    call.arguments = {**_arguments_of(messages, "w1"), "overwrite": False}
 
     assert _strategy().apply(messages)
     assert "content" not in _arguments_of(messages, "w1"), "the premise: arguments omitted"
