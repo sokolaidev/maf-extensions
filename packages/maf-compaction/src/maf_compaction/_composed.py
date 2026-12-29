@@ -180,6 +180,7 @@ from ._record_replay import (
     match_members,
     miss_reason,
     repeated_edits,
+    repeats_built_on,
     replacement_identity,
     source_key,
     source_key_lineage,
@@ -2382,6 +2383,13 @@ def _included_key(base: ReplayView, message: Message) -> str:
     if base.key_cache is None:
         return _message_key(message, as_included=True)
     return base.key_cache.key(message, as_included=True, retain=False)
+
+
+def _written_keys(edit: RecordEdit) -> set[str]:
+    """Fingerprint the records a merge writes."""
+    assert edit.text is not None
+    records = merged_record_messages(edit.text, source_key_lineage(edit.sources))
+    return {ReplayView([record]).message_key(0) for record in records}
 
 
 def _record_values(bodies: list[str]) -> set[str]:
@@ -7648,6 +7656,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         repeated = (
             frozenset[int]() if reshape_only else repeated_edits(self._record_order, drops_due)
         )
+        built_on: frozenset[int] | None = None
         self._batch_compared.clear()
         for edit_index, edit in enumerate(self._record_order):
             if edit_index < applied_until or (reshape_only and edit.text is not None):
@@ -7700,8 +7709,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             view = candidates.get(prerequisites)
             # A repeated merge is left to its later copy. What it restores and sheds on the
             # list itself still runs here; a copy of the list is not made for it. One that
-            # would set a held output aside is compared: the outputs it requires are checked.
-            repeat = edit_index in repeated and not record_indices
+            # would set held outputs aside is compared where an edit built on it is not repeated
+            # after its last copy: the walk has to check that edit's output is written again.
+            repeat = edit_index in repeated
+            if repeat and record_indices:
+                if built_on is None:
+                    built_on = repeats_built_on(self._record_order, repeated, _written_keys)
+                repeat = edit_index not in built_on
             if repeat and view is None and prerequisites != base.needs_copy:
                 if self._replay_staging(base, edit, record_indices) is None:
                     view = candidates[prerequisites] = base

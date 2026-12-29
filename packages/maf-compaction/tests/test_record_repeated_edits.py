@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import json
 import random
+from collections import Counter
 from dataclasses import replace
 
 import pytest
@@ -27,7 +28,12 @@ from test_record_window_key import _conversation, _longer, _merged, _restored, _
 
 from maf_compaction import ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy, _composed
 from maf_compaction._pass_seconds import WalkCount
-from maf_compaction._record_replay import RecordEdit, ReplayView, repeated_edits
+from maf_compaction._record_replay import (
+    RecordEdit,
+    ReplayView,
+    repeated_edits,
+    repeats_built_on,
+)
 from maf_compaction._toolsummary import (
     RECORD_DROP_EXCLUDE_REASON,
     consolidatable_record_groups,
@@ -394,31 +400,170 @@ async def test_a_repeated_merge_restores_its_summary_and_sheds_before_the_later_
     assert _sent_texts(later) == _sent_texts(messages)
 
 
-async def test_a_repeated_merge_that_sets_a_held_record_aside_is_compared(
+def _walks_of_a_held_list(
+    monkeypatch: pytest.MonkeyPatch, messages: list[Message], journal: list[RecordEdit]
+) -> list[tuple[bool, list[str], Counter[WalkCount]]]:
+    """Walk ``journal`` over a list holding its written records beside their sources.
+
+    With the repeats left out, then with every edit compared.
+    """
+    for message in messages:
+        if message.additional_properties.get(EXCLUDED_KEY):
+            set_excluded(message, excluded=False)
+    stored = [message.to_dict() for message in messages]
+    walks = []
+    for compare_all in (False, True):
+        walker = _strategy(_Summarizer(), budget=100_000, share=0.001, cap=None)
+        walker._record_order = list(journal)
+        if compare_all:
+            monkeypatch.setattr(_composed, "repeated_edits", lambda *_: frozenset[int]())
+        replayed = [Message.from_dict(message) for message in stored]
+        changed = walker._replay_record_edits(replayed)
+        walks.append((changed, _sent_texts(replayed), Counter(walker._walk_counts)))
+    return walks
+
+
+async def test_a_repeated_merge_is_left_out_on_a_list_holding_its_record(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The list holds the written record beside its sources: the walk checks what it requires."""
     strategy = _strategy(_Summarizer(), budget=100_000, share=0.001, cap=None)
     messages: list[Message] = _longer()
     assert await _merge_first_two(strategy, messages) == "accepted"
     kept = _restored(strategy)._record_order[0]
     journal = [replace(kept, window="0" * 64), kept]
     assert repeated_edits(journal) == frozenset({0})
-    for message in messages:
-        if message.additional_properties.get(EXCLUDED_KEY):
-            set_excluded(message, excluded=False)
-    stored = [message.to_dict() for message in messages]
-    counts = []
-    for compare_all in (False, True):
-        walker = _strategy(_Summarizer(), budget=100_000, share=0.001, cap=None)
-        walker._record_order = list(journal)
-        if compare_all:
-            monkeypatch.setattr(_composed, "repeated_edits", lambda *_: frozenset[int]())
-        walker._replay_record_edits([Message.from_dict(message) for message in stored])
-        counts.append(walker._walk_counts)
 
-    assert counts[0][WalkCount.TRIED] and not counts[0][WalkCount.REPEATED]
-    assert counts[0] == counts[1]
+    left_out, compared = _walks_of_a_held_list(monkeypatch, messages, journal)
+
+    assert left_out[:2] == compared[:2]
+    assert left_out[0]
+    assert left_out[2][WalkCount.REPEATED] == left_out[2][WalkCount.WALKS]
+    assert not compared[2][WalkCount.REPEATED]
+
+
+async def test_a_repeated_merge_a_held_record_is_built_on_is_compared(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Comparing it requires the second merge's record again, which refuses this walk."""
+    strategy = _strategy(_Summarizer(), budget=100_000, share=0.001, cap=None)
+    messages: list[Message] = _longer()
+    assert await _merge_first_two(strategy, messages) == "accepted"
+    assert await _merge_first_two(strategy, messages) == "accepted"
+    first, second = _restored(strategy)._record_order
+    journal = [first, second, replace(first)]
+    assert repeated_edits(journal) == frozenset({0})
+
+    left_out, compared = _walks_of_a_held_list(monkeypatch, messages, journal)
+
+    assert left_out == compared
+    assert not left_out[0]
+    assert left_out[2][WalkCount.TRIED] and not left_out[2][WalkCount.REPEATED]
+
+
+async def test_a_chain_repeated_whole_is_left_out_on_a_list_holding_its_records(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The second merge is asked for again by its own later copy."""
+    strategy = _strategy(_Summarizer(), budget=100_000, share=0.001, cap=None)
+    messages: list[Message] = _longer()
+    assert await _merge_first_two(strategy, messages) == "accepted"
+    assert await _merge_first_two(strategy, messages) == "accepted"
+    first, second = _restored(strategy)._record_order
+    journal = [first, second, replace(first), replace(second)]
+
+    left_out, compared = _walks_of_a_held_list(monkeypatch, messages, journal)
+
+    assert left_out[:2] == compared[:2]
+    assert left_out[0]
+    assert left_out[2][WalkCount.REPEATED] and not compared[2][WalkCount.REPEATED]
+
+
+@pytest.mark.parametrize(
+    ("order", "built_on"),
+    [
+        pytest.param("aa", set[int](), id="nothing between"),
+        pytest.param("aba", {0}, id="not repeated"),
+        pytest.param("abab", set[int](), id="repeated whole"),
+        pytest.param("ababa", {0, 2}, id="last copy before the merge's"),
+        pytest.param("abcab", {0, 1}, id="through an edit it holds"),
+        pytest.param("abcabc", set[int](), id="longer chain repeated whole"),
+    ],
+)
+def test_a_repeat_is_built_on_by_an_edit_not_repeated_after_it(
+    order: str, built_on: set[int]
+) -> None:
+    """Each merge of the chain keeps the record the one before it wrote."""
+    chain = {
+        "a": _edit(["r0", "r1"], "a"),
+        "b": _edit(["a", "r2"], "b"),
+        "c": _edit(["b", "r3"], "c"),
+    }
+    edits = [replace(chain[name]) for name in order]
+    repeated = repeated_edits(edits)
+
+    assert repeats_built_on(edits, repeated, lambda edit: {str(edit.text)}) == built_on
+
+
+def _built_on_by_gap(edits: list[RecordEdit], repeated: frozenset[int]) -> set[int]:
+    """The rule written out gap by gap: each edit's text is the one record it wrote."""
+
+    def last(index: int) -> int:
+        return max(at for at, edit in enumerate(edits) if edit == edits[index])
+
+    built_on: set[int] = set()
+    for index in sorted(repeated, reverse=True):
+        for at in range(index + 1, last(index)):
+            if edits[index].text in edits[at].members and (
+                at not in repeated or last(at) < last(index) or at in built_on
+            ):
+                built_on.add(index)
+    return built_on
+
+
+def test_one_reading_of_the_journal_finds_what_the_rule_gap_by_gap_does() -> None:
+    rng = random.Random(3370)
+    found = 0
+    for _ in range(2_000):
+        merges = [_edit(["r0", "r1"], "m0")]
+        for index in range(1, 5):
+            kept = rng.sample([f"m{at}" for at in range(index)] + ["r2", "r3"], 2)
+            merges.append(_edit(kept, f"m{index}"))
+        edits = [replace(rng.choice(merges)) for _ in range(rng.randint(2, 14))]
+        drops = [at for at in range(len(edits)) if rng.random() < 0.05]
+        repeated = repeated_edits(edits, drops)
+
+        built_on = repeats_built_on(edits, repeated, lambda edit: {str(edit.text)})
+
+        assert built_on == _built_on_by_gap(edits, repeated)
+        found += bool(built_on)
+    assert found > 100
+
+
+def test_built_on_merges_are_found_without_reading_every_gap() -> None:
+    class Members(list[str]):
+        reads = 0
+
+        def __iter__(self):
+            Members.reads += 1
+            return super().__iter__()
+
+    asked: list[RecordEdit] = []
+
+    def written(edit: RecordEdit) -> set[str]:
+        asked.append(edit)
+        return {str(edit.text)}
+
+    reads = []
+    for copies in (100, 200):
+        edits = [replace(_edit([], "a"), members=Members(["r0", "r1"])) for _ in range(copies)]
+        repeated = frozenset(range(copies - 1))
+        Members.reads = 0
+        asked.clear()
+        assert not repeats_built_on(edits, repeated, written)
+        assert len(asked) == 1
+        reads.append(Members.reads)
+
+    assert reads[1] == 2 * reads[0]
 
 
 async def test_repeated_merges_with_the_same_prerequisites_read_the_list_once(

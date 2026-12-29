@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from bisect import bisect_right
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence, Set
 from copy import copy
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, cast
@@ -125,6 +125,47 @@ def repeated_edits(edits: Sequence[RecordEdit], drops: Collection[int] = ()) -> 
         for member in edit.members:
             kept[member] = index
     return frozenset(repeats)
+
+
+def repeats_built_on(
+    edits: Sequence[RecordEdit],
+    repeated: Collection[int],
+    written: Callable[[RecordEdit], Set[str]],
+) -> frozenset[int]:
+    """Positions in ``repeated`` that an edit not repeated after their last copy is built on.
+
+    ``repeated`` is what :func:`repeated_edits` gave, and ``written`` gives the fingerprints of
+    the records a merge writes. An edit before a merge's last copy that keeps one of those
+    records is built on it, and so is an edit built on that one.
+
+    On a list that holds such an edit's own written record, comparing the merge sets the record
+    aside and requires it to be written again, and a walk that does not is taken back. An edit
+    repeated after the last copy is asked for there. One that is not is behind the last copy in
+    the journal, which alone does not ask for it.
+    """
+    last: dict[tuple[tuple[str, ...], str | None, str | tuple[str, ...]], int] = {}
+    records: dict[tuple[tuple[str, ...], str | None, str | tuple[str, ...]], Set[str]] = {}
+    # For each fingerprint, the first position from which some edit that keeps it is not asked
+    # for again: the edit's last copy, or the edit itself where the walk compares it.
+    asked_until: dict[str, int] = {}
+    built_on: set[int] = set()
+    for index in range(len(edits) - 1, -1, -1):
+        edit = edits[index]
+        until = index
+        if edit.text is not None:
+            text = edit.text if isinstance(edit.text, str) else tuple(edit.text)
+            key = (tuple(edit.members), source_key_lineage(edit.sources), text)
+            copy_at = last.setdefault(key, index)
+            if index in repeated:
+                if key not in records:
+                    records[key] = written(edit)
+                if any(asked_until.get(record, copy_at) < copy_at for record in records[key]):
+                    built_on.add(index)
+                else:
+                    until = copy_at
+        for member in edit.members:
+            asked_until[member] = min(until, asked_until.get(member, until))
+    return frozenset(built_on)
 
 
 def edits_from_state(entries: Collection[dict[str, Any]]) -> list[RecordEdit]:
