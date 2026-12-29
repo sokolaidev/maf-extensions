@@ -6,6 +6,7 @@ needed to put the records back, and the earlier one costs a comparison on every 
 
 from __future__ import annotations
 
+import copy
 import random
 from dataclasses import replace
 
@@ -18,7 +19,8 @@ from agent_framework._compaction import (
     set_excluded,
 )
 from test_combined_note_followups import _merge_first_two, _round, _shed
-from test_record_budget import _history, _record_pair, _strategy, _Summarizer
+from test_record_budget import _history, _record_pair, _sent, _strategy, _Summarizer
+from test_record_replay_per_pass import _unmatched
 from test_record_window_key import _conversation, _longer, _merged, _restored, _sent_texts
 
 from maf_compaction import ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy, _composed
@@ -439,3 +441,21 @@ async def test_repeated_merges_with_the_same_prerequisites_read_the_list_once(
     assert (
         sum(any(edit is repeat for repeat in repeats) for edit in read) == counts[WalkCount.WALKS]
     )
+
+
+async def test_a_repeated_merge_a_batch_compared_is_not_counted_as_left_out() -> None:
+    """A run of merges on one view compares the edits that follow its first, a repeat too."""
+    strategy, _, handed = await _unmatched(0, merges=3)
+    reshape, first, second, third = strategy._record_order
+    plain = copy.deepcopy(handed)
+    assert strategy._replay_record_edits(plain)
+    strategy._record_order = [reshape, first, replace(second, window="0" * 64), second, third]
+    assert repeated_edits(strategy._record_order) == frozenset({2})
+    strategy._walk_counts.clear()
+    later = copy.deepcopy(handed)
+
+    assert strategy._replay_record_edits(later)
+
+    assert strategy._batch_compared == {2}
+    assert not strategy._walk_counts[WalkCount.REPEATED]
+    assert _sent(later) == _sent(plain)

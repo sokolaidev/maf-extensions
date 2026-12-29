@@ -3263,6 +3263,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._compared_released = False
         # The edits a walk in hand found by their records: keyed for good only once it stands.
         self._rekeyed: list[RecordEdit] = []
+        # Journal positions the walk in hand compared as one of a batch of merges.
+        self._batch_compared: set[int] = set()
         self._saved_view: dict[str, Any] | None = None
         self._saved_view_source = PASS_MODE_SAVED
         self._calls_resumed = 0
@@ -7638,6 +7640,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         repeated = (
             frozenset[int]() if reshape_only else repeated_edits(self._record_order, drops_due)
         )
+        self._batch_compared.clear()
         for edit_index, edit in enumerate(self._record_order):
             if edit_index < applied_until or (reshape_only and edit.text is not None):
                 continue
@@ -7691,13 +7694,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             # list itself still runs here; a copy of the list is not made for it. One that
             # would set a held output aside is compared: the outputs it requires are checked.
             repeat = edit_index in repeated and not record_indices
-            if repeat and view is None and prerequisites not in base.needs_copy:
+            if repeat and view is None and prerequisites != base.needs_copy:
                 if self._replay_staging(base, edit, record_indices) is None:
                     view = candidates[prerequisites] = base
                 else:
-                    base.needs_copy.add(prerequisites)
+                    base.needs_copy = prerequisites
             if repeat and view is not base:
-                counts[WalkCount.REPEATED] += 1
+                counts[WalkCount.REPEATED] += edit_index not in self._batch_compared
                 continue
             if view is None:
                 # A staged view is a copy of the list, so one is kept; the base costs nothing.
@@ -7720,7 +7723,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         restored_summaries.clear()
                         changed = True
             if repeat:
-                counts[WalkCount.REPEATED] += 1
+                counts[WalkCount.REPEATED] += edit_index not in self._batch_compared
                 continue
             counts[WalkCount.TRIED] += 1
             matched = self._match_record_edit(view, edit)
@@ -7916,6 +7919,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if index != start:
                 # The first was compared and counted by the walk that found its window.
                 self._walk_counts[WalkCount.TRIED] += 1
+                self._batch_compared.add(index)
                 match = match_edit(
                     view.messages,
                     eligible,
