@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.47.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.46.4...maf-compaction-v0.47.0) (2026-12-29)
+
+
+### Features
+
+* **maf-compaction:** renew a background worker's prompt-judging budget at each of its rounds ([#3762](https://github.com/sokolaidev/maf-extensions/issues/3762)) ([369e63b](https://github.com/sokolaidev/maf-extensions/commit/369e63b28f11ae0bd8dbe8ed703b3eac2ed2ac1d))
+
 ## [0.46.4](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.46.3...maf-compaction-v0.46.4) (2026-12-29)
 
 
