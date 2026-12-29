@@ -11,13 +11,14 @@ from dataclasses import replace
 
 import pytest
 from agent_framework import Message
-from test_combined_note_followups import _merge_first_two
-from test_record_budget import _strategy, _Summarizer
+from agent_framework._compaction import EXCLUDED_KEY, annotate_message_groups, group_messages
+from test_combined_note_followups import _merge_first_two, _round, _shed
+from test_record_budget import _history, _record_pair, _strategy, _Summarizer
 from test_record_window_key import _conversation, _longer, _merged, _restored, _sent_texts
 
 from maf_compaction import ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy, _composed
 from maf_compaction._pass_seconds import WalkCount
-from maf_compaction._record_replay import RecordEdit, repeated_edits
+from maf_compaction._record_replay import RecordEdit, ReplayView, repeated_edits
 
 pytestmark = pytest.mark.anyio
 
@@ -270,3 +271,109 @@ def test_one_reading_of_the_journal_finds_what_comparing_every_gap_does() -> Non
         assert found == _by_definition(edits, drops), (edits, drops)
         seen.add(found)
     assert len(seen) > 20
+
+
+async def test_no_copy_of_the_list_is_made_for_a_repeated_merge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its saved summary is not on the list, so comparing it would take a copy of the list."""
+    strategy, merged = await _merged()
+    cold = _restored(strategy)
+    repeated = replace(cold._record_order[0], summaries=["summary-the-list-lacks"], window="0" * 64)
+    cold._record_order.insert(0, repeated)
+    composed = ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+    staged: list[RecordEdit] = []
+    build = composed._record_replay_view
+
+    def building(self, base, edit, record_indices):
+        staged.append(edit)
+        return build(self, base, edit, record_indices)
+
+    monkeypatch.setattr(composed, "_record_replay_view", building)
+    later = _conversation()
+    assert cold._replay_staging(ReplayView(later), repeated, set()) is not None
+    cold._walk_counts.clear()
+
+    assert cold._replay_record_edits(later)
+
+    assert _sent_texts(later) == merged
+    counts = cold._walk_counts
+    assert counts[WalkCount.REPEATED] == counts[WalkCount.WALKS]
+    assert not counts[WalkCount.STAGED]
+    assert not any(edit is repeated for edit in staged)
+
+
+_FACTS = "source-user"
+_SUMMARY = "held-summary"
+
+
+def _summarized() -> list[Message]:
+    """A long user turn, then two records with a tool round between them."""
+    messages = _history(0)
+    closing = messages.pop()
+    return [
+        *messages,
+        Message("user", ["Facts. " * 1000], message_id=_FACTS),
+        Message("assistant", ["Noted."], message_id="noted"),
+        *_record_pair(0),
+        *_round("ta"),
+        *_record_pair(1),
+        closing,
+    ]
+
+
+async def test_a_repeated_merge_restores_its_summary_and_sheds_before_the_later_is_reached(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    strategy = _strategy(_Summarizer(), budget=100_000, share=0.001, cap=None)
+    messages = _summarized()
+    annotate_message_groups(messages)
+    turn = next(
+        group
+        for group in group_messages(messages)
+        if messages[group["start_index"]].message_id == _FACTS
+    )
+    strategy.user_turns._replace(messages, [turn], "Facts.", summary_id=_SUMMARY)
+    _shed(strategy, messages, "ta")
+    strategy._shed_ids |= {"ta_call", "ta_res"}
+    assert await _merge_first_two(strategy, messages) == "accepted"
+    cold = _restored(strategy)
+    kept = cold._record_order[0]
+    assert kept.summaries == [_SUMMARY] and kept.shed_ids == ["ta_call", "ta_res"]
+    repeated = replace(kept, window="0" * 64)
+    cold._record_order.insert(0, repeated)
+    later = _summarized()
+    composed = ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+    keep_shedding, match = composed._keep_shedding, composed._match_record_edit
+    seen: list[tuple[str, bool, bool]] = []
+
+    def state(step: str) -> None:
+        by_id = {message.message_id: message for message in later}
+        seen.append(
+            (
+                step,
+                _SUMMARY in by_id,
+                bool(by_id["ta_res"].additional_properties.get(EXCLUDED_KEY)),
+            )
+        )
+
+    def shedding(self, messages, *, edit=None, **kwargs):
+        changed = keep_shedding(self, messages, edit=edit, **kwargs)
+        if edit is repeated:
+            assert messages is later
+            state("repeated shed")
+        return changed
+
+    def matching(self, view, edit):
+        assert edit is not repeated
+        state("later compared")
+        return match(self, view, edit)
+
+    monkeypatch.setattr(composed, "_keep_shedding", shedding)
+    monkeypatch.setattr(composed, "_match_record_edit", matching)
+
+    assert cold._replay_record_edits(later)
+
+    # On the list itself, at the repeated merge's place: before the later one is compared.
+    assert seen[:2] == [("repeated shed", True, True), ("later compared", True, True)]
+    assert _sent_texts(later) == _sent_texts(messages)

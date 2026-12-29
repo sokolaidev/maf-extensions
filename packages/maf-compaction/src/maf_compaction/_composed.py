@@ -7690,11 +7690,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             # A repeated merge is left to its later copy. What it restores and sheds on the
             # list itself still runs here; a copy of the list is not made for it.
             repeat = edit_index in repeated
-            if repeat and (
-                view is not base
-                if view is not None
-                else self._replay_staging(base, edit, record_indices) is not None
-            ):
+            if repeat and view is None:
+                if self._replay_staging(base, edit, record_indices) is None:
+                    view = candidates[prerequisites] = base
+            if repeat and view is not base:
                 counts[WalkCount.REPEATED] += 1
                 continue
             if view is None:

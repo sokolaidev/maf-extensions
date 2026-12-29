@@ -92,51 +92,35 @@ def repeated_edits(edits: Sequence[RecordEdit], drops: Collection[int] = ()) -> 
     reshape writes from the records it finds, and an edit with no lineage or no fingerprints
     says too little: neither is a repeat.
 
-    Each round reads every edit's fingerprints once, and a round follows only when the one
-    before kept an edit it had taken for a repeat.
+    Whether an edit is a repeat depends only on the edits after it, so the journal is read
+    once, from its end.
     """
+    due = sorted(drops)
     latest: dict[tuple[tuple[str, ...], str, str | tuple[str, ...]], int] = {}
-    earlier: dict[int, int] = {}
+    # The nearest compared edit after the one in hand that keeps each fingerprint, or none.
+    kept: dict[str, int] = {}
+    unreadable = len(edits)
+    repeats: set[int] = set()
     for index in range(len(edits) - 1, -1, -1):
         edit = edits[index]
         lineage = source_key_lineage(edit.sources) if edit.text is not None else None
-        if edit.text is None or lineage is None or not edit.members:
-            continue
-        text = edit.text if isinstance(edit.text, str) else tuple(edit.text)
-        key = (tuple(edit.members), lineage, text)
-        if key in latest:
-            earlier[latest[key]] = index
-        latest[key] = index
-    due = sorted(drops)
-    repeats = {
-        index
-        for later, index in earlier.items()
-        if bisect_right(due, index) == bisect_right(due, later)
-    }
-    while repeats:
-        kept: dict[str, int] = {}
-        unreadable = -1
-        needed: set[int] = set()
-        for index, edit in enumerate(edits):
-            before = earlier.get(index)
+        if edit.text is not None and lineage is not None and edit.members:
+            text = edit.text if isinstance(edit.text, str) else tuple(edit.text)
+            key = (tuple(edit.members), lineage, text)
+            later = latest.get(key)
+            latest[key] = index
             if (
-                before is not None
-                and before in repeats
-                and (
-                    unreadable > before
-                    or any(kept.get(member, -1) > before for member in edit.members)
-                )
+                later is not None
+                and unreadable >= later
+                and bisect_right(due, index) == bisect_right(due, later)
+                and all(kept.get(member, later) >= later for member in edit.members)
             ):
-                needed.add(before)
-            if index in repeats:
+                repeats.add(index)
                 continue
-            if not edit.members:
-                unreadable = index
-            for member in edit.members:
-                kept[member] = index
-        if not needed:
-            break
-        repeats -= needed
+        if not edit.members:
+            unreadable = index
+        for member in edit.members:
+            kept[member] = index
     return frozenset(repeats)
 
 
