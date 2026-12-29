@@ -144,6 +144,7 @@ from ._prompt_judging import (
     prompt_operation,
     prompt_pass,
     prompt_sources,
+    renew_background_budget,
     source_guard,
 )
 from ._record_diagnostics import (
@@ -8891,6 +8892,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     self._pending_merges.remove(item)
             if merged:
                 groups, _, over = await off_loop(survey)
+                renew_background_budget()
         if resumed:
             self._batch_resume = None
             return changed
@@ -9018,6 +9020,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 changed = True
                 across = None
                 groups, _, over = await off_loop(survey)
+                renew_background_budget()
                 layout = prompt_digest, limit, len(groups), chain(0, len(groups))
                 self._batch_resume = None
                 cursor = 0

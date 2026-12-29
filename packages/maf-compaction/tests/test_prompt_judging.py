@@ -324,6 +324,44 @@ async def test_background_judges_before_generation_and_revalidates_apply(mutatio
         await work.close()
 
 
+async def test_each_round_of_a_background_worker_has_the_whole_request_budget():
+    """Five rounds of one merge request each, under a budget of one request."""
+    model = _Summarizer()
+    strategy, work, _ = await prepared(model, records=24)
+    strategy.record_request_input_tokens = 1_200
+    judge = Judge()
+    judging = controller(judge, max_requests=1)
+    strategy.user_turns.prompt_judging = judging
+    try:
+        await work.start(tool_reply())
+        await running(work)
+    finally:
+        await work.close()
+
+    assert len(model.merges) == 5, "the premise: a worker of several rounds"
+    assert [row.reason for row in judging.observations] == ["decided"] * 5
+    assert len(judge.calls) == 5
+
+
+@pytest.mark.parametrize("background", [True, False])
+async def test_a_renewed_budget_bounds_each_round_of_a_background_pass_only(background):
+    judge = Judge()
+    judging = controller(judge, max_requests=2)
+
+    async def round_of_three(name):
+        rows = [await judging.evaluate("merge", 0, "instructions", f"{name}{i}") for i in range(3)]
+        return [row.reason for row in rows]
+
+    with judging.scope(background=background):
+        first = await round_of_three("first")
+        prompt_judging_module.renew_background_budget()
+        second = await round_of_three("second")
+
+    assert first == ["decided", "decided", "request_budget"]
+    assert second == (first if background else ["request_budget"] * 3)
+    prompt_judging_module.renew_background_budget()
+
+
 async def test_reject_background_keeps_history_and_makes_no_generation():
     strategy, work, history = await prepared()
     judge = Judge("reject")
