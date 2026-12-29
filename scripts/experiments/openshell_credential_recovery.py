@@ -838,13 +838,13 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                     client, profile, initial, failed, minted=mint, record=record
                 )
                 current_target = await asyncio.to_thread(authority.refresh_target, current_target)
+                await attest()
+                if await capture("replacement") == evidence["references"]["saved"]:
+                    raise RuntimeError("reauthorization reused the saved reference")
                 if before_expiry:
                     await check(
                         "saved_refused_before_delivery", "saved", ["credential_unavailable"]
                     )
-                await attest()
-                if await capture("replacement") == evidence["references"]["saved"]:
-                    raise RuntimeError("reauthorization reused the saved reference")
                 await check(
                     "replacement_grant_reaches_origin",
                     "replacement",
