@@ -6,6 +6,7 @@ needed to put the records back, and the earlier one costs a comparison on every 
 
 from __future__ import annotations
 
+import random
 from dataclasses import replace
 
 import pytest
@@ -14,7 +15,7 @@ from test_combined_note_followups import _merge_first_two
 from test_record_budget import _strategy, _Summarizer
 from test_record_window_key import _conversation, _longer, _merged, _restored, _sent_texts
 
-from maf_compaction import _composed
+from maf_compaction import ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy, _composed
 from maf_compaction._pass_seconds import WalkCount
 from maf_compaction._record_replay import RecordEdit, repeated_edits
 
@@ -69,7 +70,7 @@ async def test_leaving_a_repeated_merge_out_sends_what_trying_it_first_does(
 
     control = _strategy(_Summarizer(), budget=100_000, share=0.001, cap=None)
     control._record_order = list(journal)
-    monkeypatch.setattr(_composed, "repeated_edits", lambda _: frozenset[int]())
+    monkeypatch.setattr(_composed, "repeated_edits", lambda *_: frozenset[int]())
     tried_first = _longer()
     assert control._replay_record_edits(tried_first)
     assert _sent_texts(later) == _sent_texts(tried_first) != sent
@@ -86,7 +87,10 @@ async def test_a_repeated_chain_is_left_to_its_later_copy() -> None:
     assert cold._replay_record_edits(later)
 
     assert _sent_texts(later) == sent
-    assert cold._walk_counts[WalkCount.REPEATED] == 2 * cold._walk_counts[WalkCount.WALKS]
+    counts = cold._walk_counts
+    # The second's record is not on the list yet, so the walk rules it out before it asks.
+    assert counts[WalkCount.REPEATED] == counts[WalkCount.GONE] == counts[WalkCount.WALKS]
+    assert counts[WalkCount.TRIED] == counts[WalkCount.MATCHED] == 2
 
 
 async def test_a_merge_of_the_same_records_into_other_text_is_not_a_repeat() -> None:
@@ -175,3 +179,94 @@ def test_a_merge_into_parts_is_a_repeat_of_one_into_the_same_parts() -> None:
     ]
 
     assert repeated_edits(edits) == frozenset({0})
+
+
+async def test_a_repeated_merge_still_restores_and_sheds_on_the_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the comparison is left out: what the edit does to the list before it still runs."""
+    strategy, _ = await _merged()
+    cold = _restored(strategy)
+    repeated = replace(cold._record_order[0], window="0" * 64)
+    cold._record_order.insert(0, repeated)
+    composed = ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+    shed: list[RecordEdit | None] = []
+    compared: list[RecordEdit] = []
+    keep_shedding, match = composed._keep_shedding, composed._match_record_edit
+
+    def shedding(self, messages, *, edit=None, **kwargs):
+        shed.append(edit)
+        return keep_shedding(self, messages, edit=edit, **kwargs)
+
+    def matching(self, view, edit):
+        compared.append(edit)
+        return match(self, view, edit)
+
+    monkeypatch.setattr(composed, "_keep_shedding", shedding)
+    monkeypatch.setattr(composed, "_match_record_edit", matching)
+
+    assert cold._replay_record_edits(_conversation())
+
+    assert any(edit is repeated for edit in shed)
+    assert not any(edit is repeated for edit in compared)
+
+
+@pytest.mark.parametrize("drop", [1, 2])
+def test_a_record_put_back_between_the_two_keeps_the_earlier(drop: int) -> None:
+    edits = [_edit(["a", "b"]), _edit(["c", "d"], "other"), _edit(["a", "b"])]
+
+    assert repeated_edits(edits, [drop]) == frozenset()
+
+
+@pytest.mark.parametrize("drop", [0, 3])
+def test_a_record_put_back_before_or_after_both_does_not_keep_it(drop: int) -> None:
+    edits = [_edit(["a", "b"]), _edit(["c", "d"], "other"), _edit(["a", "b"])]
+
+    assert repeated_edits(edits, [drop]) == frozenset({0})
+
+
+def _by_definition(edits: list[RecordEdit], drops: list[int]) -> frozenset[int]:
+    """The rule read off its definition, every gap compared whole."""
+    later: dict[int, int] = {}
+    for index, edit in enumerate(edits):
+        if edit.text is None or not edit.members:
+            continue
+        for after in range(index + 1, len(edits)):
+            if edits[after] == edit:
+                later[index] = after
+                break
+    repeats = {
+        index for index, after in later.items() if not any(index < drop <= after for drop in drops)
+    }
+    while True:
+        needed = {
+            index
+            for index in repeats
+            if any(
+                between not in repeats
+                and (
+                    not edits[between].members
+                    or set(edits[between].members) & set(edits[index].members)
+                )
+                for between in range(index + 1, later[index])
+            )
+        }
+        if not needed:
+            return frozenset(repeats)
+        repeats -= needed
+
+
+def test_one_reading_of_the_journal_finds_what_comparing_every_gap_does() -> None:
+    choose = random.Random(3370)
+    windows = [["a", "b"], ["b", "c"], ["c", "d"], ["e", "f"], ["a", "b", "c"], []]
+    seen: set[frozenset[int]] = set()
+    for _ in range(2000):
+        edits = [
+            _edit(list(choose.choice(windows)), choose.choice([None, "one", "one", "one", "two"]))
+            for _ in range(choose.randint(2, 9))
+        ]
+        drops = choose.sample(range(len(edits) + 1), choose.choice([0, 0, 1]))
+        found = repeated_edits(edits, drops)
+        assert found == _by_definition(edits, drops), (edits, drops)
+        seen.add(found)
+    assert len(seen) > 20

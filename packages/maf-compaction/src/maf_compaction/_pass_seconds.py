@@ -68,7 +68,8 @@ class WalkCount(StrEnum):
     UNAVAILABLE = "unavailable"
     #: Skipped: one of the edit's member records is gone, so its window cannot match.
     GONE = "gone"
-    #: Skipped: a later merge on the same lineage replaces the same records with the same text.
+    #: Not compared: a later merge on the same lineage replaces the same records with the same
+    #: text. Counted after the three skips above, so it is an edit a walk would have compared.
     REPEATED = "repeated"
     #: Edits for which a copy of the list was staged to rebuild the window they were made on.
     STAGED = "staged"

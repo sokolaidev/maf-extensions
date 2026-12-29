@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from bisect import bisect_right
 from collections.abc import Collection, Iterable, Sequence
 from copy import copy
 from dataclasses import dataclass, field, replace
@@ -76,21 +77,26 @@ def edit_state(edit: RecordEdit, previous: RecordEdit | None) -> dict[str, Any]:
     }
 
 
-def repeated_edits(edits: Sequence[RecordEdit]) -> frozenset[int]:
+def repeated_edits(edits: Sequence[RecordEdit], drops: Collection[int] = ()) -> frozenset[int]:
     """Positions of the merges a later merge repeats, which that later one alone puts back.
 
     Two merges of the same records on the same lineage into the same text write the same
-    records, so a replay needs the later one only. The earlier one stays where an edit between
-    the two, itself not repeated, keeps one of the earlier's records, or keeps no fingerprints
-    to tell by: left out, the earlier would let that edit take the record first. An edit
-    between them that keeps a record the earlier wrote does not hold it: a held record is read
-    as the later merge's, so that edit is not found either way. A reshape writes from the
-    records it finds, and an edit with no lineage or no fingerprints says too little: neither
-    is a repeat.
+    records, so a replay needs the later one only, and it relies on the later one being found:
+    that one was accepted on the list as it stood last. The earlier one stays where an edit
+    between the two, itself not repeated, keeps one of the earlier's records, or keeps no
+    fingerprints to tell by: left out, the earlier would let that edit take the record first.
+    It stays too where one of ``drops``, the positions a dropped record is put back before,
+    lies after it and not after the later one: the drop has nothing to take until the later
+    one has written. An edit between them that keeps a record the earlier wrote does not hold
+    it: a held record is read as the later merge's, so that edit is not found either way. A
+    reshape writes from the records it finds, and an edit with no lineage or no fingerprints
+    says too little: neither is a repeat.
+
+    Each round reads every edit's fingerprints once, and a round follows only when the one
+    before kept an edit it had taken for a repeat.
     """
-    members = [frozenset(edit.members) for edit in edits]
     latest: dict[tuple[tuple[str, ...], str, str | tuple[str, ...]], int] = {}
-    repeats: dict[int, int] = {}
+    earlier: dict[int, int] = {}
     for index in range(len(edits) - 1, -1, -1):
         edit = edits[index]
         lineage = source_key_lineage(edit.sources) if edit.text is not None else None
@@ -99,22 +105,39 @@ def repeated_edits(edits: Sequence[RecordEdit]) -> frozenset[int]:
         text = edit.text if isinstance(edit.text, str) else tuple(edit.text)
         key = (tuple(edit.members), lineage, text)
         if key in latest:
-            repeats[index] = latest[key]
+            earlier[latest[key]] = index
         latest[key] = index
-    while True:
-        needed = [
-            index
-            for index, later in repeats.items()
-            if any(
-                between not in repeats
-                and (not members[between] or not members[between].isdisjoint(members[index]))
-                for between in range(index + 1, later)
-            )
-        ]
+    due = sorted(drops)
+    repeats = {
+        index
+        for later, index in earlier.items()
+        if bisect_right(due, index) == bisect_right(due, later)
+    }
+    while repeats:
+        kept: dict[str, int] = {}
+        unreadable = -1
+        needed: set[int] = set()
+        for index, edit in enumerate(edits):
+            before = earlier.get(index)
+            if (
+                before is not None
+                and before in repeats
+                and (
+                    unreadable > before
+                    or any(kept.get(member, -1) > before for member in edit.members)
+                )
+            ):
+                needed.add(before)
+            if index in repeats:
+                continue
+            if not edit.members:
+                unreadable = index
+            for member in edit.members:
+                kept[member] = index
         if not needed:
-            return frozenset(repeats)
-        for index in needed:
-            del repeats[index]
+            break
+        repeats -= needed
+    return frozenset(repeats)
 
 
 def edits_from_state(entries: Collection[dict[str, Any]]) -> list[RecordEdit]:

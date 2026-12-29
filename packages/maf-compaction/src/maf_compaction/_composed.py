@@ -7635,7 +7635,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # A record that went and came back is taken out and put back by the walk: no change.
         entered = [_is_excluded(m) for m in messages] if self._restored_records else None
         moved = False
-        repeated = repeated_edits(self._record_order)
+        repeated = (
+            frozenset[int]() if reshape_only else repeated_edits(self._record_order, drops_due)
+        )
         for edit_index, edit in enumerate(self._record_order):
             if edit_index < applied_until or (reshape_only and edit.text is not None):
                 continue
@@ -7648,9 +7650,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     restored_summaries.clear()
                     moved = True
                     changed = changed or entered is None
-            if edit_index in repeated:
-                counts[WalkCount.REPEATED] += 1
-                continue
             summaries = tuple(edit.summaries)
             if summaries not in restored_summaries:
                 restored = self.user_turns.replay_summaries(
@@ -7688,6 +7687,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 tuple(sorted(record_indices)),
             )
             view = candidates.get(prerequisites)
+            # A repeated merge is left to its later copy. What it restores and sheds on the
+            # list itself still runs here; a copy of the list is not made for it.
+            repeat = edit_index in repeated
+            if repeat and (
+                view is not base
+                if view is not None
+                else self._replay_staging(base, edit, record_indices) is not None
+            ):
+                counts[WalkCount.REPEATED] += 1
+                continue
             if view is None:
                 # A staged view is a copy of the list, so one is kept; the base costs nothing.
                 for staged in [key for key, kept in candidates.items() if kept is not base]:
@@ -7708,6 +7717,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         candidates.clear()
                         restored_summaries.clear()
                         changed = True
+            if repeat:
+                counts[WalkCount.REPEATED] += 1
+                continue
             counts[WalkCount.TRIED] += 1
             matched = self._match_record_edit(view, edit)
             if matched is None:
@@ -8209,10 +8221,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     return False
         return True
 
-    def _record_replay_view(
+    def _replay_staging(
         self, base: ReplayView, edit: RecordEdit, record_indices: set[int]
-    ) -> ReplayView:
-        """Undo later owned exclusions on copies; the source certificate still authorizes edits."""
+    ) -> tuple[set[str], list[int], set[int]] | None:
+        """What a copy of ``base`` has to undo for ``edit``, or None where ``base`` serves as is.
+
+        The user sources to release, the shed messages to include again, and the later
+        summaries and notes to set aside.
+        """
         user_exclusions = self.user_turns.replay_source_exclusions(base.messages, edit.summaries)
         later_summaries = set(self.user_turns.replay_summary_ids(base.messages)) - set(
             edit.summaries
@@ -8259,7 +8275,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             and not missing_summaries
             and not record_indices
         ):
+            return None
+        return user_exclusions, shed_indices, later_indices
+
+    def _record_replay_view(
+        self, base: ReplayView, edit: RecordEdit, record_indices: set[int]
+    ) -> ReplayView:
+        """Undo later owned exclusions on copies; the source certificate still authorizes edits."""
+        staging = self._replay_staging(base, edit, record_indices)
+        if staging is None:
             return base
+        user_exclusions, shed_indices, later_indices = staging
         invalid_summaries = (
             self.user_turns.invalid_replay_summaries(base.messages, cache=base.summary_cache)
             | base.invalid_summary_ids
