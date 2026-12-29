@@ -504,6 +504,68 @@ def test_a_repeat_is_built_on_by_an_edit_not_repeated_after_it(
     assert repeats_built_on(edits, repeated, lambda edit: {str(edit.text)}) == built_on
 
 
+def _built_on_by_gap(edits: list[RecordEdit], repeated: frozenset[int]) -> set[int]:
+    """The rule written out gap by gap: each edit's text is the one record it wrote."""
+
+    def last(index: int) -> int:
+        return max(at for at, edit in enumerate(edits) if edit == edits[index])
+
+    built_on: set[int] = set()
+    for index in sorted(repeated, reverse=True):
+        for at in range(index + 1, last(index)):
+            if edits[index].text in edits[at].members and (
+                at not in repeated or last(at) < last(index) or at in built_on
+            ):
+                built_on.add(index)
+    return built_on
+
+
+def test_one_reading_of_the_journal_finds_what_the_rule_gap_by_gap_does() -> None:
+    rng = random.Random(3370)
+    found = 0
+    for _ in range(2_000):
+        merges = [_edit(["r0", "r1"], "m0")]
+        for index in range(1, 5):
+            kept = rng.sample([f"m{at}" for at in range(index)] + ["r2", "r3"], 2)
+            merges.append(_edit(kept, f"m{index}"))
+        edits = [replace(rng.choice(merges)) for _ in range(rng.randint(2, 14))]
+        drops = [at for at in range(len(edits)) if rng.random() < 0.05]
+        repeated = repeated_edits(edits, drops)
+
+        built_on = repeats_built_on(edits, repeated, lambda edit: {str(edit.text)})
+
+        assert built_on == _built_on_by_gap(edits, repeated)
+        found += bool(built_on)
+    assert found > 100
+
+
+def test_built_on_merges_are_found_without_reading_every_gap() -> None:
+    class Members(list[str]):
+        reads = 0
+
+        def __iter__(self):
+            Members.reads += 1
+            return super().__iter__()
+
+    asked: list[RecordEdit] = []
+
+    def written(edit: RecordEdit) -> set[str]:
+        asked.append(edit)
+        return {str(edit.text)}
+
+    reads = []
+    for copies in (100, 200):
+        edits = [replace(_edit([], "a"), members=Members(["r0", "r1"])) for _ in range(copies)]
+        repeated = frozenset(range(copies - 1))
+        Members.reads = 0
+        asked.clear()
+        assert not repeats_built_on(edits, repeated, written)
+        assert len(asked) == 1
+        reads.append(Members.reads)
+
+    assert reads[1] == 2 * reads[0]
+
+
 async def test_repeated_merges_with_the_same_prerequisites_read_the_list_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

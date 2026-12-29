@@ -143,25 +143,28 @@ def repeats_built_on(
     repeated after the last copy is asked for there. One that is not is behind the last copy in
     the journal, which alone does not ask for it.
     """
-    copies: dict[int, int] = {}
     last: dict[tuple[tuple[str, ...], str | None, str | tuple[str, ...]], int] = {}
+    records: dict[tuple[tuple[str, ...], str | None, str | tuple[str, ...]], Set[str]] = {}
+    # For each fingerprint, the first position from which some edit that keeps it is not asked
+    # for again: the edit's last copy, or the edit itself where the walk compares it.
+    asked_until: dict[str, int] = {}
     built_on: set[int] = set()
     for index in range(len(edits) - 1, -1, -1):
         edit = edits[index]
-        if edit.text is None:
-            continue
-        text = edit.text if isinstance(edit.text, str) else tuple(edit.text)
-        key = (tuple(edit.members), source_key_lineage(edit.sources), text)
-        copies[index] = last.setdefault(key, index)
-        if index not in repeated:
-            continue
-        records = written(edit)
-        if any(
-            at not in repeated or copies[at] < copies[index] or at in built_on
-            for at in range(index + 1, copies[index])
-            if not records.isdisjoint(edits[at].members)
-        ):
-            built_on.add(index)
+        until = index
+        if edit.text is not None:
+            text = edit.text if isinstance(edit.text, str) else tuple(edit.text)
+            key = (tuple(edit.members), source_key_lineage(edit.sources), text)
+            copy_at = last.setdefault(key, index)
+            if index in repeated:
+                if key not in records:
+                    records[key] = written(edit)
+                if any(asked_until.get(record, copy_at) < copy_at for record in records[key]):
+                    built_on.add(index)
+                else:
+                    until = copy_at
+        for member in edit.members:
+            asked_until[member] = min(until, asked_until.get(member, until))
     return frozenset(built_on)
 
 
