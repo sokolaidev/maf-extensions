@@ -14,6 +14,7 @@ from dataclasses import replace
 import pytest
 from agent_framework import Message
 from agent_framework._compaction import (
+    EXCLUDE_REASON_KEY,
     EXCLUDED_KEY,
     annotate_message_groups,
     group_messages,
@@ -28,7 +29,6 @@ from maf_compaction import ToolResultAndUserTurnAnchoredSummarizationCompactionS
 from maf_compaction._pass_seconds import WalkCount
 from maf_compaction._record_replay import RecordEdit, ReplayView, repeated_edits
 from maf_compaction._toolsummary import (
-    EXCLUDE_REASON_KEY,
     RECORD_DROP_EXCLUDE_REASON,
     consolidatable_record_groups,
     drop_record_groups,
