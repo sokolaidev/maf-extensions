@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from bisect import bisect_right
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence, Set
 from copy import copy
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, cast
@@ -125,6 +125,29 @@ def repeated_edits(edits: Sequence[RecordEdit], drops: Collection[int] = ()) -> 
         for member in edit.members:
             kept[member] = index
     return frozenset(repeats)
+
+
+def repeat_is_built_on(edits: Sequence[RecordEdit], index: int, written: Set[str]) -> bool:
+    """Whether an edit before the next copy of the merge at ``index`` keeps a record it wrote.
+
+    ``written`` is the fingerprints of the records that merge writes.
+
+    On a list that holds that edit's own written record, comparing the earlier copy sets the
+    record aside and requires it to be written again, and a walk that does not is taken back.
+    The later copy alone does not ask for it: the edit is behind it in the journal.
+    """
+    edit = edits[index]
+    lineage = source_key_lineage(edit.sources)
+    for later in edits[index + 1 :]:
+        if (
+            later.members == edit.members
+            and later.text == edit.text
+            and source_key_lineage(later.sources) == lineage
+        ):
+            return False
+        if not written.isdisjoint(later.members):
+            return True
+    return False
 
 
 def edits_from_state(entries: Collection[dict[str, Any]]) -> list[RecordEdit]:

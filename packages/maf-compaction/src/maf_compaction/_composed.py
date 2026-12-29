@@ -179,6 +179,7 @@ from ._record_replay import (
     match_edit,
     match_members,
     miss_reason,
+    repeat_is_built_on,
     repeated_edits,
     replacement_identity,
     source_key,
@@ -7699,8 +7700,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             view = candidates.get(prerequisites)
             # A repeated merge is left to its later copy. What it restores and sheds on the
             # list itself still runs here; a copy of the list is not made for it. One that
-            # would set a held output aside is compared: the outputs it requires are checked.
-            repeat = edit_index in repeated and not record_indices
+            # would set held outputs aside is compared where an edit before that copy builds on
+            # it: the walk has to check that edit's output is written again.
+            repeat = edit_index in repeated and not (
+                record_indices and self._repeat_is_built_on(edit_index)
+            )
             if repeat and view is None and prerequisites != base.needs_copy:
                 if self._replay_staging(base, edit, record_indices) is None:
                     view = candidates[prerequisites] = base
@@ -8146,6 +8150,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if identity is not None:
                 reshapes[identity] = replacement
         return reshapes
+
+    def _repeat_is_built_on(self, edit_index: int) -> bool:
+        """Whether an edit before a repeated merge's next copy replaces a record it wrote."""
+        edit = self._record_order[edit_index]
+        assert edit.text is not None
+        written = {
+            ReplayView([record]).message_key(0)
+            for record in merged_record_messages(edit.text, source_key_lineage(edit.sources))
+        }
+        return repeat_is_built_on(self._record_order, edit_index, written)
 
     def _held_record_replacements(self, base: ReplayView, edit_index: int) -> set[int] | None:
         if base.record_index is None:

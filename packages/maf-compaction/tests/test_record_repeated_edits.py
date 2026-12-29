@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import json
 import random
+from collections import Counter
 from dataclasses import replace
 
 import pytest
@@ -394,31 +395,64 @@ async def test_a_repeated_merge_restores_its_summary_and_sheds_before_the_later_
     assert _sent_texts(later) == _sent_texts(messages)
 
 
-async def test_a_repeated_merge_that_sets_a_held_record_aside_is_compared(
+def _walks_of_a_held_list(
+    monkeypatch: pytest.MonkeyPatch, messages: list[Message], journal: list[RecordEdit]
+) -> list[tuple[bool, list[str], Counter[WalkCount]]]:
+    """Walk ``journal`` over a list holding its written records beside their sources.
+
+    With the repeats left out, then with every edit compared.
+    """
+    for message in messages:
+        if message.additional_properties.get(EXCLUDED_KEY):
+            set_excluded(message, excluded=False)
+    stored = [message.to_dict() for message in messages]
+    walks = []
+    for compare_all in (False, True):
+        walker = _strategy(_Summarizer(), budget=100_000, share=0.001, cap=None)
+        walker._record_order = list(journal)
+        if compare_all:
+            monkeypatch.setattr(_composed, "repeated_edits", lambda *_: frozenset[int]())
+        replayed = [Message.from_dict(message) for message in stored]
+        changed = walker._replay_record_edits(replayed)
+        walks.append((changed, _sent_texts(replayed), Counter(walker._walk_counts)))
+    return walks
+
+
+async def test_a_repeated_merge_is_left_out_on_a_list_holding_its_record(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The list holds the written record beside its sources: the walk checks what it requires."""
     strategy = _strategy(_Summarizer(), budget=100_000, share=0.001, cap=None)
     messages: list[Message] = _longer()
     assert await _merge_first_two(strategy, messages) == "accepted"
     kept = _restored(strategy)._record_order[0]
     journal = [replace(kept, window="0" * 64), kept]
     assert repeated_edits(journal) == frozenset({0})
-    for message in messages:
-        if message.additional_properties.get(EXCLUDED_KEY):
-            set_excluded(message, excluded=False)
-    stored = [message.to_dict() for message in messages]
-    counts = []
-    for compare_all in (False, True):
-        walker = _strategy(_Summarizer(), budget=100_000, share=0.001, cap=None)
-        walker._record_order = list(journal)
-        if compare_all:
-            monkeypatch.setattr(_composed, "repeated_edits", lambda *_: frozenset[int]())
-        walker._replay_record_edits([Message.from_dict(message) for message in stored])
-        counts.append(walker._walk_counts)
 
-    assert counts[0][WalkCount.TRIED] and not counts[0][WalkCount.REPEATED]
-    assert counts[0] == counts[1]
+    left_out, compared = _walks_of_a_held_list(monkeypatch, messages, journal)
+
+    assert left_out[:2] == compared[:2]
+    assert left_out[0]
+    assert left_out[2][WalkCount.REPEATED] == left_out[2][WalkCount.WALKS]
+    assert not compared[2][WalkCount.REPEATED]
+
+
+async def test_a_repeated_merge_a_held_record_is_built_on_is_compared(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Comparing it requires the second merge's record again, which refuses this walk."""
+    strategy = _strategy(_Summarizer(), budget=100_000, share=0.001, cap=None)
+    messages: list[Message] = _longer()
+    assert await _merge_first_two(strategy, messages) == "accepted"
+    assert await _merge_first_two(strategy, messages) == "accepted"
+    first, second = _restored(strategy)._record_order
+    journal = [first, second, replace(first)]
+    assert repeated_edits(journal) == frozenset({0})
+
+    left_out, compared = _walks_of_a_held_list(monkeypatch, messages, journal)
+
+    assert left_out == compared
+    assert not left_out[0]
+    assert left_out[2][WalkCount.TRIED] and not left_out[2][WalkCount.REPEATED]
 
 
 async def test_repeated_merges_with_the_same_prerequisites_read_the_list_once(
