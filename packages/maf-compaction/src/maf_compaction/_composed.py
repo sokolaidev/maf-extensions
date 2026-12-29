@@ -178,6 +178,7 @@ from ._record_replay import (
     match_edit,
     match_members,
     miss_reason,
+    repeated_edits,
     replacement_identity,
     source_key,
     source_key_lineage,
@@ -7634,6 +7635,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # A record that went and came back is taken out and put back by the walk: no change.
         entered = [_is_excluded(m) for m in messages] if self._restored_records else None
         moved = False
+        repeated = repeated_edits(self._record_order)
         for edit_index, edit in enumerate(self._record_order):
             if edit_index < applied_until or (reshape_only and edit.text is not None):
                 continue
@@ -7646,6 +7648,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     restored_summaries.clear()
                     moved = True
                     changed = changed or entered is None
+            if edit_index in repeated:
+                counts[WalkCount.REPEATED] += 1
+                continue
             summaries = tuple(edit.summaries)
             if summaries not in restored_summaries:
                 restored = self.user_turns.replay_summaries(

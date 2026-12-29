@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Sequence
 from copy import copy
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, cast
@@ -74,6 +74,47 @@ def edit_state(edit: RecordEdit, previous: RecordEdit | None) -> dict[str, Any]:
         SHED_GROUPS_ADDED: sorted(groups - groups_before),
         SHED_GROUPS_DROPPED: sorted(groups_before - groups),
     }
+
+
+def repeated_edits(edits: Sequence[RecordEdit]) -> frozenset[int]:
+    """Positions of the merges a later merge repeats, which that later one alone puts back.
+
+    Two merges of the same records on the same lineage into the same text write the same
+    records, so a replay needs the later one only. The earlier one stays where an edit between
+    the two, itself not repeated, keeps one of the earlier's records, or keeps no fingerprints
+    to tell by: left out, the earlier would let that edit take the record first. An edit
+    between them that keeps a record the earlier wrote does not hold it: a held record is read
+    as the later merge's, so that edit is not found either way. A reshape writes from the
+    records it finds, and an edit with no lineage or no fingerprints says too little: neither
+    is a repeat.
+    """
+    members = [frozenset(edit.members) for edit in edits]
+    latest: dict[tuple[tuple[str, ...], str, str | tuple[str, ...]], int] = {}
+    repeats: dict[int, int] = {}
+    for index in range(len(edits) - 1, -1, -1):
+        edit = edits[index]
+        lineage = source_key_lineage(edit.sources) if edit.text is not None else None
+        if edit.text is None or lineage is None or not edit.members:
+            continue
+        text = edit.text if isinstance(edit.text, str) else tuple(edit.text)
+        key = (tuple(edit.members), lineage, text)
+        if key in latest:
+            repeats[index] = latest[key]
+        latest[key] = index
+    while True:
+        needed = [
+            index
+            for index, later in repeats.items()
+            if any(
+                between not in repeats
+                and (not members[between] or not members[between].isdisjoint(members[index]))
+                for between in range(index + 1, later)
+            )
+        ]
+        if not needed:
+            return frozenset(repeats)
+        for index in needed:
+            del repeats[index]
 
 
 def edits_from_state(entries: Collection[dict[str, Any]]) -> list[RecordEdit]:
