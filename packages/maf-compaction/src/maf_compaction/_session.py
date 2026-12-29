@@ -325,6 +325,7 @@ class SessionCompactionRegistry:
         if stack is None or data is None:
             stack = self.build()
             stack._record_strategy._result_tokens = self._result_tokens  # pyright: ignore[reportPrivateUsage]
+        held = False
         if entry := self._merge_work.get(session.session_id):
             owner, work = entry
             if owner is not session:
@@ -333,8 +334,9 @@ class SessionCompactionRegistry:
                 stack.strategy, ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
             ):
                 raise ValueError("Background record merging requires a composed strategy.")
-            work.bind(stack.strategy, data)
-        if data is not None:
+            held = work.bind(stack.strategy, data)
+        # A cached stack whose own last snapshot is still the saved state holds it already.
+        if data is not None and not held:
             carried = _carries_view(stack)
             stack.restore(data)
             if (

@@ -1410,15 +1410,21 @@ class _RecordMergeWork:
         self,
         strategy: ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
         state: dict[str, Any] | None,
-    ) -> None:
-        if self.strategy is not strategy or (
-            self.expected_state is not None and state != self.expected_state
-        ):
+    ) -> bool:
+        """Bind the work to ``strategy``; return whether ``state`` is what that strategy last saved.
+
+        True only for the strategy already bound, whose own last snapshot this work remembers:
+        the strategy then holds ``state`` already.
+        """
+        bound = self.strategy is strategy
+        saved = self.expected_state is not None and state == self.expected_state
+        if not bound or (self.expected_state is not None and not saved):
             self.cancel()
             if self.strategy is not None:
                 self.strategy._background = None  # pyright: ignore[reportPrivateUsage]
         self.strategy = strategy
         strategy._background = self  # pyright: ignore[reportPrivateUsage]
+        return bound and saved
 
     def remember(self, messages: list[Message], budget: int) -> None:
         self._history = messages
