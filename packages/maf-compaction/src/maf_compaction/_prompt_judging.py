@@ -81,7 +81,10 @@ class PromptRubric:
 
 @dataclass(frozen=True)
 class PromptPolicy:
-    """Explicit observation or host-qualified enforcement; bounds apply per strategy pass."""
+    """Explicit observation or host-qualified enforcement; bounds apply per strategy pass.
+
+    A background record-merge worker's ``max_requests`` applies to each of its rounds.
+    """
 
     rubric: PromptRubric = field(default_factory=PromptRubric)
     mode: Literal["observe", "enforce"] = "observe"
@@ -504,6 +507,18 @@ def background_prompt_host(host: Any, worker: Any) -> Generator[None]:
 def prompt_host_current() -> bool:
     check = _HOST.get()
     return check is None or check()
+
+
+def renew_background_budget() -> None:
+    """Give a background worker's next round of requests the policy's whole request budget.
+
+    A worker is one pass that works in rounds, each a wave of merge requests, and makes many
+    more requests than a foreground pass. Its own deadline bounds the rounds. A foreground
+    pass keeps one budget.
+    """
+    active = _ACTIVE.get()
+    if active is not None and active.background:
+        active.requests = 0
 
 
 def prompt_pass[**P, R](

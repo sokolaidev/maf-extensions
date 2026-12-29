@@ -84,11 +84,11 @@ def tool_reply():
     ]
 
 
-async def prepared(model=None):
+async def prepared(model=None, records=4):
     strategy = _strategy(model or _Summarizer(), budget=100_000, share=0.001, cap=None)
     work = _RecordMergeWork()
     work.bind(strategy, None)
-    messages = _history(4)
+    messages = _history(records)
     await strategy(messages)
     return strategy, work, messages
 
