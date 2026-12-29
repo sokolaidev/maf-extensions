@@ -7770,7 +7770,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 )
                 required_outputs.difference_update(outputs)
             if edit.text is not None and not required_outputs and not record_indices:
-                applied_until = self._replay_independent_merges(view, edit_index, groups)
+                applied_until = self._replay_independent_merges(
+                    view, edit_index, groups, stop=drops_due[-1] if drops_due else None
+                )
             if edit.text is None:
                 work = self._background
                 aliases = work.reshape_lineages(view.messages, groups, plans) if work else {}
@@ -7886,8 +7888,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         groups: list[dict[str, Any]],
         *,
         require_all: bool = False,
+        stop: int | None = None,
     ) -> int:
         """Commit consecutive independent merges on one staged view, or return zero.
+
+        ``stop`` is the journal position the run ends before: the next one a dropped record is
+        dropped or put back before, which the walk does on the list between two edits.
 
         A merge writes lineage, never a reshaped call's identity. It cannot create another
         match for a window made solely of reshaped calls, or change a later disjoint window.
@@ -7905,7 +7911,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         merges: list[tuple[list[dict[str, Any]], list[Message]]] = []
         found: list[tuple[RecordEdit, list[dict[str, Any]]]] = []
         end = -1
-        for index in range(start, len(self._record_order)):
+        end_of_run = len(self._record_order) if stop is None else min(stop, len(self._record_order))
+        for index in range(start, end_of_run):
             edit = self._record_order[index]
             lineage = source_key_lineage(edit.sources)
             if (

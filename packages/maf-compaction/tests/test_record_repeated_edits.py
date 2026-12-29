@@ -459,3 +459,19 @@ async def test_a_repeated_merge_a_batch_compared_is_not_counted_as_left_out() ->
     assert strategy._batch_compared == {2}
     assert not strategy._walk_counts[WalkCount.REPEATED]
     assert _sent(later) == _sent(plain)
+
+
+@pytest.mark.parametrize("due", [2, 3])
+async def test_a_run_of_merges_ends_before_a_record_is_dropped_or_put_back(due: int) -> None:
+    """The walk drops and puts back between two edits, so a run on one view stops there."""
+    strategy, _, handed = await _unmatched(0, merges=3)
+    plain = copy.deepcopy(handed)
+    assert strategy._replay_record_edits(plain)
+    assert strategy._batch_compared == {2}, "the premise: the second merge joins the first's run"
+    strategy._dropped_records = {"a-record-the-list-lacks": due}
+    later = copy.deepcopy(handed)
+
+    assert strategy._replay_record_edits(later)
+
+    assert strategy._batch_compared == ({2} if due == 3 else set())
+    assert _sent(later) == _sent(plain)
