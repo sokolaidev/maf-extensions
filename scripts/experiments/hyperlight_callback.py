@@ -38,13 +38,13 @@ except Exception as exc:
 """)
         print("returned", returned, "run", run.exit_code, repr(run.stdout), repr(run.stderr))
         observation = sandbox.run("print(outcome)")
-        outcome = observation.stdout.strip()
-        print("guest", outcome)
+        print("guest", observation.stdout.rstrip())
         if returned != expected or run.exit_code != 0 or run.stdout or run.stderr:
             raise RuntimeError("expected one callback and a clean guest exit")
         if observation.exit_code != 0 or observation.stderr:
             raise RuntimeError("could not read the guest observation")
-        if not (outcome == "value" if valid else "TypeError" in outcome and "int" in outcome):
+        diagnostic = "Tool 'reply' failed: TypeError: 'int' object is not an instance of 'str'"
+        if observation.stdout.splitlines() != ["value" if valid else diagnostic]:
             raise RuntimeError("unexpected conversion result")
 
 

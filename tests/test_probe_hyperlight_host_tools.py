@@ -94,6 +94,56 @@ def test_unrelated_refusal_cannot_satisfy_response_cap(name, monkeypatch, tmp_pa
         runpy.run_path(str(script))
 
 
+def test_callback_rejects_unrelated_type_error(monkeypatch):
+    class Sandbox:
+        def register_tool(self, name, reply):
+            self.reply = reply
+            self.valid = True
+
+        def run(self, code):
+            if code == "print(outcome)":
+                stdout = "value\n" if self.valid else "TypeError: internal transport failure\n"
+                self.valid = False
+            else:
+                self.reply(self.valid)
+                stdout = ""
+            return SimpleNamespace(exit_code=0, stdout=stdout, stderr="")
+
+    sdk = SimpleNamespace(Sandbox=lambda **kwargs: Sandbox())
+    monkeypatch.setitem(sys.modules, "hyperlight_sandbox", sdk)
+    monkeypatch.setenv("HYPERLIGHT_MAX_SURROGATES", "0")
+    with pytest.raises(RuntimeError, match="unexpected conversion result"):
+        runpy.run_path(
+            str(_SCRIPT.parent / "experiments/hyperlight_callback.py"), run_name="__main__"
+        )
+
+
+@pytest.mark.parametrize("kind", ["response", "refusal"])
+@pytest.mark.parametrize("character", ["x", "y", "é"])
+def test_guest_checks_synthetic_payload_before_reporting_length(
+    kind, character, tmp_path, monkeypatch, capsys
+):
+    name = f"native-{kind}-8000"
+    source = next(code for case, code, _ in probe.case_specs() if case == name)
+    script = tmp_path / "guest.py"
+    script.write_text(source, encoding="utf-8")
+    payload = character * 8000
+
+    def refuse(**kwargs):
+        raise RuntimeError(payload)
+
+    tools = SimpleNamespace(HostToolError=RuntimeError, echo=refuse)
+    monkeypatch.setitem(sys.modules, "maf_host_tools", tools)
+    guest = {"call_tool": lambda *args, **kwargs: payload}
+    if character == "x":
+        runpy.run_path(str(script), init_globals=guest)
+        assert capsys.readouterr().out == "8000\n"
+    else:
+        with pytest.raises(ValueError, match="unexpected synthetic"):
+            runpy.run_path(str(script), init_globals=guest)
+        assert not capsys.readouterr().out
+
+
 def test_delivery_counterexample_requires_both_observation_and_later_failure() -> None:
     report = {
         "case": "handoff-failure",

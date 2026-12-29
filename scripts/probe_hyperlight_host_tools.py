@@ -779,7 +779,10 @@ print("accepted" if answer == {{"value": value}} else answer.get("refusal"))""",
         cases.append(
             (
                 f"native-response-{size}",
-                'print(len(call_tool("maf_dispatch", payload=\'{"name":"echo","arguments":{"value":0}}\')))',
+                f"""reply = call_tool("maf_dispatch", payload='{{"name":"echo","arguments":{{"value":0}}}}')
+if reply != "x" * {size}:
+    raise ValueError("unexpected synthetic reply")
+print(len(reply))""",
                 {"raw_response": "x" * size},
             )
         )
@@ -809,7 +812,15 @@ print("accepted" if answer == {{"value": value}} else answer.get("refusal"))""",
         cases.append(
             (
                 f"native-refusal-{size}",
-                "import maf_host_tools as h\ntry:\n h.echo(value=0)\nexcept h.HostToolError as error:\n print(len(str(error)))",
+                f"""import maf_host_tools as h
+try:
+    h.echo(value=0)
+except h.HostToolError as error:
+    if str(error) != "x" * {size}:
+        raise ValueError("unexpected synthetic refusal") from None
+    print(len(str(error)))
+else:
+    raise ValueError("missing synthetic refusal")""",
                 {"raw_response": json.dumps({"refusal": "x" * size})},
             )
         )
