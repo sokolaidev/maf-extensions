@@ -1,8 +1,10 @@
 # Hyperlight research
 
-> Consolidated research record, 2026-08-16 through 2026-09-23. It combines the Hyperlight backend design, source exploration, filesystem prerequisite and cleanup audit, Azure Container Apps feasibility audit and live ACA probe, and the AKS upstream audit and measurements. The runtime backend is implemented for its validated family; flat output collection is now opt-in; writable inputs and native host tools remain separate follow-up work. The decided contract lives in the [Hyperlight backend guide](../backends/hyperlight.md).
+> Consolidated research record, 2026-08-16 through 2026-12-29. It combines the Hyperlight backend design, source exploration, filesystem prerequisite and cleanup audit, Azure Container Apps feasibility audit and live ACA probe, and the AKS upstream audit and measurements. The runtime backend is implemented for its validated family; flat output collection is now opt-in; writable inputs and native host tools remain separate follow-up work. The decided contract lives in the [Hyperlight backend guide](../backends/hyperlight.md).
 
 > The [2026-10-02 host-tool channel proposal](#host-tool-channel-design-2026-10-02) adds the source audit, agreed architectural choices and remaining prototype questions for #369. Its decided target contract lives in [Host responsibilities](../hosts.md#backend-owned-channels-and-automatic-selection); the core/exec interface is now implemented in [program channels](../program-channels.md); native integration remains pending.
+
+> The [0.10.0 SDK probes](#published-sdk-probes-2026-12-29) cover native callback conversion, payload handling and host-staged files on Windows WHP. Earlier observations below apply to the versions they name.
 
 ## Decision and scope
 
@@ -221,6 +223,51 @@ uv run pytest -q tests/test_probe_hyperlight_host_tools.py
 ```
 
 The JSON report retains platform, exact dependency versions, base commit, the probe's SHA-256 over UTF-8 source with LF newlines, complete response IPC envelope byte counts, callback events and cleanup outcomes. It refuses to overwrite existing evidence and exits nonzero for unexpected results. Expected large-request pipe closure is an explicitly recognized negative observation, not native conformance. Raw worker diagnostics can contain local paths; review them before sharing the report. The offline tests cover strict IPC parsing, escaped-byte limits, stale/duplicate authority checks and false-positive evidence classification; they are not substitutes for the live run.
+
+## Published SDK probes, 2026-12-29
+
+These results cover Windows 11 x86-64 WHP, CPython 3.13.12 and the matched 0.10.0 SDK, Wasm backend and Python guest. They supersede the 0.7.0 size and file lifetime observations for this configuration. The backend still withholds `HOST_TOOLS` and `FILES_IN`. Linux KVM and AKS were outside this run.
+
+### Host callback return and response conversion
+
+Run the [standalone callback example](../../../scripts/experiments/hyperlight_callback.py) with `uv run --python 3.13 --script scripts/experiments/hyperlight_callback.py`. It uses only the published wheels. The first callback returns a dictionary with a string key. The second uses an integer key. The guest catches conversion errors and saves its observation. Both host callbacks returned, both executions exited zero and both output streams were empty. A separate guest read reported the expected value in the first case and a key conversion `TypeError` in the second.
+
+The [SDK bridge](https://github.com/hyperlight-dev/hyperlight-sandbox/blob/6366556c94530bb0a6f6e795c927cc8614c03be0/src/sdk/python/pyo3_common/src/lib.rs) converts the Python result after callback return. The second guest read is diagnostic only. [#1688](https://github.com/sokolaidev/maf-extensions/issues/1688) still requires a trusted host notification correlated to the accepted response. [Upstream #232](https://github.com/hyperlight-dev/hyperlight-sandbox/issues/232) tracks that request.
+
+### Application limits and native transport
+
+The [contained worker probe](../../../scripts/probe_hyperlight_host_tools.py) ran 27 cases. All initialized and all workers were reaped. The six cases with unexpected EOF failed validation and the command returned nonzero. Use a fresh output file and keep raw diagnostics local because they can contain host paths.
+
+```powershell
+$cases = @('shared-api', 'escaping', 'handoff-failure')
+foreach ($size in 8191, 8192, 8193) {
+    $cases += "policy-request-$size", "policy-response-$size"
+}
+foreach ($size in 8000, 20000, 32000, 32768, 48000, 64000) {
+    $cases += "native-request-$size", "native-response-$size", "native-refusal-$size"
+}
+$selection = foreach ($case in $cases) { '--case', $case }
+uv run python scripts/probe_hyperlight_host_tools.py --live --output hyperlight-probe.json @selection
+```
+
+| Probe | Measurement | Result |
+| --- | --- | --- |
+| Direct request | UTF-8 bytes of a padded JSON object with nested, Unicode and escaped values | 8,191 and 8,192 dispatched once. 8,193 was refused before dispatch. |
+| Policy response | JSON string bytes including quotes plus the probe's 32-byte framing allowance | 8,191 and 8,192 returned the exact string. 8,193 produced a policy refusal. |
+| Guest echo request | ASCII value length plus 44 bytes of request JSON, with the probe request cap raised | 8,000 returned a value. 20,000, 32,000 and 32,768 reached the callback and incurred a response cap refusal. At 48,000 and 64,000 the worker pipe closed before any callback was observed. |
+| Synthetic reply and refusal | ASCII value length, with 15 more bytes for the refusal JSON. These cases bypass normal reply limits. | At 8,000, 20,000, 32,000 and 32,768 the guest verified the full synthetic string before reporting its length. At 48,000 and 64,000 the worker pipe closed after response preparation for both shapes. |
+
+The shared API, escaping and forced handoff failure controls behaved as expected. The host recorded zero confirmed bytes for callbacks with uncertain delivery. Even a zero worker exit code accompanied by EOF leaves the call unresolved. The 8 KiB policy and 32-byte framing allowance belong to this probe. The larger measurements exclude native framing and do not establish a supported transport maximum or a safe retry. [#1689](https://github.com/sokolaidev/maf-extensions/issues/1689) still needs the contract requested in [upstream #233](https://github.com/hyperlight-dev/hyperlight-sandbox/issues/233).
+
+### Staging, persistence and reset
+
+Run the [standalone staging example](../../../scripts/experiments/hyperlight_staging.py) with `uv run --python 3.13 --script scripts/experiments/hyperlight_staging.py`. It writes two binary fixtures directly into disposable host storage after the initial snapshot. It uses no shell inside the guest.
+
+- The guest read and edited the flat file. Unlink returned errno 58. Independent host inspection found the edited bytes, and the next guest execution read them back.
+- The nested read returned errno 28 before any write attempt. The host still saw the original bytes at the nested path.
+- Host inspection immediately before restore confirmed both files and their contents. Snapshot restore removed both files and left two empty parent directories. The SDK must release its storage handle before the host removes the temporary root on Windows.
+
+[#1218](https://github.com/sokolaidev/maf-extensions/issues/1218) still needs guest deletion and confined nested access. For [#1220](https://github.com/sokolaidev/maf-extensions/issues/1220), separate adapter tests with a simulated worker verify flat cleanup across admissions. The flat-only adapter retires a worker when reset encounters either a nested file or its empty parent. These tests exercise host cleanup. Input-enabled guest conformance and consecutive CodeAct delivery still depend on writable staging.
 
 ## Filesystem findings
 

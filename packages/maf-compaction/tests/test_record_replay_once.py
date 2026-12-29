@@ -689,6 +689,111 @@ def test_a_record_deferred_before_a_note_that_was_rebuilt_goes_before_what_follo
     assert view.fork().past_notes.keys() == view.past_notes.keys()
 
 
+def _unplaceable(count: int) -> list[tuple[Message, Message | None]]:
+    """Return records whose follower and sources are in no history, as deferred pairs."""
+    absent = [Message("assistant", ["Gone."], message_id=f"gone{index}") for index in range(count)]
+    records = [Message("assistant", [f"Record {index}."]) for index in range(count)]
+    for index, record in enumerate(records):
+        record.message_id = f"record{index}"
+        record.additional_properties[GROUP_ANNOTATION_KEY] = {
+            SUMMARY_OF_MESSAGE_IDS_KEY: [f"shed{index}"]
+        }
+    return list(zip(records, absent, strict=True))
+
+
+@pytest.mark.parametrize("placer", ["indexed", "walked"])
+def test_a_deferred_record_with_no_place_goes_before_the_newest_request(placer: str) -> None:
+    """Neither what followed the records nor a source of theirs is in the rebuilt history.
+
+    They used to be appended after the newest request, the last in front.
+    """
+    whole = _conversation(3)
+    whole.append(Message("assistant", ["Working."], message_id="working"))
+    view = ReplayView(list(whole), deferred=_unplaceable(3))
+
+    if placer == "indexed":
+        assert view._place_deferred()
+    else:
+        view._scan_for_deferred()
+
+    ids = [message.message_id for message in view.messages]
+    assert ids[-5:] == ["record0", "record1", "record2", "ask2", "working"]
+    assert view.unanchored == 3
+    assert not view.fork().unanchored
+
+
+@pytest.mark.parametrize("placer", ["indexed", "walked"])
+def test_a_deferred_record_with_no_place_and_no_request_goes_last_in_order(placer: str) -> None:
+    replies = [message for message in _conversation(3) if message.role == "assistant"]
+    view = ReplayView(list(replies), deferred=_unplaceable(2))
+
+    if placer == "indexed":
+        assert view._place_deferred()
+    else:
+        view._scan_for_deferred()
+
+    assert [message.message_id for message in view.messages[-2:]] == ["record0", "record1"]
+    assert view.unanchored == 2
+
+
+@pytest.mark.parametrize("placer", ["indexed", "walked"])
+@pytest.mark.parametrize("request_kept", [True, False])
+def test_a_record_placed_by_one_with_no_place_stays_between_its_neighbours(
+    placer: str, request_kept: bool
+) -> None:
+    """The middle record is found by the last, which has no place; the first has none either."""
+    whole = _conversation(3)
+    history = whole if request_kept else [m for m in whole if m.role == "assistant"]
+    (first, gone), (middle, _), (last, other) = _unplaceable(3)
+    view = ReplayView(list(history), deferred=[(first, gone), (middle, last), (last, other)])
+
+    if placer == "indexed":
+        assert view._place_deferred()
+    else:
+        view._scan_for_deferred()
+
+    ids = [message.message_id for message in view.messages]
+    tail = ["ask2"] if request_kept else []
+    assert ids[len(ids) - 3 - len(tail) :] == ["record0", "record1", "record2", *tail]
+    assert view.unanchored == 2
+
+
+def test_a_placed_record_is_not_counted_as_having_no_place() -> None:
+    whole = _conversation(3)
+    note = whole[3]
+    view = ReplayView([m for m in whole if m is not note], deferred=[(note, whole[4])])
+    view.unanchored = 4
+
+    view.restore_later()
+
+    assert view.messages[3] is note
+    assert not view.unanchored
+
+
+@pytest.mark.anyio
+async def test_a_replay_counts_the_messages_it_found_no_place_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cold, handed, _ = await _handed(12)
+    restore = ReplayView.restore_later
+    restored: list[int] = []
+
+    def counted(view: ReplayView) -> None:
+        restore(view)
+        restored.append(view.unanchored)
+        view.unanchored = 2
+
+    assert cold._replay_record_edits(handed)
+    assert not cold._walk_counts[WalkCount.UNANCHORED]
+
+    cold, handed, _ = await _handed(12)
+    monkeypatch.setattr(ReplayView, "restore_later", counted)
+    assert cold._replay_record_edits(handed)
+
+    assert restored and not any(restored)
+    assert cold._walk_counts[WalkCount.UNANCHORED] == 2 * len(restored)
+
+
 def test_a_staged_view_keeps_what_followed_the_note_after_a_held_record() -> None:
     strategy = _strategy(_Summarizer(), budget=100_000, share=0.5)
     messages = _conversation(3)

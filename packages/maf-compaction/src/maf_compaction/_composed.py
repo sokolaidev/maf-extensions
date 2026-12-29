@@ -7805,6 +7805,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         },
                     )
                 view.restore_later()
+                self._walk_counts[WalkCount.UNANCHORED] += view.unanchored
                 if view.summary_preview is not None:
                     view.summary_preview.replay_summaries(
                         view.messages,

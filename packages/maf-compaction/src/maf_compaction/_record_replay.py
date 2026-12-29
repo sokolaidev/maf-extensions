@@ -25,6 +25,7 @@ from ._anchored import ShedLayout, split_combined_notes
 from ._artifacts import USER_FOLD_EXCLUDE_REASON, USER_SUMMARY_EXCLUDE_REASON, is_marker
 from ._media import TokenCounts, media_identity
 from ._preserve import HOST_EXCLUSION, STANDS_IN_KEY
+from ._request import completed_user_boundary
 from ._shed import ShedGroupKeys, durable_message_id, unique_shed_groups
 from ._summary_links import StagedBindings, bind_summary, replay_copy
 
@@ -605,6 +606,9 @@ class ReplayView:
     shed_noops: set[tuple[tuple[str, ...], tuple[str, ...]]] = field(
         default_factory=set[tuple[tuple[str, ...], tuple[str, ...]]]
     )
+    #: Deferred messages the last :meth:`restore_later` found no place for by what followed
+    #: them or by their sources, and put before the newest request.
+    unanchored: int = 0
 
     def fork(self) -> ReplayView:
         """Copy mutable history annotations while retaining deferred-message relationships."""
@@ -647,6 +651,7 @@ class ReplayView:
             owned_exclusions=None,
             shed_layout=None,
             shed_noops=set(),
+            unanchored=0,
         )
 
     def invalidate(self) -> None:
@@ -703,6 +708,7 @@ class ReplayView:
                 message.additional_properties[GROUP_ANNOTATION_KEY][
                     SUMMARIZED_BY_SUMMARY_ID_KEY
                 ] = owner
+        self.unanchored = 0
         if not self._place_deferred():
             self._scan_for_deferred()
         annotate_message_groups(self.messages)
@@ -710,7 +716,14 @@ class ReplayView:
         self.bindings.commit()
 
     def _scan_for_deferred(self) -> None:
-        """Put each deferred message back by reading the history for where it goes."""
+        """Put each deferred message back by reading the history for where it goes.
+
+        A message whose place is not found goes before the newest request, and before
+        whatever was put back in front of that since, so the request stays the last thing in
+        the list and the messages keep their order. With no request it goes at the end.
+        """
+        boundary = completed_user_boundary(self.messages)
+        fallback = self.messages[boundary] if boundary >= 0 else None
         for message, following in reversed(self.deferred):
             if id(message) in self.record_replacements:
                 regenerated = next(
@@ -748,7 +761,15 @@ class ReplayView:
                 following = None if following is None else self.past_notes.get(id(following))
                 if following is None:
                     break
-            self.messages.insert(len(self.messages) if insertion is None else insertion, message)
+            if insertion is None:
+                self.unanchored += 1
+                insertion = next(
+                    (index for index, item in enumerate(self.messages) if item is fallback),
+                    len(self.messages),
+                )
+            if insertion == len(self.messages) or self.messages[insertion] is fallback:
+                fallback = message
+            self.messages.insert(insertion, message)
 
     def _place_deferred(self) -> bool:
         """Put the deferred messages back where :meth:`_scan_for_deferred` would, in one pass.
@@ -785,6 +806,7 @@ class ReplayView:
         if not all(_plain_id(item.message_id) for item in self.messages):
             return False
         count = len(self.messages)
+        boundary = completed_user_boundary(self.messages)
         handed = [_Placed(item, index, original=True) for index, item in enumerate(self.messages)]
         queued: list[list[_Placed]] = [[] for _ in range(count + 1)]
         by_object: dict[int, list[_Placed]] = {}
@@ -792,6 +814,7 @@ class ReplayView:
         by_identity: dict[tuple[str, str], list[_Placed]] = {}
         # Only a staged output is looked for by identity, and most windows stage none.
         outputs = any(identity is not None for _, _, identity, _ in staged)
+        fallback = handed[boundary] if boundary >= 0 else None
 
         def lists_of(placed: _Placed) -> list[list[_Placed]]:
             found = [
@@ -835,7 +858,13 @@ class ReplayView:
                     if _plain_id(following.message_id) and following.message_id is not None:
                         matches.extend(by_id.get(following.message_id, ()))
             anchor = min(matches, key=place, default=None)
+            unanchored = anchor is None
+            if unanchored:
+                self.unanchored += 1
+                anchor = fallback
             placed = _Placed(message, count if anchor is None else anchor.home, original=False)
+            if unanchored or anchor is fallback:
+                fallback = placed
             queue = queued[placed.home]
             if anchor is None or anchor.original:
                 queue.append(placed)

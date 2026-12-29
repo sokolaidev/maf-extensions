@@ -84,6 +84,9 @@ class WalkCount(StrEnum):
     REKEYED = "rekeyed"
     #: Edits whose window was found.
     MATCHED = "matched"
+    #: Records and notes set aside for an edit whose place was not found afterwards, put
+    #: back before the newest request.
+    UNANCHORED = "unanchored"
 
 
 def walk_summary(counts: Counter[WalkCount]) -> str:

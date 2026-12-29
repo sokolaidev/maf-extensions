@@ -113,6 +113,8 @@ def test_walks_are_named_with_the_edits_and_each_count_above_zero() -> None:
     assert walk_summary(counts) == (
         "walks=2 edits=10 indexed=2 unavailable=7 tried=1 recovered=1 matched=1"
     )
+    counts[WalkCount.UNANCHORED] += 3
+    assert walk_summary(counts).endswith(" matched=1 unanchored=3")
     assert walk_summary(Counter({WalkCount.WALKS: 2})) == ""
     assert walk_summary(Counter({WalkCount.TRIED: 1})) == ""
 
