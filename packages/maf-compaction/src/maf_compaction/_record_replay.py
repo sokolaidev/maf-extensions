@@ -87,7 +87,9 @@ def repeated_edits(edits: Sequence[RecordEdit], drops: Collection[int] = ()) -> 
     fingerprints to tell by: left out, the earlier would let that edit take the record first.
     It stays too where one of ``drops``, the positions a dropped record is put back before,
     lies after it and not after the later one: the drop has nothing to take until the later
-    one has written. An edit between them that keeps a record the earlier wrote does not hold
+    one has written. An edit between them that keeps none of its records does not hold it,
+    though it may have been accepted on the layout the earlier left: it is then not found.
+    An edit between them that keeps a record the earlier wrote does not hold
     it: a held record is read as the later merge's, so that edit is not found either way. A
     reshape writes from the records it finds, and an edit with no lineage or no fingerprints
     says too little: neither is a repeat.
@@ -590,6 +592,8 @@ class ReplayView:
     record_index: RecordReplayIndex | None = None
     available_members: set[str] | None = None
     possible_members: set[str] | None = None
+    #: The prerequisites a repeated merge was found to need a copy of the history for.
+    needs_copy: set[tuple[Any, ...]] = field(default_factory=set[tuple[Any, ...]])
     #: Read off the history as it stands, and dropped with it by :meth:`invalidate`.
     windows: ReplayWindows = field(default_factory=ReplayWindows)
     record_groups: dict[bool, list[dict[str, Any]]] = field(
@@ -654,6 +658,7 @@ class ReplayView:
         self.record_index = None
         self.available_members = None
         self.possible_members = None
+        self.needs_copy = set()
         self.windows = ReplayWindows()
         self.record_groups = {}
         self.owned_exclusions = None

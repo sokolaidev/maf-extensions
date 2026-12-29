@@ -11,7 +11,12 @@ from dataclasses import replace
 
 import pytest
 from agent_framework import Message
-from agent_framework._compaction import EXCLUDED_KEY, annotate_message_groups, group_messages
+from agent_framework._compaction import (
+    EXCLUDED_KEY,
+    annotate_message_groups,
+    group_messages,
+    set_excluded,
+)
 from test_combined_note_followups import _merge_first_two, _round, _shed
 from test_record_budget import _history, _record_pair, _strategy, _Summarizer
 from test_record_window_key import _conversation, _longer, _merged, _restored, _sent_texts
@@ -377,3 +382,60 @@ async def test_a_repeated_merge_restores_its_summary_and_sheds_before_the_later_
     # On the list itself, at the repeated merge's place: before the later one is compared.
     assert seen[:2] == [("repeated shed", True, True), ("later compared", True, True)]
     assert _sent_texts(later) == _sent_texts(messages)
+
+
+async def test_a_repeated_merge_that_sets_a_held_record_aside_is_compared(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The list holds the written record beside its sources: the walk checks what it requires."""
+    strategy = _strategy(_Summarizer(), budget=100_000, share=0.001, cap=None)
+    messages: list[Message] = _longer()
+    assert await _merge_first_two(strategy, messages) == "accepted"
+    kept = _restored(strategy)._record_order[0]
+    journal = [replace(kept, window="0" * 64), kept]
+    assert repeated_edits(journal) == frozenset({0})
+    for message in messages:
+        if message.additional_properties.get(EXCLUDED_KEY):
+            set_excluded(message, excluded=False)
+    stored = [message.to_dict() for message in messages]
+    counts = []
+    for compare_all in (False, True):
+        walker = _strategy(_Summarizer(), budget=100_000, share=0.001, cap=None)
+        walker._record_order = list(journal)
+        if compare_all:
+            monkeypatch.setattr(_composed, "repeated_edits", lambda *_: frozenset[int]())
+        walker._replay_record_edits([Message.from_dict(message) for message in stored])
+        counts.append(walker._walk_counts)
+
+    assert counts[0][WalkCount.TRIED] and not counts[0][WalkCount.REPEATED]
+    assert counts[0] == counts[1]
+
+
+async def test_repeated_merges_with_the_same_prerequisites_read_the_list_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    strategy, merged = await _merged()
+    cold = _restored(strategy)
+    stale = replace(cold._record_order[0], summaries=["summary-the-list-lacks"], window="0" * 64)
+    repeats = [stale, replace(stale), replace(stale)]
+    cold._record_order[:0] = repeats
+    composed = ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+    read: list[RecordEdit] = []
+    staging = composed._replay_staging
+
+    def reading(self, base, edit, record_indices):
+        read.append(edit)
+        return staging(self, base, edit, record_indices)
+
+    monkeypatch.setattr(composed, "_replay_staging", reading)
+    later = _conversation()
+    cold._walk_counts.clear()
+
+    assert cold._replay_record_edits(later)
+
+    assert _sent_texts(later) == merged
+    counts = cold._walk_counts
+    assert counts[WalkCount.REPEATED] == len(repeats) * counts[WalkCount.WALKS]
+    assert (
+        sum(any(edit is repeat for repeat in repeats) for edit in read) == counts[WalkCount.WALKS]
+    )
