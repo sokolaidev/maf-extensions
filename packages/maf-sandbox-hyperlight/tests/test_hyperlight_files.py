@@ -831,8 +831,8 @@ def test_failed_file_reset_retires_instance_before_another_router_can_reuse(back
     asyncio.run(check())
 
 
-@pytest.mark.parametrize("work_dir", [None, "/output"])
-def test_output_conformance_uses_exec_free_fixture(backend, tmp_path, work_dir):
+@pytest.fixture
+def file_subject(backend, tmp_path):
     class Subject:
         capabilities = backend.declarations.capabilities
         working_directory = "/output"
@@ -867,9 +867,60 @@ def test_output_conformance_uses_exec_free_fixture(backend, tmp_path, work_dir):
         async def the_guest_can_delete(self, path: str) -> bool:
             raise AssertionError("deletion reach probes must be skipped")
 
+    return Subject()
+
+
+@pytest.mark.parametrize("work_dir", [None, "/output"])
+def test_flat_staging_cleared_between_calls(backend, file_subject, work_dir):
+    async def check():
+        spec = replace(SPEC, work_dir=work_dir)
+        async with backend.call_admission(KEY, spec, owner="first", timeout=1):
+            sandbox = file_subject.sandbox = await backend.acquire(KEY, spec)
+            await file_subject.plant_file("/output/staged.bin", b"\x00\xff")
+            await sandbox.run_code("write", timeout=1)
+            assert file_subject.host("/output/staged.bin").read_bytes() == b"\x00\xff"
+            assert file_subject.host("/output/result.bin").is_file()
+            identity = sandbox.instance_id
+            await sandbox.reset(timeout=1)
+            assert sandbox.instance_id != identity
+            assert not await file_subject.exists("/output/staged.bin")
+            assert not await file_subject.exists("/output/result.bin")
+        async with backend.call_admission(KEY, spec, owner="second", timeout=1):
+            fresh = await backend.acquire(KEY, spec)
+            assert fresh is sandbox
+            assert list(file_subject.host("/output").iterdir()) == []
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("empty_parent", [False, True])
+def test_nested_staging_retires_flat_only_worker(backend, file_subject, empty_parent):
+    async def check():
+        async with backend.call_admission(KEY, SPEC, owner="first", timeout=1):
+            sandbox = file_subject.sandbox = await backend.acquire(KEY, SPEC)
+            directory = file_subject.host("/output")
+            leaf = "/output/deep/er/leaf.bin"
+            await file_subject.plant_file(leaf, b"staged")
+            if empty_parent:
+                # The native restore can leave the directory tree behind.
+                file_subject.host(leaf).unlink()
+            with pytest.raises(ValueError, match="only regular"):
+                await sandbox.reset(timeout=1)
+            assert not sandbox.worker.alive
+            assert not directory.exists()
+        async with backend.call_admission(KEY, SPEC, owner="second", timeout=1):
+            fresh = await backend.acquire(KEY, SPEC)
+            assert fresh.instance_id != sandbox.instance_id
+            assert list(fresh.outputs.path.iterdir()) == []
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("work_dir", [None, "/output"])
+def test_output_conformance_uses_exec_free_fixture(backend, file_subject, work_dir):
     async def check():
         async with backend.call_admission(KEY, SPEC, owner="conformance", timeout=1):
-            subject = Subject()
+            subject = file_subject
             subject.sandbox = await backend.acquire(KEY, replace(SPEC, work_dir=work_dir))
             await assert_storage_base_conformance(subject.sandbox, subject.capabilities)
             results = await assert_files_out_conformance(subject, flat_files=True)

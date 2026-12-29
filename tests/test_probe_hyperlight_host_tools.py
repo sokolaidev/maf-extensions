@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import runpy
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -75,6 +78,72 @@ def test_request_limit_precedes_policy_and_stale_prepared_is_rejected() -> None:
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("name", ["native-request-20000", "policy-response-8193", "response-cap"])
+def test_unrelated_refusal_cannot_satisfy_response_cap(name, monkeypatch, tmp_path):
+    def refuse(*args, **kwargs):
+        if kwargs.get("value") == "alive":
+            return "alive"
+        raise RuntimeError("unrelated refusal")
+
+    tools = SimpleNamespace(HostToolError=RuntimeError, echo=refuse, call=refuse)
+    monkeypatch.setitem(sys.modules, "maf_host_tools", tools)
+    source = next(code for case, code, _ in probe.case_specs() if case == name)
+    script = tmp_path / "guest.py"
+    script.write_text(source, encoding="utf-8")
+    with pytest.raises(RuntimeError, match="unrelated refusal"):
+        runpy.run_path(str(script))
+
+
+def test_callback_rejects_unrelated_type_error(monkeypatch):
+    class Sandbox:
+        def register_tool(self, name, reply):
+            self.reply = reply
+            self.valid = True
+
+        def run(self, code):
+            if code == "print(outcome)":
+                stdout = "value\n" if self.valid else "TypeError: internal transport failure\n"
+                self.valid = False
+            else:
+                self.reply(self.valid)
+                stdout = ""
+            return SimpleNamespace(exit_code=0, stdout=stdout, stderr="")
+
+    sdk = SimpleNamespace(Sandbox=lambda **kwargs: Sandbox())
+    monkeypatch.setitem(sys.modules, "hyperlight_sandbox", sdk)
+    monkeypatch.setenv("HYPERLIGHT_MAX_SURROGATES", "0")
+    with pytest.raises(RuntimeError, match="unexpected conversion result"):
+        runpy.run_path(
+            str(_SCRIPT.parent / "experiments/hyperlight_callback.py"), run_name="__main__"
+        )
+
+
+@pytest.mark.parametrize("kind", ["response", "refusal"])
+@pytest.mark.parametrize("character", ["x", "y", "é"])
+def test_guest_checks_synthetic_payload_before_reporting_length(
+    kind, character, tmp_path, monkeypatch, capsys
+):
+    name = f"native-{kind}-8000"
+    source = next(code for case, code, _ in probe.case_specs() if case == name)
+    script = tmp_path / "guest.py"
+    script.write_text(source, encoding="utf-8")
+    payload = character * 8000
+
+    def refuse(**kwargs):
+        raise RuntimeError(payload)
+
+    tools = SimpleNamespace(HostToolError=RuntimeError, echo=refuse)
+    monkeypatch.setitem(sys.modules, "maf_host_tools", tools)
+    guest = {"call_tool": lambda *args, **kwargs: payload}
+    if character == "x":
+        runpy.run_path(str(script), init_globals=guest)
+        assert capsys.readouterr().out == "8000\n"
+    else:
+        with pytest.raises(ValueError, match="unexpected synthetic"):
+            runpy.run_path(str(script), init_globals=guest)
+        assert not capsys.readouterr().out
+
+
 def test_delivery_counterexample_requires_both_observation_and_later_failure() -> None:
     report = {
         "case": "handoff-failure",
@@ -121,6 +190,77 @@ def test_request_eof_is_not_qualified_by_the_previous_runtime_boundary(size: int
     assert probe.validate_reports([report]) == [name]
     report["initialized"] = True
     report["reaped"] = False
+    assert probe.validate_reports([report]) == [name]
+
+
+@pytest.mark.parametrize("size", [8191, 8192, 8193])
+def test_request_policy_counts_encoded_bytes_before_dispatch(size):
+    allowed = size <= probe.APPLICATION_LIMIT
+    name = f"policy-request-{size}"
+    events = [{"stage": "request_bytes", "utf8": size}, {"stage": "worker_prepared"}]
+    if allowed:
+        events.insert(1, {"stage": "policy_enter"})
+        events.append({"stage": "core_observation", "outcome": "delivery_uncertain", "bytes": 0})
+    stdout = "accepted\n" if allowed else "Error: request exceeds transport limit\n"
+    report = {
+        "case": name,
+        "initialized": True,
+        "reaped": True,
+        "events": events,
+        "result": {"exit_code": 0, "stdout": stdout},
+    }
+    assert probe.validate_reports([report]) == []
+    events.append({"stage": "policy_enter"})
+    assert probe.validate_reports([report]) == [name]
+    events.pop()
+    events[0]["utf8"] = size - 1
+    assert probe.validate_reports([report]) == [name]
+
+
+@pytest.mark.parametrize("size", [8191, 8192, 8193])
+def test_response_budget_requires_matching_core_decision(size):
+    name = f"policy-response-{size}"
+    allowed = size <= probe.APPLICATION_LIMIT
+    events = [
+        {"stage": "core_prepared", "ok": allowed},
+        {"stage": "worker_prepared"},
+        {"stage": "core_observation", "outcome": "delivery_uncertain", "bytes": 0},
+    ]
+    report = {
+        "case": name,
+        "initialized": True,
+        "reaped": True,
+        "events": events,
+        "result": {"exit_code": 0, "stdout": "accepted\n" if allowed else "response-capped\n"},
+    }
+    assert probe.validate_reports([report]) == []
+    events[0]["ok"] = not allowed
+    assert probe.validate_reports([report]) == [name]
+
+
+@pytest.mark.parametrize("kind", ["response", "refusal"])
+def test_raw_reply_requires_complete_envelope_and_uncertain_delivery(kind):
+    name = f"native-{kind}-8000"
+    options = next(options for case, _, options in probe.case_specs() if case == name)
+    size = len(options["raw_response"].encode())
+    events = [
+        {"stage": "response_bytes", "utf8": size},
+        {"stage": "worker_prepared"},
+        {"stage": "core_observation", "outcome": "delivery_uncertain", "bytes": 0},
+    ]
+    report = {
+        "case": name,
+        "initialized": True,
+        "reaped": True,
+        "bypasses_response_policy": True,
+        "events": events,
+        "result": {"exit_code": 0, "stdout": "8000\n"},
+    }
+    assert probe.validate_reports([report]) == []
+    events[-1]["outcome"] = "delivered"
+    assert probe.validate_reports([report]) == [name]
+    events[-1]["outcome"] = "delivery_uncertain"
+    events.pop()
     assert probe.validate_reports([report]) == [name]
 
 
