@@ -7770,8 +7770,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 )
                 required_outputs.difference_update(outputs)
             if edit.text is not None and not required_outputs and not record_indices:
-                applied_until = self._replay_independent_merges(
-                    view, edit_index, groups, stop=drops_due[-1] if drops_due else None
+                applied_until = (
+                    self._replay_independent_merges(view, edit_index, groups, stop=drops_due[-1])
+                    if drops_due
+                    else self._replay_independent_merges(view, edit_index, groups)
                 )
             if edit.text is None:
                 work = self._background
