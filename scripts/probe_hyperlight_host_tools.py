@@ -45,6 +45,7 @@ PACKAGES = (
     "hyperlight-sandbox-python-guest",
 )
 WIRE_LIMIT = 512 * 1024
+ERROR_DETAIL_LIMIT = 500
 APPLICATION_LIMIT = 8 * 1024
 FRAMING_BYTES = 32
 CONTEXT = contextvars.ContextVar("probe_run", default="unbound")
@@ -184,6 +185,16 @@ def worker_main() -> None:
                 generation, sequence = message["run"], 0
                 try:
                     result = sandbox.run(message["code"])
+                except RuntimeError as error:
+                    send(
+                        {
+                            "op": "run_failed",
+                            "run": generation,
+                            "seq": sequence,
+                            "detail": str(error)[:ERROR_DETAIL_LIMIT],
+                        }
+                    )
+                    raise SystemExit(1) from None
                 finally:
                     generation = None
             send(
@@ -198,8 +209,20 @@ def worker_main() -> None:
             )
 
 
+class NativeRunError(RuntimeError):
+    """The SDK failed before returning a guest result."""
+
+
 class ProbeWorker(Worker):
     """Reuse the adapter's memory and owner-death boundary with a research-only worker."""
+
+    exit_before_cleanup: int | None
+
+    def close(self) -> None:
+        # A failed exchange retires the worker before probe_case collects the report.
+        if not hasattr(self, "exit_before_cleanup"):
+            self.exit_before_cleanup = self.process.poll()
+        super().close()
 
     @staticmethod
     def command() -> list[str]:
@@ -253,6 +276,8 @@ class ProbeWorker(Worker):
                         raise ValueError("stale result sequence")
                     if operation == "run" and policy.awaiting_prepared is not None:
                         raise ValueError("result arrived before the prepared marker")
+                    if received["op"] == "run_failed":
+                        raise NativeRunError(received["detail"])
                     return received
                 if operation != "run":
                     raise ValueError("callback outside a live run")
@@ -300,6 +325,15 @@ def validate_terminal(request: dict[str, Any], message: dict[str, Any]) -> None:
             op == "failed_init"
             and set(message) == {"op", "stderr"}
             and isinstance(message["stderr"], str)
+        )
+    elif operation == "run" and op == "run_failed":
+        valid = (
+            set(message) == {"op", "run", "seq", "detail"}
+            and message["run"] == request["run"]
+            and type(message["seq"]) is int
+            and message["seq"] >= 0
+            and isinstance(message["detail"], str)
+            and len(message["detail"]) <= ERROR_DETAIL_LIMIT
         )
     elif operation == "late_registration":
         valid = (
@@ -637,10 +671,10 @@ async def probe_case(name: str, code: str, **options: Any) -> dict[str, Any]:
             )
     except Exception as error:  # noqa: BLE001
         report["error"] = type(error).__name__
-        report["error_detail"] = str(error)[:500]
+        report["error_detail"] = str(error)[:ERROR_DETAIL_LIMIT]
     finally:
-        report["worker_exit_before_cleanup"] = worker.process.poll()
         await retire_worker(worker, policies)
+        report["worker_exit_before_cleanup"] = worker.exit_before_cleanup
         report["worker_stderr"] = worker._stderr.decode("utf-8", errors="replace")
         report["reaped"] = worker.process.poll() is not None and not worker._drainer.is_alive()
         report["events"] = policy.events
@@ -671,7 +705,7 @@ async def docker_comparison() -> dict[str, Any]:
         }
     except Exception as error:  # noqa: BLE001
         report["error"] = type(error).__name__
-        report["error_detail"] = str(error)[:500]
+        report["error_detail"] = str(error)[:ERROR_DETAIL_LIMIT]
     finally:
         failure = await backend.dispose(key)
         report["reaped"] = failure is None

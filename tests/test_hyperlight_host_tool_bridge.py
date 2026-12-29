@@ -204,6 +204,68 @@ def test_exchange_rejects_invalid_terminal_responses_and_retires(terminal):
     asyncio.run(exercise())
 
 
+def failed_run(**changes):
+    return {"op": "run_failed", "run": "current", "seq": 0, "detail": "guest aborted", **changes}
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        failed_run(run="old"),
+        failed_run(seq=True),
+        failed_run(seq=1),
+        failed_run(detail=None),
+        failed_run(detail="x" * (probe.ERROR_DETAIL_LIMIT + 1)),
+        failed_run(extra=True),
+    ],
+)
+def test_invalid_failure_frame_is_not_a_native_error(failure):
+    async def exercise():
+        worker = Worker([failure])
+        with pytest.raises(ValueError):
+            await worker.exchange({"op": "run", "run": "current"}, Policy("current"), 2)
+        assert worker.closed
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("after_callback", [False, True])
+def test_native_failure_is_reported_before_retirement(after_callback):
+    async def exercise():
+        policy = Policy("current")
+        frames = [callback(), prepared()] if after_callback else []
+        worker = Worker([*frames, failed_run(seq=int(after_callback))])
+        with pytest.raises(probe.NativeRunError, match="guest aborted"):
+            await worker.exchange({"op": "run", "run": "current"}, policy, 2)
+        assert worker.closed
+        await assert_revoked(policy)
+        with pytest.raises(RuntimeError, match="failed worker"):
+            await worker.exchange({"op": "run", "run": "current"}, policy, 2)
+        observations = [e for e in policy.events if e["stage"] == "core_observation"]
+        assert observations == (
+            [{"stage": "core_observation", "outcome": "delivery_uncertain", "bytes": 0}]
+            if after_callback
+            else []
+        )
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("initial", [None, 1])
+def test_close_preserves_first_poll_even_after_repeated_cleanup(monkeypatch, initial):
+    worker = probe.ProbeWorker.__new__(probe.ProbeWorker)
+    worker.process = worker
+    worker.poll = lambda: initial
+
+    def close(self):
+        self.poll = lambda: 0
+
+    monkeypatch.setattr(probe.Worker, "close", close)
+    worker.close()
+    worker.close()
+    assert worker.exit_before_cleanup == initial
+
+
 def test_success_revokes_run_authority_without_claiming_native_delivery():
     async def exercise():
         policy = Policy("current")

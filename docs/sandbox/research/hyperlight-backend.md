@@ -259,6 +259,12 @@ uv run python scripts/probe_hyperlight_host_tools.py --live --output hyperlight-
 
 The shared API, escaping and forced handoff failure controls behaved as expected. The host recorded zero confirmed bytes for callbacks with uncertain delivery. Even a zero worker exit code accompanied by EOF leaves the call unresolved. The 8 KiB policy and 32-byte framing allowance belong to this probe. The larger measurements exclude native framing and do not establish a supported transport maximum or a safe retry. [#1689](https://github.com/sokolaidev/maf-extensions/issues/1689) still needs the contract requested in [upstream #233](https://github.com/hyperlight-dev/hyperlight-sandbox/issues/233).
 
+### Callback failure diagnostics on Windows WHP
+
+A 2026-12-29 rerun of the 27 cases above with the same 0.10.0 wheels captured the SDK error before worker retirement. All workers initialized and were reaped. The same six cases failed validation and the command returned nonzero. The two large requests reported `G2H call retry: Ring or pool temporarily full` before dispatch. The four large replies and refusals reported `Host response exceeds virtqueue capacity` after preparation. In each case `worker_exit_before_cleanup` was null, meaning the worker was still running at the first retirement poll. The earlier zero was observed after cleanup had started.
+
+The [SDK-only measurements](https://github.com/hyperlight-dev/hyperlight-sandbox/issues/233#issuecomment-8171021444) show why the request matters when sizing a reply. Increasing a compact JSON request from 41 to 42 bytes reduced the largest passing plain ASCII reply from 44,965 to 40,869 characters. The [guest allocates request and reply buffers on one chain](https://github.com/hyperlight-dev/hyperlight/blob/v0.18.0/src/hyperlight_guest/src/transport/context.rs#L490-L515). These observations apply to the tested encoding and versions. A failed exchange still retires the worker and leaves any prepared callback delivery uncertain.
+
 ### Staging, persistence and reset
 
 Run the [standalone staging example](../../../scripts/experiments/hyperlight_staging.py) with `uv run --python 3.13 --script scripts/experiments/hyperlight_staging.py`. It writes two binary fixtures directly into disposable host storage after the initial snapshot. It uses no shell inside the guest.
