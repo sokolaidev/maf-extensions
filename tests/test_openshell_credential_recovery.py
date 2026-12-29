@@ -360,7 +360,7 @@ def test_only_restart_worker_uses_the_earlier_refresh_window(probe, monkeypatch)
 def test_recovery_profiles_share_one_origin_journal_and_renew_controller_auth(probe, monkeypatch):
     trials = []
     fixture = NS(client=NS())
-    identities = iter(range(5))
+    identities = iter(range(6))
 
     async def trial(current, *args, origin, section):
         assert current is fixture
@@ -373,13 +373,14 @@ def test_recovery_profiles_share_one_origin_journal_and_renew_controller_auth(pr
             fixture, "192.0.2.1", "ca.pem", object(), admin_token=lambda: next(identities)
         )
     )
-    assert fixture.client.token == 4
+    assert fixture.client.token == 5
     assert [section for _, section in trials] == [
         "credential_recovery",
         "restart_worker_refresh",
         "restart_worker_retry",
         "restart_pending_retry",
         "restart_reauthorization",
+        "restart_reauthorization_before_expiry",
     ]
     assert all(origin is trials[0][0] for origin, _ in trials)
 
@@ -388,7 +389,8 @@ INTERRUPTED_CASES = {"saved_reference_before_restart", "replacement_reference_re
 
 
 def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
-    reauthorize = section == "restart_reauthorization"
+    before_expiry = section == "restart_reauthorization_before_expiry"
+    reauthorize = before_expiry or section == "restart_reauthorization"
     worker_refresh = section != "credential_recovery" and not reauthorize
     pending = section == "restart_pending_retry"
     retry = pending or section == "restart_worker_retry"
@@ -537,7 +539,10 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
 
         def replace_grant(self):
             assert self.mode == "invalid_grant" and state["replaced"]
-            assert clock.time() > mints[0]["expires_at"]
+            if before_expiry:
+                assert clock.time() + 35 < mints[0]["expires_at"]
+            else:
+                assert clock.time() > mints[0]["expires_at"]
             events.append("replace-grant")
             self.mode = "ok"
 
@@ -589,8 +594,12 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
                 failure_code="oauth_invalid_grant",
                 recovery_action=2,
                 last_error_time=NS(seconds=1000, nanos=0),
-                expiration_time=NS(seconds=1180, nanos=0),
+                expiration_time=NS(seconds=int(mints[0]["expires_at"]), nanos=0),
             )
+            if fault == "mismatched_expiry":
+                status.expiration_time.seconds -= 5
+            if fault == "earlier_gateway_expiry":
+                status.expiration_time.seconds -= 1
             if state["replaced"]:
                 events.append("rejection-readback")
                 if fault == "lost_status":
@@ -655,6 +664,24 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
                 refusal = "credential_unavailable"
             if fault == "revived" and case["case"] == "expired_after_reauthorization":
                 refusal = None
+            if case["case"] == "saved_after_restart":
+                if fault == "saved_unavailable":
+                    refusal = "credential_unavailable"
+                if fault == "retry_before_replacement":
+                    failures.append(dict(failures[0]))
+            if case["case"] in ("saved_refused_before_delivery", "saved_refused_after_delivery"):
+                assert reference == "openshell:resolve:epoch-1"
+                if fault == case["case"]:
+                    refusal = None
+                if fault == "origin_leak":
+                    hits.append({"path": url.path})
+                if fault == "wrong_refusal":
+                    refusal = "credential_endpoint_mismatch"
+                if case["case"] == "saved_refused_after_delivery":
+                    if fault == "expired_during_refusal":
+                        clock.time = lambda: mints[0]["expires_at"] + 1
+                    if fault == "earlier_gateway_expiry":
+                        clock.time = lambda: mints[0]["expires_at"] - 35.5
         if case["case"].endswith("_during_worker_failure"):
             assert failures and "issuer-restored" not in events
             events.append(case["case"])
@@ -695,9 +722,13 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
             "path": url.path + "?" + url.query,
             "authorization_sha256": mints[-1]["authorization_sha256"] if reference else None,
         }
+        if fault == "implicit_bearer" and case["case"] == "anonymous_after_reauthorization":
+            hit["authorization_sha256"] = mints[-1]["authorization_sha256"]
         if case["case"] == "replacement_grant_reaches_origin":
             if fault == "wrong_bearer":
                 hit["authorization_sha256"] = "unknown"
+            if fault == "original_bearer":
+                hit["authorization_sha256"] = mints[0]["authorization_sha256"]
             if fault == "extra_exchange":
                 failures.append(dict(failures[0]))
         if fault == "worker_stale" and case["case"] == "saved_after_worker_refresh":
@@ -1280,6 +1311,73 @@ def test_rejected_grant_survives_restart_until_explicit_reauthorization(
             "credential_endpoint_mismatch",
             "credential_unavailable",
         ]
+
+
+@pytest.mark.parametrize(
+    ("fault", "error"),
+    [
+        (None, None),
+        ("target_changed", "rejected grant target"),
+        ("scheduled", "without a scheduled retry"),
+        ("mismatched_expiry", "expiry disagrees"),
+        ("saved_unavailable", "saved_after_restart"),
+        ("retry_before_replacement", "unexpected issuer request before"),
+        ("original_grant", "distinct bearer"),
+        ("same_reference", "reused the saved reference"),
+        ("saved_refused_before_delivery", "saved_refused_before_delivery"),
+        ("original_bearer", "replacement_grant_reaches_origin"),
+        ("implicit_bearer", "anonymous_after_reauthorization"),
+        ("saved_refused_after_delivery", "saved_refused_after_delivery"),
+        ("wrong_refusal", "saved_refused_before_delivery"),
+        ("origin_leak", "unattributed credential"),
+        ("expired_during_refusal", "too close to token expiry"),
+        ("earlier_gateway_expiry", "too close to token expiry"),
+        ("extra_exchange", "unexpected issuer request after"),
+    ],
+)
+def test_restart_reauthorization_refuses_saved_reference_while_unexpired(
+    probe, monkeypatch, tmp_path, fault, error
+):
+    report, events = run_trial(
+        probe,
+        monkeypatch,
+        tmp_path,
+        fault,
+        section="restart_reauthorization_before_expiry",
+        expected_error=error,
+    )
+    if error is not None:
+        return
+    assert events.count("attach") == 1
+    window = events[events.index("reject-grant") : events.index("detach")]
+    assert [event for event in window if event != "attest"] == [
+        "reject-grant",
+        "failure-target",
+        "replace",
+        "rejection-readback",
+        "saved_after_restart",
+        "replace-grant",
+        "replacement-mint",
+        "rotation-target",
+        "saved_refused_before_delivery",
+        "replacement_grant_reaches_origin",
+        "replacement_grant_confined_to_profile",
+        "anonymous_after_reauthorization",
+        "saved_refused_after_delivery",
+    ]
+    assert [case["attempts"][0]["result"] for case in report["cases"]] == [
+        "token-1",
+        "token-1",
+        "credential_unavailable",
+        "token-2",
+        "credential_endpoint_mismatch",
+        "anonymous",
+        "credential_unavailable",
+    ]
+    (expiry,) = [row for row in report["barriers"] if "refusal_confirmed_at" in row]
+    assert expiry["issuer_expires_at"] == expiry["gateway_expires_at"] == 1300
+    assert expiry["remaining_seconds"] == 300
+    assert report["references"]["saved"] != report["references"]["replacement"]
 
 
 def desired(revision=2):

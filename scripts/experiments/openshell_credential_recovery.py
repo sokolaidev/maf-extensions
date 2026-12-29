@@ -17,6 +17,7 @@ from openshell_credential_lifecycle import (
     ProviderCleanup,
     current_provider_status,
     generation_interruption,
+    grant_expiry,
     observe_grant_expiry,
     protobuf_evidence,
     reject_grant,
@@ -498,6 +499,7 @@ async def measure_credential_recovery(fixture, ip, ca_file, gateway, *, admin_to
         "restart_worker_retry",
         "restart_pending_retry",
         "restart_reauthorization",
+        "restart_reauthorization_before_expiry",
     ):
         # The trials together can outlast the controller's 15-minute fixture token.
         fixture.client.token = await asyncio.to_thread(admin_token)
@@ -512,8 +514,10 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
         "restart_worker_retry": RestartRetryProfile,
         "restart_pending_retry": RestartRetryProfile,
         "restart_reauthorization": HTTPSRefreshProfile,
+        "restart_reauthorization_before_expiry": HTTPSRefreshProfile,
     }[section]
-    reauthorize = section == "restart_reauthorization"
+    before_expiry = section == "restart_reauthorization_before_expiry"
+    reauthorize = before_expiry or section == "restart_reauthorization"
     worker_refresh = section != "credential_recovery" and not reauthorize
     pending = section == "restart_pending_retry"
     post_restart_failure = section == "restart_worker_retry"
@@ -540,7 +544,9 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
         ],
     }
 
-    if reauthorize:
+    if before_expiry:
+        evidence["scope"] = "synthetic grant replacement after restart with an unexpired bearer"
+    elif reauthorize:
         evidence["scope"] = "synthetic refresh grant rejection across restart and bearer expiry"
     elif pending:
         evidence["scope"] = "synthetic OAuth retry scheduled before gateway restart"
@@ -596,7 +602,7 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
 
     with TokenIssuer(refresh_token=reauthorize) as issuer:
         profile = profile_type(issuer)
-        if reauthorize:
+        if reauthorize and not before_expiry:
             profile.initial_ttl = 180
         profile.ip, profile.provider_host = ip, host
         cleanup = None
@@ -811,21 +817,31 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                         guarded_mints.remove(initial)
                         await check(label, "saved", [expected], expired=True)
 
-                # Leave room for advancing runtime reports and the 35-second expiry guard.
-                await observe_grant_expiry(
-                    client,
-                    profile,
-                    initial,
-                    failed,
-                    retained,
-                    check=expiry_check,
-                    record=record,
-                    lead_seconds=65,
-                )
+                gateway_expiry = grant_expiry(initial, retained) if before_expiry else None
+                if gateway_expiry is not None:
+                    if issuer.journal() != failed:
+                        raise RuntimeError("unexpected issuer request before grant replacement")
+                    unexpired(initial)
+                else:
+                    # Leave room for advancing runtime reports and the 35-second expiry guard.
+                    await observe_grant_expiry(
+                        client,
+                        profile,
+                        initial,
+                        failed,
+                        retained,
+                        check=expiry_check,
+                        record=record,
+                        lead_seconds=65,
+                    )
                 fresh = await replace_rejected_grant(
                     client, profile, initial, failed, minted=mint, record=record
                 )
                 current_target = await asyncio.to_thread(authority.refresh_target, current_target)
+                if before_expiry:
+                    await check(
+                        "saved_refused_before_delivery", "saved", ["credential_unavailable"]
+                    )
                 await attest()
                 if await capture("replacement") == evidence["references"]["saved"]:
                     raise RuntimeError("reauthorization reused the saved reference")
@@ -840,10 +856,29 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                     ["credential_endpoint_mismatch"],
                     path="/outside",
                 )
-                await check("expired_after_reauthorization", "saved", ["credential_unavailable"])
+                if before_expiry:
+                    await check("anonymous_after_reauthorization", None, ["anonymous"])
+                    await check("saved_refused_after_delivery", "saved", ["credential_unavailable"])
+                else:
+                    await check(
+                        "expired_after_reauthorization", "saved", ["credential_unavailable"]
+                    )
                 await reconcile(expected=[])
                 if issuer.journal() != [*failed, fresh]:
                     raise RuntimeError("unexpected issuer request after reauthorization")
+                if gateway_expiry is not None:
+                    earlier = min(gateway_expiry, initial["expires_at"])
+                    confirmed_at = time.time()
+                    unexpired({"expires_at": earlier}, now=confirmed_at)
+                    record(
+                        "barriers",
+                        {
+                            "issuer_expires_at": initial["expires_at"],
+                            "gateway_expires_at": gateway_expiry,
+                            "refusal_confirmed_at": confirmed_at,
+                            "remaining_seconds": earlier - confirmed_at,
+                        },
+                    )
                 restart["completed"] = True
                 evidence["characterization_completed"] = True
                 record("restarts", dict(restart))
