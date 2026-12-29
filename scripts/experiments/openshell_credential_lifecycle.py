@@ -1020,15 +1020,21 @@ def require_reauthorization(client, status, events, initial):
         raise RuntimeError("expected an owned invalid_grant without a scheduled retry")
 
 
+def grant_expiry(initial, status):
+    """Match the gateway's terminal refresh expiry to the original issuer exchange."""
+    gateway = status.expiration_time.seconds + status.expiration_time.nanos / 1e9
+    if not status.HasField("expiration_time") or not abs(gateway - initial["expires_at"]) < 2:
+        raise RuntimeError("terminal refresh expiry disagrees with issuer")
+    return gateway
+
+
 async def observe_grant_expiry(
     client, profile, initial, failed, status, *, check, record, lead_seconds=20
 ):
     """Keep the original grant installed across the refresh window and both expiry clocks."""
     issuer = profile.token_issuer
-    gateway = status.expiration_time.seconds + status.expiration_time.nanos / 1e9
+    gateway = grant_expiry(initial, status)
     expiry = initial["expires_at"]
-    if not status.HasField("expiration_time") or not abs(gateway - expiry) < 2:
-        raise RuntimeError("terminal refresh expiry disagrees with issuer")
     started = time.time()
     start_clock = time.monotonic()
     earlier, later = sorted((gateway, expiry))
