@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.47.1](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.47.0...maf-compaction-v0.47.1) (2026-12-29)
+
+
+### Performance
+
+* **maf-compaction:** a walk counts what shedding put on a copy of the list only when it keeps the copy ([#3765](https://github.com/sokolaidev/maf-extensions/issues/3765)) ([085a1a4](https://github.com/sokolaidev/maf-extensions/commit/085a1a4505870010af628607191d685f6ad9de12))
+* **maf-compaction:** a walk skips a repeated merge on a list that already holds its record ([#3766](https://github.com/sokolaidev/maf-extensions/issues/3766)) ([379bc3d](https://github.com/sokolaidev/maf-extensions/commit/379bc3d5a32e016ff734c2a40c1537cf3d853f03))
+
 ## [0.47.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.46.4...maf-compaction-v0.47.0) (2026-12-29)
 
 
