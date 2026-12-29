@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.46.4](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.46.3...maf-compaction-v0.46.4) (2026-12-29)
+
+
+### Fixes
+
+* **maf-compaction:** a phase under background merging no longer restores the snapshot its cached stack wrote itself ([#3761](https://github.com/sokolaidev/maf-extensions/issues/3761)) ([b082c6b](https://github.com/sokolaidev/maf-extensions/commit/b082c6bcd370fa41471abfc4951f67b44a23d13c))
+* **maf-compaction:** put a set-aside record with no place back before the newest request ([#3757](https://github.com/sokolaidev/maf-extensions/issues/3757)) ([19ee7d1](https://github.com/sokolaidev/maf-extensions/commit/19ee7d12a30182803b667cb83e57936c14ccc79b))
+
+
+### Performance
+
+* **maf-compaction:** a walk skips a merge that a later merge repeats ([#3758](https://github.com/sokolaidev/maf-extensions/issues/3758)) ([437a5df](https://github.com/sokolaidev/maf-extensions/commit/437a5df735b32f2df5ce4d7179a0790b92592201))
+
 ## [0.46.3](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.46.2...maf-compaction-v0.46.3) (2026-12-28)
 
 
