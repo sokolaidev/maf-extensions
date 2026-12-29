@@ -28,7 +28,12 @@ from test_record_window_key import _conversation, _longer, _merged, _restored, _
 
 from maf_compaction import ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy, _composed
 from maf_compaction._pass_seconds import WalkCount
-from maf_compaction._record_replay import RecordEdit, ReplayView, repeated_edits
+from maf_compaction._record_replay import (
+    RecordEdit,
+    ReplayView,
+    repeated_edits,
+    repeats_built_on,
+)
 from maf_compaction._toolsummary import (
     RECORD_DROP_EXCLUDE_REASON,
     consolidatable_record_groups,
@@ -453,6 +458,50 @@ async def test_a_repeated_merge_a_held_record_is_built_on_is_compared(
     assert left_out == compared
     assert not left_out[0]
     assert left_out[2][WalkCount.TRIED] and not left_out[2][WalkCount.REPEATED]
+
+
+async def test_a_chain_repeated_whole_is_left_out_on_a_list_holding_its_records(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The second merge is asked for again by its own later copy."""
+    strategy = _strategy(_Summarizer(), budget=100_000, share=0.001, cap=None)
+    messages: list[Message] = _longer()
+    assert await _merge_first_two(strategy, messages) == "accepted"
+    assert await _merge_first_two(strategy, messages) == "accepted"
+    first, second = _restored(strategy)._record_order
+    journal = [first, second, replace(first), replace(second)]
+
+    left_out, compared = _walks_of_a_held_list(monkeypatch, messages, journal)
+
+    assert left_out[:2] == compared[:2]
+    assert left_out[0]
+    assert left_out[2][WalkCount.REPEATED] and not compared[2][WalkCount.REPEATED]
+
+
+@pytest.mark.parametrize(
+    ("order", "built_on"),
+    [
+        pytest.param("aa", set[int](), id="nothing between"),
+        pytest.param("aba", {0}, id="not repeated"),
+        pytest.param("abab", set[int](), id="repeated whole"),
+        pytest.param("ababa", {0, 2}, id="last copy before the merge's"),
+        pytest.param("abcab", {0, 1}, id="through an edit it holds"),
+        pytest.param("abcabc", set[int](), id="longer chain repeated whole"),
+    ],
+)
+def test_a_repeat_is_built_on_by_an_edit_not_repeated_after_it(
+    order: str, built_on: set[int]
+) -> None:
+    """Each merge of the chain keeps the record the one before it wrote."""
+    chain = {
+        "a": _edit(["r0", "r1"], "a"),
+        "b": _edit(["a", "r2"], "b"),
+        "c": _edit(["b", "r3"], "c"),
+    }
+    edits = [replace(chain[name]) for name in order]
+    repeated = repeated_edits(edits)
+
+    assert repeats_built_on(edits, repeated, lambda edit: {str(edit.text)}) == built_on
 
 
 async def test_repeated_merges_with_the_same_prerequisites_read_the_list_once(

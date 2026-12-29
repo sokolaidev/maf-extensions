@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from bisect import bisect_right
-from collections.abc import Collection, Iterable, Sequence, Set
+from collections.abc import Callable, Collection, Iterable, Sequence, Set
 from copy import copy
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, cast
@@ -127,27 +127,42 @@ def repeated_edits(edits: Sequence[RecordEdit], drops: Collection[int] = ()) -> 
     return frozenset(repeats)
 
 
-def repeat_is_built_on(edits: Sequence[RecordEdit], index: int, written: Set[str]) -> bool:
-    """Whether an edit before the next copy of the merge at ``index`` keeps a record it wrote.
+def repeats_built_on(
+    edits: Sequence[RecordEdit],
+    repeated: Collection[int],
+    written: Callable[[RecordEdit], Set[str]],
+) -> frozenset[int]:
+    """Positions in ``repeated`` that an edit not repeated after their last copy is built on.
 
-    ``written`` is the fingerprints of the records that merge writes.
+    ``repeated`` is what :func:`repeated_edits` gave, and ``written`` gives the fingerprints of
+    the records a merge writes. An edit before a merge's last copy that keeps one of those
+    records is built on it, and so is an edit built on that one.
 
-    On a list that holds that edit's own written record, comparing the earlier copy sets the
-    record aside and requires it to be written again, and a walk that does not is taken back.
-    The later copy alone does not ask for it: the edit is behind it in the journal.
+    On a list that holds such an edit's own written record, comparing the merge sets the record
+    aside and requires it to be written again, and a walk that does not is taken back. An edit
+    repeated after the last copy is asked for there. One that is not is behind the last copy in
+    the journal, which alone does not ask for it.
     """
-    edit = edits[index]
-    lineage = source_key_lineage(edit.sources)
-    for later in edits[index + 1 :]:
-        if (
-            later.members == edit.members
-            and later.text == edit.text
-            and source_key_lineage(later.sources) == lineage
+    copies: dict[int, int] = {}
+    last: dict[tuple[tuple[str, ...], str | None, str | tuple[str, ...]], int] = {}
+    built_on: set[int] = set()
+    for index in range(len(edits) - 1, -1, -1):
+        edit = edits[index]
+        if edit.text is None:
+            continue
+        text = edit.text if isinstance(edit.text, str) else tuple(edit.text)
+        key = (tuple(edit.members), source_key_lineage(edit.sources), text)
+        copies[index] = last.setdefault(key, index)
+        if index not in repeated:
+            continue
+        records = written(edit)
+        if any(
+            at not in repeated or copies[at] < copies[index] or at in built_on
+            for at in range(index + 1, copies[index])
+            if not records.isdisjoint(edits[at].members)
         ):
-            return False
-        if not written.isdisjoint(later.members):
-            return True
-    return False
+            built_on.add(index)
+    return frozenset(built_on)
 
 
 def edits_from_state(entries: Collection[dict[str, Any]]) -> list[RecordEdit]:
