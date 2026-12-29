@@ -7,6 +7,7 @@ needed to put the records back, and the earlier one costs a comparison on every 
 from __future__ import annotations
 
 import copy
+import json
 import random
 from dataclasses import replace
 
@@ -19,13 +20,20 @@ from agent_framework._compaction import (
     set_excluded,
 )
 from test_combined_note_followups import _merge_first_two, _round, _shed
-from test_record_budget import _history, _record_pair, _sent, _strategy, _Summarizer
-from test_record_replay_per_pass import _unmatched
+from test_record_budget import _history, _record_pair, _sent, _size, _strategy, _Summarizer
+from test_record_replay_per_pass import DEFAULT_RECORD_MERGE_PROMPT, _transcript, _unmatched
 from test_record_window_key import _conversation, _longer, _merged, _restored, _sent_texts
 
 from maf_compaction import ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy, _composed
 from maf_compaction._pass_seconds import WalkCount
 from maf_compaction._record_replay import RecordEdit, ReplayView, repeated_edits
+from maf_compaction._toolsummary import (
+    EXCLUDE_REASON_KEY,
+    RECORD_DROP_EXCLUDE_REASON,
+    consolidatable_record_groups,
+    drop_record_groups,
+    droppable_records,
+)
 
 pytestmark = pytest.mark.anyio
 
@@ -475,3 +483,61 @@ async def test_a_run_of_merges_ends_before_a_record_is_dropped_or_put_back(due: 
 
     assert strategy._batch_compared == ({2} if due == 3 else set())
     assert _sent(later) == _sent(plain)
+
+
+async def test_a_dropped_record_is_out_before_the_merge_accepted_after_it_is_compared(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A record dropped between two merges: the second is compared on the list without it."""
+    messages = _history(12)
+    handed = copy.deepcopy(messages)
+    strategy = _strategy(_Summarizer(), budget=1_000_000, cap=None)
+    _size(messages)
+    assert strategy._reshape_records(messages)
+
+    async def merge() -> None:
+        groups = consolidatable_record_groups(messages)[:3]
+        accepted = await strategy._consolidate(
+            messages,
+            groups,
+            prompt=DEFAULT_RECORD_MERGE_PROMPT,
+            transcript=_transcript(messages, groups),
+        )
+        assert accepted == "accepted"
+
+    await merge()
+    annotate_message_groups(messages)
+    identity, group = droppable_records(messages)[1]
+    dropped = {m.message_id for m in messages[group["start_index"] : group["end_index"] + 1]}
+    drop_record_groups(messages, [group])
+    strategy._dropped_records[identity] = len(strategy._record_order)
+    await merge()
+    await merge()
+    cold = _strategy(_Summarizer(), budget=1_000_000, cap=None)
+    cold.restore_session_state(json.loads(json.dumps(strategy.session_state())))
+    after_the_drop = cold._record_order[cold._dropped_records[identity]]
+    composed = ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
+    match = composed._match_record_edit
+    out_when_compared: list[bool] = []
+
+    def matching(self, view, edit):
+        if edit is after_the_drop:
+            out_when_compared.append(
+                all(
+                    message.additional_properties.get(EXCLUDE_REASON_KEY)
+                    == RECORD_DROP_EXCLUDE_REASON
+                    for message in view.messages
+                    if message.message_id in dropped
+                )
+            )
+        return match(self, view, edit)
+
+    monkeypatch.setattr(composed, "_match_record_edit", matching)
+    later = copy.deepcopy(handed)
+
+    assert cold._replay_record_edits(later)
+
+    # Compared by the walk itself, after the drop, and not as one of the first merge's run.
+    assert out_when_compared == [True]
+    assert not cold._batch_compared
+    assert _sent(later) == _sent(messages)
