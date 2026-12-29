@@ -221,6 +221,9 @@ class ShedLayout:
     noted: set[str] = field(default_factory=set[str])
     #: Shared by every list one replay call sheds, so a message is counted once for all of them.
     counts: TokenCounts | None = None
+    #: The list is a copy that may be dropped: what a call puts on it is left uncounted. The
+    #: merge or reshape that keeps the copy counts it, before anything reads a count.
+    leave_uncounted: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -867,17 +870,15 @@ class AnchoredCompactionStrategy:
             annotate_message_groups(messages)
             # A tokenizer that counts whole messages can read what a replay changed on any of
             # them, so it counts them all; a text count is shared, from the first note put back.
-            counts = (
-                None
-                if layout is None or structural_counter(self.tokenizer) is not None
-                else layout.counts
-            )
-            annotate_token_counts(
-                messages,
-                tokenizer=self.tokenizer,
-                from_index=None if counts is None else first_uncounted(messages),
-                counts=counts,
-            )
+            shared = layout is not None and structural_counter(self.tokenizer) is None
+            counts = layout.counts if layout is not None and shared else None
+            if layout is None or not shared or not layout.leave_uncounted:
+                annotate_token_counts(
+                    messages,
+                    tokenizer=self.tokenizer,
+                    from_index=None if counts is None else first_uncounted(messages),
+                    counts=counts,
+                )
             if layout is not None:
                 layout.groups = None
         elif layout is not None:
