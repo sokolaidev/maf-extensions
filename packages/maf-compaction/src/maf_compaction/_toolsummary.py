@@ -82,7 +82,7 @@ from ._artifacts import (
 from ._handed_form import handed_contents_digest
 from ._host_sources import host_occurrence_keys
 from ._maf_persistence import as_compaction_context, run_with_deferred_persistence
-from ._media import MEDIA_TYPES, annotate_token_counts
+from ._media import annotate_token_counts
 from ._occurrences import ContentPosition, function_result_candidates
 from ._offload import off_loop
 from ._preserve import (
@@ -109,8 +109,9 @@ from ._request import (
     recall_checkpoint,
     request_tools,
 )
+from ._request import completed_user_boundary as _completed_user_boundary
 from ._shed import durable_message_id
-from ._summary_links import bind_record, has_summary_links, replay_copy
+from ._summary_links import bind_record, replay_copy
 from ._tool_result import (
     ResultTextRewriter,
     can_shorten_result,
@@ -1619,28 +1620,6 @@ def _record_contents(
             call_index, call_position = candidates[0]
             record_contents.update((id(result), id(messages[call_index].contents[call_position])))
     return record_contents
-
-
-def _completed_user_boundary(messages: Sequence[Message]) -> int:
-    """Return the last included user request, excluding tool results and synthetic prompts."""
-    return next(
-        (
-            index
-            for index in range(len(messages) - 1, -1, -1)
-            if (message := messages[index]).role == "user"
-            and not message.additional_properties.get(EXCLUDED_KEY)
-            and not message.additional_properties.get(RECALL_PROMPT_KEY)
-            and not has_summary_links(message)
-            and any(
-                content.type == "text" or content.type in MEDIA_TYPES
-                for content in message.contents
-            )
-            and not any(
-                content.type in {"function_call", "function_result"} for content in message.contents
-            )
-        ),
-        -1,
-    )
 
 
 def _span_indices(groups: list[dict[str, Any]]) -> set[int]:

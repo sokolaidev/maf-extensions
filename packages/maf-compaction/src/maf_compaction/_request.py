@@ -10,12 +10,35 @@ from typing import Any, Final, cast
 
 from agent_framework import Content, FunctionTool, Message, TokenizerProtocol
 from agent_framework import tool as function_tool
-from agent_framework._compaction import GROUP_ANNOTATION_KEY
+from agent_framework._compaction import EXCLUDED_KEY, GROUP_ANNOTATION_KEY
 
 from ._maf_persistence import mark_compaction_context
+from ._media import MEDIA_TYPES
 from ._summary_links import has_summary_links
 
 RECALL_PROMPT_KEY: Final[str] = "_maf_recall_prompt"
+
+
+def completed_user_boundary(messages: Sequence[Message]) -> int:
+    """Return the last included user request, excluding tool results and synthetic prompts."""
+    return next(
+        (
+            index
+            for index in range(len(messages) - 1, -1, -1)
+            if (message := messages[index]).role == "user"
+            and not message.additional_properties.get(EXCLUDED_KEY)
+            and not message.additional_properties.get(RECALL_PROMPT_KEY)
+            and not has_summary_links(message)
+            and any(
+                content.type == "text" or content.type in MEDIA_TYPES
+                for content in message.contents
+            )
+            and not any(
+                content.type in {"function_call", "function_result"} for content in message.contents
+            )
+        ),
+        -1,
+    )
 
 
 def inherit_strategy_settings(
