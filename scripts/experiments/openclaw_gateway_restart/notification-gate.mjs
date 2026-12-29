@@ -1,0 +1,69 @@
+// Diagnostic fixture for one worker restart. The worker and Gateway stay unmodified.
+import { readFileSync } from "node:fs";
+import { createServer, request } from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
+
+export function sawRetryResponse(wire) {
+  const [, retry] = wire.split("scripted retry selected");
+  return retry !== undefined && / POST headers 404 tools\/(?:call|list)\n/.test(retry);
+}
+
+export function notificationGate(workerPort, observed, report, timeoutMs = 30_000) {
+  let originalSession;
+  return createServer((incoming, downstream) => {
+    const { method, url, headers } = incoming;
+    const host = "127.0.0.1";
+    if (
+      headers.host !== host + ":" + incoming.socket.localPort ||
+      headers.origin !== undefined ||
+      !(url === "/mcp" && ["GET", "POST", "DELETE"].includes(method) ||
+        url === "/ready" && method === "GET")
+    ) {
+      downstream.writeHead(403).end();
+      return;
+    }
+    const session = headers["mcp-session-id"];
+    const upstream = request({
+      host, port: workerPort, method, path: url, agent: false,
+      headers: { ...headers, host: host + ":" + workerPort, connection: "close" },
+    });
+    // Preserve the failed tool request as a transport failure during the outage.
+    upstream.on("error", () => downstream.destroy());
+    incoming.on("error", () => upstream.destroy());
+    downstream.on("close", () => upstream.destroy());
+    upstream.on("response", async (response) => {
+      response.on("error", () => downstream.destroy());
+      if (url === "/mcp" && method === "GET" && session && response.statusCode === 200) {
+        originalSession ??= session;
+      }
+      if (method === "GET" && session && session === originalSession && response.statusCode === 404) {
+        // A server-side write can finish before the client sees the POST response.
+        const deadline = performance.now() + timeoutMs;
+        report("notification held");
+        while (!downstream.destroyed && !observed()) {
+          if (performance.now() >= deadline) {
+            report("notification timeout");
+            downstream.destroy();
+            return;
+          }
+          await delay(10);
+        }
+        if (downstream.destroyed) return;
+        report("notification released");
+      }
+      downstream.writeHead(response.statusCode, response.headers);
+      downstream.flushHeaders();
+      response.pipe(downstream);
+    });
+    incoming.pipe(upstream);
+  });
+}
+
+if (import.meta.main) {
+  const [port, worker, wire] = process.argv.slice(2);
+  notificationGate(
+    Number(worker),
+    () => sawRetryResponse(readFileSync(wire, "utf8")),
+    (event) => console.log(event),
+  ).listen(Number(port), "127.0.0.1");
+}
