@@ -178,6 +178,7 @@ from ._record_replay import (
     match_edit,
     match_members,
     miss_reason,
+    repeated_edits,
     replacement_identity,
     source_key,
     source_key_lineage,
@@ -3262,6 +3263,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._compared_released = False
         # The edits a walk in hand found by their records: keyed for good only once it stands.
         self._rekeyed: list[RecordEdit] = []
+        # Journal positions the walk in hand compared as one of a batch of merges.
+        self._batch_compared: set[int] = set()
         self._saved_view: dict[str, Any] | None = None
         self._saved_view_source = PASS_MODE_SAVED
         self._calls_resumed = 0
@@ -7634,6 +7637,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         # A record that went and came back is taken out and put back by the walk: no change.
         entered = [_is_excluded(m) for m in messages] if self._restored_records else None
         moved = False
+        repeated = (
+            frozenset[int]() if reshape_only else repeated_edits(self._record_order, drops_due)
+        )
+        self._batch_compared.clear()
         for edit_index, edit in enumerate(self._record_order):
             if edit_index < applied_until or (reshape_only and edit.text is not None):
                 continue
@@ -7683,6 +7690,18 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 tuple(sorted(record_indices)),
             )
             view = candidates.get(prerequisites)
+            # A repeated merge is left to its later copy. What it restores and sheds on the
+            # list itself still runs here; a copy of the list is not made for it. One that
+            # would set a held output aside is compared: the outputs it requires are checked.
+            repeat = edit_index in repeated and not record_indices
+            if repeat and view is None and prerequisites != base.needs_copy:
+                if self._replay_staging(base, edit, record_indices) is None:
+                    view = candidates[prerequisites] = base
+                else:
+                    base.needs_copy = prerequisites
+            if repeat and view is not base:
+                counts[WalkCount.REPEATED] += edit_index not in self._batch_compared
+                continue
             if view is None:
                 # A staged view is a copy of the list, so one is kept; the base costs nothing.
                 for staged in [key for key, kept in candidates.items() if kept is not base]:
@@ -7703,6 +7722,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         candidates.clear()
                         restored_summaries.clear()
                         changed = True
+            if repeat:
+                counts[WalkCount.REPEATED] += edit_index not in self._batch_compared
+                continue
             counts[WalkCount.TRIED] += 1
             matched = self._match_record_edit(view, edit)
             if matched is None:
@@ -7748,7 +7770,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 )
                 required_outputs.difference_update(outputs)
             if edit.text is not None and not required_outputs and not record_indices:
-                applied_until = self._replay_independent_merges(view, edit_index, groups)
+                applied_until = (
+                    self._replay_independent_merges(view, edit_index, groups, stop=drops_due[-1])
+                    if drops_due
+                    else self._replay_independent_merges(view, edit_index, groups)
+                )
             if edit.text is None:
                 work = self._background
                 aliases = work.reshape_lineages(view.messages, groups, plans) if work else {}
@@ -7865,8 +7891,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         groups: list[dict[str, Any]],
         *,
         require_all: bool = False,
+        stop: int | None = None,
     ) -> int:
         """Commit consecutive independent merges on one staged view, or return zero.
+
+        ``stop`` is the journal position the run ends before: the next one a dropped record is
+        dropped or put back before, which the walk does on the list between two edits.
 
         A merge writes lineage, never a reshaped call's identity. It cannot create another
         match for a window made solely of reshaped calls, or change a later disjoint window.
@@ -7884,7 +7914,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         merges: list[tuple[list[dict[str, Any]], list[Message]]] = []
         found: list[tuple[RecordEdit, list[dict[str, Any]]]] = []
         end = -1
-        for index in range(start, len(self._record_order)):
+        end_of_run = len(self._record_order) if stop is None else min(stop, len(self._record_order))
+        for index in range(start, end_of_run):
             edit = self._record_order[index]
             lineage = source_key_lineage(edit.sources)
             if (
@@ -7898,6 +7929,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if index != start:
                 # The first was compared and counted by the walk that found its window.
                 self._walk_counts[WalkCount.TRIED] += 1
+                self._batch_compared.add(index)
                 match = match_edit(
                     view.messages,
                     eligible,
@@ -8205,10 +8237,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     return False
         return True
 
-    def _record_replay_view(
+    def _replay_staging(
         self, base: ReplayView, edit: RecordEdit, record_indices: set[int]
-    ) -> ReplayView:
-        """Undo later owned exclusions on copies; the source certificate still authorizes edits."""
+    ) -> tuple[set[str], list[int], set[int]] | None:
+        """What a copy of ``base`` has to undo for ``edit``, or None where ``base`` serves as is.
+
+        The user sources to release, the shed messages to include again, and the later
+        summaries and notes to set aside.
+        """
         user_exclusions = self.user_turns.replay_source_exclusions(base.messages, edit.summaries)
         later_summaries = set(self.user_turns.replay_summary_ids(base.messages)) - set(
             edit.summaries
@@ -8255,7 +8291,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             and not missing_summaries
             and not record_indices
         ):
+            return None
+        return user_exclusions, shed_indices, later_indices
+
+    def _record_replay_view(
+        self, base: ReplayView, edit: RecordEdit, record_indices: set[int]
+    ) -> ReplayView:
+        """Undo later owned exclusions on copies; the source certificate still authorizes edits."""
+        staging = self._replay_staging(base, edit, record_indices)
+        if staging is None:
             return base
+        user_exclusions, shed_indices, later_indices = staging
         invalid_summaries = (
             self.user_turns.invalid_replay_summaries(base.messages, cache=base.summary_cache)
             | base.invalid_summary_ids

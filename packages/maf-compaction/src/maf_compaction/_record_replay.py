@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Collection, Iterable
+from bisect import bisect_right
+from collections.abc import Collection, Iterable, Sequence
 from copy import copy
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, cast
@@ -75,6 +76,55 @@ def edit_state(edit: RecordEdit, previous: RecordEdit | None) -> dict[str, Any]:
         SHED_GROUPS_ADDED: sorted(groups - groups_before),
         SHED_GROUPS_DROPPED: sorted(groups_before - groups),
     }
+
+
+def repeated_edits(edits: Sequence[RecordEdit], drops: Collection[int] = ()) -> frozenset[int]:
+    """Positions of the merges a later merge repeats, which that later one alone puts back.
+
+    Two merges of the same records on the same lineage into the same text write the same
+    records, so a replay needs the later one only, and it relies on the later one being found:
+    that one was accepted on the list as it stood last. The earlier one stays where an edit
+    between the two, itself not repeated, keeps one of the earlier's records, or keeps no
+    fingerprints to tell by: left out, the earlier would let that edit take the record first.
+    It stays too where one of ``drops``, the positions a dropped record is put back before,
+    lies after it and not after the later one: the drop has nothing to take until the later
+    one has written. An edit between them that keeps none of its records does not hold it,
+    though it may have been accepted on the layout the earlier left: it is then not found.
+    An edit between them that keeps a record the earlier wrote does not hold
+    it: a held record is read as the later merge's, so that edit is not found either way. A
+    reshape writes from the records it finds, and an edit with no lineage or no fingerprints
+    says too little: neither is a repeat.
+
+    Whether an edit is a repeat depends only on the edits after it, so the journal is read
+    once, from its end.
+    """
+    due = sorted(drops)
+    latest: dict[tuple[tuple[str, ...], str, str | tuple[str, ...]], int] = {}
+    # The nearest compared edit after the one in hand that keeps each fingerprint, or none.
+    kept: dict[str, int] = {}
+    unreadable = len(edits)
+    repeats: set[int] = set()
+    for index in range(len(edits) - 1, -1, -1):
+        edit = edits[index]
+        lineage = source_key_lineage(edit.sources) if edit.text is not None else None
+        if edit.text is not None and lineage is not None and edit.members:
+            text = edit.text if isinstance(edit.text, str) else tuple(edit.text)
+            key = (tuple(edit.members), lineage, text)
+            later = latest.get(key)
+            latest[key] = index
+            if (
+                later is not None
+                and unreadable >= later
+                and bisect_right(due, index) == bisect_right(due, later)
+                and all(kept.get(member, later) >= later for member in edit.members)
+            ):
+                repeats.add(index)
+                continue
+        if not edit.members:
+            unreadable = index
+        for member in edit.members:
+            kept[member] = index
+    return frozenset(repeats)
 
 
 def edits_from_state(entries: Collection[dict[str, Any]]) -> list[RecordEdit]:
@@ -543,6 +593,8 @@ class ReplayView:
     record_index: RecordReplayIndex | None = None
     available_members: set[str] | None = None
     possible_members: set[str] | None = None
+    #: The prerequisites a repeated merge was last found to need a copy of the history for.
+    needs_copy: tuple[Any, ...] | None = None
     #: Read off the history as it stands, and dropped with it by :meth:`invalidate`.
     windows: ReplayWindows = field(default_factory=ReplayWindows)
     record_groups: dict[bool, list[dict[str, Any]]] = field(
@@ -611,6 +663,7 @@ class ReplayView:
         self.record_index = None
         self.available_members = None
         self.possible_members = None
+        self.needs_copy = None
         self.windows = ReplayWindows()
         self.record_groups = {}
         self.owned_exclusions = None
