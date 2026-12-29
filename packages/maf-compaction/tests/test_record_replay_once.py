@@ -736,6 +736,28 @@ def test_a_deferred_record_with_no_place_and_no_request_goes_last_in_order(place
     assert view.unanchored == 2
 
 
+@pytest.mark.parametrize("placer", ["indexed", "walked"])
+@pytest.mark.parametrize("request_kept", [True, False])
+def test_a_record_placed_by_one_with_no_place_stays_between_its_neighbours(
+    placer: str, request_kept: bool
+) -> None:
+    """The middle record is found by the last, which has no place; the first has none either."""
+    whole = _conversation(3)
+    history = whole if request_kept else [m for m in whole if m.role == "assistant"]
+    (first, gone), (middle, _), (last, other) = _unplaceable(3)
+    view = ReplayView(list(history), deferred=[(first, gone), (middle, last), (last, other)])
+
+    if placer == "indexed":
+        assert view._place_deferred()
+    else:
+        view._scan_for_deferred()
+
+    ids = [message.message_id for message in view.messages]
+    tail = ["ask2"] if request_kept else []
+    assert ids[len(ids) - 3 - len(tail) :] == ["record0", "record1", "record2", *tail]
+    assert view.unanchored == 2
+
+
 def test_a_placed_record_is_not_counted_as_having_no_place() -> None:
     whole = _conversation(3)
     note = whole[3]

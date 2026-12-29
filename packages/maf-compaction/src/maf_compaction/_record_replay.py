@@ -665,9 +665,9 @@ class ReplayView:
     def _scan_for_deferred(self) -> None:
         """Put each deferred message back by reading the history for where it goes.
 
-        A message whose place is not found goes before the newest request, and before any
-        such message put back ahead of it, so the request stays the last thing in the list
-        and the messages keep their order. With no request it goes at the end.
+        A message whose place is not found goes before the newest request, and before
+        whatever was put back in front of that since, so the request stays the last thing in
+        the list and the messages keep their order. With no request it goes at the end.
         """
         boundary = completed_user_boundary(self.messages)
         fallback = self.messages[boundary] if boundary >= 0 else None
@@ -714,6 +714,7 @@ class ReplayView:
                     (index for index, item in enumerate(self.messages) if item is fallback),
                     len(self.messages),
                 )
+            if insertion == len(self.messages) or self.messages[insertion] is fallback:
                 fallback = message
             self.messages.insert(insertion, message)
 
@@ -809,7 +810,7 @@ class ReplayView:
                 self.unanchored += 1
                 anchor = fallback
             placed = _Placed(message, count if anchor is None else anchor.home, original=False)
-            if unanchored:
+            if unanchored or anchor is fallback:
                 fallback = placed
             queue = queued[placed.home]
             if anchor is None or anchor.original:
