@@ -679,6 +679,23 @@ async def docker_comparison() -> dict[str, Any]:
     return report
 
 
+def response_probe(tool: str, size: int) -> str:
+    """Distinguish a refusal for this exact framed result from other host-tool failures."""
+    call = f'h.echo(value="x" * {size})' if tool == "echo" else f'h.call("payload", size={size})'
+    expected = (
+        f"Error: host tool {tool!r}'s response is {size + FRAMING_BYTES + 2} bytes and the "
+        f"per-response cap allows {APPLICATION_LIMIT}"
+    )
+    return f"""import maf_host_tools as h
+try:
+    value = {call}
+    print("accepted" if value == "x" * {size} else "wrong value")
+except h.HostToolError as error:
+    if str(error) != {expected!r}:
+        raise
+    print("response-capped")"""
+
+
 def case_specs() -> list[tuple[str, str, dict[str, Any]]]:
     """Measure useful contract cases before probing unsafe native envelope boundaries."""
     cases: list[tuple[str, str, dict[str, Any]]] = [
@@ -699,7 +716,7 @@ def case_specs() -> list[tuple[str, str, dict[str, Any]]]:
         ),
         (
             "response-cap",
-            'import maf_host_tools as h\ntry:\n h.call("payload", size=9000)\nexcept h.HostToolError:\n print("capped")\nprint(h.echo(value="alive"))',
+            response_probe("payload", 9000) + '\nprint(h.echo(value="alive"))',
             {},
         ),
         (
@@ -754,12 +771,7 @@ print("accepted" if answer == {{"value": value}} else answer.get("refusal"))""",
         cases.append(
             (
                 f"policy-response-{size}",
-                f"""import maf_host_tools as h
-try:
-    value = h.call("payload", size={count})
-    print("accepted" if value == "x" * {count} else "wrong value")
-except h.HostToolError as error:
-    print("response-capped" if "per-response cap" in str(error) else "other refusal")""",
+                response_probe("payload", count),
                 {},
             )
         )
@@ -789,9 +801,7 @@ except h.HostToolError as error:
         cases.append(
             (
                 f"native-request-{size}",
-                'import maf_host_tools as h\ntry:\n h.echo(value="x"*'
-                + str(size)
-                + ')\nexcept h.HostToolError:\n print("response-capped")\nelse:\n print("accepted")',
+                response_probe("echo", size),
                 {"request_limit": WIRE_LIMIT},
             )
         )
@@ -879,7 +889,7 @@ def validate_reports(reports: list[dict[str, Any]]) -> list[str]:
         "shared-api": "{'nested': [1, True, None, 'é']}\nrefused\n",
         "docker-shared-api": "{'nested': [1, True, None, 'é']}\nrefused\n",
         "call-cap": "1\ncapped\n",
-        "response-cap": "capped\nalive\n",
+        "response-cap": "response-capped\nalive\n",
         "callback-timeout": "timeout\nalive\n",
         "request-cap": "capped\n",
         "invalid-arguments": "refused\n",

@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import runpy
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -73,6 +76,22 @@ def test_request_limit_precedes_policy_and_stale_prepared_is_rejected() -> None:
         await policy.cleanup()
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("name", ["native-request-20000", "policy-response-8193", "response-cap"])
+def test_unrelated_refusal_cannot_satisfy_response_cap(name, monkeypatch, tmp_path):
+    def refuse(*args, **kwargs):
+        if kwargs.get("value") == "alive":
+            return "alive"
+        raise RuntimeError("unrelated refusal")
+
+    tools = SimpleNamespace(HostToolError=RuntimeError, echo=refuse, call=refuse)
+    monkeypatch.setitem(sys.modules, "maf_host_tools", tools)
+    source = next(code for case, code, _ in probe.case_specs() if case == name)
+    script = tmp_path / "guest.py"
+    script.write_text(source, encoding="utf-8")
+    with pytest.raises(RuntimeError, match="unrelated refusal"):
+        runpy.run_path(str(script))
 
 
 def test_delivery_counterexample_requires_both_observation_and_later_failure() -> None:

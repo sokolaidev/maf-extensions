@@ -264,8 +264,8 @@ The shared API, escaping and forced handoff failure controls behaved as expected
 Run the [standalone staging example](../../../scripts/experiments/hyperlight_staging.py) with `uv run --python 3.13 --script scripts/experiments/hyperlight_staging.py`. It writes two binary fixtures directly into disposable host storage after the initial snapshot. It uses no shell inside the guest.
 
 - The guest read and edited the flat file. Unlink returned errno 58. Independent host inspection found the edited bytes, and the next guest execution read them back.
-- Opening the nested file returned errno 28. The host still saw the original bytes at the nested path.
-- Snapshot restore removed both files and left two empty parent directories. The SDK must release its storage handle before the host removes the temporary root on Windows.
+- The nested read returned errno 28 before any write attempt. The host still saw the original bytes at the nested path.
+- Host inspection immediately before restore confirmed both files and their contents. Snapshot restore removed both files and left two empty parent directories. The SDK must release its storage handle before the host removes the temporary root on Windows.
 
 [#1218](https://github.com/sokolaidev/maf-extensions/issues/1218) still needs guest deletion and confined nested access. For [#1220](https://github.com/sokolaidev/maf-extensions/issues/1220), separate adapter tests with a simulated worker verify flat cleanup across admissions. The flat-only adapter retires a worker when reset encounters either a nested file or its empty parent. These tests exercise host cleanup. Input-enabled guest conformance and consecutive CodeAct delivery still depend on writable staging.
 
