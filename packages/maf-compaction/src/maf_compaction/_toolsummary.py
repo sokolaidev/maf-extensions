@@ -82,7 +82,7 @@ from ._artifacts import (
 from ._handed_form import handed_contents_digest
 from ._host_sources import host_occurrence_keys
 from ._maf_persistence import as_compaction_context, run_with_deferred_persistence
-from ._media import annotate_token_counts
+from ._media import annotate_token_counts, first_uncounted
 from ._occurrences import ContentPosition, function_result_candidates
 from ._offload import off_loop
 from ._preserve import (
@@ -3837,11 +3837,14 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         for groups, replacements in reversed(merges):
             insertion_index = int(groups[-1]["end_index"]) + 1
             messages[insertion_index:insertion_index] = replacements
-        # A batch counts the suffix once. Single edits can share counts with later edits.
+        # A batch counts the suffix once. Single edits can share counts with later edits. A
+        # replay's copy can hold notes put back in front of the merge and not counted yet.
+        inserted = int(merges[0][0][-1]["end_index"]) + 1
+        uncounted = first_uncounted(messages)
         annotate_token_counts(
             messages,
             tokenizer=self.tokenizer,
-            from_index=int(merges[0][0][-1]["end_index"]) + 1,
+            from_index=inserted if uncounted is None else min(inserted, uncounted),
             counts=keys.counts if keys is not None and len(merges) == 1 else None,
         )
         records = _preserve_records(messages)

@@ -7410,7 +7410,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 return self.tool_results.shed_again_after_record(messages, message_ids)
             if view.shed_layout is None:
                 view.shed_layout = ShedLayout(
-                    counts=None if view.key_cache is None else view.key_cache.counts
+                    counts=None if view.key_cache is None else view.key_cache.counts,
+                    leave_uncounted=view.summary_preview is not None,
                 )
             changed = self.tool_results.shed_again_after_record(
                 messages, message_ids, layout=view.shed_layout
