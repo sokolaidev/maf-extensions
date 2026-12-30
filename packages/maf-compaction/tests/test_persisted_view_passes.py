@@ -17,6 +17,7 @@ from agent_framework import (
     Content,
     InMemoryHistoryProvider,
     Message,
+    SessionContext,
     create_harness_agent,
 )
 from agent_framework._compaction import apply_compaction, project_included_messages
@@ -2561,6 +2562,55 @@ async def test_a_user_summary_written_after_the_run_added_user_messages_leaves_a
         )
     assert _modes(caplog) == ["persisted view restored"], [r.getMessage() for r in caplog.records]
     assert later[0].user_compactions == 1
+
+
+@pytest.mark.parametrize("other_session_ends_turns", [False, True])
+async def test_a_run_after_one_whose_turn_never_ended_summarizes_the_user_turns_before_it(
+    other_session_ends_turns: bool,
+) -> None:
+    """With only per-call passes no hook ends the turn, and the carried view outlives the run.
+
+    The count the first run fixed is not the later run's, on its first pass or any after it, and
+    a session of the same registry whose turns a provider ends does not make it so.
+    """
+    transcript = _transcript(14, 10, 6)
+    built: list[_Composed] = []
+    registry = _registry(
+        _budget(transcript, 0.6),
+        built,
+        view_store=InMemoryViewStore(),
+        stored_view_covers_run=False,
+    )
+    build = registry.build
+
+    def wide() -> Any:
+        stack = build()
+        cast(_Composed, stack.strategy).user_turns.max_summary_input_tokens = 100_000
+        return stack
+
+    registry.build = wide
+    session = AgentSession(session_id="unended")
+    if other_session_ends_turns:
+        provider = SessionCompactionProvider(registry, before=False, after=False)
+        other = AgentSession(session_id="provided")
+        await provider.before_run(
+            agent=None, session=other, context=SessionContext(input_messages=[]), state={}
+        )
+    in_run = copy.deepcopy(transcript)
+    with _run_identity_scope(object()):
+        await _run_pass(registry, session, in_run)
+    strategy = next(s for s in built if s.carries_view)
+    with _run_identity_scope(object()):
+        in_run += [
+            Message("assistant", ["Done."], message_id="answer"),
+            Message("user", ["Second request. " * 1_500], message_id="second"),
+        ]
+        await _run_pass(registry, session, in_run)
+        assert strategy.user_compactions == 0
+        in_run.append(Message("user", ["Go on."], message_id="nudge"))
+        await _run_pass(registry, session, in_run)
+
+    assert strategy.user_compactions == 1
 
 
 class _CopyingHistory(InMemoryHistoryProvider):
