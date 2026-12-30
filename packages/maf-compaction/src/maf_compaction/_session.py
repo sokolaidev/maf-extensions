@@ -300,6 +300,8 @@ class SessionCompactionRegistry:
         self._current: ContextVar[_Binding | None] = ContextVar("compaction_session", default=None)
         self._merge_work: dict[str, tuple[AgentSession, _RecordMergeWork]] = {}
         self._retained: dict[str, _RecordMergeWork] = {}
+        #: Whether a provider or middleware of the package ends this registry's turns.
+        self._ends_turns = False
 
     @contextmanager
     def activate(self, session: AgentSession) -> Generator[CompactionStack]:
@@ -508,6 +510,23 @@ class SessionCompactionRegistry:
             self._views.pop(session_id, None)
             strategy.rebuild_view("unreadable")
             raise
+        finally:
+            strategy._run_sources = self._run_sources(session_id)  # pyright: ignore[reportPrivateUsage]
+
+    def _run_sources(self, session_id: str) -> int | None:
+        """How many sources the running turn was handed; None on its first pass.
+
+        A loop gives each iteration a framework run of its own, so another run identity does not
+        mean another turn where the package ends the turns. Elsewhere a count an earlier run
+        left behind would read as this run's, and no later user turn would be summarized.
+        """
+        turn = self._handed.get(session_id)
+        if turn is None or not turn.mapped:
+            return None
+        run = current_run_identity()
+        if self._ends_turns or (run is not None and turn.run_identity is run):
+            return turn.count
+        return None
 
     async def _offer_view(
         self,
@@ -902,6 +921,7 @@ class SessionCompactionProvider(CompactionProvider):
         self, *, agent: Any, session: Any, context: Any, state: dict[str, Any]
     ) -> None:
         identify_run_inputs(agent, context)
+        self.registry._ends_turns = True  # pyright: ignore[reportPrivateUsage]
         with self.registry.activate(session):
             await super().before_run(agent=agent, session=session, context=context, state=state)
 
@@ -931,6 +951,7 @@ class _RecordMergeRunMiddleware(AgentMiddleware):
         session = context.session
         if session is None:
             raise RuntimeError("Background record merging requires an AgentSession.")
+        self.registry._ends_turns = True  # pyright: ignore[reportPrivateUsage]
         workers = self.registry._merge_work  # pyright: ignore[reportPrivateUsage]
         if session.session_id in workers:
             raise RuntimeError("Overlapping agent runs for one compaction session are unsupported.")

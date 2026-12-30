@@ -11,10 +11,27 @@ from collections import Counter
 from typing import Any, cast
 
 import pytest
-from agent_framework import Agent, AgentSession, Content, Message
+from agent_framework import (
+    Agent,
+    AgentSession,
+    Content,
+    InMemoryHistoryProvider,
+    Message,
+    create_harness_agent,
+)
 from agent_framework._compaction import apply_compaction, project_included_messages
 from agent_framework._sessions import _run_identity_scope
-from test_call_carryover import _answer, _budget, _Composed, _Rebuilding, _registry, _transcript
+from test_call_carryover import (
+    _HARNESS_CALLS,
+    _answer,
+    _budget,
+    _Composed,
+    _read,
+    _Rebuilding,
+    _registry,
+    _Scripted,
+    _transcript,
+)
 from test_record_budget import TOKENIZER
 
 from maf_compaction import (
@@ -28,6 +45,7 @@ from maf_compaction import (
     ViewPart,
     _handed_form,
     handed_form,
+    make_session_record_merge_middleware,
 )
 from maf_compaction._carryover import CarryDecline, LayoutGap
 from maf_compaction._composed import ViewWriteSkip
@@ -2476,15 +2494,16 @@ async def test_a_resumed_turns_stored_history_pass_leaves_a_view_the_next_turn_r
     assert [" skipped=0," in line for line in turn_lines] == [True], turn_lines
 
 
-@pytest.mark.parametrize("added", [1, 2])
+@pytest.mark.parametrize("rebuilt", [True, False], ids=["rebuilt-list", "kept-list"])
+@pytest.mark.parametrize("added", [1, 2, 3])
 async def test_a_user_summary_written_after_the_run_added_user_messages_leaves_a_view_the_next_turn_restores(
-    caplog: pytest.LogCaptureFixture, added: int
+    caplog: pytest.LogCaptureFixture, added: int, rebuilt: bool
 ) -> None:
     """A host that continues its run adds user messages of its own to the list.
 
-    The newest user turn stays verbatim, so with two added the summary stands for the turn's
-    handed request and for the first added message. A view cut at what the host handed cannot
-    hold that summary, and the stored view must not stay bound to the decisions before it.
+    With two added, a summary of all but the newest user turn would stand for the turn's handed
+    request and for the first added message. A view cut at what the host handed cannot hold it,
+    so the stored view would stay bound to the decisions before it. The next turn writes it.
     """
     transcript = _transcript(14, 10, 6)
     # Large enough that the user turns are worth a summary only once the request joins them.
@@ -2508,29 +2527,118 @@ async def test_a_user_summary_written_after_the_run_added_user_messages_leaves_a
     built: list[_Composed] = []
     first = registry(built)
     in_run = copy.deepcopy(transcript)
+
+    async def call(new: list[Message]) -> None:
+        in_run.extend(new)
+        handed = [copy.copy(message) for message in in_run] if rebuilt else in_run
+        await _run_pass(first, session, handed)
+
     with (
         caplog.at_level(logging.INFO, logger=_LOGGER),
         _run_identity_scope(object()),
     ):
-        await _run_pass(first, session, in_run)
-        in_run += _call_pair("calls_run1", "{}", "af-call-1")
-        await _run_pass(first, session, in_run)
+        await call([])
+        await call(_call_pair("calls_run1", "{}", "af-call-1"))
         assert built[0].user_compactions == 0
-        in_run += [
+        added_by_run = [
             Message("assistant", ["Done."], message_id="answer"),
             *(Message("user", [f"Go on, {n}."], message_id=f"added{n}") for n in range(added)),
         ]
-        await _run_pass(first, session, in_run)
-        assert built[0].user_compactions == 1
+        await call(added_by_run)
+        assert built[0].user_compactions == 0
         first.release_carried_view(session.session_id)
 
     caplog.clear()
-    stored = [m for m in in_run if m.message_id != "user_summary_0"]
+    stored = [
+        *copy.deepcopy(transcript),
+        *_call_pair("calls_run1", "{}", "af-call-1"),
+        *copy.deepcopy(added_by_run),
+    ]
+    later: list[_Composed] = []
     with caplog.at_level(logging.INFO, logger=_LOGGER):
         await _run_pass(
-            registry([]), session, [*stored, Message("user", ["Next."], message_id="next")]
+            registry(later), session, [*stored, Message("user", ["Next."], message_id="next")]
         )
     assert _modes(caplog) == ["persisted view restored"], [r.getMessage() for r in caplog.records]
+    assert later[0].user_compactions == 1
+
+
+class _CopyingHistory(InMemoryHistoryProvider):
+    """Stores and returns copies, as a host with a store outside the process does."""
+
+    async def get_messages(self, *args: Any, **kwargs: Any) -> list[Message]:
+        return copy.deepcopy(await super().get_messages(*args, **kwargs))
+
+    async def save_messages(self, session_id: Any, messages: Any, **kwargs: Any) -> None:
+        await super().save_messages(session_id, copy.deepcopy(list(messages)), **kwargs)
+
+
+@pytest.mark.parametrize("ends_turns", ["provider", "merge-middleware"])
+async def test_a_harness_loop_that_adds_user_messages_leaves_a_view_the_next_run_restores(
+    caplog: pytest.LogCaptureFixture, ends_turns: str
+) -> None:
+    """Each loop iteration is a framework run with an identity of its own, within one turn."""
+    transcript = _transcript(14, 10, 6)
+    transcript[-1] = Message("user", ["Current request. " * 1_500], message_id="request")
+    budget = _budget(transcript, 0.8)
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="looped")
+
+    def harness(built: list[_Composed], *, iterations: int) -> Any:
+        registry = _registry(budget, built, view_store=store, stored_view_covers_run=False)
+        build = registry.build
+
+        def wide() -> Any:
+            stack = build()
+            cast(_Composed, stack.strategy).user_turns.max_summary_input_tokens = 100_000
+            return stack
+
+        registry.build = wide
+        agent = create_harness_agent(
+            client=_Scripted(),
+            name="looped",
+            tools=[_read],
+            history_provider=_CopyingHistory(),
+            disable_compaction=True,
+            disable_web_search=True,
+            disable_file_memory=True,
+            disable_todo=True,
+            disable_mode=True,
+            context_providers=(
+                [SessionCompactionProvider(registry, before=False, after=False)]
+                if ends_turns == "provider"
+                else []
+            ),
+            middleware=[SessionToolResultRecallMiddleware(registry, compact_before=True)],
+            loop_should_continue=lambda **_: True,
+            loop_next_message=lambda **_: [
+                Message("user", ["Go on."], message_id="nudge"),
+                Message("user", ["The list changed."], message_id="context"),
+            ],
+            loop_max_iterations=iterations,
+        )
+        if ends_turns == "merge-middleware":
+            # Ahead of the harness's loop, so the turn spans the loop.
+            agent.middleware = [
+                make_session_record_merge_middleware(registry),
+                *(agent.middleware or []),
+            ]
+        return agent
+
+    async def run(agent: Any, messages: Any) -> None:
+        # Unstreamed, the framework names the author on response messages the view still holds.
+        async for _ in agent.run(messages, session=session, stream=True):
+            pass
+
+    built: list[_Composed] = []
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await run(harness(built, iterations=2), transcript)
+        assert len(_modes(caplog)) == _HARNESS_CALLS + 1
+        assert built[0].user_compactions == 0
+        caplog.clear()
+        await run(harness([], iterations=1), "Next.")
+
+    assert _modes(caplog)[0] == "persisted view restored", [r.getMessage() for r in caplog.records]
 
 
 async def test_recall_between_incremental_passes_never_rebuilds_the_view(
