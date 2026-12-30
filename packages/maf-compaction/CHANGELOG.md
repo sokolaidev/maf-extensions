@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.47.2](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.47.1...maf-compaction-v0.47.2) (2026-12-30)
+
+
+### Performance
+
+* **maf-compaction:** a walk applies a merge from the record layout it was found in ([#3777](https://github.com/sokolaidev/maf-extensions/issues/3777)) ([6574a9e](https://github.com/sokolaidev/maf-extensions/commit/6574a9e8a44416ad4f6eeb439f1c9565bc0cddc8))
+* **maf-compaction:** a walk skips a merge while another record stands between its own ([#3775](https://github.com/sokolaidev/maf-extensions/issues/3775)) ([ccfbe9a](https://github.com/sokolaidev/maf-extensions/commit/ccfbe9afd7604d82c135080394d72dae5d2a645c))
+
 ## [0.47.1](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.47.0...maf-compaction-v0.47.1) (2026-12-29)
 
 
