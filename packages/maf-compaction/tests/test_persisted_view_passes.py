@@ -2476,6 +2476,63 @@ async def test_a_resumed_turns_stored_history_pass_leaves_a_view_the_next_turn_r
     assert [" skipped=0," in line for line in turn_lines] == [True], turn_lines
 
 
+@pytest.mark.parametrize("added", [1, 2])
+async def test_a_user_summary_written_after_the_run_added_user_messages_leaves_a_view_the_next_turn_restores(
+    caplog: pytest.LogCaptureFixture, added: int
+) -> None:
+    """A host that continues its run adds user messages of its own to the list.
+
+    The newest user turn stays verbatim, so with two added the summary stands for the turn's
+    handed request and for the first added message. A view cut at what the host handed cannot
+    hold that summary, and the stored view must not stay bound to the decisions before it.
+    """
+    transcript = _transcript(14, 10, 6)
+    # Large enough that the user turns are worth a summary only once the request joins them.
+    transcript[-1] = Message("user", ["Current request. " * 1_500], message_id="request")
+    budget = _budget(transcript, 0.6)
+    store = InMemoryViewStore()
+    session = AgentSession(session_id="continued")
+
+    def registry(built: list[_Composed]) -> Any:
+        made = _registry(budget, built, view_store=store, stored_view_covers_run=False)
+        build = made.build
+
+        def wide() -> Any:
+            stack = build()
+            cast(_Composed, stack.strategy).user_turns.max_summary_input_tokens = 100_000
+            return stack
+
+        made.build = wide
+        return made
+
+    built: list[_Composed] = []
+    first = registry(built)
+    in_run = copy.deepcopy(transcript)
+    with (
+        caplog.at_level(logging.INFO, logger=_LOGGER),
+        _run_identity_scope(object()),
+    ):
+        await _run_pass(first, session, in_run)
+        in_run += _call_pair("calls_run1", "{}", "af-call-1")
+        await _run_pass(first, session, in_run)
+        assert built[0].user_compactions == 0
+        in_run += [
+            Message("assistant", ["Done."], message_id="answer"),
+            *(Message("user", [f"Go on, {n}."], message_id=f"added{n}") for n in range(added)),
+        ]
+        await _run_pass(first, session, in_run)
+        assert built[0].user_compactions == 1
+        first.release_carried_view(session.session_id)
+
+    caplog.clear()
+    stored = [m for m in in_run if m.message_id != "user_summary_0"]
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await _run_pass(
+            registry([]), session, [*stored, Message("user", ["Next."], message_id="next")]
+        )
+    assert _modes(caplog) == ["persisted view restored"], [r.getMessage() for r in caplog.records]
+
+
 async def test_recall_between_incremental_passes_never_rebuilds_the_view(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
