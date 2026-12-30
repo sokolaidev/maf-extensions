@@ -416,7 +416,12 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
             }
         )
 
-    clock = NS(time=time.time, time_ns=time.time_ns, monotonic=time.monotonic)
+    clock = NS(
+        time=time.time,
+        time_ns=time.time_ns,
+        monotonic=time.monotonic,
+        monotonic_ns=time.monotonic_ns,
+    )
     monkeypatch.setattr(probe, "time", clock)
 
     class Issuer:
@@ -682,7 +687,9 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
                         hits.append({"path": url.path})
                     if fault == "other_refusal":
                         refusal = "credential_endpoint_mismatch"
-                if since == 2 and fault in ("window_interrupted", "unknown_disconnect"):
+                if (since == 2 and fault in ("window_interrupted", "unknown_disconnect")) or (
+                    since == 6 and fault == "ready_interrupted"
+                ):
                     raise http.client.RemoteDisconnected("disconnected")
                 if since == 1 and fault == "window_expired":
                     clock.time = lambda: mints[0]["expires_at"]
@@ -896,6 +903,25 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
             events.append("rotation-target")
             return "pinned-target"
 
+        def confirm_reauthorization(self, previous, replacement):
+            assert before_expiry
+            target = self.refresh_target(previous)
+            before, runtime, spec, boundary, accepted = replacement
+            status = self.attest_current(
+                target, before, runtime, spec, accepted, boundary=boundary, expired=False
+            )
+            delay = {"ready_early": 0.5, "ready_late": 14.5, "ready_timeout": 31}.get(fault, 4.5)
+            confirmed = int((mints[-1]["at"] + delay) * 1e9)
+            return (
+                target,
+                status,
+                {
+                    "poll_started_ns": int(mints[-1]["at"] * 1e9),
+                    "confirmed_ns": confirmed,
+                    "confirmed_unix_ns": confirmed,
+                },
+            )
+
         def attest_current(self, target, before, runtime, spec, accepted, **kwargs):
             assert kwargs["expired"] == (reauthorize and clock.time() >= mints[-1]["expires_at"])
             if state["restored"] or "rotation-target" in events:
@@ -960,7 +986,7 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
         )
         now = 1000.0
         clock.time = clock.monotonic = lambda: now
-        clock.time_ns = lambda: int(now * 1e9)
+        clock.monotonic_ns = clock.time_ns = lambda: int(now * 1e9)
 
         async def advance(seconds):
             nonlocal now
@@ -1367,6 +1393,9 @@ def test_rejected_grant_survives_restart_until_explicit_reauthorization(
         ("window_gap", "missed the reauthorization window"),
         ("window_revival", "saved reference revived"),
         ("no_cutover", "saved refusal not confirmed"),
+        ("ready_early", "delivered after confirmed READY"),
+        ("ready_interrupted", "saved refusal unconfirmed after READY"),
+        ("ready_timeout", "saved refusal not confirmed"),
         ("same_reference", "reused the saved reference"),
         ("saved_refused_before_delivery", "saved_refused_before_delivery"),
         ("original_bearer", "replacement_grant_reaches_origin"),
@@ -1395,6 +1424,12 @@ def test_restart_reauthorization_refuses_saved_reference_while_unexpired(
             measurement = report["reauthorization_window"]
             assert measurement["revival"] > measurement["first_refusal"]
             assert measurement["attempts"][measurement["revival"]]["outcome"] == "delivered"
+        if fault == "ready_early":
+            measurement = report["reauthorization_window"]
+            assert [
+                measurement["attempts"][i]["started_unix_ns"] - measurement["minted_at"] * 1e9
+                for i in measurement["ready"]["deliveries_after_ready"]
+            ] == [1_000_000_000, 2_000_000_000]
         return
     assert events.count("attach") == 1
     window = events[events.index("reject-grant") : events.index("detach")]
@@ -1439,6 +1474,13 @@ def test_restart_reauthorization_refuses_saved_reference_while_unexpired(
     )
     assert measurement["last_delivery_start_after_mint_ns"] == 2_000_000_000
     assert measurement["first_refusal_after_mint_ns"] == 3_000_000_000
+    ready = measurement["ready"]
+    assert ready["confirmed_after_mint_ns"] == 4_500_000_000
+    assert ready["first_refusal_minus_ready_ns"] == -1_500_000_000
+    assert ready["deliveries_after_ready"] == []
+    assert ready["post_ready_requests"] == len(attempts) - ready["first_post_ready"] >= 2
+    assert attempts[ready["first_post_ready"]]["started_ns"] == minted + 5_000_000_000
+    assert all(row["outcome"] == "refused" for row in attempts[ready["first_post_ready"] :])
     assert measurement["revival"] is None
     assert attempts[measurement["last_delivery"]]["outcome"] == "delivered"
     assert attempts[measurement["first_refusal"]]["outcome"] == "refused"
@@ -1471,6 +1513,46 @@ def test_cutover_disconnect_is_never_refusal(probe, monkeypatch, tmp_path, fault
     assert window["first_refusal_after_mint_ns"] == 3_000_000_000
     expected = 1 if fault == "window_interrupted" else 2
     assert window["last_delivery_start_after_mint_ns"] == expected * 1_000_000_000
+
+
+def test_late_installation_needs_two_fresh_requests(probe, monkeypatch, tmp_path):
+    report, _ = run_trial(
+        probe,
+        monkeypatch,
+        tmp_path,
+        "ready_late",
+        section="restart_reauthorization_before_expiry",
+        expected_error=None,
+    )
+    window = report["reauthorization_window"]
+    assert window["ready"]["post_ready_requests"] == 2
+    assert window["attempts"][-1]["started_ns"] == (window["minted_at"] + 16) * 1e9
+
+
+def test_ready_intervals_do_not_count_in_flight_delivery_as_fresh(probe):
+    window = {
+        "ready": {"confirmed_ns": 10},
+        "attempts": [
+            {"started_ns": 1, "ended_ns": 9, "origin_events": [{}]},
+            {"started_ns": 9, "ended_ns": 11, "origin_events": [{}]},
+            {
+                "started_ns": 12,
+                "ended_ns": 14,
+                "origin_events": [{}],
+                "outcome": "delivered_before_disconnect",
+            },
+            {"started_ns": 15, "ended_ns": 16, "origin_events": []},
+        ],
+    }
+    probe.classify_ready_intervals(window)
+    assert [row["ready_interval"] for row in window["attempts"]] == [
+        "before_ready",
+        "overlaps_ready",
+        "after_ready",
+        "after_ready",
+    ]
+    assert window["ready"]["first_post_ready"] == 2
+    assert window["ready"]["deliveries_after_ready"] == [2]
 
 
 def desired(revision=2):
@@ -1506,6 +1588,43 @@ def readiness_status(receipt, prefix, sequence):
             launch_environment_installed=True,
         ),
     )
+
+
+@pytest.mark.parametrize("kind", ["OBSERVE", "ATTACH"])
+def test_first_rotated_report_can_confirm_reauthorization(probe, monkeypatch, kind):
+    old = Message(desired=desired())
+    before = readiness_status(old, "old", 20)
+    accepted = readiness_status(old, "new", 5)
+    receipt = Message(desired=desired(3), kind=kind, receipt_id="observation")
+    installed = readiness_status(receipt, "new", 6)
+    pb = NS(
+        PROVIDER_MUTATION_KIND_OBSERVE="OBSERVE",
+        PROVIDER_READINESS_STATE_READY="READY",
+        PROVIDER_READINESS_STATE_PENDING="PENDING",
+    )
+    records = []
+    authority = probe.CredentialRecovery(
+        NS(client=NS(pb=pb), owners=[{"name": "owned-name", "sandbox_id": "owned"}]),
+        NS(),
+        "192.0.2.1",
+        lambda kind, row: records.append(row),
+    )
+    boundary = {"session_id": "boundary"}
+    monkeypatch.setattr(probe, "boundary_descriptor", lambda *args: boundary)
+    authority.stable = lambda *_: None
+    statuses = iter([installed])
+    authority.current_status = lambda: next(statuses)
+    replacement = [before, {}, "spec", boundary, accepted]
+    if kind != "OBSERVE":
+        with pytest.raises(RuntimeError, match="observation receipt"):
+            authority.confirm_reauthorization(old.desired, replacement)
+        return
+    target, status, ready = authority.confirm_reauthorization(old.desired, replacement)
+    assert target == receipt.desired and status is installed
+    assert ready["provider_env_revision"] == 3
+    assert ready["poll_started_ns"] <= ready["confirmed_ns"]
+    assert ready["status_sha256"] == records[-1]["status_sha256"]
+    assert (ready["previous_sequence"], ready["sequence"]) == (5, 6)
 
 
 @pytest.mark.parametrize(
