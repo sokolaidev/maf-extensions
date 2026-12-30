@@ -150,6 +150,9 @@ class CredentialRecovery(RestartAuthority):
 
     def refresh_target(self, previous, *, failed=False):
         """Pin the environment after a refresh state change, including a recorded failure."""
+        return self.refresh_observation(previous, failed=failed).receipt.desired
+
+    def refresh_observation(self, previous, *, failed=False):
         deadline = time.monotonic() + 30
         while True:
             status = self.current_status()
@@ -180,7 +183,7 @@ class CredentialRecovery(RestartAuthority):
                         "current_env_revision": target.provider_env_revision,
                     },
                 )
-                return target
+                return status
             if time.monotonic() >= deadline:
                 raise RuntimeError("refresh environment target did not change")
             time.sleep(0.1)
@@ -253,11 +256,44 @@ class CredentialRecovery(RestartAuthority):
             "samples_within_window": samples,
         }, accepted
 
-    def attest_current(self, target, before, runtime, spec, accepted, *, boundary, expired=False):
+    def confirm_reauthorization(self, previous, replacement):
+        """Keep the first changed-target report eligible for installation confirmation."""
+        before, runtime, spec, boundary, accepted = replacement
+        started = time.monotonic_ns()
+        first = self.refresh_observation(previous)
+        target = first.receipt.desired
+        status = self.attest_current(
+            target, before, runtime, spec, accepted, boundary=boundary, first_status=first
+        )
+        if (
+            not status.receipt.receipt_id
+            or status.receipt.kind != self.client.pb.PROVIDER_MUTATION_KIND_OBSERVE
+        ):
+            raise RuntimeError("installed provider status lacks an observation receipt")
+        return (
+            target,
+            status,
+            {
+                "poll_started_ns": started,
+                "confirmed_ns": time.monotonic_ns(),
+                "confirmed_unix_ns": time.time_ns(),
+                "previous_sequence": accepted.observed.sequence,
+                "sequence": status.observed.sequence,
+                "authority_identity": list(authority_identity(status)),
+                "provider_env_revision": target.provider_env_revision,
+                **protobuf_evidence(target, "target"),
+                **protobuf_evidence(status, "status"),
+            },
+        )
+
+    def attest_current(
+        self, target, before, runtime, spec, accepted, *, boundary, expired=False, first_status=None
+    ):
         """Bracket traffic against one pinned reconstructed target and advancing runtime reports."""
         deadline = time.monotonic() + 30
         while True:
-            status = self.current_status()
+            status = first_status if first_status is not None else self.current_status()
+            first_status = None
             self.record(
                 "attestations",
                 {
@@ -491,6 +527,29 @@ async def wait_for_retry_schedule(issuer, profile, client, baseline, window):
     raise RuntimeError("worker failure and retry schedule did not converge")
 
 
+def classify_ready_intervals(window):
+    """Only guest commands started after confirmation can test post-installation admission."""
+    ready = window["ready"]
+    confirmed = ready["confirmed_ns"]
+    post = []
+    deliveries = []
+    for index, row in enumerate(window["attempts"]):
+        if row["started_ns"] >= confirmed:
+            row["ready_interval"] = "after_ready"
+            post.append(index)
+            if row["origin_events"]:
+                deliveries.append(index)
+        elif row["ended_ns"] <= confirmed:
+            row["ready_interval"] = "before_ready"
+        else:
+            row["ready_interval"] = "overlaps_ready"
+    ready.update(
+        first_post_ready=post[0] if post else None,
+        post_ready_requests=len(post),
+        deliveries_after_ready=deliveries,
+    )
+
+
 async def measure_grant_cutover(window, initial, replace, sample, save):
     """Sample the saved file across grant replacement, including a refusal after the mint."""
     attempts = window["attempts"] = []
@@ -531,7 +590,7 @@ async def measure_grant_cutover(window, initial, replace, sample, save):
                 last = attempts[-1]
                 if (
                     result == "refused"
-                    and window["first_refusal"] < len(attempts) - 1
+                    and attempts[-2]["started_ns"] >= window["ready"]["confirmed_ns"]
                     and last["started_unix_ns"] >= minted + 15_000_000_000
                 ):
                     break
@@ -541,6 +600,8 @@ async def measure_grant_cutover(window, initial, replace, sample, save):
     finally:
         # A failed sample must not race a controller mutation against provider teardown.
         await replacement
+        classify_ready_intervals(window)
+        save()
 
     if not (
         window["configure_started_unix_ns"]
@@ -553,12 +614,21 @@ async def measure_grant_cutover(window, initial, replace, sample, save):
         raise RuntimeError("missed the reauthorization window")
     delivery = attempts[window["last_delivery"]]
     refusal = attempts[window["first_refusal"]]
+    ready = window["ready"]
+    ready["confirmed_after_mint_ns"] = ready["confirmed_unix_ns"] - minted
+    ready["first_refusal_minus_ready_ns"] = refusal["ended_ns"] - ready["confirmed_ns"]
     window.update(
         minted_at=fresh["at"],
         last_delivery_start_after_mint_ns=delivery["started_unix_ns"] - minted,
         first_refusal_after_mint_ns=refusal["ended_unix_ns"] - minted,
     )
     save()
+    if ready["deliveries_after_ready"]:
+        raise RuntimeError("saved reference delivered after confirmed READY")
+    if ready["post_ready_requests"] < 2 or any(
+        row["outcome"] != "refused" for row in attempts if row["ready_interval"] == "after_ready"
+    ):
+        raise RuntimeError("saved refusal unconfirmed after READY")
     return fresh
 
 
@@ -774,6 +844,7 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
             async def sample(row, slot, path, *, track_interruptions):
                 await reconcile(expected=[])
                 target = path + "?case=" + uuid.uuid4().hex
+                started_ns = time.monotonic_ns()
                 started = time.time_ns()
                 observed = await execute(
                     reference_program(
@@ -781,10 +852,13 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                     )
                 )
                 ended = time.time_ns()
+                ended_ns = time.monotonic_ns()
                 events = await reconcile()
                 attempt = {
                     "observation": observed,
                     "origin_events": events,
+                    "started_ns": started_ns,
+                    "ended_ns": ended_ns,
                     "started_unix_ns": started,
                     "ended_unix_ns": ended,
                 }
@@ -910,20 +984,42 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                 window = {} if before_expiry else None
 
                 async def replace_grant():
+                    nonlocal current_target
                     if issuer.journal() != failed:
                         raise RuntimeError("unexpected issuer request before grant replacement")
-                    return await replace_rejected_grant(
+                    fresh = await replace_rejected_grant(
                         client, profile, initial, failed, minted=mint, record=record, window=window
                     )
+                    if window is not None:
+                        # Keep fixture writes on the sampling thread while status polling runs.
+                        records = []
+                        observer = CredentialRecovery(
+                            fixture, profile, ip, lambda kind, row: records.append((kind, row))
+                        )
+                        try:
+                            (
+                                current_target,
+                                replacement[-1],
+                                window["ready"],
+                            ) = await asyncio.to_thread(
+                                observer.confirm_reauthorization, current_target, replacement
+                            )
+                        finally:
+                            for kind, row in records:
+                                evidence[kind].append(fingerprint_rows(row))
+                            fixture.save()
+                    return fresh
 
                 if window is None:
                     fresh = await replace_grant()
+                    current_target = await asyncio.to_thread(
+                        authority.refresh_target, current_target
+                    )
                 else:
                     evidence["reauthorization_window"] = window
                     fresh = await measure_grant_cutover(
                         window, initial, replace_grant, sample, fixture.save
                     )
-                current_target = await asyncio.to_thread(authority.refresh_target, current_target)
                 await attest()
                 if await capture("replacement") == evidence["references"]["saved"]:
                     raise RuntimeError("reauthorization reused the saved reference")
