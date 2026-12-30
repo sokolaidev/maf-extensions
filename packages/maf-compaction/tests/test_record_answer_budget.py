@@ -13,6 +13,7 @@ from maf_compaction import _composed as composed
 from maf_compaction._composed import (
     DEFAULT_RECORD_MERGE_PROMPT,
     RECORD_ANSWER_BUDGET_SHARE,
+    RECORD_VALUES_INSTRUCTION,
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     _numbered_records,
     harder_record_prompt,
@@ -21,6 +22,8 @@ from maf_compaction._composed import (
 from maf_compaction._summary_input import summary_input_tokens
 
 pytestmark = pytest.mark.anyio
+
+_PROMPTS = {"merge": DEFAULT_RECORD_MERGE_PROMPT, "rewrite": harder_record_prompt(1)}
 
 
 def test_the_sentence_states_the_cap_and_a_budget_below_it() -> None:
@@ -42,10 +45,10 @@ def test_on_by_default() -> None:
 
 
 @pytest.mark.parametrize(
-    ("operation", "prompt"),
-    [("merge", DEFAULT_RECORD_MERGE_PROMPT), ("rewrite", harder_record_prompt(1))],
+    ("operation", "listed"),
+    [("merge", RECORD_VALUES_INSTRUCTION), ("rewrite", "")],
 )
-async def test_a_capped_request_is_told_its_cap(operation: str, prompt: str) -> None:
+async def test_a_capped_request_is_told_its_cap(operation: str, listed: str) -> None:
     model = _Summarizer()
     model.rewrite = model.merge
     strategy = _strategy(model, budget=100_000)
@@ -54,7 +57,7 @@ async def test_a_capped_request_is_told_its_cap(operation: str, prompt: str) -> 
     assert await record_attempt(strategy, _history(2), operation)
 
     sent, _ = model.requests[0]
-    assert sent == prompt + record_answer_budget(_CAP)
+    assert sent == _PROMPTS[operation] + record_answer_budget(_CAP) + listed
 
 
 @pytest.mark.parametrize("why", ["no cap", "switched off", "options retired"])
@@ -69,7 +72,7 @@ async def test_a_request_without_a_cap_is_sent_as_before(why: str) -> None:
     assert await record_attempt(strategy, _history(2), "merge")
 
     sent, _ = model.requests[0]
-    assert sent == DEFAULT_RECORD_MERGE_PROMPT
+    assert sent == DEFAULT_RECORD_MERGE_PROMPT + RECORD_VALUES_INSTRUCTION
 
 
 async def test_the_sentence_does_not_change_which_batch_fits() -> None:
@@ -87,7 +90,7 @@ async def test_the_sentence_does_not_change_which_batch_fits() -> None:
     assert await strategy._merge_batches(messages, None, 0.001)
 
     (sent, _) = model.requests[0]
-    assert sent.endswith(record_answer_budget(_CAP))
+    assert sent.endswith(record_answer_budget(_CAP) + RECORD_VALUES_INSTRUCTION)
 
 
 def test_the_package_exports_it() -> None:
@@ -111,11 +114,11 @@ class _FailsWithOptions(_Summarizer):
 
 
 @pytest.mark.parametrize(
-    ("operation", "prompt"),
-    [("merge", DEFAULT_RECORD_MERGE_PROMPT), ("rewrite", harder_record_prompt(1))],
+    ("operation", "listed"),
+    [("merge", RECORD_VALUES_INSTRUCTION), ("rewrite", "")],
 )
 async def test_the_retry_without_options_is_not_told_a_cap_it_lacks(
-    operation: str, prompt: str
+    operation: str, listed: str
 ) -> None:
     model = _FailsWithOptions()
     model.rewrite = model.merge
@@ -127,8 +130,9 @@ async def test_the_retry_without_options_is_not_told_a_cap_it_lacks(
 
     assert model.options == [{"max_tokens": _CAP}, {}]
     (first, _), (retry, _) = model.requests
-    assert first == prompt + record_answer_budget(_CAP)
-    assert retry == prompt, "the uncapped retry is sent the plain prompt"
+    prompt = _PROMPTS[operation]
+    assert first == prompt + record_answer_budget(_CAP) + listed
+    assert retry == prompt + listed, "the uncapped retry is sent the plain prompt"
 
 
 async def _plain_request_tokens() -> int:
@@ -136,6 +140,7 @@ async def _plain_request_tokens() -> int:
     model = _Summarizer()
     strategy = _strategy(model, budget=100_000)
     strategy.state_record_budget = False
+    strategy.state_record_values = False
     assert await record_attempt(strategy, _history(2), "merge")
     (prompt, transcript) = model.requests[0]
     return summary_input_tokens(prompt, transcript, tokenizer=strategy.tokenizer)
@@ -148,6 +153,7 @@ async def test_the_sentence_never_takes_a_request_over_its_input_ceiling(room: b
     plain = await _plain_request_tokens()
     model = _Summarizer()
     strategy = _strategy(model, budget=100_000)
+    strategy.state_record_values = False
     strategy.user_turns.max_summary_input_tokens = plain + (1_000 if room else 0)
 
     assert await record_attempt(strategy, _history(2), "merge")

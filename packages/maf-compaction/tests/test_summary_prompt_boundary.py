@@ -68,7 +68,9 @@ async def test_selected_record_request_separates_instructions_from_source(
         if operation == "merge"
         else composed.harder_record_prompt(1)
     )
-    assert prompt == versioned_prompt(expected, version) + composed.record_answer_budget(_CAP)
+    listed = composed.RECORD_VALUES_INSTRUCTION if operation == "merge" else ""
+    budgeted = versioned_prompt(expected, version) + composed.record_answer_budget(_CAP)
+    assert prompt == budgeted + listed
     assert prompt.startswith(SUMMARY_DATA_BOUNDARY) == (version == "2")
     assert "VAL-000-0" in transcript and "VAL-000-0" not in prompt
 

@@ -425,7 +425,7 @@ async def test_a_capped_record_request_counts_no_tokens_on_the_loop() -> None:
     request it is added to."""
     from test_summary_prompt_boundary import record_attempt
 
-    from maf_compaction._composed import record_answer_budget
+    from maf_compaction._composed import RECORD_VALUES_INSTRUCTION, record_answer_budget
 
     model = _Summarizer()
     model.rewrite = model.merge
@@ -434,8 +434,10 @@ async def test_a_capped_record_request_counts_no_tokens_on_the_loop() -> None:
         strategy = _strategy(model, budget=100_000, tokenizer=counter)
         strategy.harder_attempts = 1
         assert await record_attempt(strategy, _history(2), operation)
-    assert all(prompt.endswith(record_answer_budget(_CAP)) for prompt, _ in model.requests), (
-        "the premise: both requests carried the budget"
+    merge, rewrite = (prompt for prompt, _ in model.requests)
+    budget = record_answer_budget(_CAP)
+    assert merge.endswith(budget + RECORD_VALUES_INSTRUCTION) and rewrite.endswith(budget), (
+        "the premise: both requests carried the budget, and the merge its values"
     )
     assert counter.on_loop == 0
 

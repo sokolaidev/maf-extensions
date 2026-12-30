@@ -595,7 +595,9 @@ async def reachable_savings() -> Comparison:
 class _PartitionWriter(RecordWriter):
     async def get_response(self, messages: Sequence[Message], **kwargs: Any) -> ChatResponse:
         await asyncio.sleep(0)
-        self.answer = " ".join(re.findall(r"ITEM-\d{4}-inventory", messages[-1].text or ""))
+        # A merge request can list its values again behind the records.
+        values = dict.fromkeys(re.findall(r"ITEM-\d{4}-inventory", messages[-1].text or ""))
+        self.answer = " ".join(values)
         if (
             CharacterEstimatorTokenizer().count_tokens(self.answer)
             > kwargs["options"]["max_tokens"]

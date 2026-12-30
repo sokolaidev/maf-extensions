@@ -62,7 +62,11 @@ from maf_compaction import (
     find_record_index,
     make_recall_tool,
 )
-from maf_compaction._composed import DEFAULT_RECORD_MERGE_PROMPT, harder_record_prompt
+from maf_compaction._composed import (
+    DEFAULT_RECORD_MERGE_PROMPT,
+    RECORD_VALUES_HEADING,
+    harder_record_prompt,
+)
 from maf_compaction._preserve import STANDS_IN_KEY, is_preserved
 from maf_compaction._toolsummary import _distinctive_tokens  # pyright: ignore[reportPrivateUsage]
 from maf_compaction._usersummary import (
@@ -1616,6 +1620,11 @@ def test_a_value_outside_a_strategys_range_is_refused_before_anything_is_spent(
     assert match in str(error.value)
 
 
+def _is_merge(prompt: str) -> bool:
+    """Whether ``prompt`` asks for a record merge, with or without what is appended to it."""
+    return prompt.startswith(DEFAULT_RECORD_MERGE_PROMPT)
+
+
 _REWRITE_PROMPT_START = harder_record_prompt(1).split(" so that ")[0]
 
 
@@ -1635,7 +1644,7 @@ class _StubSummarizer:
     async def get_response(self, messages: Any, *, stream: bool = False, **kwargs: Any) -> Any:
         self.calls += 1
         prompt = (messages[0].text or "") if messages else ""
-        if prompt == DEFAULT_RECORD_MERGE_PROMPT or prompt.startswith(_REWRITE_PROMPT_START):
+        if _is_merge(prompt) or prompt.startswith(_REWRITE_PROMPT_START):
             # Record merges and rewrites must keep the records' values (the chain refuses one
             # that drops them), so answer as an obedient summarizer would: the values, no wording.
             values = sorted(_distinctive_tokens(messages[-1].text or ""))
@@ -3205,7 +3214,7 @@ class _RefusingRecordSummarizer:
     async def get_response(self, messages: Any, *, stream: bool = False, **kwargs: Any) -> Any:
         prompt, body = messages[0].text or "", messages[-1].text or ""
         self.requests.append((prompt, body))
-        record = prompt == DEFAULT_RECORD_MERGE_PROMPT or prompt in {
+        record = _is_merge(prompt) or prompt in {
             harder_record_prompt(attempt) for attempt in range(1, DEFAULT_HARDER_ATTEMPTS + 1)
         }
         text = f"{body} {body}" if record else "The user asked for several things, in order."
@@ -3261,9 +3270,7 @@ async def test_a_refused_rewrite_is_asked_once_through_the_live_paths_two_lists(
         if request[0]
         in {harder_record_prompt(attempt) for attempt in range(1, DEFAULT_HARDER_ATTEMPTS + 1)}
     ]
-    merges = [
-        request for request in summarizer.requests if request[0] == DEFAULT_RECORD_MERGE_PROMPT
-    ]
+    merges = [request for request in summarizer.requests if _is_merge(request[0])]
 
     assert len(run.overflows) > 1, "irreducible prompts are refused on later retries too"
     assert rewrites and merges, "the premise: the chain reached steps a and c"
@@ -3273,7 +3280,8 @@ async def test_a_refused_rewrite_is_asked_once_through_the_live_paths_two_lists(
     )
     assert strategy.record_merges_rejected == len(merges)
     assert strategy.record_rewrites_skipped > 0 and strategy.record_merges_skipped > 0
-    assert rewrites[-1][1] == merges[-1][1], (
+    merged_records = merges[-1][1].partition(f"\n\n{RECORD_VALUES_HEADING}\n")[0]
+    assert rewrites[-1][1] == merged_records, (
         "no new record arrives while the model is blocked: the last rewrite is of the records "
         "the merge was refused on"
     )

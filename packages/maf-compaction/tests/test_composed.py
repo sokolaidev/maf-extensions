@@ -59,6 +59,7 @@ from agent_framework._compaction import (
     included_token_count,
     project_included_messages,
 )
+from test_record_budget import _base_prompt, _records_only
 
 from maf_compaction._anchored import AnchoredCompactionStrategy
 from maf_compaction._composed import (
@@ -1821,8 +1822,8 @@ class _RoutingSummarizer:
     async def get_response(
         self, messages: list[Message], *, stream: bool = False, **kwargs: Any
     ) -> ChatResponse:
-        prompt = messages[0].text or ""
-        body = messages[-1].text or ""
+        prompt = _base_prompt(messages[0].text or "")
+        body = _records_only(messages[-1].text or "")
         self.prompts.append(prompt)
         self.bodies.append(body)
         if prompt == DEFAULT_USER_SUMMARY_PROMPT:
@@ -2796,7 +2797,7 @@ async def test_a_summarizer_that_fails_a_merge_leaves_the_records_and_moves_on()
         async def get_response(
             self, messages: list[Message], *, stream: bool = False, **kwargs: Any
         ) -> ChatResponse:
-            if messages[0].text == DEFAULT_RECORD_MERGE_PROMPT:
+            if _base_prompt(messages[0].text or "") == DEFAULT_RECORD_MERGE_PROMPT:
                 log.append("merge")
                 raise RuntimeError("the summarizer is unavailable")
             return await super().get_response(messages, stream=stream, **kwargs)

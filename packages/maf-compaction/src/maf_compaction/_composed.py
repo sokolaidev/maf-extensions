@@ -325,6 +325,8 @@ __all__ = [
     "DEFAULT_RECORD_MERGE_PROMPT",
     "DEFAULT_REWRITE_GAIN_FRACTION",
     "RECORD_ANSWER_BUDGET_SHARE",
+    "RECORD_VALUES_HEADING",
+    "RECORD_VALUES_INSTRUCTION",
     "SameAs",
     "ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy",
     "harder_record_prompt",
@@ -845,6 +847,9 @@ class _RecordRequest:
     part_limit: int | None
     resumable: bool = False
     stale: bool = False
+    #: The values a merge's answer is checked for, to list with the request. None lists none, and
+    #: is what a merge refused already has, since it is not asked.
+    values: frozenset[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -2297,6 +2302,35 @@ def record_answer_budget(max_tokens: int) -> str:
     )
 
 
+#: Heads the values a merge request lists behind its records.
+RECORD_VALUES_HEADING: Final[str] = "Values to keep:"
+#: What a merge prompt says of that list. The values are the records' text, so they stay out of it.
+RECORD_VALUES_INSTRUCTION: Final[str] = (
+    f' Behind the records, under "{RECORD_VALUES_HEADING}", are exact values taken from them, one '
+    "to a line. The record must contain every one of them exactly as written there. Do not copy "
+    "the list itself or its heading into the record."
+)
+
+
+def _values_list(values: Iterable[str]) -> str:
+    return "\n".join(["\n", RECORD_VALUES_HEADING, *sorted(values)])
+
+
+def _values_by_part(values: frozenset[str], parts: list[str]) -> list[frozenset[str]]:
+    """Which of the records' ``values`` each part of their text holds.
+
+    A value reads otherwise in a part than in its record where the record is JSON, decoded only
+    when whole. One no part reads as a value is looked for as written, and as JSON escapes it.
+    """
+    held = [values & _distinctive_tokens(part) for part in parts]
+    for value in values.difference(*held):
+        forms = {value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]}
+        for index, part in enumerate(parts):
+            if any(form in part for form in forms):
+                held[index] |= {value}
+    return held
+
+
 def _meets_gain_floor(saved: int, replaced: int, fraction: float) -> bool:
     """Return whether ``saved`` of ``replaced`` tokens is at least ``fraction`` of them.
 
@@ -2407,6 +2441,9 @@ def _digest(text: str) -> str:
     """Key a decision by a record's text without storing the text in session state."""
     return hashlib.sha256(text.encode()).hexdigest()
 
+
+#: Keeps what was remembered of merges asked without their values listed apart from the others.
+_LISTED_VALUES_POLICY: Final[str] = "\0values listed"
 
 _REFUSAL_DIGEST: Final[str] = "digest"
 _REFUSAL_COUNT: Final[str] = "count"
@@ -2823,6 +2860,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             is cut off and loses every value past the cut. Requests sent without a cap are
             unchanged, a retry that drops the options included, and so is one the sentence
             would take over ``max_summary_input_tokens``.
+        state_record_values: List the source records' distinctive values behind the records of a
+            merge request, and say so in its prompt (:data:`RECORD_VALUES_INSTRUCTION`). Default
+            on: an answer is refused when it quotes too few of them, and without the list the
+            model does not know which they are. Rewrites are unchanged, and so is a merge the
+            list would take over ``max_summary_input_tokens``. A merge refused without it is
+            asked again once it is sent.
         summarizer_records: Have the summarizer write the record once the bound recall
             middleware has stopped asking the model for one, under ``overflow_policy="shed"``
             during tools above the record trigger or on an over-budget pass. Default on, since the
@@ -2961,6 +3004,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         merge_coverage_step: float = 0.05,
         merge_answer_cache_bytes: int = 1_048_576,
         state_record_budget: bool = True,
+        state_record_values: bool = True,
         summarizer_records: bool = True,
         record_write_seconds: float = _DEFAULT_RECORD_WRITE_SECONDS,
         worker_record_write_seconds: float = _DEFAULT_WORKER_RECORD_WRITE_SECONDS,
@@ -3092,6 +3136,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self.record_request_input_tokens = record_request_input_tokens
         self.merge_same_tool_first = merge_same_tool_first
         self.state_record_budget = state_record_budget
+        self.state_record_values = state_record_values
         # Private, and fingerprinted only when off, so the default keeps the digest it had.
         self._summarizer_records = summarizer_records
         self._written_records: dict[str, SummarizerRecord] = {}
@@ -3760,7 +3805,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 changed = True
             elif outcome in {"rejected", "lossy", "incomplete"}:
                 request = await off_loop(
-                    self._record_request, messages, batch, item.transcript, _digest(item.prompt)
+                    self._merge_request,
+                    messages,
+                    batch,
+                    item.transcript,
+                    item.prompt,
                 )
                 key = request.refusal
                 self._record_merges_rejected += 1
@@ -4928,6 +4977,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 composed["host_strategies"] = list(self._host_strategies)
             if self.record_write_seconds == _DEFAULT_RECORD_WRITE_SECONDS:
                 del composed["record_write_seconds"]
+            # A stored view stays valid: its records are what they are, however they were asked for.
+            if self.state_record_values:
+                del composed["state_record_values"]
             if self.worker_record_write_seconds == _DEFAULT_WORKER_RECORD_WRITE_SECONDS:
                 del composed["worker_record_write_seconds"]
             # When a ready merge lands changes no view a pass writes, and the clock moves.
@@ -9200,7 +9252,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             return changed, None
         # A batch not asked here reaches ``_merge_batch`` without an answer, to be split there.
         requests = [
-            await off_loop(self._record_request, messages, groups, body, _digest(prompt))
+            await off_loop(self._merge_request, messages, groups, body, prompt)
             for groups, body, _ in batches
         ]
         overflows = [
@@ -9312,7 +9364,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             return False, None
         if request is None:
             request = await off_loop(
-                self._record_request, messages, groups, transcript, _digest(self.merge_prompt)
+                self._merge_request, messages, groups, transcript, self.merge_prompt
             )
         if request.stale:
             self._merge_sweep_skipped_rewrite = True
@@ -9493,6 +9545,44 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         )
         fits = request_tokens + added <= self.user_turns.max_summary_input_tokens
         return budgeted if fits else None
+
+    def _sent_request(
+        self,
+        prompt: str,
+        transcript: str,
+        request_tokens: int,
+        values: frozenset[str] | None = None,
+    ) -> tuple[str, str | None, str]:
+        """The prompt a record request goes out with, its form for a request with an output cap
+        (None for none), and the transcript."""
+        if values is not None and (listed := self._listed_request(prompt, transcript, values)):
+            return listed
+        return prompt, self._budgeted_prompt(prompt, request_tokens), transcript
+
+    def _listed_request(
+        self, prompt: str, transcript: str, values: frozenset[str]
+    ) -> tuple[str, str | None, str] | None:
+        """A merge request with ``values`` listed behind the records, as :meth:`_sent_request`
+        returns it, or None when it goes out without them.
+
+        Counted whole, since a tokenizer need not count joined text as the sum of its parts, and
+        in both forms: a retry without options is sent the prompt without its cap.
+        """
+        if not values:
+            return None
+        cap = self._record_output_cap() if self.state_record_budget else None
+        plain = prompt + RECORD_VALUES_INSTRUCTION
+        capped = (
+            None if cap is None else prompt + record_answer_budget(cap) + RECORD_VALUES_INSTRUCTION
+        )
+        body = transcript + _values_list(values)
+        tokens = summary_input_tokens(plain, body, tokenizer=self.tokenizer)
+        if capped is not None:
+            # A request counts the sum of its messages, so only the prompts are measured again.
+            added = summary_input_tokens(capped, "", tokenizer=self.tokenizer)
+            added -= summary_input_tokens(plain, "", tokenizer=self.tokenizer)
+            tokens += max(added, 0)
+        return (plain, capped, body) if tokens <= self.user_turns.max_summary_input_tokens else None
 
     def _record_output_cap(self) -> int | None:
         """The ``max_tokens`` a summarizer request is sent with now, or None when it has none.
@@ -10100,8 +10190,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if answer is None:
             try:
                 if request is None:
-                    request = await off_loop(
-                        self._record_request, messages, groups, transcript, _digest(prompt)
+                    request = await (
+                        off_loop(self._merge_request, messages, groups, transcript, prompt)
+                        if operation == "merge"
+                        else off_loop(
+                            self._record_request, messages, groups, transcript, _digest(prompt)
+                        )
                     )
                 answer = await self._ask_records(
                     messages, groups, prompt, transcript, operation, request
@@ -10359,8 +10453,18 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._merge_coverage.required(len(values)),
         )
 
+    def _merge_request(
+        self, messages: list[Message], groups: list[dict[str, Any]], transcript: str, prompt: str
+    ) -> _RecordRequest:
+        return self._record_request(messages, groups, transcript, _digest(prompt), prompt)
+
     def _record_request(
-        self, messages: list[Message], groups: list[dict[str, Any]], transcript: str, policy: str
+        self,
+        messages: list[Message],
+        groups: list[dict[str, Any]],
+        transcript: str,
+        policy: str,
+        merge_prompt: str | None = None,
     ) -> _RecordRequest:
         cap = self._record_output_cap()
         part_limit = None
@@ -10378,6 +10482,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             stale = not self._record_batch_asked(
                 tuple(entry[0] for entry in found if entry is not None)
             )
+        # None too for a rewrite, which lists no values.
+        listed_policy = unlisted_policy = None
+        if merge_prompt is not None and self.state_record_values:
+            listed_policy = _digest(f"{merge_prompt}{_LISTED_VALUES_POLICY}")
+            # Whether a list fits turns on these, so a refusal without one holds until they change.
+            ceiling = self.user_turns.max_summary_input_tokens
+            room = [listed_policy, ceiling, cap if self.state_record_budget else None]
+            unlisted_policy = _digest(json.dumps(room))
         if cap is not None and self.tokenizer.count_tokens(transcript) > _record_part_limit(cap):
             part_limit = _record_part_limit(cap)
             if records is not None and messages is records.messages:
@@ -10385,6 +10497,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             else:
                 lineages = tuple(source_lineage(messages, [group]) for group in groups)
             resumable = bool(lineages) and all(lineages)
+            # Each part lists its own values where they fit.
+            policy = unlisted_policy or policy
             # A greedy refusal can still have an exhaustive partition.
             policy = _digest(
                 json.dumps(
@@ -10399,8 +10513,25 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     ]
                 )
             )
-        key = (transcript, len(groups), policy)
-        return _RecordRequest(key, _refusal_key(key), part_limit, resumable, stale)
+        policies = [policy]
+        if part_limit is None and listed_policy and unlisted_policy:
+            policies = [listed_policy, unlisted_policy]
+        keys = [(transcript, len(groups), policy) for policy in policies]
+        refusals = [_refusal_key(key) for key in keys]
+        values = None
+        asked_as = next((i for i, key in enumerate(refusals) if key in self._refused_merges), None)
+        if asked_as is None:
+            asked_as = 0
+            if merge_prompt is not None and listed_policy and not stale:
+                # From the records themselves: numbered, their text can read otherwise. This walks
+                # the history, so not for a merge that is not sent.
+                values = frozenset(_record_values(record_bodies(messages, groups)))
+                if part_limit is None and not self._listed_request(
+                    merge_prompt, transcript, values
+                ):
+                    asked_as = 1
+        key, refusal = keys[asked_as], refusals[asked_as]
+        return _RecordRequest(key, refusal, part_limit, resumable, stale, values)
 
     def _parts_fit_requests(self, parts: list[str]) -> bool:
         limit = self._record_request_limit()
@@ -10503,7 +10634,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     ) -> _RecordAnswer | None:
         limit = request.part_limit
         if limit is None:
-            return await self._ask(prompt=prompt, transcript=transcript, operation=operation)
+            return await self._ask(
+                prompt=prompt, transcript=transcript, operation=operation, values=request.values
+            )
 
         # Reading the shared limiter can advance its cooldown on the event loop.
         search_capacity = self._summary_parallelism() if self.run_past_limit_factor is None else 1
@@ -10523,12 +10656,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if not transcripts:
             return _RecordAnswer([])
         input_limit = self._record_request_limit()
+        listed: list[frozenset[str] | None] = [None] * len(transcripts)
+        if request.values is not None:
+            listed = [*await off_loop(_values_by_part, request.values, transcripts)]
         if len(transcripts) == 1:
             return await self._ask(
                 prompt=prompt,
                 transcript=transcripts[0],
                 operation=operation,
                 input_limit=input_limit,
+                values=listed[0],
             )
         judging = configured(self)
         if judging is not None and not judging.reuses_answers:
@@ -10544,10 +10681,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             def bindings() -> list[str]:
                 # A part was judged under the instructions it was sent with, cap sentence included.
                 found: list[str] = []
-                for part in answered:
+                for part, values in zip(answered, listed, strict=False):
                     tokens = summary_input_tokens(prompt, part, tokenizer=self.tokenizer)
-                    sent = self._budgeted_prompt(prompt, tokens) or prompt
-                    found.append(judging.binding(operation, attempt, sent, part))
+                    plain, capped, source = self._sent_request(prompt, part, tokens, values)
+                    sent = capped or plain
+                    found.append(judging.binding(operation, attempt, sent, source))
                 return found
 
             for binding in await off_loop(bindings):
@@ -10561,7 +10699,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         try:
             while len(parts) < len(transcripts):
                 # Parts are independent requests, so one wave shares the limiter's capacity.
-                wave = transcripts[len(parts) :][: self._summary_parallelism()]
+                rest = zip(transcripts, listed, strict=True)
+                wave = list(rest)[len(parts) :][: self._summary_parallelism()]
                 tasks = [
                     asyncio.create_task(
                         self._ask(
@@ -10569,9 +10708,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                             transcript=part,
                             operation=operation,
                             input_limit=input_limit,
+                            values=values,
                         )
                     )
-                    for part in wave
+                    for part, values in wave
                 ]
                 try:
                     for task in tasks:
@@ -10609,6 +10749,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         transcript: str,
         operation: RecordReduction | Literal["write"] = "merge",
         input_limit: int | None = None,
+        values: frozenset[str] | None = None,
     ) -> _RecordAnswer | None:
         """Return the summarizer's answer to one merge or rewrite request.
 
@@ -10624,6 +10765,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             prompt: The system prompt.
             transcript: The numbered records.
             input_limit: The input ceiling for a partition of the source records.
+            values: The values to list behind the records (:meth:`_listed_request`).
 
         Returns:
             The text, or None when the summarizer raised or said nothing.
@@ -10675,7 +10817,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 usage.get("reasoning_output_token_count"),
             )
 
-        capped_prompt = await off_loop(self._budgeted_prompt, prompt, request_tokens)
+        prompt, capped_prompt, transcript = await off_loop(
+            self._sent_request, prompt, transcript, request_tokens, values
+        )
         rows: list[PromptObservation] = []
         progress = _SummaryProgress()
         try:

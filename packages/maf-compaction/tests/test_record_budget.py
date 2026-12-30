@@ -31,6 +31,8 @@ from maf_compaction._composed import (
     _MAX_BATCH_PROBES,
     DEFAULT_RECORD_BUDGET_SHARE,
     DEFAULT_RECORD_MERGE_PROMPT,
+    RECORD_VALUES_HEADING,
+    RECORD_VALUES_INSTRUCTION,
     CompactionBudgetExceeded,
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     _head,
@@ -199,8 +201,13 @@ _BUDGET_SENTENCE = re.compile(r" Your reply is cut off after [\d,]+ tokens.*\Z",
 
 
 def _base_prompt(prompt: str) -> str:
-    """``prompt`` without the output budget a capped record request appends to it."""
-    return _BUDGET_SENTENCE.sub("", prompt)
+    """``prompt`` without the sentences on the output budget and the listed values."""
+    return _BUDGET_SENTENCE.sub("", prompt.replace(RECORD_VALUES_INSTRUCTION, ""))
+
+
+def _records_only(body: str) -> str:
+    """A request's records without the values listed behind them."""
+    return body.partition(f"\n\n{RECORD_VALUES_HEADING}\n")[0]
 
 
 class _Summarizer:
@@ -210,6 +217,7 @@ class _Summarizer:
         self.merge = merge or (lambda body: " ".join(sorted(set(_VALUE.findall(body)))))
         self.rewrite = rewrite or (lambda body: "Short summary.")
         self.requests: list[tuple[str, str]] = []
+        self.raw_requests: list[tuple[str, str]] = []
 
     @property
     def merges(self) -> list[str]:
@@ -222,7 +230,9 @@ class _Summarizer:
     async def get_response(
         self, messages: list[Message], *, stream: bool = False, **kwargs: Any
     ) -> ChatResponse:
-        prompt, body = messages[0].text or "", messages[-1].text or ""
+        prompt, sent = messages[0].text or "", messages[-1].text or ""
+        body = _records_only(sent)
+        self.raw_requests.append((prompt, sent))
         self.requests.append((prompt, body))
         merge = _base_prompt(prompt) == DEFAULT_RECORD_MERGE_PROMPT
         text = self.merge(body) if merge else self.rewrite(body)
@@ -973,9 +983,9 @@ async def test_a_sweep_reads_the_history_once_and_again_only_after_an_accepted_m
 
     assert strategy.records_merged == 1, "the premise: one accepted merge, after 30 records passed"
     # One survey, then for the accepted merge its own body check, its check for a kept
-    # replacement and one survey of the history it changed: none for the records passed over,
-    # and none for the answer-room check, which reads the batch's transcript.
-    assert max(walks.values()) <= 1 + 3 * strategy.records_merged, dict(walks)
+    # replacement, the values it lists and one survey of the history it changed: none for the
+    # records passed over, and none for the answer-room check, which reads the batch's transcript.
+    assert max(walks.values()) <= 1 + 4 * strategy.records_merged, dict(walks)
 
 
 @pytest.mark.parametrize("probe_limit", [None, 8])
@@ -1052,7 +1062,14 @@ async def test_interrupted_batch_expansion_keeps_the_known_fitting_pair(
         monkeypatch.setattr(composed_module, "_MAX_BATCH_PROBES", 2)
     messages = _history(4)
     summarizer = _Summarizer()
-    strategy = _strategy(summarizer, budget=100_000, share=0.001, cap=None, tokenizer=tokenizer)
+    strategy = _strategy(
+        summarizer,
+        budget=100_000,
+        share=0.001,
+        cap=None,
+        tokenizer=tokenizer,
+        state_record_values=False,
+    )
 
     async def sweep() -> None:
         deadline = tokenizer.batches + 2.0 if exhausted == "deadline" else None
@@ -1067,7 +1084,14 @@ async def test_interrupted_batch_expansion_keeps_the_known_fitting_pair(
     await sweep()
     assert not summarizer.requests
     if restore:
-        restored = _strategy(summarizer, budget=100_000, share=0.001, cap=None, tokenizer=tokenizer)
+        restored = _strategy(
+            summarizer,
+            budget=100_000,
+            share=0.001,
+            cap=None,
+            tokenizer=tokenizer,
+            state_record_values=False,
+        )
         restored.restore_session_state(json.loads(json.dumps(strategy.session_state())))
         strategy = restored
 
@@ -1089,7 +1113,9 @@ async def test_deadline_limited_sweeps_get_past_oversized_records(
     messages = _padded_history(8, 5_500, plain_tail=2)
     budget = _record_size(copy.deepcopy(messages)) - 200
     summarizer = _Summarizer()
-    strategy = _strategy(summarizer, budget=budget, share=0.25, tokenizer=tokenizer)
+    strategy = _strategy(
+        summarizer, budget=budget, share=0.25, tokenizer=tokenizer, state_record_values=False
+    )
 
     expirations = 0
     for _ in range(12):
@@ -1103,7 +1129,13 @@ async def test_deadline_limited_sweeps_get_past_oversized_records(
         if summarizer.merges:
             break
         if restore:
-            restored = _strategy(summarizer, budget=budget, share=0.25, tokenizer=tokenizer)
+            restored = _strategy(
+                summarizer,
+                budget=budget,
+                share=0.25,
+                tokenizer=tokenizer,
+                state_record_values=False,
+            )
             restored.restore_session_state(json.loads(json.dumps(strategy.session_state())))
             strategy = restored
 
@@ -1345,13 +1377,17 @@ async def test_sweeps_past_refused_batches_go_on_where_the_last_one_stopped(
     tokenizer = _OnlyPairsFitTokenizer()
     summarizer = _Summarizer(merge=merge)
     messages = _history(2 * refused + 2)
-    strategy = _strategy(summarizer, budget=100_000, share=0.001, tokenizer=tokenizer)
+    strategy = _strategy(
+        summarizer, budget=100_000, share=0.001, tokenizer=tokenizer, state_record_values=False
+    )
 
     sweeps = 0
     while sweeps < 40 and not any(feasible in body for body in summarizer.merges):
         sweeps += 1
         await strategy._merge_batches(messages, None, 0.001)
-        restored = _strategy(summarizer, budget=100_000, share=0.001, tokenizer=tokenizer)
+        restored = _strategy(
+            summarizer, budget=100_000, share=0.001, tokenizer=tokenizer, state_record_values=False
+        )
         restored.restore_session_state(json.loads(json.dumps(strategy.session_state())))
         strategy = restored
 
