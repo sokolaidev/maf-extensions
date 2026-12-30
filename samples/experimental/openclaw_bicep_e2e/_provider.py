@@ -109,6 +109,7 @@ class Provider:
         self.error_codes: list[str] = []
         self.before_request: Callable[[dict[str, Any]], None] | None = None
         self.before_response: Callable[[dict[str, Any], bytes], None] | None = None
+        self.scripted_retry: Callable[[], None] | None = None
         self.ignored_calls: set[str] = set()
         provider = self
 
@@ -252,7 +253,10 @@ class Provider:
         return turn, "Repair the type error" in str(user["content"])
 
     def smoke(self, body: dict[str, Any], turn: str, repair: bool) -> bytes:
-        if conversation_messages(body["messages"])[-1]["role"] == "tool":
+        retry = self.scripted_retry is not None and self.requests == 2
+        if retry and self.scripted_retry is not None:
+            self.scripted_retry()
+        if not retry and conversation_messages(body["messages"])[-1]["role"] == "tool":
             delta: dict[str, Any] = {"role": "assistant", "content": "Compiler result received."}
             reason = "stop"
         else:
@@ -270,7 +274,7 @@ class Provider:
                 "tool_calls": [
                     {
                         "index": 0,
-                        "id": "call_" + turn,
+                        "id": "call_" + (str(self.requests) * 25 if self.scripted_retry else turn),
                         "type": "function",
                         "function": {"name": dispatcher, "arguments": json.dumps(args)},
                     }

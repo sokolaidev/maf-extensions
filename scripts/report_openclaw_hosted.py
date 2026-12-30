@@ -580,7 +580,7 @@ def main() -> int:
     parser.add_argument(
         "--published", action="store_true", help="Collect the numbered published sample"
     )
-    parser.add_argument("--fork", choices=("parent", "fix"))
+    parser.add_argument("--fork", choices=("parent", "fix", "main", "early", "both", "ping"))
     parser.add_argument("--openclaw", type=Path)
     args = parser.parse_args()
     if bool(args.fork) != bool(args.openclaw) or (args.fork and args.published):

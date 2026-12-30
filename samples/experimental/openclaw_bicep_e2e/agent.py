@@ -457,17 +457,39 @@ def capture_container_events(docker: str, root: Path, scope: str, start: float) 
     return [json.loads(line) for line in raw.splitlines()]
 
 
+def select_scripted_retry(root: Path, timing: str) -> None:
+    """Wait for the selected notification ordering before issuing a fresh tool request."""
+    wire = root / "wire.log"
+    if timing != "immediate":
+        held = timing == "earlyrepeat"
+        log = root / "notification-gate.log" if held else wire
+        marker = "notification held" if held else "GET headers 404"
+        deadline = time.monotonic() + 15
+        while marker not in log.read_text(encoding="utf-8"):
+            require(time.monotonic() < deadline, "Missing notification ordering evidence")
+            time.sleep(0.01)
+    with wire.open("a", encoding="utf-8") as output:
+        if timing == "earlyrepeat":
+            output.write("notification held before retry\n")
+        output.write(f"{time.time_ns() // 1_000_000} scripted retry selected\n")
+
+
 def run(args: argparse.Namespace) -> dict[str, Any]:
     """Execute the selected turns and retain a report even when acceptance fails."""
     operator_resume = getattr(args, "operator_resume", False)
-    initial_retry_policy = getattr(args, "initial_retry_policy", False)
+    scripted = getattr(args, "scripted_retry", None)
+    if scripted:
+        require(args.mode == "smoke" and args.fork, "Scripted trials require a pinned smoke build")
+    if args.mode == "model" and getattr(args, "fork", None):
+        require(args.fork in {"parent", "fix", "both"}, "This build is diagnostic only")
+    initial_retry_policy = getattr(args, "initial_retry_policy", False) or bool(scripted)
     require(not (operator_resume and initial_retry_policy), "Recovery profiles conflict")
     worker_restart = (
         getattr(args, "worker_restart", False) or operator_resume or initial_retry_policy
     )
     require(
-        not worker_restart or (args.mode == "model" and sys.platform == "linux"),
-        "Worker restart requires real-model mode on native Linux",
+        not worker_restart or ((args.mode == "model" or scripted) and sys.platform == "linux"),
+        "Worker restart requires model or scripted mode on native Linux",
     )
     upstream, model, key = model_settings(args.mode)
     root = args.output
@@ -480,7 +502,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     processes = Processes(root)
     report: dict[str, Any] = {
         "passed": False,
-        "mode": args.mode,
+        "mode": "scripted" if scripted else args.mode,
         "openclaw": OPENCLAW,
         "actual_model": args.mode == "model",
         "cleanup_errors": [],
@@ -516,6 +538,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         provider = Provider(
             root / "tool-evidence.jsonl", upstream, model, key, args.reasoning_effort, fork
         )
+        if scripted:
+            provider.scripted_retry = lambda: select_scripted_retry(root, scripted)
         provider.start()
         worker_port, gateway_port = free_port(), free_port()
         require(worker_port != gateway_port, "Port allocation collided; rerun with fresh output")
@@ -545,13 +569,35 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         owner = (root / "owner/owner").read_text().strip()
         require(re.fullmatch(r"[0-9a-f]{32}", owner), "Invalid worker owner")
         scope = "openclaw-bicep-" + owner
+        endpoint_port = worker_port
+        gateway_command = [program("node")]
+        if scripted:
+            probes = HERE.parents[2] / "scripts/experiments/openclaw_gateway_restart"
+            gateway_command.extend(["--import", (probes / "observe.mjs").as_uri()])
+            wire = root / "wire.log"
+            wire.touch(exist_ok=False)
+            if scripted != "expiry":
+                endpoint_port = free_port()
+                require(endpoint_port not in (gateway_port, worker_port), "Port collision")
+                processes.start(
+                    "notification-gate",
+                    [
+                        program("node"),
+                        str(probes / "notification-gate.mjs"),
+                        str(endpoint_port),
+                        str(worker_port),
+                        str(wire),
+                    ],
+                    {"PATH": os.environ["PATH"]},
+                )
+                processes.ready(endpoint_port, "/ready", worker_token)
         config = root / "state/openclaw.json"
         config.write_text(
             json.dumps(
                 configuration(
                     root,
                     provider,
-                    worker_port,
+                    endpoint_port,
                     gateway_port,
                     worker_token,
                     gateway_token,
@@ -576,7 +622,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         )
         report["phase"] = "gateway-start"
         processes.start(
-            "gateway", [program("node"), str(claw / "openclaw.mjs"), "gateway", "run"], env
+            "gateway", [*gateway_command, str(claw / "openclaw.mjs"), "gateway", "run"], env
         )
         processes.ready(gateway_port, "/health", gateway_token)
         gateway = processes.children[-1][0]
@@ -757,7 +803,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 provider.close()
             except Exception as exc:
                 report["cleanup_errors"].append("Provider cleanup: " + type(exc).__name__)
-            if args.mode == "model":
+            if args.mode == "model" or scripted:
                 report["provider"] = provider.observations()
         if recovery is not None:
             report.setdefault(
@@ -869,7 +915,8 @@ def main() -> None:
         type=Path,
         help="Reuse the pinned package or supply the prepared directory for --fork",
     )
-    parser.add_argument("--fork", choices=REVISIONS, help="Verify and run this reviewed fork build")
+    parser.add_argument("--fork", choices=REVISIONS, help="Verify and run this pinned source build")
+    parser.add_argument("--scripted-retry", choices=("immediate", "earlyrepeat", "expiry"))
     args = parser.parse_args()
     if args.fork and not args.openclaw:
         parser.error("--fork requires --openclaw")

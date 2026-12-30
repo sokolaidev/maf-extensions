@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkReport, checkWire } from "./check-trial.mjs";
+import { checkReport, checkScripted, checkWire } from "./check-trial.mjs";
 
 const failed = "1 POST error - -\n";
 const retry = "2 scripted retry selected\n";
@@ -10,6 +10,21 @@ const listing = "4 POST headers 404 tools/list\n";
 const staleCall = "4 POST headers 404 tools/call\n";
 const setup = "5 POST headers 200 initialize\n6 POST headers 200 tools/list\n";
 const calls = "7 POST headers 200 tools/call\n8 POST headers 200 tools/call\n";
+
+test("scripted traces require local provider, fault order and clean shutdown", () => {
+  const events = ["worker_stopped", "failure_observed", "worker_ready", "retry_selected"];
+  const report = {
+    mode: "scripted", actual_model: false, provider: { forwarded_responses: 0, error_count: 0 },
+    processes_stopped: true, owned_empty: true, owner_lock_released: true, cleanup_errors: [],
+    recovery: { policy_check: { turn: "a" }, events: events.map((event) => ({ event })) },
+  };
+  checkScripted(report);
+  assert.throws(() => checkScripted({ ...report, actual_model: true }));
+  assert.throws(() => checkScripted({ ...report, owned_empty: false }));
+  assert.throws(() => checkScripted({ ...report, provider: { ...report.provider, forwarded_responses: 1 } }));
+  report.recovery.events.reverse();
+  assert.throws(() => checkScripted(report));
+});
 
 test("each build must prove expiry on the expected request", () => {
   const check = (variant, post) => checkWire(variant, "immediate", failed + retry + post, "");

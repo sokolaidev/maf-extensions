@@ -157,6 +157,7 @@ def test_real_model_requires_explicit_dispatch_and_isolates_credentials():
         "fork-parent-restart-policy",
         "fork-fix-restart-policy",
         "fork-fix-restart",
+        "scripted-comparison",
     ]
     job = live["jobs"]["openclaw-bicep-model"]
     assert job["if"] == (

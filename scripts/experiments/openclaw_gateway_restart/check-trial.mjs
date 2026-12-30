@@ -62,13 +62,30 @@ export function checkReport(report, recovered) {
   }
 }
 
+export function checkScripted(report) {
+  assert.equal(report.mode, "scripted");
+  assert.equal(report.actual_model, false);
+  assert.equal(report.provider.forwarded_responses, 0);
+  assert.equal(report.provider.error_count, 0);
+  assert.equal(report.processes_stopped, true);
+  assert.equal(report.owned_empty, true);
+  assert.equal(report.owner_lock_released, true);
+  assert.deepEqual(report.cleanup_errors, []);
+  const recovery = report.recovery;
+  assert.ok(recovery.policy_check);
+  assert.deepEqual(recovery.events.slice(0, 4).map((event) => event.event),
+    ["worker_stopped", "failure_observed", "worker_ready", "retry_selected"]);
+}
+
 if (import.meta.main) {
   const [variant, timing, root] = process.argv.slice(2);
-  const gate = join(root, timing, "notification-gate.log");
+  const gate = join(root, "notification-gate.log");
+  const report = JSON.parse(readFileSync(join(root, "report.json"), "utf8"));
+  checkScripted(report);
   const recovered = checkWire(
     variant, timing, readFileSync(join(root, "wire.log"), "utf8"),
     existsSync(gate) ? readFileSync(gate, "utf8") : undefined,
   );
-  const report = JSON.parse(readFileSync(join(root, timing, "report.json"), "utf8"));
   checkReport(report, recovered);
+  console.log(variant, timing, recovered ? "recovered" : "expected tool failure", "cleanup confirmed");
 }
