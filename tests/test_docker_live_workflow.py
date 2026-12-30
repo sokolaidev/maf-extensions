@@ -158,11 +158,12 @@ def test_real_model_requires_explicit_dispatch_and_isolates_credentials():
         "fork-fix-restart-policy",
         "fork-fix-restart",
         "scripted-comparison",
+        "fork-combined-restart",
     ]
     job = live["jobs"]["openclaw-bicep-model"]
     assert job["if"] == (
         "github.event_name == 'workflow_dispatch' && inputs.openclaw_bicep "
-        '&& contains(fromJSON(\'["model", "model-restart", "model-restart-policy", "model-operator-resume", "fork-parent-restart-policy", "fork-fix-restart-policy", "fork-fix-restart"]\'), inputs.openclaw_mode)'
+        '&& contains(fromJSON(\'["model", "model-restart", "model-restart-policy", "model-operator-resume", "fork-parent-restart-policy", "fork-fix-restart-policy", "fork-fix-restart", "fork-combined-restart"]\'), inputs.openclaw_mode)'
     )
     assert job["env"]["WORKER_RESTART"] == (
         "${{ endsWith(inputs.openclaw_mode, '-restart') && 'true' || 'false' }}"
@@ -271,7 +272,8 @@ def test_fork_smoke_precedes_model_access_and_uses_the_same_checkout():
             assert steps["Run the installed sample"]["if"] == "env.FORK == ''"
         else:
             assert selection == (
-                "${{ inputs.openclaw_mode == 'fork-parent-restart-policy' && 'parent' || "
+                "${{ inputs.openclaw_mode == 'fork-combined-restart' && 'both' || "
+                "inputs.openclaw_mode == 'fork-parent-restart-policy' && 'parent' || "
                 "startsWith(inputs.openclaw_mode, 'fork-fix-') && 'fix' || '' }}"
             )
             assert order(report) < order(steps["Sign in to Azure with OIDC"])
@@ -280,3 +282,20 @@ def test_fork_smoke_precedes_model_access_and_uses_the_same_checkout():
                 "Record bounded evidence and independently check owner scope",
             ):
                 assert '--fork "$FORK" --openclaw "$RUNNER_TEMP/gateway"' in steps[name]["run"]
+
+
+def test_scripted_openclaw_comparison_has_no_model_or_repository_authority():
+    job = workflow("docker-live.yml")["jobs"]["openclaw-comparison"]
+    assert job["if"] == (
+        "github.event_name == 'workflow_dispatch' && inputs.openclaw_bicep "
+        "&& inputs.openclaw_mode == 'scripted-comparison'"
+    )
+    assert job["permissions"] == {} and "environment" not in job
+    assert "secrets." not in str(job) and "github.token" not in str(job)
+    assert job["strategy"]["matrix"]["source"] == ["main", "early", "both", "ping"]
+    assert job["env"]["FORK"] == "${{ matrix.source }}"
+    steps = job["steps"]
+    assert steps[0]["with"]["persist-credentials"] is False
+    assert "--scripted-retry" in steps[-1]["run"]
+    assert "--mode model" not in str(steps)
+    assert "check-trial.mjs" in steps[-1]["run"]

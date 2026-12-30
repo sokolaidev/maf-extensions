@@ -480,6 +480,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     scripted = getattr(args, "scripted_retry", None)
     if scripted:
         require(args.mode == "smoke" and args.fork, "Scripted trials require a pinned smoke build")
+        require(sys.platform == "linux", "Scripted trials require native Linux")
+        require(
+            not (args.worker_restart or operator_resume or args.initial_retry_policy),
+            "Recovery profiles conflict",
+        )
     if args.mode == "model" and getattr(args, "fork", None):
         require(args.fork in {"parent", "fix", "both"}, "This build is diagnostic only")
     initial_retry_policy = getattr(args, "initial_retry_policy", False) or bool(scripted)
@@ -488,8 +493,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         getattr(args, "worker_restart", False) or operator_resume or initial_retry_policy
     )
     require(
-        not worker_restart or ((args.mode == "model" or scripted) and sys.platform == "linux"),
-        "Worker restart requires model or scripted mode on native Linux",
+        not worker_restart or scripted or (args.mode == "model" and sys.platform == "linux"),
+        "Worker restart requires real-model mode on native Linux",
     )
     upstream, model, key = model_settings(args.mode)
     root = args.output

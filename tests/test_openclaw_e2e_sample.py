@@ -820,29 +820,32 @@ def test_supervisor_does_not_add_installed_bytecode(
     assert not list(site.rglob("*.pyc"))
 
 
-@pytest.mark.parametrize("selection", ["parent", "fix"])
+@pytest.mark.parametrize("selection", ["parent", "fix", "both", "early", "ping", "main"])
 def test_openclaw_fork_binds_source_catalog_and_runtime(tmp_path, monkeypatch, selection):
     helper = agent.verified.__globals__
     revision = agent.REVISIONS[selection]
-    repo = "https://github.com/antsok/openclaw.git"
+    upstream = selection in ("ping", "main")
+    owner = "openclaw" if upstream else "antsok"
+    repo = f"https://github.com/{owner}/openclaw.git"
+    version = "2026.12.23" if upstream else "2026.12.21"
     source = {"remote": repo, "rev-parse": revision, "status": ""}
     monkeypatch.setitem(helper, "git", lambda _root, command, *args: source[command])
     dist = tmp_path / "dist"
     dist.mkdir()
     (tmp_path / ".git").mkdir()
-    (tmp_path / "package.json").write_text('{"name":"openclaw","version":"2026.12.21"}')
+    (tmp_path / "package.json").write_text(json.dumps({"name": "openclaw", "version": version}))
     (tmp_path / "openclaw.mjs").write_text("launcher")
     (tmp_path / "pnpm-lock.yaml").write_text("lock")
     (dist / "entry.js").write_text("entry")
     runtime = dist / "mcp.mjs"
     runtime.write_text("before")
     info = dist / "build-info.json"
-    info.write_text(json.dumps({"commit": revision, "version": "2026.12.21"}))
+    info.write_text(json.dumps({"commit": revision, "version": version}))
     digest = helper["identity"](tmp_path, selection)["build_sha256"]
     (tmp_path / ".git/openclaw.sha256").write_text(digest)
     assert agent.verified(tmp_path, selection) == {
         "repository": repo,
-        "version": "2026.12.21",
+        "version": version,
         "commit": revision,
         "build_sha256": digest,
     }
@@ -857,9 +860,38 @@ def test_openclaw_fork_binds_source_catalog_and_runtime(tmp_path, monkeypatch, s
     runtime.write_text("after")
     with pytest.raises(ValueError, match="changed"):
         agent.verified(tmp_path, selection)
-    info.write_text(json.dumps({"commit": agent.REVISIONS[other], "version": "2026.12.21"}))
+    info.write_text(json.dumps({"commit": agent.REVISIONS[other], "version": version}))
     with pytest.raises(ValueError, match="build"):
         agent.verified(tmp_path, selection)
+
+
+def test_scripted_retry_issues_one_distinct_call_after_the_failed_result(provider, tmp_path):
+    wire = tmp_path / "wire.log"
+    wire.touch()
+    (tmp_path / "notification-gate.log").write_text("notification held\n")
+    provider.scripted_retry = lambda: agent.select_scripted_retry(tmp_path, "earlyrepeat")
+    body = {"messages": messages(record())}
+    provider.requests = 1
+    first = provider.smoke({"messages": body["messages"][:1]}, TURN, False)
+    assert not wire.read_text()
+    provider.requests = 2
+    retry = provider.smoke(body, TURN, False)
+    assert b"tool_calls" in first and b"tool_calls" in retry and first != retry
+    provider.requests = 3
+    assert b'"finish_reason": "stop"' in provider.smoke(body, TURN, False)
+    assert wire.read_text().startswith("notification held before retry\n")
+    assert wire.read_text().count("scripted retry selected") == 1
+
+
+@pytest.mark.parametrize("source", ["ping", "main", "early"])
+def test_diagnostic_builds_refuse_real_model_access(source):
+    with pytest.raises(RuntimeError, match="diagnostic only"):
+        agent.run(argparse.Namespace(mode="model", fork=source))
+
+
+def test_scripted_retry_rejects_live_credentials_before_startup():
+    with pytest.raises(RuntimeError, match="pinned smoke"):
+        agent.run(argparse.Namespace(mode="model", fork="both", scripted_retry="immediate"))
 
 
 def test_openclaw_fork_build_uses_frozen_dependencies_without_credentials(tmp_path, monkeypatch):

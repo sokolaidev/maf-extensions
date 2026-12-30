@@ -85,6 +85,12 @@ For local Linux smoke, prepare a new directory outside the checkout with `python
 
 All real-model fork modes run smoke and independently check cleanup on the same build before Azure sign-in. They incur inference charges. Each run retains bounded smoke evidence in `fork-smoke.md` and separate model evidence when applicable. A smoke pass only demonstrates the two normal Bicep turns. Each recovery profile requires a genuine same-turn retry, repair and Docker observations.
 
+### Compare worker restart timing
+
+Select `scripted-comparison` to run four pinned Gateway builds in separate Linux jobs without Azure credentials. The [source definitions](./_fork.py) select upstream main, the fork's listing check, the combined listing and notification fixes, and the ping proposal. Each job runs smoke first and then selects a retry at worker readiness, while the stale notification response is held, and after the Gateway sees the notification 404. The checks include expected tool failures on the controls. Look for `recovered` in each trial's output to see which builds handled each timing.
+
+Select `fork-combined-restart` for one real-model trial of the [combined build](https://github.com/antsok/openclaw/commit/75e93560b8a7e2c216312b7555d083ff9772577f) with the original prompt. This profile incurs Azure OpenAI charges. The model decides whether to retry. It receives no additional retry instruction, and the scripted provider and notification gate are disabled.
+
 ## Optional real model
 
 Use an endpoint that supports streaming OpenAI-compatible Chat Completions with function tools. Create a local env-file outside the repository with these variables, using your provider's endpoint, model and credential:
