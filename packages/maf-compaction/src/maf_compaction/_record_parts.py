@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import re
 from bisect import bisect_left
 from collections.abc import Callable
@@ -15,6 +16,18 @@ _UNITS = re.compile(rf"[^\s{_DELIMITERS}]+[{_DELIMITERS}]*|[{_DELIMITERS}]+")
 
 def numbered_records(bodies: list[str]) -> str:
     return "\n".join(f"{number}. {body}" for number, body in enumerate(bodies, 1))
+
+
+def without_numbers(transcript: str) -> str:
+    """:func:`numbered_records`' text without the numbers it wrote, which are no record's own."""
+    texts: list[str] = []
+    rest = "\n" + transcript
+    for number in itertools.count(1):
+        text, mark, rest = rest.partition(f"\n{number}. ")
+        texts.append(text)
+        if not mark:
+            break
+    return "\n".join(texts)
 
 
 class PartitionPaused(Exception):

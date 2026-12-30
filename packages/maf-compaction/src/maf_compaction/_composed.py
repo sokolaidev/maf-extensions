@@ -154,7 +154,13 @@ from ._record_diagnostics import (
     record_merge_observer,
     tracked_merge_values,
 )
-from ._record_parts import PartitionPaused, PartitionSearch, numbered_records, record_parts
+from ._record_parts import (
+    PartitionPaused,
+    PartitionSearch,
+    numbered_records,
+    record_parts,
+    without_numbers,
+)
 from ._record_replay import (
     JOURNAL_WINDOWS,
     LINEAGE_KEY,
@@ -9548,7 +9554,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         Counted whole, since a tokenizer need not count joined text as the sum of its parts, and
         in both forms: a retry without options is sent the prompt without its cap.
         """
-        if not self.state_record_values or not (values := _distinctive_tokens(transcript)):
+        if not self.state_record_values or not (
+            values := _distinctive_tokens(without_numbers(transcript))
+        ):
             return None
         cap = self._record_output_cap() if self.state_record_budget else None
         plain = prompt + RECORD_VALUES_INSTRUCTION

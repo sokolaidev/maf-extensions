@@ -8,7 +8,7 @@ import re
 from copy import deepcopy
 
 import pytest
-from agent_framework import ChatResponse, Message
+from agent_framework import CharacterEstimatorTokenizer, ChatResponse, Message
 from agent_framework._compaction import EXCLUDED_KEY
 from test_record_budget import (
     TOKENIZER,
@@ -20,7 +20,13 @@ from test_record_budget import (
     _Summarizer,
 )
 
-from maf_compaction._composed import _ChainStart, _ChainTimeSpent, _RecordAnswer, _transcript
+from maf_compaction._composed import (
+    RECORD_VALUES_HEADING,
+    _ChainStart,
+    _ChainTimeSpent,
+    _RecordAnswer,
+    _transcript,
+)
 from maf_compaction._media import MediaTokenEstimator
 from maf_compaction._preserve import set_preserved
 from maf_compaction._record_parts import (
@@ -162,6 +168,7 @@ class CappedModel(_Summarizer):
     async def get_response(self, messages, **kwargs):
         cap = kwargs["options"]["max_tokens"]
         prompt, body = messages[0].text, _records_only(messages[1].text)
+        self.raw_requests.append((prompt, messages[1].text))
         self.requests.append((prompt, body))
         finish = self.second if len(self.requests) == 2 else "stop"
         if finish == "cancel":
@@ -182,8 +189,8 @@ class CappedModel(_Summarizer):
         return ChatResponse(messages=[Message("assistant", [text])], finish_reason=finish)
 
 
-def strategy_for(model):
-    strategy = _strategy(model, budget=100_000, share=0.001, cap=CAP)
+def strategy_for(model, tokenizer=TOKENIZER):
+    strategy = _strategy(model, budget=100_000, share=0.001, cap=CAP, tokenizer=tokenizer)
     strategy.record_request_input_tokens = 850
     strategy.harder_attempts = 1
     return strategy
@@ -551,6 +558,43 @@ async def test_a_failed_or_refused_second_part_leaves_the_original_record(failur
         assert not await restored._rewrite_records(messages, _ChainStart.take(messages))
         messages[2].message_id = "independent-source"
         assert await restored._rewrite_records(messages, _ChainStart.take(messages))
+
+
+class ListsCostMore(CharacterEstimatorTokenizer):
+    """Counts a request that lists its values far above the same request without them."""
+
+    def count_tokens(self, text: str) -> int:
+        return super().count_tokens(text) + (1_000 if RECORD_VALUES_HEADING in text else 0)
+
+
+@pytest.mark.parametrize("raised", [False, True])
+async def test_a_merge_in_parts_refused_without_its_lists_is_asked_again_once_they_fit(raised):
+    ceiling = 850
+
+    def strategy_under(model, ceiling):
+        strategy = strategy_for(model, tokenizer=ListsCostMore())
+        strategy.record_merge_split_depth = 0
+        strategy.user_turns.max_summary_input_tokens = ceiling
+        return strategy
+
+    model = CappedModel(second="lossy")
+    strategy = strategy_under(model, ceiling)
+    messages = history(3)
+    assert not await strategy._merge_records(messages)
+    assert len(model.raw_requests) >= 2
+    assert not any(RECORD_VALUES_HEADING in body for _, body in model.raw_requests)
+    state = json.loads(json.dumps(strategy.session_state()))
+    assert state["refused_merges"]
+
+    model = CappedModel()
+    restored = strategy_under(model, 5_000 if raised else ceiling)
+    restored.restore_session_state(state)
+    assert await restored._merge_records(messages) is raised
+
+    assert len(model.raw_requests) >= 2 if raised else not model.raw_requests
+    for _, body in model.raw_requests:
+        records, _, listed = body.partition(f"\n\n{RECORD_VALUES_HEADING}\n")
+        assert listed.split("\n") == VALUE.findall(records)
 
 
 async def test_one_output_merges_with_a_later_record_and_both_edits_replay():

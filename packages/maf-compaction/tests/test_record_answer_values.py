@@ -93,6 +93,24 @@ async def test_a_merge_refused_without_the_list_is_asked_again_with_it(before: b
     assert len(model.raw_requests) == (0 if before else 1)
 
 
+@pytest.mark.parametrize("records", [999, 1_000])
+def test_the_numbers_records_are_sent_under_are_not_listed(records: int) -> None:
+    """From the thousandth on, a number is long enough to read as a value of a record."""
+    bodies = [f"VAL-{index:04}-X" for index in range(records)]
+    bodies[0] += " 1000 units"
+    strategy = _uncapped(_Summarizer())
+    strategy.user_turns.max_summary_input_tokens = 1_000_000
+
+    listed = strategy._listed_request(strategy.merge_prompt, composed._numbered_records(bodies))
+
+    assert listed is not None
+    assert set(listed[2].partition(_LIST)[2].split("\n")) == composed._record_values(bodies)
+    bodies[0] = "VAL-0000-X"
+    listed = strategy._listed_request(strategy.merge_prompt, composed._numbered_records(bodies))
+    assert listed is not None
+    assert "1000" not in listed[2].partition(_LIST)[2].split("\n")
+
+
 class _JoinedCostsMore(CharacterEstimatorTokenizer):
     """Counts records joined with their list above the sum of the two."""
 
