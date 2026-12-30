@@ -43,9 +43,25 @@ async function fixture(t, timeout) {
   return { send, worker, events, held: held.promise, trace: (line) => { wire += line + "\n"; } };
 }
 
-for (const method of ["tools/list", "tools/call"]) {
+test("only complete stale responses after selection can release the notification", () => {
+  const selected = "1 POST headers 404 ping\n2 scripted retry selected\n";
+  for (const other of [
+    "GET headers 404 ping\n",
+    "POST headers 200 ping\n",
+    "POST headers 404 ping",
+    "POST headers 404 ping/other\n",
+    "POST error - ping\n",
+    "POST headers 404 server/discover\n",
+  ]) {
+    assert.equal(sawRetryResponse(selected + "3 " + other), false);
+  }
+  assert.equal(sawRetryResponse("1 POST headers 404 ping\n"), false);
+  assert.equal(sawRetryResponse(selected + "3 POST headers 404 ping\n"), true);
+});
+
+for (const method of ["tools/list", "tools/call", "ping"]) {
   test("holds the old GET through the " + method + " response", { timeout: 5000 }, async (t) => {
-    const { send, events, held, trace } = await fixture(t);
+    const { send, events, held, trace } = await fixture(t, 1000);
     await assert.rejects(send("POST", "down"), /fetch failed/);
     trace("1 POST headers 404 tools/list");
     const get = send("GET");
@@ -108,11 +124,11 @@ test("a worker restart cannot expose expiry before the stale POST", { timeout: 5
     return response;
   });
   await held.promise;
-  wire += " scripted retry selected\n";
+  wire += "1 scripted retry selected\n";
   const post = await send("POST");
   assert.equal(post.status, 404);
   assert.doesNotMatch(wire, /GET headers/);
-  wire += " POST headers 404 tools/list\n";
+  wire += "2 POST headers 404 tools/list\n";
   assert.equal((await get).status, 404);
   assert.equal((await send("POST", "new")).status, 200);
 });

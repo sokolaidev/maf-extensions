@@ -3,9 +3,14 @@ import { readFileSync } from "node:fs";
 import { createServer, request } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 
+export function staleResponses(trace) {
+  return [...trace.matchAll(/^\d+ POST headers 404 (ping|tools\/call|tools\/list)\n/gm)]
+    .map((match) => match[1]);
+}
+
 export function sawRetryResponse(wire) {
-  const [, retry] = wire.split("scripted retry selected");
-  return retry !== undefined && / POST headers 404 tools\/(?:call|list)\n/.test(retry);
+  const parts = wire.split(" scripted retry selected\n");
+  return parts.length === 2 && staleResponses(parts[1]).length > 0;
 }
 
 export function notificationGate(workerPort, observed, report, timeoutMs = 30_000) {
