@@ -15,6 +15,7 @@ from maf_compaction._composed import (
     RECORD_VALUES_HEADING,
     RECORD_VALUES_INSTRUCTION,
 )
+from maf_compaction._record_parts import record_parts
 from maf_compaction._summary_input import summary_input_tokens
 from maf_compaction._toolsummary import _distinctive_tokens, consolidatable_record_groups
 
@@ -106,6 +107,39 @@ def test_only_the_records_own_values_are_listed(records: int, last: str, holds: 
     """From the thousandth on, the number a record is sent under reads as a value too."""
     bodies = [f"VAL-{index:04}-X" for index in range(records)]
     bodies[-1] += last
+
+    listed = _listed_with(bodies)
+
+    assert listed == composed._record_values(bodies)
+    assert ("1000" in listed) is holds
+
+
+@pytest.mark.parametrize(
+    "visible", ["C:\nID-123", "path C:\\logs\\ID-123", 'caf\u00e9-123 "AB-12"']
+)
+def test_a_json_record_lists_its_values_as_they_are_checked(visible: str) -> None:
+    """Numbered, its text is no longer JSON on its own and reads otherwise."""
+    bodies = [json.dumps(visible), "VAL-0001-X"]
+    assert _listed_with(bodies) == composed._record_values(bodies)
+
+
+def test_a_json_record_sent_in_parts_lists_each_value_with_the_part_that_holds_it() -> None:
+    codes = [f"caf\u00e9-{index:03}" for index in range(40)]
+    bodies = [json.dumps("C:\nID-123 " + "\n".join(f"{code} row" for code in codes))]
+    values = frozenset(composed._record_values(bodies))
+    assert values == {"ID-123", *codes}
+    parts = record_parts(bodies, TOKENIZER.count_tokens, 60)
+    assert len(parts) > 2
+
+    held = composed._values_by_part(values, parts)
+
+    assert frozenset().union(*held) == values
+    assert sum(map(len, held)) == len(values), "each with one part"
+    assert "ID-123" in held[0] and codes[-1] in held[-1]
+
+
+def _listed_with(bodies: list[str]) -> set[str]:
+    """The values listed with a merge of records holding ``bodies``."""
     messages = _history(0)
     for index, body in enumerate(bodies):
         messages[-1:-1] = _record_pair(index, body=body)
@@ -117,9 +151,7 @@ def test_only_the_records_own_values_are_listed(records: int, last: str, holds: 
     request = strategy._merge_request(messages, groups, transcript, strategy.merge_prompt)
     _, _, sent = strategy._sent_request(strategy.merge_prompt, transcript, 0, request.values)
 
-    listed = set(sent.partition(_LIST)[2].split("\n"))
-    assert listed == composed._record_values(bodies)
-    assert ("1000" in listed) is holds
+    return set(sent.partition(_LIST)[2].split("\n"))
 
 
 class _JoinedCostsMore(CharacterEstimatorTokenizer):
