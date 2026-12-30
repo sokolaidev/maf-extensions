@@ -31,6 +31,8 @@ from maf_compaction._composed import (
     _MAX_BATCH_PROBES,
     DEFAULT_RECORD_BUDGET_SHARE,
     DEFAULT_RECORD_MERGE_PROMPT,
+    RECORD_VALUES_HEADING,
+    RECORD_VALUES_INSTRUCTION,
     CompactionBudgetExceeded,
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     _head,
@@ -199,8 +201,13 @@ _BUDGET_SENTENCE = re.compile(r" Your reply is cut off after [\d,]+ tokens.*\Z",
 
 
 def _base_prompt(prompt: str) -> str:
-    """``prompt`` without the output budget a capped record request appends to it."""
-    return _BUDGET_SENTENCE.sub("", prompt)
+    """``prompt`` without the sentences on the output budget and the listed values."""
+    return _BUDGET_SENTENCE.sub("", prompt.replace(RECORD_VALUES_INSTRUCTION, ""))
+
+
+def _records_only(body: str) -> str:
+    """A request's records without the values listed behind them."""
+    return body.partition(f"\n\n{RECORD_VALUES_HEADING}\n")[0]
 
 
 class _Summarizer:
@@ -210,6 +217,7 @@ class _Summarizer:
         self.merge = merge or (lambda body: " ".join(sorted(set(_VALUE.findall(body)))))
         self.rewrite = rewrite or (lambda body: "Short summary.")
         self.requests: list[tuple[str, str]] = []
+        self.raw_requests: list[tuple[str, str]] = []
 
     @property
     def merges(self) -> list[str]:
@@ -222,7 +230,9 @@ class _Summarizer:
     async def get_response(
         self, messages: list[Message], *, stream: bool = False, **kwargs: Any
     ) -> ChatResponse:
-        prompt, body = messages[0].text or "", messages[-1].text or ""
+        prompt, sent = messages[0].text or "", messages[-1].text or ""
+        body = _records_only(sent)
+        self.raw_requests.append((prompt, sent))
         self.requests.append((prompt, body))
         merge = _base_prompt(prompt) == DEFAULT_RECORD_MERGE_PROMPT
         text = self.merge(body) if merge else self.rewrite(body)

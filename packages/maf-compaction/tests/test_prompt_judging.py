@@ -126,7 +126,7 @@ async def test_normal_paths_judge_exact_request_before_generation(operation, dec
     assert judge.calls and all(call.operation == operation for call in judge.calls)
     observations = user.prompt_judging.observations
     if decision == "allow":
-        requests = model.requests[start:]
+        requests = getattr(model, "raw_requests", model.requests)[start:]
         assert len(requests) == len(judge.calls)
         for actual, judged in zip(requests, judge.calls, strict=True):
             prompt, source = (

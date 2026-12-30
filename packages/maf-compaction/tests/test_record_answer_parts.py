@@ -10,7 +10,15 @@ from copy import deepcopy
 import pytest
 from agent_framework import ChatResponse, Message
 from agent_framework._compaction import EXCLUDED_KEY
-from test_record_budget import TOKENIZER, _history, _record_pair, _sent, _strategy, _Summarizer
+from test_record_budget import (
+    TOKENIZER,
+    _history,
+    _record_pair,
+    _records_only,
+    _sent,
+    _strategy,
+    _Summarizer,
+)
 
 from maf_compaction._composed import _ChainStart, _ChainTimeSpent, _RecordAnswer, _transcript
 from maf_compaction._media import MediaTokenEstimator
@@ -153,7 +161,7 @@ class CappedModel(_Summarizer):
 
     async def get_response(self, messages, **kwargs):
         cap = kwargs["options"]["max_tokens"]
-        prompt, body = (m.text for m in messages)
+        prompt, body = messages[0].text, _records_only(messages[1].text)
         self.requests.append((prompt, body))
         finish = self.second if len(self.requests) == 2 else "stop"
         if finish == "cancel":
