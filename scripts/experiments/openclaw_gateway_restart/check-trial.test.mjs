@@ -65,15 +65,48 @@ test("late recovery depends on the notification fix and bypasses the gate", () =
   assert.throws(() => checkWire("ping", "expiry", failed + retry + expired));
 });
 
+test("notification expiry must follow the interrupted request", () => {
+  for (const trace of [expired + failed, expired + failed + expired, failed + expired + failed]) {
+    assert.throws(() => checkWire("main", "expiry", trace + retry));
+  }
+});
+
+test("the replacement catalog must precede late tool responses", () => {
+  const check = (trace) => checkWire("both", "expiry", failed + expired + trace);
+  const [init, list] = setup.trimEnd().split("\n").map((line) => line + "\n");
+  assert.equal(check(setup + retry + calls), true);
+  assert.equal(check(init + retry + list + calls), true);
+  for (const trace of [calls, init + calls, list + calls, list + init + calls, calls + setup]) {
+    assert.throws(() => check(retry + trace));
+  }
+  assert.throws(() => checkWire("both", "expiry", setup + failed + expired + retry + calls));
+});
+
+const success = { passed: true, recovery: { attempts: 3, containers: { created: 2, destroyed: 2 } } };
+const failure = { passed: false, error_code: "tool-error", recovery: { attempts: 2 } };
+
+test("a report cannot override an unexpected agent exit", () => {
+  for (const status of [undefined, "", "2", "137", "143"]) {
+    assert.throws(() => checkReport(success, true, status));
+    assert.throws(() => checkReport(failure, false, status));
+  }
+  assert.throws(() => checkReport(success, true, "1"));
+  assert.throws(() => checkReport(failure, false, "0"));
+});
+
+test("both outcomes require working Docker event capture", () => {
+  const error = { event_capture_error_type: "TimeoutExpired" };
+  assert.throws(() => checkReport({ ...success, ...error }, true, "0"));
+  assert.throws(() => checkReport({ ...failure, ...error }, false, "1"));
+});
+
 test("the sample must corroborate recovery and both compiler lifecycles", () => {
-  const recovery = { attempts: 3, containers: { created: 2, destroyed: 2 } };
-  const success = { passed: true, recovery };
-  const failure = { passed: false, error_code: "tool-error", recovery_diagnostic: { attempts: 2 } };
-  checkReport(success, true);
-  checkReport(failure, false);
-  assert.throws(() => checkReport(failure, true));
-  assert.throws(() => checkReport({ ...failure, error_code: "timeout" }, false));
-  assert.throws(() => checkReport({ ...success, recovery: { ...recovery, attempts: 4 } }, true));
-  recovery.containers.destroyed = 1;
-  assert.throws(() => checkReport(success, true));
+  checkReport(success, true, "0");
+  checkReport(failure, false, "1");
+  assert.throws(() => checkReport(failure, true, "0"));
+  assert.throws(() => checkReport({ ...failure, error_code: "timeout" }, false, "1"));
+  const recovery = success.recovery;
+  assert.throws(() => checkReport({ ...success, recovery: { ...recovery, attempts: 4 } }, true, "0"));
+  const incomplete = { ...recovery, containers: { created: 2, destroyed: 1 } };
+  assert.throws(() => checkReport({ ...success, recovery: incomplete }, true, "0"));
 });

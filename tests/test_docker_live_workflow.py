@@ -299,3 +299,54 @@ def test_scripted_openclaw_comparison_has_no_model_or_repository_authority():
     assert "--scripted-retry" in steps[-1]["run"]
     assert "--mode model" not in str(steps)
     assert "check-trial.mjs" in steps[-1]["run"]
+
+
+def test_combined_restart_shares_the_scripted_comparison_image():
+    jobs = workflow("docker-live.yml")["jobs"]
+    image = jobs["openclaw-comparison"]["env"]["BICEP_IMAGE"]
+    assert image.startswith("ghcr.io/sokolaidev/maf-extensions/bicep-avm@sha256:")
+    model = jobs["openclaw-bicep-model"]
+    pin = next(step for step in model["steps"] if "resolve_branch_image.py" in step.get("run", ""))
+    assert pin["env"]["COMPARISON_IMAGE"] == image
+    assert 'if [ "$FORK" = both ]; then' in pin["run"]
+    assert 'image="$COMPARISON_IMAGE"' in pin["run"].split("else")[0]
+    assert "resolve_branch_image.py bicep-avm" in pin["run"].split("else")[1]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Hosted comparison uses Bash")
+@pytest.mark.parametrize("fault", ["none", "missing-wire", "bad-check"])
+def test_scripted_comparison_checks_every_timing_before_exiting(tmp_path, fault):
+    step = workflow("docker-live.yml")["jobs"]["openclaw-comparison"]["steps"][-1]
+    stubs = """
+    uv() {
+      local output="${!#}"
+      mkdir -p "$output"
+      if [ "$FAULT" != missing-wire ] || [ "$output" != ./immediate ]; then
+        touch "$output/wire.log"
+      fi
+      if [ "$output" = ./earlyrepeat ]; then return 1; fi
+    }
+    node() {
+      echo "checked $3 $5"
+      [ "$FAULT" != bad-check ] || [ "$3" != immediate ]
+    }
+    """
+    result = subprocess.run(
+        ["bash", "-c", stubs + step["run"]],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "RUNNER_TEMP": ".",
+            "FORK": "both",
+            "BICEP_IMAGE": "test",
+            "FAULT": fault,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == (0 if fault == "none" else 1)
+    assert "checked earlyrepeat 1" in result.stdout
+    assert "checked expiry 0" in result.stdout
+    if fault != "missing-wire":
+        assert "checked immediate 0" in result.stdout

@@ -451,7 +451,7 @@ jobs:
         source: [main, early, both, ping]
     env:
       FORK: ${{ matrix.source }}
-      BICEP_IMAGE: ghcr.io/sokolaidev/maf-extensions/bicep-avm@sha256:d4c5bb86d5fbadbd020abe3fc8dc24c14fd3ee49b442a0e68e1c7519b4294d04
+      BICEP_IMAGE: &comparison-image ghcr.io/sokolaidev/maf-extensions/bicep-avm@sha256:d4c5bb86d5fbadbd020abe3fc8dc24c14fd3ee49b442a0e68e1c7519b4294d04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -476,6 +476,7 @@ jobs:
         run: |
           set -euo pipefail
           sample=samples/experimental/openclaw_bicep_e2e
+          failed=0
           for timing in immediate earlyrepeat expiry; do
             trial="$RUNNER_TEMP/$timing"
             status=0
@@ -484,9 +485,12 @@ jobs:
               --wheel "$RUNNER_TEMP/openclaw-wheel/maf_sandbox_mcp-0.3.1-py3-none-any.whl" \
               --scripted-retry "$timing" --output "$trial" || status=$?
             echo "Scripted trial $timing exited with $status"
-            cat "$trial/wire.log"
-            node scripts/experiments/openclaw_gateway_restart/check-trial.mjs "$FORK" "$timing" "$trial"
+            if ! cat "$trial/wire.log" || ! node scripts/experiments/openclaw_gateway_restart/check-trial.mjs "$FORK" "$timing" "$trial" "$status"; then
+              echo "::error::Scripted trial $timing failed verification (agent exit $status)"
+              failed=1
+            fi
           done
+          exit "$failed"
 
   openclaw-bicep-model:
     name: OpenClaw real-model Gateway-to-Docker
@@ -513,11 +517,16 @@ jobs:
           save-cache: false
           version: '0.12.5'
           python-version: '3.13.15'
-      - name: Pin the newest verified Bicep AVM release on this branch
+      - name: Select the comparison image or the newest verified branch release
         env:
           GH_TOKEN: ${{ github.token }}
+          COMPARISON_IMAGE: *comparison-image
         run: |
-          image="$(python3 scripts/resolve_branch_image.py bicep-avm)"
+          if [ "$FORK" = both ]; then
+            image="$COMPARISON_IMAGE"
+          else
+            image="$(python3 scripts/resolve_branch_image.py bicep-avm)"
+          fi
           echo "BICEP_IMAGE=$image" >> "$GITHUB_ENV"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

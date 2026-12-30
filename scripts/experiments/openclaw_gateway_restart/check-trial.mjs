@@ -12,21 +12,39 @@ const earlyMethod = new Map([
   ["ping", "ping"],
 ]);
 
+const recoverySteps = ["200 initialize", "200 tools/list", "200 tools/call", "200 tools/call"];
+
+function postSteps(trace) {
+  return [...trace.matchAll(/^\d+ POST headers (\d+ (?:ping|initialize|tools\/list|tools\/call))\n/gm)]
+    .map((match) => match[1]);
+}
+
 export function checkWire(variant, timing, wire, gateLog) {
   assert(earlyMethod.has(variant), "unknown build");
   assert(["immediate", "earlyrepeat", "expiry"].includes(timing), "unknown retry timing");
   const parts = wire.split(" scripted retry selected\n");
   assert.equal(parts.length, 2, "expected exactly one retry selection");
   const [before, after] = parts;
-  assert.match(before, / POST error /);
   assert.doesNotMatch(before, / POST headers \d+ tools\/call\n/);
   assert.doesNotMatch(after, / POST error /);
   const late = timing === "expiry";
-  assert.equal(before.includes(" GET headers 404 "), late, "wrong notification ordering");
+  const faults = [...before.matchAll(/^\d+ (POST error|GET headers 404) /gm)];
+  assert.deepEqual(faults.map((match) => match[1]),
+    late ? ["POST error", "GET headers 404"] : ["POST error"], "wrong notification ordering");
   const method = earlyMethod.get(variant);
   if (late) {
     assert.equal(gateLog, undefined, "late control must bypass the gate");
-    assert.deepEqual(staleResponses(after), []);
+    // Replacement discovery may straddle retry selection. Exclude the initial catalog.
+    const replacement = wire.slice(faults[1].index);
+    assert.deepEqual(staleResponses(replacement), []);
+    assert.doesNotMatch(replacement, / ping\n/);
+    const recovered = ["notification", "both"].includes(variant);
+    if (recovered) {
+      assert.deepEqual(postSteps(replacement), recoverySteps);
+    } else {
+      assert.doesNotMatch(replacement, / POST headers \d+ tools\/call\n/);
+    }
+    return recovered;
   } else {
     assert.doesNotMatch(gateLog, /notification timeout/);
     if (timing === "earlyrepeat") {
@@ -35,23 +53,18 @@ export function checkWire(variant, timing, wire, gateLog) {
     }
     // The client may close the held GET as soon as the POST proves expiry.
     assert.deepEqual(staleResponses(after.split(" GET headers 404 ")[0]), [method]);
-    const steps = [...after.matchAll(/^\d+ POST headers (\d+ (?:ping|initialize|tools\/list|tools\/call))\n/gm)]
-      .map((match) => match[1]);
     const expected = ["404 " + method];
     if (method !== "tools/call") {
-      expected.push("200 initialize", "200 tools/list", "200 tools/call", "200 tools/call");
+      expected.push(...recoverySteps);
     }
-    assert.deepEqual(steps, expected);
+    assert.deepEqual(postSteps(after), expected);
     return method !== "tools/call";
   }
-  assert.doesNotMatch(after, / ping\n/);
-  const recovered = ["notification", "both"].includes(variant);
-  const calls = [...after.matchAll(/ POST headers (\d+) tools\/call\n/g)].map((m) => m[1]);
-  assert.deepEqual(calls, recovered ? ["200", "200"] : []);
-  return recovered;
 }
 
-export function checkReport(report, recovered) {
+export function checkReport(report, recovered, status) {
+  assert.equal(status, recovered ? "0" : "1", "unexpected agent exit status");
+  assert.ok(!Object.hasOwn(report, "event_capture_error_type"), "Docker event capture failed");
   const recovery = report.recovery ?? report.recovery_diagnostic;
   assert.equal(report.passed, recovered);
   assert.equal(recovery.attempts, recovered ? 3 : 2);
@@ -78,7 +91,7 @@ export function checkScripted(report) {
 }
 
 if (import.meta.main) {
-  const [variant, timing, root] = process.argv.slice(2);
+  const [variant, timing, root, status] = process.argv.slice(2);
   const gate = join(root, "notification-gate.log");
   const report = JSON.parse(readFileSync(join(root, "report.json"), "utf8"));
   checkScripted(report);
@@ -86,6 +99,6 @@ if (import.meta.main) {
     variant, timing, readFileSync(join(root, "wire.log"), "utf8"),
     existsSync(gate) ? readFileSync(gate, "utf8") : undefined,
   );
-  checkReport(report, recovered);
+  checkReport(report, recovered, status);
   console.log(variant, timing, recovered ? "recovered" : "expected tool failure", "cleanup confirmed");
 }
