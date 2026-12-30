@@ -73,7 +73,15 @@ _RESULT_LABEL: Final[str] = "[result of call {number}]\n"
 _MARKER: Final[re.Pattern[str]] = re.compile(r"\[call (\d+)\]\s*")
 
 #: Starts the line behind a result that lists the values the coverage check looks for.
+#: The prompt vouches for that line, so no text from a call or its result may carry the label:
+#: :func:`_tool_text` replaces it there.
 _VALUES_LABEL: Final[str] = "Values to quote for this call:"
+
+#: The label in a tool's text, in any case and spacing, and what the request shows in its place.
+_LABEL_IN_TOOL_TEXT: Final[re.Pattern[str]] = re.compile(
+    r"\s+".join(map(re.escape, _VALUES_LABEL.removesuffix(":").split())) + r"\s*:", re.IGNORECASE
+)
+_TOOL_LABEL: Final[str] = "[tool text: values to quote for this call]"
 
 #: What the summarizer is asked when it writes the record the agent's model never wrote.
 #:
@@ -284,6 +292,11 @@ def pending_tool_group_keys(messages: list[Message]) -> set[str]:
     }
 
 
+def _tool_text(text: str) -> str:
+    """Return ``text``, from a call or its result, unable to pass for the list of values."""
+    return _LABEL_IN_TOOL_TEXT.sub(_TOOL_LABEL, text)
+
+
 def _entry(
     messages: list[Message], group: dict[str, Any], first: int, *, show_values: bool
 ) -> tuple[str, int]:
@@ -309,6 +322,7 @@ def _entry(
         if content.type == "function_call":
             arguments = content.arguments
             shown = arguments if isinstance(arguments, str) else str(arguments or "")
+            shown = _tool_text(shown)
             if len(shown) > _CALL_ARGUMENTS_CHARS:
                 shown = shown[:_CALL_ARGUMENTS_CHARS] + _CUT
             calls.append(f"{_CALL_MARKER.format(number=number)} {content.name}({shown})")
@@ -323,8 +337,9 @@ def _entry(
             if match is not None and len(waiting) > 1:
                 waiting.remove(match)
             answered = None if match is None else match[0]
+            text = _tool_text(result)
             results.append(
-                result if answered is None else _RESULT_LABEL.format(number=answered) + result
+                text if answered is None else _RESULT_LABEL.format(number=answered) + text
             )
             if show_values and (values := result_values(result)):
                 results.append(f"{_VALUES_LABEL} {' '.join(sorted(values))}")
