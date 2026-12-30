@@ -94,6 +94,28 @@ async def test_a_merge_refused_without_the_list_is_asked_again_with_it(before: b
     assert len(model.raw_requests) == (0 if before else 1)
 
 
+@pytest.mark.parametrize("fits", [False, True])
+async def test_a_known_refusal_reads_no_history_and_counts_nothing(
+    fits: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ceiling = summary_input_tokens(*await _plain_request(), tokenizer=TOKENIZER)
+    strategy = _uncapped(_Summarizer(merge=lambda body: "Nothing kept."))
+    strategy.user_turns.max_summary_input_tokens = ceiling + (1_000 if fits else 0)
+    messages = _history(2)
+    assert not await record_attempt(strategy, messages, "merge")
+    groups = consolidatable_record_groups(messages)
+    transcript = composed._transcript(messages, groups)
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        raise AssertionError("work for a request that is not sent")
+
+    monkeypatch.setattr(composed, "record_bodies", unexpected)
+    monkeypatch.setattr(composed, "summary_input_tokens", unexpected)
+    request = strategy._merge_request(messages, groups, transcript, strategy.merge_prompt)
+
+    assert request.refusal in strategy._refused_merges
+
+
 @pytest.mark.parametrize(
     ("records", "last", "holds"),
     [

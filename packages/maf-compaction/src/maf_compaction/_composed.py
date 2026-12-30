@@ -10483,11 +10483,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 tuple(entry[0] for entry in found if entry is not None)
             )
         # None too for a rewrite, which lists no values.
-        listed_policy = (
-            _digest(f"{merge_prompt}{_LISTED_VALUES_POLICY}")
-            if merge_prompt is not None and self.state_record_values
-            else None
-        )
+        listed_policy = unlisted_policy = None
+        if merge_prompt is not None and self.state_record_values:
+            listed_policy = _digest(f"{merge_prompt}{_LISTED_VALUES_POLICY}")
+            # Whether a list fits turns on these, so a refusal without one holds until they change.
+            ceiling = self.user_turns.max_summary_input_tokens
+            room = [listed_policy, ceiling, cap if self.state_record_budget else None]
+            unlisted_policy = _digest(json.dumps(room))
         if cap is not None and self.tokenizer.count_tokens(transcript) > _record_part_limit(cap):
             part_limit = _record_part_limit(cap)
             if records is not None and messages is records.messages:
@@ -10495,9 +10497,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             else:
                 lineages = tuple(source_lineage(messages, [group]) for group in groups)
             resumable = bool(lineages) and all(lineages)
-            if listed_policy is not None:
-                # Each part lists its own values where they fit, so what decides that is kept.
-                policy = f"{listed_policy}{self.user_turns.max_summary_input_tokens}"
+            # Each part lists its own values where they fit.
+            policy = unlisted_policy or policy
             # A greedy refusal can still have an exhaustive partition.
             policy = _digest(
                 json.dumps(
@@ -10512,19 +10513,24 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     ]
                 )
             )
-        elif listed_policy is not None:
-            policy = listed_policy
-        key = (transcript, len(groups), policy)
-        refusal = _refusal_key(key)
+        policies = [policy]
+        if part_limit is None and listed_policy and unlisted_policy:
+            policies = [listed_policy, unlisted_policy]
+        keys = [(transcript, len(groups), policy) for policy in policies]
+        refusals = [_refusal_key(key) for key in keys]
         values = None
-        if merge_prompt is not None and listed_policy and refusal not in self._refused_merges:
-            # From the records themselves: numbered, their text can read otherwise. This walks the
-            # history, so not for a merge known to be refused.
-            values = frozenset(_record_values(record_bodies(messages, groups)))
-            if part_limit is None and not self._listed_request(merge_prompt, transcript, values):
-                # Refused, it is remembered apart, to be asked again once its values are sent.
-                key = (transcript, len(groups), _digest(merge_prompt))
-                refusal = _refusal_key(key)
+        asked_as = next((i for i, key in enumerate(refusals) if key in self._refused_merges), None)
+        if asked_as is None:
+            asked_as = 0
+            if merge_prompt is not None and listed_policy and not stale:
+                # From the records themselves: numbered, their text can read otherwise. This walks
+                # the history, so not for a merge that is not sent.
+                values = frozenset(_record_values(record_bodies(messages, groups)))
+                if part_limit is None and not self._listed_request(
+                    merge_prompt, transcript, values
+                ):
+                    asked_as = 1
+        key, refusal = keys[asked_as], refusals[asked_as]
         return _RecordRequest(key, refusal, part_limit, resumable, stale, values)
 
     def _parts_fit_requests(self, parts: list[str]) -> bool:
