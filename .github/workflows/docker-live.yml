@@ -676,8 +676,8 @@ jobs:
     concurrency:
       group: docker-live-failure-tracker
       cancel-in-progress: false
-    needs: [docker-e2e, capability-policy, document, antivirus, openclaw-bicep, openclaw-bicep-model, openclaw-owner-loss]
-    if: always() && (needs.docker-e2e.result == 'failure' || needs.capability-policy.result == 'failure' || needs.document.result == 'failure' || needs.antivirus.result == 'failure' || needs.openclaw-bicep.result == 'failure' || needs.openclaw-bicep-model.result == 'failure' || needs.openclaw-owner-loss.result == 'failure')
+    needs: [docker-e2e, capability-policy, document, antivirus, openclaw-bicep, openclaw-comparison, openclaw-bicep-model, openclaw-owner-loss]
+    if: always() && (needs.docker-e2e.result == 'failure' || needs.capability-policy.result == 'failure' || needs.document.result == 'failure' || needs.antivirus.result == 'failure' || needs.openclaw-bicep.result == 'failure' || needs.openclaw-comparison.result == 'failure' || needs.openclaw-bicep-model.result == 'failure' || needs.openclaw-owner-loss.result == 'failure')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
