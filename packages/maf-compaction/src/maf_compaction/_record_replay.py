@@ -634,6 +634,7 @@ class ReplayView:
     record_index: RecordReplayIndex | None = None
     available_members: set[str] | None = None
     possible_members: set[str] | None = None
+    member_positions: dict[str, list[int]] | None = None
     #: The prerequisites a repeated merge was last found to need a copy of the history for.
     needs_copy: tuple[Any, ...] | None = None
     #: Read off the history as it stands, and dropped with it by :meth:`invalidate`.
@@ -687,6 +688,7 @@ class ReplayView:
             record_index=None,
             available_members=None,
             possible_members=None,
+            member_positions=None,
             windows=ReplayWindows(),
             record_groups={},
             owned_exclusions=None,
@@ -704,6 +706,7 @@ class ReplayView:
         self.record_index = None
         self.available_members = None
         self.possible_members = None
+        self.member_positions = None
         self.needs_copy = None
         self.windows = ReplayWindows()
         self.record_groups = {}
