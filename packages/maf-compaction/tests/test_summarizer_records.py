@@ -71,6 +71,11 @@ from maf_compaction._toolsummary import RECORD_TOOLS_KEY, _is_written_record, to
 pytestmark = pytest.mark.anyio
 
 _GROUPS = 12
+#: Added to the summarizer input limit a small test budget gives, so a request still holds the
+#: prompt and three groups.
+_PROMPT_ROOM = 64
+#: A summarizer input limit that splits the history's groups over several requests.
+_SPLIT_INPUT = 650 + _PROMPT_ROOM
 _CODE = re.compile(r"CODE-\d{4}")
 _VALUES_LINE = re.compile("^Values to quote for this call: .*$", re.MULTILINE)
 _RECORD_LINE = re.compile(r"lookup_\d+ returned CODE-\d{4}\.")
@@ -111,6 +116,7 @@ def _stopped(
             **settings,
         )
     strategy.tool_results._recall_disabled = lambda: True
+    strategy.user_turns.max_summary_input_tokens += _PROMPT_ROOM
     return strategy
 
 
@@ -211,7 +217,7 @@ async def test_worker_writes_before_budget_and_the_next_call_applies_every_batch
     budget = _size(messages) + 60
     summarizer = _Summarizer(rewrite=_record_of)
     strategy = _stopped(summarizer, budget=budget)
-    strategy.user_turns.max_summary_input_tokens = 650
+    strategy.user_turns.max_summary_input_tokens = _SPLIT_INPUT
     work = _RecordMergeWork()
     work.bind(strategy, None)
     call, result = _tool_group(_GROUPS)
@@ -294,7 +300,7 @@ async def test_worker_merges_its_new_records_and_the_next_call_applies_the_merge
         rewrite=_record_of, merge=lambda body: " ".join(_RECORD_LINE.findall(body))
     )
     strategy = _stopped(summarizer, budget=budget, record_budget_share=0.01)
-    strategy.user_turns.max_summary_input_tokens = 650
+    strategy.user_turns.max_summary_input_tokens = _SPLIT_INPUT
     work = _RecordMergeWork()
     work.bind(strategy, None)
     call, result = _tool_group(_GROUPS, chars=7_300)

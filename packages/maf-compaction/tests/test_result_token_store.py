@@ -17,7 +17,7 @@ from maf_compaction import (
     SessionCompactionRegistry,
     ToolResultAnchoredSummarizationCompactionStrategy,
 )
-from maf_compaction._toolsummary import _ResultTokenCache
+from maf_compaction._toolsummary import _RESULT_TOKEN_VERSION, _ResultTokenCache
 
 pytestmark = pytest.mark.anyio
 
@@ -80,15 +80,15 @@ async def test_cold_store_round_trip_deduplicates_digests_and_preserves_empty_hi
     options = dict(result_token_cache_bytes=budget, result_token_store=store)
     await strategy(**options)(messages())
     keys = [hashlib.sha256(text).digest() for text in (b"SKU-100", b"prose")]
-    assert store.reads == [(2, keys)]
+    assert store.reads == [(_RESULT_TOKEN_VERSION, keys)]
     assert store.writes == [
-        (2, dict(zip(keys, [frozenset({"SKU-100"}), frozenset()], strict=True)))
+        (_RESULT_TOKEN_VERSION, dict(zip(keys, [frozenset({"SKU-100"}), frozenset()], strict=True)))
     ]
     cold = strategy(**options)
     with patch("maf_compaction._toolsummary._distinctive_tokens", side_effect=AssertionError):
         await cold(messages())
         await cold(messages())
-    assert store.reads == [(2, keys)] * (3 if budget == 0 else 2)
+    assert store.reads == [(_RESULT_TOKEN_VERSION, keys)] * (3 if budget == 0 else 2)
     assert len(store.writes) == 1
 
 
@@ -145,10 +145,10 @@ async def test_new_registry_restores_view_and_reuses_the_first_registrys_entries
 async def test_malformed_store_entry_is_a_local_miss(caplog):
     store = Store()
     key = hashlib.sha256(b"SKU-100").digest()
-    store.data[1, key] = frozenset({"OLD-VALUE"})
-    store.data[2, key] = ["broken"]
+    store.data[_RESULT_TOKEN_VERSION - 1, key] = frozenset({"OLD-VALUE"})
+    store.data[_RESULT_TOKEN_VERSION, key] = ["broken"]
     await strategy(result_token_store=store)(messages())
-    assert store.data[2, key] == frozenset({"SKU-100"})
+    assert store.data[_RESULT_TOKEN_VERSION, key] == frozenset({"SKU-100"})
     assert "errors=1" in caplog.text
     assert "broken" not in caplog.text
 

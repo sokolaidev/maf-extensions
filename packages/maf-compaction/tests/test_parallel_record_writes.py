@@ -7,7 +7,7 @@ from copy import deepcopy
 import pytest
 from test_background_record_merges import running
 from test_record_budget import _size, _Summarizer, _tool_group
-from test_summarizer_records import _GROUPS, _record_of, _stopped
+from test_summarizer_records import _GROUPS, _PROMPT_ROOM, _record_of, _stopped
 from test_summarizer_records import _history as _write_history
 
 from maf_compaction import CompactionBudgetExceeded, SummaryRequestLimiter, observe_record_merges
@@ -19,8 +19,8 @@ pytestmark = pytest.mark.anyio
 PARALLEL = 3
 WAIT_SECONDS = 5
 TOKENS_PER_MINUTE = 10_000_000
-ONE_GROUP_INPUT_TOKENS = 500
-FOUR_GROUP_INPUT_TOKENS = 900
+ONE_GROUP_INPUT_TOKENS = 500 + _PROMPT_ROOM
+FOUR_GROUP_INPUT_TOKENS = 900 + _PROMPT_ROOM
 GROUPS_PER_REQUEST = 4
 WAVE_DEADLINE_SECONDS = 0.3
 

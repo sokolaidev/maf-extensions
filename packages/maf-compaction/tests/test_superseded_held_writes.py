@@ -18,7 +18,7 @@ from test_merge_cache_timing import CACHE_SECONDS, NOW
 from test_record_budget import _size, _Summarizer, _tool_group
 from test_repeated_results import TOOL as REPEATED_TOOL
 from test_repeated_results import _read as _repeated_read
-from test_summarizer_records import _GROUPS, _record_of, _stopped, _written
+from test_summarizer_records import _GROUPS, _SPLIT_INPUT, _record_of, _stopped, _written
 from test_summarizer_records import _history as _write_history
 from test_superseded import (
     OMIT_TOOLS,
@@ -251,7 +251,7 @@ async def test_a_held_write_over_a_read_a_later_write_made_stale_is_applied(monk
         resource_tools=OMIT_TOOLS,
         resource_succeeded=maf_file_access_succeeded,
     )
-    strategy.user_turns.max_summary_input_tokens = 650
+    strategy.user_turns.max_summary_input_tokens = _SPLIT_INPUT
     work = _RecordMergeWork()
     work.bind(strategy, None)
     call, result = _tool_group(_GROUPS)

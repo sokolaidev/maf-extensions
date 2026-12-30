@@ -38,7 +38,7 @@ from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
-from itertools import islice
+from itertools import islice, pairwise
 from math import ceil, isfinite
 from threading import Lock
 from time import monotonic
@@ -1020,6 +1020,42 @@ def _distinctive_tokens(text: str) -> set[str]:
     }
 
 
+#: A line as a tool that numbers a file's lines returns it: the number, a tab, the line.
+#: No longer number is a line's, and ``int`` refuses one of thousands of digits.
+_NUMBERED_LINE: Final[re.Pattern[str]] = re.compile(r"^(\d{1,9})\t", re.MULTILINE)
+
+
+def _without_line_numbers(text: str) -> str:
+    """Return ``text`` without the numbers in front of neighbouring lines that count up by one.
+
+    A lone numbered line keeps its number: nothing tells it from a row that starts with a value.
+    """
+    if "\t" not in text:
+        return text
+    found = list(_NUMBERED_LINE.finditer(text))
+    numbering: set[int] = set()
+    for at, (line, after) in enumerate(pairwise(found)):
+        neighbours = text.find("\n", line.end()) + 1 == after.start()
+        if neighbours and int(after[1]) == int(line[1]) + 1:
+            numbering |= {at, at + 1}
+    kept: list[str] = []
+    end = 0
+    for at in sorted(numbering):
+        kept.append(text[end : found[at].start()])
+        end = found[at].end()
+    return "".join([*kept, text[end:]])
+
+
+def result_values(text: str) -> set[str]:
+    """Return the distinctive values a record of a tool result reading ``text`` has to quote.
+
+    Its :func:`_distinctive_tokens` but for the line numbers a file-reading tool put in front
+    of the lines: they say where a line stood, and a record that quoted them would hold the
+    numbers in place of what the lines say.
+    """
+    return _distinctive_tokens(_without_line_numbers(text))
+
+
 type _RecordCandidate = tuple[dict[str, Any], tuple[str, ...], frozenset[str]]
 
 
@@ -1096,7 +1132,7 @@ def _markable_groups(messages: list[Message]) -> dict[str, int]:
 
 DEFAULT_RESULT_TOKEN_CACHE_BYTES: Final = 64 * 1024 * 1024
 # Bump when group text, distinctive tokens or table-row handling changes their meaning.
-_RESULT_TOKEN_VERSION: Final = 2
+_RESULT_TOKEN_VERSION: Final = 3
 
 
 class ResultTokenStore(Protocol):
@@ -1179,7 +1215,7 @@ class _ResultTokenCache:
 
     def tokens(self, text: str) -> frozenset[str]:
         if self._max_bytes == 0 and self._store is None:
-            return frozenset(_distinctive_tokens(text))
+            return frozenset(result_values(text))
         key = _result_digest(text)
         with self._lock:
             if (entry := self._entries.get(key)) is not None:
@@ -1191,7 +1227,7 @@ class _ResultTokenCache:
         if values is None:
             if batch is not None and key in batch.computed:
                 return batch.computed[key]
-            values = frozenset(_distinctive_tokens(text))
+            values = frozenset(result_values(text))
             if batch is not None:
                 batch.computed[key] = values
         if self._max_bytes == 0:

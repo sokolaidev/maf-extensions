@@ -1,0 +1,88 @@
+"""Which tokens of a tool result a record has to quote, and how the summarizer is told."""
+
+import pytest
+from agent_framework import Message
+from test_record_budget import TOKENIZER
+
+from maf_compaction import ToolResultAnchoredSummarizationCompactionStrategy
+from maf_compaction._summarizer_records import (
+    _VALUES_LABEL,
+    DEFAULT_SUMMARIZER_RECORD_PROMPT,
+    write_transcript,
+)
+from maf_compaction._toolsummary import result_values
+
+SPAN = {"start_index": 0, "end_index": 1}
+FIRST = 1200
+
+
+def numbered(*lines: str, first: int = FIRST) -> str:
+    return "".join(f"{number}\t{line}\n" for number, line in enumerate(lines, first))
+
+
+def read(result: str) -> list[Message]:
+    call = {"type": "function_call", "call_id": "a", "name": "read_lines", "arguments": "{}"}
+    answer = {"type": "function_result", "call_id": "a", "result": result}
+    return [
+        Message(role="assistant", contents=[call]),
+        Message(role="tool", contents=[answer]),
+    ]
+
+
+def test_line_numbers_are_not_values() -> None:
+    assert result_values(numbered("alpha", "release = v7.10", "", "omega")) == {"v7.10"}
+
+
+def test_a_number_the_lines_themselves_hold_is_still_a_value() -> None:
+    assert result_values(numbered("alpha", f"see line {FIRST}")) == {str(FIRST)}
+
+
+def test_each_run_of_numbered_lines_is_read_on_its_own() -> None:
+    joined = numbered("alpha", "beta") + "\n" + numbered("gamma", "delta", first=5000)
+    assert result_values(joined) == set()
+
+
+@pytest.mark.parametrize(
+    ("text", "values"),
+    [
+        ("4711\talpha\n", {"4711"}),
+        ("4711\talpha\n4720\tbeta\n", {"4711", "4720"}),
+        ("4711\talpha\nbeta\n4712\tgamma\n", {"4711", "4712"}),
+        ("4711: alpha\n4712: beta\n", {"4711:", "4712:"}),
+        ("CODE-4711\talpha\nCODE-4712\tbeta\n", {"CODE-4711", "CODE-4712"}),
+    ],
+    ids=["one line", "a gap", "a line between", "no tab", "identifiers"],
+)
+def test_a_number_that_need_not_be_a_line_number_stays_a_value(text: str, values: set[str]) -> None:
+    assert result_values(text) == {value.strip(":") for value in values}
+
+
+def test_a_number_too_long_for_a_line_is_read_as_a_value() -> None:
+    long = "7" * 5_000
+    assert result_values(f"{long}\talpha\n{long}\tbeta\n") == {long}
+
+
+@pytest.mark.parametrize("cache_bytes", [0, 4096])
+def test_a_record_covers_numbered_lines_without_their_numbers(cache_bytes: int) -> None:
+    strategy = ToolResultAnchoredSummarizationCompactionStrategy(
+        max_input_tokens=100_000, tokenizer=TOKENIZER, result_token_cache_bytes=cache_bytes
+    )
+    messages = read(numbered("alpha", "release = v7.10", "beta", "gamma"))
+
+    assert strategy.quotes_group(messages, SPAN, "read_lines: the release is v7.10")
+    assert not strategy.quotes_group(messages, SPAN, f"read_lines: lines {FIRST} to {FIRST + 3}")
+
+
+def test_the_request_lists_the_values_the_coverage_check_reads() -> None:
+    result = numbered("alpha", "release = v7.10", "build = CODE-0001")
+    request = write_transcript(read(result), [SPAN], TOKENIZER, 10_000)
+
+    assert result in request, "the lines keep their numbers"
+    assert request.endswith(f"{_VALUES_LABEL} CODE-0001 v7.10")
+
+
+def test_the_prompt_says_what_the_list_of_values_is_for() -> None:
+    _, _, instruction = DEFAULT_SUMMARIZER_RECORD_PROMPT.partition(f'"{_VALUES_LABEL}"')
+
+    assert "must contain those values" in instruction
+    assert "do not copy the list itself" in instruction
