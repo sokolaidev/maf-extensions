@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.48.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.47.2...maf-compaction-v0.48.0) (2026-12-30)
+
+
+### Features
+
+* **maf-compaction:** a record merge is told which values it must keep ([#3778](https://github.com/sokolaidev/maf-extensions/issues/3778)) ([5206525](https://github.com/sokolaidev/maf-extensions/commit/52065258b08ec5e09f1e6d3dc791e013f48f25d1))
+
+
+### Fixes
+
+* **maf-compaction:** choose a turn's user summaries as if the run had added no user message ([#3780](https://github.com/sokolaidev/maf-extensions/issues/3780)) ([a2f2f2c](https://github.com/sokolaidev/maf-extensions/commit/a2f2f2ce413a195b4b9f9c4230d5c95a7c2c0f11))
+
 ## [0.47.2](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.47.1...maf-compaction-v0.47.2) (2026-12-30)
 
 
