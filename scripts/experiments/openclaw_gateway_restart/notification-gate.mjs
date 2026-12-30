@@ -30,8 +30,13 @@ export function notificationGate(workerPort, observed, report, timeoutMs = 30_00
     const session = headers["mcp-session-id"];
     const upstream = request({
       host, port: workerPort, method, path: url, agent: false,
-      headers: { ...headers, host: host + ":" + workerPort, connection: "close" },
+      headers: { host: host + ":" + workerPort, connection: "close" },
     });
+    // Let each HTTP connection frame its own stream. Only relay the MCP exchange.
+    for (const name of ["accept", "authorization", "content-type", "last-event-id",
+      "mcp-protocol-version", "mcp-session-id"]) {
+      if (headers[name] !== undefined) upstream.setHeader(name, headers[name]);
+    }
     // Preserve the failed tool request as a transport failure during the outage.
     upstream.on("error", () => downstream.destroy());
     incoming.on("error", () => upstream.destroy());
@@ -56,7 +61,11 @@ export function notificationGate(workerPort, observed, report, timeoutMs = 30_00
         if (downstream.destroyed) return;
         report("notification released");
       }
-      downstream.writeHead(response.statusCode, response.headers);
+      for (const name of ["content-type", "mcp-protocol-version", "mcp-session-id"]) {
+        const value = response.headers[name];
+        if (value !== undefined) downstream.setHeader(name, value);
+      }
+      downstream.writeHead(response.statusCode);
       downstream.flushHeaders();
       response.pipe(downstream);
     });

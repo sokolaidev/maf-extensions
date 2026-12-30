@@ -77,6 +77,38 @@ for (const method of ["tools/list", "tools/call", "ping"]) {
   });
 }
 
+test("the proxy relays MCP headers and bodies without forwarding unrelated headers", async (t) => {
+  const worker = await listen(t, createServer(async (req, res) => {
+    assert.equal(req.headers["x-client-only"], undefined);
+    assert.equal(req.headers["mcp-protocol-version"], "2025-06-18");
+    assert.equal(req.headers["content-type"], "application/json");
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    res.writeHead(200, {
+      "mcp-session-id": "replacement",
+      "content-type": "application/json",
+      "set-cookie": "worker=private",
+      "x-worker-only": "private",
+    }).end(body);
+  }));
+  const gate = await listen(t, notificationGate(worker, () => false, () => {}));
+  const response = await fetch("http://127.0.0.1:" + gate + "/mcp", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "mcp-protocol-version": "2025-06-18",
+      "x-client-only": "private",
+    },
+    body: "{}",
+    signal: AbortSignal.timeout(3000),
+  });
+  assert.equal(response.headers.get("mcp-session-id"), "replacement");
+  assert.equal(response.headers.get("content-type"), "application/json");
+  assert.equal(response.headers.get("x-worker-only"), null);
+  assert.equal(response.headers.get("set-cookie"), null);
+  assert.equal(await response.text(), "{}");
+});
+
 test("a missing retry fails closed", async (t) => {
   const { send, events } = await fixture(t, 30);
   await assert.rejects(send("GET"), /fetch failed/);
