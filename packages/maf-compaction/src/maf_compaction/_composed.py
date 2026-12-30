@@ -50,7 +50,7 @@ from copy import copy, deepcopy
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from functools import WRAPPER_ASSIGNMENTS, partial
-from itertools import accumulate, islice
+from itertools import accumulate, islice, takewhile
 from math import ceil, isfinite
 from time import monotonic, time
 from types import CodeType, ModuleType
@@ -58,7 +58,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from uuid import uuid4
 from weakref import ReferenceType, ref
 
-from agent_framework import Message
+from agent_framework import Content, Message
 from agent_framework._compaction import (
     EXCLUDE_REASON_KEY,
     EXCLUDED_KEY,
@@ -2267,6 +2267,10 @@ _RECORD_WORDS_PER_TOKEN: Final[float] = 0.6
 _SKIP_NO_ANSWER_ROOM: Final[str] = "required_values_over_budget"
 #: A batch's distinct values, the values its merge must keep, their tokens and the answer budget.
 _AnswerOverflow = tuple[int, int, int, int]
+
+
+def _result_ids(contents: Iterable[Content]) -> set[str]:
+    return {str(c.call_id) for c in contents if c.type == "function_result" and c.call_id}
 
 
 def _record_answer_tokens(max_tokens: int) -> int:
@@ -5096,6 +5100,32 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 self._carried = await off_loop(CarriedView, handed, messages)
             self._saved_view = None
             return changed, True
+
+    def stored_pass_adds_nothing(self, messages: list[Message], *, bound: str) -> bool:
+        """Whether the last per-call pass left a stored-history pass nothing to do.
+
+        For a host that rebuilds its history, which never reads the list that pass leaves. The
+        view must still be held and the decisions be those the stored view is bound to
+        (``bound``), so the next turn resumes from it. Only the model's answer may follow what
+        the last call was sent: a tool result no pass has read is one the stored pass decides
+        on. With the answer the prompt must fit the input budget: over it, the stored pass has
+        a chain to run or to hand to a worker.
+        """
+        carried = self._carried
+        if carried is None or not messages or messages[-1].role != "assistant":
+            return False
+        last_results = next(
+            filter(None, (_result_ids(message.contents) for message in reversed(messages))),
+            set[str](),
+        )
+        if not last_results <= _result_ids(c for items in carried.contents for c in items):
+            return False
+        answer = [*takewhile(lambda message: message.role == "assistant", reversed(messages))]
+        # Counted on copies: the stored messages are the host's.
+        prompt = counted_history(carried.view, answer[::-1], self.tokenizer)
+        return (
+            included_token_count(prompt) <= self._budget and self.view_decisions_digest() == bound
+        )
 
     async def stored_call(
         self, messages: list[Message], *, handed_sources: int | None = None
