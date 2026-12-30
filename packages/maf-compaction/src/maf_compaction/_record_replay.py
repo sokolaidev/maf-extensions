@@ -642,6 +642,9 @@ class ReplayView:
     record_groups: dict[bool, list[dict[str, Any]]] = field(
         default_factory=dict[bool, list[dict[str, Any]]]
     )
+    #: The matched recall results and every active record group, where ``record_groups`` was read
+    #: with them.
+    record_layout: tuple[dict[int, str], list[dict[str, Any]]] | None = None
     owned_exclusions: set[int] | None = None
     shed_layout: ShedLayout | None = None
     #: The shed states (ids, groups) putting back changed nothing for.
@@ -691,6 +694,7 @@ class ReplayView:
             member_positions=None,
             windows=ReplayWindows(),
             record_groups={},
+            record_layout=None,
             owned_exclusions=None,
             shed_layout=None,
             shed_noops=set(),
@@ -710,6 +714,7 @@ class ReplayView:
         self.needs_copy = None
         self.windows = ReplayWindows()
         self.record_groups = {}
+        self.record_layout = None
         self.owned_exclusions = None
         self.shed_layout = None
         self.shed_noops = set()
