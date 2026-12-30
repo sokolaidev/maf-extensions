@@ -1062,7 +1062,14 @@ async def test_interrupted_batch_expansion_keeps_the_known_fitting_pair(
         monkeypatch.setattr(composed_module, "_MAX_BATCH_PROBES", 2)
     messages = _history(4)
     summarizer = _Summarizer()
-    strategy = _strategy(summarizer, budget=100_000, share=0.001, cap=None, tokenizer=tokenizer)
+    strategy = _strategy(
+        summarizer,
+        budget=100_000,
+        share=0.001,
+        cap=None,
+        tokenizer=tokenizer,
+        state_record_values=False,
+    )
 
     async def sweep() -> None:
         deadline = tokenizer.batches + 2.0 if exhausted == "deadline" else None
@@ -1077,7 +1084,14 @@ async def test_interrupted_batch_expansion_keeps_the_known_fitting_pair(
     await sweep()
     assert not summarizer.requests
     if restore:
-        restored = _strategy(summarizer, budget=100_000, share=0.001, cap=None, tokenizer=tokenizer)
+        restored = _strategy(
+            summarizer,
+            budget=100_000,
+            share=0.001,
+            cap=None,
+            tokenizer=tokenizer,
+            state_record_values=False,
+        )
         restored.restore_session_state(json.loads(json.dumps(strategy.session_state())))
         strategy = restored
 
@@ -1099,7 +1113,9 @@ async def test_deadline_limited_sweeps_get_past_oversized_records(
     messages = _padded_history(8, 5_500, plain_tail=2)
     budget = _record_size(copy.deepcopy(messages)) - 200
     summarizer = _Summarizer()
-    strategy = _strategy(summarizer, budget=budget, share=0.25, tokenizer=tokenizer)
+    strategy = _strategy(
+        summarizer, budget=budget, share=0.25, tokenizer=tokenizer, state_record_values=False
+    )
 
     expirations = 0
     for _ in range(12):
@@ -1113,7 +1129,13 @@ async def test_deadline_limited_sweeps_get_past_oversized_records(
         if summarizer.merges:
             break
         if restore:
-            restored = _strategy(summarizer, budget=budget, share=0.25, tokenizer=tokenizer)
+            restored = _strategy(
+                summarizer,
+                budget=budget,
+                share=0.25,
+                tokenizer=tokenizer,
+                state_record_values=False,
+            )
             restored.restore_session_state(json.loads(json.dumps(strategy.session_state())))
             strategy = restored
 
@@ -1355,13 +1377,17 @@ async def test_sweeps_past_refused_batches_go_on_where_the_last_one_stopped(
     tokenizer = _OnlyPairsFitTokenizer()
     summarizer = _Summarizer(merge=merge)
     messages = _history(2 * refused + 2)
-    strategy = _strategy(summarizer, budget=100_000, share=0.001, tokenizer=tokenizer)
+    strategy = _strategy(
+        summarizer, budget=100_000, share=0.001, tokenizer=tokenizer, state_record_values=False
+    )
 
     sweeps = 0
     while sweeps < 40 and not any(feasible in body for body in summarizer.merges):
         sweeps += 1
         await strategy._merge_batches(messages, None, 0.001)
-        restored = _strategy(summarizer, budget=100_000, share=0.001, tokenizer=tokenizer)
+        restored = _strategy(
+            summarizer, budget=100_000, share=0.001, tokenizer=tokenizer, state_record_values=False
+        )
         restored.restore_session_state(json.loads(json.dumps(strategy.session_state())))
         strategy = restored
 

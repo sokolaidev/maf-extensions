@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 
 import pytest
-from test_record_budget import _history, _strategy, _Summarizer
+from agent_framework import CharacterEstimatorTokenizer
+from test_record_budget import _CAP, TOKENIZER, _history, _strategy, _Summarizer
 from test_summary_prompt_boundary import record_attempt
 
 from maf_compaction import _composed as composed
@@ -90,6 +91,71 @@ async def test_a_merge_refused_without_the_list_is_asked_again_with_it(before: b
 
     assert await record_attempt(restored, messages, "merge") is not before
     assert len(model.raw_requests) == (0 if before else 1)
+
+
+class _JoinedCostsMore(CharacterEstimatorTokenizer):
+    """Counts records joined with their list above the sum of the two."""
+
+    def count_tokens(self, text: str) -> int:
+        joined = '"text": "1. ' in text and RECORD_VALUES_HEADING in text
+        return super().count_tokens(text) + (50 if joined else 0)
+
+
+@pytest.mark.parametrize("cap", [None, _CAP])
+async def test_the_ceiling_is_checked_against_the_whole_request(cap: int | None) -> None:
+    def strategy_for(model: _Summarizer):
+        return _strategy(model, budget=100_000, cap=cap, tokenizer=_JoinedCostsMore())
+
+    model = _Summarizer()
+    assert await record_attempt(strategy_for(model), _history(2), "merge")
+    assert _LIST in model.raw_requests[0][1]
+    whole = summary_input_tokens(*model.raw_requests[0], tokenizer=_JoinedCostsMore())
+
+    for ceiling, listed in ((whole, True), (whole - 1, False)):
+        model = _Summarizer()
+        strategy = strategy_for(model)
+        strategy.user_turns.max_summary_input_tokens = ceiling
+        assert await record_attempt(strategy, _history(2), "merge")
+        assert (_LIST in model.raw_requests[0][1]) is listed
+
+
+@pytest.mark.parametrize("raised", [False, True])
+async def test_a_merge_refused_while_its_list_did_not_fit_is_asked_again_once_it_does(
+    raised: bool,
+) -> None:
+    ceiling = summary_input_tokens(*await _plain_request(), tokenizer=TOKENIZER)
+    refusing = _Summarizer(merge=lambda body: "Nothing kept.")
+    messages = _history(2)
+    strategy = _uncapped(refusing)
+    strategy.user_turns.max_summary_input_tokens = ceiling
+    assert not await record_attempt(strategy, messages, "merge")
+    assert _LIST not in refusing.raw_requests[0][1]
+
+    model = _Summarizer()
+    restored = _uncapped(model)
+    restored.user_turns.max_summary_input_tokens = ceiling + (1_000 if raised else 0)
+    restored.restore_session_state(json.loads(json.dumps(strategy.session_state())))
+
+    assert await record_attempt(restored, messages, "merge") is raised
+    assert [_LIST in sent for _, sent in model.raw_requests] == ([True] if raised else [])
+
+
+def test_a_view_saved_before_the_setting_keeps_its_binding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Earlier releases bound a view to the digest of the merge prompt alone."""
+    with monkeypatch.context() as released:
+        released.setattr(composed, "_LISTED_VALUES_POLICY", "")
+        earlier = _uncapped(_Summarizer())
+        state = json.loads(json.dumps(earlier.session_state()))
+        binding = earlier.persisted_view_binding("earlier", "current")
+    assert binding is not None
+    assert state["merge_coverage"]["policy"][-1] == composed._digest(earlier.merge_prompt)
+
+    strategy = _uncapped(_Summarizer())
+    strategy.restore_session_state(state)
+
+    assert strategy.persisted_view_binding("earlier", "current") == binding
 
 
 def test_the_default_keeps_the_fingerprint_stored_views_were_saved_under() -> None:
