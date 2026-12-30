@@ -6,7 +6,7 @@ import json
 
 import pytest
 from agent_framework import CharacterEstimatorTokenizer
-from test_record_budget import _CAP, TOKENIZER, _history, _strategy, _Summarizer
+from test_record_budget import _CAP, TOKENIZER, _history, _record_pair, _strategy, _Summarizer
 from test_summary_prompt_boundary import record_attempt
 
 from maf_compaction import _composed as composed
@@ -16,7 +16,7 @@ from maf_compaction._composed import (
     RECORD_VALUES_INSTRUCTION,
 )
 from maf_compaction._summary_input import summary_input_tokens
-from maf_compaction._toolsummary import _distinctive_tokens
+from maf_compaction._toolsummary import _distinctive_tokens, consolidatable_record_groups
 
 pytestmark = pytest.mark.anyio
 
@@ -93,22 +93,33 @@ async def test_a_merge_refused_without_the_list_is_asked_again_with_it(before: b
     assert len(model.raw_requests) == (0 if before else 1)
 
 
-@pytest.mark.parametrize("records", [999, 1_000])
-def test_the_numbers_records_are_sent_under_are_not_listed(records: int) -> None:
-    """From the thousandth on, a number is long enough to read as a value of a record."""
+@pytest.mark.parametrize(
+    ("records", "last", "holds"),
+    [
+        (999, "", False),
+        (1_000, "", False),
+        (1_000, " 1000 units", True),
+        (999, "\nChecklist:\n1000. Inventory is available.", True),
+    ],
+)
+def test_only_the_records_own_values_are_listed(records: int, last: str, holds: bool) -> None:
+    """From the thousandth on, the number a record is sent under reads as a value too."""
     bodies = [f"VAL-{index:04}-X" for index in range(records)]
-    bodies[0] += " 1000 units"
+    bodies[-1] += last
+    messages = _history(0)
+    for index, body in enumerate(bodies):
+        messages[-1:-1] = _record_pair(index, body=body)
+    groups = consolidatable_record_groups(messages)
     strategy = _uncapped(_Summarizer())
     strategy.user_turns.max_summary_input_tokens = 1_000_000
 
-    listed = strategy._listed_request(strategy.merge_prompt, composed._numbered_records(bodies))
+    transcript = composed._transcript(messages, groups)
+    request = strategy._merge_request(messages, groups, transcript, strategy.merge_prompt)
+    _, _, sent = strategy._sent_request(strategy.merge_prompt, transcript, 0, request.values)
 
-    assert listed is not None
-    assert set(listed[2].partition(_LIST)[2].split("\n")) == composed._record_values(bodies)
-    bodies[0] = "VAL-0000-X"
-    listed = strategy._listed_request(strategy.merge_prompt, composed._numbered_records(bodies))
-    assert listed is not None
-    assert "1000" not in listed[2].partition(_LIST)[2].split("\n")
+    listed = set(sent.partition(_LIST)[2].split("\n"))
+    assert listed == composed._record_values(bodies)
+    assert ("1000" in listed) is holds
 
 
 class _JoinedCostsMore(CharacterEstimatorTokenizer):

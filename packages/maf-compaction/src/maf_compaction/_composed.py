@@ -154,13 +154,7 @@ from ._record_diagnostics import (
     record_merge_observer,
     tracked_merge_values,
 )
-from ._record_parts import (
-    PartitionPaused,
-    PartitionSearch,
-    numbered_records,
-    record_parts,
-    without_numbers,
-)
+from ._record_parts import PartitionPaused, PartitionSearch, numbered_records, record_parts
 from ._record_replay import (
     JOURNAL_WINDOWS,
     LINEAGE_KEY,
@@ -250,6 +244,7 @@ from ._superseded import (
 from ._superseded_records import SUPERSEDED_RECORDS_LOG, superseded_record_reads
 from ._tool_rounds import ROUND_SHAPES, SettledDecline, SettledTools, round_properties
 from ._toolsummary import (
+    _MIN_DISTINCTIVE_LENGTH,  # pyright: ignore[reportPrivateUsage]
     _TEXT_IDENTITY,  # pyright: ignore[reportPrivateUsage]
     CONSOLIDATE_EXCLUDE_REASON,
     PRESERVE_REASON_UNCOVERED,
@@ -853,6 +848,8 @@ class _RecordRequest:
     part_limit: int | None
     resumable: bool = False
     stale: bool = False
+    #: The values a merge's answer is checked for, to list with the request. None lists none.
+    values: frozenset[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -2313,6 +2310,10 @@ RECORD_VALUES_INSTRUCTION: Final[str] = (
     "to a line. The record must contain every one of them exactly as written there. Do not copy "
     "the list itself or its heading into the record."
 )
+
+
+#: The first number a record is sent under that is long enough to read as a value.
+_FIRST_DISTINCTIVE_NUMBER: Final[int] = 10 ** (_MIN_DISTINCTIVE_LENGTH - 1)
 
 
 def _values_list(values: Iterable[str]) -> str:
@@ -9539,31 +9540,34 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         prompt: str,
         transcript: str,
         request_tokens: int,
-        operation: RecordReduction | Literal["write"],
+        values: frozenset[str] | None = None,
     ) -> tuple[str, str | None, str]:
         """The prompt a record request goes out with, its form for a request with an output cap
         (None for none), and the transcript."""
-        if operation == "merge" and (listed := self._listed_request(prompt, transcript)):
+        if values is not None and (listed := self._listed_request(prompt, transcript, values)):
             return listed
         return prompt, self._budgeted_prompt(prompt, request_tokens), transcript
 
-    def _listed_request(self, prompt: str, transcript: str) -> tuple[str, str | None, str] | None:
-        """A merge request with the values its answer is held to behind the records, as
+    def _listed_request(
+        self, prompt: str, transcript: str, values: frozenset[str]
+    ) -> tuple[str, str | None, str] | None:
+        """A merge request with the ``values`` its transcript holds behind the records, as
         :meth:`_sent_request` returns it, or None when it goes out without them.
 
-        Counted whole, since a tokenizer need not count joined text as the sum of its parts, and
-        in both forms: a retry without options is sent the prompt without its cap.
+        ``values`` are read from the records themselves: the transcript also holds the numbers
+        they are sent under. Counted whole, since a tokenizer need not count joined text as the
+        sum of its parts, and in both forms: a retry without options is sent the prompt without
+        its cap.
         """
-        if not self.state_record_values or not (
-            values := _distinctive_tokens(without_numbers(transcript))
-        ):
+        held = values & _distinctive_tokens(transcript)
+        if not held:
             return None
         cap = self._record_output_cap() if self.state_record_budget else None
         plain = prompt + RECORD_VALUES_INSTRUCTION
         capped = (
             None if cap is None else prompt + record_answer_budget(cap) + RECORD_VALUES_INSTRUCTION
         )
-        body = transcript + _values_list(values)
+        body = transcript + _values_list(held)
         tokens = summary_input_tokens(plain, body, tokenizer=self.tokenizer)
         if capped is not None:
             # A request counts the sum of its messages, so only the prompts are measured again.
@@ -9572,14 +9576,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             tokens += max(added, 0)
         return (plain, capped, body) if tokens <= self.user_turns.max_summary_input_tokens else None
 
-    def _refusal_policy(self, prompt: str, transcript: str, records: int) -> str:
+    def _refusal_policy(
+        self, prompt: str, transcript: str, records: int, values: frozenset[str]
+    ) -> str:
         """What a merge's refusal is remembered under: apart for a request that lists its values,
         so one refused without them is asked again once they are sent."""
         listed = _digest(prompt + _LISTED_VALUES_POLICY)
         # A refusal known already needs no count.
-        if self.state_record_values and (
+        if (
             _refusal_key((transcript, records, listed)) in self._refused_merges
-            or self._listed_request(prompt, transcript) is not None
+            or self._listed_request(prompt, transcript, values) is not None
         ):
             return listed
         return _digest(prompt)
@@ -10482,6 +10488,14 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             stale = not self._record_batch_asked(
                 tuple(entry[0] for entry in found if entry is not None)
             )
+        values = None
+        if merge_prompt is not None and self.state_record_values:
+            # Reading the records again walks the history, so only where a number is a value too.
+            values = frozenset(
+                _distinctive_tokens(transcript)
+                if len(groups) < _FIRST_DISTINCTIVE_NUMBER
+                else _record_values(record_bodies(messages, groups))
+            )
         if cap is not None and self.tokenizer.count_tokens(transcript) > _record_part_limit(cap):
             part_limit = _record_part_limit(cap)
             if records is not None and messages is records.messages:
@@ -10489,7 +10503,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             else:
                 lineages = tuple(source_lineage(messages, [group]) for group in groups)
             resumable = bool(lineages) and all(lineages)
-            if merge_prompt is not None and self.state_record_values:
+            if merge_prompt is not None and values is not None:
                 # Each part lists its own values where they fit, so what decides that is kept.
                 policy = _digest(
                     f"{merge_prompt}{_LISTED_VALUES_POLICY}{self.user_turns.max_summary_input_tokens}"
@@ -10508,10 +10522,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     ]
                 )
             )
-        elif merge_prompt is not None:
-            policy = self._refusal_policy(merge_prompt, transcript, len(groups))
+        elif merge_prompt is not None and values is not None:
+            policy = self._refusal_policy(merge_prompt, transcript, len(groups), values)
         key = (transcript, len(groups), policy)
-        return _RecordRequest(key, _refusal_key(key), part_limit, resumable, stale)
+        return _RecordRequest(key, _refusal_key(key), part_limit, resumable, stale, values)
 
     def _parts_fit_requests(self, parts: list[str]) -> bool:
         limit = self._record_request_limit()
@@ -10614,7 +10628,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     ) -> _RecordAnswer | None:
         limit = request.part_limit
         if limit is None:
-            return await self._ask(prompt=prompt, transcript=transcript, operation=operation)
+            return await self._ask(
+                prompt=prompt, transcript=transcript, operation=operation, values=request.values
+            )
 
         # Reading the shared limiter can advance its cooldown on the event loop.
         search_capacity = self._summary_parallelism() if self.run_past_limit_factor is None else 1
@@ -10640,6 +10656,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 transcript=transcripts[0],
                 operation=operation,
                 input_limit=input_limit,
+                values=request.values,
             )
         judging = configured(self)
         if judging is not None and not judging.reuses_answers:
@@ -10657,7 +10674,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 found: list[str] = []
                 for part in answered:
                     tokens = summary_input_tokens(prompt, part, tokenizer=self.tokenizer)
-                    plain, capped, source = self._sent_request(prompt, part, tokens, operation)
+                    plain, capped, source = self._sent_request(prompt, part, tokens, request.values)
                     sent = capped or plain
                     found.append(judging.binding(operation, attempt, sent, source))
                 return found
@@ -10681,6 +10698,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                             transcript=part,
                             operation=operation,
                             input_limit=input_limit,
+                            values=request.values,
                         )
                     )
                     for part in wave
@@ -10721,6 +10739,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         transcript: str,
         operation: RecordReduction | Literal["write"] = "merge",
         input_limit: int | None = None,
+        values: frozenset[str] | None = None,
     ) -> _RecordAnswer | None:
         """Return the summarizer's answer to one merge or rewrite request.
 
@@ -10736,6 +10755,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             prompt: The system prompt.
             transcript: The numbered records.
             input_limit: The input ceiling for a partition of the source records.
+            values: The values to list behind the records (:meth:`_listed_request`).
 
         Returns:
             The text, or None when the summarizer raised or said nothing.
@@ -10788,7 +10808,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             )
 
         prompt, capped_prompt, transcript = await off_loop(
-            self._sent_request, prompt, transcript, request_tokens, operation
+            self._sent_request, prompt, transcript, request_tokens, values
         )
         rows: list[PromptObservation] = []
         progress = _SummaryProgress()
