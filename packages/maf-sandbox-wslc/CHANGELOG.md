@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.34.1](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-wslc-v0.34.0...maf-sandbox-wslc-v0.34.1) (2026-12-30)
+
+
+### Fixes
+
+* bump the proxy-modules-security group across 2 directories with 1 update ([#3771](https://github.com/sokolaidev/maf-extensions/issues/3771)) ([94adca5](https://github.com/sokolaidev/maf-extensions/commit/94adca5c6ec6a08fe525473aa4d5366b7aaf3c7a))
+* bump the proxy-modules-security group across 2 directories with 1 update ([#3774](https://github.com/sokolaidev/maf-extensions/issues/3774)) ([078f5e9](https://github.com/sokolaidev/maf-extensions/commit/078f5e9e6cb80a432f4c951f569c8b819bd8fa9d))
+
 ## [0.34.0](https://github.com/sokolaidev/maf-extensions/compare/maf-sandbox-wslc-v0.33.0...maf-sandbox-wslc-v0.34.0) (2026-12-21)
 
 
