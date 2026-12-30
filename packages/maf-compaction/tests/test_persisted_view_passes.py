@@ -2865,8 +2865,12 @@ async def test_a_stored_history_pass_does_not_cut_at_a_count_the_turn_no_longer_
     ("case", "skipped"),
     [
         ("answer-only", True),
+        ("no-tool-round", True),
         ("host-keeps-the-list", False),
         ("unread-tool-round", False),
+        ("unread-round-reusing-a-call-id", False),
+        ("unread-user-message", False),
+        ("unread-user-message-said-before", False),
         ("ends-on-a-user-message", False),
         ("answer-over-the-budget", False),
         ("decisions-moved", False),
@@ -2887,12 +2891,19 @@ async def test_a_host_that_rebuilds_its_history_runs_no_stored_pass_that_would_a
     built: list[_Composed] = []
     registry = _registry(budget, built, view_store=store, stored_view_covers_run=covers_run)
     await _run_pass(registry, session, copy.deepcopy(transcript))
-    pair = _call_pair("calls_run1", "{}", "af-call-1")
-    await _run_pass(registry, session, [*copy.deepcopy(transcript), *copy.deepcopy(pair)])
+    pair = [] if case == "no-tool-round" else _call_pair("calls_run1", "{}", "af-call-1")
+    if pair:
+        await _run_pass(registry, session, [*copy.deepcopy(transcript), *copy.deepcopy(pair)])
 
     run = [*pair]
     if case == "unread-tool-round":
         run += _call_pair("calls_run2", "{}", "af-call-2", call_id="run2")
+    elif case == "unread-round-reusing-a-call-id":
+        run += _call_pair("calls_run2", "{}", "af-call-2")
+    elif case == "unread-user-message":
+        run.append(Message("user", ["One more thing."], message_id="added"))
+    elif case == "unread-user-message-said-before":
+        run.append(Message("user", [transcript[-1].text], message_id="added"))
     text = "Done. " * (budget * 4) if case == "answer-over-the-budget" else "Done."
     run.append(Message("assistant", [text], message_id="answer1"))
     if case == "ends-on-a-user-message":
@@ -2924,7 +2935,7 @@ async def test_a_host_that_rebuilds_its_history_runs_no_stored_pass_that_would_a
     def next_turn() -> list[Message]:
         return [
             *copy.deepcopy(transcript),
-            *_call_pair("host-rebuilt-id", "{}", "af-call-1"),
+            *(_call_pair("host-rebuilt-id", "{}", "af-call-1") if pair else []),
             Message("assistant", ["Done."], message_id="answer1"),
             Message("user", ["Next."], message_id="question-next"),
         ]

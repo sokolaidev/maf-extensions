@@ -2269,8 +2269,25 @@ _SKIP_NO_ANSWER_ROOM: Final[str] = "required_values_over_budget"
 _AnswerOverflow = tuple[int, int, int, int]
 
 
-def _result_ids(contents: Iterable[Content]) -> set[str]:
-    return {str(c.call_id) for c in contents if c.type == "function_result" and c.call_id}
+def _source_keys(contents: Iterable[Content]) -> list[tuple[str, ...]]:
+    """What a message is told by in the two forms a host can hold it in: its results or text."""
+    contents = [*contents]
+    results = [("result", str(c.call_id)) for c in contents if c.type == "function_result"]
+    text = tuple(c.text for c in contents if c.type == "text" and c.text)
+    return [*results] or ([("text", *text)] if text else [])
+
+
+def _was_sent(messages: list[Message], sources: Iterable[Iterable[Content]]) -> bool:
+    """Whether a call that was sent ``sources`` was sent the last of ``messages``, so all of them.
+
+    Occurrences are compared, as a call id and a user's words can both be used again.
+    """
+    last = set(_source_keys(messages[-1].contents))
+
+    def occurrences(lists: Iterable[Iterable[Content]]) -> Counter[tuple[str, ...]]:
+        return Counter(key for contents in lists for key in _source_keys(contents) if key in last)
+
+    return bool(last) and occurrences(m.contents for m in messages) == occurrences(sources)
 
 
 def _record_answer_tokens(max_tokens: int) -> int:
@@ -5107,20 +5124,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         For a host that rebuilds its history, which never reads the list that pass leaves. The
         view must still be held and the decisions be those the stored view is bound to
         (``bound``), so the next turn resumes from it. Only the model's answer may follow what
-        the last call was sent: a tool result no pass has read is one the stored pass decides
-        on. With the answer the prompt must fit the input budget: over it, the stored pass has
-        a chain to run or to hand to a worker.
+        the last call was sent: the stored pass decides on anything else no pass has read. With
+        the answer the prompt must fit the input budget: over it, the stored pass has a chain to
+        run or to hand to a worker.
         """
         carried = self._carried
-        if carried is None or not messages or messages[-1].role != "assistant":
-            return False
-        last_results = next(
-            filter(None, (_result_ids(message.contents) for message in reversed(messages))),
-            set[str](),
-        )
-        if not last_results <= _result_ids(c for items in carried.contents for c in items):
+        if carried is None:
             return False
         answer = [*takewhile(lambda message: message.role == "assistant", reversed(messages))]
+        before = messages[: len(messages) - len(answer)]
+        if not before or not _was_sent(before, carried.contents):
+            return False
         # Counted on copies: the stored messages are the host's.
         prompt = counted_history(carried.view, answer[::-1], self.tokenizer)
         return (
