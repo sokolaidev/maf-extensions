@@ -3317,6 +3317,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._view_layout_gap: LayoutGap | None = None
         self._carry_decline: CarryDecline | None = None
         self._pass_handed: Handed | None = None
+        #: How many sources the host handed the running turn, set by the registry for one pass.
+        self._run_sources: int | None = None
         self._coverage_origins: dict[tuple[str | None, str], str | None] = {}
         # Set while compact_stored runs, and when that pass left its chain to a worker.
         self._stored_pass = False
@@ -5112,10 +5114,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         run_start = _source_at(messages, handed_sources)
         self._stored_pass = True
         self._stored_chain_handed = False
+        self.user_turns._run_start = run_start  # pyright: ignore[reportPrivateUsage]
         try:
             changed = await self(messages)
         finally:
             self._stored_pass = False
+            self.user_turns._run_start = None  # pyright: ignore[reportPrivateUsage]
         if self._stored_chain_handed:
             self._stored_chain_handed = False
             if self._background is not None:
@@ -5250,6 +5254,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
 
     async def _compact_before(self, messages: list[Message], *, options: Mapping[str, Any]) -> bool:
         saved_view, self._saved_view = self._saved_view, None
+        run_sources, self._run_sources = self._run_sources, None
         try:
             budget = self.sending_budget(options)
         except CompactionBudgetExceeded as exc:
@@ -5304,6 +5309,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         declined = carried.settled_decline if carried is not None else SettledDecline.RESTORED
         settled: SettledTools | SettledDecline | None = None
         self._pass_handed = handed
+        self.user_turns._run_start = (  # pyright: ignore[reportPrivateUsage]
+            _source_at(handed.stood, run_sources)
+            if carried is None or resumed is None or run_sources is None
+            else _source_at(*carried.sources_in(handed, run_sources))
+        )
         ineligible = self._settled_ineligible() if messages and resumed is not None else None
         if ineligible is not None:
             self._settled_note = f"; settled rounds not reused: {ineligible}"
@@ -5336,6 +5346,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             raise
         finally:
             self._pass_handed = None
+            self.user_turns._run_start = None  # pyright: ignore[reportPrivateUsage]
             self._request_budget.reset(token)
         if changed or resumed is not None:
             carried = await self._carry(handed, messages, previous=carried, resumed=resumed)

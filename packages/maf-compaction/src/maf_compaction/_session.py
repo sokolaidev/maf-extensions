@@ -300,6 +300,8 @@ class SessionCompactionRegistry:
         self._current: ContextVar[_Binding | None] = ContextVar("compaction_session", default=None)
         self._merge_work: dict[str, tuple[AgentSession, _RecordMergeWork]] = {}
         self._retained: dict[str, _RecordMergeWork] = {}
+        #: Sessions in a run whose turn a :class:`SessionCompactionProvider` ends.
+        self._provider_turns: set[str] = set()
 
     @contextmanager
     def activate(self, session: AgentSession) -> Generator[CompactionStack]:
@@ -405,6 +407,7 @@ class SessionCompactionRegistry:
         self._cache.pop(session_id, None)
         self._views.pop(session_id, None)
         self._handed.pop(session_id, None)
+        self._provider_turns.discard(session_id)
         self._view_turns.pop(session_id, None)
         self._discard_merge_work(session_id)
 
@@ -435,6 +438,7 @@ class SessionCompactionRegistry:
         stack.strategy.forget_carried_view(reason=reason)
 
     async def _end_turn(self, session_id: str) -> None:
+        self._provider_turns.discard(session_id)
         self.release_carried_view(session_id)
 
     async def _compact_stored(self, messages: list[Message]) -> bool:
@@ -508,6 +512,28 @@ class SessionCompactionRegistry:
             self._views.pop(session_id, None)
             strategy.rebuild_view("unreadable")
             raise
+        finally:
+            strategy._run_sources = self._run_sources(session_id)  # pyright: ignore[reportPrivateUsage]
+
+    def _run_sources(self, session_id: str) -> int | None:
+        """How many sources the running turn was handed; None on its first pass.
+
+        A loop gives each iteration a framework run of its own, so another run identity does not
+        mean another turn where the package ends this session's turn. Elsewhere the count holds
+        for the run that fixed it only: a later run that still carries the view would leave the
+        user turns before it out of its summaries.
+        """
+        turn = self._handed.get(session_id)
+        if turn is None or not turn.mapped:
+            return None
+        run = current_run_identity()
+        if (
+            session_id in self._provider_turns
+            or session_id in self._merge_work
+            or (run is not None and turn.counted_by is run)
+        ):
+            return turn.count
+        return None
 
     async def _offer_view(
         self,
@@ -636,7 +662,7 @@ class SessionCompactionRegistry:
             counted = strategy.carried_source_count
             count = counted if counted is not None else sum(not _is_transient(m) for m in handed)
             count = min(count, self._handed_ceiling.pop(session_id, count))
-            turn = self._handed[session_id] = _TurnSources(count)
+            turn = self._handed[session_id] = _TurnSources(count, counted_by=current_run_identity())
         elif turn.carried and not strategy.pass_continued_view:
             # After a rebuild, even an earlier pass's inserts can count as sources.
             if turn.mapped:
@@ -902,6 +928,7 @@ class SessionCompactionProvider(CompactionProvider):
         self, *, agent: Any, session: Any, context: Any, state: dict[str, Any]
     ) -> None:
         identify_run_inputs(agent, context)
+        self.registry._provider_turns.add(session.session_id)  # pyright: ignore[reportPrivateUsage]
         with self.registry.activate(session):
             await super().before_run(agent=agent, session=session, context=context, state=state)
 
@@ -1167,6 +1194,8 @@ class _TurnSources:
     """How many sources a running turn was handed, and whether later passes still name them."""
 
     count: int
+    #: The framework run whose first pass fixed the count, when the host supplies one.
+    counted_by: object | None = None
     #: The framework run of the last pass, when the host supplies one.
     run_identity: object | None = None
     #: Whether the last pass left a carried view; the next pass should begin from it.

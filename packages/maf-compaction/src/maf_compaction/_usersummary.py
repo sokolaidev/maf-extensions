@@ -814,6 +814,8 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
         # Kept fold outputs identify how far a history has already replayed.
         self._kept_folds: dict[str, _Remembered] = {}
         self._kept_fold_counts: dict[str, int] = {}
+        #: The first message the current run added to the list it was handed, set for one pass.
+        self._run_start: Message | None = None
 
     @property
     def prompt_version(self) -> Literal["1", "2"]:
@@ -2263,12 +2265,29 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
         """The standing summaries, the band to compact, and whether it is worth it, off the loop."""
         standing = self._observe_summaries(messages)
-        band = self._band(messages, standing)
+        band = self._handed_band(messages, standing)
         return (
             standing,
             band,
             self._worth_compacting(messages, band, included_token_count(messages)),
         )
+
+    def _handed_band(
+        self, messages: list[Message], standing: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """:meth:`_band` as it would be had the run added no user message to the list it was handed.
+
+        A persisted view is cut at what the host handed. It cannot hold a summary that stands
+        for turns on both sides, so it would stay bound to the decisions before that summary
+        and the next run would refuse it. The newest handed turn stays verbatim too: with it
+        gone, the shed notes on either side of it would join into one that crosses the cut.
+        """
+        start = self._run_start
+        if start is not None:
+            for index, message in enumerate(messages):
+                if message is start or message.contents is start.contents:
+                    return self._band(messages[:index], standing)
+        return self._band(messages, standing)
 
     def _smaller(
         self,

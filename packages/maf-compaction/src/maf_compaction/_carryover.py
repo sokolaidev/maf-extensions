@@ -739,6 +739,23 @@ class CarriedView:
         current.adopt(adopted)
         return resumed
 
+    def sources_in(self, handed: Handed, count: int) -> tuple[list[Message], int]:
+        """The sources of a list this view resumed on, and how many of its first ``count`` it holds.
+
+        A host that hands back the list a pass left also hands what that pass inserted, and not
+        the sources it removed.
+        """
+        standing = {id(message) for message in self.standing if message is not None}
+        inserted = {id(message) for message in self.view} - standing
+        sources = [
+            stood
+            for message, stood in zip(handed.messages, handed.stood, strict=True)
+            if id(message) not in inserted
+        ]
+        if self.begins(handed.messages):
+            count -= sum(message is None for message in self.standing[:count])
+        return sources, count
+
     def _left_staged(self, position: int, digest: str | None) -> bool:
         """Whether a source is handed as the package's own edit left it, so in a form known."""
         return digest is not None and self.staged.get(position) == digest
