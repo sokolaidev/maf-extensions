@@ -1336,12 +1336,20 @@ def _preserve_records(messages: list[Message]) -> int:
         actually have. The walk is :func:`active_record_groups`, so a record a consolidated
         one replaced is neither counted nor re-protected.
     """
-    groups = active_record_groups(messages)
-    for group in groups:
-        for message in messages[group["start_index"] : group["end_index"] + 1]:
+    return _preserve_members(
+        [
+            messages[group["start_index"] : group["end_index"] + 1]
+            for group in active_record_groups(messages)
+        ]
+    )
+
+
+def _preserve_members(records: list[list[Message]]) -> int:
+    for members in records:
+        for message in members:
             if not is_preserved(message):
                 set_preserved(message, preserved=True, reason=PRESERVE_REASON)
-    return len(groups)
+    return len(records)
 
 
 def active_record_groups(messages: list[Message]) -> list[dict[str, Any]]:
@@ -3694,6 +3702,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         replay: bool = False,
         keys: MessageKeyCache | None = None,
         lineage: str | None = None,
+        layout: tuple[dict[int, str], list[dict[str, Any]]] | None = None,
     ) -> None:
         """Replace the records ``groups`` span with one or more ordered records.
 
@@ -3729,6 +3738,9 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             lineage: The replacement's lineage, for a replay that matched the edit by the key
                 it was accepted under; by default it is the sources' key as they stand. A later
                 edit that consumed the replacement, and its held output, name that lineage.
+            layout: The matched recall results and every active record group of ``messages`` as
+                they stand, read by the same :func:`consolidatable_record_groups` call ``groups``
+                came from. That call made every check below, so the list is not read again.
 
         Raises:
             ValueError: When a result carries more than bare text, a group contains unrelated
@@ -3739,6 +3751,26 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
                 here as well as by the walk that picks the groups, so no caller can reach the
                 half-removal by handing over a list of its own.
         """
+        recall_results, active = layout or self._checked_layout(messages, groups, replay=replay)
+        if lineage is None:
+            lineage = source_lineage(messages, groups, keys=keys)
+        replacements = merged_record_messages(text, lineage)
+        if not replacements:
+            raise ValueError("A record edit requires at least one replacement.")
+        self._apply_merges(
+            messages,
+            [(groups, replacements)],
+            active,
+            recall_results,
+            keys,
+            layout_known=layout is not None,
+        )
+
+    @staticmethod
+    def _checked_layout(
+        messages: list[Message], groups: list[dict[str, Any]], *, replay: bool
+    ) -> tuple[dict[int, str], list[dict[str, Any]]]:
+        """Refuse groups that are not whole plain records, and read the layout they stand in."""
         spans = group_messages(messages)
         matches = function_result_candidates(messages)
         removable = removable_spans(messages, spans, matches=matches)
@@ -3768,18 +3800,7 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             raise ValueError("A record handed to consolidate_records contains unrelated content.")
         if not all(_plain_record_results(messages, group) for group in groups):
             raise ValueError("A record handed to consolidate_records carries more than bare text.")
-        if lineage is None:
-            lineage = source_lineage(messages, groups, keys=keys)
-        replacements = merged_record_messages(text, lineage)
-        if not replacements:
-            raise ValueError("A record edit requires at least one replacement.")
-        self._apply_merges(
-            messages,
-            [(groups, replacements)],
-            _active_record_groups(messages, spans, recall_results),
-            recall_results,
-            keys,
-        )
+        return recall_results, _active_record_groups(messages, spans, recall_results)
 
     def _apply_merges(
         self,
@@ -3788,8 +3809,21 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
         active: list[dict[str, Any]],
         recall_results: dict[int, str],
         keys: MessageKeyCache | None,
+        *,
+        layout_known: bool = False,
     ) -> None:
-        """Commit validated, disjoint windows in source order, annotating their suffix once."""
+        """Commit validated, disjoint windows in source order, annotating their suffix once.
+
+        With ``layout_known``, ``active`` is every active record group of ``messages`` as they
+        stand, so the records left are those outside the windows and the replacements, and the
+        list is not read again for them.
+        """
+        replaced = {group["start_index"] for groups, _ in merges for group in groups}
+        standing = [
+            messages[group["start_index"] : group["end_index"] + 1]
+            for group in active
+            if layout_known and group["start_index"] not in replaced
+        ]
         for groups, replacements in merges:
             if (
                 self._value_target_anchor
@@ -3847,7 +3881,11 @@ class ToolResultAnchoredSummarizationCompactionStrategy:
             from_index=inserted if uncounted is None else min(inserted, uncounted),
             counts=keys.counts if keys is not None and len(merges) == 1 else None,
         )
-        records = _preserve_records(messages)
+        if layout_known:
+            standing += [[message] for _, replacements in merges for message in replacements]
+            records = _preserve_members(standing)
+        else:
+            records = _preserve_records(messages)
         if len(merges) > 1:
             # Each independent merge emits one record, so the first leaves the most.
             records = max(records, len(active) - len(merges[0][0]) + 1)

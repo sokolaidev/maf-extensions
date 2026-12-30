@@ -7819,6 +7819,15 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 if work:
                     work.reshapes.update(aliases)
             elif applied_until <= edit_index:
+                # The groups were found in this layout, and the view has not changed since. An
+                # overridden phase is handed what it always was.
+                known = (
+                    {"layout": view.record_layout}
+                    if view.record_layout is not None
+                    and self._stock_phases()
+                    and "consolidate_records" not in vars(self.tool_results)
+                    else {}
+                )
                 self.tool_results.consolidate_records(
                     view.messages,
                     groups,
@@ -7826,6 +7835,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     replay=True,
                     keys=view.key_cache,
                     lineage=edit.sources.split(":")[1] if edit.sources.startswith("v2:") else None,
+                    **known,
                 )
             view.invalidate()
             if view is not base:
@@ -8017,9 +8027,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         )
         reshape = edit.text is None
         self._compared_released = False
-        groups = view.record_groups.get(reshape)
-        if groups is None:
-            groups = view.record_groups[reshape] = groups_for(view.messages, replay=True)
+        if not reshape:
+            groups = self._mergeable_groups(view)
+        elif (groups := view.record_groups.get(True)) is None:
+            groups = view.record_groups[True] = groups_for(view.messages, replay=True)
         matched = match_edit(
             view.messages,
             groups,
@@ -8077,6 +8088,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             return None
         self._keep_window(candidate, edit, matched)
         return candidate, matched
+
+    @staticmethod
+    def _mergeable_groups(view: ReplayView) -> list[dict[str, Any]]:
+        """The groups a merge may be put back on, keeping the record layout read for them."""
+        groups = view.record_groups.get(False)
+        if groups is None:
+            groups, recalls, active = _consolidatable_record_groups(view.messages, replay=True)
+            view.record_groups[False] = groups
+            view.record_layout = recalls, active
+        return groups
 
     @staticmethod
     def _keep_window(view: ReplayView, edit: RecordEdit, groups: list[dict[str, Any]]) -> None:
@@ -8180,11 +8201,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             for index in range(first, last)
         ):
             return False
-        groups = base.record_groups.get(False)
-        if groups is None:
-            groups = base.record_groups[False] = consolidatable_record_groups(
-                base.messages, replay=True
-            )
+        groups = self._mergeable_groups(base)
         return any(
             first < group["start_index"]
             and group["end_index"] < last
