@@ -8922,3 +8922,43 @@ The [notification gate](../../../scripts/experiments/openclaw_gateway_restart/no
 **Qualification pending.** GitHub showed no Actions run for [the new workflow commit](https://github.com/antsok/openclaw/commit/e20d7923726135a39d20cd4bf5265ab688e69f2b) at the time of this check. The earlier comparison's cleanup job was queued. Local Docker access was unavailable. [#3024](https://github.com/sokolaidev/maf-extensions/issues/3024) still needs a candidate that recovers in both orderings followed by a fresh native Linux/Docker run in which the model itself selects the retry.
 
 **Fork execution follow-up (2026-12-30 UTC).** The [interrupted validation job](https://github.com/antsok/openclaw/actions/runs/52415339888/job/162137337675) carries the GitHub check annotation `repository invocation blocked`. Actions was enabled, the workflow was active and the repository reported zero Actions execution policies. The [native Git retry](https://github.com/antsok/openclaw/commit/b23f7da6742ed792727a177c809ce7ad369e582d) changed only the two expected parent references. Both revisions passed actionlint 1.7.12. The retry matched the branch, workflow path and expected parent but received no Actions check suite or run. GitHub accepted a rerun of the interrupted job and still showed only the original canceled attempt at 15:17 UTC. The annotation does not explain the underlying restriction. Neither push produced new Gateway evidence.
+
+### Comparing confirmed expiry on the extensions Docker runner (2026-12-30 UTC)
+
+Only the combined build finished validation and repair in all three restart trials. [Docker live run 52839685782](https://github.com/sokolaidev/maf-extensions/actions/runs/52839685782) ran the [scripted comparison](https://github.com/sokolaidev/maf-extensions/blob/76ef32755149ceb72c7ef27e32eb627cccb98104/.github/workflows/docker-live.yml) in four isolated jobs with no model or repository permissions. Each built the Gateway from a fixed revision on Ubuntu 24.04 with Node 26.8.1. The jobs used the published `maf-sandbox-mcp` 0.3.1 wheel and Bicep AVM image `sha256:d4c5bb86d5fbadbd020abe3fc8dc24c14fd3ee49b442a0e68e1c7519b4294d04`. All four ordinary smoke tests passed.
+
+| Job | Source | Early POST returning 404 | Recovered before GET 404 | Recovered after GET 404 | Gateway build SHA-256 |
+| --- | --- | --- | --- | --- | --- |
+| [Upstream main](https://github.com/sokolaidev/maf-extensions/actions/runs/52839685782/job/163569894569) | [`97c8b45f`](https://github.com/openclaw/openclaw/commit/97c8b45fb861365521c84ca8cc59f3d0f9ef1ba6) | `tools/call` | 0/2 | 0/1 | `2b2e9bf95cc377c428744c7c9b45e62d16d3e462af9e6cd17e89160dfa871238` |
+| [Listing check](https://github.com/sokolaidev/maf-extensions/actions/runs/52839685782/job/163569894565) | [`5ec0be8a`](https://github.com/antsok/openclaw/commit/5ec0be8a5f1913b581296b6226f13a8f2264bc81) | `tools/list` | 2/2 | 0/1 | `a263e297826e3e8b938702432a0713ea1c2241c4c3320b4e902b41594a4003b2` |
+| [#235298](https://github.com/sokolaidev/maf-extensions/actions/runs/52839685782/job/163569894056) | [`a5c3d1e9`](https://github.com/openclaw/openclaw/commit/a5c3d1e900de45ca6b9caa5e5a70b4f5afa04e0a) | `ping` | 2/2 | 0/1 | `e55158c52bd5e2995eb0cbee9b31eb5683461e4d66a8ae14af472f9f43fc9307` |
+| [Listing and notification fixes](https://github.com/sokolaidev/maf-extensions/actions/runs/52839685782/job/163569893387) | [`75e93560`](https://github.com/antsok/openclaw/commit/75e93560b8a7e2c216312b7555d083ff9772577f) | `tools/list` | 2/2 | 1/1 | `d6c7ed868672ed79d555c09e7fbcc2767e50b1fea62e17a389091f449cb62fe4` |
+
+The first trial selected a new call at worker readiness. The second waited until the proxy held the old notification GET response. The third bypassed the proxy and selected a call only after the Gateway observed that GET return 404. On both early trials, upstream main spent the new call on the expired session. The listing and ping builds detected expiry before dispatch, initialized a replacement session, listed its tools and received two successful tool responses. Only the combined build also waited for the replacement catalog after notification expiry.
+
+All twelve trials confirmed process shutdown, an empty Docker owner scope and release of the owner lock. Each of the seven recoveries created and destroyed exactly two compiler containers. The other five trials ended in the expected tool error. The provider selected each retry locally and forwarded zero requests to a model. These results cover confirmed HTTP 404 responses. They leave the inconclusive ping timeout and OAuth questions separate.
+
+The comparison now runs from `maf-extensions` with `openclaw_bicep=true` and `openclaw_mode=scripted-comparison`. The four temporary check branches were removed from the fork before these builds. A [source branch](https://github.com/antsok/openclaw/tree/experiment/mcp-combined-session-recovery) keeps the combined revision reachable. The [builder](../../../samples/experimental/openclaw_bicep_e2e/_fork.py) fetches each exact commit, so the comparison requires no fork workflow.
+
+### Unassisted retry on the combined build (2026-12-30 UTC)
+
+**The model ended the first turn without retrying.** [Run 52840886038, attempt 1](https://github.com/sokolaidev/maf-extensions/actions/runs/52840886038/job/163573963216) used the original prompt once with `fork-combined-restart`. The [harness](https://github.com/sokolaidev/maf-extensions/tree/347b358c657f00bb7bc83900c2e48758ff25e092/samples/experimental/openclaw_bicep_e2e) used the same Gateway build for a passing smoke test and the live trial. The latter used Azure OpenAI without the scripted provider, notification proxy, initial retry instruction or operator prompt.
+
+The model selected one Bicep call. The harness stopped the worker before admission, observed the failure and restarted the worker before forwarding the failure unchanged. All three model requests returned responses without provider errors. No second Bicep call followed `worker_ready`. The trial failed at `invalid-turn` with `missing-tool-result`, before either compiler verdict. The recovery path exercised by the seven scripted successes requires a new call to arrive.
+
+The Docker event log contained no compiler creation or removal events. The collector reported `FileNotFoundError` for the absent tool evidence, so a complete execution history is unavailable. The processes stopped, the owner lock was released and an independent Docker query found zero remaining owned containers.
+
+| Retained identity | Value |
+| --- | --- |
+| [Gateway source](https://github.com/antsok/openclaw/commit/75e93560b8a7e2c216312b7555d083ff9772577f) and build SHA-256 | 2026.12.21, `aa3fe70f1509af1157210deed507d5166eba1f92800ea7a82c174f02fd121374` |
+| Worker wheel SHA-256 | `maf-sandbox-mcp` 0.3.1, `36d1af36ef6ed6fc174eeedc34a2c5f9a5e6a670134e0f6682d9c35955b079b1` |
+| Compiler manifest | `ghcr.io/sokolaidev/maf-extensions/bicep-avm@sha256:d4c5bb86d5fbadbd020abe3fc8dc24c14fd3ee49b442a0e68e1c7519b4294d04` |
+| Runtime | Ubuntu 24.04 x64, Node v26.8.1, Python 3.13.15, `maf-sandbox` 0.53.1, `maf-sandbox-docker` 0.30.6, `maf-sandbox-bicep` 0.25.1, `mcp` 2.2.0 |
+| Reasoning effort, completion token limit, request limit | `none`, 4096, 32 |
+| Endpoint SHA-256 | `308241e7111832947f4614c87b2bb7f8a135c63fbac6cf5fce09ffa744c635de` |
+| Requested model SHA-256 | `9a7e60cd1c7bb9d5493832103af02aca05272564b29e49852a9a0b5d8d96ec2c` |
+| Response model SHA-256 | `b8be814ffed8fd2f3fc7c660d5f2038c33c02a1d0ed3a6a31e542bb97c23813a` |
+| Smoke report SHA-256 | `dbec06aa2a0f809ac18f8706e012abc84b47803d513f65cea754eeaa1b4c777f` |
+| Live report SHA-256 | `b7fc567b086567350d64010c8bef3b66af63594c9d5a967b6810f7c384850719` |
+
+[#3024](https://github.com/sokolaidev/maf-extensions/issues/3024) remains open. This trial leaves the model's willingness to retry as the first unmet condition. A further trial should follow a change that could affect that decision. The separate [initial retry policy](#fixed-three-attempt-initial-policy-campaign) changes the instruction and cannot qualify the original prompt.
