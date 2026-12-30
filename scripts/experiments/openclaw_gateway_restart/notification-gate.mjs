@@ -1,10 +1,10 @@
 // Diagnostic fixture for one worker restart. The worker and Gateway stay unmodified.
-import { readFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import { createServer, request } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 
 export function staleResponses(trace) {
-  return [...trace.matchAll(/^\d+ POST headers 404 (ping|tools\/call|tools\/list)\n/gm)]
+  return [...trace.matchAll(/^\d+ POST headers 404 (ping|tools\/call|tools\/list) 1\n/gm)]
     .map((match) => match[1]);
 }
 
@@ -49,16 +49,20 @@ export function notificationGate(workerPort, observed, report, timeoutMs = 30_00
       if (method === "GET" && session && session === originalSession && response.statusCode === 404) {
         // A server-side write can finish before the client sees the POST response.
         const deadline = performance.now() + timeoutMs;
+        const closed = () => report("notification closed");
+        downstream.once("close", closed);
         report("notification held");
         while (!downstream.destroyed && !observed()) {
           if (performance.now() >= deadline) {
             report("notification timeout");
+            downstream.off("close", closed);
             downstream.destroy();
             return;
           }
           await delay(10);
         }
         if (downstream.destroyed) return;
+        downstream.off("close", closed);
         report("notification released");
       }
       for (const name of ["content-type", "mcp-protocol-version", "mcp-session-id"]) {
@@ -78,6 +82,9 @@ if (import.meta.main) {
   notificationGate(
     Number(worker),
     () => sawRetryResponse(readFileSync(wire, "utf8")),
-    (event) => console.log(event),
+    (event) => {
+      appendFileSync(wire, Date.now() + " " + event + "\n");
+      console.log(event);
+    },
   ).listen(Number(port), "127.0.0.1");
 }

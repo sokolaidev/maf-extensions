@@ -2,7 +2,6 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { staleResponses } from "./notification-gate.mjs";
 
 const earlyMethod = new Map([
   ["main", "tools/call"],
@@ -12,54 +11,68 @@ const earlyMethod = new Map([
   ["ping", "ping"],
 ]);
 
-const recoverySteps = ["200 initialize", "200 tools/list", "200 tools/call", "200 tools/call"];
+function exchange(method, status, session) {
+  return [
+    `POST sent - ${method} ${method === "initialize" ? 0 : session}`,
+    `POST headers ${status} ${method} ${session}`,
+  ];
+}
 
-function postSteps(trace) {
-  return [...trace.matchAll(/^\d+ POST headers (\d+ (?:ping|initialize|tools\/list|tools\/call))\n/gm)]
-    .map((match) => match[1]);
+const discovery = [...exchange("initialize", 200, 2), ...exchange("tools/list", 200, 2)];
+const call = exchange("tools/call", 200, 2);
+
+function postSteps(lines) {
+  return lines.filter((line) => /^POST (sent|headers) /.test(line)
+    && !/ (server\/discover|notifications\/initialized) \d+$/.test(line));
 }
 
 export function checkWire(variant, timing, wire, gateLog) {
   assert(earlyMethod.has(variant), "unknown build");
   assert(["immediate", "earlyrepeat", "expiry"].includes(timing), "unknown retry timing");
-  const parts = wire.split(" scripted retry selected\n");
-  assert.equal(parts.length, 2, "expected exactly one retry selection");
-  const [before, after] = parts;
-  assert.doesNotMatch(before, / POST headers \d+ tools\/call\n/);
-  assert.doesNotMatch(after, / POST error /);
+  const lines = wire.trimEnd().split("\n").map((line) => line.replace(/^\d+ /, ""));
+  const failed = lines.findIndex((line) => line.startsWith("POST error "));
+  assert.match(lines[failed], /^POST error - (-|tools\/call) 1$/);
+  assert.doesNotMatch(lines.slice(0, failed).join("\n"), /POST headers \d+ tools\/call /);
+  const retry = lines.indexOf("scripted retry selected");
+  assert.ok(retry > failed && lines.lastIndexOf("scripted retry selected") === retry);
   const late = timing === "expiry";
-  const faults = [...before.matchAll(/^\d+ (POST error|GET headers 404) /gm)];
-  assert.deepEqual(faults.map((match) => match[1]),
-    late ? ["POST error", "GET headers 404"] : ["POST error"], "wrong notification ordering");
-  const method = earlyMethod.get(variant);
+  const faults = lines.filter((line) => /^POST error |^GET headers 404 /.test(line));
+  const expired = "GET headers 404 - 1";
+  const expiry = lines.indexOf(expired);
+  const before = lines.slice(failed + 1, retry);
+  const after = lines.slice(retry + 1);
   if (late) {
     assert.equal(gateLog, undefined, "late control must bypass the gate");
-    // Replacement discovery may straddle retry selection. Exclude the initial catalog.
-    const replacement = wire.slice(faults[1].index);
-    assert.deepEqual(staleResponses(replacement), []);
-    assert.doesNotMatch(replacement, / ping\n/);
+    assert.deepEqual(faults, [lines[failed], expired]);
+    assert.ok(failed < expiry && expiry < retry, "wrong notification ordering");
+    assert.deepEqual(postSteps(lines.slice(failed + 1, expiry)), []);
+    // Discovery may straddle selection, but both tool sends must follow both.
+    assert.equal(postSteps(before).some((step) => step.includes(" tools/call ")), false);
+    const steps = postSteps(lines.slice(expiry + 1));
     const recovered = ["notification", "both"].includes(variant);
-    if (recovered) {
-      assert.deepEqual(postSteps(replacement), recoverySteps);
-    } else {
-      assert.doesNotMatch(replacement, / POST headers \d+ tools\/call\n/);
-    }
+    assert.deepEqual(steps, recovered ? [...discovery, ...call, ...call] : discovery.slice(0, steps.length));
     return recovered;
-  } else {
-    assert.doesNotMatch(gateLog, /notification timeout/);
-    if (timing === "earlyrepeat") {
-      assert.match(before, /^notification held before retry$/m);
-      assert.match(gateLog, /notification held/);
-    }
-    // The client may close the held GET as soon as the POST proves expiry.
-    assert.deepEqual(staleResponses(after.split(" GET headers 404 ")[0]), [method]);
-    const expected = ["404 " + method];
-    if (method !== "tools/call") {
-      expected.push(...recoverySteps);
-    }
-    assert.deepEqual(postSteps(after), expected);
-    return method !== "tools/call";
   }
+
+  assert.doesNotMatch(gateLog, /notification timeout/);
+  assert.deepEqual(postSteps(before), []);
+  const method = earlyMethod.get(variant);
+  const stale = exchange(method, 404, 1);
+  const response = lines.indexOf(stale[1]);
+  assert.ok(response > retry);
+  assert.deepEqual(faults, expiry < 0 ? [lines[failed]] : [lines[failed], expired]);
+  if (expiry >= 0) assert.ok(expiry > response, "premature notification expiry");
+  if (timing === "earlyrepeat") {
+    assert.match(gateLog, /notification held/);
+    const held = lines.indexOf("notification held");
+    assert.ok(failed < held && held < retry);
+    assert.deepEqual(lines.filter((line) => line === "notification held"), ["notification held"]);
+    assert.ok(!lines.slice(held + 1, response).some((line) =>
+      /^(notification (closed|released|timeout)|GET error )/.test(line)), "hold ended before POST 404");
+  }
+  const recovered = method !== "tools/call";
+  assert.deepEqual(postSteps(after), recovered ? [...stale, ...discovery, ...call, ...call] : stale);
+  return recovered;
 }
 
 export function checkReport(report, recovered, status) {
@@ -72,6 +85,36 @@ export function checkReport(report, recovered, status) {
     assert.deepEqual(recovery.containers, { created: 2, destroyed: 2 });
   } else {
     assert.equal(report.error_code, "tool-error");
+  }
+}
+
+// Docker and the sample use integer nanoseconds beyond Number's exact range.
+export function parseEvidence(text) {
+  return JSON.parse(text, (key, value, context) =>
+    key === "timeNano" || key === "time_ns" ? BigInt(context.source) : value);
+}
+
+export function checkContainers(events, owner, ready, recovered) {
+  assert.ok(/^[a-f0-9]{32}$/.test(owner), "invalid owner");
+  assert.ok(typeof ready === "bigint" && ready > 0n, "invalid readiness");
+  const created = new Map();
+  const destroyed = new Map();
+  for (const { Type, Action, Actor, timeNano } of events) {
+    assert.ok(Type === "container" && Actor.Attributes["maf-sandbox.scope"] === "openclaw-bicep-" + owner,
+      "unexpected Docker scope");
+    assert.ok(/^[a-f0-9]{64}$/.test(Actor.ID), "invalid container identity");
+    assert.ok(typeof timeNano === "bigint" && timeNano > ready, "execution before readiness");
+    if (Action !== "create" && Action !== "destroy") continue;
+    const times = Action === "create" ? created : destroyed;
+    assert.ok(!times.has(Actor.ID), "duplicate lifecycle event");
+    times.set(Actor.ID, timeNano);
+  }
+  assert.equal(created.size, recovered ? 2 : 0);
+  assert.equal(destroyed.size, created.size);
+  for (const { Actor, timeNano } of events) {
+    const start = created.get(Actor.ID);
+    const end = destroyed.get(Actor.ID);
+    assert.ok(start < end && start <= timeNano && timeNano <= end, "incomplete compiler lifetime");
   }
 }
 
@@ -93,12 +136,16 @@ export function checkScripted(report) {
 if (import.meta.main) {
   const [variant, timing, root, status] = process.argv.slice(2);
   const gate = join(root, "notification-gate.log");
-  const report = JSON.parse(readFileSync(join(root, "report.json"), "utf8"));
+  const report = parseEvidence(readFileSync(join(root, "report.json"), "utf8"));
   checkScripted(report);
   const recovered = checkWire(
     variant, timing, readFileSync(join(root, "wire.log"), "utf8"),
     existsSync(gate) ? readFileSync(gate, "utf8") : undefined,
   );
   checkReport(report, recovered, status);
+  const owner = readFileSync(join(root, "owner", "owner"), "utf8").trim();
+  const finalEvents = readFileSync(join(root, "docker-events.jsonl"), "utf8").trim();
+  checkContainers(finalEvents ? finalEvents.split("\n").map(parseEvidence) : [],
+    owner, report.recovery.events[2].time_ns, recovered);
   console.log(variant, timing, recovered ? "recovered" : "expected tool failure", "cleanup confirmed");
 }

@@ -31,11 +31,11 @@ async function fixture(t, timeout) {
     events.push(event);
     if (event === "notification held") held.resolve();
   }, timeout));
-  const send = (method, session = "old", port = gate, path = "/mcp") =>
+  const send = (method, session = "old", port = gate, path = "/mcp", signal = AbortSignal.timeout(3000)) =>
     fetch("http://127.0.0.1:" + port + path, {
       method,
       headers: { authorization: "Bearer fixture", "mcp-session-id": session },
-      signal: AbortSignal.timeout(3000),
+      signal,
     });
   assert.equal((await send("GET", "old", gate, "/ready")).status, 200);
   assert.equal(await (await send("GET")).text(), ": open\n\n");
@@ -44,9 +44,10 @@ async function fixture(t, timeout) {
 }
 
 test("only complete stale responses after selection can release the notification", () => {
-  const selected = "1 POST headers 404 ping\n2 scripted retry selected\n";
+  const selected = "1 POST headers 404 ping 1\n2 scripted retry selected\n";
   for (const other of [
-    "GET headers 404 ping\n",
+    "GET headers 404 ping 1\n",
+    "POST headers 404 ping 2\n",
     "POST headers 200 ping\n",
     "POST headers 404 ping",
     "POST headers 404 ping/other\n",
@@ -55,8 +56,8 @@ test("only complete stale responses after selection can release the notification
   ]) {
     assert.equal(sawRetryResponse(selected + "3 " + other), false);
   }
-  assert.equal(sawRetryResponse("1 POST headers 404 ping\n"), false);
-  assert.equal(sawRetryResponse(selected + "3 POST headers 404 ping\n"), true);
+  assert.equal(sawRetryResponse("1 POST headers 404 ping 1\n"), false);
+  assert.equal(sawRetryResponse(selected + "3 POST headers 404 ping 1\n"), true);
 });
 
 for (const method of ["tools/list", "tools/call", "ping"]) {
@@ -71,7 +72,7 @@ for (const method of ["tools/list", "tools/call", "ping"]) {
     assert.equal((await send("GET", "other")).status, 404);
     assert.equal((await send("POST")).status, 404);
     assert.deepEqual(events, ["notification held"]);
-    trace("4 POST headers 404 " + method);
+    trace("4 POST headers 404 " + method + " 1");
     assert.equal((await get).status, 404);
     assert.deepEqual(events, ["notification held", "notification released"]);
   });
@@ -107,6 +108,17 @@ test("the proxy relays MCP headers and bodies without forwarding unrelated heade
   assert.equal(response.headers.get("x-worker-only"), null);
   assert.equal(response.headers.get("set-cookie"), null);
   assert.equal(await response.text(), "{}");
+});
+
+test("closing the client during a hold leaves a close marker", async (t) => {
+  const { send, events, held } = await fixture(t, 1000);
+  const controller = new AbortController();
+  const response = send("GET", "old", undefined, undefined, controller.signal);
+  await held;
+  controller.abort();
+  await assert.rejects(response);
+  await t.waitFor(() => assert.ok(events.includes("notification closed")), { timeout: 1000 });
+  assert.deepEqual(events, ["notification held", "notification closed"]);
 });
 
 test("a missing retry fails closed", async (t) => {
@@ -160,7 +172,7 @@ test("a worker restart cannot expose expiry before the stale POST", { timeout: 5
   const post = await send("POST");
   assert.equal(post.status, 404);
   assert.doesNotMatch(wire, /GET headers/);
-  wire += "2 POST headers 404 tools/list\n";
+  wire += "2 POST headers 404 tools/list 1\n";
   assert.equal((await get).status, 404);
   assert.equal((await send("POST", "new")).status, 200);
 });

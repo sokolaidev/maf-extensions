@@ -462,15 +462,19 @@ def select_scripted_retry(root: Path, timing: str) -> None:
     wire = root / "wire.log"
     if timing != "immediate":
         held = timing == "earlyrepeat"
-        log = root / "notification-gate.log" if held else wire
-        marker = "notification held" if held else "GET headers 404"
+        marker = "notification held" if held else "GET headers 404 - 1"
         deadline = time.monotonic() + 15
-        while marker not in log.read_text(encoding="utf-8"):
+        while marker not in (trace := wire.read_text(encoding="utf-8")):
             require(time.monotonic() < deadline, "Missing notification ordering evidence")
             time.sleep(0.01)
+        if held:
+            require(
+                not any(
+                    f"notification {end}" in trace for end in ("closed", "released", "timeout")
+                ),
+                "Notification hold ended before retry",
+            )
     with wire.open("a", encoding="utf-8") as output:
-        if timing == "earlyrepeat":
-            output.write("notification held before retry\n")
         output.write(f"{time.time_ns() // 1_000_000} scripted retry selected\n")
 
 

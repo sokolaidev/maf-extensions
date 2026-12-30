@@ -868,18 +868,21 @@ def test_openclaw_fork_binds_source_catalog_and_runtime(tmp_path, monkeypatch, s
 def test_scripted_retry_issues_one_distinct_call_after_the_failed_result(provider, tmp_path):
     wire = tmp_path / "wire.log"
     wire.touch()
-    (tmp_path / "notification-gate.log").write_text("notification held\n")
     provider.scripted_retry = lambda: agent.select_scripted_retry(tmp_path, "earlyrepeat")
     body = {"messages": messages(record())}
     provider.requests = 1
     first = provider.smoke({"messages": body["messages"][:1]}, TURN, False)
     assert not wire.read_text()
     provider.requests = 2
+    wire.write_text("1 notification held\n2 notification closed\n")
+    with pytest.raises(RuntimeError, match="hold ended"):
+        agent.select_scripted_retry(tmp_path, "earlyrepeat")
+    wire.write_text("1 notification held\n")
     retry = provider.smoke(body, TURN, False)
     assert b"tool_calls" in first and b"tool_calls" in retry and first != retry
     provider.requests = 3
     assert b'"finish_reason": "stop"' in provider.smoke(body, TURN, False)
-    assert wire.read_text().startswith("notification held before retry\n")
+    assert wire.read_text().startswith("1 notification held\n")
     assert wire.read_text().count("scripted retry selected") == 1
 
 
