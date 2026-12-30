@@ -2385,6 +2385,13 @@ def _included_key(base: ReplayView, message: Message) -> str:
     return base.key_cache.key(message, as_included=True, retain=False)
 
 
+def _may_be_record(message: Message) -> bool:
+    return _is_written_record(message) or any(
+        content.type == "function_call" and content.name == RECALL_TOOL_NAME
+        for content in message.contents
+    )
+
+
 def _written_keys(edit: RecordEdit) -> set[str]:
     """Fingerprint the records a merge writes."""
     assert edit.text is not None
@@ -7716,13 +7723,21 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 if built_on is None:
                     built_on = repeats_built_on(self._record_order, repeated, _written_keys)
                 repeat = edit_index not in built_on
-            if repeat and view is None and prerequisites != base.needs_copy:
+            # So is one no copy could be found on.
+            left_out = WalkCount.REPEATED if repeat else None
+            if (
+                left_out is None
+                and edit.text is not None
+                and self._record_stands_between(base, edit, record_indices)
+            ):
+                left_out = WalkCount.SEPARATED
+            if left_out is not None and view is None and prerequisites != base.needs_copy:
                 if self._replay_staging(base, edit, record_indices) is None:
                     view = candidates[prerequisites] = base
                 else:
                     base.needs_copy = prerequisites
-            if repeat and view is not base:
-                counts[WalkCount.REPEATED] += edit_index not in self._batch_compared
+            if left_out is not None and view is not base:
+                counts[left_out] += edit_index not in self._batch_compared
                 continue
             if view is None:
                 # A staged view is a copy of the list, so one is kept; the base costs nothing.
@@ -7744,8 +7759,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         candidates.clear()
                         restored_summaries.clear()
                         changed = True
-            if repeat:
-                counts[WalkCount.REPEATED] += edit_index not in self._batch_compared
+            if left_out is not None:
+                counts[left_out] += edit_index not in self._batch_compared
                 continue
             counts[WalkCount.TRIED] += 1
             matched = self._match_record_edit(view, edit)
@@ -8114,6 +8129,73 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 ):
                     base.possible_members.add(_included_key(base, message))
         return base.possible_members
+
+    @staticmethod
+    def _member_positions(base: ReplayView) -> dict[str, list[int]]:
+        """Where each member :meth:`_possible_record_members` allows stands."""
+        if base.member_positions is None:
+            base.member_positions = {}
+            for index, message in enumerate(base.messages):
+                if not _is_excluded(message):
+                    key = base.message_key(index, retain=False)
+                elif (
+                    message.additional_properties.get(EXCLUDE_REASON_KEY)
+                    == RECORD_DROP_EXCLUDE_REASON
+                ):
+                    continue
+                else:
+                    key = _included_key(base, message)
+                base.member_positions.setdefault(key, []).append(index)
+        return base.member_positions
+
+    def _record_stands_between(
+        self, base: ReplayView, edit: RecordEdit, record_indices: set[int]
+    ) -> bool:
+        """Whether a record that is not one of a merge's stands between the merge's own.
+
+        A window is a run of mergeable records with nothing else mergeable among them, and no
+        candidate of ``base`` takes an included record off the list but the held outputs in
+        ``record_indices``. So the merge cannot be found, and no copy is needed to tell. False
+        where that is not certain: a member that stands in two places or none, or a record
+        between them that is excluded in part or that a merge may not take.
+        """
+        if len(edit.members) < 2:
+            return False
+        standing_at = self._member_positions(base)
+        own: set[int] = set()
+        for member in edit.members:
+            standing = [
+                index for index in standing_at.get(member, ()) if index not in record_indices
+            ]
+            if len(standing) != 1:
+                return False
+            own.update(standing)
+        first, last = min(own), max(own)
+        # Reading the records costs a grouping of the list, so only where one can be there.
+        if not any(
+            index not in own
+            and index not in record_indices
+            and not _is_excluded(base.messages[index])
+            and _may_be_record(base.messages[index])
+            for index in range(first, last)
+        ):
+            return False
+        groups = base.record_groups.get(False)
+        if groups is None:
+            groups = base.record_groups[False] = consolidatable_record_groups(
+                base.messages, replay=True
+            )
+        return any(
+            first < group["start_index"]
+            and group["end_index"] < last
+            and all(
+                index not in own
+                and index not in record_indices
+                and not _is_excluded(base.messages[index])
+                for index in range(group["start_index"], group["end_index"] + 1)
+            )
+            for group in groups
+        )
 
     def _index_record_replacements(self, base: ReplayView) -> RecordReplayIndex:
         messages = base.messages
