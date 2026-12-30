@@ -7823,7 +7823,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 # overridden phase is handed what it always was.
                 known = (
                     {"layout": view.record_layout}
-                    if view.record_layout is not None and self._stock_phases()
+                    if view.record_layout is not None
+                    and self._stock_phases()
+                    and "consolidate_records" not in vars(self.tool_results)
                     else {}
                 )
                 self.tool_results.consolidate_records(

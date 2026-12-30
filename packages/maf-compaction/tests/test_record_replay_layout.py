@@ -104,3 +104,34 @@ async def test_an_overridden_record_phase_is_handed_what_it_always_was() -> None
 
     assert len(applied) == _MERGES
     assert _state(messages) == _state(overridden)
+
+
+async def test_an_override_on_the_instance_is_handed_what_it_always_was(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One set on the strategy itself is no class's, so the check of the phases misses it."""
+    edits, shed = await _journal()
+    stock, messages = _restored(edits, shed)
+    cold, overridden = _restored(edits, shed)
+    consolidate = cold.tool_results.consolidate_records
+    applied: list[int] = []
+
+    def host(
+        messages: list[Message],
+        groups: list[dict[str, Any]],
+        text: Any,
+        *,
+        replay: bool = False,
+        keys: Any = None,
+        lineage: str | None = None,
+    ) -> None:
+        applied.append(len(groups))
+        consolidate(messages, groups, text, replay=replay, keys=keys, lineage=lineage)
+
+    monkeypatch.setattr(cold.tool_results, "consolidate_records", host)
+
+    assert stock._replay_record_edits(messages)
+    assert cold._replay_record_edits(overridden)
+
+    assert len(applied) == _MERGES
+    assert _state(messages) == _state(overridden)
