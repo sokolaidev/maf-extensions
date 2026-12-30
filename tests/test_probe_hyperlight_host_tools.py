@@ -326,6 +326,7 @@ def test_reuse_policies_are_closed_and_drained_after_worker_retirement(monkeypat
             return not self.retired
 
         def close(self):
+            self.exit_before_cleanup = self.poll()
             self.retired = True
             if failure in {"retirement", "both_cleanup"}:
                 raise OSError("worker retirement failed")
