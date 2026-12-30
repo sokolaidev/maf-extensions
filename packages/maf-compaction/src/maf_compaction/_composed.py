@@ -2304,7 +2304,8 @@ RECORD_VALUES_HEADING: Final[str] = "Values to keep:"
 #: What a merge prompt says of that list. The values are the records' text, so they stay out of it.
 RECORD_VALUES_INSTRUCTION: Final[str] = (
     f' Behind the records, under "{RECORD_VALUES_HEADING}", are exact values taken from them, one '
-    "to a line. The record must contain each of them exactly as written there."
+    "to a line. The record must contain every one of them exactly as written there. Do not copy "
+    "the list itself or its heading into the record."
 )
 
 
