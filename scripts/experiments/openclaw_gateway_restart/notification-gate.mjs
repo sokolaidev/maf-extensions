@@ -65,7 +65,7 @@ export function notificationGate(workerPort, observed, report, timeoutMs = 30_00
         const value = response.headers[name];
         if (value !== undefined) downstream.setHeader(name, value);
       }
-      downstream.writeHead(response.statusCode);
+      downstream.statusCode = response.statusCode;
       downstream.flushHeaders();
       response.pipe(downstream);
     });
