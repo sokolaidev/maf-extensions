@@ -774,6 +774,11 @@ def _called_function_names(messages: Sequence[Message], group: dict[str, Any]) -
     )
 
 
+#: Between the results of one group. A blank line, so that the last line of one and the first of
+#: the next are not neighbours: two results that start with a number are not a numbered file.
+_RESULT_SEPARATOR: Final[str] = "\n\n"
+
+
 def _group_result_text(messages: Sequence[Message], group: dict[str, Any]) -> str:
     """Return everything the tools in one group returned, concatenated.
 
@@ -795,7 +800,7 @@ def _group_result_text(messages: Sequence[Message], group: dict[str, Any]) -> st
                 parts.append(
                     content.result if isinstance(content.result, str) else str(content.result)
                 )
-    return "\n".join(parts)
+    return _RESULT_SEPARATOR.join(parts)
 
 
 def _table_rows(text: str) -> dict[int, tuple[str, str]]:
@@ -920,7 +925,34 @@ def _read_coverage_text(text: str) -> str:
     return "".join(parts)
 
 
-def _tokens(text: str, *, fold_case: bool = True) -> list[str]:
+#: A line as a tool that numbers a file's lines returns it: the number, a tab, the line. The
+#: first line of a JSON string stands behind its quote.
+#: No longer number is a line's, and ``int`` refuses one of thousands of digits.
+_NUMBERED_LINE: Final[re.Pattern[str]] = re.compile(r'(?:^|")(\d{1,9})\t', re.MULTILINE)
+
+
+def _without_line_numbers(text: str) -> str:
+    """Return ``text`` without the numbers in front of neighbouring lines that count up by one.
+
+    A lone numbered line keeps its number: nothing tells it from a row that starts with a value.
+    """
+    if "\t" not in text:
+        return text
+    found = list(_NUMBERED_LINE.finditer(text))
+    numbering: set[int] = set()
+    for at, (line, after) in enumerate(pairwise(found)):
+        neighbours = text.find("\n", line.end()) + 1 == after.start(1)
+        if neighbours and int(after[1]) == int(line[1]) + 1:
+            numbering |= {at, at + 1}
+    kept: list[str] = []
+    end = 0
+    for at in sorted(numbering):
+        kept.append(text[end : found[at].start(1)])
+        end = found[at].end()
+    return "".join([*kept, text[end:]])
+
+
+def _tokens(text: str, *, fold_case: bool = True, line_numbers: bool = True) -> list[str]:
     """Split ``text`` into the words a record and a tool result can be compared through.
 
     Split on whitespace and :data:`RECORD_VALUE_SEPARATORS`, stripping punctuation from both
@@ -963,12 +995,16 @@ def _tokens(text: str, *, fold_case: bool = True) -> list[str]:
 
     Keyword Args:
         fold_case: Lowercase each token.
+        line_numbers: Read the line numbers a tool put in front of a file's lines. They are
+            looked for once the text is decoded, where the tabs behind them can be seen.
 
     Returns:
         The tokens, in order, duplicates included.
     """
     if "\\" in text:
         text = _read_coverage_text(text)
+    if not line_numbers:
+        text = _without_line_numbers(text)
     found: list[str] = []
     for piece in text.translate(_SEPARATOR_TABLE).split():
         token = piece.strip(string.punctuation)
@@ -980,7 +1016,7 @@ def _tokens(text: str, *, fold_case: bool = True) -> list[str]:
     return found
 
 
-def _distinctive_tokens(text: str) -> set[str]:
+def _distinctive_tokens(text: str, *, line_numbers: bool = True) -> set[str]:
     """Return the tokens in ``text`` that look like values nothing could reconstruct.
 
     **The rule.** Tokenise with :func:`_tokens`, then keep what is at least
@@ -1010,40 +1046,17 @@ def _distinctive_tokens(text: str) -> set[str]:
     Args:
         text: Tool result text to read.
 
+    Keyword Args:
+        line_numbers: As :func:`_tokens` takes it.
+
     Returns:
         The distinctive tokens, case kept, without duplicates.
     """
     return {
         token
-        for token in _tokens(text, fold_case=False)
+        for token in _tokens(text, fold_case=False, line_numbers=line_numbers)
         if len(token) >= _MIN_DISTINCTIVE_LENGTH and any(map(str.isdigit, token))
     }
-
-
-#: A line as a tool that numbers a file's lines returns it: the number, a tab, the line.
-#: No longer number is a line's, and ``int`` refuses one of thousands of digits.
-_NUMBERED_LINE: Final[re.Pattern[str]] = re.compile(r"^(\d{1,9})\t", re.MULTILINE)
-
-
-def _without_line_numbers(text: str) -> str:
-    """Return ``text`` without the numbers in front of neighbouring lines that count up by one.
-
-    A lone numbered line keeps its number: nothing tells it from a row that starts with a value.
-    """
-    if "\t" not in text:
-        return text
-    found = list(_NUMBERED_LINE.finditer(text))
-    numbering: set[int] = set()
-    for at, (line, after) in enumerate(pairwise(found)):
-        neighbours = text.find("\n", line.end()) + 1 == after.start()
-        if neighbours and int(after[1]) == int(line[1]) + 1:
-            numbering |= {at, at + 1}
-    kept: list[str] = []
-    end = 0
-    for at in sorted(numbering):
-        kept.append(text[end : found[at].start()])
-        end = found[at].end()
-    return "".join([*kept, text[end:]])
 
 
 def result_values(text: str) -> set[str]:
@@ -1053,7 +1066,7 @@ def result_values(text: str) -> set[str]:
     of the lines: they say where a line stood, and a record that quoted them would hold the
     numbers in place of what the lines say.
     """
-    return _distinctive_tokens(_without_line_numbers(text))
+    return _distinctive_tokens(text, line_numbers=False)
 
 
 type _RecordCandidate = tuple[dict[str, Any], tuple[str, ...], frozenset[str]]
@@ -1192,7 +1205,7 @@ def _settled_target_texts(
         )
         taken = matched and not refetchable_group((call, result), refetchable)
         # Joined as :func:`_group_result_text` joins a group's results.
-        text = "\n".join(cast(str, answer.result) for answer in result.contents)
+        text = _RESULT_SEPARATOR.join(cast(str, answer.result) for answer in result.contents)
         yield i, text if taken else None
 
 

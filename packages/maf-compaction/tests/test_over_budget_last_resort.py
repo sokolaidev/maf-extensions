@@ -720,10 +720,10 @@ def test_coverage_reads_each_record_once_however_drops_and_groups_interleave(
     record_text = sum(len(_body(index)) for index in range(rounds))
     read: list[int] = []
 
-    def counting(text: str, *, fold_case: bool = True) -> list[str]:
+    def counting(text: str, *, fold_case: bool = True, **options: bool) -> list[str]:
         if not fold_case:
             read.append(len(text))
-        return _record_tokens(text, fold_case=fold_case)
+        return _record_tokens(text, fold_case=fold_case, **options)
 
     monkeypatch.setattr("maf_compaction._toolsummary._tokens", counting)
     verdicts = _strategy(100_000).tool_results.judge_record(

@@ -25,6 +25,7 @@ from maf_compaction._toolsummary import (
     _distinctive_tokens,
     _ResultTokenCache,
     _table_rows,
+    result_values,
 )
 
 TOKENIZER = CharacterEstimatorTokenizer()
@@ -124,9 +125,7 @@ def test_result_token_cache_evicts_the_least_recently_used_and_skips_oversized_e
     cache = _ResultTokenCache(max_bytes=1600)
     first, second, third = "SKU-100", "SKU-200", "SKU-300"
     oversized = "SKU-" + "0" * 2000
-    with patch(
-        "maf_compaction._toolsummary._distinctive_tokens", wraps=_distinctive_tokens
-    ) as tokenize:
+    with patch("maf_compaction._toolsummary.result_values", wraps=result_values) as tokenize:
         for text in (first, second, first, third, oversized, oversized, first, second):
             assert cache.tokens(text) == {text}
         assert tokenize.call_args_list == [
@@ -140,16 +139,14 @@ def test_concurrent_misses_charge_one_cache_entry():
 
     def tokenize(text):
         both_missed.wait(timeout=5)
-        return _distinctive_tokens(text)
+        return result_values(text)
 
     with (
-        patch("maf_compaction._toolsummary._distinctive_tokens", side_effect=tokenize),
+        patch("maf_compaction._toolsummary.result_values", side_effect=tokenize),
         ThreadPoolExecutor(max_workers=2) as workers,
     ):
         assert list(workers.map(cache.tokens, ["SKU-100", "SKU-100"])) == [{"SKU-100"}] * 2
-    with patch(
-        "maf_compaction._toolsummary._distinctive_tokens", wraps=_distinctive_tokens
-    ) as tokenize_once:
+    with patch("maf_compaction._toolsummary.result_values", wraps=result_values) as tokenize_once:
         assert cache.tokens("SKU-200") == {"SKU-200"}
         assert cache.tokens("SKU-100") == {"SKU-100"}
         tokenize_once.assert_called_once_with("SKU-200")

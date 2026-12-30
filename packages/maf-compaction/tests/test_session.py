@@ -66,9 +66,9 @@ from maf_compaction._session import SNAPSHOT_VERSION
 from maf_compaction._toolsummary import (
     PRESERVE_REASON_UNRECORDED,
     RECORD_MARKER,
-    _distinctive_tokens,
     _Reforce,
     build_record_message,
+    result_values,
 )
 
 pytestmark = pytest.mark.anyio
@@ -153,9 +153,7 @@ def test_fresh_stacks_reuse_result_tokens_and_detect_changed_content(composed):
         lambda: build_stack(composed=composed), max_cached_sessions=0
     )
     session = AgentSession(session_id="restore")
-    with patch(
-        "maf_compaction._toolsummary._distinctive_tokens", wraps=_distinctive_tokens
-    ) as tokenize:
+    with patch("maf_compaction._toolsummary.result_values", wraps=result_values) as tokenize:
         for value in ("SKU-100", "SKU-100", "sku-100", "prose", "prose"):
             messages = [
                 Message("user", ["Look this up."]),
