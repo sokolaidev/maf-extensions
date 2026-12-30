@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.17.0](https://github.com/sokolaidev/maf-extensions/compare/maf-cachebench-v0.16.3...maf-cachebench-v0.17.0) (2026-12-30)
+
+
+### Features
+
+* **maf-compaction:** a record merge is told which values it must keep ([#3778](https://github.com/sokolaidev/maf-extensions/issues/3778)) ([5206525](https://github.com/sokolaidev/maf-extensions/commit/52065258b08ec5e09f1e6d3dc791e013f48f25d1))
+
+
+### Fixes
+
+* require maf-compaction 0.48.0 in the dependents, and admit the 0.48 line ([#3783](https://github.com/sokolaidev/maf-extensions/issues/3783)) ([cc0250a](https://github.com/sokolaidev/maf-extensions/commit/cc0250a729424bedfed53297f4f5ab0e0d0d17f5))
+
 ## [0.16.3](https://github.com/sokolaidev/maf-extensions/compare/maf-cachebench-v0.16.2...maf-cachebench-v0.16.3) (2026-12-29)
 
 
