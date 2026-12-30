@@ -15,6 +15,7 @@ from openshell_credential_lifecycle import (
     HTTPSRefreshProfile,
     OriginJournal,
     ProviderCleanup,
+    credential_window_outcome,
     current_provider_status,
     generation_interruption,
     grant_expiry,
@@ -490,6 +491,77 @@ async def wait_for_retry_schedule(issuer, profile, client, baseline, window):
     raise RuntimeError("worker failure and retry schedule did not converge")
 
 
+async def measure_grant_cutover(window, initial, replace, sample, save):
+    """Sample the saved file across grant replacement, including a refusal after the mint."""
+    attempts = window["attempts"] = []
+    window.update(last_delivery=None, first_refusal=None, revival=None)
+
+    async def observe():
+        unexpired(initial)
+        attempt, request = await sample(window, "saved", "/provider/ok", track_interruptions=True)
+        request["authorization_sha256"] = initial["authorization_sha256"]
+        result = credential_window_outcome(attempt, request)
+        attempt["outcome"] = result
+        index = len(attempts) - 1
+        if result == "refused" and window["first_refusal"] is None:
+            window["first_refusal"] = index
+        if attempt["origin_events"]:
+            if window["first_refusal"] is not None:
+                window["revival"] = index
+                save()
+                raise RuntimeError("saved reference revived during reauthorization")
+            window["last_delivery"] = index
+        save()
+        return result
+
+    if await observe() != "delivered":
+        raise RuntimeError("missing saved delivery immediately before reauthorization")
+    started = time.monotonic()
+    wall = time.time()
+    replacement = asyncio.create_task(replace())
+    try:
+        while time.monotonic() - started < 30:
+            result = await observe()
+            elapsed = time.monotonic() - started
+            if elapsed > 30 or abs(time.time() - wall - elapsed) > 2:
+                raise RuntimeError("unreliable reauthorization window timing")
+            if replacement.done():
+                fresh = replacement.result()
+                minted = round(fresh["at"] * 1e9)
+                last = attempts[-1]
+                if (
+                    result == "refused"
+                    and window["first_refusal"] < len(attempts) - 1
+                    and last["started_unix_ns"] >= minted + 15_000_000_000
+                ):
+                    break
+            await asyncio.sleep(0.2)
+        else:
+            raise RuntimeError("saved refusal not confirmed within reauthorization window")
+    finally:
+        # A failed sample must not race a controller mutation against provider teardown.
+        await replacement
+
+    if not (
+        window["configure_started_unix_ns"]
+        <= window["configure_acknowledged_unix_ns"]
+        <= minted
+        <= window["rotate_acknowledged_unix_ns"]
+    ):
+        raise RuntimeError("replacement mint outside controller interval")
+    if not any(minted < row["started_unix_ns"] < minted + 15_000_000_000 for row in attempts):
+        raise RuntimeError("missed the reauthorization window")
+    delivery = attempts[window["last_delivery"]]
+    refusal = attempts[window["first_refusal"]]
+    window.update(
+        minted_at=fresh["at"],
+        last_delivery_start_after_mint_ns=delivery["started_unix_ns"] - minted,
+        first_refusal_after_mint_ns=refusal["ended_unix_ns"] - minted,
+    )
+    save()
+    return fresh
+
+
 async def measure_credential_recovery(fixture, ip, ca_file, gateway, *, admin_token):
     """Use a separate provider and sandbox for each recovery trial."""
     origin = OriginJournal()
@@ -699,6 +771,48 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                             boundary=boundary,
                         )
 
+            async def sample(row, slot, path, *, track_interruptions):
+                await reconcile(expected=[])
+                target = path + "?case=" + uuid.uuid4().hex
+                started = time.time_ns()
+                observed = await execute(
+                    reference_program(
+                        profile.env_key, paths.get(slot), url=f"https://{host}:8443{target}"
+                    )
+                )
+                ended = time.time_ns()
+                events = await reconcile()
+                attempt = {
+                    "observation": observed,
+                    "origin_events": events,
+                    "started_unix_ns": started,
+                    "ended_unix_ns": ended,
+                }
+                row["attempts"].append(attempt)
+                fixture.save()
+                digest = evidence["references"][slot] if slot else hashlib.sha256(b"").hexdigest()
+                if observed.get("reference_sha256") != digest:
+                    raise RuntimeError("saved credential reference changed")
+                for value in guarded_mints:
+                    unexpired(value)
+                request = {
+                    "method": "GET",
+                    "path": target,
+                    "host": host + ":8443",
+                    "port": 8443,
+                    "authorization_sha256": "" if slot else None,
+                }
+                if (
+                    track_interruptions
+                    and not events
+                    and observed["guest"] == {"error": "RemoteDisconnected", "errno": None}
+                ):
+                    attempt["generation_interruptions"] = await asyncio.to_thread(
+                        generation_interruption, interruption_owner, host, started, ended
+                    )
+                    fixture.save()
+                return attempt, request
+
             async def check(
                 label, slot, expected, *, path="/provider/ok", converge=False, expired=False
             ):
@@ -710,56 +824,17 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                     for value in guarded_mints:
                         unexpired(value)
                     await attest(expired=expired)
-                    await reconcile(expected=[])
-                    target = path + "?case=" + uuid.uuid4().hex
-                    started = time.time_ns()
-                    observed = await execute(
-                        reference_program(
-                            profile.env_key, paths.get(slot), url=f"https://{host}:8443{target}"
-                        )
-                    )
-                    ended = time.time_ns()
-                    events = await reconcile()
-                    attempt = {
-                        "observation": observed,
-                        "origin_events": events,
-                        "matched": False,
-                        "started_unix_ns": started,
-                        "ended_unix_ns": ended,
-                    }
-                    row["attempts"].append(attempt)
-                    fixture.save()
-                    digest = (
-                        evidence["references"][slot] if slot else hashlib.sha256(b"").hexdigest()
-                    )
-                    if observed.get("reference_sha256") != digest:
-                        raise RuntimeError("saved credential reference changed")
-                    for value in guarded_mints:
-                        unexpired(value)
-                    request = {
-                        "method": "GET",
-                        "path": target,
-                        "host": host + ":8443",
-                        "port": 8443,
-                        "authorization_sha256": "" if slot else None,
-                    }
-                    try:
-                        actual = classify(observed["guest"], events, request, issuer.journal())
-                    except RuntimeError:
-                        if (
-                            not converge
-                            or events
-                            or observed["guest"] != {"error": "RemoteDisconnected", "errno": None}
-                        ):
-                            raise
-                        closures = await asyncio.to_thread(
-                            generation_interruption, interruption_owner, host, started, ended
-                        )
-                        attempt["generation_interruptions"] = closures
-                        fixture.save()
-                        if len(closures) != 1:
-                            raise
+                    attempt, request = await sample(row, slot, path, track_interruptions=converge)
+                    attempt["matched"] = False
+                    if len(attempt.get("generation_interruptions", [])) == 1:
                         actual = "generation_interruption"
+                    else:
+                        actual = classify(
+                            attempt["observation"]["guest"],
+                            attempt["origin_events"],
+                            request,
+                            issuer.journal(),
+                        )
                     attempt["result"] = actual
                     # Two advancing post-traffic reports exclude a cached pre-traffic receipt.
                     await attest(expired=expired)
@@ -819,8 +894,6 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
 
                 gateway_expiry = grant_expiry(initial, retained) if before_expiry else None
                 if gateway_expiry is not None:
-                    if issuer.journal() != failed:
-                        raise RuntimeError("unexpected issuer request before grant replacement")
                     unexpired(initial)
                 else:
                     # Leave room for advancing runtime reports and the 35-second expiry guard.
@@ -834,9 +907,22 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                         record=record,
                         lead_seconds=65,
                     )
-                fresh = await replace_rejected_grant(
-                    client, profile, initial, failed, minted=mint, record=record
-                )
+                window = {} if before_expiry else None
+
+                async def replace_grant():
+                    if issuer.journal() != failed:
+                        raise RuntimeError("unexpected issuer request before grant replacement")
+                    return await replace_rejected_grant(
+                        client, profile, initial, failed, minted=mint, record=record, window=window
+                    )
+
+                if window is None:
+                    fresh = await replace_grant()
+                else:
+                    evidence["reauthorization_window"] = window
+                    fresh = await measure_grant_cutover(
+                        window, initial, replace_grant, sample, fixture.save
+                    )
                 current_target = await asyncio.to_thread(authority.refresh_target, current_target)
                 await attest()
                 if await capture("replacement") == evidence["references"]["saved"]:

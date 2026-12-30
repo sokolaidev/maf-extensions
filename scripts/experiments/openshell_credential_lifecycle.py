@@ -339,7 +339,7 @@ def unexpired(mint, *, now=None):
         raise RuntimeError("revocation observation is too close to token expiry")
 
 
-def detach_outcome(attempt, request):
+def credential_window_outcome(attempt, request):
     """Distinguish origin delivery, explicit credential refusal and an interrupted request."""
     observed = attempt["observation"]["guest"]
     events = attempt["origin_events"]
@@ -352,7 +352,7 @@ def detach_outcome(attempt, request):
             return "delivered_before_disconnect"
         if not events and len(attempt["generation_interruptions"]) == 1:
             return "generation_interruption"
-    raise RuntimeError("unattributed detach window traffic")
+    raise RuntimeError("unattributed credential window traffic")
 
 
 async def measure_detach_window(cleanup, window, sample, mint, save):
@@ -365,7 +365,7 @@ async def measure_detach_window(cleanup, window, sample, mint, save):
         while not installation.done() and len(attempts) < 48:
             attempt, request = await sample()
             attempts.append(attempt)
-            attempt["outcome"] = detach_outcome(attempt, request)
+            attempt["outcome"] = credential_window_outcome(attempt, request)
             save()
             await asyncio.wait({installation}, timeout=0.2)
     finally:
@@ -389,7 +389,7 @@ async def measure_detach_window(cleanup, window, sample, mint, save):
             window["first_refusal_after_ack_ns"] = end - acknowledged
     post, request = await sample()
     window["post_revocation"] = post
-    post["outcome"] = detach_outcome(post, request)
+    post["outcome"] = credential_window_outcome(post, request)
     if post["outcome"] != "refused":
         raise RuntimeError("expected credential refusal after observed revocation")
     if window["first_refusal_after_ack_ns"] is None:
@@ -1114,11 +1114,15 @@ async def reject_grant(client, profile, initial, *, record):
     return failed, status
 
 
-async def replace_rejected_grant(client, profile, initial, failed, *, minted, record):
+async def replace_rejected_grant(client, profile, initial, failed, *, minted, record, window=None):
     """Require explicit configuration before minting the replacement bearer."""
     issuer = profile.token_issuer
     issuer.replace_grant()
+    if window is not None:
+        window["configure_started_unix_ns"] = time.time_ns()
     await asyncio.to_thread(profile.configure_refresh, client)
+    if window is not None:
+        window["configure_acknowledged_unix_ns"] = time.time_ns()
     configured = await asyncio.to_thread(profile.refresh_status, client)
     if (
         configured.status != "configured"
@@ -1130,6 +1134,8 @@ async def replace_rejected_grant(client, profile, initial, failed, *, minted, re
         raise RuntimeError("replacement grant configuration not confirmed")
     record("barriers", {"grant_configured": 2, **protobuf_evidence(configured, "status")})
     await asyncio.to_thread(profile.rotate, client)
+    if window is not None:
+        window["rotate_acknowledged_unix_ns"] = time.time_ns()
     replacement = await minted(initial["generation"])
     if (
         issuer.journal() != [*failed, replacement]
