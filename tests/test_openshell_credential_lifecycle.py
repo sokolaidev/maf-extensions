@@ -1254,7 +1254,7 @@ def test_detach_window_preserves_request_intervals_and_requires_fresh_refusal(pr
         assert window["first_refusal_after_ack_ns"] == 99
 
 
-def test_detach_disconnect_never_counts_as_refusal(probe):
+def test_credential_window_disconnect_never_counts_as_refusal(probe):
     request = {"authorization_sha256": "current"}
     attempt = {
         "observation": {"guest": {"error": "RemoteDisconnected", "errno": None}},
@@ -1262,11 +1262,11 @@ def test_detach_disconnect_never_counts_as_refusal(probe):
         "generation_interruptions": [],
     }
     with pytest.raises(RuntimeError, match="unattributed"):
-        probe.detach_outcome(attempt, request)
+        probe.credential_window_outcome(attempt, request)
     attempt["generation_interruptions"] = [{"signal": "closure"}]
-    assert probe.detach_outcome(attempt, request) == "generation_interruption"
+    assert probe.credential_window_outcome(attempt, request) == "generation_interruption"
     attempt["origin_events"] = [request]
-    assert probe.detach_outcome(attempt, request) == "delivered_before_disconnect"
+    assert probe.credential_window_outcome(attempt, request) == "delivered_before_disconnect"
 
 
 def test_control_retry_budget_is_bounded_and_retained(probe, monkeypatch):

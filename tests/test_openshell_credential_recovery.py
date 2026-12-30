@@ -626,7 +626,10 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
             return json.dumps(self.hit).encode()
 
     def urlopen(request, **kwargs):
-        case = fixture.report[section]["cases"][-1]
+        report = fixture.report[section]
+        case = report["cases"][-1]
+        if case["case"] == "saved_after_restart" and "reauthorization_window" in report:
+            case = {"case": "cutover", "attempts": report["reauthorization_window"]["attempts"]}
         if fault == "interruption" and case["case"] in INTERRUPTED_CASES and not case["attempts"]:
             raise http.client.RemoteDisconnected("supervisor disconnected")
         url = urlsplit(request.full_url)
@@ -664,6 +667,25 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
                 refusal = "credential_unavailable"
             if fault == "revived" and case["case"] == "expired_after_reauthorization":
                 refusal = None
+            if case["case"] == "cutover":
+                assert reference == "openshell:resolve:epoch-1" and url.path == "/provider/ok"
+                baseline = not case["attempts"]
+                since = clock.time() - mints[1]["at"] if len(mints) == 2 else -1
+                refusal = None
+                if baseline and fault == "no_baseline":
+                    refusal = "credential_unavailable"
+                if since >= 3 and fault != "no_cutover":
+                    refusal = "credential_unavailable"
+                    if fault == "window_revival" and since >= 9:
+                        refusal = None
+                    if fault == "window_leak":
+                        hits.append({"path": url.path})
+                    if fault == "other_refusal":
+                        refusal = "credential_endpoint_mismatch"
+                if since == 2 and fault in ("window_interrupted", "unknown_disconnect"):
+                    raise http.client.RemoteDisconnected("disconnected")
+                if since == 1 and fault == "window_expired":
+                    clock.time = lambda: mints[0]["expires_at"]
             if case["case"] == "saved_after_restart":
                 if fault == "saved_unavailable":
                     refusal = "credential_unavailable"
@@ -722,6 +744,12 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
             "path": url.path + "?" + url.query,
             "authorization_sha256": mints[-1]["authorization_sha256"] if reference else None,
         }
+        if case["case"] == "cutover":
+            if fault != "fresh_on_saved":
+                hit["authorization_sha256"] = mints[0]["authorization_sha256"]
+            if fault == "disconnect_after_hit" and len(mints) == 2:
+                hits.append(hit)
+                raise http.client.RemoteDisconnected("disconnected")
         if fault == "implicit_bearer" and case["case"] == "anonymous_after_reauthorization":
             hit["authorization_sha256"] = mints[-1]["authorization_sha256"]
         if case["case"] == "replacement_grant_reaches_origin":
@@ -893,6 +921,8 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
 
     def interruption(observer, host, started, ended):
         assert observer["sandbox_id"] == owner["sandbox_id"]
+        if fault == "unknown_disconnect":
+            return []
         expected = "supervisor" if state["replaced"] else "launch-supervisor"
         assert observer["containers"] == [expected]
         return [{"signal": "relay_closed_for_policy_generation_change"}]
@@ -934,7 +964,11 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
 
         async def advance(seconds):
             nonlocal now
-            now += seconds
+            now += 1 if before_expiry else seconds
+            if fault == "window_gap" and len(mints) == 2 and now == mints[-1]["at"] + 1:
+                now += 15
+            if fault == "window_clock":
+                clock.time = lambda: now - 5
             if fault == "retry_wait" and now > 1120:
                 failures.append(dict(failures[0]))
 
@@ -1323,6 +1357,16 @@ def test_rejected_grant_survives_restart_until_explicit_reauthorization(
         ("saved_unavailable", "saved_after_restart"),
         ("retry_before_replacement", "unexpected issuer request before"),
         ("original_grant", "distinct bearer"),
+        ("no_baseline", "missing saved delivery"),
+        ("fresh_on_saved", "unattributed credential window"),
+        ("other_refusal", "unattributed credential window"),
+        ("window_leak", "unattributed credential window"),
+        ("unknown_disconnect", "unattributed credential window"),
+        ("window_expired", "too close to token expiry"),
+        ("window_clock", "unreliable reauthorization window"),
+        ("window_gap", "missed the reauthorization window"),
+        ("window_revival", "saved reference revived"),
+        ("no_cutover", "saved refusal not confirmed"),
         ("same_reference", "reused the saved reference"),
         ("saved_refused_before_delivery", "saved_refused_before_delivery"),
         ("original_bearer", "replacement_grant_reaches_origin"),
@@ -1347,10 +1391,19 @@ def test_restart_reauthorization_refuses_saved_reference_while_unexpired(
         expected_error=error,
     )
     if error is not None:
+        if fault == "window_revival":
+            measurement = report["reauthorization_window"]
+            assert measurement["revival"] > measurement["first_refusal"]
+            assert measurement["attempts"][measurement["revival"]]["outcome"] == "delivered"
         return
     assert events.count("attach") == 1
     window = events[events.index("reject-grant") : events.index("detach")]
-    assert [event for event in window if event != "attest"] == [
+    assert (
+        window.index("saved_after_restart")
+        < window.index("cutover")
+        < window.index("replace-grant")
+    )
+    assert [event for event in window if event not in ("attest", "cutover")] == [
         "reject-grant",
         "failure-target",
         "replace",
@@ -1374,10 +1427,50 @@ def test_restart_reauthorization_refuses_saved_reference_while_unexpired(
         "anonymous",
         "credential_unavailable",
     ]
+    measurement = report["reauthorization_window"]
+    attempts = measurement["attempts"]
+    assert attempts[0]["ended_unix_ns"] <= measurement["configure_started_unix_ns"]
+    assert measurement["configure_started_unix_ns"] <= measurement["configure_acknowledged_unix_ns"]
+    minted = measurement["minted_at"] * 1e9
+    assert (
+        measurement["configure_acknowledged_unix_ns"]
+        <= minted
+        <= measurement["rotate_acknowledged_unix_ns"]
+    )
+    assert measurement["last_delivery_start_after_mint_ns"] == 2_000_000_000
+    assert measurement["first_refusal_after_mint_ns"] == 3_000_000_000
+    assert measurement["revival"] is None
+    assert attempts[measurement["last_delivery"]]["outcome"] == "delivered"
+    assert attempts[measurement["first_refusal"]]["outcome"] == "refused"
+    assert attempts[-1]["started_unix_ns"] >= minted + 15_000_000_000
+    assert attempts[-1]["outcome"] == "refused"
     (expiry,) = [row for row in report["barriers"] if "refusal_confirmed_at" in row]
     assert expiry["issuer_expires_at"] == expiry["gateway_expires_at"] == 1300
-    assert expiry["remaining_seconds"] == 300
+    assert 35 < expiry["remaining_seconds"] <= 285
     assert report["references"]["saved"] != report["references"]["replacement"]
+
+
+@pytest.mark.parametrize(
+    ("fault", "outcome"),
+    [
+        ("window_interrupted", "generation_interruption"),
+        ("disconnect_after_hit", "delivered_before_disconnect"),
+    ],
+)
+def test_cutover_disconnect_is_never_refusal(probe, monkeypatch, tmp_path, fault, outcome):
+    report, _ = run_trial(
+        probe,
+        monkeypatch,
+        tmp_path,
+        fault,
+        section="restart_reauthorization_before_expiry",
+        expected_error=None,
+    )
+    window = report["reauthorization_window"]
+    assert window["attempts"][window["first_refusal"] - 1]["outcome"] == outcome
+    assert window["first_refusal_after_mint_ns"] == 3_000_000_000
+    expected = 1 if fault == "window_interrupted" else 2
+    assert window["last_delivery_start_after_mint_ns"] == expected * 1_000_000_000
 
 
 def desired(revision=2):
