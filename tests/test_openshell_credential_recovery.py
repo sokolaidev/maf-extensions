@@ -784,6 +784,67 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
 
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
 
+    class TransportGuest:
+        def __init__(self, sandbox, key, *, persistent_files, record):
+            assert before_expiry and state["replaced"] and persistent_files
+
+        async def start(self, *, saved_path):
+            events.append("start-transport")
+            saved = (tmp_path / Path(saved_path).name).read_bytes()
+            digest = hashlib.sha256(saved).hexdigest()
+            return {"reference_sha256": "wrong" if fault == "wrong_transport_file" else digest}
+
+        async def command(self, *, operation, url, source):
+            assert source == "original"
+            target = urlsplit(url)
+            assert target.path == "/provider/ok"
+            events.append(operation)
+            self.operation = operation
+            self.hit = {
+                "method": "GET",
+                "host": target.netloc,
+                "port": target.port,
+                "path": target.path + "?" + target.query,
+                "origin_connection": ("b" if operation == "hold" else "a") * 32,
+                "authorization_sha256": mints[0]["authorization_sha256"],
+            }
+            if operation == "reuse":
+                assert "release" in events
+                if fault == "idle_new_bearer":
+                    self.hit["authorization_sha256"] = mints[1]["authorization_sha256"]
+                elif fault not in ("idle_delivery", "idle_delivery_disconnect"):
+                    return
+            hits.append(self.hit)
+
+        async def request_result(self, source):
+            if self.operation == "hold":
+                assert "release" in events
+                if fault == "held_disconnect":
+                    return {"guest": {"closed_during_request": "RemoteDisconnected"}}
+            if self.operation == "reuse":
+                if fault in ("idle_disconnect", "idle_delivery_disconnect"):
+                    return {"guest": {"closed_during_request": "RemoteDisconnected"}}
+                if fault not in ("idle_delivery", "idle_new_bearer"):
+                    return {"guest": {"status": 500, "body": '{"error":"credential_unavailable"}'}}
+            response = {"status": 200, "body": json.dumps(self.hit)}
+            if self.operation == "prime":
+                response["kept_open"] = fault != "no_idle_socket"
+            return {"guest": response}
+
+        async def close(self):
+            events.append("stop-transport")
+
+    def release(ip, path, *, method):
+        row = fixture.report[section]["reauthorization_transport"]
+        assert path == "/__release_tls?case=" + row["case"] and method == "POST"
+        events.append("release")
+        return {"released": fault != "hold_expired"}
+
+    transport = importlib.import_module("openshell_credential_transport")
+    monkeypatch.setattr(transport, "origin_get", release)
+    monkeypatch.setattr(transport, "time", clock)
+    monkeypatch.setattr(probe, "ContinuousGuest", TransportGuest)
+
     class Sandbox:
         owner = fixture.owners[0]
 
@@ -918,6 +979,7 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
                 {
                     "poll_started_ns": int(mints[-1]["at"] * 1e9),
                     "confirmed_ns": confirmed,
+                    "status_sha256": "installed-report",
                     "confirmed_unix_ns": confirmed,
                 },
             )
@@ -1034,6 +1096,11 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
         asyncio.run(trial)
     report = fixture.report[section]
     assert report["qualification_passed"] is False
+    if "start-transport" in events:
+        assert events.index("stop-transport") < events.index("detach")
+    if "hold" in events:
+        assert events.index("hold") < events.index("release") < events.index("stop-transport")
+        assert events.count("release") == 1
     assert (
         "physical-cleanup" in events
         and "provider-cleanup" in events
@@ -1382,6 +1449,10 @@ def test_rejected_grant_survives_restart_until_explicit_reauthorization(
         ("mismatched_expiry", "expiry disagrees"),
         ("saved_unavailable", "saved_after_restart"),
         ("retry_before_replacement", "unexpected issuer request before"),
+        ("wrong_transport_file", "different saved reference"),
+        ("no_idle_socket", "no idle TLS socket"),
+        ("hold_expired", "no longer held"),
+        ("idle_new_bearer", "TLS transport origin attribution mismatch"),
         ("original_grant", "distinct bearer"),
         ("no_baseline", "missing saved delivery"),
         ("fresh_on_saved", "unattributed credential window"),
@@ -1420,6 +1491,9 @@ def test_restart_reauthorization_refuses_saved_reference_while_unexpired(
         expected_error=error,
     )
     if error is not None:
+        if fault in ("ready_timeout", "ready_early", "hold_expired", "no_idle_socket"):
+            assert "reuse" not in events
+            assert not report["reauthorization_transport"]["complete"]
         if fault == "window_revival":
             measurement = report["reauthorization_window"]
             assert measurement["revival"] > measurement["first_refusal"]
@@ -1444,9 +1518,15 @@ def test_restart_reauthorization_refuses_saved_reference_while_unexpired(
         "replace",
         "rejection-readback",
         "saved_after_restart",
+        "start-transport",
+        "prime",
+        "hold",
         "replace-grant",
         "replacement-mint",
         "rotation-target",
+        "release",
+        "reuse",
+        "stop-transport",
         "saved_refused_before_delivery",
         "replacement_grant_reaches_origin",
         "replacement_grant_confined_to_profile",
@@ -1486,10 +1566,53 @@ def test_restart_reauthorization_refuses_saved_reference_while_unexpired(
     assert attempts[measurement["first_refusal"]]["outcome"] == "refused"
     assert attempts[-1]["started_unix_ns"] >= minted + 15_000_000_000
     assert attempts[-1]["outcome"] == "refused"
+    row = report["reauthorization_transport"]
+    assert row["complete"] and row["origin_released"]
+    assert row["ready_status_sha256"] == ready["status_sha256"]
+    assert row["receipt_observed_ns"] <= attempts[0]["started_ns"]
+    assert (
+        ready["confirmed_ns"]
+        == row["ready_confirmed_ns"]
+        <= attempts[-1]["ended_ns"]
+        <= row["release_started_ns"]
+        <= row["followup_started_ns"]
+    )
+    assert row["in_flight"] == "response_received"
+    assert row["followup"] == "credential_unavailable"
+    assert row["followup_origin"] is None
+    assert row["followup_credential_reached_origin"] is False
     (expiry,) = [row for row in report["barriers"] if "refusal_confirmed_at" in row]
     assert expiry["issuer_expires_at"] == expiry["gateway_expires_at"] == 1300
     assert 35 < expiry["remaining_seconds"] <= 285
     assert report["references"]["saved"] != report["references"]["replacement"]
+
+
+@pytest.mark.parametrize(
+    ("fault", "in_flight", "followup", "delivered"),
+    [
+        ("held_disconnect", "closed_after_origin_receipt", "credential_unavailable", False),
+        ("idle_disconnect", "response_received", "closed_without_origin_receipt", False),
+        ("idle_delivery", "response_received", "response_received", True),
+        ("idle_delivery_disconnect", "response_received", "closed_after_origin_receipt", True),
+    ],
+)
+def test_reauthorization_separates_idle_delivery_from_held_response(
+    probe, monkeypatch, tmp_path, fault, in_flight, followup, delivered
+):
+    report, _ = run_trial(
+        probe,
+        monkeypatch,
+        tmp_path,
+        fault,
+        section="restart_reauthorization_before_expiry",
+        expected_error=None,
+    )
+    row = report["reauthorization_transport"]
+    assert row["in_flight"] == in_flight
+    assert row["followup"] == followup
+    assert row["followup_credential_reached_origin"] is delivered
+    assert row["same_origin_connection"] is (True if delivered else None)
+    assert report["reauthorization_window"]["ready"]["deliveries_after_ready"] == []
 
 
 @pytest.mark.parametrize(

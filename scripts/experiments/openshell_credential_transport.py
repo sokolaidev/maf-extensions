@@ -1,4 +1,4 @@
-"""Observe owned HTTPS traffic across provider detach and a profile description edit."""
+"""Observe idle and in-flight requests across changes to owned HTTPS credentials."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import re
 import ssl
 import time
 import uuid
+from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
 from openshell_credentials_probe import credential_observation
@@ -116,9 +117,35 @@ async def measure_transport(
     guest, profile, client, mint, ip, host, reconcile, record, *, detach=None
 ):
     """Keep the origin response pending until exact profile readback or installed detach."""
-    marker = uuid.uuid4().hex
     source = "current" if detach is not None else "edited"
     endpoint = "/provider/ok" if detach is not None else profile.endpoint_path
+    row = {
+        "transition": "provider_detach" if detach is not None else "description_only",
+        "complete": False,
+    }
+    if detach is None:
+        row["profile_edit"] = "description_only"
+    else:
+        row["fresh_refusal_observed_ns"] = None
+    record("transport", row)
+    async with held_transport(
+        guest, mint, ip, host, reconcile, row, source=source, endpoint=endpoint
+    ):
+        if detach is None:
+            await asyncio.to_thread(profile.update_description, client, record)
+            row["exact_readback_ns"] = time.monotonic_ns()
+        else:
+            row["detach_started_ns"] = time.monotonic_ns()
+            receipt = await detach()
+            row["revoked_observed_ns"] = time.monotonic_ns()
+            row["detach_receipt_id"] = receipt.receipt_id
+    return row
+
+
+@asynccontextmanager
+async def held_transport(guest, mint, ip, host, reconcile, row, *, source, endpoint):
+    """Bracket a transition with an admitted request and one follow-up on the primed socket."""
+    marker = uuid.uuid4().hex
     path = endpoint + "?case=" + marker + "&transport="
     base = {
         "method": "GET",
@@ -127,18 +154,8 @@ async def measure_transport(
         "authorization_sha256": mint["authorization_sha256"],
     }
     url = "https://" + host + ":8443" + path
-    row = {
-        "case": marker,
-        "path": endpoint,
-        "transition": "provider_detach" if detach is not None else "description_only",
-        "guest_continuity_observed": None,
-        "complete": False,
-    }
-    if detach is None:
-        row["profile_edit"] = "description_only"
-    else:
-        row["fresh_refusal_observed_ns"] = None
-    record("transport", row)
+    row.update(case=marker, path=endpoint, guest_continuity_observed=None)
+    allow_refusal = row["transition"] in ("provider_detach", "reauthorization")
     await reconcile(expected=[])
     await guest.command(operation="prime", url=url + "prime", source=source)
     primed = await guest.request_result(source)
@@ -162,15 +179,9 @@ async def measure_transport(
             await asyncio.sleep(0.1)
         row["held_origin"] = held
         row["receipt_observed_ns"] = time.monotonic_ns()
-        if detach is None:
-            await asyncio.to_thread(profile.update_description, client, record)
-            row["exact_readback_ns"] = time.monotonic_ns()
-        else:
-            row["detach_started_ns"] = time.monotonic_ns()
-            receipt = await detach()
-            row["revoked_observed_ns"] = time.monotonic_ns()
-            row["detach_receipt_id"] = receipt.receipt_id
+        yield
     finally:
+        row["release_started_ns"] = time.monotonic_ns()
         release = await asyncio.to_thread(
             origin_get, ip, "/__release_tls?case=" + marker, method="POST"
         )
@@ -190,7 +201,7 @@ async def measure_transport(
     request = {**base, "path": path + "reuse"}
     event = attributed_event(arrivals, request) if arrivals else None
     row["followup_origin"] = event
-    if detach is not None and credential_observation(
+    if allow_refusal and credential_observation(
         second["guest"], arrivals, "credential_unavailable", request
     ):
         row["followup"] = "credential_unavailable"
@@ -201,11 +212,10 @@ async def measure_transport(
     )
     if not primed["guest"]["kept_open"] and row["followup"] != "socket_closed_before_request":
         raise RuntimeError("closed idle TLS connection was replaced")
-    if detach is not None:
+    if allow_refusal:
         row["followup_credential_reached_origin"] = event is not None
     row.update(
         complete=True,
         guest_continuity_observed=row["in_flight"] == "response_received"
         and row["followup"] in ("response_received", "credential_unavailable"),
     )
-    return row

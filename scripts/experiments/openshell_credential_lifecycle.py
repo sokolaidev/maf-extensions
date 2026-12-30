@@ -31,8 +31,8 @@ from openshell_transition_probe import Transitions, runtime_continuity
 PROFILE_EDIT_PATHS = ("/provider/first", "/provider/second")
 
 
-def guest_program(directory, env_key):
-    """Keep the launch reference in memory; control files contain only bounded probe commands."""
+def guest_program(directory, env_key, *, saved_path=None):
+    """Keep one opaque reference in memory while the controller issues bounded commands."""
     return f"""
 import hashlib, http.client, json, os, ssl, time, uuid, urllib.request, urllib.error
 from urllib.parse import urlsplit
@@ -41,9 +41,10 @@ from pathlib import Path
 transport = GuestHTTPS()
 directory = Path({directory!r})
 directory.mkdir(exist_ok=True)
-original = os.environ.get({env_key!r}, '')
+saved_path = {saved_path!r}
+original = Path(saved_path).read_text() if saved_path is not None else os.environ.get({env_key!r}, '')
 if not original.startswith('openshell:resolve:'):
-    raise RuntimeError('missing opaque launch reference')
+    raise RuntimeError('missing opaque guest reference')
 identity = {{'pid': os.getpid(), 'nonce': uuid.uuid4().hex,
             'start': Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()[19]}}
 def digest(value):
@@ -745,12 +746,12 @@ class ContinuousGuest:
                 await asyncio.sleep(0.1)
         raise RuntimeError("continuous guest response deadline exceeded")
 
-    async def start(self):
+    async def start(self, *, saved_path=None):
         if self.persistent_files:
             self.files = ControlFiles(self.sandbox, self.directory)
         self.task = asyncio.create_task(
             self.sandbox.exec(
-                ["python", "-c", guest_program(self.directory, self.key)],
+                ["python", "-c", guest_program(self.directory, self.key, saved_path=saved_path)],
                 working_directory="/sandbox",
                 timeout=620,
             )
