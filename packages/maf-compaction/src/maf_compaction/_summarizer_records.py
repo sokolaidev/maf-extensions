@@ -79,10 +79,12 @@ _RESULT_END: Final[str] = "[end of result of call {number}:{code}]"
 #: Starts the line behind a result that lists the values the coverage check looks for.
 _VALUES_LABEL: Final[str] = "Values to quote for this call ({code}):"
 
-#: Whatever an answer holds that looks like a call's marker, the request's own or not.
-_ANSWER_MARKER: Final[re.Pattern[str]] = re.compile(
-    r"\[\s*call\s+(\d+)\s*(?::[^\[\]]*)?\]", re.IGNORECASE
+#: How a call's marker opens in an answer, the request's own or not, in any case and spacing:
+#: ``[call`` and a number, alone or with a code behind it, or another bracket where that is due.
+_MARKER_OPENING: Final[re.Pattern[str]] = re.compile(
+    r"\[\s*call\s*(?:(\d+)\s*(?=[:\[\]]|\Z):?|(?=\[))", re.IGNORECASE
 )
+_BRACKET: Final[re.Pattern[str]] = re.compile(r"[\[\]]")
 
 #: The number a marker without the request's code is given. Calls are numbered from 1.
 _NO_CALL: Final[int] = 0
@@ -141,17 +143,29 @@ def record_prompt(code: str) -> str:
 def plain_markers(text: str, code: str) -> str:
     """Return an answer with its markers as ``[call N]``, only those with ``code`` naming a call.
 
-    A marker without it was copied from tool text, or its code was lost, so it does not say
-    which call the text behind it is of. It gets the number of no call: it still ends the
-    account in front of it, as any marker does, and :func:`read_citations` takes it out.
+    Any other was copied from tool text, or its code was lost, so it does not say which call
+    the text behind it is of. It gets the number of no call, up to its own closing bracket and
+    with every marker inside it: it still ends the account in front of it, as any marker does,
+    and :func:`read_citations` takes it out.
     """
-
-    def plain(marker: re.Match[str]) -> str:
-        number = marker[1]
-        sent = marker[0] == _CALL_MARKER.format(number=number, code=code)
-        return f"[call {number if sent else _NO_CALL}]"
-
-    return _ANSWER_MARKER.sub(plain, text)
+    waiting: list[int] = []
+    closings: dict[int, int] = {}
+    for bracket in _BRACKET.finditer(text):
+        if bracket[0] == "[":
+            waiting.append(bracket.start())
+        elif waiting:
+            closings[waiting.pop()] = bracket.end()
+    parts: list[str] = []
+    done = 0
+    for opening in _MARKER_OPENING.finditer(text):
+        start = opening.start()
+        if start < done:
+            continue
+        end = closings.get(start, opening.end())
+        sent = text[start:end] == _CALL_MARKER.format(number=opening[1], code=code)
+        parts += (text[done:start], f"[call {opening[1] if sent else _NO_CALL}]")
+        done = end
+    return "".join((*parts, text[done:]))
 
 
 def passed_over_key(

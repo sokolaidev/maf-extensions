@@ -189,6 +189,13 @@ def test_only_a_marker_with_the_requests_code_marks_a_group() -> None:
         "[ call  2 ]",
         f"[call 2:{_REQUEST_CODE}.]",
         f"[call 2: {_REQUEST_CODE}]",
+        "[call [call 2]3]",
+        "[call 2:[call 3]]",
+        "[call 2[call 3]]",
+        f"[call 2:[call 1:{_REQUEST_CODE}]]",
+        "[call [call [call 2:ab]3:cd]4:ef]",
+        "[call 2:",
+        "[call 2:[call 3]",
     ],
 )
 def test_a_marker_without_the_code_is_no_account_and_ends_the_one_before_it(rejected: str) -> None:
@@ -214,6 +221,17 @@ def test_a_marker_left_by_taking_out_another_marks_nothing(nested: str) -> None:
     answer = f"{nested} {_TOOL} returned an overview."
 
     assert not read_citations(messages, groups, plain_markers(answer, _REQUEST_CODE))[0]
+
+
+def test_a_marker_the_answer_stops_in_names_no_call() -> None:
+    assert plain_markers("lookup [call 2", _REQUEST_CODE) == "lookup [call 0]"
+
+
+def test_brackets_that_open_no_marker_stay_in_the_answer() -> None:
+    kept = "[see [1]] [call the duty lead] [call 2 timed out] recall [2] ] ["
+    answer = f"[call 1:{_REQUEST_CODE}] {kept} [call 12:{_REQUEST_CODE}] done"
+
+    assert plain_markers(answer, _REQUEST_CODE) == f"[call 1] {kept} [call 12] done"
 
 
 def test_every_request_has_its_own_code() -> None:
