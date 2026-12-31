@@ -9,6 +9,7 @@ import logging
 import threading
 from collections import Counter
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 from agent_framework import (
@@ -2866,6 +2867,7 @@ async def test_a_stored_history_pass_does_not_cut_at_a_count_the_turn_no_longer_
     [
         ("answer-only", True),
         ("no-tool-round", True),
+        ("input-ending-on-an-assistant-message", True),
         ("host-keeps-the-list", False),
         ("unread-tool-round", False),
         ("unread-round-reusing-a-call-id", False),
@@ -2874,6 +2876,8 @@ async def test_a_stored_history_pass_does_not_cut_at_a_count_the_turn_no_longer_
         ("ends-on-a-user-message", False),
         ("answer-over-the-budget", False),
         ("decisions-moved", False),
+        ("host-strategy", False),
+        ("replaced-phase", False),
     ],
 )
 async def test_a_host_that_rebuilds_its_history_runs_no_stored_pass_that_would_add_nothing(
@@ -2892,6 +2896,9 @@ async def test_a_host_that_rebuilds_its_history_runs_no_stored_pass_that_would_a
     registry = _registry(budget, built, view_store=store, stored_view_covers_run=covers_run)
     await _run_pass(registry, session, copy.deepcopy(transcript))
     pair = [] if case == "no-tool-round" else _call_pair("calls_run1", "{}", "af-call-1")
+    if case == "input-ending-on-an-assistant-message":
+        # Counted twice, it alone would take the prompt over the budget.
+        pair.append(Message("assistant", ["Partly. " * (budget // 3)], message_id="partial"))
     if pair:
         await _run_pass(registry, session, [*copy.deepcopy(transcript), *copy.deepcopy(pair)])
 
@@ -2910,6 +2917,12 @@ async def test_a_host_that_rebuilds_its_history_runs_no_stored_pass_that_would_a
         run.append(Message("user", ["Go on."], message_id="added"))
     if case == "decisions-moved":
         registry._views[session.session_id].bound = "bound to earlier decisions"
+    if case == "host-strategy":
+        cast(Any, built[-1])._host_strategies = {"unload": AsyncMock(return_value=False)}
+    if case == "replaced-phase":
+        built[-1].__class__ = type(
+            "_Replaced", (type(built[-1]),), {"_last_resort": _Composed._last_resort}
+        )
     stored = [*copy.deepcopy(transcript), *copy.deepcopy(run)]
     before = [(m.role, m.to_dict()["contents"]) for m in stored]
     session.state["in_memory"] = {"messages": stored}
@@ -2933,10 +2946,12 @@ async def test_a_host_that_rebuilds_its_history_runs_no_stored_pass_that_would_a
     assert [(m.role, m.to_dict()["contents"]) for m in stored] == before
 
     def next_turn() -> list[Message]:
+        rebuilt_run = copy.deepcopy(run)
+        if pair:
+            rebuilt_run[0].message_id = "host-rebuilt-id"
         return [
             *copy.deepcopy(transcript),
-            *(_call_pair("host-rebuilt-id", "{}", "af-call-1") if pair else []),
-            Message("assistant", ["Done."], message_id="answer1"),
+            *rebuilt_run,
             Message("user", ["Next."], message_id="question-next"),
         ]
 

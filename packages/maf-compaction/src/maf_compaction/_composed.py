@@ -2290,6 +2290,20 @@ def _was_sent(messages: list[Message], sources: Iterable[Iterable[Content]]) -> 
     return bool(last) and occurrences(m.contents for m in messages) == occurrences(sources)
 
 
+def _without_sent(answer: list[Message], carried: CarriedView) -> list[Message]:
+    """The assistant messages ``answer`` adds to those the last call's input already ended with."""
+    sent: list[list[tuple[str, ...]]] = []
+    for standing, contents in zip(
+        reversed(carried.standing), reversed(carried.contents), strict=True
+    ):
+        if standing is None or standing.role != "assistant":
+            break
+        sent.insert(0, _source_keys(contents))
+    known = [_source_keys(message.contents) for message in answer[: len(sent)]]
+    # One told by neither results nor text could be another message: count it again.
+    return answer[len(sent) :] if all(sent) and sent == known else answer
+
+
 def _record_answer_tokens(max_tokens: int) -> int:
     return int(max_tokens * RECORD_ANSWER_BUDGET_SHARE)
 
@@ -5126,17 +5140,19 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         (``bound``), so the next turn resumes from it. Only the model's answer may follow what
         the last call was sent: the stored pass decides on anything else no pass has read. With
         the answer the prompt must fit the input budget: over it, the stored pass has a chain to
-        run or to hand to a worker.
+        run or to hand to a worker. A host strategy or a replaced phase can act on the answer
+        itself, so neither may be present.
         """
         carried = self._carried
-        if carried is None:
+        if carried is None or self._host_strategies or not self._stock_phases():
             return False
         answer = [*takewhile(lambda message: message.role == "assistant", reversed(messages))]
         before = messages[: len(messages) - len(answer)]
         if not before or not _was_sent(before, carried.contents):
             return False
         # Counted on copies: the stored messages are the host's.
-        prompt = counted_history(carried.view, answer[::-1], self.tokenizer)
+        new = _without_sent(answer[::-1], carried)
+        prompt = counted_history(carried.view, new, self.tokenizer)
         return (
             included_token_count(prompt) <= self._budget and self.view_decisions_digest() == bound
         )
