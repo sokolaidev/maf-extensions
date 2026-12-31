@@ -6,7 +6,7 @@
 
 Each call gets a fresh POSIX sandbox with at least container isolation and disposal cleanup. The spec requires `EXEC` and derives `EGRESS_METHODS` from a fixed rule allowing only GET requests to `prices.azure.com`. The kind refuses execution without a host-enforced stdout/stderr byte bound. It neither starts an MCP server nor exposes arbitrary commands.
 
-Azure MCP `4.0.0-beta.4` rejects `--read-only` on its CLI pricing command. The kind fixes `pricing get` and enforces GET-only egress through the backend. There is no endpoint or allowlist argument. Query arguments still leave the guest, so the host governs their confidentiality.
+The pinned Azure MCP release rejects `--read-only` on its CLI pricing command. The kind fixes `pricing get` and enforces GET-only egress through the backend. There is no endpoint or allowlist argument. Query arguments still leave the guest, so the host governs their confidentiality.
 
 The host can pass `outbound_max_confidentiality="public"` and wire label tracking followed by enforcing policy middleware to refuse private queries before acquisition. The cap is opt-in, in the host's classification vocabulary; a declaration without middleware does not enforce it. Trusting the network source does not bypass the cap.
 

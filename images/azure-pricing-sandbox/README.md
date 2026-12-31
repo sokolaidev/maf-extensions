@@ -1,6 +1,6 @@
 # Azure pricing sandbox image
 
-This Linux/amd64 recipe installs the self-contained Azure MCP `4.0.0-beta.4` executable, its license, certificates and runtime libraries. `image.json` pins the npm archive URL and SHA-512; `install.py` verifies it before copying two fixed regular-file members. Node and npm are absent from the runtime. The base images are pinned by digest. This image has not been published or production-qualified.
+This Linux/amd64 recipe installs the self-contained Azure MCP `4.0.0-beta.14` executable, its license, certificates and runtime libraries. `image.json` pins the npm archive URL and SHA-512; `install.py` verifies it before copying two fixed regular-file members. Node and npm are absent from the runtime. The base images are pinned by digest. This image has not been published or production-qualified.
 
 Build from the repository root:
 
@@ -8,7 +8,7 @@ Build from the repository root:
 docker build --platform linux/amd64 -t maf-azure-pricing:local images/azure-pricing-sandbox
 ```
 
-The runtime command is `/usr/local/bin/azmcp pricing get`. Version 4.0.0-beta.4 rejects `--read-only` in CLI mode. The [pricing kind](../../packages/maf-sandbox-azure-pricing/README.md) supplies fixed argv and requires GET-only egress to `prices.azure.com`; the image alone does not enforce networking. Do not mount host credentials or disable TLS validation. Docker and WSLC inject the per-sandbox CA through `SSL_CERT_FILE`, which overrides the image's public CA bundle setting.
+The runtime command is `/usr/local/bin/azmcp pricing get`. The pinned CLI rejects `--read-only` in CLI mode. The [pricing kind](../../packages/maf-sandbox-azure-pricing/README.md) supplies fixed argv and requires GET-only egress to `prices.azure.com`; the image alone does not enforce networking. Do not mount host credentials or disable TLS validation. Docker and WSLC inject the per-sandbox CA through `SSL_CERT_FILE`, which overrides the image's public CA bundle setting.
 
 Run the live checker with a locally built, current egress proxy:
 
