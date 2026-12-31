@@ -8,7 +8,7 @@ from agent_framework import Content, Message
 from test_background_record_merges import prepared, running
 from test_record_budget import _size, _Summarizer, _tool_group
 from test_session import build_stack
-from test_summarizer_records import _GROUPS, _record_of, _stopped, _written
+from test_summarizer_records import _GROUPS, _SPLIT_INPUT, _record_of, _stopped, _written
 from test_summarizer_records import _history as _write_history
 
 from maf_compaction import ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
@@ -134,7 +134,7 @@ async def test_records_the_worker_writes_are_merged_across_reasoning(caplog):
     """The snapshot taken again after the worker's writes keeps the guard lifted too."""
     messages = _write_history()
     strategy = _stopped(_Summarizer(rewrite=_record_of), budget=_size(messages) * 2)
-    strategy.user_turns.max_summary_input_tokens = 650
+    strategy.user_turns.max_summary_input_tokens = _SPLIT_INPUT
     strategy.record_budget_share = 0.001
     strategy.merges_across_reasoning = True
     work = _RecordMergeWork()

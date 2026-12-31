@@ -888,8 +888,8 @@ async def test_a_ready_record_write_applied_over_the_budget_leaves_no_settled_ro
     The pass after the worker prepares a write applies it, warm cache or not, and the pass
     after that one replays in full.
     """
+    from test_summarizer_records import _SPLIT_INPUT, _record_of, _stopped
     from test_summarizer_records import _history as tool_run
-    from test_summarizer_records import _record_of, _stopped
 
     from maf_compaction._summarizer_records import PreparedWrite
 
@@ -899,7 +899,7 @@ async def test_a_ready_record_write_applied_over_the_budget_leaves_no_settled_ro
     pairs: list[tuple[_Composed, _RecordMergeWork]] = []
     for _ in range(2):
         compactor = _stopped(_Summarizer(rewrite=_record_of), budget=40)
-        compactor.user_turns.max_summary_input_tokens = 650
+        compactor.user_turns.max_summary_input_tokens = _SPLIT_INPUT
         compactor.merge_cache_seconds = merge_cache_seconds
         compactor.tool_results.fallback.keep_tail_groups = 8
         work = _RecordMergeWork()

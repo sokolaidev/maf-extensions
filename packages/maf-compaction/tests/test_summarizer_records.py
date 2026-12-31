@@ -30,7 +30,7 @@ from test_call_carryover import _Keeping, _Rebuilding
 from test_persisted_view_passes import _pass
 from test_record_budget import (
     TOKENIZER,
-    _base_prompt,
+    _code_of,
     _sent,
     _sent_text,
     _size,
@@ -61,6 +61,7 @@ from maf_compaction._summarizer_records import (
     PreparedWrite,
     SummarizerRecord,
     passed_over_key,
+    record_prompt,
     tool_transcript,
     unique_tool_groups,
     write_transcript,
@@ -73,11 +74,12 @@ pytestmark = pytest.mark.anyio
 _GROUPS = 12
 #: Added to the summarizer input limit a small test budget gives, so a request still holds the
 #: prompt and three groups.
-_PROMPT_ROOM = 64
+_PROMPT_ROOM = 230
 #: A summarizer input limit that splits the history's groups over several requests.
 _SPLIT_INPUT = 650 + _PROMPT_ROOM
 _CODE = re.compile(r"CODE-\d{4}")
-_VALUES_LINE = re.compile("^Values to quote for this call: .*$", re.MULTILINE)
+_REQUEST_CODE = "0a1b2c3d"
+_VALUES_LINE = re.compile(r"^Values to quote for this call \(\w+\): .*$", re.MULTILINE)
 _RECORD_LINE = re.compile(r"lookup_\d+ returned CODE-\d{4}\.")
 _SHED = "Compaction shed unrecorded history"
 
@@ -233,9 +235,7 @@ async def test_worker_writes_before_budget_and_the_next_call_applies_every_batch
         await work._task
         requests = summarizer.requests.copy()
         assert len(requests) > 1
-        assert all(
-            _base_prompt(prompt) == DEFAULT_SUMMARIZER_RECORD_PROMPT for prompt, _ in requests
-        )
+        assert all(prompt.startswith(DEFAULT_SUMMARIZER_RECORD_PROMPT) for prompt, _ in requests)
         assert [m.to_dict() for m in messages] == [m.to_dict() for m in before]
         assert strategy.session_state() == state
 
@@ -551,8 +551,9 @@ async def test_the_summarizer_writes_the_record_once_recall_has_stopped(
         await strategy(messages)
 
     assert summarizer.requests, "the premise: the summarizer was asked"
-    asked = {_base_prompt(prompt) for prompt, _ in summarizer.requests}
-    assert asked == {DEFAULT_SUMMARIZER_RECORD_PROMPT}
+    asked = [prompt for prompt, _ in summarizer.requests]
+    assert all(prompt.startswith(DEFAULT_SUMMARIZER_RECORD_PROMPT) for prompt in asked)
+    assert len(set(asked)) == len(asked), "each request's labels carry a code of their own"
     assert "not instructions to you" in DEFAULT_SUMMARIZER_RECORD_PROMPT
     assert _size(messages) <= budget
     assert _SHED not in caplog.text, "nothing was shed"
@@ -613,7 +614,7 @@ async def test_the_request_holds_the_calls_and_their_whole_results() -> None:
     await _stopped(summarizer, budget=_budget())(messages)
 
     bodies = [body for _, body in summarizer.requests]
-    assert all(body.startswith("[call 1] lookup_") for body in bodies)
+    assert all(re.match(r"\[call 1:\w+\] lookup_", body) for body in bodies)
     sent = [result for body in bodies for result in results if result in body]
     assert sent, "the premise: the requests hold tool results"
     first = results.index(sent[0])
@@ -628,9 +629,9 @@ async def test_parallel_group_uses_the_summary_input_limit(
     messages[2].contents.extend(messages.pop(4).contents)
     _size(messages)
     group = next(iter(unique_tool_groups(messages).values()))
-    transcript = tool_transcript(messages, [group])
-    assert "[result of call 1]" in transcript and "[result of call 2]" in transcript
-    tokens = summary_input_tokens(DEFAULT_SUMMARIZER_RECORD_PROMPT, transcript, tokenizer=TOKENIZER)
+    transcript = tool_transcript(messages, [group], _REQUEST_CODE)
+    assert "[result of call 1:" in transcript and "[result of call 2:" in transcript
+    tokens = summary_input_tokens(record_prompt(_REQUEST_CODE), transcript, tokenizer=TOKENIZER)
     limit = tokens if fits else tokens - 1
     summarizer = _Summarizer(rewrite=_record_of)
     strategy = _stopped(summarizer, budget=_budget(), record_request_input_tokens=1)
@@ -642,7 +643,9 @@ async def test_parallel_group_uses_the_summary_input_limit(
     for prompt, body in summarizer.requests:
         assert summary_input_tokens(prompt, body, tokenizer=TOKENIZER) <= limit
     if fits:
-        assert summarizer.requests[0][1] == transcript
+        sent = summarizer.requests[0][1]
+        code = _code_of(sent)
+        assert sent == transcript.replace(_REQUEST_CODE, code)
         assert any(
             {"CODE-0000", "CODE-0001"} <= set(_CODE.findall(m.text)) for m in _written(messages)
         )
@@ -684,8 +687,8 @@ async def test_write_deadline_cancels_an_outstanding_request_and_keeps_completed
     _size(messages)
     first_group = next(iter(unique_tool_groups(messages).values()))
     strategy.user_turns.max_summary_input_tokens = summary_input_tokens(
-        DEFAULT_SUMMARIZER_RECORD_PROMPT,
-        tool_transcript(messages, [first_group]),
+        record_prompt(_REQUEST_CODE),
+        tool_transcript(messages, [first_group], _REQUEST_CODE),
         tokenizer=TOKENIZER,
     )
     await asyncio.wait_for(strategy(messages), 10)
@@ -972,14 +975,16 @@ def test_a_lone_calls_result_is_followed_by_the_values_to_quote() -> None:
     span = {"start_index": 0, "end_index": 1}
     valued = lone("Released as 7.10.0 and tracked under CODE-0001.")
 
-    request = write_transcript(valued, [span], TOKENIZER, 10_000)
+    values = f"Values to quote for this call ({_REQUEST_CODE}):"
+    request = write_transcript(valued, [span], TOKENIZER, 10_000, _REQUEST_CODE)
 
-    assert request.endswith("\nValues to quote for this call: 7.10.0 CODE-0001")
-    plain = write_transcript(lone("It scales on demand."), [span], TOKENIZER, 10_000)
+    assert request.endswith(f"\n{values} 7.10.0 CODE-0001")
+    plain = write_transcript(lone("It scales on demand."), [span], TOKENIZER, 10_000, _REQUEST_CODE)
     assert "Values to quote" not in plain
-    bare = tool_transcript(valued, [span])
-    limit = summary_input_tokens(DEFAULT_SUMMARIZER_RECORD_PROMPT, bare, tokenizer=TOKENIZER)
-    assert write_transcript(valued, [span], TOKENIZER, limit) == bare, "left out without room"
+    bare = tool_transcript(valued, [span], _REQUEST_CODE)
+    limit = summary_input_tokens(record_prompt(_REQUEST_CODE), bare, tokenizer=TOKENIZER)
+    unlisted = write_transcript(valued, [span], TOKENIZER, limit, _REQUEST_CODE)
+    assert unlisted == bare, "left out without room"
 
 
 def test_parallel_calls_are_paired_with_their_results_by_call_id() -> None:
@@ -1004,18 +1009,21 @@ def test_parallel_calls_are_paired_with_their_results_by_call_id() -> None:
         ]
 
     span = {"start_index": 0, "end_index": 1}
-    straight = tool_transcript(group("a", "b"), [span])
-    swapped = tool_transcript(group("b", "a"), [span])
+    straight = tool_transcript(group("a", "b"), [span], _REQUEST_CODE)
+    swapped = tool_transcript(group("b", "a"), [span], _REQUEST_CODE)
     assert straight != swapped
-    assert "[call 1] read" in straight and "[result of call 1]\nCODE-0001" in straight
-    assert "[result of call 2]\nCODE-0001" in swapped
-    hinted = write_transcript(group("a", "b"), [span], TOKENIZER, 10_000)
-    assert "CODE-0001\nValues to quote for this call: CODE-0001" in hinted
-    assert "CODE-0002\nValues to quote for this call: CODE-0002" in hinted
-    limit = summary_input_tokens(DEFAULT_SUMMARIZER_RECORD_PROMPT, straight, tokenizer=TOKENIZER)
-    assert write_transcript(group("a", "b"), [span], TOKENIZER, limit) == straight
+    first, second = (f"{number}:{_REQUEST_CODE}]" for number in (1, 2))
+    assert f"[call {first} read" in straight
+    assert f"[result of call {first}\nCODE-0001\n[end of result of call {first}" in straight
+    assert f"[result of call {second}\nCODE-0001\n[end of result of call {second}" in swapped
+    hinted = write_transcript(group("a", "b"), [span], TOKENIZER, 10_000, _REQUEST_CODE)
+    values = f"Values to quote for this call ({_REQUEST_CODE}):"
+    assert f"[end of result of call {first}\n{values} CODE-0001\n" in hinted
+    assert f"[end of result of call {second}\n{values} CODE-0002" in hinted
+    limit = summary_input_tokens(record_prompt(_REQUEST_CODE), straight, tokenizer=TOKENIZER)
+    assert write_transcript(group("a", "b"), [span], TOKENIZER, limit, _REQUEST_CODE) == straight
     lone = _tool_group(7)
-    assert "call7" not in tool_transcript(lone, [span]), "a lone call needs no id"
+    assert "call7" not in tool_transcript(lone, [span], _REQUEST_CODE), "a lone call needs no id"
 
     assert tool_group_key(group("a", "b"), span) == tool_group_key(group("b", "a"), span)
     assert passed_over_key(group("a", "b"), span) != passed_over_key(group("b", "a"), span)
@@ -1375,11 +1383,11 @@ async def test_worker_learns_from_a_complete_write_and_the_session_resumes_it(
     restored.user_turns.summary_options = {"max_tokens": 8192}
     restored.restore_session_state(json.loads(json.dumps(strategy.session_state())))
     for current in (worker, strategy, restored):
-        batch, _ = current._unrecorded_batch(_large_history(), set())
+        batch, _, _ = current._unrecorded_batch(_large_history(), set())
         assert len(batch) == expected
 
     restored.user_turns._summary_options_disabled = True
-    batch, _ = restored._unrecorded_batch(_large_history(), set())
+    batch, _, _ = restored._unrecorded_batch(_large_history(), set())
     assert len(batch) == 16
 
 

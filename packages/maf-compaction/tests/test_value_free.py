@@ -8,7 +8,7 @@ import logging
 from dataclasses import asdict
 
 import pytest
-from test_record_budget import _record_pair, _sent_text, _size, _tool_group
+from test_record_budget import _coded, _record_pair, _sent_text, _size, _tool_group
 from test_summarizer_records import _history, _stopped, _Summarizer, _written
 from value_free_qualification import (
     cases,
@@ -39,7 +39,7 @@ def scenario(account=ACCOUNT, groups=1, budget=300):
                 content.result = SOURCE
             elif content.type == "function_call":
                 content.arguments = '{"private":"argument"}'
-    strategy = _stopped(_Summarizer(rewrite=lambda _: account), budget=budget)
+    strategy = _stopped(_Summarizer(rewrite=lambda body: _coded(body, account)), budget=budget)
     strategy.user_turns.max_summary_input_tokens = 12_000
     return messages, strategy
 
@@ -327,7 +327,9 @@ async def test_matched_controls_exercise_both_local_rules():
 
 
 async def test_writer_guidance_keeps_repeated_evidence_and_separate_calls():
-    writer = _Summarizer(rewrite=lambda _: "[call 1] lookup_0: result.\n[call 2] lookup_0: result.")
+    writer = _Summarizer(
+        rewrite=lambda body: _coded(body, "[call 1] lookup_0: result.\n[call 2] lookup_0: result.")
+    )
     views = [view async for view in writer_views(writer)]
     assert len(views) == len(writer.requests) == 19
     assert all(size <= budget for _, _, size, budget in views)
@@ -340,6 +342,6 @@ async def test_writer_guidance_keeps_repeated_evidence_and_separate_calls():
     assert "7 dispatch attempts, 2 of which succeeded" in writer.requests[12][1]
     assert "Correction: dispatch succeeded" in writer.requests[13][1]
     ledger = writer.requests[-1][1]
-    assert "[result of call 1]" in ledger and "[result of call 2]" in ledger
+    assert "[result of call 1:" in ledger and "[result of call 2:" in ledger
     assert ledger.count("Dispatch failed because the queue was full.") == 6
     assert ledger.count("Event 4: Dispatch succeeded") == 2

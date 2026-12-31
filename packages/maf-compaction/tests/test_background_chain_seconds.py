@@ -9,7 +9,7 @@ import math
 import pytest
 from test_background_record_merges import prepared, running, tool_reply
 from test_record_budget import _size, _Summarizer
-from test_summarizer_records import _history, _record_of, _stopped
+from test_summarizer_records import _SPLIT_INPUT, _history, _record_of, _stopped
 
 from maf_compaction import SameAs, observe_record_merges
 from maf_compaction import _composed as composed_module
@@ -20,7 +20,6 @@ pytestmark = pytest.mark.anyio
 _REQUEST_SECONDS = 0.1
 _SHORT = 0.05
 _LONG = 10.0
-_BATCH_TOKENS = 650
 
 
 class _Slow(_Summarizer):
@@ -44,7 +43,7 @@ class _Held(_Summarizer):
 def _stored_work(model, **settings):
     messages = _history()
     strategy = _stopped(model, budget=_size(messages) + 60, **settings)
-    strategy.user_turns.max_summary_input_tokens = _BATCH_TOKENS
+    strategy.user_turns.max_summary_input_tokens = _SPLIT_INPUT
     work = _RecordMergeWork()
     work.bind(strategy, None)
     return strategy, work, messages

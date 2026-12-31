@@ -210,6 +210,16 @@ def _records_only(body: str) -> str:
     return body.partition(f"\n\n{RECORD_VALUES_HEADING}\n")[0]
 
 
+def _code_of(body: str) -> str:
+    """The code in the labels of a request for a record, read from its first one."""
+    return body[: body.index("]")].partition(":")[2]
+
+
+def _coded(body: str, answer: str) -> str:
+    """Return ``answer`` with the code of the request's labels in its call markers."""
+    return re.sub(r"\[call (\d+)\]", rf"[call \1:{_code_of(body)}]", answer)
+
+
 class _Summarizer:
     """A summarizer with configurable merge and rewrite answers."""
 

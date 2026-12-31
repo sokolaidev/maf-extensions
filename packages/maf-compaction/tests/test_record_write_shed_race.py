@@ -153,13 +153,13 @@ async def test_a_group_shed_while_the_worker_chose_its_batch_is_not_requested(mo
     choose = ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy._unrecorded_batch
 
     def paused(self, messages, pending):
-        batch, tokens = choose(self, messages, pending)
+        batch, tokens, code = choose(self, messages, pending)
         first = not batches
         batches.append(_keys(messages, *(messages[g["start_index"]].message_id for g in batch)))
         if first:
             chosen.set()
             assert resume.wait(WAIT_SECONDS)
-        return batch, tokens
+        return batch, tokens, code
 
     monkeypatch.setattr(
         ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy, "_unrecorded_batch", paused

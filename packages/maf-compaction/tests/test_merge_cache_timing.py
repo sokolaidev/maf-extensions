@@ -16,7 +16,7 @@ from test_background_record_merges import (
 )
 from test_record_budget import _history, _size, _strategy, _Summarizer, _tool_group
 from test_session import build_stack
-from test_summarizer_records import _GROUPS, _record_of, _stopped, _written
+from test_summarizer_records import _GROUPS, _SPLIT_INPUT, _record_of, _stopped, _written
 from test_summarizer_records import _history as _write_history
 
 from maf_compaction import (
@@ -144,7 +144,7 @@ async def _prepared_writes() -> tuple[
     """A worker that finished with record writes ready for the next call's prompt."""
     messages = _write_history()
     strategy = _stopped(_Summarizer(rewrite=_record_of), budget=_size(messages) + 60)
-    strategy.user_turns.max_summary_input_tokens = 650
+    strategy.user_turns.max_summary_input_tokens = _SPLIT_INPUT
     work = _RecordMergeWork()
     work.bind(strategy, None)
     call, result = _tool_group(_GROUPS)
