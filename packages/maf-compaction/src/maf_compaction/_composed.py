@@ -1039,7 +1039,10 @@ def _bound(item: Any, *, strict: bool = False) -> Any:
     type and state, a callable by its own fingerprint, and anything else declines the view.
     A bound list, tuple, set, plain-keyed dict or compiled pattern counts by value, and with
     ``strict`` a path does too: its own attributes include caches that fill in as it is used.
+    ``strict`` also declines a class, which :func:`_hook_fingerprint` counts by its name alone.
     """
+    if strict and inspect.isclass(item):
+        raise _Unfingerprintable(f"holds the class {item.__qualname__}")
     if strict and isinstance(item, PurePath):
         return ["path", type(item).__name__, str(item)]
     if item is None or isinstance(item, (str, int, float, bool)):
