@@ -12,6 +12,7 @@ import uuid
 
 from openshell_composition_probe import receipt_installed
 from openshell_credential_lifecycle import (
+    ContinuousGuest,
     HTTPSRefreshProfile,
     OriginJournal,
     ProviderCleanup,
@@ -26,6 +27,7 @@ from openshell_credential_lifecycle import (
     require_reauthorization,
     unexpired,
 )
+from openshell_credential_transport import held_transport
 from openshell_credentials_probe import credential_observation
 from openshell_egress_probe import origin_get
 from openshell_https_probe import control_https
@@ -676,9 +678,11 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
         "qualification_passed": False,
         "provider_and_profile_cleanup_verified": False,
         "unqualified": [
-            "continuous process or transport survival",
+            "continuous process or transport survival across gateway restart",
             "crash, database loss and network partitions",
-            "persistent/in-flight traffic",
+            "persistent/in-flight traffic beyond the saved-reference trial"
+            if before_expiry
+            else "persistent/in-flight traffic",
             "interactive reauthorization and production identity"
             if reauthorize
             else "refresh-token reauthorization and production identity",
@@ -1017,9 +1021,45 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                     )
                 else:
                     evidence["reauthorization_window"] = window
-                    fresh = await measure_grant_cutover(
-                        window, initial, replace_grant, sample, fixture.save
+                    transport = evidence["reauthorization_transport"] = {
+                        "transition": "reauthorization",
+                        "complete": False,
+                        "control_retries": [],
+                    }
+                    guest = ContinuousGuest(
+                        sandbox,
+                        profile.env_key,
+                        persistent_files=True,
+                        record=transport["control_retries"].append,
                     )
+                    try:
+                        identity = await guest.start(saved_path=paths["saved"])
+                        if identity["reference_sha256"] != evidence["references"]["saved"]:
+                            raise RuntimeError("transport guest loaded a different saved reference")
+                        transport["guest"] = identity
+                        unexpired(initial)
+                        async with held_transport(
+                            guest,
+                            initial,
+                            ip,
+                            host,
+                            reconcile,
+                            transport,
+                            source="original",
+                            endpoint="/provider/ok",
+                        ):
+                            if not transport["idle_guest"]["guest"]["kept_open"]:
+                                raise RuntimeError("no idle TLS socket before reauthorization")
+                            fresh = await measure_grant_cutover(
+                                window, initial, replace_grant, sample, fixture.save
+                            )
+                            transport["ready_confirmed_ns"] = window["ready"]["confirmed_ns"]
+                            transport["ready_status_sha256"] = window["ready"]["status_sha256"]
+                            unexpired(initial)
+                        unexpired(initial)
+                    finally:
+                        await guest.close()
+                    await reconcile(expected=[])
                 await attest()
                 if await capture("replacement") == evidence["references"]["saved"]:
                     raise RuntimeError("reauthorization reused the saved reference")

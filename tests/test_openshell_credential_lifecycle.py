@@ -515,7 +515,10 @@ def test_failure_logs_only_known_errors(probe, guest, expected):
 
 
 @pytest.mark.parametrize("uncertain_write", [False, True])
-def test_real_guest_keeps_launch_reference_across_new_launches(probe, tmp_path, uncertain_write):
+@pytest.mark.parametrize("saved", [False, True])
+def test_real_guest_keeps_original_reference_across_new_launches(
+    probe, tmp_path, uncertain_write, saved
+):
     """Exercise generated guest code and file controls in a real subprocess, without OpenShell."""
     events = []
 
@@ -577,7 +580,16 @@ def test_real_guest_keeps_launch_reference_across_new_launches(probe, tmp_path, 
         guest = probe.ContinuousGuest(LocalSandbox(), "QUALIFICATION_TOKEN", record=retries.append)
         guest.directory = str(tmp_path / "guest")
         try:
-            ready = await guest.start()
+            saved_path = tmp_path / "saved"
+            if saved:
+                saved_path.write_text("openshell:resolve:saved")
+            ready = await guest.start(saved_path=str(saved_path) if saved else None)
+            original_reference = (
+                "openshell:resolve:saved" if saved else launch["QUALIFICATION_TOKEN"]
+            )
+            assert (
+                ready["reference_sha256"] == hashlib.sha256(original_reference.encode()).hexdigest()
+            )
             url = f"http://127.0.0.1:{server.server_port}/provider/ok"
             first = await guest.request(url)
             launch["QUALIFICATION_TOKEN"] = "openshell:resolve:second"
