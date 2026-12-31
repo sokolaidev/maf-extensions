@@ -79,8 +79,10 @@ _RESULT_END: Final[str] = "[end of result of call {number}:{code}]"
 #: Starts the line behind a result that lists the values the coverage check looks for.
 _VALUES_LABEL: Final[str] = "Values to quote for this call ({code}):"
 
-#: A call's marker as an answer carries it, with its code or without.
-_ANSWER_MARKER: Final[re.Pattern[str]] = re.compile(r"\[call (\d+)(?::(\w*))?\]")
+#: Whatever an answer holds that looks like a call's marker, the request's own or not.
+_ANSWER_MARKER: Final[re.Pattern[str]] = re.compile(
+    r"\[\s*call\s+(\d+)\s*(?::[^\[\]]*)?\]", re.IGNORECASE
+)
 
 #: The number a marker without the request's code is given. Calls are numbered from 1.
 _NO_CALL: Final[int] = 0
@@ -145,8 +147,9 @@ def plain_markers(text: str, code: str) -> str:
     """
 
     def plain(marker: re.Match[str]) -> str:
-        number, given = marker.groups()
-        return f"[call {number if given == code else _NO_CALL}]"
+        number = marker[1]
+        sent = marker[0] == _CALL_MARKER.format(number=number, code=code)
+        return f"[call {number if sent else _NO_CALL}]"
 
     return _ANSWER_MARKER.sub(plain, text)
 

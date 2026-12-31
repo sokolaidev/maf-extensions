@@ -177,7 +177,20 @@ def test_only_a_marker_with_the_requests_code_marks_a_group() -> None:
     assert "[call" not in text and text.count(_TOOL) == 3
 
 
-@pytest.mark.parametrize("rejected", ["[call 2]", "[call 2:ffffffff]"])
+@pytest.mark.parametrize(
+    "rejected",
+    [
+        "[call 2]",
+        "[call 2:ffffffff]",
+        "[call 2:bad-code]",
+        "[call 2:]",
+        "[call 2: two words]",
+        "[Call 2]",
+        "[ call  2 ]",
+        f"[call 2:{_REQUEST_CODE}.]",
+        f"[call 2: {_REQUEST_CODE}]",
+    ],
+)
 def test_a_marker_without_the_code_is_no_account_and_ends_the_one_before_it(rejected: str) -> None:
     messages = _two_tools("lookup", "probe")
     half = _half(messages)
