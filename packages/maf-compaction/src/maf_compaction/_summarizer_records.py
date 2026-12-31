@@ -81,8 +81,12 @@ _VALUES_LABEL: Final[str] = "Values to quote for this call ({code}):"
 
 #: How a call's marker opens in an answer, the request's own or not, in any case and spacing:
 #: ``[call`` and a number, alone or with a code behind it, or another bracket where that is due.
+#: One that never closes ends here, with the code behind its colon. A space may stand between
+#: them only where no more words follow, which would make it the start of an account.
 _MARKER_OPENING: Final[re.Pattern[str]] = re.compile(
-    r"\[\s*call\s*(?:(\d+)\s*(?=[:\[\]]|\Z)(?::[^\s\[\]]*)?|(?=\[))", re.IGNORECASE
+    r"\[\s*call\s*(?:(\d+)\s*(?=[:\[\]]|\Z)"
+    r"(?::(?:\s*[^\s\[\]]+\s*(?=\[|\Z)|[^\s\[\]]*))?|(?=\[))",
+    re.IGNORECASE,
 )
 _BRACKET: Final[re.Pattern[str]] = re.compile(r"[\[\]]")
 

@@ -224,8 +224,18 @@ def test_a_marker_left_by_taking_out_another_marks_nothing(nested: str) -> None:
     assert not read_citations(messages, groups, plain_markers(answer, _REQUEST_CODE))[0]
 
 
-def test_a_marker_the_answer_stops_in_names_no_call() -> None:
-    assert plain_markers("lookup [call 2", _REQUEST_CODE) == "lookup [call 0]"
+@pytest.mark.parametrize("behind", ["", ":", ":ff", ": ff", " :\n  ff", ": ff\n"])
+@pytest.mark.parametrize("next_marker", ["", f"[call 1:{_REQUEST_CODE}]"])
+def test_an_unclosed_marker_is_taken_out_with_its_code(behind: str, next_marker: str) -> None:
+    answer = plain_markers(f"lookup [call 2{behind}{next_marker}", _REQUEST_CODE)
+
+    assert answer == "lookup [call 0]" + ("[call 1]" if next_marker else "")
+
+
+def test_words_behind_an_unclosed_marker_stay_in_the_answer() -> None:
+    answer = plain_markers("[call 2: The service is healthy.", _REQUEST_CODE)
+
+    assert answer == "[call 0] The service is healthy."
 
 
 def test_brackets_that_open_no_marker_stay_in_the_answer() -> None:
