@@ -195,6 +195,7 @@ def test_only_a_marker_with_the_requests_code_marks_a_group() -> None:
         f"[call 2:[call 1:{_REQUEST_CODE}]]",
         "[call [call [call 2:ab]3:cd]4:ef]",
         "[call 2:",
+        "[call 2:ffffffff",
         "[call 2:[call 3]",
     ],
 )
