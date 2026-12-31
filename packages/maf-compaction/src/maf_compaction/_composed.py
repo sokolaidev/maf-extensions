@@ -191,7 +191,7 @@ from ._record_replay import (
 )
 from ._record_role_cache import RecordRoleCache
 from ._record_roles import RecordRoleJudge, RecordRolePass, RecordRoleReport
-from ._refetchable import NoticeEdit, notice_plan, notice_settings
+from ._refetchable import NoticeEdit, RefetchableNotice, notice_plan, notice_settings
 from ._request import RequestOverhead
 from ._saved_view import _VERSION as SAVED_VIEW_VERSION  # pyright: ignore[reportPrivateUsage]
 from ._saved_view import (
@@ -2944,6 +2944,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             notice in every qualifying group wherever it sits, oldest first, until it fits. The
             rounds the model has not answered are left, and so is everything at or before the
             last retained reasoning block unless ``overflow_policy`` is ``"shed"``.
+        refetchable_notice: Writes the notice for one result of those tools, for example to
+            name the file the host saved it to (:data:`~._refetchable.RefetchableNotice`).
+            ``None`` from it keeps the tool's fixed notice. A result that already holds the
+            returned notice must get the same text again, or the pass raises ``ValueError``.
+            Default None: every result gets its tool's fixed notice.
         drop_records_over_budget: Off by default. On, a prompt still over its budget after
             those notices and the shed excludes whole records until it fits, the older half
             of them first and, within a half, the one whose values later messages quote
@@ -3049,6 +3054,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         merges_across_reasoning: bool = False,
         supersede_key: SupersedeKey | None = None,
         refetchable_tools: Sequence[str] | Mapping[str, str] = (),
+        refetchable_notice: RefetchableNotice | None = None,
         drop_records_over_budget: bool = False,
         skip_record_work_that_cannot_fit: bool = False,
         over_budget_target_fraction: float = _OVER_BUDGET_TARGET_OFF,
@@ -3411,6 +3417,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._refetch_notices = notice_settings(refetchable_tools)
         if RECALL_TOOL_NAME in self._refetch_notices:
             raise ValueError("The recall tool cannot be refetchable.")
+        if refetchable_notice is not None and not self._refetch_notices:
+            raise ValueError("refetchable_notice needs refetchable_tools.")
+        self._refetch_notice_of = refetchable_notice
         self.tool_results.refetchable_tools = frozenset(self._refetch_notices)
         self._refetchable_edits: set[str] = set()
         self._refetchable_results = 0
@@ -5008,6 +5017,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             composed = settings(self)
             if self._refetch_notices:
                 composed["refetchable_tools"] = self._refetch_notices
+            if self._refetch_notice_of is not None:
+                composed["refetchable_notice"] = _callable_fingerprint(self._refetch_notice_of)
             if self._drop_records:
                 composed[_DROP_RECORDS_SETTING] = True
             if self._over_budget_target != _OVER_BUDGET_TARGET_OFF:
@@ -6150,7 +6161,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 self.tool_results.unrecorded_groups(messages, refetchable=True) if plan_new else []
             )
             replay, fresh = notice_plan(
-                messages, self._refetch_notices, band, self._refetchable_edits
+                messages,
+                self._refetch_notices,
+                band,
+                self._refetchable_edits,
+                notice_of=self._refetch_notice_of,
             )
             edits = sum(edit.apply(before_edit) for edit in replay)
             self._refetchable_results += edits
@@ -6429,7 +6444,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         handed = self._pass_handed
         before_edit = self._before_edit()
         _, fresh = notice_plan(
-            messages, self._refetch_notices, [], self._refetchable_edits, anywhere=True
+            messages,
+            self._refetch_notices,
+            [],
+            self._refetchable_edits,
+            anywhere=True,
+            notice_of=self._refetch_notice_of,
         )
         with _yielding_when(over_budget=True, policy=self.overflow_policy):
             barrier = _last_reasoning_index(messages)

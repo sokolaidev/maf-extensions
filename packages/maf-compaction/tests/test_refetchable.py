@@ -1,6 +1,7 @@
 """Refetchable tool results in composed passes, recall decisions and session replay."""
 
 import logging
+import re
 from copy import deepcopy
 
 import pytest
@@ -141,6 +142,93 @@ async def test_restored_view_reuses_notices_on_the_next_turn(caplog):
         await _pass(SessionCompactionRegistry(stack, view_store=store), session, later)
     assert _modes(caplog) == ["persisted view restored"]
     assert _result_of(later, "3").to_dict() == _result_of(first, "3").to_dict()
+
+
+def _pointer(tool: str, result: Content) -> str | None:
+    found = re.search(r"saved at (\S+)", str(result.result))
+    return f"Removed. The {tool} result is saved at {found[1]}" if found else None
+
+
+def _saved_history() -> list[Message]:
+    """Every result but call 4's names a saved copy."""
+    messages = history()
+    for n in range(10):
+        if n != 4:
+            result = _result_of(messages, str(n))
+            result.result = f"{result.result} saved at copies/{n}.md"
+            assert result.items
+            result.items[0].text = result.result
+    _size(messages)
+    return messages
+
+
+def _pointing(**kwargs):
+    return _composed(refetchable_tools={"search": NOTICE}, refetchable_notice=_pointer, **kwargs)
+
+
+@pytest.mark.anyio
+async def test_a_host_notice_keeps_the_reference_on_carried_and_stored_lists():
+    original = _saved_history()
+    strategy = _pointing()
+    messages = deepcopy(original)
+    await strategy(messages)
+    expected = {
+        "3": "Removed. The search result is saved at copies/3.md",
+        "4": NOTICE,
+        "5": "Removed. The search result is saved at copies/5.md",
+    }
+    for call_id, text in expected.items():
+        result = _result_of(messages, call_id)
+        assert result.result == text
+        assert [item.text for item in result.items or []] == [text]
+
+    # A host that stores the list may drop the hold: the reference must survive without it.
+    for message in messages:
+        set_preserved(message, preserved=False)
+    carried = [_result_of(messages, call_id).to_dict() for call_id in expected]
+    strategy._apply_refetchable(messages, _size(messages), 0)
+    assert [_result_of(messages, call_id).to_dict() for call_id in expected] == carried
+
+    restored = _pointing()
+    restored.restore_session_state(deepcopy(strategy.session_state()))
+    stored = deepcopy(original)
+    _, replayed, _ = restored._apply_refetchable(stored, 0, 1)
+    assert replayed
+    assert {call_id: _result_of(stored, call_id).result for call_id in expected} == expected
+
+
+@pytest.mark.anyio
+async def test_notices_accepted_before_the_host_notice_still_replay():
+    original = _saved_history()
+    earlier = _composed(refetchable_tools={"search": NOTICE})
+    await earlier(deepcopy(original))
+    strategy = _pointing()
+    strategy.restore_session_state(deepcopy(earlier.session_state()))
+    stored = deepcopy(original)
+    _, replayed, _ = strategy._apply_refetchable(stored, 0, 1)
+    assert replayed
+    assert [_result_of(stored, str(n)).result for n in (3, 4, 5)] == [NOTICE] * 3
+
+
+@pytest.mark.parametrize(
+    ("notice", "message"),
+    [
+        (lambda tool, result: f"Removed {len(str(result.result))}", "must return the same text"),
+        (lambda tool, result: " ", "must be non-empty"),
+    ],
+)
+def test_a_host_notice_that_cannot_be_kept_is_refused(notice, message):
+    strategy = _composed(refetchable_tools=("search",), refetchable_notice=notice)
+    messages = history()
+    with pytest.raises(ValueError, match=message):
+        strategy._apply_refetchable(messages, _size(messages), 0)
+
+
+def test_a_host_notice_needs_tools_and_binds_persisted_views():
+    with pytest.raises(ValueError, match="needs refetchable_tools"):
+        _composed(refetchable_notice=_pointer)
+    without = _composed(refetchable_tools={"search": NOTICE}).configuration_fingerprint()
+    assert without and without != _pointing().configuration_fingerprint()
 
 
 def test_refetchable_configuration_binds_persisted_views():

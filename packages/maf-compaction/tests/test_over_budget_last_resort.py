@@ -16,7 +16,7 @@ from collections import Counter
 from typing import Any, Literal
 
 import pytest
-from agent_framework import Message
+from agent_framework import Content, Message
 from agent_framework._compaction import (
     EXCLUDE_REASON_KEY,
     EXCLUDED_KEY,
@@ -199,6 +199,25 @@ async def test_over_budget_a_held_group_after_the_newest_record_gets_a_notice(
     stored = copy.deepcopy(original)
     await _fits(restored, stored)
     assert _sent(stored) == _sent(messages)
+
+
+async def test_over_budget_notices_point_to_the_hosts_copy() -> None:
+    original = _searches()
+
+    def notice(tool: str, result: Content) -> str | None:
+        return f"See {result.additional_properties['copy']}"
+
+    for index in range(_SEARCHES):
+        _result_of(original, f"s{index}").additional_properties["copy"] = f"copies/{index}.md"
+    budget = int(_size(copy.deepcopy(original)) * 0.25)
+    messages = copy.deepcopy(original)
+    await _fits(_refetching(budget, "shed", refetchable_notice=notice), messages)
+
+    assert [_result_of(messages, f"s{index}").result for index in range(4)] == [
+        f"See copies/{index}.md" for index in range(4)
+    ]
+    # The round the model has not answered keeps its result.
+    assert _result_of(messages, "s4").result == _result_of(original, "s4").result
 
 
 async def test_notices_come_before_the_shed_so_a_group_they_fit_keeps_its_call() -> None:
