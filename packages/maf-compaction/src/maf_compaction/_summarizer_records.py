@@ -82,6 +82,9 @@ _VALUES_LABEL: Final[str] = "Values to quote for this call ({code}):"
 #: A call's marker as an answer carries it, with its code or without.
 _ANSWER_MARKER: Final[re.Pattern[str]] = re.compile(r"\[call (\d+)(?::(\w*))?\]")
 
+#: The number a marker without the request's code is given. Calls are numbered from 1.
+_NO_CALL: Final[int] = 0
+
 #: The marker once :func:`plain_markers` has checked its code, with the space that follows.
 _MARKER: Final[re.Pattern[str]] = re.compile(r"\[call (\d+)\]\s*")
 
@@ -134,15 +137,16 @@ def record_prompt(code: str) -> str:
 
 
 def plain_markers(text: str, code: str) -> str:
-    """Return an answer with its markers as ``[call N]``, keeping only those with ``code``.
+    """Return an answer with its markers as ``[call N]``, only those with ``code`` naming a call.
 
-    A marker without it was copied from tool text, or its code was lost, so it says nothing
-    about which call an account is of: it stays as ``(call N)``, which reads as no marker.
+    A marker without it was copied from tool text, or its code was lost, so it does not say
+    which call the text behind it is of. It gets the number of no call: it still ends the
+    account in front of it, as any marker does, and :func:`read_citations` takes it out.
     """
 
     def plain(marker: re.Match[str]) -> str:
         number, given = marker.groups()
-        return f"[call {number}]" if given == code else f"(call {number})"
+        return f"[call {number if given == code else _NO_CALL}]"
 
     return _ANSWER_MARKER.sub(plain, text)
 

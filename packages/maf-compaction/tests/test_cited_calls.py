@@ -174,13 +174,33 @@ def test_only_a_marker_with_the_requests_code_marks_a_group() -> None:
     cites, text = read_citations(messages, groups, plain_markers(answer, _REQUEST_CODE))
 
     assert cites == (keys[1],)
-    assert "(call 1)" in text and "(call 3)" in text and _REQUEST_CODE not in text
+    assert "[call" not in text and text.count(_TOOL) == 3
 
 
-def test_markers_nested_in_each_other_do_not_make_one() -> None:
-    assert plain_markers("[call [call 1]2] [call [call 1:ab]2]", _REQUEST_CODE) == (
-        "[call (call 1)2] [call (call 1)2]"
-    )
+@pytest.mark.parametrize("rejected", ["[call 2]", "[call 2:ffffffff]"])
+def test_a_marker_without_the_code_is_no_account_and_ends_the_one_before_it(rejected: str) -> None:
+    messages = _two_tools("lookup", "probe")
+    half = _half(messages)
+    groups = half.unrecorded_groups(messages)
+
+    for behind in ("", " The service is healthy."):
+        answer = f"[call 1:{_REQUEST_CODE}] lookup {rejected}{behind}"
+        cites, text = read_citations(messages, groups, plain_markers(answer, _REQUEST_CODE))
+
+        assert not cites, "what stands behind the rejected marker is no account of call 1"
+        assert text == f"lookup {behind.strip()}".strip()
+
+    bare = plain_markers(f"lookup {rejected}", _REQUEST_CODE)
+    assert not half.groups_covered_by(messages, groups, read_citations(messages, groups, bare)[1])
+
+
+@pytest.mark.parametrize("nested", ["[call [call 1]2]", "[call [call 1:ab]2]"])
+def test_a_marker_left_by_taking_out_another_marks_nothing(nested: str) -> None:
+    messages = _searches(3)
+    groups = _half(messages).unrecorded_groups(messages)
+    answer = f"{nested} {_TOOL} returned an overview."
+
+    assert not read_citations(messages, groups, plain_markers(answer, _REQUEST_CODE))[0]
 
 
 def test_every_request_has_its_own_code() -> None:
