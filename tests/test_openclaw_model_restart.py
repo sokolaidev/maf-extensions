@@ -94,7 +94,7 @@ def test_interrupted_dispatch_is_observed_before_restart_without_changing_messag
         {
             "status": "error",
             "tool": "dispatch_action",
-            "error": '<<<EXTERNAL_UNTRUSTED_CONTENT id="0123456789abcdef">>>\nSource: API\n---\n'
+            "error": 'External data.\n\n\n<<<EXTERNAL_UNTRUSTED_CONTENT id="0123456789abcdef">>>\nSource: API\n---\n'
             'fetch failed\n<<<END_EXTERNAL_UNTRUSTED_CONTENT id="0123456789abcdef">>>',
         }
     )
@@ -105,11 +105,24 @@ def test_interrupted_dispatch_is_observed_before_restart_without_changing_messag
     assert event["event"] == "failure_observed"
     signal = event["signal"]
     assert signal["dispatch_error"] and signal["external_api"] and signal["fetch_failed"]
+    assert signal["only_status_tool_error"] and signal["exact_fetch_failed"]
+    assert not signal["retry_text"] and not signal["ready_text"]
     assert not signal["refused"] and not signal["retry_field"]
     assert not signal["result_present"]
     assert set(map(type, signal.values())) == {bool}
     assert "0123456789abcdef" not in json.dumps(event)
     assert recovery.ignored_calls == {"failed"}
+
+
+def test_error_fragments_do_not_establish_an_exact_framed_failure() -> None:
+    signal = module["failure_signal"](
+        {
+            "error": '<<<EXTERNAL_UNTRUSTED_CONTENT id="0123456789abcdef">>>\nSource: API\n---\n'
+            'fetch failed\n<<<END_EXTERNAL_UNTRUSTED_CONTENT id="ffffffffffffffff">>>',
+        }
+    )
+    assert signal["fetch_failed"]
+    assert not signal["external_api"] and not signal["exact_fetch_failed"]
 
 
 def test_failure_diagnostics_never_publish_unknown_fields_or_messages() -> None:
