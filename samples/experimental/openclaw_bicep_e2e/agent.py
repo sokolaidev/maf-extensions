@@ -491,10 +491,13 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         )
     if args.mode == "model" and getattr(args, "fork", None):
         require(args.fork in {"parent", "fix", "both"}, "This build is diagnostic only")
-    initial_retry_policy = getattr(args, "initial_retry_policy", False) or bool(scripted)
+    initial_retry_policy = getattr(args, "initial_retry_policy", False)
     require(not (operator_resume and initial_retry_policy), "Recovery profiles conflict")
     worker_restart = (
-        getattr(args, "worker_restart", False) or operator_resume or initial_retry_policy
+        getattr(args, "worker_restart", False)
+        or operator_resume
+        or initial_retry_policy
+        or bool(scripted)
     )
     require(
         not worker_restart or scripted or (args.mode == "model" and sys.platform == "linux"),
@@ -637,7 +640,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         gateway = processes.children[-1][0]
         session = "sample-" + uuid.uuid4().hex
         initial_runtime_suffix = ""
-        if initial_retry_policy:
+        if initial_retry_policy or scripted:
             facts = json.loads(
                 execute(
                     [
@@ -683,6 +686,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 restart_worker,
                 operator_resume=operator_resume,
                 initial_retry_policy=initial_retry_policy,
+                scripted=bool(scripted),
                 initial_runtime_suffix=initial_runtime_suffix,
                 fork=fork,
             )
@@ -826,7 +830,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                             "policy_check": recovery.policy_check,
                             "policy_diagnostic": recovery.policy_diagnostic,
                         }
-                        if initial_retry_policy
+                        if recovery.check_prompt
                         else {}
                     ),
                     "events": recovery.events,
