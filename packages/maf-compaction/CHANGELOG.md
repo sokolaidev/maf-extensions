@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.48.1](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.48.0...maf-compaction-v0.48.1) (2026-12-31)
+
+
+### Fixes
+
+* **maf-compaction:** tell the summarizer which values its tool record must keep, and stop counting line numbers ([#3788](https://github.com/sokolaidev/maf-extensions/issues/3788)) ([0e8ef74](https://github.com/sokolaidev/maf-extensions/commit/0e8ef74dd784fbb6d3996b67eb196e282bd3912a))
+
+
+### Performance
+
+* **maf-compaction:** skip the end-of-run stored pass when a host that rebuilds its history has nothing to gain from it ([#3787](https://github.com/sokolaidev/maf-extensions/issues/3787)) ([f60d037](https://github.com/sokolaidev/maf-extensions/commit/f60d037571411e9f721ec169b98c83241f6a30e5))
+
 ## [0.48.0](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.47.2...maf-compaction-v0.48.0) (2026-12-30)
 
 
