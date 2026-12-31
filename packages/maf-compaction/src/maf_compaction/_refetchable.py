@@ -38,6 +38,12 @@ def _write_notice(result: Content, text: str) -> None:
         result.items = [Content.from_text(text, additional_properties=props)]
 
 
+def _holds(result: Content, text: str) -> bool:
+    return result.result == text and (
+        result.items is None or [item.text for item in result.items] == [text]
+    )
+
+
 def notice_settings(tools: Sequence[str] | Mapping[str, str]) -> dict[str, str]:
     if isinstance(tools, str):
         raise ValueError("refetchable_tools needs a sequence of tool names or a notice mapping.")
@@ -57,7 +63,8 @@ def notice_settings(tools: Sequence[str] | Mapping[str, str]) -> dict[str, str]:
 
 
 def _notice_for(name: str, result: Content, fixed: str, notice_of: RefetchableNotice | None) -> str:
-    if notice_of is None or (text := notice_of(name, result)) is None:
+    # A fixed notice in place stays, as replaying it over the original result would put it back.
+    if notice_of is None or _holds(result, fixed) or (text := notice_of(name, result)) is None:
         return fixed
     if not text.strip():
         raise ValueError(f"The refetchable notice for {name!r} must be non-empty.")
@@ -106,9 +113,7 @@ class NoticeEdit:
     def apply(self, before_edit: Callable[[Message], None] | None) -> int:
         written = 0
         for message, result, text in self.results:
-            if result.result == text and (
-                result.items is None or [i.text for i in result.items] == [text]
-            ):
+            if _holds(result, text):
                 continue
             if before_edit is not None:
                 before_edit(message)

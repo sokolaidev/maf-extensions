@@ -210,6 +210,38 @@ async def test_notices_accepted_before_the_host_notice_still_replay():
     assert [_result_of(stored, str(n)).result for n in (3, 4, 5)] == [NOTICE] * 3
 
 
+@pytest.mark.anyio
+async def test_a_carried_fixed_notice_is_not_replaced_by_a_shorter_host_notice():
+    original = history()
+    earlier = _composed(refetchable_tools={"search": NOTICE})
+    messages = deepcopy(original)
+    await earlier(messages)
+    # A host that stores the list may drop the hold.
+    for message in messages:
+        set_preserved(message, preserved=False)
+
+    strategy = _composed(
+        refetchable_tools={"search": NOTICE}, refetchable_notice=lambda tool, result: "Short"
+    )
+    strategy.restore_session_state(deepcopy(earlier.session_state()))
+    strategy._apply_refetchable(messages, _size(messages), 0)
+    assert [_result_of(messages, str(n)).result for n in (3, 4, 5)] == [NOTICE] * 3
+
+
+def test_a_fixed_notice_stays_when_the_host_notice_would_change_its_mind():
+    def notice(tool: str, result: Content) -> str | None:
+        return "Short" if len(str(result.result)) <= len(NOTICE) else None
+
+    strategy = _composed(refetchable_tools={"search": NOTICE}, refetchable_notice=notice)
+    messages = history()
+    strategy._apply_refetchable(messages, _size(messages), 0)
+    assert _result_of(messages, "3").result == NOTICE
+    for message in messages:
+        set_preserved(message, preserved=False)
+    strategy._apply_refetchable(messages, _size(messages), 0)
+    assert _result_of(messages, "3").result == NOTICE
+
+
 @pytest.mark.parametrize(
     ("notice", "message"),
     [
@@ -229,6 +261,44 @@ def test_a_host_notice_needs_tools_and_binds_persisted_views():
         _composed(refetchable_notice=_pointer)
     without = _composed(refetchable_tools={"search": NOTICE}).configuration_fingerprint()
     assert without and without != _pointing().configuration_fingerprint()
+
+
+class _Pointer:
+    def __init__(self, root: object) -> None:
+        self.root = root
+
+    def __call__(self, tool: str, result: Content) -> str | None:
+        return f"See {self.root}"
+
+    def notice(self, tool: str, result: Content) -> str | None:
+        return f"See {self.root}"
+
+
+def _keyword_pointer(root: str):
+    def notice(tool: str, result: Content, *, folder: str = root) -> str | None:
+        return f"See {folder}"
+
+    return notice
+
+
+@pytest.mark.parametrize(
+    "pointer", [_Pointer, lambda root: _Pointer(root).notice, _keyword_pointer]
+)
+def test_the_settings_a_host_notice_carries_bind_persisted_views(pointer):
+    def bound(root: str) -> str | None:
+        return _composed(
+            refetchable_tools={"search": NOTICE}, refetchable_notice=pointer(root)
+        ).configuration_fingerprint()
+
+    assert bound("old") and bound("old") == bound("old")
+    assert bound("old") != bound("new")
+
+
+def test_a_host_notice_with_unreadable_settings_declines_persisted_views():
+    strategy = _composed(
+        refetchable_tools={"search": NOTICE}, refetchable_notice=_Pointer(object())
+    )
+    assert strategy.configuration_fingerprint() is None
 
 
 def test_refetchable_configuration_binds_persisted_views():

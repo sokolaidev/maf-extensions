@@ -5018,7 +5018,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if self._refetch_notices:
                 composed["refetchable_tools"] = self._refetch_notices
             if self._refetch_notice_of is not None:
-                composed["refetchable_notice"] = _callable_fingerprint(self._refetch_notice_of)
+                composed["refetchable_notice"] = _hook_fingerprint(self._refetch_notice_of)
             if self._drop_records:
                 composed[_DROP_RECORDS_SETTING] = True
             if self._over_budget_target != _OVER_BUDGET_TARGET_OFF:
