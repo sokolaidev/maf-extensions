@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.48.2](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.48.1...maf-compaction-v0.48.2) (2026-12-31)
+
+
+### Fixes
+
+* **maf-compaction:** keep text in a tool result from being recorded as another call's ([#3792](https://github.com/sokolaidev/maf-extensions/issues/3792)) ([04ab206](https://github.com/sokolaidev/maf-extensions/commit/04ab2061383686f0a4f020865ba207a1ba1ccd2e))
+
 ## [0.48.1](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.48.0...maf-compaction-v0.48.1) (2026-12-31)
 
 
