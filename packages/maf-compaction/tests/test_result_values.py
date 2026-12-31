@@ -112,8 +112,10 @@ def test_line_numbers_are_found_in_an_escaped_result(escape) -> None:
     assert anchored().quotes_group(read(result), SPAN, "read_lines: the release is v7.10")
 
 
-def test_a_quotation_that_starts_with_a_number_keeps_it() -> None:
-    assert result_values('reference "4711\talpha\n4712\tbeta\n') == {"4711", "4712"}
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_a_quotation_that_starts_with_a_number_keeps_it(quote: str) -> None:
+    text = f"reference {quote}4711\talpha\n4712\tbeta\n"
+    assert result_values(text) == {"4711", "4712"}
 
 
 def test_a_quoted_number_inside_a_numbered_line_is_a_value_and_not_a_line() -> None:
@@ -142,6 +144,15 @@ def test_the_search_for_neighbours_walks_the_text_once() -> None:
 
     assert _without_line_numbers(text, {row.split("\t")[0] for row in rows}) == text
     assert 0 < Text.walked <= len(text)
+
+
+def test_line_numbers_are_found_in_a_result_that_is_no_string() -> None:
+    messages = read("")
+    messages[1].contents[0].result = {"text": numbered("alpha", "release = v7.10", "beta")}
+
+    assert anchored().quotes_group(messages, SPAN, "read_lines: the release is v7.10")
+    request = write_transcript(messages, [SPAN], TOKENIZER, 10_000)
+    assert request.endswith(f"{_VALUES_LABEL} v7.10")
 
 
 def test_an_escape_in_a_numbered_line_is_decoded_once() -> None:

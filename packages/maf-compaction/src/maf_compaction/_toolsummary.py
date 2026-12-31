@@ -926,14 +926,17 @@ def _read_coverage_text(text: str) -> str:
 
 
 #: A line as a tool that numbers a file's lines returns it: the number, a tab, the line. A match
-#: of the second group stands behind a quote, where only the first line of a JSON string counts.
+#: of the second group stands behind a quote, where only the first line of an escaped string
+#: counts.
 #: No longer number is a line's, and ``int`` refuses one of thousands of digits.
-_NUMBERED_LINE: Final[re.Pattern[str]] = re.compile(r'^(\d{1,9})\t|"(\d{1,9})\t', re.MULTILINE)
+_NUMBERED_LINE: Final[re.Pattern[str]] = re.compile(
+    r"""^(\d{1,9})\t|["'](\d{1,9})\t""", re.MULTILINE
+)
 
-#: The number that opens a JSON string, in text whose escapes are not decoded yet. An escaped tab
-#: behind it, in either spelling JSON has for one, tells it from a quotation. The quote itself is
-#: not escaped.
-_ESCAPED_OPENING: Final[re.Pattern[str]] = re.compile(r'(?<!\\)"(\d{1,9})\\(?:t|u0009)')
+#: The number that opens an escaped string, in text whose escapes are not decoded yet. An escaped
+#: tab behind it, in either spelling JSON has for one, tells it from a quotation. The quote itself
+#: is not escaped, and is a single one where a result that is no string was rendered by ``str``.
+_ESCAPED_OPENING: Final[re.Pattern[str]] = re.compile(r"""(?<!\\)["'](\d{1,9})\\(?:t|u0009)""")
 
 
 def _without_line_numbers(text: str, openings: Collection[str] = ()) -> str:
@@ -943,7 +946,7 @@ def _without_line_numbers(text: str, openings: Collection[str] = ()) -> str:
 
     Args:
         text: The text, its escapes decoded.
-        openings: The numbers a JSON string in it started with (:data:`_ESCAPED_OPENING`). Any
+        openings: The numbers an escaped string in it started with (:data:`_ESCAPED_OPENING`). Any
             other number behind a quote is part of what a line says.
     """
     if "\t" not in text:
