@@ -925,29 +925,39 @@ def _read_coverage_text(text: str) -> str:
     return "".join(parts)
 
 
-#: A line as a tool that numbers a file's lines returns it: the number, a tab, the line. The
-#: first line of a JSON string stands behind its quote.
+#: A line as a tool that numbers a file's lines returns it: the number, a tab, the line. A match
+#: of the second group stands behind a quote, where only the first line of a JSON string counts.
 #: No longer number is a line's, and ``int`` refuses one of thousands of digits.
-_NUMBERED_LINE: Final[re.Pattern[str]] = re.compile(r'(?:^|")(\d{1,9})\t', re.MULTILINE)
+_NUMBERED_LINE: Final[re.Pattern[str]] = re.compile(r'^(\d{1,9})\t|"(\d{1,9})\t', re.MULTILINE)
+
+#: The number that opens a JSON string, in text whose escapes are not decoded yet: an escaped tab
+#: behind it tells it from a quotation, and the quote itself is not escaped.
+_ESCAPED_OPENING: Final[re.Pattern[str]] = re.compile(r'(?<!\\)"(\d{1,9})\\t')
 
 
-def _without_line_numbers(text: str) -> str:
+def _without_line_numbers(text: str, openings: Collection[str] = ()) -> str:
     """Return ``text`` without the numbers in front of neighbouring lines that count up by one.
 
     A lone numbered line keeps its number: nothing tells it from a row that starts with a value.
+
+    Args:
+        text: The text, its escapes decoded.
+        openings: The numbers a JSON string in it started with (:data:`_ESCAPED_OPENING`). Any
+            other number behind a quote is part of what a line says.
     """
     if "\t" not in text:
         return text
-    found = list(_NUMBERED_LINE.finditer(text))
+    found = [line for line in _NUMBERED_LINE.finditer(text) if line[1] or line[2] in openings]
     numbering: set[int] = set()
     for at, (line, after) in enumerate(pairwise(found)):
-        neighbours = text.find("\n", line.end()) + 1 == after.start(1)
-        if neighbours and int(after[1]) == int(line[1]) + 1:
+        # The search ends at the next match, so the whole text is walked once.
+        neighbours = text.find("\n", line.end(), after.start()) == after.start() - 1
+        if after[1] and neighbours and int(after[1]) == int(line[1] or line[2]) + 1:
             numbering |= {at, at + 1}
     kept: list[str] = []
     end = 0
     for at in sorted(numbering):
-        kept.append(text[end : found[at].start(1)])
+        kept.append(text[end : found[at].start(found[at].lastindex or 0)])
         end = found[at].end()
     return "".join([*kept, text[end:]])
 
@@ -1001,10 +1011,13 @@ def _tokens(text: str, *, fold_case: bool = True, line_numbers: bool = True) -> 
     Returns:
         The tokens, in order, duplicates included.
     """
+    openings: Collection[str] = ()
     if "\\" in text:
+        if not line_numbers:
+            openings = frozenset(_ESCAPED_OPENING.findall(text))
         text = _read_coverage_text(text)
     if not line_numbers:
-        text = _without_line_numbers(text)
+        text = _without_line_numbers(text, openings)
     found: list[str] = []
     for piece in text.translate(_SEPARATOR_TABLE).split():
         token = piece.strip(string.punctuation)

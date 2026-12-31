@@ -12,7 +12,7 @@ from maf_compaction._summarizer_records import (
     DEFAULT_SUMMARIZER_RECORD_PROMPT,
     write_transcript,
 )
-from maf_compaction._toolsummary import _distinctive_tokens, result_values
+from maf_compaction._toolsummary import _distinctive_tokens, _without_line_numbers, result_values
 
 SPAN = {"start_index": 0, "end_index": 1}
 FIRST = 1200
@@ -105,6 +105,38 @@ def test_line_numbers_are_found_in_an_escaped_result(escape) -> None:
 
     assert result_values(result) == {"v7.10"}
     assert anchored().quotes_group(read(result), SPAN, "read_lines: the release is v7.10")
+
+
+def test_a_quotation_that_starts_with_a_number_keeps_it() -> None:
+    assert result_values('reference "4711\talpha\n4712\tbeta\n') == {"4711", "4712"}
+
+
+def test_a_quoted_number_inside_a_numbered_line_is_a_value_and_not_a_line() -> None:
+    lines = numbered('"5000\talpha"', '"5001\tbeta"')
+
+    assert result_values(lines) == {"5000", "5001"}
+    assert result_values(json.dumps(lines)) == {"5000", "5001"}
+
+
+def test_strings_without_a_last_newline_are_each_read_as_a_numbered_file() -> None:
+    lines = numbered("alpha", "release = v7.10").rstrip()
+    assert result_values(json.dumps([lines, lines])) == {"v7.10"}
+
+
+def test_the_search_for_neighbours_walks_the_text_once() -> None:
+    class Text(str):
+        walked = 0
+
+        def find(self, sub: str, start: int = 0, end: int | None = None) -> int:  # type: ignore[override]
+            stop = len(self) if end is None else end
+            Text.walked += stop - start
+            return super().find(sub, start, stop)
+
+    rows = [f"{number}\talpha" for number in range(FIRST, FIRST + 200)]
+    text = Text(json.dumps(rows).replace("\\t", "\t"))
+
+    assert _without_line_numbers(text, {row.split("\t")[0] for row in rows}) == text
+    assert 0 < Text.walked <= len(text)
 
 
 def test_an_escape_in_a_numbered_line_is_decoded_once() -> None:
