@@ -15,7 +15,7 @@ from functools import partial
 
 from role_qualification import qualify
 from role_qualification_jev import make_openrouter_role_judge
-from test_record_budget import _sent_text, _size
+from test_record_budget import _code_of, _coded, _sent_text, _size
 from test_summarizer_records import _history, _stopped, _Summarizer, _written
 
 from maf_compaction import (
@@ -119,7 +119,7 @@ async def arm(case, judge=None, identity=None):
     candidate = "lookup_0: " + case.account
     if case.group in ("cold", "queue", "gate", "layout"):
         candidate = "[call 1] " + candidate
-    writer = _Summarizer(rewrite=lambda _: candidate)
+    writer = _Summarizer(rewrite=lambda body: _coded(body, candidate))
     history, strategy = setup(case, writer)
     report = None
     if judge is None:
@@ -137,7 +137,10 @@ async def arm(case, judge=None, identity=None):
         or _size(history) > BUDGET
     ):
         raise ValueError(f"{case.group}/{case.variant}: expected one replacement in the projection")
-    return (view, _size(history), writer.requests), report
+    # Each request's labels carry a random code, the one difference two arms may have.
+    [(prompt, body)] = writer.requests
+    request = tuple(part.replace(_code_of(body), "code") for part in (prompt, body))
+    return (view, _size(history), request), report
 
 
 async def compare(case, judge, identity):

@@ -8,7 +8,7 @@ from test_background_record_merges import running
 from test_prompt_recall import recall
 from test_record_budget import _size, _Summarizer, _tool_group
 from test_record_write_shed_race import _grown, _send
-from test_summarizer_records import _GROUPS, _record_of, _strategy, _written
+from test_summarizer_records import _GROUPS, _SPLIT_INPUT, _record_of, _strategy, _written
 from test_summarizer_records import _history as _write_history
 
 from maf_compaction import make_recall_tool, observe_record_merges
@@ -27,7 +27,6 @@ from maf_compaction._toolsummary import (
 pytestmark = pytest.mark.anyio
 
 ROOM = 60
-REQUEST_TOKENS = 650
 DEFERRED = ("write_deferred", "recall_unanswered")
 DISCARDED = ("write_discarded", "writes_stopped")
 
@@ -35,7 +34,7 @@ DISCARDED = ("write_discarded", "writes_stopped")
 def _unanswered(model: _Summarizer, *, budget: int):
     strategy = _strategy(model, budget=budget, policy="shed")
     strategy.tool_results._recall_unanswered = lambda: True
-    strategy.user_turns.max_summary_input_tokens = REQUEST_TOKENS
+    strategy.user_turns.max_summary_input_tokens = _SPLIT_INPUT
     return strategy
 
 
@@ -120,7 +119,7 @@ async def test_nothing_is_prepared_while_recall_may_still_answer():
     call, _ = _tool_group(_GROUPS)
     model = _Summarizer(rewrite=_record_of)
     strategy = _strategy(model, budget=_size(messages) + ROOM, policy="shed")
-    strategy.user_turns.max_summary_input_tokens = REQUEST_TOKENS
+    strategy.user_turns.max_summary_input_tokens = _SPLIT_INPUT
     work = await _prepared(strategy, messages, call)
     await work.close()
     assert not model.requests

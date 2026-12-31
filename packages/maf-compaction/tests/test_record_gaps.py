@@ -11,7 +11,7 @@ import logging
 
 import pytest
 from test_cited_calls import _MARKED, _TOOL, _account, _half, _history, _search, _searches
-from test_record_budget import _size, _Summarizer
+from test_record_budget import _coded, _size, _Summarizer
 from test_summarizer_records import _stopped
 
 from maf_compaction._composed import RECORD_EMPTY_LOG, RECORD_GAPS_LOG, RECORD_NO_SMALLER_LOG
@@ -61,7 +61,7 @@ async def test_a_pass_says_why_its_record_left_groups_uncovered(
 
     def answer(body: str) -> str:
         numbers = [int(number) for number in _MARKED.findall(body)]
-        return " ".join(_account(number) for number in numbers if number != 1)
+        return _coded(body, " ".join(_account(number) for number in numbers if number != 1))
 
     with caplog.at_level(logging.INFO, logger=_LOGGER):
         await _stopped(_Summarizer(rewrite=answer), budget=budget)(copy.deepcopy(original))
@@ -119,10 +119,11 @@ async def test_a_pass_says_when_an_answer_was_empty_or_no_smaller(
 
     def padded(body: str) -> str:
         numbers = [int(number) for number in _MARKED.findall(body)]
-        return " ".join(_account(number) + " More of the same." * 400 for number in numbers)
+        accounts = (_account(number) + " More of the same." * 400 for number in numbers)
+        return _coded(body, " ".join(accounts))
 
     def markers_only(body: str) -> str:
-        return " ".join(f"[call {number}]" for number in _MARKED.findall(body))
+        return _coded(body, " ".join(f"[call {number}]" for number in _MARKED.findall(body)))
 
     with caplog.at_level(logging.INFO, logger=_LOGGER):
         await _stopped(_Summarizer(rewrite=markers_only), budget=budget)(copy.deepcopy(original))

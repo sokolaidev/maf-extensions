@@ -18,7 +18,7 @@ from test_background_record_merges import running
 from test_merge_cache_timing import CACHE_SECONDS, NOW
 from test_record_budget import _size, _Summarizer, _tool_group
 from test_restored_records import _stack
-from test_summarizer_records import _GROUPS, _record_of, _stopped, _written
+from test_summarizer_records import _GROUPS, _SPLIT_INPUT, _record_of, _stopped, _written
 from test_summarizer_records import _history as _write_history
 from test_superseded import OMIT_TOOLS, _read, _reasoning, _write
 from test_toolsummary import _TABLE_HEADER, _quota_rows
@@ -422,7 +422,7 @@ async def _next_turn(monkeypatch, *, held: bool, edit=None):
     monkeypatch.setattr("maf_compaction._composed.time", lambda: NOW)
     messages = _in_run(_write_history())
     strategy = _stopped(_Summarizer(rewrite=_record_of), budget=_size(messages) + 60)
-    strategy.user_turns.max_summary_input_tokens = 650
+    strategy.user_turns.max_summary_input_tokens = _SPLIT_INPUT
     work = _RecordMergeWork()
     work.bind(strategy, None)
     call, result = _in_run(list(_tool_group(_GROUPS)))

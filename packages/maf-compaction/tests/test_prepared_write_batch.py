@@ -39,7 +39,9 @@ def _setup(
     if reuse:
         batches.append(batches[0])
     prepared = [
-        PreparedWrite.capture(messages, batch, _record_of(tool_transcript(messages, batch)), False)
+        PreparedWrite.capture(
+            messages, batch, _record_of(tool_transcript(messages, batch, "0a1b2c3d")), False
+        )
         for batch in batches
     ]
     return strategy, messages, prepared

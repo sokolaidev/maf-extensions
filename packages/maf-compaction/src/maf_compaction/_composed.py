@@ -204,7 +204,6 @@ from ._shed import durable_message_id, positional_shed_sources, unique_shed_grou
 from ._split_record_roles import DecisionTransport, SplitRoleScorer, split_role_policy
 from ._stored_replay import StoredRecords, prepare_stored_records
 from ._summarizer_records import (
-    DEFAULT_SUMMARIZER_RECORD_PROMPT,
     RECORD_WRITE,
     UNWRITTEN_GROUPS_STATE,
     WRITTEN_RECORDS_STATE,
@@ -214,7 +213,10 @@ from ._summarizer_records import (
     marked_occurrence_key,
     passed_over_key,
     pending_tool_group_keys,
+    plain_markers,
     read_citations,
+    record_prompt,
+    request_code,
     tool_transcript,
     unique_tool_groups,
     write_transcript,
@@ -7008,15 +7010,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
 
     def _unrecorded_batch(
         self, messages: list[Message], pending: set[str]
-    ) -> tuple[list[dict[str, Any]], int]:
-        """Return the oldest fitting groups and their estimated plain transcript tokens.
+    ) -> tuple[list[dict[str, Any]], int, str]:
+        """Return the oldest fitting groups, their estimated plain transcript tokens and the code
+        their request's labels are to carry, which the sizes were counted with.
 
         A group that does not fit a request alone is passed over for good, as one an answer
         left uncovered is; so is a group whose calls do not identify it.
         """
         limit = self.user_turns.max_summary_input_tokens
         unique = unique_tool_groups(messages)
-        prompt = DEFAULT_SUMMARIZER_RECORD_PROMPT
+        code = request_code()
+        prompt = record_prompt(code)
 
         cap = self._record_output_cap()
         room = limit
@@ -7029,7 +7033,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             passed = str(passed_over_key(messages, group))
             if passed in self._unwritten_groups:
                 continue
-            transcript = tool_transcript(messages, [group])
+            transcript = tool_transcript(messages, [group], code)
             tokens = self.tokenizer.count_tokens(transcript)
             if batch:
                 if tokens > room:
@@ -7058,11 +7062,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 break
         # Separators and numbering can make the complete request larger than the estimate.
         while len(batch) > 1 and not fits_summary_input(
-            prompt, tool_transcript(messages, batch), tokenizer=self.tokenizer, limit=limit
+            prompt, tool_transcript(messages, batch, code), tokenizer=self.tokenizer, limit=limit
         ):
             batch.pop()
             sizes.pop()
-        return batch, sum(sizes)
+        return batch, sum(sizes), code
 
     def _accept_written_record(
         self,
@@ -7211,15 +7215,15 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
 
     async def _write_wave(
         self, messages: list[Message], pending: set[str], size: int
-    ) -> list[tuple[list[dict[str, Any]], int]]:
+    ) -> list[tuple[list[dict[str, Any]], int, str]]:
         """Choose up to ``size`` batches of different groups, oldest first, for one wave."""
         taken = set(pending)
-        wave: list[tuple[list[dict[str, Any]], int]] = []
+        wave: list[tuple[list[dict[str, Any]], int, str]] = []
         while len(wave) < size:
-            batch, tokens = await off_loop(self._unrecorded_batch, messages, taken)
+            batch, tokens, code = await off_loop(self._unrecorded_batch, messages, taken)
             if not batch:
                 break
-            wave.append((batch, tokens))
+            wave.append((batch, tokens, code))
             taken.update(
                 key for group in batch if (key := tool_group_key(messages, group)) is not None
             )
@@ -7283,7 +7287,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             pending |= await off_loop(pending_tool_group_keys, messages)
         changed = False
         while start is None or self._short_of_target(messages, start):
-            wave: list[tuple[list[dict[str, Any]], int]] = []
+            wave: list[tuple[list[dict[str, Any]], int, str]] = []
             tasks: list[asyncio.Task[_RecordAnswer | None]] = []
             if ready is not None:
                 if not self._can_prepare_records():
@@ -7303,7 +7307,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         writes.ask,
                         frozenset(
                             key
-                            for batch, _ in wave
+                            for batch, _, _ in wave
                             for group in batch
                             if (key := tool_group_key(messages, group)) is not None
                         ),
@@ -7316,20 +7320,21 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                             batch,
                             self.tokenizer,
                             self.user_turns.max_summary_input_tokens,
+                            code,
                         )
-                        for batch, _ in wave
+                        for batch, _, code in wave
                     ]
                     if loop.time() >= deadline:
                         raise TimeoutError
                     tasks = [
                         asyncio.create_task(
                             self._ask(
-                                prompt=DEFAULT_SUMMARIZER_RECORD_PROMPT,
+                                prompt=record_prompt(code),
                                 transcript=transcript,
                                 operation=RECORD_WRITE,
                             )
                         )
-                        for transcript in transcripts
+                        for transcript, (_, _, code) in zip(transcripts, wave, strict=True)
                     ]
                     await asyncio.wait(tasks)
             except TimeoutError:
@@ -7341,7 +7346,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 await asyncio.gather(*tasks, return_exceptions=True)
             if not tasks:
                 self._write_deadlines.expired(
-                    max((len(batch) for batch, _ in wave), default=0),
+                    max((len(batch) for batch, _, _ in wave), default=0),
                     progress=changed,
                     worker=ready is not None,
                 )
@@ -7351,9 +7356,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             # The largest request that ran out of time: the next batch is half of one request.
             expired = 0
             answered: list[
-                tuple[list[dict[str, Any]], int, _RecordAnswer, PreparedWrite | None]
+                tuple[list[dict[str, Any]], int, _RecordAnswer, str, PreparedWrite | None]
             ] = []
-            for (batch, transcript_tokens), task in zip(wave, tasks, strict=True):
+            for (batch, transcript_tokens, code), task in zip(wave, tasks, strict=True):
                 error = None if task.cancelled() else task.exception()
                 if task.cancelled() or isinstance(error, (TimeoutError, _RetainedRequestExpired)):
                     expired = max(expired, len(batch))
@@ -7368,18 +7373,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 else:
                     text = answer.usable_text()
                     assert isinstance(text, str)
+                    text = plain_markers(text, code).strip()
                     prepared = (
                         await off_loop(
-                            PreparedWrite.capture, messages, batch, text.strip(), answer.incomplete
+                            PreparedWrite.capture, messages, batch, text, answer.incomplete
                         )
                         if ready is not None
                         else None
                     )
-                    answered.append((batch, transcript_tokens, answer, prepared))
+                    answered.append((batch, transcript_tokens, answer, text, prepared))
             moved = False
-            for batch, transcript_tokens, answer, prepared in answered:
-                text = answer.usable_text()
-                assert isinstance(text, str)
+            for batch, transcript_tokens, answer, text, prepared in answered:
                 if moved and prepared is not None:
                     batch = await off_loop(
                         prepared.matching_batch,
@@ -7394,7 +7398,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     self._accept_written_record,
                     messages,
                     batch,
-                    text.strip(),
+                    text,
                     incomplete=answer.incomplete,
                     remember_refusal=not retry,
                 )
