@@ -38,7 +38,7 @@ from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
-from itertools import islice
+from itertools import islice, pairwise
 from math import ceil, isfinite
 from threading import Lock
 from time import monotonic
@@ -774,6 +774,11 @@ def _called_function_names(messages: Sequence[Message], group: dict[str, Any]) -
     )
 
 
+#: Between the results of one group. A blank line, so that the last line of one and the first of
+#: the next are not neighbours: two results that start with a number are not a numbered file.
+_RESULT_SEPARATOR: Final[str] = "\n\n"
+
+
 def _group_result_text(messages: Sequence[Message], group: dict[str, Any]) -> str:
     """Return everything the tools in one group returned, concatenated.
 
@@ -795,7 +800,7 @@ def _group_result_text(messages: Sequence[Message], group: dict[str, Any]) -> st
                 parts.append(
                     content.result if isinstance(content.result, str) else str(content.result)
                 )
-    return "\n".join(parts)
+    return _RESULT_SEPARATOR.join(parts)
 
 
 def _table_rows(text: str) -> dict[int, tuple[str, str]]:
@@ -920,7 +925,48 @@ def _read_coverage_text(text: str) -> str:
     return "".join(parts)
 
 
-def _tokens(text: str, *, fold_case: bool = True) -> list[str]:
+#: A line as a tool that numbers a file's lines returns it: the number, a tab, the line. A match
+#: of the second group stands behind a quote, where only the first line of an escaped string
+#: counts.
+#: No longer number is a line's, and ``int`` refuses one of thousands of digits.
+_NUMBERED_LINE: Final[re.Pattern[str]] = re.compile(
+    r"""^(\d{1,9})\t|["'](\d{1,9})\t""", re.MULTILINE
+)
+
+#: The number that opens an escaped string, in text whose escapes are not decoded yet. An escaped
+#: tab behind it, in either spelling JSON has for one, tells it from a quotation. The quote itself
+#: is not escaped, and is a single one where a result that is no string was rendered by ``str``.
+_ESCAPED_OPENING: Final[re.Pattern[str]] = re.compile(r"""(?<!\\)["'](\d{1,9})\\(?:t|u0009)""")
+
+
+def _without_line_numbers(text: str, openings: Collection[str] = ()) -> str:
+    """Return ``text`` without the numbers in front of neighbouring lines that count up by one.
+
+    A lone numbered line keeps its number: nothing tells it from a row that starts with a value.
+
+    Args:
+        text: The text, its escapes decoded.
+        openings: The numbers an escaped string in it started with (:data:`_ESCAPED_OPENING`). Any
+            other number behind a quote is part of what a line says.
+    """
+    if "\t" not in text:
+        return text
+    found = [line for line in _NUMBERED_LINE.finditer(text) if line[1] or line[2] in openings]
+    numbering: set[int] = set()
+    for at, (line, after) in enumerate(pairwise(found)):
+        # The search ends at the next match, so the whole text is walked once.
+        neighbours = text.find("\n", line.end(), after.start()) == after.start() - 1
+        if after[1] and neighbours and int(after[1]) == int(line[1] or line[2]) + 1:
+            numbering |= {at, at + 1}
+    kept: list[str] = []
+    end = 0
+    for at in sorted(numbering):
+        kept.append(text[end : found[at].start(found[at].lastindex or 0)])
+        end = found[at].end()
+    return "".join([*kept, text[end:]])
+
+
+def _tokens(text: str, *, fold_case: bool = True, line_numbers: bool = True) -> list[str]:
     """Split ``text`` into the words a record and a tool result can be compared through.
 
     Split on whitespace and :data:`RECORD_VALUE_SEPARATORS`, stripping punctuation from both
@@ -963,12 +1009,19 @@ def _tokens(text: str, *, fold_case: bool = True) -> list[str]:
 
     Keyword Args:
         fold_case: Lowercase each token.
+        line_numbers: Read the line numbers a tool put in front of a file's lines. They are
+            looked for once the text is decoded, where the tabs behind them can be seen.
 
     Returns:
         The tokens, in order, duplicates included.
     """
+    openings: Collection[str] = ()
     if "\\" in text:
+        if not line_numbers:
+            openings = frozenset(_ESCAPED_OPENING.findall(text))
         text = _read_coverage_text(text)
+    if not line_numbers:
+        text = _without_line_numbers(text, openings)
     found: list[str] = []
     for piece in text.translate(_SEPARATOR_TABLE).split():
         token = piece.strip(string.punctuation)
@@ -980,7 +1033,7 @@ def _tokens(text: str, *, fold_case: bool = True) -> list[str]:
     return found
 
 
-def _distinctive_tokens(text: str) -> set[str]:
+def _distinctive_tokens(text: str, *, line_numbers: bool = True) -> set[str]:
     """Return the tokens in ``text`` that look like values nothing could reconstruct.
 
     **The rule.** Tokenise with :func:`_tokens`, then keep what is at least
@@ -1010,14 +1063,27 @@ def _distinctive_tokens(text: str) -> set[str]:
     Args:
         text: Tool result text to read.
 
+    Keyword Args:
+        line_numbers: As :func:`_tokens` takes it.
+
     Returns:
         The distinctive tokens, case kept, without duplicates.
     """
     return {
         token
-        for token in _tokens(text, fold_case=False)
+        for token in _tokens(text, fold_case=False, line_numbers=line_numbers)
         if len(token) >= _MIN_DISTINCTIVE_LENGTH and any(map(str.isdigit, token))
     }
+
+
+def result_values(text: str) -> set[str]:
+    """Return the distinctive values a record of a tool result reading ``text`` has to quote.
+
+    Its :func:`_distinctive_tokens` but for the line numbers a file-reading tool put in front
+    of the lines: they say where a line stood, and a record that quoted them would hold the
+    numbers in place of what the lines say.
+    """
+    return _distinctive_tokens(text, line_numbers=False)
 
 
 type _RecordCandidate = tuple[dict[str, Any], tuple[str, ...], frozenset[str]]
@@ -1096,7 +1162,7 @@ def _markable_groups(messages: list[Message]) -> dict[str, int]:
 
 DEFAULT_RESULT_TOKEN_CACHE_BYTES: Final = 64 * 1024 * 1024
 # Bump when group text, distinctive tokens or table-row handling changes their meaning.
-_RESULT_TOKEN_VERSION: Final = 2
+_RESULT_TOKEN_VERSION: Final = 3
 
 
 class ResultTokenStore(Protocol):
@@ -1156,7 +1222,7 @@ def _settled_target_texts(
         )
         taken = matched and not refetchable_group((call, result), refetchable)
         # Joined as :func:`_group_result_text` joins a group's results.
-        text = "\n".join(cast(str, answer.result) for answer in result.contents)
+        text = _RESULT_SEPARATOR.join(cast(str, answer.result) for answer in result.contents)
         yield i, text if taken else None
 
 
@@ -1179,7 +1245,7 @@ class _ResultTokenCache:
 
     def tokens(self, text: str) -> frozenset[str]:
         if self._max_bytes == 0 and self._store is None:
-            return frozenset(_distinctive_tokens(text))
+            return frozenset(result_values(text))
         key = _result_digest(text)
         with self._lock:
             if (entry := self._entries.get(key)) is not None:
@@ -1191,7 +1257,7 @@ class _ResultTokenCache:
         if values is None:
             if batch is not None and key in batch.computed:
                 return batch.computed[key]
-            values = frozenset(_distinctive_tokens(text))
+            values = frozenset(result_values(text))
             if batch is not None:
                 batch.computed[key] = values
         if self._max_bytes == 0:

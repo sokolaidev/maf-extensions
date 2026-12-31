@@ -16,8 +16,8 @@ from test_background_record_merges import (
 )
 from test_record_budget import _history, _size, _strategy, _Summarizer, _tool_group
 from test_session import TOKENIZER, build_stack
+from test_summarizer_records import _SPLIT_INPUT, _record_of, _stopped
 from test_summarizer_records import _history as _tool_history
-from test_summarizer_records import _record_of, _stopped
 
 from maf_compaction import (
     CompactionBudgetExceeded,
@@ -295,7 +295,7 @@ async def test_a_handed_over_workers_record_writes_end_at_the_chain_deadline(sto
     messages = _tool_history()
     model = Slow(rewrite=_record_of)
     strategy = _stopped(model, budget=_size(messages) + 60, chain_seconds=0.05)
-    strategy.user_turns.max_summary_input_tokens = 650
+    strategy.user_turns.max_summary_input_tokens = _SPLIT_INPUT
     work = _RecordMergeWork()
     work.bind(strategy, None)
     await strategy(messages)
@@ -338,7 +338,7 @@ async def _handed_over_writes(
     messages = _two_turns()
     model = _Summarizer(rewrite=_record_of)
     strategy = _stopped(model, budget=_size(messages) + 60)
-    strategy.user_turns.max_summary_input_tokens = 650
+    strategy.user_turns.max_summary_input_tokens = _SPLIT_INPUT
     work = _RecordMergeWork()
     work.defer_stored_chain = True
     work.bind(strategy, None)

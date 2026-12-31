@@ -10,7 +10,7 @@ from agent_framework import Message
 from agent_framework._compaction import EXCLUDED_KEY
 from test_background_record_merges import running
 from test_record_budget import _size, _Summarizer, _tool_group
-from test_summarizer_records import _GROUPS, _record_of, _stopped
+from test_summarizer_records import _GROUPS, _SPLIT_INPUT, _record_of, _stopped
 from test_summarizer_records import _history as _write_history
 
 from maf_compaction import CompactionBudgetExceeded, observe_record_merges
@@ -66,7 +66,7 @@ async def test_a_shed_during_a_record_request_leaves_its_groups_and_the_answer_i
     messages = _write_history()
     model = _Held()
     strategy = _stopped(model, budget=_size(messages) + 60)
-    strategy.user_turns.max_summary_input_tokens = 650
+    strategy.user_turns.max_summary_input_tokens = _SPLIT_INPUT
     events: list[str] = []
     with observe_record_merges(lambda phase, event, details: events.append(event)):
         work = _RecordMergeWork()
@@ -167,7 +167,7 @@ async def test_a_group_shed_while_the_worker_chose_its_batch_is_not_requested(mo
     messages = _write_history()
     model = _Summarizer(rewrite=_record_of)
     strategy = _stopped(model, budget=_size(messages) + 60)
-    strategy.user_turns.max_summary_input_tokens = 650
+    strategy.user_turns.max_summary_input_tokens = _SPLIT_INPUT
     events: list[str] = []
     with observe_record_merges(lambda phase, event, details: events.append(event)):
         work = _RecordMergeWork()
