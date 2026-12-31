@@ -1,4 +1,4 @@
-"""Build the two reviewed OpenClaw revisions in a fresh Linux checkout."""
+"""Build a pinned OpenClaw revision in a fresh Linux checkout."""
 
 from __future__ import annotations
 
@@ -9,12 +9,20 @@ import os
 import subprocess
 from pathlib import Path
 
-REPOSITORY = "https://github.com/antsok/openclaw.git"
-VERSION = "2026.12.21"
+FORK = ("https://github.com/antsok/openclaw.git", "2026.12.21")
+UPSTREAM = ("https://github.com/openclaw/openclaw.git", "2026.12.23")
 REVISIONS = {
     "parent": "9e3104fe861e0a374e7ed9bad16d0b3cc154a814",
     "fix": "e77710fa2b354b4de4800f6a6d7182ab7594cfab",
+    "main": "97c8b45fb861365521c84ca8cc59f3d0f9ef1ba6",
+    "early": "5ec0be8a5f1913b581296b6226f13a8f2264bc81",
+    "both": "75e93560b8a7e2c216312b7555d083ff9772577f",
+    "ping": "a5c3d1e900de45ca6b9caa5e5a70b4f5afa04e0a",
 }
+
+
+def source(selection: str) -> tuple[str, str]:
+    return UPSTREAM if selection in {"main", "ping"} else FORK
 
 
 def git(root: Path, *args: str) -> str:
@@ -25,8 +33,9 @@ def git(root: Path, *args: str) -> str:
 def identity(root: Path, selection: str) -> dict[str, str]:
     """Bind the clean checkout to the generated launcher and loaded JavaScript."""
     revision = REVISIONS[selection]
+    repository, version = source(selection)
     if (
-        git(root, "remote", "get-url", "origin") != REPOSITORY
+        git(root, "remote", "get-url", "origin") != repository
         or git(root, "rev-parse", "HEAD") != revision
         or git(root, "status", "--porcelain", "--untracked-files=no")
     ):
@@ -36,8 +45,8 @@ def identity(root: Path, selection: str) -> dict[str, str]:
     info = json.loads((dist / "build-info.json").read_text(encoding="utf-8"))
     if (
         package.get("name") != "openclaw"
-        or package.get("version") != VERSION
-        or info.get("version") != VERSION
+        or package.get("version") != version
+        or info.get("version") != version
         or info.get("commit") != revision
         or not (dist / "entry.js").is_file()
     ):
@@ -49,9 +58,9 @@ def identity(root: Path, selection: str) -> dict[str, str]:
         digest.update(path.relative_to(root).as_posix().encode() + b"\0")
         digest.update(hashlib.sha256(path.read_bytes()).digest())
     return {
-        "repository": REPOSITORY,
+        "repository": repository,
         "commit": revision,
-        "version": VERSION,
+        "version": version,
         "build_sha256": digest.hexdigest(),
     }
 
@@ -68,7 +77,7 @@ def build(root: Path, selection: str) -> None:
     """Never reuse an existing install or its ignored build outputs."""
     root.mkdir(mode=0o700)
     git(root, "init", "--quiet")
-    git(root, "remote", "add", "origin", REPOSITORY)
+    git(root, "remote", "add", "origin", source(selection)[0])
     git(root, "fetch", "--depth=1", "--no-tags", "origin", REVISIONS[selection])
     git(root, "checkout", "--quiet", "--detach", REVISIONS[selection])
     tools = root / ".git/tools"

@@ -8764,4 +8764,201 @@ The [separate fork prototype](https://github.com/antsok/openclaw/compare/3aa74f4
 
 The [fork test](https://github.com/antsok/openclaw/actions/runs/52400937534/job/162088934109) drops a response after recording the request, then either keeps or expires the session. With the [original runtime](https://github.com/openclaw/openclaw/commit/3aa74f45eb8b5f41426b1070e370e68a08a47c5b) the expired case sent the next tool request to session 1 and got HTTP 404. The surviving case succeeded without a ping. With the prototype both cases delivered the new call once, on session 2 and session 1 respectively. Neither repeated the lost request. A third case rejected ping with HTTP 405 and verified that the blocked call never arrived and a later explicit call could proceed. The four focused suites passed (101 tests), along with formatting, lint and core type checking.
 
-**Keep this as a separate experiment.** Ping is optional and costs a round trip. It cannot guarantee that a session will survive until dispatch. Before proposing the change upstream, repeat the early ordering on a built Gateway with the published worker, check concurrent calls and cancellation during the probe, and test the interaction with notification expiry. The isolated runtime and worker checks do not qualify automatic model retry under [#3024](https://github.com/sokolaidev/maf-extensions/issues/3024).
+**Keep this as a separate experiment.** Ping is optional and costs a round trip. It cannot guarantee that a session will survive until dispatch. The [follow-up comparison](#built-gateway-and-overlapping-requests-2026-12-28-utc) covers the Gateway and overlapping requests. The isolated runtime and worker checks do not qualify automatic model retry under [#3024](https://github.com/sokolaidev/maf-extensions/issues/3024).
+
+### Built Gateway and overlapping requests (2026-12-28 UTC)
+
+**The early check recovered both immediate retries. Three overlapping request cases still failed.** Cancelling a ping or losing its response can still send the next tool request to an expired session. Notification expiry during a ping can also reject a new call before dispatch.
+
+The [four-build comparison](https://github.com/antsok/openclaw/actions/runs/52406106960) used the same [Bicep harness](https://github.com/sokolaidev/maf-extensions/tree/5b0d3cc65a9428172a2e4c6b39eb68a941f2ed5e/samples/experimental/openclaw_bicep_e2e), worker wheel and compiler digest as the [earlier comparison](#built-gateway-comparison). All four builds passed the ordinary two-turn smoke test. Each then ran two fresh restarts with a scripted retry at worker readiness and one after observing a notification GET 404. The table counts completed validation and repair. The jobs also checked the expected failures.
+
+| Gateway | Source | At readiness | After GET 404 | Gateway build SHA-256 |
+| --- | --- | --- | --- | --- |
+| [Parent](https://github.com/antsok/openclaw/actions/runs/52406106960/job/162106350304) | [`7924c4fc`](https://github.com/antsok/openclaw/commit/7924c4fca03e895db0ffe252474e2fe41b25ac59) | 0/2 | 0/1 | `209f5c017afdee218f94ed6eada4e0a9d29d84a6d8428a933da09c6f953014fb` |
+| [Notification fix](https://github.com/antsok/openclaw/actions/runs/52406106960/job/162106350677) | [`48585370`](https://github.com/antsok/openclaw/commit/4858537039f6afaa35cd7262a8ee9644bec26391) | 0/2 | 1/1 | `efd720c2ef60196e1ac8722e581d9137ef3bb7a9616afdc1036b487501dcce4e` |
+| [Early check](https://github.com/antsok/openclaw/actions/runs/52406106960/job/162106350699) | [`d3837537`](https://github.com/antsok/openclaw/commit/d3837537d71ada173d9ee212c76c85ec7bef6ffd) | 2/2 | 0/1 | `c14bd3ba7156d7c0900eaab948d7ab6301bf5354e8fdf2817691c254bca7ef9c` |
+| [Both changes](https://github.com/antsok/openclaw/actions/runs/52406106960/job/162106350655) | [`6e3e245c`](https://github.com/antsok/openclaw/commit/6e3e245c473c6092b9c1241489e3d2f355a867f4) | 2/2 | 1/1 | `c7f45bb3026008b4a60b890d292be33970cc309434822e5b1e0c00ad9f60da19` |
+
+Without the early check, all four immediate retries sent `tools/call` on the old session and got HTTP 404. With the check, the 404 came from `ping`. The Gateway initialized a replacement session, listed the tools and delivered the two calls for validation and repair. After notification expiry, both builds without the notification fix rejected the retry locally as “not connected”. The combined build included the production change from [OpenClaw #235017](https://github.com/openclaw/openclaw/pull/235017) and both sets of tests.
+
+Each successful restart produced exactly two compiler containers after readiness and removed both. All twelve restart cases stopped the processes, released the owner lock and left the owner scope empty. Missing lifecycle evidence on failed samples cannot establish zero executions. The final DELETE on a replacement session encountered a transport error at shutdown, so remote termination remains unconfirmed. Scripted responses selected the retry. This comparison says nothing about a model choosing to retry.
+
+#### Failure during the ping
+
+The [early check alone](https://github.com/antsok/openclaw/actions/runs/52406300488/job/162107022762) and [combined build](https://github.com/antsok/openclaw/actions/runs/52406300488/job/162107023159) each passed four of seven focused runtime cases. A loopback server recorded a tool request and dropped its response, then held the ping until the test triggered the next event. Neither runtime replayed the recorded request. Two concurrent callers each sent a ping and each delivered its own call once, whether the session survived or expired. Ordinary expiry and cancellation on a live session also passed.
+
+| Event during the check | Observed result |
+| --- | --- |
+| Caller cancelled, session expired | The cancelled call never reached the tool. A later call skipped the ping and received 404 on the old session. |
+| Ping connection lost, session expired | The pending call failed before dispatch. A later call skipped the ping and received 404 on the old session. |
+| Notification GET returned 404 | The pending call failed before dispatch on both builds. A later call succeeded only with the notification fix. |
+
+The [prototype](https://github.com/antsok/openclaw/blob/d3837537d71ada173d9ee212c76c85ec7bef6ffd/src/agents/agent-bundle-mcp-runtime.ts) clears `backoff.checkSession` in `finally`, even when it learned nothing about the old session. A [diagnostic run](https://github.com/antsok/openclaw/actions/runs/52406909061/job/162109056286) moved that assignment after the `try` and `catch` in a disposable checkout of the combined build. After cancellation or a lost ping, the later call probed again and reached session 2 exactly once. Six of eight tests passed. Notification expiry during the ping still failed, and the HTTP 405 control regressed because the next call kept probing a server that rejected ping.
+
+**Requirements for the [next revision](#keeping-the-session-check-pending-after-an-interruption-2026-12-28-utc).** Keep the check pending after cancellation or an inconclusive network error. Treat an unsupported ping separately. If notification expiry interrupts a ping, wait for the replacement catalog before dispatching a still-authorized call that has sent no tool request. Never resend a tool request whose execution is uncertain.
+
+### Keeping the session check pending after an interruption (2026-12-28 UTC)
+
+The [hardened check](https://github.com/antsok/openclaw/commit/03e49bda1788a748ace9879579226e1646374462) preserves the need to ping after cancellation or an inconclusive network failure. The affected call fails before tool dispatch. A later explicit call checks the session again. HTTP 405 and JSON-RPC method not found (`-32601`) instead clear the pending check so a server that rejects ping cannot block every later call.
+
+If a confirmed notification GET 404 closes the connection while a ping is pending, the waiting call can acquire the replacement session and wait for its catalog. The caller still has to be authorized when the tool is dispatched. A generic connection close is insufficient evidence of expiry. No interrupted tool request is replayed.
+
+The [repeated Gateway comparison](https://github.com/antsok/openclaw/actions/runs/52409038204) used the same worker, image, harness and scripted ordering as the [first four builds](#built-gateway-and-overlapping-requests-2026-12-28-utc). All four ordinary smoke tests passed. The two builds with the early check received 404 on `ping` and completed all four early retries. Without it, the tool itself received 404. When the retry started after notification expiry, only builds with [#235017](https://github.com/openclaw/openclaw/pull/235017) completed the repair.
+
+| Gateway | Built source | At readiness | After GET 404 | Gateway build SHA-256 |
+| --- | --- | --- | --- | --- |
+| [Parent](https://github.com/antsok/openclaw/actions/runs/52409038204/job/162116181047) | [`7924c4fc`](https://github.com/antsok/openclaw/commit/7924c4fca03e895db0ffe252474e2fe41b25ac59) | 0/2 | 0/1 | `f88a56d38943531989ef3e778e7f125b53611c7069dcb3593b27c0ab00a37bed` |
+| [Notification fix](https://github.com/antsok/openclaw/actions/runs/52409038204/job/162116181069) | [`48585370`](https://github.com/antsok/openclaw/commit/4858537039f6afaa35cd7262a8ee9644bec26391) | 0/2 | 1/1 | `29b51bca04da870a0edc3f7b1a3604bf7da2e7b66aa6f825fbfc1b3a1db20b02` |
+| [Hardened check](https://github.com/antsok/openclaw/actions/runs/52409038204/job/162116180989) | [`0fac6f9d`](https://github.com/antsok/openclaw/commit/0fac6f9d96a3fcd6a2c27dcd3285a6a7ebb2f99b) | 2/2 | 0/1 | `89782e5600b1c019fad738b151386eb990a908fde12e148d81b3a760c1625e7c` |
+| [Both](https://github.com/antsok/openclaw/actions/runs/52409038204/job/162116180531) | [`22822397`](https://github.com/antsok/openclaw/commit/228223978a431a94802c762fa66ded284e611e14) | 2/2 | 1/1 | `07228b1fe891d4f1318c5ec95e9d13bd544ca12c80185a0ca6160f4dde21364e` |
+
+All twelve restart cases stopped the processes, released the lock and left no owned containers. Each of the six successful cases created and removed exactly two compiler containers. A DELETE transport error at shutdown still leaves replacement session termination unconfirmed. This checks transport recovery with explicit calls. It does not show that a model will decide to retry.
+
+The [standalone run](https://github.com/antsok/openclaw/actions/runs/52409526725/job/162117813813) reproduced the three failures against the original prototype with the new regression tests. All 105 tests in the four focused suites passed on the hardened check. The [combined run](https://github.com/antsok/openclaw/actions/runs/52409642110/job/162118191853) passed all 107 tests on [`d44eb134`](https://github.com/antsok/openclaw/commit/d44eb134ebc5951fb7c6008fa03884994562b50e). Both passed core type checking, formatting and lint. The final test revisions differ from the corresponding built sources only in the cancellation assertion. The request returns the caller's exact error object.
+
+Each runtime passed ten additional loopback checks. The seven cases from the first comparison now pass, including cancellation, network loss and notification expiry during the ping. Three more cases cancelled one of two simultaneous callers while the session stayed live, expired or closed after a notification 404. Only the remaining caller reached the tool. Concurrent callers still issue separate pings. No case replayed the interrupted request.
+
+**Keep the changes separate.** A call already waiting on a ping can recover from expiry during that check. A new call made after notification expiry still needs the catalog wait in #235017. The comparison covers these orderings on the pinned sources and leaves automatic model retry under [#3024](https://github.com/sokolaidev/maf-extensions/issues/3024) open.
+
+### Checking one tools page before the notification reports expiry (2026-12-29 UTC)
+
+[OpenClaw #235063](https://github.com/openclaw/openclaw/issues/235063) tracks the first new call submitted while the old notification GET is still open. The [issue review](https://github.com/openclaw/openclaw/issues/235063#issuecomment-8168339000) suggested using the operation that discovered the tools. A server may support tool discovery without implementing ping.
+
+The [revised check](https://github.com/antsok/openclaw/commit/5ec0be8a5f1913b581296b6226f13a8f2264bc81) replaces the ping and removes the special handling for unsupported ping. After a stateful Streamable HTTP tool request fails with `UND_ERR_SOCKET` or `ECONNREFUSED`, the next explicit call requests one page of `tools/list` with the caller's authority, cancellation signal and request timeout. A successful response leaves the catalog and session intact, even when it contains no tools and supplies a cursor. Confirmed expiry triggers replacement and catalog discovery before dispatch. An inconclusive check leaves the tool unsent and the check pending. The interrupted request stays failed.
+
+The fork base was [`7924c4fc`](https://github.com/antsok/openclaw/commit/7924c4fca03e895db0ffe252474e2fe41b25ac59). All four affected files matched [upstream main](https://github.com/openclaw/openclaw/commit/ec40e49ecc950dae0bb0980194e722dbf3d3b908) when checked. The comparison combines the revised check with [#235017](https://github.com/openclaw/openclaw/pull/235017) only in a separate test build.
+
+The [combined runtime job](https://github.com/antsok/openclaw/actions/runs/52415390364/job/162137509670) passed 105 tests in four suites, core type checking, formatting and lint. The regression holds the original notification GET open across the interrupted request and the new call. It checks which session received each tool request, the number of listings and the retained catalog. Ten additional loopback cases passed, including one caller cancelling while another waited. Concurrent callers may each send a listing. The tests observed no replay.
+
+The [Gateway comparison](https://github.com/antsok/openclaw/actions/runs/52415407676) used the [same harness](https://github.com/sokolaidev/maf-extensions/commit/5b0d3cc65a9428172a2e4c6b39eb68a941f2ed5e), the published `maf-sandbox-mcp` 0.3.1 wheel and the pinned Bicep image from the [previous comparison](#keeping-the-session-check-pending-after-an-interruption-2026-12-28-utc). All four ordinary smoke tests passed. The table counts completed validation and repair sequences by the actual order of the GET 404 and the scripted retry.
+
+| Gateway | Built source | Retry before GET 404 | Retry after GET 404 | Gateway build SHA-256 |
+| --- | --- | --- | --- | --- |
+| [Parent](https://github.com/antsok/openclaw/actions/runs/52415407676/job/162137567601) | [`7924c4fc`](https://github.com/antsok/openclaw/commit/7924c4fca03e895db0ffe252474e2fe41b25ac59) | 0/2 | 0/1 | `fb9012bd1d8838c9be7aded446cc6961fa917054fba546a3100aec23dbde4140` |
+| [Notification fix](https://github.com/antsok/openclaw/actions/runs/52415407676/job/162137567506) | [`48585370`](https://github.com/antsok/openclaw/commit/4858537039f6afaa35cd7262a8ee9644bec26391) | 0/1 | 2/2 | `37b4c296caf5b749fe83a703a8a0c92f3a4299a0c62ad2fccf8a3ada0e85ff0e` |
+| [First tools page](https://github.com/antsok/openclaw/actions/runs/52415407676/job/162137567101) | [`5ec0be8a`](https://github.com/antsok/openclaw/commit/5ec0be8a5f1913b581296b6226f13a8f2264bc81) | 2/2 | 0/1 | `fbf438a14a44a35903cf21f2d14c5a44e5dbb5b38244bb685a9473c83ea59446` |
+| [Both](https://github.com/antsok/openclaw/actions/runs/52415407676/job/162137567352) | [`75e93560`](https://github.com/antsok/openclaw/commit/75e93560b8a7e2c216312b7555d083ff9772577f) | 2/2 | 1/1 | `88302eb9a9a1a71f3bdc704f27f7d425246ccf7359f60ba9c45ff47b1184390c` |
+
+All four early retries with the new check received 404 on `tools/list`. After a fresh initialization and listing, each completed two successful tool requests. All three early retries without the check received 404 on `tools/call`. Only the builds with #235017 completed a retry started after the GET 404.
+
+**The comparison workflow failed its timing assertion.** On the second readiness attempt with #235017 alone, the GET returned 404 15 ms before the scripted retry. That call succeeded and counts in the later column. The check expected an early trial. Holding the GET open in the runtime test removes this timing dependency.
+
+All twelve cases stopped their processes, released the owner lock and left no owned containers. Each of the seven successful repairs created and removed two compiler containers. A DELETE transport error at shutdown leaves termination of the replacement MCP session unconfirmed. The caller selected the retry explicitly. These results do not establish automatic model retry.
+
+The [standalone job](https://github.com/antsok/openclaw/actions/runs/52415339888/job/162137337675) lost its runner during setup. The rerun and the combined workflow's cleanup had not completed when these results were recorded. A separate local Node 26.12.1 loopback check exercised the request guards and dispatch code with a substitute SDK client and session factory. With the GET held open, the original code sent the new request to the expired session. The revised code used a replacement after 404 and kept a live session. A listing 403 blocked dispatch and allowed a fresh check on the next call. A 429 prevented an immediate second listing and tool dispatch. This narrower check leaves standalone SDK verification pending.
+
+### Controlling the order of the notification and retry (2026-12-29 UTC)
+
+On the [notification-only build](https://github.com/antsok/openclaw/actions/runs/52415407676/job/162137567506), the two retries were selected 969 ms and 1,021 ms after the stream broke. In the second trial the old notification GET returned 404 at 1,006 ms. Worker readiness alone cannot guarantee which event the Gateway observes first.
+
+The [revised comparison](https://github.com/antsok/openclaw/blob/cf97ec6483c67e572dde6f9deb8561cca34e4579/.github/workflows/mcp-recovery-check.yml) uses a [loopback proxy](../../../scripts/experiments/openclaw_gateway_restart/notification-gate.mjs) for both early cases. It holds a 404 for the original session's notification GET until the Gateway observer records a 404 on the fresh `tools/list` or `tools/call` POST. The first case selects a retry at worker readiness. The second requires a pending GET 404 before selecting the retry. A missing event fails the trial. The late control bypasses the proxy and waits for the GET 404. The proxy closes the downstream socket on an upstream connection failure, so this fixture does not distinguish a refused worker connection from a lost socket.
+
+The [five fixture tests](../../../scripts/experiments/openclaw_gateway_restart/notification-gate.test.mjs) passed in 20 consecutive local runs on Node 26.12.1. They include a worker restart on the same loopback port. A separate local check using the workflow's actual wire observer recorded the POST 404 before the GET 404 for both methods. GitHub had not started the revised comparison when these results were recorded. The local tests cover the fixture only. The Gateway results above remain the last hosted observations.
+
+### Two fixes for a stale session before notification expiry (2026-12-29 UTC)
+
+**Recommendation.** Keep [#235017](https://github.com/openclaw/openclaw/pull/235017) separate. For [#235063](https://github.com/openclaw/openclaw/issues/235063), contribute the failure cases to [#235298](https://github.com/openclaw/openclaw/pull/235298) before opening another PR. The listing approach protects the first new tool call in some cases that the ping approach misses. It can also block every call to a healthy tool when listing fails. Neither revision establishes that queued credential refresh stops when the caller loses authority.
+
+The [fork runtime](https://github.com/antsok/openclaw/blob/5ec0be8a5f1913b581296b6226f13a8f2264bc81/src/agents/agent-bundle-mcp-runtime.ts#L841-L879) checks one page of `tools/list` after a tool failure with cause `UND_ERR_SOCKET` or `ECONNREFUSED`. It changes three production files and adds one test-file diff. [The other runtime](https://github.com/openclaw/openclaw/blob/adac44800095255dfd2988e9eb7fee73ad69e599/src/agents/agent-bundle-mcp-runtime.ts#L780-L1012) shares one `ping` across callers acquiring the session. Its [failure classification](https://github.com/openclaw/openclaw/blob/adac44800095255dfd2988e9eb7fee73ad69e599/src/agents/mcp-client-lifecycle.ts#L61-L86) covers more errors. It changes eleven production files and four test files, including changes to both OAuth paths. These counts compare each branch with its own base.
+
+**Method and limits.** A local Node 26.12.1 comparison ran 25 cases per candidate and 18 controls on [upstream main](https://github.com/openclaw/openclaw/blob/a94c6e70b55d3c40b3eeb3ec54f9a9c86915e717/src/agents/agent-bundle-mcp-runtime.ts#L842). It executed the pinned TypeScript sections for dispatch, validation, session retirement, failure accounting, request authority and bearer selection with network and filesystem access denied. Test doubles supplied SDK responses and errors, catalog creation, the clock and credential refresh. This exercises the decisions made by those code sections. It cannot establish full transport behavior, real token rotation, writes to credential storage or the outcome of a built Gateway run. The [earlier hosted runs](#checking-one-tools-page-before-the-notification-reports-expiry-2026-12-29-utc) did not include #235298.
+
+Call A lost its response on session 1. No notification arrived before the next request. B, C and D were separate explicit calls. With an expired session, main sent B to session 1 and got 404. C reached session 2. In all 25 cases for each candidate, the fixture saw A exactly once. The [independent reproduction](https://github.com/openclaw/openclaw/issues/235063#issuecomment-8173215659) reports the same baseline ordering.
+
+| Condition | Fork `5ec0be8a` | #235298 `adac4480` |
+| --- | --- | --- |
+| Socket loss with session retained | B succeeded on session 1 | Same |
+| Socket loss or connection refusal with session expired | B succeeded on session 2 | Same |
+| A failed with `ECONNRESET` or HTTP 503 and the session expired | B received 404 on session 1 | B succeeded on session 2 |
+| Next request was a resource read on an expired session | Read received 404 | Read succeeded on session 2 |
+| Two callers overlapped | Two listings | One ping |
+| One overlapping caller cancelled or lost authority | Only the other reached the tool | Same |
+| Healthy tool, only listing returned 500 | B, C and D failed before dispatch | All three succeeded |
+| Healthy tool, only listing returned 429 | One listing, then catalog backoff blocked immediate calls | All three succeeded |
+| Two consecutive checks lost their socket, tool stayed healthy | B and C failed, D checked again and succeeded | B and C failed, D hit a 60-second server pause |
+| Expired session and the check timed out or returned 500 | B failed before dispatch, C checked again and recovered | B reached the expired session and received 404, C recovered |
+| Expired session, ping returned method not found before checking session validity | B succeeded on session 2 using listing | B received 404 on session 1 |
+| Expired session and a refreshable credential needed renewal in either OAuth mode | The listing requested refresh, detected expiry and B reached session 2 | The read-only probe could not obtain a token. B requested refresh and then received 404 on session 1 |
+
+**Why the results differ.** The fork ignores tool failure accounting for its check but retains the [catalog rate limit](https://github.com/antsok/openclaw/blob/5ec0be8a5f1913b581296b6226f13a8f2264bc81/src/agents/mcp-startup-backoff.ts#L331-L355). A listing failure leaves the check pending. In #235298 [a failed shared check](https://github.com/openclaw/openclaw/blob/adac44800095255dfd2988e9eb7fee73ad69e599/src/agents/agent-bundle-mcp-runtime.ts#L814-L828) can count against the server once. One interrupted call and two failed checks reach the threshold. In contrast, [an unavailable probe credential, HTTP status or timeout](https://github.com/openclaw/openclaw/blob/adac44800095255dfd2988e9eb7fee73ad69e599/src/agents/agent-bundle-mcp-runtime.ts#L961-L967) can let dispatch proceed without confirming session validity.
+
+**Credential authority.** A read-only MCP method can still trigger authentication work. The fork uses the [ordinary bearer path](https://github.com/antsok/openclaw/blob/5ec0be8a5f1913b581296b6226f13a8f2264bc81/src/agents/mcp-oauth-fetch.ts#L46-L80). Neither [the fork profile resolver](https://github.com/antsok/openclaw/blob/5ec0be8a5f1913b581296b6226f13a8f2264bc81/src/agents/mcp-auth-profile.runtime.ts#L29-L35) nor [the PR profile resolver](https://github.com/openclaw/openclaw/blob/adac44800095255dfd2988e9eb7fee73ad69e599/src/agents/mcp-auth-profile.runtime.ts#L46-L53) supplies `assertRefreshAdmission` to the [refresh owner](https://github.com/openclaw/openclaw/blob/adac44800095255dfd2988e9eb7fee73ad69e599/src/agents/auth-profiles/oauth-manager.ts#L284-L296). In the simulated queue, revoking the only caller prevented the final tool dispatch, but the owner received no callback to recheck authority before refresh. This also occurred when the simulated replacement initialization requested refresh. The [upstream review](https://github.com/openclaw/openclaw/pull/235298#issuecomment-8174436233) asks for proof at the credential owner itself.
+
+**Next evidence.** Exercise both OAuth modes with a real loopback issuer and an expired session. Revoke the sole waiting caller before refresh admission and check for zero claims, writes and issuer calls. Test listing-only and ping-only failures on a live session. For a fair Gateway comparison, extend the [notification gate](../../../scripts/experiments/openclaw_gateway_restart/notification-gate.mjs) and trial assertions to recognize a ping 404 on the ping build. The current gate recognizes only `tools/list` and `tools/call`, so running it unchanged would misclassify #235298.
+
+### A ping timeout after the server forgets the session (2026-12-30 UTC)
+
+The [restart test](https://github.com/openclaw/openclaw/blob/adac44800095255dfd2988e9eb7fee73ad69e599/src/agents/agent-bundle-mcp-runtime.streamable-http-recovery.test.ts#L537-L576) and the [healthy session timeout test](https://github.com/openclaw/openclaw/blob/adac44800095255dfd2988e9eb7fee73ad69e599/src/agents/agent-bundle-mcp-runtime.streamable-http-recovery.test.ts#L1707-L1750) cover different outcomes. Combining them exposes a gap in [#235298](https://github.com/openclaw/openclaw/pull/235298) at `adac4480`. After a failed call, [a ping timeout lets dispatch continue](https://github.com/openclaw/openclaw/blob/adac44800095255dfd2988e9eb7fee73ad69e599/src/agents/agent-bundle-mcp-runtime.ts#L961-L967) while the old session still appears connected. If the server has discarded that session, the next caller receives HTTP 404.
+
+To reproduce, use `createStreamableFixture({ requestTimeoutMs: 40 })` in the restart test. Set `fixture.hangPingSessionId = "sess-1"` immediately after `fixture.restart()`. Leave the old notification GET open. The [fixture waits for ping cancellation before checking session membership](https://github.com/openclaw/openclaw/blob/adac44800095255dfd2988e9eb7fee73ad69e599/src/agents/agent-bundle-mcp-runtime.streamable-http-recovery.test.ts#L328-L349). Check [`postToolCalls`](https://github.com/openclaw/openclaw/blob/adac44800095255dfd2988e9eb7fee73ad69e599/src/agents/agent-bundle-mcp-runtime.streamable-http-recovery.test.ts#L292-L304) as well as `toolCalls`. A stale POST appears only in the first array because the server rejects it before executing the tool.
+
+| Server state after the first call lost its connection | Ping on `sess-1` | Second tool POST | Result in five repetitions |
+| --- | --- | --- | --- |
+| Restarted | HTTP 404 | `sess-2` | Five successes |
+| Restarted | Timeout | `sess-1` | Five HTTP 404 responses |
+| Still live | Timeout | `sess-1` | Five successes |
+
+Each trial recorded one POST per call, with no replay of the failed call. The open question is whether recovery should protect the first new call when ping gives no answer. A timeout alone cannot distinguish the two server states.
+
+**Evidence limits.** The local test patch applied cleanly to fixture blob `3360217821df55919ab24b1ce053e470cddca078`. Node 26.12.1 ran the unchanged fixture function, the patched test body and extracted session validation and dispatch code with network and filesystem access denied. An adapter supplied the MCP client, transport, catalog setup, timeout error and assertions. The fixture generated the HTTP responses. The full SDK, Vitest and built Gateway still need verification for this combination.
+
+### Comparing ping and listing before notification expiry (2026-12-30 UTC)
+
+The [author of #235298](https://github.com/openclaw/openclaw/pull/235298#issuecomment-8206304444) confirmed that a ping timeout intentionally permits the tool request on the existing session. Only confirmed expiry prompts replacement before dispatch. A stale tool request can therefore still fail after a timeout. The runtime retires that session on the tool's 404 and leaves the failed request unreplayed. The [updated PR](https://github.com/openclaw/openclaw/pull/235298#issuecomment-8206305259) merges upstream changes to startup. The author has left the OAuth refresh decision for maintainers.
+
+The [comparison workflow](https://github.com/antsok/openclaw/blob/e20d7923726135a39d20cd4bf5265ab688e69f2b/.github/workflows/mcp-recovery-check.yml) binds each build to its own repository, version, commit and generated runtime digest. The table describes expected outcomes for a server that returns 404 on an expired session. These are predictions pending a new hosted run.
+
+| Source | Version | First stale POST before notification expiry | Expected recovery before / after GET 404 |
+| --- | --- | --- | --- |
+| [Upstream main](https://github.com/openclaw/openclaw/commit/7d24fe2cf3898b7b13bc6657656fe611a65979e3) | 2026.12.23 | `tools/call` | No / No |
+| [Fork listing check](https://github.com/antsok/openclaw/commit/5ec0be8a5f1913b581296b6226f13a8f2264bc81) | 2026.12.21 | `tools/list` | Yes / No |
+| [Fork listing and notification fixes](https://github.com/antsok/openclaw/commit/75e93560b8a7e2c216312b7555d083ff9772577f) | 2026.12.21 | `tools/list` | Yes / Yes |
+| [#235298](https://github.com/openclaw/openclaw/commit/a5c3d1e900de45ca6b9caa5e5a70b4f5afa04e0a) | 2026.12.23 | `ping` | Yes / No |
+
+The [notification gate](../../../scripts/experiments/openclaw_gateway_restart/notification-gate.mjs) waits for a complete client-side 404 on any of those three methods after the scripted retry selection. The [trial checks](../../../scripts/experiments/openclaw_gateway_restart/check-trial.mjs) require the expected method for each build. Early recovery requires successful initialization, listing and exactly two successful tool responses in order. A timeout followed by a stale tool POST cannot count as ping recovery. The second early trial requires the old GET to be held before retry selection. The late control bypasses the gate. A passing comparison can include an expected tool failure, so examine each build's outcomes before choosing a candidate.
+
+**Local evidence.** With Node 26.12.1, the [gate tests](../../../scripts/experiments/openclaw_gateway_restart/notification-gate.test.mjs) and [trial tests](../../../scripts/experiments/openclaw_gateway_restart/check-trial.test.mjs) passed 20 consecutive runs of 12 tests. A separate loopback check used the workflow's HTTP observer, a substitute worker restarted on the same port and a scripted client. All 20 repetitions per method recorded the POST 404 before the held GET 404. Replaying the 12 [previous hosted traces](https://github.com/antsok/openclaw/actions/runs/52415407676) through the wire checks reproduced seven recoveries and five failures when grouped by observed timing. The notification-only trial that arrived late remains a timing mismatch for its scheduled case. None of those traces exercised #235298.
+
+**Qualification pending.** GitHub showed no Actions run for [the new workflow commit](https://github.com/antsok/openclaw/commit/e20d7923726135a39d20cd4bf5265ab688e69f2b) at the time of this check. The earlier comparison's cleanup job was queued. Local Docker access was unavailable. [#3024](https://github.com/sokolaidev/maf-extensions/issues/3024) still needs a candidate that recovers in both orderings followed by a fresh native Linux/Docker run in which the model itself selects the retry.
+
+**Fork execution follow-up (2026-12-30 UTC).** The [interrupted validation job](https://github.com/antsok/openclaw/actions/runs/52415339888/job/162137337675) carries the GitHub check annotation `repository invocation blocked`. Actions was enabled, the workflow was active and the repository reported zero Actions execution policies. The [native Git retry](https://github.com/antsok/openclaw/commit/b23f7da6742ed792727a177c809ce7ad369e582d) changed only the two expected parent references. Both revisions passed actionlint 1.7.12. The retry matched the branch, workflow path and expected parent but received no Actions check suite or run. GitHub accepted a rerun of the interrupted job and still showed only the original canceled attempt at 15:17 UTC. The annotation does not explain the underlying restriction. Neither push produced new Gateway evidence.
+
+### Comparing confirmed expiry on the extensions Docker runner (2026-12-30 UTC)
+
+Only the combined build finished validation and repair in all three restart trials. [Docker live run 52839685782](https://github.com/sokolaidev/maf-extensions/actions/runs/52839685782) ran the [scripted comparison](https://github.com/sokolaidev/maf-extensions/blob/76ef32755149ceb72c7ef27e32eb627cccb98104/.github/workflows/docker-live.yml) in four isolated jobs with no model or repository permissions. Each built the Gateway from a fixed revision on Ubuntu 24.04 with Node 26.8.1. The jobs used the published `maf-sandbox-mcp` 0.3.1 wheel and Bicep AVM image `sha256:d4c5bb86d5fbadbd020abe3fc8dc24c14fd3ee49b442a0e68e1c7519b4294d04`. All four ordinary smoke tests passed.
+
+| Job | Source | Early POST returning 404 | Recovered before GET 404 | Recovered after GET 404 | Gateway build SHA-256 |
+| --- | --- | --- | --- | --- | --- |
+| [Upstream main](https://github.com/sokolaidev/maf-extensions/actions/runs/52839685782/job/163569894569) | [`97c8b45f`](https://github.com/openclaw/openclaw/commit/97c8b45fb861365521c84ca8cc59f3d0f9ef1ba6) | `tools/call` | 0/2 | 0/1 | `2b2e9bf95cc377c428744c7c9b45e62d16d3e462af9e6cd17e89160dfa871238` |
+| [Listing check](https://github.com/sokolaidev/maf-extensions/actions/runs/52839685782/job/163569894565) | [`5ec0be8a`](https://github.com/antsok/openclaw/commit/5ec0be8a5f1913b581296b6226f13a8f2264bc81) | `tools/list` | 2/2 | 0/1 | `a263e297826e3e8b938702432a0713ea1c2241c4c3320b4e902b41594a4003b2` |
+| [#235298](https://github.com/sokolaidev/maf-extensions/actions/runs/52839685782/job/163569894056) | [`a5c3d1e9`](https://github.com/openclaw/openclaw/commit/a5c3d1e900de45ca6b9caa5e5a70b4f5afa04e0a) | `ping` | 2/2 | 0/1 | `e55158c52bd5e2995eb0cbee9b31eb5683461e4d66a8ae14af472f9f43fc9307` |
+| [Listing and notification fixes](https://github.com/sokolaidev/maf-extensions/actions/runs/52839685782/job/163569893387) | [`75e93560`](https://github.com/antsok/openclaw/commit/75e93560b8a7e2c216312b7555d083ff9772577f) | `tools/list` | 2/2 | 1/1 | `d6c7ed868672ed79d555c09e7fbcc2767e50b1fea62e17a389091f449cb62fe4` |
+
+The first trial selected a new call at worker readiness. The second waited until the proxy held the old notification GET response. The third bypassed the proxy and selected a call only after the Gateway observed that GET return 404. On both early trials, upstream main spent the new call on the expired session. The listing and ping builds detected expiry before dispatch, initialized a replacement session, listed its tools and received two successful tool responses. Only the combined build also waited for the replacement catalog after notification expiry.
+
+All twelve trials confirmed process shutdown, an empty Docker owner scope and release of the owner lock. Each of the seven recoveries created and destroyed exactly two compiler containers. The other five trials ended in the expected tool error. The provider selected each retry locally and forwarded zero requests to a model. These results cover confirmed HTTP 404 responses. They leave the inconclusive ping timeout and OAuth questions separate.
+
+The comparison now runs from `maf-extensions` with `openclaw_bicep=true` and `openclaw_mode=scripted-comparison`. The four temporary check branches were removed from the fork before these builds. A [source branch](https://github.com/antsok/openclaw/tree/experiment/mcp-combined-session-recovery) keeps the combined revision reachable. The [builder](../../../samples/experimental/openclaw_bicep_e2e/_fork.py) fetches each exact commit, so the comparison requires no fork workflow.
+
+### Unassisted retry on the combined build (2026-12-30 UTC)
+
+**The model ended the first turn without retrying.** [Run 52840886038, attempt 1](https://github.com/sokolaidev/maf-extensions/actions/runs/52840886038/job/163573963216) used the original prompt once with `fork-combined-restart`. The [harness](https://github.com/sokolaidev/maf-extensions/tree/347b358c657f00bb7bc83900c2e48758ff25e092/samples/experimental/openclaw_bicep_e2e) used the same Gateway build for a passing smoke test and the live trial. The latter used Azure OpenAI without the scripted provider, notification proxy, initial retry instruction or operator prompt.
+
+The model selected one Bicep call. The harness stopped the worker before admission, observed the failure and restarted the worker before forwarding the failure unchanged. All three model requests returned responses without provider errors. No second Bicep call followed `worker_ready`. The trial failed at `invalid-turn` with `missing-tool-result`, before either compiler verdict. The recovery path exercised by the seven scripted successes requires a new call to arrive.
+
+The Docker event log contained no compiler creation or removal events. The collector reported `FileNotFoundError` for the absent tool evidence, so a complete execution history is unavailable. The processes stopped, the owner lock was released and an independent Docker query found zero remaining owned containers.
+
+| Retained identity | Value |
+| --- | --- |
+| [Gateway source](https://github.com/antsok/openclaw/commit/75e93560b8a7e2c216312b7555d083ff9772577f) and build SHA-256 | 2026.12.21, `aa3fe70f1509af1157210deed507d5166eba1f92800ea7a82c174f02fd121374` |
+| Worker wheel SHA-256 | `maf-sandbox-mcp` 0.3.1, `36d1af36ef6ed6fc174eeedc34a2c5f9a5e6a670134e0f6682d9c35955b079b1` |
+| Compiler manifest | `ghcr.io/sokolaidev/maf-extensions/bicep-avm@sha256:d4c5bb86d5fbadbd020abe3fc8dc24c14fd3ee49b442a0e68e1c7519b4294d04` |
+| Runtime | Ubuntu 24.04 x64, Node v26.8.1, Python 3.13.15, `maf-sandbox` 0.53.1, `maf-sandbox-docker` 0.30.6, `maf-sandbox-bicep` 0.25.1, `mcp` 2.2.0 |
+| Reasoning effort, completion token limit, request limit | `none`, 4096, 32 |
+| Endpoint SHA-256 | `308241e7111832947f4614c87b2bb7f8a135c63fbac6cf5fce09ffa744c635de` |
+| Requested model SHA-256 | `9a7e60cd1c7bb9d5493832103af02aca05272564b29e49852a9a0b5d8d96ec2c` |
+| Response model SHA-256 | `b8be814ffed8fd2f3fc7c660d5f2038c33c02a1d0ed3a6a31e542bb97c23813a` |
+| Smoke report SHA-256 | `dbec06aa2a0f809ac18f8706e012abc84b47803d513f65cea754eeaa1b4c777f` |
+| Live report SHA-256 | `b7fc567b086567350d64010c8bef3b66af63594c9d5a967b6810f7c384850719` |
+
+[#3024](https://github.com/sokolaidev/maf-extensions/issues/3024) remains open. This trial leaves the model's willingness to retry as the first unmet condition. A further trial should follow a change that could affect that decision. The separate [initial retry policy](#fixed-three-attempt-initial-policy-campaign) changes the instruction and cannot qualify the original prompt.
