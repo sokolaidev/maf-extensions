@@ -930,9 +930,10 @@ def _read_coverage_text(text: str) -> str:
 #: No longer number is a line's, and ``int`` refuses one of thousands of digits.
 _NUMBERED_LINE: Final[re.Pattern[str]] = re.compile(r'^(\d{1,9})\t|"(\d{1,9})\t', re.MULTILINE)
 
-#: The number that opens a JSON string, in text whose escapes are not decoded yet: an escaped tab
-#: behind it tells it from a quotation, and the quote itself is not escaped.
-_ESCAPED_OPENING: Final[re.Pattern[str]] = re.compile(r'(?<!\\)"(\d{1,9})\\t')
+#: The number that opens a JSON string, in text whose escapes are not decoded yet. An escaped tab
+#: behind it, in either spelling JSON has for one, tells it from a quotation. The quote itself is
+#: not escaped.
+_ESCAPED_OPENING: Final[re.Pattern[str]] = re.compile(r'(?<!\\)"(\d{1,9})\\(?:t|u0009)')
 
 
 def _without_line_numbers(text: str, openings: Collection[str] = ()) -> str:

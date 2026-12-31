@@ -97,8 +97,13 @@ def test_separate_results_are_not_one_numbered_file(end: str) -> None:
 
 @pytest.mark.parametrize(
     "escape",
-    [json.dumps, lambda text: json.dumps({"text": text}), lambda text: json.dumps([text, text])],
-    ids=["string", "object", "list"],
+    [
+        json.dumps,
+        lambda text: json.dumps({"text": text}),
+        lambda text: json.dumps([text, text]),
+        lambda text: json.dumps(text).replace(r"\t", r"\u0009").replace(r"\n", r"\u000A"),
+    ],
+    ids=["string", "object", "list", "unicode escapes"],
 )
 def test_line_numbers_are_found_in_an_escaped_result(escape) -> None:
     result = escape(numbered("alpha", "release = v7.10", "beta", "gamma"))
