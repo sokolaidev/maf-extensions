@@ -113,7 +113,9 @@ With no proxy image, only `CLOSED` is available. With one, `ALLOWLIST` uses an i
 
 The proxy gets the workload's memory and CPU limits, and like the workload it has no PID limit, no `no-new-privileges` and the engine's default capability set. See [resource limits and hardening](#resource-limits-and-hardening).
 
-WSLC 2.9.12 creates IPv4-only bridge endpoints even when given an IPv6 subnet: network inspection reports `EnableIPv6=false`, and the container has no IPv6 address or route. Private IPv6 HTTP/TLS reachability cannot be verified with this topology. IPv6 loopback, link-local and metadata denials have been measured through the adapter. The live IPv6 transport test checks network readiness first and reports an explicit skip when IPv6 is disabled; a skipped test is not evidence of reachability. A host with a working ULA IPv6 network can supply its name through `MAF_SANDBOX_WSLC_E2E_IPV6_NETWORK`; the test removes its own containers and leaves that network in place. [#1407](https://github.com/sokolaidev/maf-extensions/issues/1407) tracks the remaining verification.
+On WSLC 3.0.5.0, live tests verified HTTPS to a private IPv6 address, default HTTP denial and HTTP access with `allow_private_http=True`. They also verified method and path restrictions, proxy interface denial, direct-route isolation and audit decisions. Separate checks cover IPv6 loopback, link-local and metadata denials.
+
+The private IPv6 tests create a temporary bridge with `wslc network create --ipv6 --subnet` because a subnet alone leaves IPv6 disabled. To use an existing network with unique local addresses (ULA), set `MAF_SANDBOX_WSLC_E2E_IPV6_NETWORK` to its name. The tests leave that network in place. If the CLI lacks `--ipv6` and no network is supplied, the tests skip. Both setups require `EnableIPv6=true` and ULA addresses on the service and proxy.
 
 Every acquire rebuilds the proxy. Before removing a proxy, the backend reads its JSON audit records. Persistent labels carry the exact key for attribution, including call identity, up to 4,096 encoded bytes.
 
