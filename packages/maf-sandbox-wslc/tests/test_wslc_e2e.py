@@ -1397,16 +1397,14 @@ class TestAllowlistEgress:
             )
 
         if not supplied_network:
-            command("network", "create", "--subnet", f"fd42:1407:{suffix[:4]}::/64", network)
+            if "--ipv6" not in command("network", "create", "--help").stdout.split():
+                pytest.skip("wslc network create lacks --ipv6 and no IPv6 network was supplied")
+            command(
+                "network", "create", "--ipv6", "--subnet", f"fd42:1407:{suffix[:4]}::/64", network
+            )
         service_created = False
         try:
             inspected = json.loads(command("network", "inspect", network).stdout)[0]
-            if not supplied_network and inspected.get("EnableIPv6") is False:
-                version = command("--version").stdout.strip()
-                pytest.skip(
-                    f"{version} created the IPv6 subnet with EnableIPv6=false; "
-                    "private IPv6 HTTP/TLS is unverified (#1407)"
-                )
             assert inspected.get("EnableIPv6") is True, inspected
             upstream = socket.gethostbyname("mcr.microsoft.com")
             relay = (
