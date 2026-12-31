@@ -9,6 +9,7 @@ import logging
 import threading
 from collections import Counter
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 from agent_framework import (
@@ -51,6 +52,7 @@ from maf_compaction import (
 from maf_compaction._carryover import CarryDecline, LayoutGap
 from maf_compaction._composed import ViewWriteSkip
 from maf_compaction._handed_form import handed_digest
+from maf_compaction._session import STORED_PASS_SKIPPED_LOG
 from maf_compaction._view_digest import content_digest
 
 pytestmark = pytest.mark.anyio
@@ -2858,3 +2860,110 @@ async def test_a_stored_history_pass_does_not_cut_at_a_count_the_turn_no_longer_
     assert _modes(caplog) == [
         "persisted view restored" if covers_run else "full (nothing carried or saved)"
     ]
+
+
+@pytest.mark.parametrize(
+    ("case", "skipped"),
+    [
+        ("answer-only", True),
+        ("no-tool-round", True),
+        ("input-ending-on-an-assistant-message", True),
+        ("host-keeps-the-list", False),
+        ("unread-tool-round", False),
+        ("unread-round-reusing-a-call-id", False),
+        ("unread-user-message", False),
+        ("unread-user-message-said-before", False),
+        ("ends-on-a-user-message", False),
+        ("answer-over-the-budget", False),
+        ("decisions-moved", False),
+        ("host-strategy", False),
+        ("replaced-phase", False),
+    ],
+)
+async def test_a_host_that_rebuilds_its_history_runs_no_stored_pass_that_would_add_nothing(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    skipped: bool,
+) -> None:
+    """The host never reads the stored list, and the next turn sends what it would have sent."""
+    transcript = _transcript(14, 10, 6)
+    budget = _budget(transcript, 0.6)
+    covers_run = case == "host-keeps-the-list"
+    store = _CountingStore()
+    session = AgentSession(session_id="skipping")
+    built: list[_Composed] = []
+    registry = _registry(budget, built, view_store=store, stored_view_covers_run=covers_run)
+    await _run_pass(registry, session, copy.deepcopy(transcript))
+    pair = [] if case == "no-tool-round" else _call_pair("calls_run1", "{}", "af-call-1")
+    if case == "input-ending-on-an-assistant-message":
+        # Counted twice, it alone would take the prompt over the budget.
+        pair.append(Message("assistant", ["Partly. " * (budget // 3)], message_id="partial"))
+    if pair:
+        await _run_pass(registry, session, [*copy.deepcopy(transcript), *copy.deepcopy(pair)])
+
+    run = [*pair]
+    if case == "unread-tool-round":
+        run += _call_pair("calls_run2", "{}", "af-call-2", call_id="run2")
+    elif case == "unread-round-reusing-a-call-id":
+        run += _call_pair("calls_run2", "{}", "af-call-2")
+    elif case == "unread-user-message":
+        run.append(Message("user", ["One more thing."], message_id="added"))
+    elif case == "unread-user-message-said-before":
+        run.append(Message("user", [transcript[-1].text], message_id="added"))
+    text = "Done. " * (budget * 4) if case == "answer-over-the-budget" else "Done."
+    run.append(Message("assistant", [text], message_id="answer1"))
+    if case == "ends-on-a-user-message":
+        run.append(Message("user", ["Go on."], message_id="added"))
+    if case == "decisions-moved":
+        registry._views[session.session_id].bound = "bound to earlier decisions"
+    if case == "host-strategy":
+        cast(Any, built[-1])._host_strategies = {"unload": AsyncMock(return_value=False)}
+    if case == "replaced-phase":
+        built[-1].__class__ = type(
+            "_Replaced", (type(built[-1]),), {"_last_resort": _Composed._last_resort}
+        )
+    stored = [*copy.deepcopy(transcript), *copy.deepcopy(run)]
+    before = [(m.role, m.to_dict()["contents"]) for m in stored]
+    session.state["in_memory"] = {"messages": stored}
+    calls: list[int] = []
+
+    async def counted(self: Any, messages: list[Message], **kwargs: Any) -> bool:
+        calls.append(len(messages))
+        return False
+
+    monkeypatch.setattr(_Composed, "stored_call", counted)
+    written = sum(store.writes.values())
+    provider = SessionCompactionProvider(registry, tokenizer=TOKENIZER, before=False)
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        await provider.after_run(agent=None, session=session, context=None, state={})
+
+    lines = [r for r in caplog.records if r.getMessage() == STORED_PASS_SKIPPED_LOG]
+    assert (len(calls), len(lines)) == ((0, 1) if skipped else (1, 0))
+    if not skipped:
+        return
+    assert sum(store.writes.values()) == written
+    assert [(m.role, m.to_dict()["contents"]) for m in stored] == before
+
+    def next_turn() -> list[Message]:
+        rebuilt_run = copy.deepcopy(run)
+        if pair:
+            rebuilt_run[0].message_id = "host-rebuilt-id"
+        return [
+            *copy.deepcopy(transcript),
+            *rebuilt_run,
+            Message("user", ["Next."], message_id="question-next"),
+        ]
+
+    rebuilt = AgentSession(session_id="rebuilt")
+    rebuilt.state.update(copy.deepcopy(session.state))
+    expected = await _pass(_registry(budget, []), rebuilt, next_turn())
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        sent = await _pass(
+            _registry(budget, [], view_store=store, stored_view_covers_run=False),
+            session,
+            next_turn(),
+        )
+    assert _modes(caplog) == ["persisted view restored"]
+    assert sent == expected

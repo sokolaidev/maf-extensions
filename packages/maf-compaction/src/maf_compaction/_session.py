@@ -104,6 +104,11 @@ LAST_CALL_AT_STATE: Final[str] = "last_call_at"
 #: Set while a provider compacts stored history, in its after phase.
 _STORED_PASS: ContextVar[bool] = ContextVar("maf_compaction_stored_pass", default=False)
 
+#: Logged where a turn's stored-history pass is skipped.
+STORED_PASS_SKIPPED_LOG: Final[str] = (
+    "Compaction stored pass skipped: the stored view is current and the host rebuilds its history"
+)
+
 _Strategy = (
     ToolResultAnchoredSummarizationCompactionStrategy
     | ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy
@@ -250,7 +255,8 @@ class SessionCompactionRegistry:
     which list the stored-history pass's view covers: the whole stored list, the default, for a
     host that hands the next turn that list as the pass left it, or only what the host handed
     the turn, for a host that rebuilds its history and hands the run's messages back in another
-    form (#3075). The store must be trusted
+    form (#3075). Such a host never reads the list that pass leaves, so the pass is skipped
+    when it would add nothing. The store must be trusted
     storage, as session state is: see :class:`CompactedViewStore`.
 
     All stacks share this registry's ``result_token_cache_bytes`` budget and optional
@@ -453,6 +459,10 @@ class SessionCompactionRegistry:
         history hands the run's own messages back in another form, which a view of the whole
         stored list does not fit (#3075). Only a view this process wrote or restored is kept
         current: of any other, the decisions it is bound to are not known here.
+
+        Such a host never reads the list this pass leaves, so the pass is skipped where the
+        last per-call pass left it nothing to do
+        (:meth:`~._composed.ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy.stored_pass_adds_nothing`).
         """
         session, stack = self._active_phase()
         session_id = session.session_id
@@ -466,6 +476,15 @@ class SessionCompactionRegistry:
         if state is None or state.bound is None:
             with strategy._timed_stored_pass():  # pyright: ignore[reportPrivateUsage]
                 return await strategy.stored_call(messages, handed_sources=handed)
+        if (
+            turn is not None
+            and turn.mapped
+            and await off_loop(
+                partial(strategy.stored_pass_adds_nothing, messages, bound=state.bound)
+            )
+        ):
+            logger.info(STORED_PASS_SKIPPED_LOG)
+            return False
         changed, carried = await strategy.compact_stored(
             messages, bound=state.bound, handed_sources=handed
         )

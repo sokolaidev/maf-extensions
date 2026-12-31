@@ -50,7 +50,7 @@ from copy import copy, deepcopy
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from functools import WRAPPER_ASSIGNMENTS, partial
-from itertools import accumulate, islice
+from itertools import accumulate, islice, takewhile
 from math import ceil, isfinite
 from time import monotonic, time
 from types import CodeType, ModuleType
@@ -58,7 +58,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from uuid import uuid4
 from weakref import ReferenceType, ref
 
-from agent_framework import Message
+from agent_framework import Content, Message
 from agent_framework._compaction import (
     EXCLUDE_REASON_KEY,
     EXCLUDED_KEY,
@@ -2267,6 +2267,41 @@ _RECORD_WORDS_PER_TOKEN: Final[float] = 0.6
 _SKIP_NO_ANSWER_ROOM: Final[str] = "required_values_over_budget"
 #: A batch's distinct values, the values its merge must keep, their tokens and the answer budget.
 _AnswerOverflow = tuple[int, int, int, int]
+
+
+def _source_keys(contents: Iterable[Content]) -> list[tuple[str, ...]]:
+    """What a message is told by in the two forms a host can hold it in: its results or text."""
+    contents = [*contents]
+    results = [("result", str(c.call_id)) for c in contents if c.type == "function_result"]
+    text = tuple(c.text for c in contents if c.type == "text" and c.text)
+    return [*results] or ([("text", *text)] if text else [])
+
+
+def _was_sent(messages: list[Message], sources: Iterable[Iterable[Content]]) -> bool:
+    """Whether a call that was sent ``sources`` was sent the last of ``messages``, so all of them.
+
+    Occurrences are compared, as a call id and a user's words can both be used again.
+    """
+    last = set(_source_keys(messages[-1].contents))
+
+    def occurrences(lists: Iterable[Iterable[Content]]) -> Counter[tuple[str, ...]]:
+        return Counter(key for contents in lists for key in _source_keys(contents) if key in last)
+
+    return bool(last) and occurrences(m.contents for m in messages) == occurrences(sources)
+
+
+def _without_sent(answer: list[Message], carried: CarriedView) -> list[Message]:
+    """The assistant messages ``answer`` adds to those the last call's input already ended with."""
+    sent: list[list[tuple[str, ...]]] = []
+    for standing, contents in zip(
+        reversed(carried.standing), reversed(carried.contents), strict=True
+    ):
+        if standing is None or standing.role != "assistant":
+            break
+        sent.insert(0, _source_keys(contents))
+    known = [_source_keys(message.contents) for message in answer[: len(sent)]]
+    # One told by neither results nor text could be another message: count it again.
+    return answer[len(sent) :] if all(sent) and sent == known else answer
 
 
 def _record_answer_tokens(max_tokens: int) -> int:
@@ -5096,6 +5131,31 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 self._carried = await off_loop(CarriedView, handed, messages)
             self._saved_view = None
             return changed, True
+
+    def stored_pass_adds_nothing(self, messages: list[Message], *, bound: str) -> bool:
+        """Whether the last per-call pass left a stored-history pass nothing to do.
+
+        For a host that rebuilds its history, which never reads the list that pass leaves. The
+        view must still be held and the decisions be those the stored view is bound to
+        (``bound``), so the next turn resumes from it. Only the model's answer may follow what
+        the last call was sent: the stored pass decides on anything else no pass has read. With
+        the answer the prompt must fit the input budget: over it, the stored pass has a chain to
+        run or to hand to a worker. A host strategy or a replaced phase can act on the answer
+        itself, so neither may be present.
+        """
+        carried = self._carried
+        if carried is None or self._host_strategies or not self._stock_phases():
+            return False
+        answer = [*takewhile(lambda message: message.role == "assistant", reversed(messages))]
+        before = messages[: len(messages) - len(answer)]
+        if not before or not _was_sent(before, carried.contents):
+            return False
+        # Counted on copies: the stored messages are the host's.
+        new = _without_sent(answer[::-1], carried)
+        prompt = counted_history(carried.view, new, self.tokenizer)
+        return (
+            included_token_count(prompt) <= self._budget and self.view_decisions_digest() == bound
+        )
 
     async def stored_call(
         self, messages: list[Message], *, handed_sources: int | None = None
