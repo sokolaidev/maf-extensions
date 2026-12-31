@@ -71,6 +71,85 @@ def complete() -> tuple[Any, list[str]]:
     return recovery, operations
 
 
+def test_scripted_retry_verifies_the_original_prompt_without_instructing_retry() -> None:
+    recovery = agent.WorkerRestart(lambda: None, lambda: None, scripted=True)
+    with pytest.raises(RuntimeError, match="prompt changed"):
+        recovery.request(policy_user())
+    body = user()
+    body["messages"][0]["content"] = agent.INITIAL_PROMPT + " sample-turn=" + TURN
+    recovery.request(body)
+    recovery.response(body, stream("failed"))
+    assert recovery.policy_check["prompt_sha256"] == module["fingerprint"](agent.INITIAL_PROMPT)
+    assert recovery.profile == "scripted-worker-restart-v1"
+
+
+def test_interrupted_dispatch_is_observed_before_restart_without_changing_messages() -> None:
+    observed = []
+    recovery = agent.WorkerRestart(
+        lambda: None, lambda: observed.append(copy.deepcopy(recovery.events))
+    )
+    recovery.response(user(), stream("failed"))
+    body = failure()
+    body["messages"][-1]["content"] = json.dumps(
+        {
+            "status": "error",
+            "tool": "dispatch_action",
+            "error": 'External data.\n\n\n<<<EXTERNAL_UNTRUSTED_CONTENT id="0123456789abcdef">>>\nSource: API\n---\n'
+            'fetch failed\n<<<END_EXTERNAL_UNTRUSTED_CONTENT id="0123456789abcdef">>>',
+        }
+    )
+    original = copy.deepcopy(body)
+    recovery.request(body)
+    assert body == original
+    event = observed[0][-1]
+    assert event["event"] == "failure_observed"
+    signal = event["signal"]
+    assert signal["dispatch_error"] and signal["external_api"] and signal["fetch_failed"]
+    assert signal["only_status_tool_error"] and signal["exact_fetch_failed"]
+    assert not signal["retry_text"] and not signal["ready_text"]
+    assert not signal["refused"] and not signal["retry_field"]
+    assert not signal["result_present"]
+    assert set(map(type, signal.values())) == {bool}
+    assert "0123456789abcdef" not in json.dumps(event)
+    assert recovery.ignored_calls == {"failed"}
+
+
+def test_error_fragments_do_not_establish_an_exact_framed_failure() -> None:
+    signal = module["failure_signal"](
+        {
+            "error": '<<<EXTERNAL_UNTRUSTED_CONTENT id="0123456789abcdef">>>\nSource: API\n---\n'
+            'fetch failed\n<<<END_EXTERNAL_UNTRUSTED_CONTENT id="ffffffffffffffff">>>',
+        }
+    )
+    assert signal["fetch_failed"]
+    assert not signal["external_api"] and not signal["exact_fetch_failed"]
+
+
+def test_failure_diagnostics_never_publish_unknown_fields_or_messages() -> None:
+    recovery, _ = controller()
+    recovery.response(user(), stream("failed"))
+    body = failure()
+    body["messages"][-1]["content"] = json.dumps(
+        {
+            "error": {"message": "PRIVATE_SENTINEL ECONNREFUSED", "retryable": False},
+            "PRIVATE_SENTINEL": "fetch failed",
+        }
+    )
+    recovery.request(body)
+    signal = recovery.events[1]["signal"]
+    assert signal["refused"] and signal["retry_field"]
+    assert not signal["fetch_failed"] and not signal["dispatch_error"]
+    assert "PRIVATE_SENTINEL" not in json.dumps(recovery.events)
+    value = model_sample()
+    value["recovery"] = {"events": recovery.events}
+    signal.update(refused="PRIVATE_SENTINEL", PRIVATE_SENTINEL=True)
+    public, accepted = report.observations(value, "model", worker_restart=True)
+    assert not accepted
+    assert public["recovery"]["events"][1]["signal"]["retry_field"] is True
+    assert "PRIVATE_SENTINEL" not in json.dumps(public)
+    assert "refused" not in public["recovery"]["events"][1]["signal"]
+
+
 def test_fragmented_model_response_orders_fault_and_same_turn_retry() -> None:
     recovery, operations = complete()
     assert operations == ["stop", "restart"]

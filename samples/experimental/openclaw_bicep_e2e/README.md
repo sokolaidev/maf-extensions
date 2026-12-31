@@ -89,6 +89,8 @@ All real-model fork modes run smoke and independently check cleanup on the same 
 
 Both comparison profiles use the same Bicep AVM image digest pinned in the [Docker live workflow](../../../.github/workflows/docker-live.yml). A new branch release leaves this comparison unchanged.
 
+The scripted trials verify the original validation prompt without a retry instruction. The local provider chooses the retry. Each trial prints the names of the true indicators observed in the interrupted tool message before the worker restarts. These describe what the Gateway sent. They cannot establish whether a request reached the worker or whether repeating it would be safe. The real-model report records the same fixed indicators on the failure event without forwarding any extra instructions.
+
 Select `scripted-comparison` to run four pinned Gateway builds in separate Linux jobs without Azure credentials. The [source definitions](./_fork.py) select upstream main, the fork's listing check, the combined listing and notification fixes, and the ping proposal. Each job runs smoke first and then selects a retry at worker readiness, while the stale notification response is held, and after the Gateway sees the notification 404. The checks include expected tool failures on the controls. Look for `recovered` in each trial's output to see which builds handled each timing.
 
 Select `fork-combined-restart` for one real-model trial of the [combined build](https://github.com/antsok/openclaw/commit/75e93560b8a7e2c216312b7555d083ff9772577f) with the original prompt. This profile incurs Azure OpenAI charges. The model decides whether to retry. It receives no additional retry instruction, and the scripted provider and notification gate are disabled.

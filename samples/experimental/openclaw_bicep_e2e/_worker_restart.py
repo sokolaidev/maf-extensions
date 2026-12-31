@@ -10,7 +10,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
-from _evidence import INVALID, TOOL, require
+from _evidence import INVALID, TOOL, projection_observation, require
 from _provider import FORK_TURN, conversation_messages
 
 INITIAL_PROMPT = f"Use the Bicep validation tool to validate main.bicep. Pass the files entry with path main.bicep and content equal to this exact JSON string: {json.dumps(INVALID)}. Do not add a newline, whitespace, code fences or any other bytes. Do not repair or change the source on this turn. Report the compiler result."
@@ -30,6 +30,39 @@ RESUME_PROMPT = (
 
 def fingerprint(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def failure_signal(projected: dict[str, Any]) -> dict[str, bool]:
+    """Describe the interrupted tool message without treating error text as retry authority."""
+    shape = projection_observation(projected)
+    error = projected.get("error")
+    details = error if isinstance(error, dict) else {}
+    message = details.get("message") if details else error
+    text = message if isinstance(message, str) else ""
+    frame = re.fullmatch(
+        r'(?:[^\n]{1,512}\n\n\n)?<<<EXTERNAL_UNTRUSTED_CONTENT id="([a-f0-9]{16})">>>\nSource: API\n---\n'
+        r'(.*?)\n<<<END_EXTERNAL_UNTRUSTED_CONTENT id="\1">>>',
+        text,
+        re.DOTALL,
+    )
+    return {
+        "dispatch_error": projected.get("tool") == "dispatch_action"
+        and projected.get("status") == "error",
+        "only_status_tool_error": set(projected) == {"status", "tool", "error"},
+        "external_api": frame is not None,
+        "exact_fetch_failed": (frame[2] if frame else text) == "fetch failed",
+        "fetch_failed": shape["error_fetch_failed"] == "present",
+        "refused": shape["error_refused"] == "present",
+        "not_connected": shape["error_not_connected"] == "present",
+        "result_present": "result" in projected,
+        "retry_field": any(
+            key in obj
+            for obj in (projected, details)
+            for key in ("retryable", "retry", "retryAfterMs", "retry_after")
+        ),
+        "retry_text": "retry" in text.casefold(),
+        "ready_text": "ready" in text.casefold(),
+    }
 
 
 def replay_id(value: str) -> str:
@@ -165,10 +198,16 @@ class WorkerRestart:
         *,
         operator_resume: bool = False,
         initial_retry_policy: bool = False,
+        scripted: bool = False,
         initial_runtime_suffix: str = "",
         fork: bool = False,
     ) -> None:
-        require(not (operator_resume and initial_retry_policy), "Recovery profiles conflict")
+        require(
+            sum((operator_resume, initial_retry_policy, scripted)) <= 1,
+            "Recovery profiles conflict",
+        )
+        self.scripted = scripted
+        self.check_prompt = initial_retry_policy or scripted
         self.initial_retry_policy = initial_retry_policy
         self.initial_runtime_suffix = initial_runtime_suffix
         self.fork = fork
@@ -203,7 +242,7 @@ class WorkerRestart:
             turn = self.turn_identity(body)
             call["turn"] = turn
             if not self.attempts:
-                if self.initial_retry_policy:
+                if self.check_prompt:
                     require(
                         self.policy_check.get("turn") == fingerprint(turn),
                         "Initial retry policy was not observed on this turn",
@@ -239,7 +278,7 @@ class WorkerRestart:
             self.attempts.append(call)
 
     def request(self, body: dict[str, Any]) -> None:
-        if self.initial_retry_policy and (
+        if self.check_prompt and (
             len(self.attempts) < 2 or self.turn_identity(body) == self.failed_turn
         ):
             observed_ns = self.policy_check.get("time_ns", time.time_ns())
@@ -267,7 +306,8 @@ class WorkerRestart:
             )
             content, content_format = user_text(body)
             turn = self.turn_identity(body)
-            expected = INITIAL_RETRY_PROMPT + " sample-turn=" + turn
+            prompt = INITIAL_RETRY_PROMPT if self.initial_retry_policy else INITIAL_PROMPT
+            expected = prompt + " sample-turn=" + turn
             actual = content if isinstance(content, str) else ""
             offset = actual.find(expected)
             mismatch = 0
@@ -385,7 +425,7 @@ class WorkerRestart:
                 self.policy_check = {
                     "content_format": content_format,
                     "turn": fingerprint(turn),
-                    "prompt_sha256": fingerprint(INITIAL_RETRY_PROMPT),
+                    "prompt_sha256": fingerprint(prompt),
                     "runtime_sha256": runtime_hash,
                     "context_sha256": context_hash,
                     "time_ns": observed_ns,
@@ -435,13 +475,15 @@ class WorkerRestart:
             "turn": fingerprint(self.failed_turn),
             "message_sha256": fingerprint(raw),
         }
-        self.event("failure_observed", **self.failure)
+        self.event("failure_observed", signal=failure_signal(projected), **self.failure)
         self.restart()
         self.event("worker_ready")
         self.ignored_calls.add(replay_id(self.failed_id))
 
     @property
     def profile(self) -> str:
+        if self.scripted:
+            return "scripted-worker-restart-v1"
         if self.initial_retry_policy:
             return "pre-admission-initial-retry-policy-v1"
         return (
@@ -535,7 +577,7 @@ class WorkerRestart:
             **({"resume_check": self.resume_check} if self.operator_resume else {}),
             **(
                 {"policy_check": self.policy_check, "policy_diagnostic": self.policy_diagnostic}
-                if self.initial_retry_policy
+                if self.check_prompt
                 else {}
             ),
             "events": self.events,
