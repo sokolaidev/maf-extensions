@@ -118,6 +118,12 @@ export function checkContainers(events, owner, ready, recovered) {
   }
 }
 
+const failureSignals = [
+  "dispatch_error", "only_status_tool_error", "external_api", "exact_fetch_failed",
+  "fetch_failed", "refused", "not_connected", "result_present", "retry_field",
+  "retry_text", "ready_text",
+];
+
 export function checkScripted(report) {
   assert.equal(report.mode, "scripted");
   assert.equal(report.actual_model, false);
@@ -128,16 +134,22 @@ export function checkScripted(report) {
   assert.equal(report.owner_lock_released, true);
   assert.deepEqual(report.cleanup_errors, []);
   const recovery = report.recovery;
-  assert.ok(recovery.policy_check);
+  assert.equal(recovery.profile, "scripted-worker-restart-v1");
+  assert.equal(recovery.policy_check.prompt_sha256,
+    "63bdcc4b56459548376b30c7c672c95d13fc8893329ae81314d00fe11ecb95c3");
   assert.deepEqual(recovery.events.slice(0, 4).map((event) => event.event),
     ["worker_stopped", "failure_observed", "worker_ready", "retry_selected"]);
+  const signal = recovery.events[1].signal;
+  assert.ok(failureSignals.every((key) => typeof signal[key] === "boolean"), "missing failure signal");
+  return failureSignals.filter((key) => signal[key]);
 }
 
 if (import.meta.main) {
   const [variant, timing, root, status] = process.argv.slice(2);
   const gate = join(root, "notification-gate.log");
   const report = parseEvidence(readFileSync(join(root, "report.json"), "utf8"));
-  checkScripted(report);
+  const observed = checkScripted(report);
+  console.log(variant, timing, "interrupted message indicators", observed.join(",") || "none");
   const recovered = checkWire(
     variant, timing, readFileSync(join(root, "wire.log"), "utf8"),
     existsSync(gate) ? readFileSync(gate, "utf8") : undefined,

@@ -15,6 +15,20 @@ from itertools import islice
 from pathlib import Path
 from typing import Any
 
+FAILURE_SIGNALS = (
+    "dispatch_error",
+    "only_status_tool_error",
+    "external_api",
+    "exact_fetch_failed",
+    "fetch_failed",
+    "refused",
+    "not_connected",
+    "result_present",
+    "retry_field",
+    "retry_text",
+    "ready_text",
+)
+
 
 def digest(path: Path) -> str:
     """Identify retained bytes without publishing their contents."""
@@ -230,8 +244,11 @@ def observations(
             public["recovery"]["containers"] = {
                 key: recovery.get("containers", {}).get(key) for key in ("created", "destroyed")
             }
-            public["recovery"]["events"] = [
-                {
+            public["recovery"]["events"] = []
+            for event in recovery.get("events", []):
+                if not isinstance(event, dict):
+                    continue
+                observed = {
                     key: event.get(key)
                     for key in (
                         "event",
@@ -245,9 +262,12 @@ def observations(
                     )
                     if key in event
                 }
-                for event in recovery.get("events", [])
-                if isinstance(event, dict)
-            ]
+                signal = event.get("signal")
+                if event.get("event") == "failure_observed" and isinstance(signal, dict):
+                    observed["signal"] = {
+                        key: signal[key] for key in FAILURE_SIGNALS if type(signal.get(key)) is bool
+                    }
+                public["recovery"]["events"].append(observed)
         profile_accepted = (
             operator_resume_accepted(recovery)
             if operator_resume
