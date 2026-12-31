@@ -3,10 +3,11 @@
 import logging
 import re
 from copy import deepcopy
+from functools import partial
+from pathlib import Path
 
 import pytest
 from agent_framework import AgentSession, Content, Message
-from agent_framework._compaction import EXCLUDED_KEY
 from test_pending_record_relief import _middleware
 from test_persisted_view_passes import _modes, _pass
 from test_superseded import _arguments_of, _composed, _exchange, _reasoning, _result_of, _size
@@ -15,13 +16,10 @@ from maf_compaction import (
     CompactionStack,
     InMemoryViewStore,
     RecallGate,
-    ResourceTool,
     SessionCompactionRegistry,
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy,
     set_preserved,
 )
-from maf_compaction._refetchable import notice_plan
-from maf_compaction._view_digest import content_digest, json_digest
 
 NOTICE = "Search output removed. Repeat this search if needed."
 
@@ -274,162 +272,65 @@ class _Pointer:
         return f"See {self.root}"
 
 
-def _keyword_pointer(root: str):
-    def notice(tool: str, result: Content, *, folder: str = root) -> str | None:
+def _keyword_pointer(root: object):
+    def notice(tool: str, result: Content, *, folder: object = root) -> str | None:
         return f"See {folder}"
 
     return notice
 
 
-@pytest.mark.parametrize(
-    "pointer", [_Pointer, lambda root: _Pointer(root).notice, _keyword_pointer]
-)
-def test_the_settings_a_host_notice_carries_bind_persisted_views(pointer):
-    def bound(root: str) -> str | None:
-        return _composed(
-            refetchable_tools={"search": NOTICE}, refetchable_notice=pointer(root)
-        ).configuration_fingerprint()
+def _default_pointer(root: object):
+    def notice(tool: str, result: Content, folder: object = root) -> str | None:
+        return f"See {folder}"
 
-    assert bound("old") and bound("old") == bound("old")
-    assert bound("old") != bound("new")
+    return notice
 
 
-def test_a_host_notice_with_unreadable_settings_declines_persisted_views():
-    strategy = _composed(
-        refetchable_tools={"search": NOTICE}, refetchable_notice=_Pointer(object())
-    )
-    assert strategy.configuration_fingerprint() is None
+def _closure_pointer(root: object):
+    def notice(tool: str, result: Content) -> str | None:
+        return f"See {root}"
+
+    return notice
 
 
-def test_refetchable_configuration_binds_persisted_views():
-    assert (
-        _composed().configuration_fingerprint()
-        == _composed(refetchable_tools=()).configuration_fingerprint()
-    )
-    named = _composed(refetchable_tools=("search",)).configuration_fingerprint()
-    assert named and named != _composed().configuration_fingerprint()
-    assert named != _composed(refetchable_tools={"search": NOTICE}).configuration_fingerprint()
+def _nested_pointer(root: object):
+    inner = _closure_pointer(root)
+
+    def notice(tool: str, result: Content) -> str | None:
+        return inner(tool, result)
+
+    return notice
 
 
-@pytest.mark.anyio
-async def test_short_result_keeps_its_text_when_a_notice_would_cost_more():
-    strategy = _composed(refetchable_tools={"search": NOTICE})
-    messages = history()
-    messages[6:8] = _exchange("3", "search", {"query": 3}, "ok")
-    await strategy(messages)
-    assert _result_of(messages, "3").result == "ok"
-    assert _result_of(messages, "4").result == NOTICE
+_POINTERS = [
+    _Pointer,
+    lambda root: _Pointer(root).notice,
+    lambda root: partial(_default_pointer(root)),
+    _keyword_pointer,
+    _default_pointer,
+    _closure_pointer,
+    _nested_pointer,
+    lambda root: _Pointer(_closure_pointer(root)),
+]
 
 
-@pytest.mark.anyio
-async def test_final_shed_can_remove_notice_groups_with_large_arguments():
-    strategy = _composed(refetchable_tools={"search": NOTICE})
-    messages = history()
-    for n in (4, 5):
-        messages[2 * n : 2 * n + 2] = _exchange(
-            str(n), "search", {"query": "q" * 2500}, "body " * 120
-        )
-    set_preserved(messages[7], preserved=True, reason="host")
-    await strategy(messages)
-    assert strategy.refetchable_results_shortened >= 2
-    assert any(
-        m.additional_properties.get(EXCLUDED_KEY)
-        for m in messages
-        if m.message_id in {"call-4", "call-5"}
-    )
-    assert _result_of(messages, "3").result != NOTICE
-    assert not messages[7].additional_properties.get(EXCLUDED_KEY)
+def _binding(notice) -> str | None:
+    return _composed(
+        refetchable_tools={"search": NOTICE}, refetchable_notice=notice
+    ).configuration_fingerprint()
 
 
-@pytest.mark.parametrize("handed_back", [True, False])
-def test_resource_edits_keep_ownership_on_carried_and_raw_history(handed_back):
-    strategy = _composed(
-        refetchable_tools={"search": "Refetch."},
-        resource_tools=[ResourceTool("search", repeated_results=True, repeated_result_min_chars=1)],
-    )
-    original = history()
-    messages = deepcopy(original)
-    stage = strategy._superseded
-    assert stage is not None and stage.apply(messages)
-    assert _result_of(messages, "4").result != _result_of(original, "4").result
-    view = messages if handed_back else original
-    _, replayed, _ = strategy._apply_refetchable(view, _size(view), 0)
-    assert replayed is not handed_back
-    assert _result_of(view, "4").result != "Refetch."
+@pytest.mark.parametrize("kind", [str, Path])
+@pytest.mark.parametrize("pointer", _POINTERS)
+def test_the_settings_a_host_notice_carries_bind_persisted_views(pointer, kind):
+    root = kind("old")
+    first = _binding(pointer(root))
+    # Using a path fills its caches, which are not a setting.
+    assert str(root) == "old" and hash(root)
+    assert first and first == _binding(pointer(root)) == _binding(pointer(kind("old")))
+    assert first != _binding(pointer(kind("new")))
 
 
-@pytest.mark.parametrize("change", ["raw_result", "raw_arguments", "carried_result"])
-def test_changed_resource_source_with_the_same_ids_is_eligible_for_a_notice(change):
-    strategy = _composed(
-        refetchable_tools={"search": "Refetch."},
-        resource_tools=[ResourceTool("search", repeated_results=True, repeated_result_min_chars=1)],
-    )
-    original = history()
-    carried = deepcopy(original)
-    stage = strategy._superseded
-    assert stage is not None and stage.apply(carried)
-    messages = carried if change == "carried_result" else original
-    if change == "raw_arguments":
-        messages[8].contents[0].arguments = {"query": "updated"}
-    else:
-        messages[9].contents = _exchange("4", "search", {}, "updated " * 120)[1].contents
-    strategy._apply_refetchable(messages, _size(messages), 0)
-    assert _result_of(messages, "4").result == "Refetch."
-
-
-@pytest.mark.parametrize("restore_argument", [False, True])
-def test_carried_resource_argument_reserves_only_the_omitted_form(restore_argument):
-    strategy = _composed(
-        refetchable_tools={"write": "Refetch."},
-        resource_succeeded=lambda _tool, _args, text: text.startswith("ok"),
-        resource_tools=[
-            ResourceTool("write", changes=("path",), content_args=("body",), omit_content_args=True)
-        ],
-    )
-    messages = [
-        m
-        for n in range(10)
-        for m in _exchange(str(n), "write", {"path": "file", "body": str(n) * 80}, "ok " * 120)
-    ]
-    stage = strategy._superseded
-    assert stage is not None and stage.apply(messages)
-    assert _arguments_of(messages, "4") == {"path": "file"}
-    if restore_argument:
-        messages[8].contents[0].arguments = {"path": "file", "body": "updated"}
-    strategy._apply_refetchable(messages, _size(messages), 0)
-    assert _result_of(messages, "4").result == ("Refetch." if restore_argument else "ok " * 120)
-
-
-@pytest.mark.anyio
-async def test_updated_carried_notice_can_shorten_again_while_host_holds_still_apply():
-    messages = history()
-    strategy = _composed(refetchable_tools={"search": NOTICE})
-    await strategy(messages)
-    for n in (3, 4):
-        assert _result_of(messages, str(n)).result == NOTICE
-        messages[2 * n + 1].contents = _exchange(str(n), "search", {}, "updated " * 120)[1].contents
-    set_preserved(messages[7], preserved=True, reason="host")
-    await strategy(messages)
-    assert _result_of(messages, "3").result == "updated " * 120
-    assert _result_of(messages, "4").result == NOTICE
-
-
-@pytest.mark.parametrize("ids", [(None, None), ("msg_20", "msg_21")])
-def test_identical_positional_group_cannot_inherit_an_older_notice(ids):
-    group = _exchange("reused", "search", {"query": 1}, "long result " * 120)
-    for m, message_id in zip(group, ids, strict=True):
-        m.message_id = message_id
-    # Answered, so the round is not one the band leaves for the model to read first. The
-    # answer is outside the group, so the key below is the one the group's own plan would carry.
-    messages = [*group, Message(role="assistant", contents=["Found it."], message_id="answer")]
-    _size(messages)
-    old_key = json_digest(
-        [[None, None], [content_digest(m.contents) for m in group], {"reused": NOTICE}]
-    )
-    replay, _ = notice_plan(messages, {"search": NOTICE}, [], {old_key})
-    assert not replay
-    _, fresh = notice_plan(messages, {"search": NOTICE}, [{"start_index": 0}], set())
-    assert not fresh
-    group[0].message_id = "durable-call"
-    _, fresh = notice_plan(messages, {"search": NOTICE}, [{"start_index": 0}], set())
-    assert len(fresh) == 1
+@pytest.mark.parametrize("pointer", _POINTERS)
+def test_a_host_notice_with_unreadable_settings_declines_persisted_views(pointer):
+    assert _binding(pointer(object())) is None

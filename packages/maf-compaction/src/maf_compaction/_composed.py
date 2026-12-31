@@ -52,6 +52,7 @@ from enum import StrEnum
 from functools import WRAPPER_ASSIGNMENTS, partial
 from itertools import accumulate, islice, takewhile
 from math import ceil, isfinite
+from pathlib import PurePath
 from time import monotonic, time
 from types import CodeType, ModuleType
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
@@ -1031,24 +1032,27 @@ def _hook_captured(item: Any) -> Any:
         return f"{type(item).__module__}.{type(item).__qualname__}"
 
 
-def _bound(item: Any) -> Any:
+def _bound(item: Any, *, strict: bool = False) -> Any:
     """A partial's bound argument or a method's receiver, which must be fully representable.
 
     Unlike a closure cell, these are the hook's settings, so an object is described by its
     type and state, a callable by its own fingerprint, and anything else declines the view.
-    A bound list, tuple, set, plain-keyed dict or compiled pattern counts by value.
+    A bound list, tuple, set, plain-keyed dict or compiled pattern counts by value, and with
+    ``strict`` a path does too: its own attributes include caches that fill in as it is used.
     """
+    if strict and isinstance(item, PurePath):
+        return ["path", type(item).__name__, str(item)]
     if item is None or isinstance(item, (str, int, float, bool)):
         return item
     if isinstance(item, (list, tuple, set, frozenset, dict, re.Pattern)):
         return _represent(item)
     if callable(item):
-        return _hook_fingerprint(item)
+        return _hook_fingerprint(item, strict=strict)
     kind = cast(type, type(cast(object, item)))
     return {
         "instance": f"{kind.__module__}.{kind.__qualname__}",
         "class_state": _class_state(kind),
-        "state": _instance_state(item),
+        "state": _instance_state(item, strict=strict),
     }
 
 
@@ -1130,7 +1134,7 @@ def _class_state(kind: type) -> dict[str, Any]:
     return dict(sorted(found.items()))
 
 
-def _instance_state(value: Any) -> dict[str, Any]:
+def _instance_state(value: Any, *, strict: bool = False) -> dict[str, Any]:
     """A callable instance's attributes and slots, by name, each plain or itself a callable.
 
     A callable attribute, such as the ``__wrapped__`` that ``functools.update_wrapper`` sets,
@@ -1162,14 +1166,14 @@ def _instance_state(value: Any) -> dict[str, Any]:
     for name, item in sorted(state.items()):
         if item is None or isinstance(item, (str, int, float, bool)):
             described[name] = item
-        elif callable(item):
-            described[name] = _hook_fingerprint(item)
+        elif callable(item) or (strict and isinstance(item, PurePath)):
+            described[name] = _bound(item, strict=strict)
         else:
             described[name] = _represent(item)
     return described
 
 
-def _hook_fingerprint(value: Any) -> Any:
+def _hook_fingerprint(value: Any, *, strict: bool = False) -> Any:
     """A callable setting by qualified name and, for a Python function, its code and captures.
 
     Two lambdas share the name ``<lambda>``, so the name alone would let a view written under
@@ -1181,28 +1185,36 @@ def _hook_fingerprint(value: Any) -> Any:
     ``__call__``, its class's data attributes and its state, which must be representable
     (:func:`_represent`) or callables: an instance whose state cannot be read, or holds an
     object only its type could describe, raises :class:`_Unfingerprintable`, and the strategy
-    then declines persisted views rather than bind one to settings it could not see.
+    then declines persisted views rather than bind one to settings it could not see. With
+    ``strict``, a closure cell or default is held to that rule too instead of counting an
+    object by its type, here and in every callable this one holds.
     """
     if isinstance(value, partial):
         bound = cast("partial[Any]", value)
         return {
-            "partial": _hook_fingerprint(bound.func),
-            "args": [_bound(item) for item in bound.args],
-            "keywords": {key: _bound(item) for key, item in sorted(bound.keywords.items())},
+            "partial": _hook_fingerprint(bound.func, strict=strict),
+            "args": [_bound(item, strict=strict) for item in bound.args],
+            "keywords": {
+                key: _bound(item, strict=strict) for key, item in sorted(bound.keywords.items())
+            },
         }
     receiver = getattr(value, "__self__", None)
     if isinstance(receiver, type):
         return {
-            "method": _hook_fingerprint(getattr(value, "__func__", None) or type(value)),
+            "method": _hook_fingerprint(
+                getattr(value, "__func__", None) or type(value), strict=strict
+            ),
             "name": getattr(value, "__qualname__", None),
             "class": f"{receiver.__module__}.{receiver.__qualname__}",
             "class_state": _class_state(receiver),
         }
     if receiver is not None and not isinstance(receiver, ModuleType):
         return {
-            "method": _hook_fingerprint(getattr(value, "__func__", None) or type(value)),
+            "method": _hook_fingerprint(
+                getattr(value, "__func__", None) or type(value), strict=strict
+            ),
             "name": getattr(value, "__qualname__", None),
-            "receiver": _bound(receiver),
+            "receiver": _bound(receiver, strict=strict),
         }
     qualname = getattr(value, "__qualname__", None)
     if not _is_function(value) or not isinstance(qualname, str):
@@ -1210,24 +1222,25 @@ def _hook_fingerprint(value: Any) -> Any:
         return {
             "instance": f"{kind.__module__}.{kind.__qualname__}",
             # Two classes of one name can still differ in what they call.
-            "call": _hook_fingerprint(kind.__call__) if _is_function(kind.__call__) else None,
+            "call": _hook_fingerprint(kind.__call__, strict=strict)
+            if _is_function(kind.__call__)
+            else None,
             "class_state": _class_state(kind),
-            "state": _instance_state(value),
+            "state": _instance_state(value, strict=strict),
         }
     name = f"{getattr(value, '__module__', None)}.{qualname}"
     function = getattr(value, "__func__", value)
     code = getattr(function, "__code__", None)
     if not isinstance(code, CodeType):
         return name
-    captured = _hook_captured
-
+    captured = partial(_bound, strict=True) if strict else _hook_captured
     cells = cast(tuple[Any, ...] | None, getattr(function, "__closure__", None)) or ()
     defaults = cast(tuple[Any, ...] | None, getattr(function, "__defaults__", None)) or ()
     shape: dict[str, Any] = {
         "name": name,
         "code": _code_shape(code),
-        "defaults": [_hook_captured(item) for item in defaults],
-        "closure": [_hook_captured(cell.cell_contents) for cell in cells],
+        "defaults": [captured(item) for item in defaults],
+        "closure": [captured(cell.cell_contents) for cell in cells],
     }
     keyword_defaults = cast(dict[str, Any] | None, getattr(function, "__kwdefaults__", None))
     # Added only when present, so a function without them keeps the fingerprint it had.
@@ -5018,7 +5031,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if self._refetch_notices:
                 composed["refetchable_tools"] = self._refetch_notices
             if self._refetch_notice_of is not None:
-                composed["refetchable_notice"] = _hook_fingerprint(self._refetch_notice_of)
+                composed["refetchable_notice"] = _hook_fingerprint(
+                    self._refetch_notice_of, strict=True
+                )
             if self._drop_records:
                 composed[_DROP_RECORDS_SETTING] = True
             if self._over_budget_target != _OVER_BUDGET_TARGET_OFF:
