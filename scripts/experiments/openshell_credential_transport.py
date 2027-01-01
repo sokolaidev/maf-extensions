@@ -23,8 +23,10 @@ class GuestHTTPS:
         self.idle_connection: http.client.HTTPSConnection | None = None
         self.idle_socket = None
         self.idle_target = None
+        self.request_started_ns: int | None = None
 
     def get(self, operation, url, headers):
+        self.request_started_ns = None
         target = urlsplit(url)
         if target.scheme != "https" or target.hostname is None or target.port is None:
             raise ValueError("expected the owned HTTPS origin")
@@ -46,6 +48,7 @@ class GuestHTTPS:
         else:
             raise ValueError("unknown transport operation")
         try:
+            self.request_started_ns = time.monotonic_ns()
             connection.request("GET", target.path + "?" + target.query, headers=headers)
             with connection.getresponse() as response:
                 expected = response.length
@@ -142,37 +145,83 @@ async def measure_transport(
     return row
 
 
+class IdleTLS:
+    """Bind one follow-up to the guest socket and the tagged origin control that primed it."""
+
+    def __init__(self, guest, mint, host, row, *, source, endpoint):
+        self.guest, self.row, self.source = guest, row, source
+        marker = uuid.uuid4().hex
+        row.update(case=marker, path=endpoint)
+        self.path = endpoint + "?case=" + marker + "&transport="
+        self.base = {
+            "method": "GET",
+            "host": host + ":8443",
+            "port": 8443,
+            "authorization_sha256": mint["authorization_sha256"],
+        }
+        self.url = "https://" + host + ":8443" + self.path
+
+    def request(self, tag):
+        return {**self.base, "path": self.path + tag}
+
+    async def prime(self, reconcile):
+        await reconcile(expected=[])
+        await self.guest.command(operation="prime", url=self.url + "prime", source=self.source)
+        primed = await self.guest.request_result(self.source)
+        idle = attributed_event(await reconcile(), self.request("prime"))
+        if (
+            transport_outcome(primed["guest"], idle, followup=False) != "response_received"
+            or type(primed["guest"].get("kept_open")) is not bool
+        ):
+            raise RuntimeError("idle HTTPS connection did not return its control response")
+        self.row.update(idle_guest=primed, idle_origin=idle)
+
+    async def reuse(self):
+        self.row["followup_started_ns"] = time.monotonic_ns()
+        await self.guest.command(operation="reuse", url=self.url + "reuse", source=self.source)
+        self.row["followup_guest"] = await self.guest.request_result(self.source)
+        self.row["followup_observed_ns"] = time.monotonic_ns()
+
+    def classify(self, arrivals):
+        row = self.row
+        observed = row["followup_guest"]["guest"]
+        request = self.request("reuse")
+        event = attributed_event(arrivals, request) if arrivals else None
+        row["followup_origin"] = event
+        allow_refusal = row["transition"] in ("provider_detach", "reauthorization")
+        if allow_refusal and credential_observation(
+            observed, arrivals, "credential_unavailable", request
+        ):
+            row["followup"] = "credential_unavailable"
+        else:
+            row["followup"] = transport_outcome(observed, event, followup=True)
+        row["same_origin_connection"] = (
+            event["origin_connection"] == row["idle_origin"]["origin_connection"]
+            if event is not None
+            else None
+        )
+        if (
+            not row["idle_guest"]["guest"]["kept_open"]
+            and row["followup"] != "socket_closed_before_request"
+        ):
+            raise RuntimeError("closed idle TLS connection was replaced")
+        if allow_refusal:
+            row["followup_credential_reached_origin"] = event is not None
+
+
 @asynccontextmanager
 async def held_transport(guest, mint, ip, host, reconcile, row, *, source, endpoint):
     """Bracket a transition with an admitted request and one follow-up on the primed socket."""
-    marker = uuid.uuid4().hex
-    path = endpoint + "?case=" + marker + "&transport="
-    base = {
-        "method": "GET",
-        "host": host + ":8443",
-        "port": 8443,
-        "authorization_sha256": mint["authorization_sha256"],
-    }
-    url = "https://" + host + ":8443" + path
-    row.update(case=marker, path=endpoint, guest_continuity_observed=None)
-    allow_refusal = row["transition"] in ("provider_detach", "reauthorization")
-    await reconcile(expected=[])
-    await guest.command(operation="prime", url=url + "prime", source=source)
-    primed = await guest.request_result(source)
-    idle = attributed_event(await reconcile(), {**base, "path": path + "prime"})
-    if (
-        transport_outcome(primed["guest"], idle, followup=False) != "response_received"
-        or type(primed["guest"].get("kept_open")) is not bool
-    ):
-        raise RuntimeError("idle HTTPS connection did not return its control response")
-    row.update(idle_guest=primed, idle_origin=idle)
+    idle = IdleTLS(guest, mint, host, row, source=source, endpoint=endpoint)
+    row["guest_continuity_observed"] = None
+    await idle.prime(reconcile)
     try:
-        await guest.command(operation="hold", url=url + "held", source=source)
+        await guest.command(operation="hold", url=idle.url + "held", source=source)
         deadline = time.monotonic() + 10
         while True:
             arrivals = await reconcile()
             if arrivals:
-                held = attributed_event(arrivals, {**base, "path": path + "held"})
+                held = attributed_event(arrivals, idle.request("held"))
                 break
             if time.monotonic() >= deadline:
                 raise RuntimeError("TLS origin did not receive the held request")
@@ -183,7 +232,7 @@ async def held_transport(guest, mint, ip, host, reconcile, row, *, source, endpo
     finally:
         row["release_started_ns"] = time.monotonic_ns()
         release = await asyncio.to_thread(
-            origin_get, ip, "/__release_tls?case=" + marker, method="POST"
+            origin_get, ip, "/__release_tls?case=" + row["case"], method="POST"
         )
         row["origin_released"] = release == {"released": True}
     if not row["origin_released"]:
@@ -192,28 +241,8 @@ async def held_transport(guest, mint, ip, host, reconcile, row, *, source, endpo
     row["held_guest"] = first
     row["in_flight"] = transport_outcome(first["guest"], held, followup=False)
     await reconcile(expected=[])
-    row["followup_started_ns"] = time.monotonic_ns()
-    await guest.command(operation="reuse", url=url + "reuse", source=source)
-    second = await guest.request_result(source)
-    row["followup_guest"] = second
-    arrivals = await reconcile()
-    row["followup_observed_ns"] = time.monotonic_ns()
-    request = {**base, "path": path + "reuse"}
-    event = attributed_event(arrivals, request) if arrivals else None
-    row["followup_origin"] = event
-    if allow_refusal and credential_observation(
-        second["guest"], arrivals, "credential_unavailable", request
-    ):
-        row["followup"] = "credential_unavailable"
-    else:
-        row["followup"] = transport_outcome(second["guest"], event, followup=True)
-    row["same_origin_connection"] = (
-        event["origin_connection"] == idle["origin_connection"] if event is not None else None
-    )
-    if not primed["guest"]["kept_open"] and row["followup"] != "socket_closed_before_request":
-        raise RuntimeError("closed idle TLS connection was replaced")
-    if allow_refusal:
-        row["followup_credential_reached_origin"] = event is not None
+    await idle.reuse()
+    idle.classify(await reconcile())
     row.update(
         complete=True,
         guest_continuity_observed=row["in_flight"] == "response_received"

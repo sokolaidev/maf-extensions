@@ -82,8 +82,11 @@ while sequence <= 256 and time.monotonic() < deadline:
         observed = {{'status': exc.code, 'body': exc.read(4096).decode()}}
     except Exception as exc:
         observed = {{'error': type(exc).__name__, 'errno': getattr(getattr(exc, 'reason', exc), 'errno', None)}}
-    emit(f'result-{{sequence}}.json', {{'identity': identity, 'sequence': sequence,
-         'reference_sha256': digest(token), 'guest': observed}})
+    result = {{'identity': identity, 'sequence': sequence,
+              'reference_sha256': digest(token), 'guest': observed}}
+    if command['operation'] == 'reuse':
+        result['guest_request_started_ns'] = transport.request_started_ns
+    emit(f'result-{{sequence}}.json', result)
     sequence += 1
 else:
     raise RuntimeError('guest control budget exhausted')
@@ -117,8 +120,10 @@ class OriginJournal:
     def __init__(self):
         self.events = []
 
-    def advance(self, snapshot, *, expected=None):
+    def advance(self, snapshot, *, expected=None, concurrent=None):
         events = journal_delta(self.events, snapshot)
+        if concurrent is not None:
+            events = concurrent(events)
         if expected is not None and events != expected:
             raise RuntimeError("unattributed TLS origin traffic between observations")
         self.events = snapshot

@@ -787,18 +787,20 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
     class TransportGuest:
         def __init__(self, sandbox, key, *, persistent_files, record):
             assert before_expiry and state["replaced"] and persistent_files
+            self.early = "start-transport" in events
 
         async def start(self, *, saved_path):
-            events.append("start-transport")
+            events.append("start-early" if self.early else "start-transport")
             saved = (tmp_path / Path(saved_path).name).read_bytes()
             digest = hashlib.sha256(saved).hexdigest()
-            return {"reference_sha256": "wrong" if fault == "wrong_transport_file" else digest}
+            wrong = fault == ("wrong_early_file" if self.early else "wrong_transport_file")
+            return {"reference_sha256": "wrong" if wrong else digest}
 
         async def command(self, *, operation, url, source):
             assert source == "original"
             target = urlsplit(url)
             assert target.path == "/provider/ok"
-            events.append(operation)
+            events.append("early-" + operation if self.early else operation)
             self.operation = operation
             self.hit = {
                 "method": "GET",
@@ -809,11 +811,22 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
                 "authorization_sha256": mints[0]["authorization_sha256"],
             }
             if operation == "reuse":
-                assert "release" in events
-                if fault == "idle_new_bearer":
-                    self.hit["authorization_sha256"] = mints[1]["authorization_sha256"]
-                elif fault not in ("idle_delivery", "idle_delivery_disconnect"):
-                    return
+                if self.early:
+                    row = fixture.report[section]["idle_at_ready"]
+                    assert row["ready_status_sha256"] == "installed-report"
+                    assert "rotation-target" in events and "release" not in events
+                    if fault == "early_new_bearer":
+                        self.hit["authorization_sha256"] = mints[1]["authorization_sha256"]
+                    elif fault == "early_duplicate":
+                        hits.append(self.hit)
+                    elif fault not in ("early_delivery", "early_delivery_disconnect"):
+                        return
+                else:
+                    assert "release" in events
+                    if fault == "idle_new_bearer":
+                        self.hit["authorization_sha256"] = mints[1]["authorization_sha256"]
+                    elif fault not in ("idle_delivery", "idle_delivery_disconnect"):
+                        return
             hits.append(self.hit)
 
         async def request_result(self, source):
@@ -822,17 +835,26 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
                 if fault == "held_disconnect":
                     return {"guest": {"closed_during_request": "RemoteDisconnected"}}
             if self.operation == "reuse":
-                if fault in ("idle_disconnect", "idle_delivery_disconnect"):
-                    return {"guest": {"closed_during_request": "RemoteDisconnected"}}
-                if fault not in ("idle_delivery", "idle_new_bearer"):
-                    return {"guest": {"status": 500, "body": '{"error":"credential_unavailable"}'}}
+                prefix = "early_" if self.early else "idle_"
+                if fault in (prefix + "disconnect", prefix + "delivery_disconnect"):
+                    response = {"closed_during_request": "RemoteDisconnected"}
+                elif fault in (prefix + "delivery", prefix + "new_bearer", "early_duplicate"):
+                    response = {"status": 200, "body": json.dumps(self.hit)}
+                else:
+                    response = {"status": 500, "body": '{"error":"credential_unavailable"}'}
+                attempted = transport.time.monotonic_ns()
+                if self.early and fault == "early_clock":
+                    attempted -= 1
+                return {"guest": response, "guest_request_started_ns": attempted}
             response = {"status": 200, "body": json.dumps(self.hit)}
             if self.operation == "prime":
-                response["kept_open"] = fault != "no_idle_socket"
+                response["kept_open"] = fault != (
+                    "no_early_socket" if self.early else "no_idle_socket"
+                )
             return {"guest": response}
 
         async def close(self):
-            events.append("stop-transport")
+            events.append("stop-early" if self.early else "stop-transport")
 
     def release(ip, path, *, method):
         row = fixture.report[section]["reauthorization_transport"]
@@ -842,7 +864,13 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
 
     transport = importlib.import_module("openshell_credential_transport")
     monkeypatch.setattr(transport, "origin_get", release)
-    monkeypatch.setattr(transport, "time", clock)
+
+    def transport_ns():
+        # The controller reports its simulated confirmation independently of sampler ticks.
+        early = fixture.report[section].get("idle_at_ready", {})
+        return max(clock.monotonic_ns(), early.get("ready_confirmed_ns", 0))
+
+    monkeypatch.setattr(transport, "time", NS(monotonic=time.monotonic, monotonic_ns=transport_ns))
     monkeypatch.setattr(probe, "ContinuousGuest", TransportGuest)
 
     class Sandbox:
@@ -971,7 +999,9 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
             status = self.attest_current(
                 target, before, runtime, spec, accepted, boundary=boundary, expired=False
             )
-            delay = {"ready_early": 0.5, "ready_late": 14.5, "ready_timeout": 31}.get(fault, 4.5)
+            if fault == "ready_timeout":
+                raise RuntimeError("current credential target installation unconfirmed")
+            delay = {"ready_early": 0.5, "ready_late": 14.5}.get(fault, 4.5)
             confirmed = int((mints[-1]["at"] + delay) * 1e9)
             return (
                 target,
@@ -1098,6 +1128,8 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
     assert report["qualification_passed"] is False
     if "start-transport" in events:
         assert events.index("stop-transport") < events.index("detach")
+    if "start-early" in events:
+        assert events.index("stop-early") < events.index("stop-transport")
     if "hold" in events:
         assert events.index("hold") < events.index("release") < events.index("stop-transport")
         assert events.count("release") == 1
@@ -1453,6 +1485,11 @@ def test_rejected_grant_survives_restart_until_explicit_reauthorization(
         ("no_idle_socket", "no idle TLS socket"),
         ("hold_expired", "no longer held"),
         ("idle_new_bearer", "TLS transport origin attribution mismatch"),
+        ("early_clock", "outside confirmed READY interval"),
+        ("wrong_early_file", "different saved reference"),
+        ("no_early_socket", "no idle TLS socket"),
+        ("early_duplicate", "expected one TLS transport origin event"),
+        ("early_new_bearer", "TLS transport origin attribution mismatch"),
         ("original_grant", "distinct bearer"),
         ("no_baseline", "missing saved delivery"),
         ("fresh_on_saved", "unattributed credential window"),
@@ -1466,7 +1503,7 @@ def test_rejected_grant_survives_restart_until_explicit_reauthorization(
         ("no_cutover", "saved refusal not confirmed"),
         ("ready_early", "delivered after confirmed READY"),
         ("ready_interrupted", "saved refusal unconfirmed after READY"),
-        ("ready_timeout", "saved refusal not confirmed"),
+        ("ready_timeout", "target installation unconfirmed"),
         ("same_reference", "reused the saved reference"),
         ("saved_refused_before_delivery", "saved_refused_before_delivery"),
         ("original_bearer", "replacement_grant_reaches_origin"),
@@ -1494,6 +1531,10 @@ def test_restart_reauthorization_refuses_saved_reference_while_unexpired(
         if fault in ("ready_timeout", "ready_early", "hold_expired", "no_idle_socket"):
             assert "reuse" not in events
             assert not report["reauthorization_transport"]["complete"]
+        if fault in ("ready_timeout", "no_early_socket", "wrong_early_file"):
+            assert "early-reuse" not in events
+        if fault == "ready_early":
+            assert "early-reuse" in events
         if fault == "window_revival":
             measurement = report["reauthorization_window"]
             assert measurement["revival"] > measurement["first_refusal"]
@@ -1519,13 +1560,17 @@ def test_restart_reauthorization_refuses_saved_reference_while_unexpired(
         "rejection-readback",
         "saved_after_restart",
         "start-transport",
+        "start-early",
+        "early-prime",
         "prime",
         "hold",
         "replace-grant",
         "replacement-mint",
         "rotation-target",
+        "early-reuse",
         "release",
         "reuse",
+        "stop-early",
         "stop-transport",
         "saved_refused_before_delivery",
         "replacement_grant_reaches_origin",
@@ -1566,10 +1611,18 @@ def test_restart_reauthorization_refuses_saved_reference_while_unexpired(
     assert attempts[measurement["first_refusal"]]["outcome"] == "refused"
     assert attempts[-1]["started_unix_ns"] >= minted + 15_000_000_000
     assert attempts[-1]["outcome"] == "refused"
+    early = report["idle_at_ready"]
+    assert early["complete"] and early["followup"] == "credential_unavailable"
+    assert early["followup_credential_reached_origin"] is False
+    assert early["ready_status_sha256"] == ready["status_sha256"]
+    assert early["guest_attempt_after_ready_ns"] == 0
+    assert early["followup_started_ns"] == ready["confirmed_ns"]
+    assert early["followup_observed_ns"] < attempts[-1]["started_ns"]
     row = report["reauthorization_transport"]
     assert row["complete"] and row["origin_released"]
     assert row["ready_status_sha256"] == ready["status_sha256"]
     assert row["receipt_observed_ns"] <= attempts[0]["started_ns"]
+    assert early["case"] != row["case"]
     assert (
         ready["confirmed_ns"]
         == row["ready_confirmed_ns"]
@@ -1616,6 +1669,35 @@ def test_reauthorization_separates_idle_delivery_from_held_response(
 
 
 @pytest.mark.parametrize(
+    ("fault", "outcome", "delivered"),
+    [
+        ("early_disconnect", "closed_without_origin_receipt", False),
+        ("early_delivery", "response_received", True),
+        ("early_delivery_disconnect", "closed_after_origin_receipt", True),
+    ],
+)
+def test_ready_socket_is_independent_of_fresh_and_delayed_traffic(
+    probe, monkeypatch, tmp_path, fault, outcome, delivered
+):
+    report, events = run_trial(
+        probe,
+        monkeypatch,
+        tmp_path,
+        fault,
+        section="restart_reauthorization_before_expiry",
+        expected_error=None,
+    )
+    row = report["idle_at_ready"]
+    assert row["followup"] == outcome
+    assert row["followup_credential_reached_origin"] is delivered
+    assert events.count("early-reuse") == 1
+    assert events.index("early-reuse") < events.index("release") < events.index("reuse")
+    assert report["reauthorization_transport"]["followup"] == "credential_unavailable"
+    ready = report["reauthorization_window"]["ready"]
+    assert ready["deliveries_after_ready"] == [] and ready["post_ready_requests"] >= 2
+
+
+@pytest.mark.parametrize(
     ("fault", "outcome"),
     [
         ("window_interrupted", "generation_interruption"),
@@ -1650,6 +1732,26 @@ def test_late_installation_needs_two_fresh_requests(probe, monkeypatch, tmp_path
     window = report["reauthorization_window"]
     assert window["ready"]["post_ready_requests"] == 2
     assert window["attempts"][-1]["started_ns"] == (window["minted_at"] + 16) * 1e9
+
+
+def test_idle_receipt_cannot_hide_fresh_or_unrelated_origin_traffic(probe):
+    row = {}
+    idle = probe.ReadyReuse(None, {"authorization_sha256": "issuer"}, "owned.test", row)
+    journal = probe.OriginJournal()
+    reuse = idle.request("reuse")
+    fresh = {"path": "/provider/ok?case=other"}
+    with pytest.raises(RuntimeError, match="unattributed TLS origin"):
+        journal.advance([reuse], expected=[], concurrent=idle.separate)
+    assert idle.arrivals == []
+    row["followup_started_ns"] = 1
+    assert journal.advance([reuse, fresh], concurrent=idle.separate) == [fresh]
+    assert idle.arrivals == [reuse]
+    with pytest.raises(RuntimeError, match="journal continuity"):
+        journal.advance([fresh], concurrent=idle.separate)
+    with pytest.raises(RuntimeError, match="unattributed TLS origin"):
+        journal.advance(
+            [reuse, fresh, idle.request("prime")], expected=[], concurrent=idle.separate
+        )
 
 
 def test_ready_intervals_do_not_count_in_flight_delivery_as_fresh(probe):
