@@ -94,7 +94,45 @@ def test_aborted_response_is_attributed_by_origin_receipt(probe, monkeypatch):
     )
 
 
-@pytest.mark.parametrize("mode", ["announced_close", "idle_eof", "truncated", "oversize"])
+@pytest.mark.parametrize(
+    ("reads", "outcome"),
+    [
+        ([TimeoutError(), b""], "eof"),
+        ([ConnectionResetError()], "ConnectionResetError"),
+        ([ssl.SSLEOFError()], "SSLEOFError"),
+        ([TimeoutError()], "not_observed"),
+    ],
+)
+def test_passive_observer_stops_at_terminal_read_or_collection(probe, reads, outcome):
+    transport = probe.GuestHTTPS()
+    sock = Mock()
+    transport.idle_socket = sock
+    connection = transport.idle_connection = Mock(sock=sock)
+    sock.recv.side_effect = reads
+    before = time.monotonic_ns()
+    result = transport.observe_close(lambda: sock.recv.call_count >= len(reads))
+    assert before <= result["started_ns"] <= result["ended_ns"] <= time.monotonic_ns()
+    assert result["outcome"] == outcome
+    assert sock.recv.call_count == len(reads)
+    connection.close.assert_called_once_with()
+    connection.request.assert_not_called()
+
+
+def test_passive_observer_rejects_replacement_and_unexpected_data(probe):
+    transport = probe.GuestHTTPS()
+    connection = transport.idle_connection = Mock()
+    with pytest.raises(RuntimeError, match="missing passive TLS socket"):
+        transport.observe_close(lambda: False)
+    transport.idle_socket = connection.sock
+    connection.sock.recv.return_value = b"x"
+    with pytest.raises(RuntimeError, match="unexpected data"):
+        transport.observe_close(lambda: False)
+    connection.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "mode", ["announced_close", "idle_eof", "passive_eof", "truncated", "oversize"]
+)
 def test_real_guest_connection_faults(probe, tls_origin, mode):
     _, tls_dir, host = tls_origin
     requests = []
@@ -125,7 +163,9 @@ def test_real_guest_connection_faults(probe, tls_origin, mode):
                 self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
-            self.close_connection = mode in ("announced_close", "idle_eof") or followup
+            self.close_connection = (
+                mode in ("announced_close", "idle_eof", "passive_eof") or followup
+            )
 
         def log_message(self, format, *args):
             pass
@@ -144,7 +184,11 @@ def test_real_guest_connection_faults(probe, tls_origin, mode):
             assert first == {"status": 200, "body": "{}", "kept_open": mode != "announced_close"}
             if mode in ("announced_close", "idle_eof"):
                 assert closed.wait(5)
-            if mode == "oversize":
+            if mode == "passive_eof":
+                deadline = time.monotonic() + 5
+                observed = transport.observe_close(lambda: time.monotonic() >= deadline)
+                assert observed["outcome"] in ("eof", "SSLEOFError", "ConnectionResetError")
+            elif mode == "oversize":
                 with pytest.raises(ValueError, match="4096"):
                     transport.get("reuse", url + "?reuse", {})
             else:

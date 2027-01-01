@@ -787,17 +787,28 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
     class TransportGuest:
         def __init__(self, sandbox, key, *, persistent_files, record):
             assert before_expiry and state["replaced"] and persistent_files
-            self.early = "start-transport" in events
+            self.watcher = "start-early" in events
+            self.early = "start-transport" in events and not self.watcher
+            self.label = "watch" if self.watcher else "early" if self.early else "transport"
 
         async def start(self, *, saved_path):
-            events.append("start-early" if self.early else "start-transport")
+            events.append("start-" + self.label)
             saved = (tmp_path / Path(saved_path).name).read_bytes()
             digest = hashlib.sha256(saved).hexdigest()
-            wrong = fault == ("wrong_early_file" if self.early else "wrong_transport_file")
+            wrong = fault == f"wrong_{self.label}_file"
             return {"reference_sha256": "wrong" if wrong else digest}
 
-        async def command(self, *, operation, url, source):
+        async def command(self, *, operation, source, url=None):
             assert source == "original"
+            if self.watcher:
+                assert operation in ("watch", "collect")
+                if operation == "collect":
+                    assert url is None and self.operation == "watch" and "reuse" in events
+                    self.operation = operation
+                    events.append("collect")
+                    return
+                self.watch_started = clock.monotonic_ns()
+            assert url is not None
             target = urlsplit(url)
             assert target.path == "/provider/ok"
             events.append("early-" + operation if self.early else operation)
@@ -810,6 +821,10 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
                 "origin_connection": ("b" if operation == "hold" else "a") * 32,
                 "authorization_sha256": mints[0]["authorization_sha256"],
             }
+            if self.watcher:
+                self.hit["origin_connection"] = "c" * 32
+                if fault == "watch_new_bearer":
+                    self.hit["authorization_sha256"] = "other"
             if operation == "reuse":
                 if self.early:
                     row = fixture.report[section]["idle_at_ready"]
@@ -830,6 +845,26 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
             hits.append(self.hit)
 
         async def request_result(self, source):
+            if self.operation == "collect":
+                ready = fixture.report[section]["reauthorization_window"]["ready"]["confirmed_ns"]
+                ended = ready + (1 if fault == "watch_late" else -1)
+                outcome = "eof"
+                if fault == "watch_error":
+                    return {"guest": {"error": "SSLError"}}
+                if fault == "watch_clock":
+                    ended = self.watch_started - 1
+                if fault == "watch_survived":
+                    ended = clock.monotonic_ns()
+                    outcome = "not_observed"
+                if fault == "watch_short":
+                    outcome = "not_observed"
+                return {
+                    "guest": {
+                        "started_ns": self.watch_started,
+                        "ended_ns": ended,
+                        "outcome": outcome,
+                    }
+                }
             if self.operation == "hold":
                 assert "release" in events
                 if fault == "held_disconnect":
@@ -847,6 +882,8 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
                     attempted -= 1
                 return {"guest": response, "guest_request_started_ns": attempted}
             response = {"status": 200, "body": json.dumps(self.hit)}
+            if self.operation == "watch":
+                response["kept_open"] = fault != "no_watch_socket"
             if self.operation == "prime":
                 response["kept_open"] = fault != (
                     "no_early_socket" if self.early else "no_idle_socket"
@@ -854,7 +891,7 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
             return {"guest": response}
 
         async def close(self):
-            events.append("stop-early" if self.early else "stop-transport")
+            events.append("stop-" + self.label)
 
     def release(ip, path, *, method):
         row = fixture.report[section]["reauthorization_transport"]
@@ -1128,6 +1165,8 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
     assert report["qualification_passed"] is False
     if "start-transport" in events:
         assert events.index("stop-transport") < events.index("detach")
+    if "start-watch" in events:
+        assert events.index("stop-watch") < events.index("stop-early")
     if "start-early" in events:
         assert events.index("stop-early") < events.index("stop-transport")
     if "hold" in events:
@@ -1487,6 +1526,12 @@ def test_rejected_grant_survives_restart_until_explicit_reauthorization(
         ("idle_new_bearer", "TLS transport origin attribution mismatch"),
         ("early_clock", "outside confirmed READY interval"),
         ("wrong_early_file", "different saved reference"),
+        ("wrong_watch_file", "different saved reference"),
+        ("no_watch_socket", "no passive TLS socket"),
+        ("watch_new_bearer", "TLS transport origin attribution mismatch"),
+        ("watch_error", "unattributed passive TLS observation"),
+        ("watch_clock", "passive TLS observation outside"),
+        ("watch_short", "passive TLS observation outside"),
         ("no_early_socket", "no idle TLS socket"),
         ("early_duplicate", "expected one TLS transport origin event"),
         ("early_new_bearer", "TLS transport origin attribution mismatch"),
@@ -1561,6 +1606,8 @@ def test_restart_reauthorization_refuses_saved_reference_while_unexpired(
         "saved_after_restart",
         "start-transport",
         "start-early",
+        "start-watch",
+        "watch",
         "early-prime",
         "prime",
         "hold",
@@ -1570,6 +1617,8 @@ def test_restart_reauthorization_refuses_saved_reference_while_unexpired(
         "early-reuse",
         "release",
         "reuse",
+        "collect",
+        "stop-watch",
         "stop-early",
         "stop-transport",
         "saved_refused_before_delivery",
@@ -1611,6 +1660,16 @@ def test_restart_reauthorization_refuses_saved_reference_while_unexpired(
     assert attempts[measurement["first_refusal"]]["outcome"] == "refused"
     assert attempts[-1]["started_unix_ns"] >= minted + 15_000_000_000
     assert attempts[-1]["outcome"] == "refused"
+    passive = report["idle_close"]
+    assert passive["complete"] and passive["watch_guest"]["guest"]["outcome"] == "eof"
+    assert passive["ready_confirmed_ns"] == ready["confirmed_ns"]
+    assert passive["ready_status_sha256"] == ready["status_sha256"]
+    assert passive["closure_minus_ready_ns"] == -1
+    assert passive["closure_minus_first_refusal_ns"] == 1_499_999_999
+    assert passive["case"] not in (
+        report["idle_at_ready"]["case"],
+        report["reauthorization_transport"]["case"],
+    )
     early = report["idle_at_ready"]
     assert early["complete"] and early["followup"] == "credential_unavailable"
     assert early["followup_credential_reached_origin"] is False
@@ -1718,6 +1777,27 @@ def test_cutover_disconnect_is_never_refusal(probe, monkeypatch, tmp_path, fault
     assert window["first_refusal_after_mint_ns"] == 3_000_000_000
     expected = 1 if fault == "window_interrupted" else 2
     assert window["last_delivery_start_after_mint_ns"] == expected * 1_000_000_000
+
+
+@pytest.mark.parametrize("fault", ["watch_late", "watch_survived"])
+def test_idle_close_does_not_determine_fresh_refusal(probe, monkeypatch, tmp_path, fault):
+    report, _ = run_trial(
+        probe,
+        monkeypatch,
+        tmp_path,
+        fault,
+        section="restart_reauthorization_before_expiry",
+        expected_error=None,
+    )
+    passive = report["idle_close"]
+    assert passive["complete"]
+    if fault == "watch_late":
+        assert passive["closure_minus_ready_ns"] == 1
+        assert passive["closure_minus_first_refusal_ns"] == 1_500_000_001
+    else:
+        assert passive["closure_minus_ready_ns"] is None
+        assert passive["closure_minus_first_refusal_ns"] is None
+    assert report["reauthorization_window"]["ready"]["post_ready_requests"] >= 2
 
 
 def test_late_installation_needs_two_fresh_requests(probe, monkeypatch, tmp_path):

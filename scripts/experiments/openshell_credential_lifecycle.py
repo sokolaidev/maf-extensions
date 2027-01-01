@@ -56,6 +56,7 @@ def emit(name, value):
 emit('ready.json', {{'identity': identity, 'reference_sha256': digest(original)}})
 deadline = time.monotonic() + 600
 sequence = 1
+closure = None
 while sequence <= 256 and time.monotonic() < deadline:
     try:
         command = json.loads((directory / f'command-{{sequence}}.json').read_text())
@@ -73,7 +74,13 @@ while sequence <= 256 and time.monotonic() < deadline:
         raise RuntimeError('expected opaque credential reference')
     headers = {{'Authorization': 'Bearer ' + token}} if token else {{}}
     try:
-        if command['operation'] in ('prime', 'hold', 'reuse'):
+        if command['operation'] == 'watch':
+            observed = transport.get('prime', command['url'], headers)
+        elif command['operation'] == 'collect':
+            if closure is None:
+                raise RuntimeError('missing passive TLS observation')
+            observed, closure = closure, None
+        elif command['operation'] in ('prime', 'hold', 'reuse'):
             observed = transport.get(command['operation'], command['url'], headers)
         else:
             with urllib.request.urlopen(urllib.request.Request(command['url'], headers=headers), timeout=5) as response:
@@ -88,6 +95,11 @@ while sequence <= 256 and time.monotonic() < deadline:
         result['guest_request_started_ns'] = transport.request_started_ns
     emit(f'result-{{sequence}}.json', result)
     sequence += 1
+    if command['operation'] == 'watch' and observed.get('kept_open'):
+        try:
+            closure = transport.observe_close((directory / f'command-{{sequence}}.json').exists)
+        except Exception as exc:
+            closure = {{'error': type(exc).__name__}}
 else:
     raise RuntimeError('guest control budget exhausted')
 """
@@ -1125,6 +1137,7 @@ async def replace_rejected_grant(client, profile, initial, failed, *, minted, re
     issuer = profile.token_issuer
     issuer.replace_grant()
     if window is not None:
+        window["configure_started_ns"] = time.monotonic_ns()
         window["configure_started_unix_ns"] = time.time_ns()
     await asyncio.to_thread(profile.configure_refresh, client)
     if window is not None:
