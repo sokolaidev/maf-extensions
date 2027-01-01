@@ -23,12 +23,25 @@ from ._tool_result import can_replace_with_stand_in, refetchable_group
 from ._toolsummary import REFETCHABLE_HOLD, REFETCHABLE_HOLDS
 from ._view_digest import content_digest, json_digest
 
+type RefetchableNotice = Callable[[str, Content], str | None]
+"""Return the notice for one tool's result, or ``None`` for the tool's fixed notice.
+
+Called with the tool name and the result on every pass, so it must read only what stays with the
+result, and return the same text once the result holds that text. It must not change the result.
+"""
+
 
 def _write_notice(result: Content, text: str) -> None:
     result.result = text
     if result.items is not None:
         props = result.items[0].additional_properties if result.items else None
         result.items = [Content.from_text(text, additional_properties=props)]
+
+
+def _holds(result: Content, text: str) -> bool:
+    return result.result == text and (
+        result.items is None or [item.text for item in result.items] == [text]
+    )
 
 
 def notice_settings(tools: Sequence[str] | Mapping[str, str]) -> dict[str, str]:
@@ -47,6 +60,21 @@ def notice_settings(tools: Sequence[str] | Mapping[str, str]) -> dict[str, str]:
             raise ValueError(f"The refetchable notice for {name!r} must be non-empty.")
         notices[name] = notice
     return notices
+
+
+def _notice_for(name: str, result: Content, fixed: str, notice_of: RefetchableNotice | None) -> str:
+    # A fixed notice in place stays, as replaying it over the original result would put it back.
+    if notice_of is None or _holds(result, fixed) or (text := notice_of(name, result)) is None:
+        return fixed
+    if not text.strip():
+        raise ValueError(f"The refetchable notice for {name!r} must be non-empty.")
+    noticed = copy(result)
+    _write_notice(noticed, text)
+    if notice_of(name, noticed) != text:
+        raise ValueError(
+            f"refetchable_notice must return the same text for a {name!r} result holding it."
+        )
+    return text
 
 
 @dataclass
@@ -85,9 +113,7 @@ class NoticeEdit:
     def apply(self, before_edit: Callable[[Message], None] | None) -> int:
         written = 0
         for message, result, text in self.results:
-            if result.result == text and (
-                result.items is None or [i.text for i in result.items] == [text]
-            ):
+            if _holds(result, text):
                 continue
             if before_edit is not None:
                 before_edit(message)
@@ -137,11 +163,13 @@ def notice_plan(
     accepted: set[str],
     *,
     anywhere: bool = False,
+    notice_of: RefetchableNotice | None = None,
 ) -> tuple[list[NoticeEdit], list[NoticeEdit]]:
     """Locate accepted edits anywhere and new ones only in the record band.
 
     New ones never land on a round the model has not answered. With ``anywhere``, for a prompt
-    nothing else has brought within its budget, they are planned in every other group.
+    nothing else has brought within its budget, they are planned in every other group. An edit
+    accepted with the fixed notices keeps them when ``notice_of`` would now say otherwise.
     """
     groups = group_messages(messages)
     eligible = (
@@ -169,7 +197,8 @@ def notice_plan(
         ):
             continue
         calls = [c for m in members for c in m.contents if c.type == "function_call"]
-        by_id = {c.call_id: notices[str(c.name)] for c in calls}
+        names = {c.call_id: str(c.name) for c in calls}
+        by_id: dict[str | None, str] = {call_id: notices[name] for call_id, name in names.items()}
         results = [(m, c) for m in members for c in m.contents if c.type == "function_result"]
         if (
             not all(by_id)
@@ -187,6 +216,13 @@ def notice_plan(
         digests = [content_digest(m.contents) for m in members]
         if None in digests:
             continue
+        fixed_key = json_digest([ids, digests, by_id])
+        if notice_of is not None and fixed_key not in accepted:
+            by_id = {
+                call_id: _notice_for(names[call_id], c, by_id[call_id], notice_of)
+                for _, c in results
+                if (call_id := c.call_id)
+            }
         key = json_digest([ids, digests, by_id])
         if key not in accepted and any(has_resource_edit(m) for m in members):
             eligible.discard(start)
