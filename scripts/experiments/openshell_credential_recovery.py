@@ -9,6 +9,7 @@ import socket
 import ssl
 import time
 import uuid
+from contextlib import asynccontextmanager
 
 from openshell_composition_probe import receipt_installed
 from openshell_credential_lifecycle import (
@@ -27,7 +28,7 @@ from openshell_credential_lifecycle import (
     require_reauthorization,
     unexpired,
 )
-from openshell_credential_transport import held_transport
+from openshell_credential_transport import IdleTLS, held_transport
 from openshell_credentials_probe import credential_observation
 from openshell_egress_probe import origin_get
 from openshell_https_probe import control_https
@@ -529,6 +530,58 @@ async def wait_for_retry_schedule(issuer, profile, client, baseline, window):
     raise RuntimeError("worker failure and retry schedule did not converge")
 
 
+@asynccontextmanager
+async def saved_guest(sandbox, key, saved_path, reference, row):
+    """Keep the saved reference and one command stream bound to the same guest."""
+    row.update(transition="reauthorization", complete=False, control_retries=[])
+    guest = ContinuousGuest(
+        sandbox, key, persistent_files=True, record=row["control_retries"].append
+    )
+    try:
+        identity = await guest.start(saved_path=saved_path)
+        if identity["reference_sha256"] != reference:
+            raise RuntimeError("transport guest loaded a different saved reference")
+        row["guest"] = identity
+        yield guest
+    finally:
+        await guest.close()
+
+
+class ReadyReuse(IdleTLS):
+    """Use a separate guest so neither the held response nor fresh requests block dispatch."""
+
+    def __init__(self, guest, initial, host, row):
+        super().__init__(guest, initial, host, row, source="original", endpoint="/provider/ok")
+        self.arrivals = []
+
+    def separate(self, events):
+        """Reserve only this socket's tagged receipts from the shared journal."""
+        if "followup_started_ns" not in self.row:
+            return events
+        remaining = []
+        for event in events:
+            if event["path"] == self.path + "reuse":
+                self.arrivals.append(event)
+            else:
+                remaining.append(event)
+        return remaining
+
+    async def at_ready(self, ready):
+        row = self.row
+        row["ready_confirmed_ns"] = ready["confirmed_ns"]
+        row["ready_status_sha256"] = ready["status_sha256"]
+        await self.reuse()
+        attempted = row["followup_guest"].get("guest_request_started_ns")
+        if type(attempted) is not int or not (
+            ready["confirmed_ns"]
+            <= row["followup_started_ns"]
+            <= attempted
+            <= row["followup_observed_ns"]
+        ):
+            raise RuntimeError("idle TLS attempt outside confirmed READY interval")
+        row["guest_attempt_after_ready_ns"] = attempted - ready["confirmed_ns"]
+
+
 def classify_ready_intervals(window):
     """Only guest commands started after confirmation can test post-installation admission."""
     ready = window["ready"]
@@ -724,12 +777,13 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
         raise RuntimeError("credential origin DNS did not resolve to the owned origin")
     context = ssl.create_default_context(cafile=str(ca_file))
     offset = len(origin.events)
+    concurrent = None
 
     async def reconcile(*, expected=None):
         events = await asyncio.to_thread(origin_get, ip, "/__tls_events")
         evidence["origin_journal"] = events[offset:]
         fixture.save()
-        return origin.advance(events, expected=expected)
+        return origin.advance(events, expected=expected, concurrent=concurrent)
 
     await reconcile(expected=[])
     for path in ("/provider/ok", "/outside"):
@@ -987,7 +1041,7 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                     )
                 window = {} if before_expiry else None
 
-                async def replace_grant():
+                async def replace_grant(on_ready):
                     nonlocal current_target
                     if issuer.journal() != failed:
                         raise RuntimeError("unexpected issuer request before grant replacement")
@@ -1008,6 +1062,8 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                             ) = await asyncio.to_thread(
                                 observer.confirm_reauthorization, current_target, replacement
                             )
+                            unexpired(initial)
+                            await on_ready(window["ready"])
                         finally:
                             for kind, row in records:
                                 evidence[kind].append(fingerprint_rows(row))
@@ -1015,29 +1071,29 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                     return fresh
 
                 if window is None:
-                    fresh = await replace_grant()
+                    fresh = await replace_grant(None)
                     current_target = await asyncio.to_thread(
                         authority.refresh_target, current_target
                     )
                 else:
                     evidence["reauthorization_window"] = window
-                    transport = evidence["reauthorization_transport"] = {
-                        "transition": "reauthorization",
-                        "complete": False,
-                        "control_retries": [],
-                    }
-                    guest = ContinuousGuest(
+                    transport = evidence["reauthorization_transport"] = {}
+                    early = evidence["idle_at_ready"] = {}
+                    saved = (
                         sandbox,
                         profile.env_key,
-                        persistent_files=True,
-                        record=transport["control_retries"].append,
+                        paths["saved"],
+                        evidence["references"]["saved"],
                     )
-                    try:
-                        identity = await guest.start(saved_path=paths["saved"])
-                        if identity["reference_sha256"] != evidence["references"]["saved"]:
-                            raise RuntimeError("transport guest loaded a different saved reference")
-                        transport["guest"] = identity
+                    async with (
+                        saved_guest(*saved, transport) as guest,
+                        saved_guest(*saved, early) as probe,
+                    ):
+                        idle = ReadyReuse(probe, initial, host, early)
                         unexpired(initial)
+                        await idle.prime(reconcile)
+                        if not early["idle_guest"]["guest"]["kept_open"]:
+                            raise RuntimeError("no idle TLS socket before reauthorization")
                         async with held_transport(
                             guest,
                             initial,
@@ -1050,15 +1106,22 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                         ):
                             if not transport["idle_guest"]["guest"]["kept_open"]:
                                 raise RuntimeError("no idle TLS socket before reauthorization")
+                            concurrent = idle.separate
                             fresh = await measure_grant_cutover(
-                                window, initial, replace_grant, sample, fixture.save
+                                window,
+                                initial,
+                                lambda: replace_grant(idle.at_ready),
+                                sample,
+                                fixture.save,
                             )
+                            await reconcile(expected=[])
+                            concurrent = None
+                            idle.classify(idle.arrivals)
+                            early["complete"] = True
                             transport["ready_confirmed_ns"] = window["ready"]["confirmed_ns"]
                             transport["ready_status_sha256"] = window["ready"]["status_sha256"]
                             unexpired(initial)
                         unexpired(initial)
-                    finally:
-                        await guest.close()
                     await reconcile(expected=[])
                 await attest()
                 if await capture("replacement") == evidence["references"]["saved"]:

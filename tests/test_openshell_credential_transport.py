@@ -69,7 +69,9 @@ def test_owned_tls_holds_one_response_while_a_separate_socket_stays_idle(probe, 
             finally:
                 gate.release(marker)
             assert json.loads(pending.result(timeout=5)["body"]) == events[1]
+        started = time.monotonic_ns()
         assert json.loads(get("reuse", url + "reuse", {})["body"]) == events[2]
+        assert started <= transport.request_started_ns <= time.monotonic_ns()
         assert events[0]["origin_connection"] == events[2]["origin_connection"]
         assert events[0]["origin_connection"] != events[1]["origin_connection"]
     finally:
@@ -146,10 +148,13 @@ def test_real_guest_connection_faults(probe, tls_origin, mode):
                 with pytest.raises(ValueError, match="4096"):
                     transport.get("reuse", url + "?reuse", {})
             else:
+                started = time.monotonic_ns()
                 result = transport.get("reuse", url + "?reuse", {})
                 if mode == "announced_close":
                     assert result == {"closed_before_request": True}
+                    assert transport.request_started_ns is None
                 elif mode == "idle_eof":
+                    assert started <= transport.request_started_ns <= time.monotonic_ns()
                     assert (
                         probe.transport_outcome(result, None, followup=True)
                         == "closed_without_origin_receipt"
