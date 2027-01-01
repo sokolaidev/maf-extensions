@@ -122,6 +122,7 @@ from ._record_roles import (
     RecordRoleResponse,
     RecordRoleVerdict,
 )
+from ._refetchable import RefetchableNotice
 from ._session import (
     DEFAULT_MAX_CARRIED_VIEWS,
     CompactionStack,
@@ -292,6 +293,7 @@ __all__ = [
     "RecordRoleResponse",
     "RecordRoleRubric",
     "RecordRoleVerdict",
+    "RefetchableNotice",
     "ResourceKey",
     "ResourceResultKeys",
     "ResourceSucceeded",

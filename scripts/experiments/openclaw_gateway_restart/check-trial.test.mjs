@@ -23,9 +23,23 @@ test("scripted traces require local provider, fault order and clean shutdown", (
   const report = {
     mode: "scripted", actual_model: false, provider: { forwarded_responses: 0, error_count: 0 },
     processes_stopped: true, owned_empty: true, owner_lock_released: true, cleanup_errors: [],
-    recovery: { policy_check: { turn: "a" }, events: events.map((event) => ({ event })) },
+    recovery: {
+      profile: "scripted-worker-restart-v1",
+      policy_check: { prompt_sha256: "63bdcc4b56459548376b30c7c672c95d13fc8893329ae81314d00fe11ecb95c3" },
+      events: events.map((event) => ({ event })),
+    },
   };
-  checkScripted(report);
+  const signal = {
+    dispatch_error: true, only_status_tool_error: true, external_api: false, exact_fetch_failed: false,
+    fetch_failed: false, refused: false, not_connected: false, result_present: false,
+    retry_field: false, retry_text: false, ready_text: false, private: "private",
+  };
+  report.recovery.events[1].signal = signal;
+  assert.deepEqual(checkScripted(report), ["dispatch_error", "only_status_tool_error"]);
+  assert.throws(() => checkScripted({ ...report, recovery: { ...report.recovery, policy_check: {} } }));
+  signal.refused = "private";
+  assert.throws(() => checkScripted(report));
+  signal.refused = false;
   assert.throws(() => checkScripted({ ...report, actual_model: true }));
   assert.throws(() => checkScripted({ ...report, owned_empty: false }));
   assert.throws(() => checkScripted({ ...report, provider: { ...report.provider, forwarded_responses: 1 } }));

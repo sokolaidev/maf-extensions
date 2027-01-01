@@ -52,6 +52,7 @@ from enum import StrEnum
 from functools import WRAPPER_ASSIGNMENTS, partial
 from itertools import accumulate, islice, takewhile
 from math import ceil, isfinite
+from pathlib import PurePath
 from time import monotonic, time
 from types import CodeType, ModuleType
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
@@ -191,7 +192,7 @@ from ._record_replay import (
 )
 from ._record_role_cache import RecordRoleCache
 from ._record_roles import RecordRoleJudge, RecordRolePass, RecordRoleReport
-from ._refetchable import NoticeEdit, notice_plan, notice_settings
+from ._refetchable import NoticeEdit, RefetchableNotice, notice_plan, notice_settings
 from ._request import RequestOverhead
 from ._saved_view import _VERSION as SAVED_VIEW_VERSION  # pyright: ignore[reportPrivateUsage]
 from ._saved_view import (
@@ -1031,24 +1032,30 @@ def _hook_captured(item: Any) -> Any:
         return f"{type(item).__module__}.{type(item).__qualname__}"
 
 
-def _bound(item: Any) -> Any:
+def _bound(item: Any, *, strict: bool = False) -> Any:
     """A partial's bound argument or a method's receiver, which must be fully representable.
 
     Unlike a closure cell, these are the hook's settings, so an object is described by its
     type and state, a callable by its own fingerprint, and anything else declines the view.
-    A bound list, tuple, set, plain-keyed dict or compiled pattern counts by value.
+    A bound list, tuple, set, plain-keyed dict or compiled pattern counts by value, and with
+    ``strict`` a path does too: its own attributes include caches that fill in as it is used.
+    ``strict`` also declines a class, which :func:`_hook_fingerprint` counts by its name alone.
     """
+    if strict and inspect.isclass(item):
+        raise _Unfingerprintable(f"holds the class {item.__qualname__}")
+    if strict and isinstance(item, PurePath):
+        return ["path", type(item).__name__, str(item)]
     if item is None or isinstance(item, (str, int, float, bool)):
         return item
     if isinstance(item, (list, tuple, set, frozenset, dict, re.Pattern)):
         return _represent(item)
     if callable(item):
-        return _hook_fingerprint(item)
+        return _hook_fingerprint(item, strict=strict)
     kind = cast(type, type(cast(object, item)))
     return {
         "instance": f"{kind.__module__}.{kind.__qualname__}",
         "class_state": _class_state(kind),
-        "state": _instance_state(item),
+        "state": _instance_state(item, strict=strict),
     }
 
 
@@ -1130,7 +1137,7 @@ def _class_state(kind: type) -> dict[str, Any]:
     return dict(sorted(found.items()))
 
 
-def _instance_state(value: Any) -> dict[str, Any]:
+def _instance_state(value: Any, *, strict: bool = False) -> dict[str, Any]:
     """A callable instance's attributes and slots, by name, each plain or itself a callable.
 
     A callable attribute, such as the ``__wrapped__`` that ``functools.update_wrapper`` sets,
@@ -1162,14 +1169,14 @@ def _instance_state(value: Any) -> dict[str, Any]:
     for name, item in sorted(state.items()):
         if item is None or isinstance(item, (str, int, float, bool)):
             described[name] = item
-        elif callable(item):
-            described[name] = _hook_fingerprint(item)
+        elif callable(item) or (strict and isinstance(item, PurePath)):
+            described[name] = _bound(item, strict=strict)
         else:
             described[name] = _represent(item)
     return described
 
 
-def _hook_fingerprint(value: Any) -> Any:
+def _hook_fingerprint(value: Any, *, strict: bool = False) -> Any:
     """A callable setting by qualified name and, for a Python function, its code and captures.
 
     Two lambdas share the name ``<lambda>``, so the name alone would let a view written under
@@ -1181,28 +1188,36 @@ def _hook_fingerprint(value: Any) -> Any:
     ``__call__``, its class's data attributes and its state, which must be representable
     (:func:`_represent`) or callables: an instance whose state cannot be read, or holds an
     object only its type could describe, raises :class:`_Unfingerprintable`, and the strategy
-    then declines persisted views rather than bind one to settings it could not see.
+    then declines persisted views rather than bind one to settings it could not see. With
+    ``strict``, a closure cell or default is held to that rule too instead of counting an
+    object by its type, here and in every callable this one holds.
     """
     if isinstance(value, partial):
         bound = cast("partial[Any]", value)
         return {
-            "partial": _hook_fingerprint(bound.func),
-            "args": [_bound(item) for item in bound.args],
-            "keywords": {key: _bound(item) for key, item in sorted(bound.keywords.items())},
+            "partial": _hook_fingerprint(bound.func, strict=strict),
+            "args": [_bound(item, strict=strict) for item in bound.args],
+            "keywords": {
+                key: _bound(item, strict=strict) for key, item in sorted(bound.keywords.items())
+            },
         }
     receiver = getattr(value, "__self__", None)
     if isinstance(receiver, type):
         return {
-            "method": _hook_fingerprint(getattr(value, "__func__", None) or type(value)),
+            "method": _hook_fingerprint(
+                getattr(value, "__func__", None) or type(value), strict=strict
+            ),
             "name": getattr(value, "__qualname__", None),
             "class": f"{receiver.__module__}.{receiver.__qualname__}",
             "class_state": _class_state(receiver),
         }
     if receiver is not None and not isinstance(receiver, ModuleType):
         return {
-            "method": _hook_fingerprint(getattr(value, "__func__", None) or type(value)),
+            "method": _hook_fingerprint(
+                getattr(value, "__func__", None) or type(value), strict=strict
+            ),
             "name": getattr(value, "__qualname__", None),
-            "receiver": _bound(receiver),
+            "receiver": _bound(receiver, strict=strict),
         }
     qualname = getattr(value, "__qualname__", None)
     if not _is_function(value) or not isinstance(qualname, str):
@@ -1210,24 +1225,25 @@ def _hook_fingerprint(value: Any) -> Any:
         return {
             "instance": f"{kind.__module__}.{kind.__qualname__}",
             # Two classes of one name can still differ in what they call.
-            "call": _hook_fingerprint(kind.__call__) if _is_function(kind.__call__) else None,
+            "call": _hook_fingerprint(kind.__call__, strict=strict)
+            if _is_function(kind.__call__)
+            else None,
             "class_state": _class_state(kind),
-            "state": _instance_state(value),
+            "state": _instance_state(value, strict=strict),
         }
     name = f"{getattr(value, '__module__', None)}.{qualname}"
     function = getattr(value, "__func__", value)
     code = getattr(function, "__code__", None)
     if not isinstance(code, CodeType):
         return name
-    captured = _hook_captured
-
+    captured = partial(_bound, strict=True) if strict else _hook_captured
     cells = cast(tuple[Any, ...] | None, getattr(function, "__closure__", None)) or ()
     defaults = cast(tuple[Any, ...] | None, getattr(function, "__defaults__", None)) or ()
     shape: dict[str, Any] = {
         "name": name,
         "code": _code_shape(code),
-        "defaults": [_hook_captured(item) for item in defaults],
-        "closure": [_hook_captured(cell.cell_contents) for cell in cells],
+        "defaults": [captured(item) for item in defaults],
+        "closure": [captured(cell.cell_contents) for cell in cells],
     }
     keyword_defaults = cast(dict[str, Any] | None, getattr(function, "__kwdefaults__", None))
     # Added only when present, so a function without them keeps the fingerprint it had.
@@ -2944,6 +2960,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             notice in every qualifying group wherever it sits, oldest first, until it fits. The
             rounds the model has not answered are left, and so is everything at or before the
             last retained reasoning block unless ``overflow_policy`` is ``"shed"``.
+        refetchable_notice: Writes the notice for one result of those tools, for example to
+            name the file the host saved it to (:data:`~._refetchable.RefetchableNotice`).
+            ``None`` from it keeps the tool's fixed notice. A result that already holds the
+            returned notice must get the same text again, or the pass raises ``ValueError``.
+            Default None: every result gets its tool's fixed notice.
         drop_records_over_budget: Off by default. On, a prompt still over its budget after
             those notices and the shed excludes whole records until it fits, the older half
             of them first and, within a half, the one whose values later messages quote
@@ -3049,6 +3070,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         merges_across_reasoning: bool = False,
         supersede_key: SupersedeKey | None = None,
         refetchable_tools: Sequence[str] | Mapping[str, str] = (),
+        refetchable_notice: RefetchableNotice | None = None,
         drop_records_over_budget: bool = False,
         skip_record_work_that_cannot_fit: bool = False,
         over_budget_target_fraction: float = _OVER_BUDGET_TARGET_OFF,
@@ -3411,6 +3433,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._refetch_notices = notice_settings(refetchable_tools)
         if RECALL_TOOL_NAME in self._refetch_notices:
             raise ValueError("The recall tool cannot be refetchable.")
+        if refetchable_notice is not None and not self._refetch_notices:
+            raise ValueError("refetchable_notice needs refetchable_tools.")
+        self._refetch_notice_of = refetchable_notice
         self.tool_results.refetchable_tools = frozenset(self._refetch_notices)
         self._refetchable_edits: set[str] = set()
         self._refetchable_results = 0
@@ -5008,6 +5033,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             composed = settings(self)
             if self._refetch_notices:
                 composed["refetchable_tools"] = self._refetch_notices
+            if self._refetch_notice_of is not None:
+                composed["refetchable_notice"] = _hook_fingerprint(
+                    self._refetch_notice_of, strict=True
+                )
             if self._drop_records:
                 composed[_DROP_RECORDS_SETTING] = True
             if self._over_budget_target != _OVER_BUDGET_TARGET_OFF:
@@ -6150,7 +6179,11 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 self.tool_results.unrecorded_groups(messages, refetchable=True) if plan_new else []
             )
             replay, fresh = notice_plan(
-                messages, self._refetch_notices, band, self._refetchable_edits
+                messages,
+                self._refetch_notices,
+                band,
+                self._refetchable_edits,
+                notice_of=self._refetch_notice_of,
             )
             edits = sum(edit.apply(before_edit) for edit in replay)
             self._refetchable_results += edits
@@ -6429,7 +6462,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         handed = self._pass_handed
         before_edit = self._before_edit()
         _, fresh = notice_plan(
-            messages, self._refetch_notices, [], self._refetchable_edits, anywhere=True
+            messages,
+            self._refetch_notices,
+            [],
+            self._refetchable_edits,
+            anywhere=True,
+            notice_of=self._refetch_notice_of,
         )
         with _yielding_when(over_budget=True, policy=self.overflow_policy):
             barrier = _last_reasoning_index(messages)
