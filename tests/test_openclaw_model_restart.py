@@ -1697,12 +1697,55 @@ def test_worker_readiness_only_annotates_one_verified_failure(
     assert not recovery_accepted(value, fork=True)
     assert not recovery_accepted(value, worker_readiness=True)
     assert not recovery_accepted(value, initial_retry_policy=True, fork=True)
+    sample = model_sample()
+    build = {"version": sample["openclaw"]}
+    sample.update(recovery=value, openclaw_build=build)
+    sample["provider"]["initial_user_message_count"] = 2
+    sample["turns"][1]["calls"] = 1
+    public, accepted = report.observations(
+        sample, "model", worker_restart=True, worker_readiness=True, build=build
+    )
+    assert accepted
+    assert public["recovery"]["events"][2]["readiness_attached"] is True
+    assert public["recovery"]["events"][2]["message_sha256"] == module["fingerprint"](
+        message["content"]
+    )
+    assert "fetch failed" not in json.dumps(public)
+    assert not report.observations(sample, "model", worker_restart=True, build=build)[1]
+    assert not report.observations(sample, "model", worker_readiness=True, build=build)[1]
     for key, bad in (("readiness_attached", 1), ("message_sha256", module["fingerprint"](raw))):
         changed = copy.deepcopy(value)
         changed["events"][2][key] = bad
         assert not recovery_accepted(changed, worker_readiness=True, fork=True)
     value["events"][1]["signal"]["delivery_unknown"] = True
     assert not recovery_accepted(value, worker_readiness=True, fork=True)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"fork": "fix"},
+        {"worker_restart": False},
+        {"initial_retry_policy": True},
+        {"operator_resume": True},
+        {"mode": "smoke", "worker_restart": False, "scripted_retry": "immediate"},
+    ],
+)
+def test_readiness_rejects_other_profiles_before_setup(
+    overrides: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(agent.sys, "platform", "linux")
+    args = argparse.Namespace(
+        mode="model",
+        fork="both",
+        worker_restart=True,
+        worker_readiness=True,
+        initial_retry_policy=False,
+        operator_resume=False,
+    )
+    vars(args).update(overrides)
+    with pytest.raises(RuntimeError, match="combined direct restart"):
+        agent.run(args)
 
 
 def test_fork_policy_binds_runtime_to_the_leading_context(monkeypatch: pytest.MonkeyPatch) -> None:
