@@ -10,6 +10,7 @@ import ssl
 import time
 import uuid
 from contextlib import asynccontextmanager
+from functools import partial
 
 from openshell_composition_probe import receipt_installed
 from openshell_credential_lifecycle import (
@@ -777,9 +778,8 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
         raise RuntimeError("credential origin DNS did not resolve to the owned origin")
     context = ssl.create_default_context(cafile=str(ca_file))
     offset = len(origin.events)
-    concurrent = None
 
-    async def reconcile(*, expected=None):
+    async def reconcile(*, expected=None, concurrent=None):
         events = await asyncio.to_thread(origin_get, ip, "/__tls_events")
         evidence["origin_journal"] = events[offset:]
         fixture.save()
@@ -899,8 +899,10 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                             boundary=boundary,
                         )
 
-            async def sample(row, slot, path, *, track_interruptions):
-                await reconcile(expected=[])
+            async def sample(
+                row, slot, path, *, track_interruptions, concurrent=None
+            ) -> tuple[dict, dict]:
+                await reconcile(expected=[], concurrent=concurrent)
                 target = path + "?case=" + uuid.uuid4().hex
                 started_ns = time.monotonic_ns()
                 started = time.time_ns()
@@ -911,7 +913,7 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                 )
                 ended = time.time_ns()
                 ended_ns = time.monotonic_ns()
-                events = await reconcile()
+                events = await reconcile(concurrent=concurrent)
                 attempt = {
                     "observation": observed,
                     "origin_events": events,
@@ -1106,16 +1108,14 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                         ):
                             if not transport["idle_guest"]["guest"]["kept_open"]:
                                 raise RuntimeError("no idle TLS socket before reauthorization")
-                            concurrent = idle.separate
                             fresh = await measure_grant_cutover(
                                 window,
                                 initial,
                                 lambda: replace_grant(idle.at_ready),
-                                sample,
+                                partial(sample, concurrent=idle.separate),
                                 fixture.save,
                             )
-                            await reconcile(expected=[])
-                            concurrent = None
+                            await reconcile(expected=[], concurrent=idle.separate)
                             idle.classify(idle.arrivals)
                             early["complete"] = True
                             transport["ready_confirmed_ns"] = window["ready"]["confirmed_ns"]
