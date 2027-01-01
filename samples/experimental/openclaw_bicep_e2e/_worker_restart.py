@@ -45,9 +45,11 @@ def failure_signal(projected: dict[str, Any]) -> dict[str, bool]:
         text,
         re.DOTALL,
     )
+    dispatch = projected.get("tool") == "dispatch_action" and projected.get("status") == "error"
     return {
-        "dispatch_error": projected.get("tool") == "dispatch_action"
-        and projected.get("status") == "error",
+        "dispatch_error": dispatch,
+        "delivery_not_sent": dispatch and projected.get("delivery") == "not_sent",
+        "delivery_unknown": dispatch and projected.get("delivery") == "unknown",
         "only_status_tool_error": set(projected) == {"status", "tool", "error"},
         "external_api": frame is not None,
         "exact_fetch_failed": (frame[2] if frame else text) == "fetch failed",

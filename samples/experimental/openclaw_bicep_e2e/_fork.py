@@ -16,7 +16,7 @@ REVISIONS = {
     "fix": "e77710fa2b354b4de4800f6a6d7182ab7594cfab",
     "main": "97c8b45fb861365521c84ca8cc59f3d0f9ef1ba6",
     "early": "5ec0be8a5f1913b581296b6226f13a8f2264bc81",
-    "both": "75e93560b8a7e2c216312b7555d083ff9772577f",
+    "both": "3f108e1f0c6cbbf596f4545dd16044f9e32231e4",
     "ping": "a5c3d1e900de45ca6b9caa5e5a70b4f5afa04e0a",
 }
 

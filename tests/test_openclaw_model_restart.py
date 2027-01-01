@@ -114,6 +114,21 @@ def test_interrupted_dispatch_is_observed_before_restart_without_changing_messag
     assert recovery.ignored_calls == {"failed"}
 
 
+@pytest.mark.parametrize("delivery", ["not_sent", "unknown", "other", None])
+def test_delivery_observation_reads_only_the_dispatch_envelope(delivery: str | None) -> None:
+    event = {
+        "tool": "dispatch_action",
+        "status": "error",
+        "error": {"message": "delivery: not_sent", "delivery": "unknown"},
+        "delivery": delivery,
+    }
+    signal = module["failure_signal"](event)
+    assert signal["delivery_not_sent"] is (delivery == "not_sent")
+    assert signal["delivery_unknown"] is (delivery == "unknown")
+    signal = module["failure_signal"]({**event, "tool": "other"})
+    assert not signal["delivery_not_sent"] and not signal["delivery_unknown"]
+
+
 def test_error_fragments_do_not_establish_an_exact_framed_failure() -> None:
     signal = module["failure_signal"](
         {
