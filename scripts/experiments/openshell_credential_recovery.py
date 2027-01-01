@@ -583,6 +583,49 @@ class ReadyReuse(IdleTLS):
         row["guest_attempt_after_ready_ns"] = attempted - ready["confirmed_ns"]
 
 
+async def collect_idle_close(guest, row, window):
+    """Compare the first guest-observed closure with installation and fresh refusal evidence."""
+    row["collect_started_ns"] = time.monotonic_ns()
+    await guest.command(operation="collect", source="original")
+    result = row["watch_guest"] = await guest.request_result("original")
+    row["collected_ns"] = time.monotonic_ns()
+    observation = result["guest"]
+    started, ended = observation.get("started_ns"), observation.get("ended_ns")
+    outcome = observation.get("outcome")
+    if outcome not in (
+        "eof",
+        "ConnectionAbortedError",
+        "ConnectionResetError",
+        "SSLEOFError",
+        "not_observed",
+    ):
+        raise RuntimeError("unattributed passive TLS observation")
+    if (
+        type(started) is not int
+        or type(ended) is not int
+        or not (
+            row["watch_dispatched_ns"]
+            <= started
+            <= window["attempts"][0]["started_ns"]
+            <= window["configure_started_ns"]
+            <= ended
+            <= row["collected_ns"]
+        )
+        or (outcome == "not_observed" and ended < row["collect_started_ns"])
+    ):
+        raise RuntimeError("passive TLS observation outside reauthorization window")
+    ready = window["ready"]
+    refusal = window["attempts"][window["first_refusal"]]
+    closed = outcome != "not_observed"
+    row.update(
+        ready_confirmed_ns=ready["confirmed_ns"],
+        ready_status_sha256=ready["status_sha256"],
+        closure_minus_ready_ns=ended - ready["confirmed_ns"] if closed else None,
+        closure_minus_first_refusal_ns=ended - refusal["ended_ns"] if closed else None,
+        complete=True,
+    )
+
+
 def classify_ready_intervals(window):
     """Only guest commands started after confirmation can test post-installation admission."""
     ready = window["ready"]
@@ -1081,6 +1124,7 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                     evidence["reauthorization_window"] = window
                     transport = evidence["reauthorization_transport"] = {}
                     early = evidence["idle_at_ready"] = {}
+                    passive = evidence["idle_close"] = {}
                     saved = (
                         sandbox,
                         profile.env_key,
@@ -1090,7 +1134,21 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                     async with (
                         saved_guest(*saved, transport) as guest,
                         saved_guest(*saved, early) as probe,
+                        saved_guest(*saved, passive) as watcher,
                     ):
+                        watch = IdleTLS(
+                            watcher,
+                            initial,
+                            host,
+                            passive,
+                            source="original",
+                            endpoint="/provider/ok",
+                        )
+                        unexpired(initial)
+                        passive["watch_dispatched_ns"] = time.monotonic_ns()
+                        await watch.prime(reconcile, watch=True)
+                        if not passive["idle_guest"]["guest"]["kept_open"]:
+                            raise RuntimeError("no passive TLS socket before reauthorization")
                         idle = ReadyReuse(probe, initial, host, early)
                         unexpired(initial)
                         await idle.prime(reconcile)
@@ -1121,6 +1179,7 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                             transport["ready_confirmed_ns"] = window["ready"]["confirmed_ns"]
                             transport["ready_status_sha256"] = window["ready"]["status_sha256"]
                             unexpired(initial)
+                        await collect_idle_close(watcher, passive, window)
                         unexpired(initial)
                     await reconcile(expected=[])
                 await attest()

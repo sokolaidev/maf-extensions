@@ -25,6 +25,33 @@ class GuestHTTPS:
         self.idle_target = None
         self.request_started_ns: int | None = None
 
+    def observe_close(self, finished):
+        """Read only the primed socket until the next command or the first terminal read."""
+        connection = self.idle_connection
+        sock = self.idle_socket
+        if connection is None or sock is None or connection.sock is not sock:
+            raise RuntimeError("missing passive TLS socket")
+        try:
+            sock.settimeout(0.1)
+            started = time.monotonic_ns()
+            while not finished():
+                if time.monotonic_ns() - started > 45_000_000_000:
+                    raise RuntimeError("passive TLS observation deadline exceeded")
+                try:
+                    if sock.recv(1):
+                        raise RuntimeError("unexpected data on idle TLS socket")
+                    outcome = "eof"
+                except TimeoutError:
+                    continue
+                except (ConnectionAbortedError, ConnectionResetError, ssl.SSLEOFError) as exc:
+                    outcome = type(exc).__name__
+                break
+            else:
+                outcome = "not_observed"
+            return {"started_ns": started, "ended_ns": time.monotonic_ns(), "outcome": outcome}
+        finally:
+            connection.close()
+
     def get(self, operation, url, headers):
         self.request_started_ns = None
         target = urlsplit(url)
@@ -164,9 +191,11 @@ class IdleTLS:
     def request(self, tag):
         return {**self.base, "path": self.path + tag}
 
-    async def prime(self, reconcile):
+    async def prime(self, reconcile, *, watch=False):
         await reconcile(expected=[])
-        await self.guest.command(operation="prime", url=self.url + "prime", source=self.source)
+        await self.guest.command(
+            operation="watch" if watch else "prime", url=self.url + "prime", source=self.source
+        )
         primed = await self.guest.request_result(self.source)
         idle = attributed_event(await reconcile(), self.request("prime"))
         if (
