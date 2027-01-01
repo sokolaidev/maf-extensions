@@ -13,15 +13,18 @@ import urllib.request
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 from container_release import decode, now, read, timestamp, write
-from plan_go_remediation import locations, semver
+from container_release_history import GitHub
+from plan_go_remediation import digest, locations, semver
 from vendor_fix_evidence import NoRedirect
 
 PROFILE = "azure-pricing"
 MANIFEST = "images/azure-pricing-sandbox/image.json"
 BINARY = "/usr/local/bin/azmcp"
 PACKAGE = "@azure/mcp-linux-x64"
+ADVISORY_PACKAGES = ("@azure/mcp", PACKAGE)
 INDEX = "https://registry.npmjs.org/@azure%2fmcp-linux-x64"
 ARCHIVE = f"https://registry.npmjs.org/{PACKAGE}/-/mcp-linux-x64-"
 LIMIT = 4 * 1024**2
@@ -140,6 +143,68 @@ def inspect_archive(manifest: dict[str, str]) -> tuple[bytes, str]:
     return dependencies(binary), hashlib.sha256(binary).hexdigest()
 
 
+def advisory_query(package: str, value: str) -> str:
+    """Let GitHub evaluate npm ranges, including numbered prereleases."""
+    return "advisories?" + urlencode(
+        {
+            "type": "reviewed",
+            "is_withdrawn": "false",
+            "ecosystem": "npm",
+            "affects": f"{package}@{value}",
+            "per_page": 100,
+        }
+    )
+
+
+def advisories(responses: dict[str, Any], value: str) -> dict[str, dict[str, Any]]:
+    """Bind each reviewed advisory to the queried npm distribution and version."""
+    result = {}
+    for package in ADVISORY_PACKAGES:
+        items = responses[advisory_query(package, value)]
+        # A full cursor page cannot prove that the candidate is unaffected.
+        if not isinstance(items, list) or len(items) >= 100:
+            raise ValueError("Incomplete Azure MCP advisory response")
+        for item in items:
+            identifier = item["ghsa_id"]
+            if (
+                item["type"] != "reviewed"
+                or item["withdrawn_at"] is not None
+                or not re.fullmatch(r"GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}", identifier)
+                or item["severity"] not in {"unknown", "low", "medium", "high", "critical"}
+            ):
+                raise ValueError("Unexpected Azure MCP advisory")
+            if item["severity"] in {"unknown", "low"}:
+                continue
+            patches = [
+                entry["first_patched_version"]
+                for entry in item["vulnerabilities"]
+                if entry["package"] == {"ecosystem": "npm", "name": package}
+            ]
+            if not patches or any(v is not None and not isinstance(v, str) for v in patches):
+                raise ValueError("Azure MCP advisory describes another package")
+            row = result.setdefault(
+                identifier, {"severity": item["severity"].capitalize(), "packages": {}}
+            )
+            if package in row["packages"] or row["severity"] != item["severity"].capitalize():
+                raise ValueError("Ambiguous Azure MCP advisory")
+            row["packages"][package] = patches
+    return result
+
+
+def direct_target(installed: str, patches: list[str | None]) -> str | None:
+    """Require a compatible advertised fix for the executable itself."""
+    fixes = []
+    for value in patches:
+        if value is None:
+            continue
+        try:
+            if compatible(installed, value):
+                fixes.append(value)
+        except ValueError:
+            continue
+    return min(fixes, key=version, default=None)
+
+
 def acquire(root: Path, directory: Path) -> dict[str, Any]:
     """Keep the index and embedded manifests for offline replay without retaining executables."""
     directory.mkdir(parents=True, exist_ok=False)
@@ -147,6 +212,14 @@ def acquire(root: Path, directory: Path) -> dict[str, Any]:
     raw = download(INDEX, LIMIT)
     (directory / "index.json").write_bytes(raw)
     after = select(decode(raw), before)
+    client = GitHub()
+    queries = {
+        advisory_query(package, value)
+        for package in ADVISORY_PACKAGES
+        for value in (before["version"], after["version"])
+    }
+    feed = directory / "advisories.json"
+    write(feed, {query: decode(client.request(query)) for query in sorted(queries)})
     records = {}
     for manifest in (before, after):
         value = manifest["version"]
@@ -161,6 +234,7 @@ def acquire(root: Path, directory: Path) -> dict[str, Any]:
             "fetchedAt": now(),
             "before": before,
             "index": hashlib.sha256(raw).hexdigest(),
+            "advisories": digest(feed),
             "records": records,
         },
     )
@@ -210,11 +284,17 @@ def load(root: Path, directory: Path) -> dict[str, Any]:
                     raise ValueError("Ambiguous Azure MCP dependency")
                 versions[name] = installed
         packages[value] = versions
-    return {"receipt": receipt, "after": after, "packages": packages}
+    feed = checked("advisories", receipt["advisories"])
+    return {
+        "receipt": receipt,
+        "after": after,
+        "packages": packages,
+        "advisories": {value: advisories(feed, value) for value in packages},
+    }
 
 
-def owner(sbom: dict[str, Any], component: dict[str, Any]) -> str | None:
-    """Require one package and one project at the same executable in the Syft inventory."""
+def owner(sbom: dict[str, Any], component: dict[str, Any] | None = None) -> str | None:
+    """Require a unique project and, for dependencies, a package at the same executable."""
 
     def unique(name: str, kind: str) -> dict[str, Any] | None:
         items = [a for a in sbom["artifacts"] if a["type"] == "dotnet" and a["name"] == name]
@@ -230,9 +310,45 @@ def owner(sbom: dict[str, Any], component: dict[str, Any]) -> str | None:
         return item
 
     project = unique("azmcp", "project")
-    if not project or unique(component["name"], "package") != component:
+    if not project:
         return None
+    if component is not None:
+        expected = project if component["name"] == "azmcp" else unique(component["name"], "package")
+        if component != expected:
+            return None
     return project["version"]
+
+
+def direct_findings(
+    evidence: dict[str, Any], published: str, image_id: str
+) -> list[dict[str, Any]]:
+    """Identify source advisories even when the image scanner has no npm inventory."""
+    before = evidence["receipt"]["before"]["version"]
+    rows = []
+    for identifier, item in evidence["advisories"][before].items():
+        packages = item["packages"]
+        targets = [direct_target(before, patches) for patches in packages.values()]
+        fixes = sorted({target for target in targets if target}, key=version)
+        target = fixes[-1] if None not in targets else None
+        rows.append(
+            {
+                "profile": PROFILE,
+                "imageId": image_id if before == published else None,
+                "id": identifier,
+                "severity": item["severity"],
+                "component": "azmcp",
+                "type": "dotnet",
+                "installed": before,
+                "guestPaths": [BINARY],
+                "owner": "azmcp",
+                "publishedOwner": published,
+                "advisoryPackages": sorted(packages),
+                "fix": {"state": "fixed" if target else "unknown", "versions": fixes},
+                "target": target,
+                "status": "no-compatible-owner-fix",
+            }
+        )
+    return rows
 
 
 def plan(rows: list[dict[str, Any]], evidence: dict[str, Any]) -> dict[str, Any] | None:
@@ -240,7 +356,22 @@ def plan(rows: list[dict[str, Any]], evidence: dict[str, Any]) -> dict[str, Any]
     receipt = evidence["receipt"]
     before, after = receipt["before"]["version"], evidence["after"]["version"]
 
+    direct = evidence["advisories"]
+
+    def exposures(value: str) -> set[tuple[str, str, str]]:
+        return {
+            (identifier, item["severity"], package)
+            for identifier, item in direct[value].items()
+            for package in item["packages"]
+        }
+
     def covers(value: str, row: dict[str, Any]) -> bool:
+        if row["component"] == "azmcp":
+            return bool(
+                row["target"]
+                and version(value) >= version(row["target"])
+                and row["id"] not in direct[value]
+            )
         bundled = evidence["packages"][value].get(row["component"])
         if not bundled or bundled.startswith("v"):
             return False
@@ -255,18 +386,26 @@ def plan(rows: list[dict[str, Any]], evidence: dict[str, Any]) -> dict[str, Any]
         return {i for i, row in enumerate(rows) if covers(value, row)}
 
     current, candidate = coverage(before), coverage(after)
-    selected, covered = (after, candidate) if candidate > current else (before, current)
+    introduced = exposures(after) - exposures(before)
+    selected, covered = (
+        (after, candidate) if candidate > current and not introduced else (before, current)
+    )
     for i, row in enumerate(rows):
         if version(row["publishedOwner"]) > version(before):
             raise ValueError("Published Azure MCP is newer than the checkout")
         row["ownerVersion"] = selected
         row["checkedOwner"] = after
-        row["checkedDependency"] = evidence["packages"][after].get(row["component"])
+        project = row["component"] == "azmcp"
+        row["checkedDependency"] = (
+            after if project else evidence["packages"][after].get(row["component"])
+        )
         if i not in covered:
             row["status"] = "no-compatible-owner-fix"
             continue
         row["binarySha256"] = receipt["records"][selected]["binary"]
-        row["bundledVersion"] = evidence["packages"][selected][row["component"]]
+        row["bundledVersion"] = (
+            selected if project else evidence["packages"][selected][row["component"]]
+        )
         if i in current:
             row["status"] = "source-pin-sufficient"
         else:
@@ -283,13 +422,8 @@ def plan(rows: list[dict[str, Any]], evidence: dict[str, Any]) -> dict[str, Any]
     }
 
 
-def verify(sbom: dict[str, Any], row: dict[str, Any]) -> None:
-    """Require the exact executable and fixed dependency inspected during acquisition."""
-    artifacts = [
-        item
-        for item in sbom["artifacts"]
-        if item["type"] == "dotnet" and item["name"] == row["component"]
-    ]
+def verify_project(sbom: dict[str, Any], value: str, binary: str) -> None:
+    """Bind the SBOM project to the exact executable in the inspected archive."""
     hashes = [
         digest["value"]
         for item in sbom.get("files", [])
@@ -297,10 +431,23 @@ def verify(sbom: dict[str, Any], row: dict[str, Any]) -> None:
         for digest in item["digests"]
         if digest["algorithm"] == "sha256"
     ]
+    if owner(sbom) != value or hashes != [binary]:
+        raise ValueError("Rebuilt Azure MCP inventory differs from the verified bundle")
+
+
+def verify(sbom: dict[str, Any], row: dict[str, Any]) -> None:
+    """Check the selected project and any targeted dependency in its bundle."""
+    verify_project(sbom, row["ownerVersion"], row["binarySha256"])
+    if row["component"] == "azmcp":
+        return
+    artifacts = [
+        item
+        for item in sbom["artifacts"]
+        if item["type"] == "dotnet" and item["name"] == row["component"]
+    ]
     if (
         len(artifacts) != 1
         or owner(sbom, artifacts[0]) != row["ownerVersion"]
-        or hashes != [row["binarySha256"]]
         or artifacts[0]["version"] != row["bundledVersion"]
     ):
         raise ValueError("Rebuilt Azure MCP inventory differs from the verified bundle")
