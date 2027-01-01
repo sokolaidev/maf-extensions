@@ -42,6 +42,15 @@ test("scripted traces require local provider, fault order and clean shutdown", (
   signal.only_status_tool_error = false;
   signal.delivery_not_sent = true;
   checkScripted(report, "both", "expiry");
+  const ready = structuredClone(report);
+  ready.recovery.profile = "scripted-worker-readiness-v1";
+  assert.throws(() => checkScripted(ready, "both", "ready"));
+  ready.recovery.events[1].message_sha256 = "a".repeat(64);
+  Object.assign(ready.recovery.events[2], { readiness_attached: true, message_sha256: "b".repeat(64) });
+  checkScripted(ready, "both", "ready");
+  assert.throws(() => checkScripted(ready, "both", "expiry"));
+  ready.recovery.events[2].message_sha256 = ready.recovery.events[1].message_sha256;
+  assert.throws(() => checkScripted(ready, "both", "ready"));
   assert.throws(() => checkScripted(report, "both", "immediate"));
   signal.delivery_not_sent = false;
   signal.delivery_unknown = true;

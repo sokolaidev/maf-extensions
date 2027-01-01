@@ -1627,6 +1627,84 @@ def test_execution_count_requires_complete_consistent_lifecycles(
     assert ("tool_evidence_sha256" in public) is with_tool_evidence
 
 
+@pytest.mark.parametrize("fault", ["none", "unknown", "duplicate", "existing", "probe", "unframed"])
+def test_worker_readiness_only_annotates_one_verified_failure(
+    monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    stamps = iter(range(OBSERVED_NS, OBSERVED_NS + 30))
+    monkeypatch.setattr(module["time"], "time_ns", lambda: next(stamps))
+    facts = {"host": "fixture-host", "os": "Linux 6.0 (x64)", "node": "v26.8.1"}
+    suffix = module["runtime_suffix"](SESSION, facts, {}, fork=True)
+    body = user()
+    body["messages"][0]["content"] = agent.INITIAL_PROMPT + " sample-turn=" + TURN
+    context = module["temporal_context"](OBSERVED_NS, fork=True)
+    body["messages"].insert(0, {"role": "user", "content": context + suffix})
+    probes = []
+
+    def restart() -> None:
+        assert body == original
+        assert recovery.events[-1]["event"] == "failure_observed"
+        probes.append(True)
+        if fault == "probe":
+            raise RuntimeError("Probe failed")
+
+    recovery = agent.WorkerRestart(
+        lambda: None, restart, worker_readiness=True, initial_runtime_suffix=suffix, fork=True
+    )
+    recovery.request(body)
+    recovery.response(body, stream("failed"))
+    message = failure()["messages"][-1]
+    error = (
+        '<<<EXTERNAL_UNTRUSTED_CONTENT id="0123456789abcdef">>>\nSource: API\n---\n'
+        'fetch failed\n<<<END_EXTERNAL_UNTRUSTED_CONTENT id="0123456789abcdef">>>'
+    )
+    payload = {
+        "status": "error",
+        "tool": "dispatch_action",
+        "delivery": "unknown" if fault == "unknown" else "not_sent",
+        "error": "fetch failed" if fault == "unframed" else error,
+    }
+    raw = json.dumps(payload)
+    if fault == "duplicate":
+        raw = '{"delivery":"unknown",' + raw[1:]
+    if fault == "existing":
+        raw = '{"worker_ready":true,' + raw[1:]
+    message["content"] = raw
+    body["messages"].append(message)
+    original = copy.deepcopy(body)
+    if fault != "none":
+        with pytest.raises(RuntimeError, match="Probe failed|Unexpected delivery"):
+            recovery.request(body)
+        assert body == original
+        assert probes == ([True] if fault == "probe" else [])
+        assert "worker_ready" not in [event["event"] for event in recovery.events]
+        return
+    recovery.request(body)
+    assert probes == [True]
+    assert body["messages"][:-1] == original["messages"][:-1]
+    assert message["content"] == raw[:-1] + ', "worker_ready": true}'
+    assert json.loads(message["content"]) == {**payload, "worker_ready": True}
+    history = copy.deepcopy(original)
+    recovery.request(history)
+    assert history == original and probes == [True]
+    recovery.response(body, stream("retry"))
+    recovery.response(
+        user(REPAIR_TURN), stream("repair", source="output greeting string = 'hello'")
+    )
+    value = recovery.result()
+    value["containers"] = {"created": 2, "destroyed": 2}
+    assert recovery_accepted(value, worker_readiness=True, fork=True)
+    assert not recovery_accepted(value, fork=True)
+    assert not recovery_accepted(value, worker_readiness=True)
+    assert not recovery_accepted(value, initial_retry_policy=True, fork=True)
+    for key, bad in (("readiness_attached", 1), ("message_sha256", module["fingerprint"](raw))):
+        changed = copy.deepcopy(value)
+        changed["events"][2][key] = bad
+        assert not recovery_accepted(changed, worker_readiness=True, fork=True)
+    value["events"][1]["signal"]["delivery_unknown"] = True
+    assert not recovery_accepted(value, worker_readiness=True, fork=True)
+
+
 def test_fork_policy_binds_runtime_to_the_leading_context(monkeypatch: pytest.MonkeyPatch) -> None:
     stamps = iter(range(OBSERVED_NS, OBSERVED_NS + 30))
     monkeypatch.setattr(module["time"], "time_ns", lambda: next(stamps))
