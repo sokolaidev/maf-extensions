@@ -66,6 +66,7 @@ def artifact(name, version, kind):
 
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
+    monkeypatch.setattr(az.GitHub, "request", lambda *_: b"[]")
     root, work = tmp_path / "source", tmp_path / "work"
     copy_checkout(ROOT, root)
     match = finding(az.BINARY, "YamlDotNet", "18.1.0", "18.1.2", "GHSA-r5w3-c3gf-w53h")
@@ -109,6 +110,134 @@ def prepare(setup, monkeypatch, *, current="18.1.0", candidate="18.1.2", corrupt
     write(work / "plan.json", expected)
     documents.clear()
     return binaries
+
+
+def advisory(package, *, fixed: str | None = NEW, severity="high"):
+    return {
+        "ghsa_id": "GHSA-1234-5678-9abc",
+        "type": "reviewed",
+        "withdrawn_at": None,
+        "severity": severity,
+        "vulnerabilities": [
+            {"package": {"ecosystem": "npm", "name": name}, "first_patched_version": patch}
+            for name, patch in [(package, fixed), ("unrelated", NEW)]
+        ],
+    }
+
+
+def feed(monkeypatch, responses):
+    def request(_, query):
+        return json.dumps(responses.get(query, [])).encode()
+
+    monkeypatch.setattr(az.GitHub, "request", request)
+
+
+def replace_matches(path, matches):
+    report = read(path / "grype.json")
+    report["matches"] = matches
+    write(path / "grype.json", report)
+    observation = read(path / "observation.json")
+    observation["assessment"].update(scan_result(report, IMAGE, AT))
+    write(path / "observation.json", observation)
+
+
+@pytest.mark.parametrize("package", ["@azure/mcp", "@azure/mcp-linux-x64"])
+def test_direct_advisory_without_grype_match_replays_offline(setup, monkeypatch, package):
+    root, work, path = setup
+    replace_matches(path, [])
+    feed(monkeypatch, {az.advisory_query(package, OLD): [advisory(package)]})
+    prepare(setup, monkeypatch, candidate="18.1.0")
+    monkeypatch.setattr(az.GitHub, "request", lambda *_: pytest.fail("unexpected advisory lookup"))
+    expected, files = worker.validate(root, work)
+    (row,) = expected["findings"]
+    assert row["advisoryPackages"] == [package]
+    assert row["status"] == "update" and row["target"] == NEW
+    assert az.pin(files[az.MANIFEST])["version"] == NEW
+    (work / "azmcp-security/advisories.json").write_text("{}")
+    with pytest.raises(ValueError, match="hash changed"):
+        worker.validate(root, work)
+
+
+@pytest.mark.parametrize(
+    "reason", ["low", "no-fix", "other-line", "still-affected", "new-advisory"]
+)
+def test_direct_advisory_requires_a_verified_improvement(setup, monkeypatch, reason):
+    root, work, path = setup
+    replace_matches(path, [])
+    package = az.PACKAGE
+    item = advisory(
+        package,
+        fixed={"no-fix": None, "other-line": "4.1.0"}.get(reason, NEW),
+        severity="low" if reason == "low" else "medium",
+    )
+    responses = {az.advisory_query(package, OLD): [item]}
+    if reason in {"still-affected", "new-advisory"}:
+        other = item if reason == "still-affected" else item | {"ghsa_id": "GHSA-2345-6789-abcd"}
+        responses[az.advisory_query(package, NEW)] = [other]
+    feed(monkeypatch, responses)
+    prepare(setup, monkeypatch)
+    expected, files = worker.validate(root, work)
+    assert not files and not expected["affectedProfiles"]
+
+
+@pytest.mark.parametrize("reason", ["wrong-package", "full-page", "withdrawn"])
+def test_incomplete_or_unexpected_advisory_evidence_fails_closed(setup, monkeypatch, reason):
+    item = advisory("other" if reason == "wrong-package" else az.PACKAGE)
+    if reason == "withdrawn":
+        item["withdrawn_at"] = AT
+    feed(
+        monkeypatch,
+        {az.advisory_query(az.PACKAGE, NEW): [item] * (100 if reason == "full-page" else 1)},
+    )
+    with pytest.raises(ValueError, match="Azure MCP advisory"):
+        prepare(setup, monkeypatch)
+
+
+def test_dependency_fix_cannot_introduce_a_direct_advisory(setup, monkeypatch):
+    root, work, _ = setup
+    feed(monkeypatch, {az.advisory_query(az.PACKAGE, NEW): [advisory(az.PACKAGE, fixed=None)]})
+    prepare(setup, monkeypatch)
+    expected, files = worker.validate(root, work)
+    assert not files and not expected["affectedProfiles"]
+
+
+def test_overlapping_advisories_require_both_distributions_to_be_fixed(setup, monkeypatch):
+    root, work, path = setup
+    replace_matches(path, [])
+    responses = {az.advisory_query(p, OLD): [advisory(p)] for p in az.ADVISORY_PACKAGES}
+    responses[az.advisory_query(az.PACKAGE, NEW)] = [advisory(az.PACKAGE)]
+    feed(monkeypatch, responses)
+    prepare(setup, monkeypatch)
+    expected, files = worker.validate(root, work)
+    (row,) = expected["findings"]
+    assert row["advisoryPackages"] == sorted(az.ADVISORY_PACKAGES)
+    assert not files and not expected["affectedProfiles"]
+
+
+def test_medium_project_match_accepts_numbered_beta_fix(setup, monkeypatch):
+    root, work, path = setup
+    match = finding(az.BINARY, "azmcp", OLD, NEW)
+    match["artifact"] = artifact("azmcp", OLD, "project")
+    match["vulnerability"]["severity"] = "Medium"
+    replace_matches(path, [match])
+    prepare(setup, monkeypatch)
+    expected, files = worker.validate(root, work)
+    assert az.pin(files[az.MANIFEST])["version"] == NEW
+    assert expected["findings"][0]["component"] == "azmcp"
+
+
+def test_medium_scope_preserves_other_profiles_and_checks_inventory(setup):
+    root, work, path = setup
+    (match,) = read(path / "grype.json")["matches"]
+    match["vulnerability"]["severity"] = "Medium"
+    other = retained(work / "other", [match], profile="bicep")
+    assert not planner.plan(root, [other])["findings"]
+    replace_matches(path, [match])
+    assert not planner.evidence(path)[1]
+    match["artifact"]["version"] = "18.1.1"
+    replace_matches(path, [match])
+    with pytest.raises(ValueError, match="differs from retained inventory"):
+        planner.acquire_plan(root, [path])
 
 
 def test_update_verifies_archive_and_replays_without_network(setup, monkeypatch):
@@ -193,6 +322,7 @@ def test_owner_must_preserve_existing_fixes_when_adding_coverage():
         },
         "after": {"version": NEW, "sha512": "f" * 128},
         "packages": {OLD: {"One": "1.2.3"}, NEW: {"Two": "1.2.4"}},
+        "advisories": {OLD: {}, NEW: {}},
     }
     assert az.plan(rows, metadata) is None
     assert [row["status"] for row in rows] == ["source-pin-sufficient", "no-compatible-owner-fix"]
@@ -258,10 +388,32 @@ def runtime():
 
 
 @pytest.mark.parametrize(
-    "change", ["none", "digest", "package", "pricing", "new-finding", "database"]
+    "change",
+    [
+        "none",
+        "digest",
+        "package",
+        "pricing",
+        "new-finding",
+        "database",
+        "medium",
+        "medium-remains",
+        "new-medium",
+        "direct",
+        "direct-baseline",
+        "direct-digest",
+    ],
 )
 def test_delivery_requires_fixed_inventory_live_pricing_and_rescan(setup, monkeypatch, change):
     root, work, path = setup
+    direct = change.startswith("direct")
+    if direct:
+        replace_matches(path, [])
+        feed(monkeypatch, {az.advisory_query(az.PACKAGE, OLD): [advisory(az.PACKAGE)]})
+    elif change.startswith("medium"):
+        (match,) = read(path / "grype.json")["matches"]
+        match["vulnerability"]["severity"] = "Medium"
+        replace_matches(path, [match])
     binaries = prepare(setup, monkeypatch)
     expected, files = worker.validate(root, work)
     output = work / "results"
@@ -271,6 +423,14 @@ def test_delivery_requires_fixed_inventory_live_pricing_and_rescan(setup, monkey
         sbom = read(path / "sbom.syft.json")
         report = read(path / "grype.json")
         checks = runtime()
+        if direct and variant == "baseline":
+            sha = binaries[NEW if change == "direct-baseline" else OLD]
+            sbom["files"] = [
+                {
+                    "location": {"path": az.BINARY},
+                    "digests": [{"algorithm": "sha256", "value": sha}],
+                }
+            ]
         if variant == "candidate":
             inputs.update(planner.file_hashes(files))
             version = "18.1.0" if change == "package" else "18.1.2"
@@ -278,7 +438,7 @@ def test_delivery_requires_fixed_inventory_live_pricing_and_rescan(setup, monkey
                 artifact("YamlDotNet", version, "package"),
                 artifact("azmcp", NEW, "project"),
             ]
-            sha = binaries[OLD if change == "digest" else NEW]
+            sha = binaries[OLD if change in {"digest", "direct-digest"} else NEW]
             sbom["files"] = [
                 {
                     "location": {"path": az.BINARY},
@@ -287,8 +447,11 @@ def test_delivery_requires_fixed_inventory_live_pricing_and_rescan(setup, monkey
             ]
             if change == "pricing":
                 checks["azurePricing"]["checks"] = []
-            if change == "new-finding":
-                report["matches"][0]["vulnerability"]["id"] = "CVE-new"
+            if change in {"new-finding", "new-medium", "medium-remains"}:
+                if change != "medium-remains":
+                    report["matches"][0]["vulnerability"]["id"] = "CVE-new"
+                if change == "new-medium":
+                    report["matches"][0]["vulnerability"]["severity"] = "Medium"
                 report["matches"][0]["artifact"] = sbom["artifacts"][0]
             else:
                 report["matches"] = []
@@ -315,11 +478,13 @@ def test_delivery_requires_fixed_inventory_live_pricing_and_rescan(setup, monkey
                 "inputs": inputs,
             },
         )
-    if change in {"digest", "package", "pricing", "database"}:
+    if change in {"digest", "package", "pricing", "database", "direct-baseline", "direct-digest"}:
         with pytest.raises(
             ValueError, match="Azure MCP inventory|pricing or enforcement|same scanner database"
         ):
             worker.qualify(root, work, output)
     else:
         result = worker.qualify(root, work, output)
-        assert result["status"] == ("ready" if change == "none" else "unresolved")
+        assert result["status"] == (
+            "ready" if change in {"none", "medium", "direct"} else "unresolved"
+        )

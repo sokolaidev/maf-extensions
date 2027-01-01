@@ -668,7 +668,14 @@ def qualify(
                         tuple(locations(match["artifact"])),
                     ): match
                     for match in report["matches"]
-                    if match["vulnerability"]["severity"] in {"High", "Critical"}
+                    if (
+                        match["vulnerability"]["severity"] in {"High", "Critical"}
+                        or (
+                            profile == azmcp.PROFILE
+                            and match["artifact"]["type"] == "dotnet"
+                            and match["vulnerability"]["severity"] == "Medium"
+                        )
+                    )
                     and (match["vulnerability"]["id"], match["artifact"]["id"]) not in excluded
                 }
                 database = {key: assessment["database"][key] for key in ("built", "schemaVersion")}
@@ -691,6 +698,13 @@ def qualify(
                     (row["id"], row["component"]) for row in rows if row["status"] == "update"
                 }
                 baseline_updates += len(remaining(report, updates))
+                # Grype may only see the .NET project, without its npm advisory.
+                for row in rows:
+                    if row.get("advisoryPackages") and row["status"] == "update":
+                        before = row["installed"]
+                        record = expected["azmcpEvidence"]["records"][before]
+                        azmcp.verify_project(sbom, before, record["binary"])
+                        baseline_updates += 1
             else:
                 vendor = read(directory / "vendor.json")
                 required = vendor_requests(expected, profile)

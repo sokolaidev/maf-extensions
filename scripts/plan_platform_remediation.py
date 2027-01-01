@@ -122,12 +122,24 @@ def plan(
     updates: dict[tuple[str, str], dict[str, Any]] = {}
     affected = set()
     pricing_rows = []
+    pricing_project = None
     for directory in directories:
-        identity, matches, retained = evidence(directory)
+        identity, matches, retained = evidence(directory, medium_dotnet_profile=azmcp.PROFILE)
         profile = identity["profile"]
         if profile not in PROFILES:
             raise ValueError("Unknown platform remediation profile")
         records.append({**identity, "files": retained})
+        pricing_inventory = (
+            json.loads((directory / "sbom.syft.json").read_bytes())
+            if profile == azmcp.PROFILE
+            else None
+        )
+        if pricing_inventory is not None:
+            project = azmcp.owner(pricing_inventory)
+            if project:
+                if pricing_project is not None:
+                    raise ValueError("Ambiguous published Azure MCP project")
+                pricing_project = project, identity["imageId"]
         for match in matches:
             component, vulnerability = match["artifact"], match["vulnerability"]
             kind, name = component["type"], component["name"]
@@ -161,7 +173,15 @@ def plan(
             if kind not in {"dotnet", "apk"}:
                 continue
             try:
-                fixed = target(component["version"], kind, row["fix"])
+                if profile == azmcp.PROFILE and kind == "dotnet" and name == "azmcp":
+                    fix = row["fix"]
+                    fixed = (
+                        azmcp.direct_target(component["version"], fix.get("versions") or [])
+                        if fix.get("state") == "fixed"
+                        else None
+                    )
+                else:
+                    fixed = target(component["version"], kind, row["fix"])
                 if kind == "apk" and vendor is not None:
                     declarations = vendor_fix_evidence.fixes(vendor, component, row["id"])
                     vendor_target = target(
@@ -183,10 +203,8 @@ def plan(
                 row["status"] = "no-compatible-fix"
                 continue
             row["target"] = fixed
-            if kind == "dotnet" and profile == azmcp.PROFILE:
-                published = azmcp.owner(
-                    json.loads((directory / "sbom.syft.json").read_bytes()), component
-                )
+            if kind == "dotnet" and pricing_inventory is not None:
+                published = azmcp.owner(pricing_inventory, component)
                 if published is None:
                     row["status"] = "unmapped-azmcp-component"
                 else:
@@ -273,8 +291,12 @@ def plan(
             if key not in updates or version(fixed, kind) > version(updates[key]["after"], kind):
                 updates[key] = update
 
-    pricing_evidence = pricing() if pricing_rows and pricing else None
-    if pricing_evidence is not None:
+    pricing_evidence = None
+    if pricing_project and pricing:
+        pricing_evidence = pricing()
+        direct = azmcp.direct_findings(pricing_evidence, *pricing_project)
+        findings.extend(direct)
+        pricing_rows.extend(direct)
         update = azmcp.plan(pricing_rows, pricing_evidence)
         if update is not None:
             updates[azmcp.MANIFEST, "azmcp"] = update

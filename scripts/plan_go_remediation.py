@@ -155,7 +155,9 @@ def locations(artifact: dict[str, Any]) -> list[str]:
     return result
 
 
-def evidence(directory: Path) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, str]]:
+def evidence(
+    directory: Path, *, medium_dotnet_profile: str | None = None
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, str]]:
     """Verify local consistency; release provenance must be established by the caller."""
     files = ("observation.json", "sbom.syft.json", "grype.json")
     for name in files:
@@ -184,7 +186,18 @@ def evidence(directory: Path) -> tuple[dict[str, Any], list[dict[str, Any]], dic
     for match in report["matches"]:
         artifact, vulnerability = match["artifact"], match["vulnerability"]
         if vulnerability["severity"] not in {"High", "Critical"}:
-            continue
+            if not (
+                candidate["profile"] == medium_dotnet_profile
+                and vulnerability["severity"] == "Medium"
+                and artifact["type"] == "dotnet"
+            ):
+                continue
+            fix = vulnerability.get("fix") or {}
+            if fix.get("state") != "fixed":
+                continue
+            versions = fix.get("versions")
+            if not isinstance(versions, list) or not all(isinstance(v, str) for v in versions):
+                raise ValueError("Invalid vulnerability fix versions")
         actual = artifacts.get(artifact["id"])
         if (
             actual is None
