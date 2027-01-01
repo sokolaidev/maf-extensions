@@ -30,12 +30,24 @@ test("scripted traces require local provider, fault order and clean shutdown", (
     },
   };
   const signal = {
+    delivery_not_sent: false, delivery_unknown: false,
     dispatch_error: true, only_status_tool_error: true, external_api: false, exact_fetch_failed: false,
     fetch_failed: false, refused: false, not_connected: false, result_present: false,
     retry_field: false, retry_text: false, ready_text: false, private: "private",
   };
   report.recovery.events[1].signal = signal;
   assert.deepEqual(checkScripted(report), ["dispatch_error", "only_status_tool_error"]);
+  assert.throws(() => checkScripted(report, "both", "expiry"));
+  signal.external_api = true;
+  signal.only_status_tool_error = false;
+  signal.delivery_not_sent = true;
+  checkScripted(report, "both", "expiry");
+  assert.throws(() => checkScripted(report, "both", "immediate"));
+  signal.delivery_not_sent = false;
+  signal.delivery_unknown = true;
+  checkScripted(report, "both", "immediate");
+  assert.throws(() => checkScripted(report, "both", "expiry"));
+  signal.delivery_unknown = false;
   assert.throws(() => checkScripted({ ...report, recovery: { ...report.recovery, policy_check: {} } }));
   signal.refused = "private";
   assert.throws(() => checkScripted(report));

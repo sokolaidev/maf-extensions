@@ -17,6 +17,8 @@ from typing import Any
 
 FAILURE_SIGNALS = (
     "dispatch_error",
+    "delivery_not_sent",
+    "delivery_unknown",
     "only_status_tool_error",
     "external_api",
     "exact_fetch_failed",

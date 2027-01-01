@@ -119,12 +119,13 @@ export function checkContainers(events, owner, ready, recovered) {
 }
 
 const failureSignals = [
+  "delivery_not_sent", "delivery_unknown",
   "dispatch_error", "only_status_tool_error", "external_api", "exact_fetch_failed",
   "fetch_failed", "refused", "not_connected", "result_present", "retry_field",
   "retry_text", "ready_text",
 ];
 
-export function checkScripted(report) {
+export function checkScripted(report, variant, timing) {
   assert.equal(report.mode, "scripted");
   assert.equal(report.actual_model, false);
   assert.equal(report.provider.forwarded_responses, 0);
@@ -141,6 +142,11 @@ export function checkScripted(report) {
     ["worker_stopped", "failure_observed", "worker_ready", "retry_selected"]);
   const signal = recovery.events[1].signal;
   assert.ok(failureSignals.every((key) => typeof signal[key] === "boolean"), "missing failure signal");
+  assert.equal(signal.delivery_not_sent, variant === "both" && timing === "expiry");
+  assert.equal(signal.delivery_unknown, variant === "both" && timing !== "expiry");
+  if (variant === "both") {
+    assert.ok(signal.dispatch_error && signal.external_api && !signal.result_present);
+  }
   return failureSignals.filter((key) => signal[key]);
 }
 
@@ -148,7 +154,7 @@ if (import.meta.main) {
   const [variant, timing, root, status] = process.argv.slice(2);
   const gate = join(root, "notification-gate.log");
   const report = parseEvidence(readFileSync(join(root, "report.json"), "utf8"));
-  const observed = checkScripted(report);
+  const observed = checkScripted(report, variant, timing);
   console.log(variant, timing, "interrupted message indicators", observed.join(",") || "none");
   const recovered = checkWire(
     variant, timing, readFileSync(join(root, "wire.log"), "utf8"),
