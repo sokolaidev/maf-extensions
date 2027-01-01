@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.48.3](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.48.2...maf-compaction-v0.48.3) (2027-01-01)
+
+
+### Fixes
+
+* **maf-compaction:** let a host's call-again notice name a saved copy of the result ([#3815](https://github.com/sokolaidev/maf-extensions/issues/3815)) ([c50e7a1](https://github.com/sokolaidev/maf-extensions/commit/c50e7a19d6e3beb029c47dcfe96d2614e5defc96))
+
 ## [0.48.2](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.48.1...maf-compaction-v0.48.2) (2026-12-31)
 
 
