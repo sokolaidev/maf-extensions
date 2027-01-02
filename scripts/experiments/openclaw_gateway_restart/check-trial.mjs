@@ -120,7 +120,7 @@ export function checkContainers(events, owner, ready, recovered) {
 
 const failureSignals = [
   "delivery_not_sent", "delivery_unknown",
-  "dispatch_error", "only_status_tool_error", "external_api", "exact_fetch_failed",
+  "dispatch_error", "direct_error", "only_status_tool_error", "external_api", "exact_fetch_failed",
   "fetch_failed", "refused", "not_connected", "result_present", "retry_field",
   "retry_text", "ready_text",
 ];
@@ -136,16 +136,30 @@ export function checkScripted(report, variant, timing) {
   assert.deepEqual(report.cleanup_errors, []);
   const recovery = report.recovery;
   const ready = timing === "ready";
-  assert.equal(recovery.profile, ready ? "scripted-worker-readiness-v1" : "scripted-worker-restart-v1");
+  const comparison = timing === "directory" || timing === "direct";
+  if (comparison) {
+    assert.equal(variant, "both");
+    assert.equal(report.retry_surface, timing);
+    assert.equal(recovery.profile, `scripted-${timing}-restart-v1`);
+    const [decision] = recovery.decisions;
+    assert.equal(recovery.decisions.length, 1);
+    assert.equal(decision.bicep, timing === "direct");
+    assert.equal(decision.dispatcher, timing === "directory");
+    assert.ok(["auto", "default"].includes(decision.tool_choice));
+    assert.equal(decision.finish_reason, "tool_calls");
+    assert.equal(decision.selection, "bicep");
+  } else {
+    assert.equal(recovery.profile, ready ? "scripted-worker-readiness-v1" : "scripted-worker-restart-v1");
+  }
   assert.equal(recovery.policy_check.prompt_sha256,
     "63bdcc4b56459548376b30c7c672c95d13fc8893329ae81314d00fe11ecb95c3");
   assert.deepEqual(recovery.events.slice(0, 4).map((event) => event.event),
     ["worker_stopped", "failure_observed", "worker_ready", "retry_selected"]);
   const signal = recovery.events[1].signal;
   assert.ok(failureSignals.every((key) => typeof signal[key] === "boolean"), "missing failure signal");
-  const direct = timing === "expiry" || ready;
-  assert.equal(signal.delivery_not_sent, variant === "both" && direct);
-  assert.equal(signal.delivery_unknown, variant === "both" && !direct);
+  const refusal = timing === "expiry" || ready || comparison;
+  assert.equal(signal.delivery_not_sent, variant === "both" && refusal);
+  assert.equal(signal.delivery_unknown, variant === "both" && !refusal);
   const observation = recovery.events[2];
   if (ready) {
     assert.equal(variant, "both");
@@ -158,7 +172,9 @@ export function checkScripted(report, variant, timing) {
     assert.equal(observation.message_sha256, undefined);
   }
   if (variant === "both") {
-    assert.ok(signal.dispatch_error && signal.external_api && !signal.result_present);
+    assert.equal(signal.dispatch_error, timing !== "direct");
+    if (comparison) assert.equal(signal.direct_error, timing === "direct");
+    assert.ok(signal.external_api && !signal.result_present);
   }
   return failureSignals.filter((key) => signal[key]);
 }
@@ -167,10 +183,19 @@ if (import.meta.main) {
   const [variant, timing, root, status] = process.argv.slice(2);
   const gate = join(root, "notification-gate.log");
   const report = parseEvidence(readFileSync(join(root, "report.json"), "utf8"));
+  if (timing === "direct") {
+    const offered = report.provider?.direct_offered;
+    const failures = ["missing-direct-tool", "wrong-tool-exposure", "wrong-direct-call",
+      "wrong-failure-identity", "missing-fork-result", "invalid-direct-result", "wrong-direct-projection", "other"]
+      .filter(code => report.provider?.error_codes?.[code] > 0);
+    console.log("direct Bicep offered", offered?.bicep === true, "dispatcher offered",
+      offered?.dispatcher === true, "relay failures", failures.join(",") || "none");
+  }
   const observed = checkScripted(report, variant, timing);
   console.log(variant, timing, "interrupted message indicators", observed.join(",") || "none");
   const recovered = checkWire(
-    variant, timing === "ready" ? "expiry" : timing, readFileSync(join(root, "wire.log"), "utf8"),
+    variant, ["ready", "directory", "direct"].includes(timing) ? "expiry" : timing,
+    readFileSync(join(root, "wire.log"), "utf8"),
     existsSync(gate) ? readFileSync(gate, "utf8") : undefined,
   );
   checkReport(report, recovered, status);

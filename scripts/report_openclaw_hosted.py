@@ -17,6 +17,7 @@ from typing import Any
 
 FAILURE_SIGNALS = (
     "dispatch_error",
+    "direct_error",
     "delivery_not_sent",
     "delivery_unknown",
     "only_status_tool_error",
@@ -42,12 +43,40 @@ def command(*args: str) -> str:
     return subprocess.check_output(args, text=True, timeout=30, stderr=subprocess.DEVNULL).strip()
 
 
+def retry_decisions(value: Any) -> list[dict[str, Any]]:
+    """Export only bounded tool availability, choice and completion categories."""
+    if not isinstance(value, list) or not 1 <= len(value) <= 32:
+        return []
+    categories = {
+        "tool_choice": ("default", "none", "auto", "required", "forced", "other"),
+        "finish_reason": (
+            "stop",
+            "length",
+            "tool_calls",
+            "function_call",
+            "content_filter",
+            "other",
+        ),
+        "selection": ("bicep", "none", "other_tool"),
+    }
+    flags = ("bicep", "dispatcher", "search", "describe")
+    result = []
+    for item in value:
+        if not isinstance(item, dict) or any(type(item.get(k)) is not bool for k in flags):
+            return []
+        if any(item.get(k) not in choices for k, choices in categories.items()):
+            return []
+        result.append({k: item[k] for k in (*flags, *categories)})
+    return result
+
+
 def observations(
     report: dict[str, Any],
     mode: str = "smoke",
     *,
     worker_restart: bool = False,
     worker_readiness: bool = False,
+    retry_surface: str | None = None,
     operator_resume: bool = False,
     initial_retry_policy: bool = False,
     build: dict[str, str] | None = None,
@@ -82,6 +111,8 @@ def observations(
     public["artifact"] = {key: artifact.get(key) for key in ("wheel_sha256", "versions", "modules")}
     accepted = (
         all(report.get(key) is True for key in flags)
+        and report.get("retry_surface") == retry_surface
+        and (not retry_surface or (build is not None and (mode == "smoke" or worker_restart)))
         and public["openclaw"] == version
         and report.get("openclaw_build") == build
         and "event_capture_error_type" not in report
@@ -192,7 +223,9 @@ def observations(
                 key: recovery.get(key)
                 for key in ("profile", "attempts", "failed_attempts", "same_turn_retry")
             }
-            if initial_retry_policy or worker_readiness:
+            if retry_surface:
+                public["recovery"]["decisions"] = retry_decisions(recovery.get("decisions"))
+            if initial_retry_policy or worker_readiness or retry_surface:
                 diagnostic = recovery.get("policy_diagnostic", {})
                 public["recovery"]["policy_diagnostic"] = {
                     key: diagnostic.get(key)
@@ -280,17 +313,19 @@ def observations(
                 recovery,
                 initial_retry_policy=initial_retry_policy,
                 worker_readiness=worker_readiness,
+                retry_surface=retry_surface,
                 fork=build is not None,
             )
         )
         accepted = (
             accepted
             and mode == "model"
-            and sum((operator_resume, initial_retry_policy, worker_readiness)) <= 1
+            and sum((operator_resume, initial_retry_policy, worker_readiness, bool(retry_surface)))
+            <= 1
             and (not worker_readiness or worker_restart)
             and profile_accepted
         )
-        if (initial_retry_policy or worker_readiness) and accepted:
+        if (initial_retry_policy or worker_readiness or retry_surface) and accepted:
             assert isinstance(recovery, dict)
             expected_count = 1 if recovery["policy_check"]["context_sha256"] is None else 2
             accepted = initial_user_count == expected_count
@@ -315,6 +350,7 @@ def recovery_accepted(
     *,
     initial_retry_policy: bool = False,
     worker_readiness: bool = False,
+    retry_surface: str | None = None,
     fork: bool = False,
 ) -> bool:
     """Require the bounded fault sequence and two disposed compiler executions."""
@@ -367,10 +403,36 @@ def recovery_accepted(
             if initial_retry_policy
             else "pre-admission-worker-restart-v1"
         )
-    if initial_retry_policy or worker_readiness:
+    if retry_surface:
+        decisions = retry_decisions(recovery.get("decisions"))
+        signal = events[1].get("signal")
+        direct = retry_surface == "direct"
+        if (
+            retry_surface not in {"directory", "direct"}
+            or not fork
+            or initial_retry_policy
+            or worker_readiness
+            or not isinstance(signal, dict)
+            or signal.get("direct_error") is not direct
+            or signal.get("dispatch_error") is not (not direct)
+            or signal.get("delivery_not_sent") is not True
+            or signal.get("delivery_unknown") is not False
+            or signal.get("external_api") is not True
+            or signal.get("result_present") is not False
+            or not decisions
+            or decisions[-1]["selection"] != "bicep"
+            or decisions[-1]["finish_reason"] != "tool_calls"
+            or decisions[-1]["tool_choice"] not in {"auto", "default"}
+            or decisions[-1]["bicep"] != direct
+            or decisions[-1]["dispatcher"] == direct
+            or any(item["selection"] == "bicep" for item in decisions[:-1])
+        ):
+            return False
+        expected_profile = f"pre-admission-{retry_surface}-restart-v1"
+    if initial_retry_policy or worker_readiness or retry_surface:
         expected_prompt = (
             "63bdcc4b56459548376b30c7c672c95d13fc8893329ae81314d00fe11ecb95c3"
-            if worker_readiness
+            if worker_readiness or retry_surface
             else "2754918c4213f03d550bc6bf4273ff3ad16f639ba48bb343bf7c35c2d1e45700"
         )
         if (
@@ -547,6 +609,7 @@ def collect(
     *,
     worker_restart: bool = False,
     worker_readiness: bool = False,
+    retry_surface: str | None = None,
     operator_resume: bool = False,
     initial_retry_policy: bool = False,
     build: dict[str, str] | None = None,
@@ -559,6 +622,7 @@ def collect(
         mode,
         worker_restart=worker_restart,
         worker_readiness=worker_readiness,
+        retry_surface=retry_surface,
         operator_resume=operator_resume,
         initial_retry_policy=initial_retry_policy,
         build=build,
@@ -636,6 +700,7 @@ def main() -> int:
     parser.add_argument("--mode", choices=("smoke", "model"), default="smoke")
     parser.add_argument("--worker-restart", action="store_true")
     parser.add_argument("--worker-readiness", action="store_true")
+    parser.add_argument("--retry-surface", choices=("directory", "direct"))
     parser.add_argument("--operator-resume", action="store_true")
     parser.add_argument("--initial-retry-policy", action="store_true")
     parser.add_argument(
@@ -644,6 +709,14 @@ def main() -> int:
     parser.add_argument("--fork", choices=("parent", "fix", "main", "early", "both", "ping"))
     parser.add_argument("--openclaw", type=Path)
     args = parser.parse_args()
+    if args.retry_surface and (
+        args.fork != "both"
+        or args.worker_restart != (args.mode == "model")
+        or args.worker_readiness
+        or args.operator_resume
+        or args.initial_retry_policy
+    ):
+        parser.error("Retry surface requires combined smoke or an unassisted restart")
     if args.worker_readiness and (
         args.fork != "both"
         or args.mode != "model"
@@ -691,6 +764,8 @@ def main() -> int:
         build = None
         if args.fork:
             evidence["profile"] = f"fork-{args.fork}-{args.mode}"
+            if args.retry_surface:
+                evidence["profile"] = f"fork-both-{args.retry_surface}-{args.mode}"
             if args.worker_readiness:
                 evidence["profile"] = "fork-ready-restart"
             build = json.loads(
@@ -707,6 +782,7 @@ def main() -> int:
             args.mode,
             worker_restart=args.worker_restart,
             worker_readiness=args.worker_readiness,
+            retry_surface=args.retry_surface,
             operator_resume=args.operator_resume,
             initial_retry_policy=args.initial_retry_policy,
             build=build,

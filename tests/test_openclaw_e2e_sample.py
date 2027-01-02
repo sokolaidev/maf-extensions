@@ -941,12 +941,39 @@ def test_fork_uses_directory_dispatch_for_the_single_bicep_tool(provider, tmp_pa
     assert arguments["id"] == ("mcp:bicep:" if fork else "") + "bicep__bicep_validate"
 
 
-@pytest.mark.parametrize("warning", ["", ";" * 65536 + "\n\n\n"], ids=["bare", "long-warning"])
-def test_fork_binds_content_to_the_dispatched_tool(provider: Any, warning: str) -> None:
+def test_direct_smoke_uses_the_advertised_tool_without_a_dispatcher(provider, tmp_path):
+    provider.fork = provider.direct = True
+    config = agent.configuration(tmp_path, provider, 10001, 10002, "worker", "gateway", fork=True)
+    assert config["tools"] == {"allow": [evidence["TOOL"]], "toolSearch": False}
+    item = record()
+    body = {"messages": messages(item)[:1], "tools": [{"function": {"name": "dispatch_action"}}]}
+    with pytest.raises(RuntimeError, match="Missing direct Bicep"):
+        provider.smoke(body, TURN, False)
+    assert provider.observations()["direct_offered"] == {"bicep": False, "dispatcher": True}
+    body["tools"] = [{"function": {"name": evidence["TOOL"]}}]
+    payload = provider.smoke(body, TURN, False)
+    delta = json.loads(payload.splitlines()[0].removeprefix(b"data: "))["choices"][0]["delta"]
+    function = delta["tool_calls"][0]["function"]
+    assert function["name"] == evidence["TOOL"]
+    assert json.loads(function["arguments"]) == item["arguments"]
+    with pytest.raises(RuntimeError, match="used the dispatcher"):
+        provider.observe({"messages": messages(item)})
+
+
+@pytest.mark.parametrize(
+    ("direct", "warning"),
+    [(True, ""), (False, ""), (False, ";" * 65536 + "\n\n\n")],
+    ids=["direct", "bare", "long-warning"],
+)
+def test_fork_binds_content_to_the_matching_tool(provider: Any, warning: str, direct: bool) -> None:
     provider.fork = True
+    provider.direct = direct
     item = record()
     history = messages(item)
-    history[1]["tool_calls"][0]["function"]["name"] = "dispatch_action"
+    function = history[1]["tool_calls"][0]["function"]
+    function["name"] = evidence["TOOL"] if direct else "dispatch_action"
+    if direct:
+        function["arguments"] = json.dumps(item["arguments"])
     data = item["projected"]["result"]["details"]["structuredContent"]
     frame = warning + (
         '<<<EXTERNAL_UNTRUSTED_CONTENT id="0123456789abcdef">>>\n'
@@ -954,12 +981,18 @@ def test_fork_binds_content_to_the_dispatched_tool(provider: Any, warning: str) 
         + json.dumps(data)
         + '\n<<<END_EXTERNAL_UNTRUSTED_CONTENT id="0123456789abcdef">>>'
     )
-    history[-1]["content"] = frame
+    unwrapped = "structuredContent:\n" + json.dumps(data)
+    expected = unwrapped if direct else frame
+    history[-1]["content"] = expected
     history[-1]["tool_call_id"] = "different"
     provider.observe({"messages": history})
     assert not provider.records
     history[-1]["tool_call_id"] = history[1]["tool_calls"][0]["id"]
     for bad in (
+        frame if direct else unwrapped,
+        unwrapped + "\n",
+        unwrapped + unwrapped,
+        "structuredContent:\n[]",
         frame + frame,
         frame.replace("0123", "9999", 1),
         frame.replace("Source: API", "Source: Other"),
@@ -972,7 +1005,7 @@ def test_fork_binds_content_to_the_dispatched_tool(provider: Any, warning: str) 
         history[-1]["content"] = bad
         with pytest.raises((ValueError, RuntimeError)):
             provider.observe({"messages": history})
-    history[-1]["content"] = frame
+    history[-1]["content"] = expected
     provider.observe({"messages": history})
     provider.observe({"messages": history})
     assert len(provider.records) == 1

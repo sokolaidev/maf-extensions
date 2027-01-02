@@ -111,7 +111,20 @@ Select `scripted-comparison` to run four pinned Gateway builds in separate Linux
 
 The [combined build](https://github.com/antsok/openclaw/commit/3f108e1f0c6cbbf596f4545dd16044f9e32231e4) also reports delivery on HTTP tool failures. The scripted check expects `delivery_not_sent` for a direct connection refusal and `delivery_unknown` when the proxy accepts the request and loses the response. A connection reset remains uncertain. Neither value says that the worker is ready or authorizes a replay.
 
-Select `fork-combined-restart` for one real-model trial of that build with the original prompt. This profile incurs Azure OpenAI charges. The model decides whether to retry. It receives no additional retry instruction, and the scripted provider and notification gate are disabled.
+### Compare direct Bicep calls with directory dispatch
+
+Select `openclaw_bicep=true` in Docker live and choose one of the following profiles. Each runs smoke on the selected build before signing in to Azure. Each live trial incurs Azure OpenAI charges. Both use the combined fork, the original validation prompt and the same pre-admission outage. The relay forwards the error unchanged and leaves the retry decision to the model.
+
+| `openclaw_mode` | Launcher and collector setting | How the model calls Bicep |
+| --- | --- | --- |
+| `fork-combined-restart` | `--retry-surface directory` | `dispatch_action` with the Bicep tool ID and arguments |
+| `fork-combined-direct-restart` | `--retry-surface direct` | `bicep__bicep_validate` with the file arguments directly and `tools.toolSearch` disabled |
+
+Inspect `recovery.decisions` in the model job's Markdown evidence. Each entry describes one model response after the failure on the same turn, up to and including a selected retry. The flags show whether the request offered Bicep directly, the dispatcher, search or description. `tool_choice` records the selection constraint (`default` means omitted). `finish_reason` reports how the stream ended. `selection` distinguishes a Bicep call, another tool or no tool call. A normal `stop` with no call records what the model did. It cannot explain the model's motive.
+
+For a comparison without inference charges, `scripted-comparison` adds `directory` and `direct` trials on the combined build. Each uses the `expiry` ordering and a local provider that selects the retry. These trials check transport recovery and the evidence collector. Only a genuine model retry can qualify [#3024](https://github.com/sokolaidev/maf-extensions/issues/3024).
+
+In the [paired comparison](../../../docs/sandbox/research/openclaw-gateway-qualification.md#direct-bicep-and-directory-retry-decisions-2027-01-02-utc) both scripted trials recovered. Both live trials ended with `stop` and no retry even though the relevant tool remained available. Use `fork-combined-restart-policy` to exercise the separately verified policy-assisted recovery.
 
 ### Tell the model when the replacement worker is ready
 
