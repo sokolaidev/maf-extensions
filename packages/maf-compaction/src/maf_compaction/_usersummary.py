@@ -122,6 +122,8 @@ class _SummaryProgress:
 
     waiting_for_capacity: bool = False
     in_flight: bool = False
+    #: Stays set once a request went out, whatever became of it.
+    sent: bool = False
 
 
 _REQUEST_ADMISSION: ContextVar[Callable[[], None] | None] = ContextVar(
@@ -2500,7 +2502,7 @@ class UserTurnAnchoredSummarizationCompactionStrategy:
                 if before_request is not None:
                     before_request()
                 if progress is not None:
-                    progress.in_flight = True
+                    progress.in_flight = progress.sent = True
                 response = await self.client.get_response(
                     summary_request(request_prompt, transcript), stream=False, options=call_options
                 )

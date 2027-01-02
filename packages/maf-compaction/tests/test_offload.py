@@ -449,6 +449,7 @@ _HISTORY_WORK = frozenset(
         "annotate_message_groups",
         "bounded_prefix",
         "bounded_prefix_extent",
+        "prefix_extent",
         "fits_summary_input",
         "summary_input_tokens",
         "_budgeted_prompt",

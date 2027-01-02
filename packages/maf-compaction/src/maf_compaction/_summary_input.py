@@ -90,16 +90,25 @@ def bounded_prefix_extent[T](
     list could change the prefix; otherwise any list starting with that many of the same items
     has the same prefix.
     """
-    probes = _prefix_probes(len(items), min_items)
+
+    def fits(count: int) -> bool:
+        return fits_summary_input(prompt, render(items[:count]), tokenizer=tokenizer, limit=limit)
+
+    count, extent = prefix_extent(len(items), fits, min_items=min_items)
+    return items[:count], extent
+
+
+def prefix_extent(
+    size: int, fits: Callable[[int], bool], *, min_items: int = 1
+) -> tuple[int, int | None]:
+    """Return how many leading items of ``size`` fit, and how many decided it."""
+    probes = _prefix_probes(size, min_items)
     try:
         count = next(probes)
         while True:
-            count = probes.send(
-                fits_summary_input(prompt, render(items[:count]), tokenizer=tokenizer, limit=limit)
-            )
+            count = probes.send(fits(count))
     except StopIteration as done:
-        count, extent = cast(tuple[int, int | None], done.value)
-        return items[:count], extent
+        return cast(tuple[int, int | None], done.value)
 
 
 async def async_bounded_prefix_extent[T](

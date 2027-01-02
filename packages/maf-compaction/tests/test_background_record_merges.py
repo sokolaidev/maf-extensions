@@ -1645,15 +1645,15 @@ async def test_worker_skips_rewritten_records_and_keeps_merging(
     token = strategy._request_budget.set(budget)
     try:
         if in_flight:
-            consolidate = strategy._consolidate
+            respond = model.get_response
 
-            async def finish_worker(*args, **kwargs):
-                if kwargs.get("operation") == "rewrite":
+            async def finish_worker(request, **kwargs):
+                if _base_prompt(request[0].text) != strategy.merge_prompt:
                     release.set()
                     await running(work)
-                return await consolidate(*args, **kwargs)
+                return await respond(request, **kwargs)
 
-            strategy._consolidate = finish_worker
+            setattr(model, "get_response", finish_worker)
         await strategy(messages)
         (rewrite,) = [b for p, b in model.requests if _base_prompt(p) != strategy.merge_prompt]
         rewritten = {*_values(2 * parallel), *_values(2 * parallel + 1)}
@@ -1731,8 +1731,29 @@ async def test_a_worker_can_merge_a_record_after_the_foreground_refuses_its_rewr
         await work.close()
 
 
-@pytest.mark.parametrize("answer_ready", [False, True])
-async def test_an_over_budget_rewrite_leaves_out_the_records_a_worker_is_merging(answer_ready):
+async def test_an_answer_ready_before_the_rewrites_is_applied_instead_of_them():
+    strategy, work, messages, model, release = await merging_two()
+    fold = strategy._merge_user_summaries
+
+    async def published(messages):
+        release.set()
+        while not work._ready:
+            await asyncio.sleep(0)
+        return await fold(messages)
+
+    strategy._merge_user_summaries = published
+    token = strategy._request_budget.set(_size(messages) - 50)
+    try:
+        await asyncio.wait_for(strategy(messages), 5)
+    finally:
+        strategy._request_budget.reset(token)
+        await work.close()
+    assert not [b for p, b in model.requests if _base_prompt(p) != strategy.merge_prompt]
+    assert strategy.records_merged == 1
+    assert _sent_values(messages) == {v for i in range(4) for v in _values(i)}
+
+
+async def test_an_over_budget_rewrite_leaves_out_the_records_a_worker_is_merging():
     """A rewrite of a record the worker merges makes its paid-for answer unusable (#3618)."""
     events = []
     with observe_record_merges(lambda phase, event, details: events.append((event, details))):
@@ -1740,17 +1761,6 @@ async def test_an_over_budget_rewrite_leaves_out_the_records_a_worker_is_merging
         worker = running(work)
         token = strategy._request_budget.set(_size(messages) - 50)
         try:
-            if answer_ready:
-                # Published once the pass has taken in what was ready, before it rewrites.
-                fold = strategy._merge_user_summaries
-
-                async def published(messages):
-                    release.set()
-                    while not work._ready:
-                        await asyncio.sleep(0)
-                    return await fold(messages)
-
-                strategy._merge_user_summaries = published
             await asyncio.wait_for(strategy(messages), 5)
         finally:
             strategy._request_budget.reset(token)
@@ -1827,9 +1837,12 @@ async def test_records_a_worker_refuses_during_the_pass_are_still_rewritten():
     assert _sent_values(messages) == {v for i in range(4) for v in _values(i)}
 
 
-async def test_the_last_rewrite_tries_an_attempt_whose_prompt_fits():
+@pytest.mark.parametrize("gated", [False, True])
+async def test_the_last_rewrite_tries_an_attempt_whose_prompt_fits(gated):
     """A first prompt over the request limit does not rule out a second that fits."""
     strategy, work, messages, model, _ = await merging_two()
+    strategy._skip_unfittable, strategy._best_record_shrink = gated, 0.9
+    strategy.chain_seconds = None
     strategy.harder_attempts = 2
     strategy.record_request_input_tokens = 2_000
     prompt = strategy.rewrite_prompt
