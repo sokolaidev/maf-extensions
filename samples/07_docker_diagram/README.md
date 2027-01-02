@@ -74,7 +74,7 @@ The run prints `Reclaim failures this turn: N` from that handler's own count, an
 - **The `graphviz-sandbox` image, built locally.** It uses a digest-pinned Wolfi base with Graphviz — see [`images/graphviz-sandbox`](../../images/graphviz-sandbox/). Build it once, from the repository root so the build context is that directory:
 
   ```bash
-  docker build -t graphviz-sandbox:local images/graphviz-sandbox
+  docker build --build-context wolfi-packaging=images/wolfi-runtime -t graphviz-sandbox:local images/graphviz-sandbox
   ```
 
 - **An Azure OpenAI deployment.** No key: the sample authenticates with `DefaultAzureCredential`, so an `az login` session — or a federated credential in CI — is enough. The model has to write DOT and call one tool; that is the whole demand on it. Samples 02 and 04 are the ones that keep the key-and-base-URL client, because a local server (Ollama, vLLM, LM Studio) is the case that needs it.
@@ -146,7 +146,7 @@ The PNG is git-ignored (`out/`), so a run leaves no tracked file behind.
 `SAMPLE_BACKEND=docker-sbx` renders in a Docker Sandboxes microVM on this machine, through [`maf-sandbox-docker-sbx`](../../packages/maf-sandbox-docker-sbx/README.md). That backend is `MICROVM`, so the router keeps its default floor. It needs `sbx` installed and signed in, with SSH agent forwarding off and no MCP server registered; the backend's README says how. The `graphviz-sandbox` image already has what the backend needs, so it loads as it is built:
 
 ```bash
-docker build -t graphviz-sandbox:local images/graphviz-sandbox
+docker build --build-context wolfi-packaging=images/wolfi-runtime -t graphviz-sandbox:local images/graphviz-sandbox
 docker save -o graphviz-sandbox.tar graphviz-sandbox:local
 sbx template load graphviz-sandbox.tar
 SAMPLE_BACKEND=docker-sbx DIAGRAM_SANDBOX_IMAGE=graphviz-sandbox:local uv run samples/07_docker_diagram/agent.py

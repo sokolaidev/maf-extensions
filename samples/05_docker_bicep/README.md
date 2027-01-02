@@ -88,7 +88,7 @@ It needs `sbx` installed and signed in, with SSH agent forwarding off and no MCP
 
 ```bash
 docker build -t bicep-sandbox:local images/bicep-sandbox
-docker build --build-arg BASE=bicep-sandbox:local -t bicep-sandbox:sbx images/sbx-template
+docker build --build-context wolfi-packaging=images/wolfi-runtime --build-arg BASE=bicep-sandbox:local -t bicep-sandbox:sbx images/sbx-template
 docker save -o bicep-sandbox-sbx.tar bicep-sandbox:sbx
 sbx template load bicep-sandbox-sbx.tar
 SAMPLE_BACKEND=docker-sbx BICEP_SANDBOX_IMAGE=bicep-sandbox:sbx uv run samples/05_docker_bicep/agent.py

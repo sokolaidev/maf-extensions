@@ -155,7 +155,12 @@ def test_cli_requires_every_provider_from_the_selected_manifest(tmp_path, monkey
     monkeypatch.setattr(
         sys, "argv", ["image_security_evidence.py", str(tmp_path), "--verify-inventory"]
     )
+    checked = []
+    monkeypatch.setattr(
+        evidence.image_sqlite, "verify_candidate", lambda *args: checked.append(args)
+    )
     evidence.main()
+    assert checked == [(profile, IMAGE_ID, sbom(artifacts))]
     inventory.write_text(json.dumps(sbom([{"name": "libc"}, *artifacts[:-2]])))
     with pytest.raises(ValueError, match="Provider inventory"):
         evidence.main()

@@ -1,0 +1,146 @@
+"""SQLite is an explicit choice for each new image, including shared build inputs."""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import image_sqlite as policy  # noqa: E402
+import prepare_container_release as preparation  # noqa: E402
+from container_image_inputs import build_inputs  # noqa: E402
+from image_profile_inputs import RUNTIME_RECIPES, reported_inputs  # noqa: E402
+from plan_platform_remediation import apk_floor, runtime_base  # noqa: E402
+from select_image_security import affected  # noqa: E402
+
+pytestmark = pytest.mark.workflow
+
+
+def test_exhaustive_policy_and_shared_input_routing():
+    profiles = set(json.loads((ROOT / "images/release-profiles.json").read_text())["profiles"])
+    assert set(policy.EXCLUDED).isdisjoint(policy.REQUIRED)
+    assert set(policy.EXCLUDED) | policy.REQUIRED.keys() == profiles
+    assert len(set(policy.REDUCED)) == 12
+    inputs = build_inputs(ROOT)
+    for name in ("images/wolfi-runtime/package.sh", "images/wolfi-runtime/APKBUILD"):
+        assert ROOT / name in inputs
+        assert set(affected(name)) == set(policy.REDUCED)
+        assert {p for p in profiles if name in reported_inputs(p, None)} == set(policy.REDUCED)
+
+
+@pytest.mark.parametrize("profile", policy.REDUCED)
+def test_reduced_runtime_keeps_wolfi_floor_updates(profile):
+    base = runtime_base(ROOT, profile)
+    assert base and base.startswith("cgr.dev/chainguard/wolfi-base:")
+    recipe = (ROOT / RUNTIME_RECIPES[profile]).read_bytes()
+    assert apk_floor(recipe, base, "test-floor", "1.2.3-r0") is not None
+    if profile == "bicep-docker-sbx":
+        recipe = (ROOT / "images/sbx-template/Dockerfile").read_bytes()
+    component = b"python-3.14-base" if profile in policy.PYTHON else b"util-linux-misc"
+    assert b"sh /recipe/package.sh " + component in recipe
+    assert b"--keys-dir /packages" in recipe and b"--allow-untrusted" not in recipe
+    assert b"--mount=type=tmpfs,target=/root/.abuild" in recipe
+
+
+@pytest.mark.parametrize("profile", policy.REQUIRED)
+def test_required_sqlite_has_versioned_distro_package(profile):
+    kind, name = policy.REQUIRED[profile]
+    with pytest.raises(ValueError, match="requires"):
+        policy.verify_packages(profile, {"artifacts": []})
+    policy.verify_packages(profile, {"artifacts": [{"type": kind, "name": name, "version": "1"}]})
+
+
+@pytest.mark.parametrize("profile", policy.REDUCED)
+def test_reduced_apk_requires_vendor_origin(profile):
+    name, origin = (
+        ("maf-python-3.14", "python-3.14")
+        if profile in policy.PYTHON
+        else ("maf-namespace-tools", "util-linux")
+    )
+    package = {"type": "apk", "name": name, "version": "1", "metadata": {"originPackage": origin}}
+    policy.verify_packages(profile, {"artifacts": [package]})
+    for artifacts in ([], [package | {"metadata": {}}], [package | {"version": ""}]):
+        with pytest.raises(ValueError, match="reduced APK"):
+            policy.verify_packages(profile, {"artifacts": artifacts})
+
+
+def test_denies_transitive_package_and_missing_link_target():
+    with pytest.raises(ValueError, match="SQLite package"):
+        policy.verify_packages("bicep", {"artifacts": [{"name": "sqlite-libs"}]})
+    with pytest.raises(ValueError, match="links"):
+        policy.verify_packages(
+            "bicep",
+            {
+                "artifacts": [],
+                "files": [{"executable": {"importedLibraries": ["libsqlite3.so.0"]}}],
+            },
+        )
+    with pytest.raises(ValueError, match="Missing SQLite policy"):
+        policy.verify_packages("new", {"artifacts": []})
+
+
+def check_archive(profile, path, *, link=False):
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w") as archive:
+        entry = tarfile.TarInfo("usr/bin/tool" if link else path)
+        if link:
+            entry.type = tarfile.SYMTYPE
+            entry.linkname = path
+        else:
+            entry.size = 1
+        archive.addfile(entry, io.BytesIO(b"x"))
+    data.seek(0)
+    with tarfile.open(fileobj=data) as archive:
+        policy.verify_files(profile, archive)
+
+
+@pytest.mark.parametrize(
+    "name", ["libsqlite3.so.0.8.6", "_sqlite3.cpython-314-linux.so", "sqlite3"]
+)
+def test_exports_include_private_paths_and_link_targets(name):
+    for link in (False, True):
+        with pytest.raises(ValueError, match="contains SQLite"):
+            check_archive("shell", "opt/private/" + name, link=link)
+    check_archive("shell", "share/sqlite3.txt")
+
+
+def test_required_export_needs_real_library():
+    check_archive("codeact-tools", "usr/lib/libsqlite3.so.0")
+    with pytest.raises(ValueError, match="lacks"):
+        check_archive("codeact-tools", "usr/lib/libsqlite3.so.0", link=True)
+
+
+def test_failed_export_removes_the_stopped_container(monkeypatch):
+    commands = []
+
+    def execute(command, **kwargs):
+        commands.append(command)
+        if command[1] == "export":
+            raise subprocess.TimeoutExpired(command, 300)
+
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "container-id\n")
+    monkeypatch.setattr(subprocess, "run", execute)
+    with pytest.raises(subprocess.TimeoutExpired):
+        policy.verify_candidate("bicep", "image-id", {"artifacts": []})
+    assert commands[-1] == ["docker", "rm", "-v", "container-id"]
+
+
+@pytest.mark.parametrize("require_clean", [True, False])
+def test_preparation_rejects_mismatched_build_and_runtime_before_export(
+    monkeypatch, tmp_path, require_clean
+):
+    monkeypatch.setattr(preparation, "run", lambda *args: None)
+    monkeypatch.setattr(preparation, "verify_inventory", lambda *args: None)
+    preparation.write(tmp_path / "sbom.syft.json", {})
+    preparation.write(tmp_path / "runtime.json", {"profile": "shell"})
+    for profile, image_id in (("shell", "other"), ("codeact-tools", "candidate")):
+        preparation.write(tmp_path / "build.json", {"profile": profile, "local_image_id": image_id})
+        with pytest.raises(ValueError, match="different candidates"):
+            preparation.assess(tmp_path, "candidate", require_clean=require_clean)

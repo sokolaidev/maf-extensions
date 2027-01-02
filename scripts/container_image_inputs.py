@@ -111,6 +111,7 @@ def build_inputs(root: Path) -> list[Path]:
         if path.is_file()
         and (
             (parent == "images" and path.suffix in {".json", ".csproj", ".props"})
+            or path == root / "images/wolfi-runtime/package.sh"
             or path.name in {"APKBUILD", "go.mod", "go.sum", "requirements.txt"}
             or (path.name == "imports.go" and path.parent.name == "dependencies")
         )

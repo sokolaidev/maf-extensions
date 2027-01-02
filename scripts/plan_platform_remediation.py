@@ -84,6 +84,14 @@ def runtime_base(root: Path, profile: str) -> str | None:
             and re.fullmatch(rf"python:{ANTIVIRUS_PYTHON_TAG}", ref.partition("@")[0])
         )
     }
+    # The Alpine packager never supplies runtime libraries.
+    for reference in tuple(references):
+        if (
+            reference.startswith("alpine:")
+            and f"FROM {reference} AS packager"
+            in (root / name).read_text(encoding="utf-8").splitlines()
+        ):
+            references.remove(reference)
     return next(iter(references)) if len(references) == 1 else None
 
 

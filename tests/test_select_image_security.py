@@ -26,7 +26,8 @@ def test_azure_diagram_recipe_and_sdk_select_their_own_profile():
     module = "packages/maf-sandbox-diagram/src/maf_sandbox_diagram"
     image = "images/azure-diagrams-sandbox"
     inputs = reported_inputs("azure-diagrams", None)
-    assert inputs == {
+    shared = {"images/wolfi-runtime/package.sh", "images/wolfi-runtime/APKBUILD"}
+    assert inputs == shared | {
         f"{image}/Dockerfile",
         f"{image}/Dockerfile.dockerignore",
         f"{image}/requirements.txt",
@@ -35,7 +36,7 @@ def test_azure_diagram_recipe_and_sdk_select_their_own_profile():
         f"{module}/_runner.py",
         f"{module}/UPSTREAM-LICENSE",
     }
-    for path in inputs | {
+    for path in (inputs - shared) | {
         f"{module}/_tool.py",
         "scripts/check_azure_diagrams.py",
         "scripts/check_azure_diagrams_native.py",

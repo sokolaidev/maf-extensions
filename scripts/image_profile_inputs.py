@@ -9,6 +9,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+import image_sqlite
 from hyperlight_image_inputs import WHEELS, export_requirements
 from image_scan_policy import BICEP_ROUTES
 from image_security_evidence import PROVIDER_MANIFESTS
@@ -98,6 +99,8 @@ def reported_inputs(profile: str, bicep_route: str | None) -> set[str]:
     context = recipe.rsplit("/", 1)[0]
     files = set(CONTEXT_FILES.get(profile, ()))
     paths = {recipe}
+    if profile in image_sqlite.REDUCED:
+        paths.update({"images/wolfi-runtime/APKBUILD", "images/wolfi-runtime/package.sh"})
     if profile == "azure-diagrams":
         module = "packages/maf-sandbox-diagram/src/maf_sandbox_diagram"
         paths.update(f"{module}/{name}" for name in ("_graph.py", "_runner.py", "UPSTREAM-LICENSE"))

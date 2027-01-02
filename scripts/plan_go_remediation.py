@@ -45,6 +45,7 @@ TOOLING = (
     "scripts/go_remediation_worker.py",
     "scripts/container_release.py",
     "scripts/image_security_evidence.py",
+    "scripts/image_sqlite.py",
     "scripts/chrome_inventory.py",
     "scripts/sqlite_vulnerability.py",
     "scripts/terraform_dependencies.py",

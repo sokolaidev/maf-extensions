@@ -22,6 +22,8 @@ def verify_payload(root: Path) -> dict[str, object]:
     wheels = sorted((root / "wheels").glob("*.whl"))
     expected = {
         "Dockerfile",
+        "APKBUILD",
+        "package.sh",
         ".dockerignore",
         "requirements.txt",
         "probe.py",

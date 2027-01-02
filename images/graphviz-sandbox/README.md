@@ -89,7 +89,7 @@ For the [Docker diagram sample](../../samples/07_docker_diagram/), set `DIAGRAM_
 From the repository root:
 
 ```bash
-docker build --platform linux/amd64 -t graphviz-sandbox:local images/graphviz-sandbox
+docker build --build-context wolfi-packaging=images/wolfi-runtime --platform linux/amd64 -t graphviz-sandbox:local images/graphviz-sandbox
 ```
 
 The sample can use this local tag. A local build has no suite release-completion attestation and is not interchangeable with a published digest. It may contain different package versions even when built from the same Dockerfile: the Wolfi base is pinned, but `apk upgrade` and `apk add` use a rolling package repository.

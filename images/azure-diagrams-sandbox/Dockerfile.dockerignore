@@ -1,5 +1,8 @@
 **
 !images/
+!images/wolfi-runtime/
+!images/wolfi-runtime/APKBUILD
+!images/wolfi-runtime/package.sh
 !images/azure-diagrams-sandbox/
 !images/azure-diagrams-sandbox/requirements.txt
 !images/azure-diagrams-sandbox/DEJAVU-LICENSE

@@ -64,6 +64,8 @@ def prepare(destination: Path, *, require_clean: bool = False) -> None:
     allowed = {
         "wheels",
         "Dockerfile",
+        "APKBUILD",
+        "package.sh",
         ".dockerignore",
         "probe.py",
         "requirements.txt",
@@ -96,6 +98,8 @@ def prepare(destination: Path, *, require_clean: bool = False) -> None:
     export_requirements(ROOT, destination / "requirements.txt")
     shutil.copyfile(ROOT / "images/hyperlight-sandbox/Dockerfile", destination / "Dockerfile")
     shutil.copyfile(ROOT / "images/hyperlight-sandbox/.dockerignore", destination / ".dockerignore")
+    for name in ("APKBUILD", "package.sh"):
+        shutil.copyfile(ROOT / "images/wolfi-runtime" / name, destination / name)
     built = sorted(path for path in (destination / "wheels").iterdir() if path.name != ".gitignore")
     if len(built) != 3 or any(path.suffix != ".whl" for path in built):
         raise ValueError("build output contains stale or unexpected wheels; use a fresh directory")

@@ -13,6 +13,7 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+import image_sqlite
 from hyperlight_image_inputs import WHEELS
 from image_dependency_selection import affected_dependencies
 
@@ -39,6 +40,7 @@ PROFILES = (
     "egress-proxy",
 )
 IMAGE_INPUTS = {
+    "images/wolfi-runtime/": image_sqlite.REDUCED,
     "images/antivirus-sandbox/": ("antivirus",),
     "tests/fixtures/antivirus/": ("antivirus",),
     "packages/maf-sandbox-diagram/src/": ("azure-diagrams",),

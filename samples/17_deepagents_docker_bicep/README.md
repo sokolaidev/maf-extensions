@@ -89,7 +89,7 @@ The prefixes say which stream a line came from, and the two commands answer on d
 
 ```bash
 docker build -t bicep-sandbox:local images/bicep-sandbox
-docker build --build-arg BASE=bicep-sandbox:local -t bicep-sandbox:sbx images/sbx-template
+docker build --build-context wolfi-packaging=images/wolfi-runtime --build-arg BASE=bicep-sandbox:local -t bicep-sandbox:sbx images/sbx-template
 docker save -o bicep-sandbox-sbx.tar bicep-sandbox:sbx
 sbx template load bicep-sandbox-sbx.tar
 SAMPLE_BACKEND=docker-sbx BICEP_SANDBOX_IMAGE=bicep-sandbox:sbx uv run samples/17_deepagents_docker_bicep/agent.py

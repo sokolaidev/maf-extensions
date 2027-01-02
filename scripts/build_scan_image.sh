@@ -25,17 +25,17 @@ case "$1" in
     ;;
   bicep-docker-sbx)
     uv run --locked python scripts/build_bicep_image.py --tag maf-image-scan:base
-    docker build --platform linux/amd64 --build-arg BASE=maf-image-scan:base -t maf-image-scan:sbx-base images/sbx-template
+    docker build --build-context wolfi-packaging=images/wolfi-runtime --platform linux/amd64 --build-arg BASE=maf-image-scan:base -t maf-image-scan:sbx-base images/sbx-template
     docker build --platform linux/amd64 --build-context suite=. --build-arg BASE=maf-image-scan:sbx-base -t maf-image-scan:target images/bicep-docker-sbx
     ;;
   codeact-tools)
     docker build --pull --platform linux/amd64 --target codeact-tools -t maf-image-scan:target images/shell-sandbox
     ;;
   python-nonroot)
-    docker build --pull --platform linux/amd64 --provenance=false -t maf-image-scan:target images/python-nonroot
+    docker build --build-context wolfi-packaging=images/wolfi-runtime --pull --platform linux/amd64 --provenance=false -t maf-image-scan:target images/python-nonroot
     ;;
   graphviz)
-    docker build --pull --platform linux/amd64 -t maf-image-scan:target images/graphviz-sandbox
+    docker build --build-context wolfi-packaging=images/wolfi-runtime --pull --platform linux/amd64 -t maf-image-scan:target images/graphviz-sandbox
     docker run --rm --network none maf-image-scan:target sh -ec 'printf "digraph { a -> b }" | dot -Tpng -o /tmp/render.png; test -s /tmp/render.png'
     ;;
   antivirus)
@@ -45,10 +45,10 @@ case "$1" in
     docker build --pull --platform linux/amd64 -t maf-image-scan:target images/document-export
     ;;
   document)
-    docker build --pull --platform linux/amd64 -t maf-image-scan:target images/document-sandbox
+    docker build --build-context wolfi-packaging=images/wolfi-runtime --pull --platform linux/amd64 -t maf-image-scan:target images/document-sandbox
     ;;
   drawio)
-    docker build --pull --platform linux/amd64 -t maf-image-scan:target images/drawio-sandbox
+    docker build --build-context wolfi-packaging=images/wolfi-runtime --pull --platform linux/amd64 -t maf-image-scan:target images/drawio-sandbox
     docker run --rm --network none maf-image-scan:target sh -ec 'python3 --version; printf "digraph { a -> b }" | dot -Tpng -o /tmp/render.png; test -s /tmp/render.png'
     ;;
   drawio-export)
@@ -68,7 +68,7 @@ print('Offline PNG, SVG and JPEG exports passed')
 PY
     ;;
   shell)
-    docker build --pull --platform linux/amd64 -t maf-image-scan:target images/shell-sandbox
+    docker build --build-context wolfi-packaging=images/wolfi-runtime --pull --platform linux/amd64 -t maf-image-scan:target images/shell-sandbox
     uv run --locked python scripts/check_shell_image.py --image maf-image-scan:target
     ;;
   terraform-random)

@@ -12,7 +12,8 @@ RUN python3 /recipe/install.py bash /tmp \
 
 FROM runtime AS codeact-runtime
 COPY codeact-tools.json /recipe/image.json
-RUN python3 /recipe/install.py jq /tmp
+RUN python3 /recipe/install.py jq /tmp \
+    && python3 -I -c "import sqlite3; sqlite3.connect(':memory:').close()"
 
 FROM codeact-runtime AS codeact-rootfs
 # ACAS supplies /dev at runtime. Exclude device nodes from the imported layers.
@@ -39,8 +40,18 @@ RUN python3 /recipe/patch_shellcheck.py \
     && cd /build/shellcheck-0.11.0 \
     && ghc -XHaskell98 -O1 -threaded -rtsopts -isrc -o /usr/local/bin/maf-shell-audit /recipe/ShellAudit.hs
 
+FROM scratch AS wolfi-packaging
+FROM alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a AS packager
+RUN apk add --no-cache abuild
+RUN --network=none --mount=type=bind,from=runtime,target=/wolfi \
+    --mount=type=bind,from=wolfi-packaging,target=/recipe \
+    --mount=type=tmpfs,target=/root/.abuild \
+    sh /recipe/package.sh python-3.14-base
+
 FROM runtime AS assembled
-RUN apk add --no-cache gmp numactl util-linux ncurses \
+RUN --mount=type=bind,from=packager,source=/packages,target=/packages \
+    apk del --no-network python-3.14 \
+    && apk add --no-cache --keys-dir /packages /packages/*.apk gmp numactl ncurses \
     && python3 /recipe/install.py dash /tmp \
     && python3 /recipe/install.py psscriptanalyzer /opt/maf-shell/modules/PSScriptAnalyzer/1.25.0
 COPY --from=compiler /usr/local/bin/maf-shell-audit /usr/local/bin/maf-shell-audit

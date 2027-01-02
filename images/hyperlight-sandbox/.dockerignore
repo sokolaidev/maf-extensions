@@ -1,5 +1,7 @@
 **
 !Dockerfile
+!APKBUILD
+!package.sh
 !requirements.txt
 !probe.py
 !wheels/

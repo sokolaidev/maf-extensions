@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import chrome_inventory
+import image_sqlite
 
 # These checks use the SBOM alone so the monitor can repeat them for older digests.
 APPLICATION_INVENTORIES = frozenset({"azure-diagrams", "document-export"})
@@ -175,6 +176,7 @@ def main() -> None:
         sbom = json.loads((directory / "sbom.syft.json").read_text())
         verify_inventory(sbom, evidence["local_image_id"])
         verify_profile_inventory(sbom, evidence["profile"])
+        image_sqlite.verify_candidate(evidence["profile"], evidence["local_image_id"], sbom)
         if (directory / "runtime.json").exists():
             from bicep_source import verify_inventory as verify_bicep_inventory
 
