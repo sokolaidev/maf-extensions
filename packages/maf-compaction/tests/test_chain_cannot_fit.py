@@ -32,7 +32,7 @@ from maf_compaction._composed import (
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy as Composed,
 )
 from maf_compaction._summary_limiter import SummaryRequestLimiter
-from maf_compaction._toolsummary import consolidatable_record_groups
+from maf_compaction._toolsummary import consolidatable_record_groups, record_bodies
 from maf_compaction._usersummary import _SummaryProgress  # pyright: ignore[reportPrivateUsage]
 
 pytestmark = pytest.mark.anyio
@@ -780,13 +780,18 @@ async def test_a_rewrite_in_parts_needs_time_for_each_wave_of_them() -> None:
     strategy._rewrite_wave_size = 1_000
     at_once = estimate()
     strategy._rewrite_wave_size = 1
-    strategy._rewrite_parts_left[request.refusal, strategy.rewrite_prompt(1)] = 1
+    parts, key = strategy._request_parts(
+        messages, groups, strategy.rewrite_prompt(1), "rewrite", request, 1
+    )
+    answered = ("Kept.",) * (len(parts) - 1), False
+    strategy._partial_answers["rewrite"] = {key: answered}
     resumed = estimate()
-    strategy._rewrite_parts_left.clear()
+    strategy._partial_answers["rewrite"] = {"of other settings": answered}
+    not_resumed = estimate()
     strategy._fastest_rewrite = None
     untimed = estimate()
 
-    assert in_waves == 0
+    assert in_waves == not_resumed == 0
     assert whole == at_once == resumed == untimed == pytest.approx(2 * _SHRINK, rel=0.02)
 
 
@@ -904,45 +909,6 @@ async def test_a_rewrite_in_parts_is_timed_by_the_wave(monkeypatch: pytest.Monke
     await strategy._ask_rewrite(_history(1), [], 1, "Rewrite.", "A record.", request)  # pyright: ignore[reportPrivateUsage]
 
     assert strategy._fastest_rewrite == 20.0  # pyright: ignore[reportPrivateUsage]
-
-
-async def test_a_rewrite_the_deadline_pauses_leaves_the_parts_still_to_ask() -> None:
-    messages = _history(_RECORDS)
-    strategy = _strategy(_Summarizer(), budget=100_000)
-    strategy.record_merge_max_records = 4
-    strategy.record_request_input_tokens = 100_000
-    strategy.user_turns.summary_options = {"max_tokens": 64}
-    groups, bodies = strategy._bounded_records(messages, "Rewrite.")  # pyright: ignore[reportPrivateUsage]
-    transcript = composed_module._numbered_records(bodies)  # pyright: ignore[reportPrivateUsage]
-    request = strategy._record_request(messages, groups, transcript, "policy")  # pyright: ignore[reportPrivateUsage]
-    asked: list[str] = []
-    pauses = True
-
-    async def ask(*, transcript: str, **_: Any) -> Any:
-        if pauses and asked:
-            raise composed_module._ChainTimeSpent  # pyright: ignore[reportPrivateUsage]
-        asked.append(transcript)
-        return composed_module._RecordAnswer("Kept.")  # pyright: ignore[reportPrivateUsage]
-
-    setattr(strategy, "_ask", ask)
-    rewrite = partial(
-        strategy._ask_bound_records,  # pyright: ignore[reportPrivateUsage]
-        messages,
-        groups,
-        "Rewrite.",
-        transcript,
-        "rewrite",
-        request,
-    )
-    with pytest.raises(composed_module._ChainTimeSpent):  # pyright: ignore[reportPrivateUsage]
-        await rewrite()
-    left = dict(strategy._rewrite_parts_left)  # pyright: ignore[reportPrivateUsage]
-    pauses = False
-    answer = await rewrite()
-
-    assert answer is not None and len(answer.text) == len(asked) > 2
-    assert left == {(request.refusal, "Rewrite."): len(asked) - 1}
-    assert not strategy._rewrite_parts_left  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.parametrize(
@@ -1063,3 +1029,38 @@ async def test_an_estimate_that_reads_too_much_rules_nothing_out(
     monkeypatch.setattr(composed_module, "fits_summary_input", lambda *_, **__: False)  # pyright: ignore
 
     assert estimate() == pytest.approx(_RECORDS * _SHRINK, rel=0.02)
+
+
+async def test_each_estimate_reads_how_many_requests_the_limiter_admits_now() -> None:
+    strategy = _strategy(_Summarizer(), budget=100_000)
+    admitted, read = [5, 2], []
+
+    def cannot_fit(*_: Any, **__: Any) -> bool:
+        read.append(strategy._rewrite_wave_size)  # pyright: ignore[reportPrivateUsage]
+        return len(read) < 2
+
+    async def unusable(_: list[Message]) -> bool:
+        return False
+
+    setattr(strategy, "_summary_parallelism", lambda: admitted.pop(0))
+    setattr(strategy, "_records_cannot_fit", cannot_fit)
+    setattr(strategy, "_take_ready_answers", unusable)
+
+    assert await strategy._cannot_fit([]) is False  # pyright: ignore[reportPrivateUsage]
+    assert read == [5, 2]
+
+
+async def test_the_bound_behind_a_merge_counts_what_the_records_take_in_the_prompt() -> None:
+    messages = _history(_RECORDS)
+    strategy, _ = _timed(starts=1)
+    limit = 20
+    setattr(strategy, "_record_request_limit", lambda: limit)
+    groups = consolidatable_record_groups(messages)
+    body = strategy.tokenizer.count_tokens(record_bodies(messages, groups)[0])
+    size = _record_size(messages)
+    framing = size / _RECORDS / body
+
+    saved = strategy._estimate_reachable(messages, merges=True, seconds=_LONG)
+
+    assert framing > 1.2, "the premise"
+    assert saved == pytest.approx(size * _SHRINK + limit * framing * _SHRINK, abs=2)

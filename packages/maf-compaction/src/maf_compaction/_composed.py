@@ -3298,8 +3298,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         #: Waves of parts the rewrites asked, and how many requests the limiter lets one hold.
         self._rewrite_waves = 0
         self._rewrite_wave_size = 1
-        #: Parts still to ask of a rewrite the deadline paused, by its refusal key and prompt.
-        self._rewrite_parts_left: dict[tuple[tuple[str, int, str], str], int] = {}
         #: The requests of a rewrite, which gives way to a ready answer until one of them is sent.
         self._unsent_rewrite: list[_SummaryProgress] | None = None
         self._reachable_savings: int | None = None
@@ -6866,7 +6864,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         )
         self._rewrites_deferred = []
         self._rewrites_asked, self._rewrites_refused = {}, {}
-        self._rewrite_wave_size = self._summary_parallelism()
         # A run's later calls carry its loop's reasoning after every record; under "shed" the
         # shed below edits that prefix anyway, so the record steps are not barred from it here.
         with _yielding_when(over_budget=True, policy=self.overflow_policy):
@@ -10219,6 +10216,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         def cost(batch: list[RewriteRecord], number: int) -> RewriteCost | None:
             part_limit = None if cap is None else _record_part_limit(cap)
             left: int | None = None
+            parts = 1
             tokens = sum(record.body for record in batch)
             if (sources := chosen(batch)) is not None:
                 texts = [bodies[index] for index in sources]
@@ -10230,14 +10228,31 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 ) >= number or not self._rewrite_target_fits(texts, number, prompts[number - 1]):
                     return None
                 part_limit = request.part_limit
-                left = self._rewrite_parts_left.get((request.refusal, prompts[number - 1]))
                 # A body sent in parts is sent once, however many records have it.
                 distinct = {
                     bodies[index]: record.body for index, record in zip(sources, batch, strict=True)
                 }
                 tokens = sum(distinct.values())
-            # The fewest parts the partition could find.
-            parts = 1 if part_limit is None else max(1, ceil(tokens / part_limit))
+                if part_limit is not None and self._partial_answers["rewrite"]:
+                    # Only the partition itself tells whether an answered part still counts.
+                    try:
+                        transcripts, key = self._request_parts(
+                            messages,
+                            [groups[index] for index in sources],
+                            prompts[number - 1],
+                            "rewrite",
+                            request,
+                            self._rewrite_wave_size,
+                        )
+                    except (PartitionPaused, _ChainTimeSpent):
+                        pass
+                    else:
+                        answered, _ = self._partial_answers["rewrite"].get(key or "", ((), False))
+                        parts = max(1, len(transcripts))
+                        left = parts - len(answered)
+            if part_limit is not None and left is None:
+                # The fewest parts the partition could find.
+                parts = max(1, ceil(tokens / part_limit))
             if self._fastest_rewrite is None:
                 # Untimed, one rewrite is assumed, however many parts it has.
                 return RewriteCost(1, parts)
@@ -10331,9 +10346,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 saved = sum(sizes) * self._best_record_shrink
                 if self._background is None:
                     starts = min(starts, self.harder_attempts)
+                # A request is limited in the records' bodies, which take more in the prompt.
+                framing = max(
+                    (
+                        sent / max(1, self.tokenizer.count_tokens(body))
+                        for sent, body in zip(sizes, record_bodies(messages, groups), strict=True)
+                    ),
+                    default=1.0,
+                )
                 saved += min(
                     (sum(sizes) - saved) * (1 - (1 - share) ** self.harder_attempts),
-                    starts * self._record_request_limit() * share,
+                    starts * self._record_request_limit() * max(1.0, framing) * share,
                 )
         # Rounded up: this is the most the work could save.
         self._reachable_savings = ceil(saved)
@@ -10388,6 +10411,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         check = partial(
             self._records_cannot_fit, messages, merges=merges, first=first, attempt=attempt
         )
+        # Read on the event loop, and again each time, as other stacks share the limiter.
+        self._rewrite_wave_size = self._summary_parallelism()
         while await off_loop(check):
             taken = await self._take_ready_answers(messages)
             if taken:
@@ -10395,6 +10420,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             if taken is None:
                 self._note_cannot_fit()
                 return True
+            self._rewrite_wave_size = self._summary_parallelism()
         return False
 
     def _note_cannot_fit(self) -> None:
@@ -10479,7 +10505,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         handled: list[Message] = []
         for attempt, prompt in enumerate(prompts, 1):
             self._check_chain_deadline()
-            self._rewrite_wave_size = self._summary_parallelism()
             if attempt > 1:
                 if not self._short_of_target(messages, start):
                     break
@@ -11091,6 +11116,38 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             fits_left = fits_right
         return fits_left
 
+    def _request_parts(
+        self,
+        messages: list[Message],
+        groups: list[dict[str, Any]],
+        prompt: str,
+        operation: RecordReduction,
+        request: _RecordRequest,
+        search_capacity: int,
+    ) -> tuple[list[str], str | None]:
+        """The parts a request over its part limit is sent in, and the key of those answered.
+
+        The key is None when parts answered on an earlier pass may not be reused.
+        """
+        assert request.part_limit is not None
+        transcripts = self._partition_records(
+            list(dict.fromkeys(record_bodies(messages, groups))),
+            request.part_limit,
+            operation,
+            search_capacity=search_capacity if self.run_past_limit_factor is None else 1,
+        )
+        judging = configured(self)
+        if (
+            len(transcripts) < 2
+            or not request.resumable
+            # Unapplied historical parts have no prompt-judgment provenance.
+            or (judging is not None and not judging.reuses_answers)
+        ):
+            return transcripts, None
+        settings = self.configuration_fingerprint()
+        key = json_digest([request.key, prompt, settings, transcripts]) if settings else None
+        return transcripts, key
+
     def _partition_records(
         self, bodies: list[str], limit: int, operation: RecordReduction, *, search_capacity: int
     ) -> list[str]:
@@ -11178,20 +11235,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             )
 
         # Reading the shared limiter can advance its cooldown on the event loop.
-        search_capacity = self._summary_parallelism() if self.run_past_limit_factor is None else 1
-
-        def partition() -> tuple[list[str], str | None]:
-            bodies = list(dict.fromkeys(record_bodies(messages, groups)))
-            transcripts = self._partition_records(
-                bodies, limit, operation, search_capacity=search_capacity
-            )
-            if len(transcripts) < 2 or not request.resumable:
-                return transcripts, None
-            settings = self.configuration_fingerprint()
-            key = json_digest([request.key, prompt, settings, transcripts]) if settings else None
-            return transcripts, key
-
-        transcripts, key = await off_loop(partition)
+        search_capacity = self._summary_parallelism()
+        transcripts, key = await off_loop(
+            self._request_parts, messages, groups, prompt, operation, request, search_capacity
+        )
         if not transcripts:
             return _RecordAnswer([])
         input_limit = self._record_request_limit()
@@ -11207,11 +11254,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 values=listed[0],
             )
         judging = configured(self)
-        if judging is not None and not judging.reuses_answers:
-            key = None  # Unapplied historical parts have no prompt-judgment provenance.
         pending = self._partial_answers[operation]
         prefix, incomplete = pending.pop(key, ((), False)) if key is not None else ((), False)
-        self._rewrite_parts_left.pop((request.refusal, prompt), None)
         parts = list(prefix)
         rows: list[PromptObservation] = []
         if judging is not None and parts:
@@ -11280,11 +11324,6 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 pending[key] = (tuple(parts), incomplete)
                 while len(pending) > self._summary_parallelism():
                     del pending[next(iter(pending))]
-                if operation == "rewrite":
-                    paused = self._rewrite_parts_left
-                    paused[request.refusal, prompt] = len(transcripts) - len(parts)
-                    while len(paused) > len(pending):
-                        del paused[next(iter(paused))]
             raise
         policy = rows[-1].policy_fingerprint if rows else None
         return _RecordAnswer(parts, incomplete, policy, tuple(rows))

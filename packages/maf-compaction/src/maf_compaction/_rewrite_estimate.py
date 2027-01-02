@@ -37,6 +37,18 @@ class RewriteCost(NamedTuple):
     parts: int = 1
 
 
+class _Path(NamedTuple):
+    """How a batch stands after some of its attempts."""
+
+    starts: float
+    #: Where the records no rewrite took begin, behind those the rewrites left.
+    tail: int
+    left: tuple[RewriteRecord, ...] = ()
+    saved: float = 0.0
+    #: The smallest batch an attempt fitted.
+    reached: int | None = None
+
+
 class _ReadsSpent(Exception):
     """The play read as many records as it may."""
 
@@ -94,63 +106,86 @@ class RewritePlay:
             else:
                 cursor += 1
 
-    def _find_spent(self) -> list[int]:
-        return [index for index, record in enumerate(self.records) if record.spent]
+    def _find_spent(self) -> dict[int, list[int]]:
+        """Where the records stand that each attempt was already made on."""
+        return {
+            number: [index for index, record in enumerate(self.records) if record.spent >= number]
+            for number in range(1, self.attempts + 1)
+        }
 
-    def _batch(self, at: int, stop: int, attempt: int) -> tuple[list[RewriteRecord], int]:
+    def _batch(self, at: int, stop: int, attempt: int) -> tuple[tuple[RewriteRecord, ...], int]:
         """Play the attempts from ``attempt`` on the batch at ``at``.
 
         Returns the records its rewrites left, and where the next batch is looked for: behind the
         records they took, or at the first one an attempt did not reach.
         """
-        left: list[RewriteRecord] = []
-        tail = at
-        reached: list[int] = []
+        path = self._follow(_Path(self.starts, at), stop, attempt)
+        self.starts = path.starts
+        self.saved += path.saved
+        return path.left, path.tail if path.left else at + (path.reached or 1)
+
+    def _follow(self, path: _Path, stop: int, attempt: int) -> _Path:
+        """Play the attempts from ``attempt`` on, each accepted unless refusing one saves more.
+
+        An accepted answer can fill the next request with its own parts, where after a refusal a
+        shorter prompt has room for more of the untouched records.
+        """
         for number in range(attempt, self.attempts + 1):
-            size = self._size(left, tail, stop, number)
+            size = self._size(path, stop, number)
             if not size:
                 continue
-            batch = self._run_of(left, tail, size)
-            reached.append(size)
+            path = path._replace(reached=min(size, path.reached or size))
+            batch = self._run_of(path, size)
             if batch[0].spent >= number or (cost := self.cost(batch, number)) is None:
                 continue
-            if cost.waves > self.starts:
+            if cost.waves > path.starts:
                 # It is started and runs out of time.
-                self.starts = 0
-                break
-            self.starts -= cost.waves
+                return path._replace(starts=0)
+            refused = path._replace(starts=path.starts - cost.waves)
             sent = sum(record.sent for record in batch)
-            self.saved += sent * self.share
             part = RewriteRecord(
                 sent=sent * (1 - self.share) / cost.parts,
                 body=sum(record.body for record in batch) * (1 - self.share) / cost.parts,
                 earlier=batch[0].earlier,
                 spent=number,
             )
-            tail += max(0, size - len(left))
-            left = [part] * cost.parts + left[size:]
-        return left, tail if left else at + min(reached, default=1)
+            accepted = refused._replace(
+                tail=path.tail + max(0, size - len(path.left)),
+                left=(part,) * cost.parts + path.left[size:],
+                saved=path.saved + sent * self.share,
+            )
+            if any(
+                self._size(path, stop, later) > size
+                for later in range(number + 1, self.attempts + 1)
+            ):
+                ends = [self._follow(p, stop, number + 1) for p in (accepted, refused)]
+                best = max(ends, key=lambda end: end.saved)
+                return best._replace(starts=max(end.starts for end in ends))
+            path = accepted
+        return path
 
-    def _run_of(self, left: list[RewriteRecord], tail: int, count: int) -> list[RewriteRecord]:
+    def _run_of(self, path: _Path, count: int) -> list[RewriteRecord]:
         """The first ``count`` records of a batch: what its rewrites left, then the untouched."""
-        return left[:count] + self.records[tail : tail + max(0, count - len(left))]
+        rest = max(0, count - len(path.left))
+        return [*path.left[:count], *self.records[path.tail : path.tail + rest]]
 
-    def _size(self, left: list[RewriteRecord], tail: int, stop: int, number: int) -> int:
+    def _size(self, path: _Path, stop: int, number: int) -> int:
         """How many records the request of attempt ``number`` holds."""
+        left, tail = path.left, path.tail
         if not left and tail >= stop:
             return 0
         end = stop if self.most is None else min(stop, tail + self.most)
         side = (left[0] if left else self.records[tail]).earlier
         end = bisect_left(self.records, True, tail, end, key=lambda record: record.earlier != side)
         # The first record of a batch that was asked before only skips the attempt.
-        ahead = tail if left else tail + 1
-        end = next(
-            (i for i in self._spent if ahead <= i < end and self.records[i].spent >= number), end
-        )
+        spent = self._spent[number]
+        ahead = bisect_left(spent, tail if left else tail + 1)
+        if ahead < len(spent):
+            end = min(end, spent[ahead])
         count = len(left) + end - tail
         return prefix_extent(
             count if self.most is None else min(count, self.most),
-            lambda size: self._fits(self._run_of(left, tail, size), number),
+            lambda size: self._fits(self._run_of(path, size), number),
         )[0]
 
     def _fits(self, run: list[RewriteRecord], number: int) -> bool:

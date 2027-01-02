@@ -196,7 +196,8 @@ def test_a_record_an_attempt_was_spent_on_ends_the_batch_for_that_attempt_only()
 
     play.run(first=None, attempt=1, held=False)
 
-    assert asked == [(1, (0,)), (2, (None, 1, 2))]
+    # The last is the second attempt had the first been refused.
+    assert asked == [(1, (0,)), (2, (None, 1, 2)), (2, (0, 1, 2))]
 
 
 def test_what_the_free_batch_absorbed_is_gone_for_a_held_batch_in_front_of_it() -> None:
@@ -231,3 +232,16 @@ def test_a_record_an_attempt_was_spent_on_ends_the_batch_right_behind_a_rewrite_
     play.run(first=None, attempt=1, held=False)
 
     assert asked == [(1, (0, 1)), (2, (None,))]
+
+
+def test_a_refusal_counts_when_it_leaves_room_an_accepted_answer_would_fill() -> None:
+    """Attempt one fits one record, and its two parts would be all that attempt two takes."""
+    play, asked = _play(
+        _records(2), attempts=2, starts=2, cost=RewriteCost(1, parts=2), limits={1: _SIZE}
+    )
+
+    saved = play.run(first=None, attempt=1, held=False)
+
+    assert asked == [(1, (0,)), (2, (None, None)), (2, (0, 1))]
+    assert saved == 2 * _SIZE * _SHARE
+    assert play.starts == 0
