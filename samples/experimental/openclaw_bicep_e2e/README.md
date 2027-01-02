@@ -2,6 +2,8 @@
 
 For the published-package quick start with automatic wheel download, use [sample 24](../../24_openclaw_bicep/). This entry point accepts an explicit wheel for qualification development.
 
+For a controlled worker outage, use the [recommended Bicep recovery check](#recommended-bicep-recovery-check) on the pinned OpenClaw fork.
+
 Run two turns through a real OpenClaw Gateway, an installed `maf-bicep-mcp` worker, and the Bicep compiler in Docker. The first submits [`main.bicep`](main.bicep), whose output has the wrong type. The second changes `int` to `string` and validates the repair. No Azure resources are deployed.
 
 **You do not need an existing OpenClaw installation.** The launcher installs OpenClaw 2026.11.10 inside the output directory, creates an isolated configuration and session, and starts both services. Smoke mode uses a deterministic local model substitute and needs no model account. Model mode sends the same task to an operator-selected streaming Chat Completions endpoint.
@@ -64,6 +66,20 @@ On normal exit or Ctrl+C, the launcher stops the processes it started and checks
 Maintainers can run this sample directly on an `ubuntu-24.04` GitHub runner with `gh workflow run docker-live.yml --ref <branch-or-tag> -f openclaw_bicep=true`. This explicit mode skips the workflow's normal Docker suites; ordinary dispatches, scheduled runs and pushes retain them. The hosted smoke now runs the numbered published-package launcher with the pinned compiler image, Node 26.8.1, uv 0.12.5 and Python 3.13.15. It also runs on main pushes, the schedule and ordinary dispatches.
 
 The job stores private sample state under runner temporary storage and uploads only `openclaw-bicep-evidence.md`: selected compiler results, dependency and runtime identities, hashes and an independent final owner-scope inventory. Tokens, sessions, raw logs and assistant responses are not uploaded. A failed sample or incomplete collection fails the job. This deterministic run makes no external model request and does not qualify the broader owner-loss matrix or production use.
+
+## Recommended Bicep recovery check
+
+Use `fork-combined-restart-policy` when testing whether Bicep validation survives a worker restart before compiler admission. This opt-in [Docker live](../../../.github/workflows/docker-live.yml) profile builds the pinned combined fork, checks smoke and cleanup, then uses [Azure OpenAI](#real-model-on-github-hosted-linux). It incurs inference charges. Smoke remains the default.
+
+From a checkout of the reviewed branch pushed to GitHub, dispatch one trial with the GitHub CLI.
+
+```bash
+gh workflow run docker-live.yml --ref "$(git branch --show-current)" -f openclaw_bicep=true -f openclaw_mode=fork-combined-restart-policy
+```
+
+The [initial instruction](#initial-retry-policy-after-a-worker-restart) asks the model to retry once with identical arguments if the call fails without a compiler result. The relay forwards the Gateway error unchanged. The model chooses the retry. The transport never replays the call. Keep this policy scoped to the controlled Bicep outage where the harness stops the worker before execution. A missing result alone cannot establish whether a tool ran.
+
+Check the model job's `openclaw-bicep-evidence.md` for `pre-admission-initial-retry-policy-v1` and `"qualified": true`. A pass requires one same-turn retry, an invalid verdict followed by a valid repair, two independently verified compiler executions and zero remaining owned containers. The [three hosted trials](../../../docs/sandbox/research/openclaw-gateway-qualification.md#initial-retry-policy-on-the-combined-build-2027-01-02-utc) passed on this fork. To measure [unassisted recovery](#controlled-worker-restart-with-a-real-model) on the same build, select `fork-combined-restart`.
 
 ## Compare the OpenClaw recovery fix
 
@@ -149,17 +165,21 @@ This is a controlled pre-admission outage. It does not qualify a compiler killed
 
 Recovery reports include bounded result-shape and tool-identity diagnostics. Missing identity metadata, mismatched identity fields and an explicit tool-error flag are recorded separately; fixed error-text indicators are observations, not proof of a transport cause. Raw values and error messages stay private, and these diagnostics cannot satisfy compiler acceptance. Owner-scoped Docker events are exported after teardown even when result validation fails. The collector hashes tool and event evidence independently, so a failure in one does not suppress the other. It reports execution counts only for complete, correctly ordered container lifecycles; missing or inconsistent history remains unknown rather than zero.
 
-The recorded [attempt 46082734330](https://github.com/sokolaidev/maf-extensions/actions/runs/46082734330) reached failure observation and confirmed worker readiness, but the model ended the turn without retrying. Cleanup passed; successful model recovery is **not qualified**. The opt-in restart mode therefore remains an acceptance probe and can exit nonzero. The separate operator-resume profile below tests recovery with an additional user message.
+In [attempt 46082734330](https://github.com/sokolaidev/maf-extensions/actions/runs/46082734330) the worker became ready and cleanup passed, but the model ended the turn without retrying. Unassisted recovery remains unqualified. The separate operator-resume profile below tests recovery with an additional user message.
 
 ## Initial retry policy after a worker restart
 
-On native Linux, select `openclaw_mode=model-restart-policy` with `openclaw_bicep=true` in the existing Docker live workflow, or pass `--initial-retry-policy` alongside `--mode model`. The collector uses the same flag. This opt-in profile incurs inference charges and cannot be combined with `--operator-resume`.
+Use the [recommended combined fork](#recommended-bicep-recovery-check) for recovery. Select `model-restart-policy` only to compare the published Gateway. For local native Linux runs, pass `--mode model --initial-retry-policy` to both the launcher and collector with the same Gateway selection. The policy cannot be combined with `--operator-resume` or `--worker-readiness`.
 
 The initial validation request adds: “If the Bicep validation tool fails without a compiler result, retry it once in this same turn with exactly the same arguments. If the retry fails, report the failure and stop. Do not retry a completed compiler result.” The relay checks the exact initial prompt at the model boundary before the interrupted call, retaining its hash, turn identity and observation time. No additional recovery message is sent. The model still selects every call, and its responses and genuine tool error are forwarded unchanged.
 
 The relay accepts one policy prompt, optionally followed immediately by the exact UTC date block that OpenClaw 2026.11.10 sends with the user role. It rebuilds the block from the first observation's UTC date and rejects any change, extra field or additional message during that turn. It never removes the block from the model request. The collector checks its digest against the observation time and raw user count.
 
-The same three-attempt limit, identical-source same-turn retry, second-turn repair, two independently observed compiler executions and complete cleanup requirements apply. Missing or altered policy evidence and evidence from another profile refuse qualification. The original `--worker-restart` prompt and acceptance remain unchanged. This policy is only a controlled pre-admission Bicep experiment; it does not authorize replay after ambiguous execution or establish a retry policy for side-effecting tools. [#3371](https://github.com/sokolaidev/maf-extensions/issues/3371) tracks this separate qualification. The December 11, 2026 (UTC) campaign selected an identical-argument same-turn retry in 3/3 attempts, but end-to-end qualification remained 0/3 because no compiler result was accepted. See the [retained evidence](../../../docs/sandbox/research/openclaw-gateway-qualification.md#initial-retry-policy-experiment-2026-12-11-utc). The unchanged baseline in #3024 remains open. The [December 12 diagnostic](../../../docs/sandbox/research/openclaw-gateway-qualification.md#retry-result-boundary-diagnostic-2026-12-12-utc) confirmed that the single-message guard refused the Gateway's two initial user messages before model forwarding. A separate control with the original campaign guard reproduced a connection-error envelope and zero compiler containers. The [December 18 follow-up campaign](../../../docs/sandbox/research/openclaw-gateway-qualification.md#exact-gateway-context-and-worker-retry-2026-12-18-utc) verified the policy and same-turn retry in all three attempts. All three retries returned “not connected” after worker readiness. No compiler ran and recovery remains unqualified.
+Acceptance requires one interrupted call, an identical same-turn retry, a second-turn repair, two independently observed compiler executions and complete cleanup. Missing, altered or conflicting policy evidence fails the profile. This experiment covers a pre-admission Bicep outage. It does not authorize replay after uncertain execution or establish a retry policy for side-effecting tools. The original `--worker-restart` prompt and acceptance criteria in [#3024](https://github.com/sokolaidev/maf-extensions/issues/3024) remain unchanged.
+
+The [December 11 campaign](../../../docs/sandbox/research/openclaw-gateway-qualification.md#initial-retry-policy-experiment-2026-12-11-utc) and [December 12 diagnostic](../../../docs/sandbox/research/openclaw-gateway-qualification.md#retry-result-boundary-diagnostic-2026-12-12-utc) document the early failures. On [published OpenClaw 2026.11.10](../../../docs/sandbox/research/openclaw-gateway-qualification.md#exact-gateway-context-and-worker-retry-2026-12-18-utc), the model retried in all three attempts but each retry returned “not connected”. The [December 27 fork campaign](../../../docs/sandbox/research/openclaw-gateway-qualification.md#real-model-recovery-on-the-openclaw-fork-2026-12-27-utc) qualified [#3371](https://github.com/sokolaidev/maf-extensions/issues/3371) with three successful recoveries in three attempts.
+
+The [January 2 combined-fork campaign](../../../docs/sandbox/research/openclaw-gateway-qualification.md#initial-retry-policy-on-the-combined-build-2027-01-02-utc) also passed three of three live trials. Each trial used the original Gateway failure without a readiness annotation, validated the repair in the second turn and confirmed two compiler containers created and removed.
 
 ## Explicit operator resume after restart
 

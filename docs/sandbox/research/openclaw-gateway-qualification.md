@@ -9060,3 +9060,43 @@ The collector reported `FileNotFoundError` for missing tool evidence and an empt
 The worker wheel, compiler manifest, runtime versions, provider limits and endpoint, requested model and response model hashes matched the [delivery-only trial](#delivery-evidence-for-a-failed-dispatch-2027-01-01-utc). The Gateway build hashes and model-selected calls differed. One trial per condition cannot establish causality or a retry rate.
 
 **Decision.** Leave #3024 open. The combined build can recover when a caller chooses a retry. The two facts together did not elicit one in this trial. Keep automatic replay disabled. The [explicit initial retry policy](#real-model-recovery-on-the-openclaw-fork-2026-12-27-utc) recovered in three out of three trials on an earlier fork build. Test that policy on the combined build before relying on it there.
+
+### Initial retry policy on the combined build (2027-01-02 UTC)
+
+**Three of three live trials passed.** With one retry instruction in the initial request, the model repeated the interrupted Bicep call in the same turn, obtained an invalid verdict and validated the repair in a second turn. The [delivery-only trial](#delivery-evidence-for-a-failed-dispatch-2027-01-01-utc) and the [readiness trial](#worker-readiness-at-the-retry-decision-2027-01-01-utc) both ended after the first dispatch. The [December campaign](#real-model-recovery-on-the-openclaw-fork-2026-12-27-utc) used the instruction on an earlier fork revision.
+
+**Protocol.** The [candidate commit](https://github.com/sokolaidev/maf-extensions/commit/b553ccd7b2f1a851d301691796fec601d058859a) fixed the count at three sequential Docker live dispatches, including setup failures. The new `fork-combined-restart-policy` option selects [OpenClaw 2026.12.21 at `3f108e1f`](https://github.com/antsok/openclaw/commit/3f108e1f0c6cbbf596f4545dd16044f9e32231e4) and the [existing initial policy](../../../samples/experimental/openclaw_bicep_e2e/README.md#initial-retry-policy-after-a-worker-restart). The policy asks for one same-turn retry with identical arguments if validation fails without a compiler result. A second failure ends the attempt. A completed compiler result must never trigger that retry.
+
+Each job builds the Gateway and runs deterministic smoke before using Azure OpenAI. After the model selects its first Bicep call, the relay stops the worker before compiler admission. It waits for the Gateway to report the failure, restarts the same worker configuration under the same owner, checks readiness and forwards the failure unchanged. The model chooses whether to retry. The relay supplies no readiness annotation, follow-up message or automatic replay.
+
+The relay recorded the policy before stopping the worker. Times are Unix nanoseconds. The delay measures the time from the worker readiness check to the model selecting its retry.
+
+| Trial | Model responses | Policy observed | Worker ready | Retry delay | Verdicts | Docker executions |
+| --- | ---: | ---: | ---: | ---: | --- | ---: |
+| [1](https://github.com/sokolaidev/maf-extensions/actions/runs/53223661753/job/164820052326) | 7 | 1798850401260198986 | 1798850405521808905 | 1.355 s | invalid → valid | 2 |
+| [2](https://github.com/sokolaidev/maf-extensions/actions/runs/53224386589/job/164822393484) | 7 | 1798850803207431419 | 1798850810100591061 | 2.441 s | invalid → valid | 2 |
+| [3](https://github.com/sokolaidev/maf-extensions/actions/runs/53225131632/job/164824826633) | 7 | 1798851127217892977 | 1798851132753304831 | 2.768 s | invalid → valid | 2 |
+
+All three original failures carried `delivery: not_sent` with a wrapped connection refusal. Each retry used identical arguments and a new call ID. The repair used another turn and a third call ID. All 21 model requests completed without provider errors. Independent Docker events showed six compiler containers created and removed, two per trial. Each final owner inventory was empty, all supervised processes stopped and all owner locks were released without cleanup errors.
+
+The Linux jobs used Node 26.8.1, Python 3.13.15, uv 0.12.5, `maf-sandbox` 0.53.1, `maf-sandbox-docker` 0.30.6, `maf-sandbox-bicep` 0.25.1, `maf-sandbox-mcp` 0.3.1 and `mcp` 2.2.0. The relay allowed 32 requests and 4,096 completion tokens per response with reasoning effort `none`.
+
+| Shared input | SHA-256 |
+| --- | --- |
+| Published worker wheel | `36d1af36ef6ed6fc174eeedc34a2c5f9a5e6a670134e0f6682d9c35955b079b1` |
+| Bicep AVM compiler manifest | `d4c5bb86d5fbadbd020abe3fc8dc24c14fd3ee49b442a0e68e1c7519b4294d04` |
+| Initial policy prompt | `2754918c4213f03d550bc6bf4273ff3ad16f639ba48bb343bf7c35c2d1e45700` |
+| Leading UTC context | `6a07e08900f506377442fa211e814c4380d34a5dc32f7d45f329d90baa8b60f0` |
+| Endpoint | `308241e7111832947f4614c87b2bb7f8a135c63fbac6cf5fce09ffa744c635de` |
+| Requested model | `9a7e60cd1c7bb9d5493832103af02aca05272564b29e49852a9a0b5d8d96ec2c` |
+| Response model | `b8be814ffed8fd2f3fc7c660d5f2038c33c02a1d0ed3a6a31e542bb97c23813a` |
+
+Each job rebuilt the same fork commit. The smoke and model build hashes matched within each trial. The table retains SHA-256 digests.
+
+| Trial | Gateway build | Live report | Docker events |
+| --- | --- | --- | --- |
+| 1 | `cc35f5b7b22f587be9ce999a479ab9aa16fe10aa6574b469a70af8b47b41fd58` | `6e740127164f6114e738a08114ddc75268b9ca9ac495ec46bf9ab90c547eba8b` | `36b5fcf79ced444fe43728a587023f1ea7e561905d8bd1d2f63f32978a0dcaff` |
+| 2 | `53eacfe7b89e3a003d2d1b8f60331983103416794ffa452f72a4fa5c06ba2c7f` | `997c0dfc791ccad6c832edb34cf5d52ca7ab2c8f7884576b818e8c1f545908c2` | `cedfef307dedb279fe62d89718d17cdcd5b7240bb5412121eecc2d2af39531a2` |
+| 3 | `48e13d37d29ce9a2924fc6f16954daa7e1249c2164a404d4bdac96602aea3348` | `5fe6d1d423b76fec16041d32af7be6320d9075aa6c8c989e24ea0be3d644683a` | `baf9e4ef3ecc438eaf434d6b64e60cf731f6822a766d416b0a309dd7565819cf` |
+
+**Decision.** The explicit policy works on this combined fork for the controlled pre-admission Bicep outage. Use this profile to check policy-assisted recovery on future builds. Keep [#3024](https://github.com/sokolaidev/maf-extensions/issues/3024) open for the original prompt. Three trials cannot establish a reliability rate or isolate the effect of the instruction. These results do not qualify a published Gateway release, a failure after admission or automatic replay when delivery is uncertain.

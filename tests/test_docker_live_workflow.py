@@ -145,8 +145,10 @@ def test_failure_reporter_serializes_the_shared_tracker_without_locking_workload
 def test_real_model_requires_explicit_dispatch_and_isolates_credentials():
     live = workflow("docker-live.yml")
     option = live[True]["workflow_dispatch"]["inputs"]["openclaw_mode"]
+    assert "fork-combined-restart-policy" in option["description"]
     assert option["default"] == "smoke" and option["options"] == [
         "smoke",
+        "fork-combined-restart-policy",
         "model",
         "model-restart",
         "model-restart-policy",
@@ -164,7 +166,7 @@ def test_real_model_requires_explicit_dispatch_and_isolates_credentials():
     job = live["jobs"]["openclaw-bicep-model"]
     assert job["if"] == (
         "github.event_name == 'workflow_dispatch' && inputs.openclaw_bicep "
-        '&& contains(fromJSON(\'["model", "model-restart", "model-restart-policy", "model-operator-resume", "fork-parent-restart-policy", "fork-fix-restart-policy", "fork-fix-restart", "fork-combined-restart", "fork-ready-restart"]\'), inputs.openclaw_mode)'
+        '&& contains(fromJSON(\'["model", "model-restart", "model-restart-policy", "model-operator-resume", "fork-parent-restart-policy", "fork-fix-restart-policy", "fork-fix-restart", "fork-combined-restart", "fork-combined-restart-policy", "fork-ready-restart"]\'), inputs.openclaw_mode)'
     )
     assert job["env"]["WORKER_RESTART"] == (
         "${{ endsWith(inputs.openclaw_mode, '-restart') && 'true' || 'false' }}"
@@ -280,7 +282,7 @@ def test_fork_smoke_precedes_model_access_and_uses_the_same_checkout():
             assert steps["Run the installed sample"]["if"] == "env.FORK == ''"
         else:
             assert selection == (
-                "${{ (inputs.openclaw_mode == 'fork-combined-restart' || inputs.openclaw_mode == 'fork-ready-restart') && 'both' || "
+                "${{ (startsWith(inputs.openclaw_mode, 'fork-combined-') || inputs.openclaw_mode == 'fork-ready-restart') && 'both' || "
                 "inputs.openclaw_mode == 'fork-parent-restart-policy' && 'parent' || "
                 "startsWith(inputs.openclaw_mode, 'fork-fix-') && 'fix' || '' }}"
             )
