@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -245,3 +246,37 @@ def test_a_refusal_counts_when_it_leaves_room_an_accepted_answer_would_fill() ->
     assert asked == [(1, (0,)), (2, (None, None)), (2, (0, 1))]
     assert saved == 2 * _SIZE * _SHARE
     assert play.starts == 0
+
+
+@pytest.mark.parametrize("first", [None, 0])
+def test_each_outcome_keeps_its_own_time_for_the_batches_behind_it(first: int | None) -> None:
+    """The refusal saves more on the first batch and leaves less time for the second."""
+    records = _records(4, held=(2,) if first is None else (0, 2))
+    records[0].sent = records[1].sent = 120
+    records[2].sent = records[3].sent = 200
+
+    def cost(batch: list[RewriteRecord], attempt: int) -> RewriteCost:
+        untouched = [record.source for record in batch]
+        return RewriteCost(2 if (attempt, untouched) == (2, [0, 1]) else 1, parts=2)
+
+    def fits(run: list[RewriteRecord], attempt: int) -> bool:
+        return len(run) <= attempt
+
+    def play(starts: int) -> float | None:
+        return RewritePlay(
+            [replace(record) for record in records],
+            attempts=2,
+            share=_SHARE,
+            starts=starts,
+            most=2,
+            fits=fits,
+            cost=cost,
+            reads=9_999,
+        ).run(first=first, attempt=1, held=True)
+
+    # The first batch saves 90 in two starts when accepted, 120 in three when refused first. The
+    # second saves 100 in one start, and 200 in two when refused first.
+    assert play(2) == 90
+    assert play(3) == 90 + 100
+    assert play(4) == 90 + 200
+    assert play(5) == 120 + 200

@@ -10237,19 +10237,24 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     # Only the partition itself tells whether an answered part still counts.
                     try:
                         transcripts, key = self._request_parts(
-                            messages,
-                            [groups[index] for index in sources],
+                            texts,
                             prompts[number - 1],
                             "rewrite",
                             request,
                             self._rewrite_wave_size,
+                            remember=False,
                         )
                     except (PartitionPaused, _ChainTimeSpent):
                         pass
                     else:
+                        if not transcripts:
+                            return None
                         answered, _ = self._partial_answers["rewrite"].get(key or "", ((), False))
-                        parts = max(1, len(transcripts))
+                        parts = len(transcripts)
                         left = parts - len(answered)
+            if part_limit == 0:
+                # No part can hold anything, so nothing would be sent.
+                return None
             if part_limit is not None and left is None:
                 # The fewest parts the partition could find.
                 parts = max(1, ceil(tokens / part_limit))
@@ -11118,23 +11123,26 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
 
     def _request_parts(
         self,
-        messages: list[Message],
-        groups: list[dict[str, Any]],
+        bodies: list[str],
         prompt: str,
         operation: RecordReduction,
         request: _RecordRequest,
         search_capacity: int,
+        *,
+        remember: bool = True,
     ) -> tuple[list[str], str | None]:
         """The parts a request over its part limit is sent in, and the key of those answered.
 
-        The key is None when parts answered on an earlier pass may not be reused.
+        The key is None when parts answered on an earlier pass may not be reused. ``remember``
+        keeps the partition search for the next request, in place of an older one.
         """
         assert request.part_limit is not None
         transcripts = self._partition_records(
-            list(dict.fromkeys(record_bodies(messages, groups))),
+            list(dict.fromkeys(bodies)),
             request.part_limit,
             operation,
             search_capacity=search_capacity if self.run_past_limit_factor is None else 1,
+            remember=remember,
         )
         judging = configured(self)
         if (
@@ -11149,7 +11157,13 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         return transcripts, key
 
     def _partition_records(
-        self, bodies: list[str], limit: int, operation: RecordReduction, *, search_capacity: int
+        self,
+        bodies: list[str],
+        limit: int,
+        operation: RecordReduction,
+        *,
+        search_capacity: int,
+        remember: bool = True,
     ) -> list[str]:
         def count(text: str) -> int:
             self._check_chain_deadline()
@@ -11181,7 +11195,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         try:
             return record_parts(bodies, count, limit, search=search, probes=_MAX_BATCH_PROBES)
         finally:
-            if search.links:
+            if search.links and remember:
                 # A completed plan can be needed again if a later request hits its deadline.
                 with self._merge_event_lock:
                     searches.pop(key, None)
@@ -11236,9 +11250,12 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
 
         # Reading the shared limiter can advance its cooldown on the event loop.
         search_capacity = self._summary_parallelism()
-        transcripts, key = await off_loop(
-            self._request_parts, messages, groups, prompt, operation, request, search_capacity
-        )
+
+        def partition() -> tuple[list[str], str | None]:
+            bodies = record_bodies(messages, groups)
+            return self._request_parts(bodies, prompt, operation, request, search_capacity)
+
+        transcripts, key = await off_loop(partition)
         if not transcripts:
             return _RecordAnswer([])
         input_limit = self._record_request_limit()

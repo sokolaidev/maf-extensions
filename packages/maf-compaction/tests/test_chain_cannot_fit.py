@@ -780,9 +780,7 @@ async def test_a_rewrite_in_parts_needs_time_for_each_wave_of_them() -> None:
     strategy._rewrite_wave_size = 1_000
     at_once = estimate()
     strategy._rewrite_wave_size = 1
-    parts, key = strategy._request_parts(
-        messages, groups, strategy.rewrite_prompt(1), "rewrite", request, 1
-    )
+    parts, key = strategy._request_parts(bodies, strategy.rewrite_prompt(1), "rewrite", request, 1)
     answered = ("Kept.",) * (len(parts) - 1), False
     strategy._partial_answers["rewrite"] = {key: answered}
     resumed = estimate()
@@ -1064,3 +1062,49 @@ async def test_the_bound_behind_a_merge_counts_what_the_records_take_in_the_prom
 
     assert framing > 1.2, "the premise"
     assert saved == pytest.approx(size * _SHRINK + limit * framing * _SHRINK, abs=2)
+
+
+@pytest.mark.parametrize("kept", [True, False])
+async def test_a_rewrite_no_part_can_hold_leaves_its_time_to_others(
+    kept: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    strategy, estimate = _timed(starts=1)
+    strategy.user_turns.summary_options = {"max_tokens": 1 if not kept else 64}
+    if kept:
+        strategy._partial_answers["rewrite"] = {"another": (("Kept.",), False)}
+        monkeypatch.setattr(composed_module, "record_parts", lambda *_, **__: [])  # pyright: ignore
+    else:
+        assert composed_module._record_part_limit(1) == 0, "the premise"  # pyright: ignore[reportPrivateUsage]
+
+    assert estimate() == 0
+
+
+async def test_an_estimate_matches_the_bodies_once_and_leaves_the_partition_searches_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    strategy, estimate = _timed(starts=99, held=0)
+    strategy.user_turns.summary_options = {"max_tokens": 64}
+    strategy.run_past_limit_factor = None
+    strategy._partial_answers["rewrite"] = {"another": (("Kept.",), False)}
+    paused = {"the sender's": composed_module.PartitionSearch()}
+    strategy._partition_searches["rewrite"] = dict(paused)
+    matched: list[int] = []
+    bodies, parts = composed_module.record_bodies, composed_module.record_parts
+    searched: list[Any] = []
+
+    def matching(messages: list[Message], groups: Any) -> list[str]:
+        matched.append(len(groups))
+        return bodies(messages, groups)
+
+    def searching(*args: Any, **options: Any) -> list[str]:
+        searched.append(options["search"])
+        options["search"].links.append((0, 1))
+        return parts(*args, **options | {"search": composed_module.PartitionSearch()})
+
+    monkeypatch.setattr(composed_module, "record_bodies", matching)
+    monkeypatch.setattr(composed_module, "record_parts", searching)
+    assert estimate() > 0
+
+    assert matched == [_RECORDS]
+    assert searched, "the premise: each of them had links to keep"
+    assert strategy._partition_searches["rewrite"] == paused
