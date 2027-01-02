@@ -47,6 +47,7 @@ def observations(
     mode: str = "smoke",
     *,
     worker_restart: bool = False,
+    worker_readiness: bool = False,
     operator_resume: bool = False,
     initial_retry_policy: bool = False,
     build: dict[str, str] | None = None,
@@ -185,13 +186,13 @@ def observations(
             )
         )
     recovery = report.get("recovery")
-    if worker_restart or operator_resume or initial_retry_policy:
+    if worker_restart or operator_resume or initial_retry_policy or worker_readiness:
         if isinstance(recovery, dict):
             public["recovery"] = {
                 key: recovery.get(key)
                 for key in ("profile", "attempts", "failed_attempts", "same_turn_retry")
             }
-            if initial_retry_policy:
+            if initial_retry_policy or worker_readiness:
                 diagnostic = recovery.get("policy_diagnostic", {})
                 public["recovery"]["policy_diagnostic"] = {
                     key: diagnostic.get(key)
@@ -265,6 +266,8 @@ def observations(
                     if key in event
                 }
                 signal = event.get("signal")
+                if worker_readiness and event.get("event") == "worker_ready":
+                    observed["readiness_attached"] = event.get("readiness_attached") is True
                 if event.get("event") == "failure_observed" and isinstance(signal, dict):
                     observed["signal"] = {
                         key: signal[key] for key in FAILURE_SIGNALS if type(signal.get(key)) is bool
@@ -274,16 +277,20 @@ def observations(
             operator_resume_accepted(recovery)
             if operator_resume
             else recovery_accepted(
-                recovery, initial_retry_policy=initial_retry_policy, fork=build is not None
+                recovery,
+                initial_retry_policy=initial_retry_policy,
+                worker_readiness=worker_readiness,
+                fork=build is not None,
             )
         )
         accepted = (
             accepted
             and mode == "model"
-            and not (operator_resume and initial_retry_policy)
+            and sum((operator_resume, initial_retry_policy, worker_readiness)) <= 1
+            and (not worker_readiness or worker_restart)
             and profile_accepted
         )
-        if initial_retry_policy and accepted:
+        if (initial_retry_policy or worker_readiness) and accepted:
             assert isinstance(recovery, dict)
             expected_count = 1 if recovery["policy_check"]["context_sha256"] is None else 2
             accepted = initial_user_count == expected_count
@@ -304,7 +311,11 @@ def observations(
 
 
 def recovery_accepted(
-    recovery: Any, *, initial_retry_policy: bool = False, fork: bool = False
+    recovery: Any,
+    *,
+    initial_retry_policy: bool = False,
+    worker_readiness: bool = False,
+    fork: bool = False,
 ) -> bool:
     """Require the bounded fault sequence and two disposed compiler executions."""
     if not isinstance(recovery, dict):
@@ -330,15 +341,45 @@ def recovery_accepted(
     turns = [events[index].get("turn") for index in (0, 1, 3, 4)]
     hashes = [*identities, *turns, events[1].get("message_sha256")]
     policy = recovery.get("policy_check")
-    if initial_retry_policy:
+    if worker_readiness:
+        signal = events[1].get("signal")
+        annotated = events[2].get("message_sha256")
+        if (
+            not fork
+            or initial_retry_policy
+            or events[2].get("readiness_attached") is not True
+            or annotated == events[1].get("message_sha256")
+            or not isinstance(signal, dict)
+            or signal.get("dispatch_error") is not True
+            or signal.get("delivery_not_sent") is not True
+            or signal.get("external_api") is not True
+            or signal.get("delivery_unknown") is not False
+            or signal.get("result_present") is not False
+        ):
+            return False
+        hashes.append(annotated)
+        expected_profile = "pre-admission-worker-readiness-v1"
+    else:
+        if "readiness_attached" in events[2] or "message_sha256" in events[2]:
+            return False
+        expected_profile = (
+            "pre-admission-initial-retry-policy-v1"
+            if initial_retry_policy
+            else "pre-admission-worker-restart-v1"
+        )
+    if initial_retry_policy or worker_readiness:
+        expected_prompt = (
+            "63bdcc4b56459548376b30c7c672c95d13fc8893329ae81314d00fe11ecb95c3"
+            if worker_readiness
+            else "2754918c4213f03d550bc6bf4273ff3ad16f639ba48bb343bf7c35c2d1e45700"
+        )
         if (
             recovery.get("resume_check") is not None
             or not isinstance(policy, dict)
             or policy.get("content_format")
             not in {"text", "text-block", "timestamped-text", "timestamped-text-block"}
             or policy.get("turn") != turns[0]
-            or policy.get("prompt_sha256")
-            != "2754918c4213f03d550bc6bf4273ff3ad16f639ba48bb343bf7c35c2d1e45700"
+            or policy.get("prompt_sha256") != expected_prompt
             or (
                 policy.get("runtime_sha256") is not None
                 and (
@@ -377,12 +418,7 @@ def recovery_accepted(
     elif policy is not None:
         return False
     return (
-        recovery.get("profile")
-        == (
-            "pre-admission-initial-retry-policy-v1"
-            if initial_retry_policy
-            else "pre-admission-worker-restart-v1"
-        )
+        recovery.get("profile") == expected_profile
         and type(recovery.get("attempts")) is int
         and recovery["attempts"] == 3
         and type(recovery.get("failed_attempts")) is int
@@ -510,6 +546,7 @@ def collect(
     mode: str = "smoke",
     *,
     worker_restart: bool = False,
+    worker_readiness: bool = False,
     operator_resume: bool = False,
     initial_retry_policy: bool = False,
     build: dict[str, str] | None = None,
@@ -521,6 +558,7 @@ def collect(
         report,
         mode,
         worker_restart=worker_restart,
+        worker_readiness=worker_readiness,
         operator_resume=operator_resume,
         initial_retry_policy=initial_retry_policy,
         build=build,
@@ -597,6 +635,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mode", choices=("smoke", "model"), default="smoke")
     parser.add_argument("--worker-restart", action="store_true")
+    parser.add_argument("--worker-readiness", action="store_true")
     parser.add_argument("--operator-resume", action="store_true")
     parser.add_argument("--initial-retry-policy", action="store_true")
     parser.add_argument(
@@ -605,6 +644,14 @@ def main() -> int:
     parser.add_argument("--fork", choices=("parent", "fix", "main", "early", "both", "ping"))
     parser.add_argument("--openclaw", type=Path)
     args = parser.parse_args()
+    if args.worker_readiness and (
+        args.fork != "both"
+        or args.mode != "model"
+        or not args.worker_restart
+        or args.operator_resume
+        or args.initial_retry_policy
+    ):
+        parser.error("Worker readiness requires the combined direct restart profile")
     if bool(args.fork) != bool(args.openclaw) or (args.fork and args.published):
         parser.error("Use --fork and --openclaw together without --published")
     evidence: dict[str, Any] = {"qualified": False}
@@ -644,6 +691,8 @@ def main() -> int:
         build = None
         if args.fork:
             evidence["profile"] = f"fork-{args.fork}-{args.mode}"
+            if args.worker_readiness:
+                evidence["profile"] = "fork-ready-restart"
             build = json.loads(
                 command(
                     sys.executable,
@@ -657,6 +706,7 @@ def main() -> int:
             root,
             args.mode,
             worker_restart=args.worker_restart,
+            worker_readiness=args.worker_readiness,
             operator_resume=args.operator_resume,
             initial_retry_policy=args.initial_retry_policy,
             build=build,

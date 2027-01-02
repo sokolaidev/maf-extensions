@@ -135,15 +135,28 @@ export function checkScripted(report, variant, timing) {
   assert.equal(report.owner_lock_released, true);
   assert.deepEqual(report.cleanup_errors, []);
   const recovery = report.recovery;
-  assert.equal(recovery.profile, "scripted-worker-restart-v1");
+  const ready = timing === "ready";
+  assert.equal(recovery.profile, ready ? "scripted-worker-readiness-v1" : "scripted-worker-restart-v1");
   assert.equal(recovery.policy_check.prompt_sha256,
     "63bdcc4b56459548376b30c7c672c95d13fc8893329ae81314d00fe11ecb95c3");
   assert.deepEqual(recovery.events.slice(0, 4).map((event) => event.event),
     ["worker_stopped", "failure_observed", "worker_ready", "retry_selected"]);
   const signal = recovery.events[1].signal;
   assert.ok(failureSignals.every((key) => typeof signal[key] === "boolean"), "missing failure signal");
-  assert.equal(signal.delivery_not_sent, variant === "both" && timing === "expiry");
-  assert.equal(signal.delivery_unknown, variant === "both" && timing !== "expiry");
+  const direct = timing === "expiry" || ready;
+  assert.equal(signal.delivery_not_sent, variant === "both" && direct);
+  assert.equal(signal.delivery_unknown, variant === "both" && !direct);
+  const observation = recovery.events[2];
+  if (ready) {
+    assert.equal(variant, "both");
+    assert.equal(observation.readiness_attached, true);
+    assert.match(observation.message_sha256, /^[a-f0-9]{64}$/);
+    assert.match(recovery.events[1].message_sha256, /^[a-f0-9]{64}$/);
+    assert.notEqual(observation.message_sha256, recovery.events[1].message_sha256);
+  } else {
+    assert.equal(observation.readiness_attached, undefined);
+    assert.equal(observation.message_sha256, undefined);
+  }
   if (variant === "both") {
     assert.ok(signal.dispatch_error && signal.external_api && !signal.result_present);
   }
@@ -157,7 +170,7 @@ if (import.meta.main) {
   const observed = checkScripted(report, variant, timing);
   console.log(variant, timing, "interrupted message indicators", observed.join(",") || "none");
   const recovered = checkWire(
-    variant, timing, readFileSync(join(root, "wire.log"), "utf8"),
+    variant, timing === "ready" ? "expiry" : timing, readFileSync(join(root, "wire.log"), "utf8"),
     existsSync(gate) ? readFileSync(gate, "utf8") : undefined,
   );
   checkReport(report, recovered, status);

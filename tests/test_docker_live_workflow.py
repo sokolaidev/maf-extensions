@@ -159,14 +159,18 @@ def test_real_model_requires_explicit_dispatch_and_isolates_credentials():
         "fork-fix-restart",
         "scripted-comparison",
         "fork-combined-restart",
+        "fork-ready-restart",
     ]
     job = live["jobs"]["openclaw-bicep-model"]
     assert job["if"] == (
         "github.event_name == 'workflow_dispatch' && inputs.openclaw_bicep "
-        '&& contains(fromJSON(\'["model", "model-restart", "model-restart-policy", "model-operator-resume", "fork-parent-restart-policy", "fork-fix-restart-policy", "fork-fix-restart", "fork-combined-restart"]\'), inputs.openclaw_mode)'
+        '&& contains(fromJSON(\'["model", "model-restart", "model-restart-policy", "model-operator-resume", "fork-parent-restart-policy", "fork-fix-restart-policy", "fork-fix-restart", "fork-combined-restart", "fork-ready-restart"]\'), inputs.openclaw_mode)'
     )
     assert job["env"]["WORKER_RESTART"] == (
         "${{ endsWith(inputs.openclaw_mode, '-restart') && 'true' || 'false' }}"
+    )
+    assert job["env"]["WORKER_READINESS"] == (
+        "${{ inputs.openclaw_mode == 'fork-ready-restart' && 'true' || 'false' }}"
     )
     assert job["env"]["INITIAL_RETRY_POLICY"] == (
         "${{ endsWith(inputs.openclaw_mode, '-restart-policy') && 'true' || 'false' }}"
@@ -202,6 +206,10 @@ def test_real_model_requires_explicit_dispatch_and_isolates_credentials():
         )
         assert (
             'if [ "$INITIAL_RETRY_POLICY" = true ]; then restart_args+=(--initial-retry-policy); fi'
+            in step["run"]
+        )
+        assert (
+            'if [ "$WORKER_READINESS" = true ]; then restart_args+=(--worker-readiness); fi'
             in step["run"]
         )
         assert '"${restart_args[@]}"' in step["run"]
@@ -272,7 +280,7 @@ def test_fork_smoke_precedes_model_access_and_uses_the_same_checkout():
             assert steps["Run the installed sample"]["if"] == "env.FORK == ''"
         else:
             assert selection == (
-                "${{ inputs.openclaw_mode == 'fork-combined-restart' && 'both' || "
+                "${{ (inputs.openclaw_mode == 'fork-combined-restart' || inputs.openclaw_mode == 'fork-ready-restart') && 'both' || "
                 "inputs.openclaw_mode == 'fork-parent-restart-policy' && 'parent' || "
                 "startsWith(inputs.openclaw_mode, 'fork-fix-') && 'fix' || '' }}"
             )
@@ -348,5 +356,6 @@ def test_scripted_comparison_checks_every_timing_before_exiting(tmp_path, fault)
     assert result.returncode == (0 if fault == "none" else 1)
     assert "checked earlyrepeat 1" in result.stdout
     assert "checked expiry 0" in result.stdout
+    assert "checked ready 0" in result.stdout
     if fault != "missing-wire":
         assert "checked immediate 0" in result.stdout

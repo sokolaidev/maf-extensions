@@ -87,7 +87,7 @@ All real-model fork modes run smoke and independently check cleanup on the same 
 
 ### Compare worker restart timing
 
-Both comparison profiles use the same Bicep AVM image digest pinned in the [Docker live workflow](../../../.github/workflows/docker-live.yml). A new branch release leaves this comparison unchanged.
+The comparison profiles use the same Bicep AVM image digest pinned in the [Docker live workflow](../../../.github/workflows/docker-live.yml). A new branch release leaves this comparison unchanged.
 
 The scripted trials verify the original validation prompt without a retry instruction. The local provider chooses the retry. Each trial prints the names of the true indicators observed in the interrupted tool message before the worker restarts. These describe what the Gateway sent. They cannot establish whether a request reached the worker or whether repeating it would be safe. The real-model report records the same fixed indicators on the failure event without forwarding any extra instructions.
 
@@ -96,6 +96,14 @@ Select `scripted-comparison` to run four pinned Gateway builds in separate Linux
 The [combined build](https://github.com/antsok/openclaw/commit/3f108e1f0c6cbbf596f4545dd16044f9e32231e4) also reports delivery on HTTP tool failures. The scripted check expects `delivery_not_sent` for a direct connection refusal and `delivery_unknown` when the proxy accepts the request and loses the response. A connection reset remains uncertain. Neither value says that the worker is ready or authorizes a replay.
 
 Select `fork-combined-restart` for one real-model trial of that build with the original prompt. This profile incurs Azure OpenAI charges. The model decides whether to retry. It receives no additional retry instruction, and the scripted provider and notification gate are disabled.
+
+### Tell the model when the replacement worker is ready
+
+Select `fork-ready-restart` for a separate, billable Azure OpenAI trial on the combined build. It adds `--worker-readiness` to the original-prompt worker restart. The relay waits for the Gateway's failed dispatch with top-level `delivery: not_sent` and restarts the worker under the same owner. After checking that the owner has no compiler containers, it confirms the replacement's authenticated `GET /ready` returns 200 and that the sample processes are still running.
+
+The relay adds `"worker_ready": true` to that tool message for the next model decision only. The original error and user prompt stay intact. The observation says the worker answered a probe at that instant. It neither guarantees a working Gateway session nor authorizes replay. Unknown delivery, an unexpected message shape or a failed check stops the experiment. The model still chooses every call.
+
+The `scripted-comparison` job for the combined build also runs a fourth trial, `ready`, with the same direct connection refusal and notification ordering as `expiry`. Compare these two trials to check that the annotation preserves the scripted recovery path. Both readiness profiles record separate hashes for the received and annotated messages. Neither qualifies [#3024](https://github.com/sokolaidev/maf-extensions/issues/3024), which requires forwarding the original tool message unchanged.
 
 ## Optional real model
 

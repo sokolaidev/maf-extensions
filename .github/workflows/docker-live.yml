@@ -17,7 +17,7 @@ on:
       openclaw_mode:
         description: "OpenClaw profile (model and fork restart profiles incur Azure OpenAI charges)"
         type: choice
-        options: [smoke, model, model-restart, model-restart-policy, model-operator-resume, owner-loss, fork-parent-smoke, fork-fix-smoke, fork-parent-restart-policy, fork-fix-restart-policy, fork-fix-restart, scripted-comparison, fork-combined-restart]
+        options: [smoke, model, model-restart, model-restart-policy, model-operator-resume, owner-loss, fork-parent-smoke, fork-fix-smoke, fork-parent-restart-policy, fork-fix-restart-policy, fork-fix-restart, scripted-comparison, fork-combined-restart, fork-ready-restart]
         default: smoke
 
 permissions:
@@ -477,13 +477,18 @@ jobs:
           set -euo pipefail
           sample=samples/experimental/openclaw_bicep_e2e
           failed=0
-          for timing in immediate earlyrepeat expiry; do
+          for timing in immediate earlyrepeat expiry ready; do
+            trial_args=(--scripted-retry "$timing")
+            if [ "$timing" = ready ]; then
+              if [ "$FORK" != both ]; then continue; fi
+              trial_args=(--scripted-retry expiry --worker-readiness)
+            fi
             trial="$RUNNER_TEMP/$timing"
             status=0
             uv run --no-project --python 3.13.15 "$sample/agent.py" \
               --fork "$FORK" --openclaw "$RUNNER_TEMP/gateway" --image "$BICEP_IMAGE" \
               --wheel "$RUNNER_TEMP/openclaw-wheel/maf_sandbox_mcp-0.3.1-py3-none-any.whl" \
-              --scripted-retry "$timing" --output "$trial" || status=$?
+              "${trial_args[@]}" --output "$trial" || status=$?
             echo "Scripted trial $timing exited with $status"
             if ! cat "$trial/wire.log" || ! node scripts/experiments/openclaw_gateway_restart/check-trial.mjs "$FORK" "$timing" "$trial" "$status"; then
               echo "::error::Scripted trial $timing failed verification (agent exit $status)"
@@ -494,7 +499,7 @@ jobs:
 
   openclaw-bicep-model:
     name: OpenClaw real-model Gateway-to-Docker
-    if: github.event_name == 'workflow_dispatch' && inputs.openclaw_bicep && contains(fromJSON('["model", "model-restart", "model-restart-policy", "model-operator-resume", "fork-parent-restart-policy", "fork-fix-restart-policy", "fork-fix-restart", "fork-combined-restart"]'), inputs.openclaw_mode)
+    if: github.event_name == 'workflow_dispatch' && inputs.openclaw_bicep && contains(fromJSON('["model", "model-restart", "model-restart-policy", "model-operator-resume", "fork-parent-restart-policy", "fork-fix-restart-policy", "fork-fix-restart", "fork-combined-restart", "fork-ready-restart"]'), inputs.openclaw_mode)
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ startsWith(inputs.openclaw_mode, 'fork-') && 80 || 25 }}
     environment: live-verify
@@ -503,8 +508,9 @@ jobs:
       attestations: read
       id-token: write
     env:
-      FORK: ${{ inputs.openclaw_mode == 'fork-combined-restart' && 'both' || inputs.openclaw_mode == 'fork-parent-restart-policy' && 'parent' || startsWith(inputs.openclaw_mode, 'fork-fix-') && 'fix' || '' }}
+      FORK: ${{ (inputs.openclaw_mode == 'fork-combined-restart' || inputs.openclaw_mode == 'fork-ready-restart') && 'both' || inputs.openclaw_mode == 'fork-parent-restart-policy' && 'parent' || startsWith(inputs.openclaw_mode, 'fork-fix-') && 'fix' || '' }}
       WORKER_RESTART: ${{ endsWith(inputs.openclaw_mode, '-restart') && 'true' || 'false' }}
+      WORKER_READINESS: ${{ inputs.openclaw_mode == 'fork-ready-restart' && 'true' || 'false' }}
       INITIAL_RETRY_POLICY: ${{ endsWith(inputs.openclaw_mode, '-restart-policy') && 'true' || 'false' }}
       OPERATOR_RESUME: ${{ inputs.openclaw_mode == 'model-operator-resume' && 'true' || 'false' }}
     steps:
@@ -574,6 +580,7 @@ jobs:
           restart_args=()
           if [ -n "$FORK" ]; then restart_args+=(--fork "$FORK" --openclaw "$RUNNER_TEMP/gateway"); fi
           if [ "$WORKER_RESTART" = true ]; then restart_args+=(--worker-restart); fi
+          if [ "$WORKER_READINESS" = true ]; then restart_args+=(--worker-readiness); fi
           if [ "$OPERATOR_RESUME" = true ]; then restart_args+=(--operator-resume); fi
           if [ "$INITIAL_RETRY_POLICY" = true ]; then restart_args+=(--initial-retry-policy); fi
           uv run --no-project --python 3.13.15 samples/experimental/openclaw_bicep_e2e/agent.py \
@@ -585,6 +592,7 @@ jobs:
           restart_args=()
           if [ -n "$FORK" ]; then restart_args+=(--fork "$FORK" --openclaw "$RUNNER_TEMP/gateway"); fi
           if [ "$WORKER_RESTART" = true ]; then restart_args+=(--worker-restart); fi
+          if [ "$WORKER_READINESS" = true ]; then restart_args+=(--worker-readiness); fi
           if [ "$OPERATOR_RESUME" = true ]; then restart_args+=(--operator-resume); fi
           if [ "$INITIAL_RETRY_POLICY" = true ]; then restart_args+=(--initial-retry-policy); fi
           status=0

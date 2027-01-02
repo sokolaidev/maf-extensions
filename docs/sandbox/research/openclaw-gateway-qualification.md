@@ -9026,3 +9026,37 @@ The collector reported `FileNotFoundError` for the missing tool evidence. The Do
 | Live report SHA-256 | `3eaab79c59090fb0f38c5aa57b55d0a0bd9955404b0a80d650975382a64ba624` |
 
 **Decision.** Leave [#3024](https://github.com/sokolaidev/maf-extensions/issues/3024) open. The field distinguishes the two controlled delivery outcomes. It did not elicit a retry in this trial. The trial cannot explain the model's decision or measure a retry rate. Keep automatic replay disabled. For hosts that require a retry, the [initial retry policy](#fixed-three-attempt-initial-policy-campaign) has separate evidence on an earlier build. A future unassisted trial should test a new decision input, such as a fresh Gateway observation that the tool is available again, without inferring readiness from the delivery field.
+
+### Worker readiness at the retry decision (2027-01-01 UTC)
+
+**Question.** Does the model retry when it learns both that the first dispatch was never sent and that the replacement worker has since answered a readiness probe? In the [delivery-only trial](#delivery-evidence-for-a-failed-dispatch-2027-01-01-utc), the model saw the first fact and stopped.
+
+**Who knows the worker is ready?** The Gateway produces the failure while the worker is still down. The [experimental relay](https://github.com/sokolaidev/maf-extensions/blob/3b607d712b80a28620c1307acdd4af70a5a3c8e9/samples/experimental/openclaw_bicep_e2e/_worker_restart.py) sees that failure before it restarts the worker. It requires a matching call and turn, a wrapped dispatch error and top-level `delivery: not_sent` from the [pinned fork](https://github.com/antsok/openclaw/commit/3f108e1f0c6cbbf596f4545dd16044f9e32231e4). The [sample](https://github.com/sokolaidev/maf-extensions/blob/3b607d712b80a28620c1307acdd4af70a5a3c8e9/samples/experimental/openclaw_bicep_e2e/agent.py) verifies the same owner, an empty owner-scoped container inventory, a fresh authenticated HTTP 200 from `/ready` and live sample processes. Only then does the relay append `"worker_ready": true` to that failure for the next model decision. The prompt and error text stay intact. The relay supplies no retry instruction.
+
+This is a point-in-time worker observation. The probe does not exercise Gateway discovery or the compiler. The model still decides whether to retry. Because the relay changes the message, even a successful trial cannot qualify [#3024](https://github.com/sokolaidev/maf-extensions/issues/3024).
+
+**Scripted comparison.** [Docker live 53209436787](https://github.com/sokolaidev/maf-extensions/actions/runs/53209436787) passed all four smoke checks and all 13 expected outcomes with cleanup. No external model participated. On the [combined build](https://github.com/sokolaidev/maf-extensions/actions/runs/53209436787/job/164774645176), both proxy trials retained `unknown`. Both direct refusals produced `not_sent`. The two direct trials differed in whether the relay attached readiness. The local provider chose the same retry in each.
+
+| Combined build, direct refusal | Failure to notification 404 | 404 to scripted retry selection | New session |
+| --- | ---: | ---: | --- |
+| `expiry`, original message | 2,310 ms | 7 ms | Two successful tool responses |
+| `ready`, annotated message | 2,344 ms | 7 ms | Two successful tool responses |
+
+Each trace shows the stale session's DELETE returning 404 and the replacement session's final DELETE ending in a transport error. Process shutdown, owner release and container cleanup were checked separately. Neither trace proves a graceful MCP disconnect. The scripted build SHA-256 was `72e7e91990d9d96fa7615af63e63b0b30d4f9b5cbb0ce8d8a3b8d0da9c04c87a`.
+
+**One real-model trial, no retry.** [Docker live 53210330447, attempt 1](https://github.com/sokolaidev/maf-extensions/actions/runs/53210330447/job/164777469167) ran `fork-ready-restart` on the same harness commit and a separate build of the same fork revision. Smoke produced both compiler verdicts. In the live trial, the relay verified the original prompt, observed the failed dispatch with `not_sent` and attached readiness about 769 ms later. Four provider requests completed without provider errors. The model chose one tool search, one tool description and one dispatch. There was no second dispatch. The first turn ended with `missing-tool-result` and no compiler verdict.
+
+The collector reported `FileNotFoundError` for missing tool evidence and an empty Docker event log. Execution counts remain unknown. The sample processes stopped, the owner lock was released and an independent final query found no owned containers.
+
+| Live trial evidence | SHA-256 |
+| --- | --- |
+| Gateway build, smoke and live | `e75a2f518b945698c95ab4a38144eca1547881083fd6302bd53050c723c5cd5f` |
+| Original validation prompt | `63bdcc4b56459548376b30c7c672c95d13fc8893329ae81314d00fe11ecb95c3` |
+| Failure received from Gateway | `6687769dc526e38143865300dc860d924851a747e85ec3b8b6bfccb2e8ed85e0` |
+| Failure with worker readiness | `1a2a8d23f1ee6abf923668e810926540f38556cdaa0a57b520270897256b108c` |
+| Smoke report | `6d0a50a15113bc8cb2c5375b8a7b2e9fc9452102a40f102500a89ce6a3ae2c83` |
+| Live report | `e64d6675281c418547ff4fb7e6a887a1d0fa651f20e2f62bf43d7f5c8cae583b` |
+
+The worker wheel, compiler manifest, runtime versions, provider limits and endpoint, requested model and response model hashes matched the [delivery-only trial](#delivery-evidence-for-a-failed-dispatch-2027-01-01-utc). The Gateway build hashes and model-selected calls differed. One trial per condition cannot establish causality or a retry rate.
+
+**Decision.** Leave #3024 open. The combined build can recover when a caller chooses a retry. The two facts together did not elicit one in this trial. Keep automatic replay disabled. The [explicit initial retry policy](#real-model-recovery-on-the-openclaw-fork-2026-12-27-utc) recovered in three out of three trials on an earlier fork build. Test that policy on the combined build before relying on it there.

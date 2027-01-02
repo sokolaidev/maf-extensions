@@ -492,6 +492,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     if args.mode == "model" and getattr(args, "fork", None):
         require(args.fork in {"parent", "fix", "both"}, "This build is diagnostic only")
     initial_retry_policy = getattr(args, "initial_retry_policy", False)
+    worker_readiness = getattr(args, "worker_readiness", False)
+    if worker_readiness:
+        require(
+            args.fork == "both"
+            and (scripted == "expiry" or (args.mode == "model" and args.worker_restart))
+            and not (initial_retry_policy or operator_resume),
+            "Worker readiness requires the combined direct restart profile",
+        )
     require(not (operator_resume and initial_retry_policy), "Recovery profiles conflict")
     worker_restart = (
         getattr(args, "worker_restart", False)
@@ -640,7 +648,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         gateway = processes.children[-1][0]
         session = "sample-" + uuid.uuid4().hex
         initial_runtime_suffix = ""
-        if initial_retry_policy or scripted:
+        if initial_retry_policy or scripted or worker_readiness:
             facts = json.loads(
                 execute(
                     [
@@ -680,6 +688,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     "Restart changed persistent ownership",
                 )
                 require(not containers(), "Restart allocated an unexpected container")
+                if worker_readiness:
+                    require(
+                        request(worker_port, "/ready", worker_token)[0] == 200
+                        and all(child.poll() is None for child, _ in processes.children),
+                        "Replacement worker readiness could not be confirmed",
+                    )
 
             recovery = WorkerRestart(
                 stop_worker,
@@ -687,6 +701,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 operator_resume=operator_resume,
                 initial_retry_policy=initial_retry_policy,
                 scripted=bool(scripted),
+                worker_readiness=worker_readiness,
                 initial_runtime_suffix=initial_runtime_suffix,
                 fork=fork,
             )
@@ -930,6 +945,7 @@ def main() -> None:
     )
     parser.add_argument("--fork", choices=REVISIONS, help="Verify and run this pinned source build")
     parser.add_argument("--scripted-retry", choices=("immediate", "earlyrepeat", "expiry"))
+    parser.add_argument("--worker-readiness", action="store_true")
     args = parser.parse_args()
     if args.fork and not args.openclaw:
         parser.error("--fork requires --openclaw")

@@ -201,15 +201,18 @@ class WorkerRestart:
         operator_resume: bool = False,
         initial_retry_policy: bool = False,
         scripted: bool = False,
+        worker_readiness: bool = False,
         initial_runtime_suffix: str = "",
         fork: bool = False,
     ) -> None:
         require(
-            sum((operator_resume, initial_retry_policy, scripted)) <= 1,
+            sum((operator_resume, initial_retry_policy, scripted or worker_readiness)) <= 1
+            and (not worker_readiness or fork),
             "Recovery profiles conflict",
         )
         self.scripted = scripted
-        self.check_prompt = initial_retry_policy or scripted
+        self.worker_readiness = worker_readiness
+        self.check_prompt = initial_retry_policy or scripted or worker_readiness
         self.initial_retry_policy = initial_retry_policy
         self.initial_runtime_suffix = initial_runtime_suffix
         self.fork = fork
@@ -464,7 +467,17 @@ class WorkerRestart:
         require(self.turn_identity(body) == self.failed_turn, "Failure moved to another turn")
         raw = found[0]["content"]
         require(isinstance(raw, str), "Missing failed tool message")
-        projected = json.loads(raw[raw.index("{") : raw.rindex("}") + 1])
+        end = raw.rindex("}")
+        if self.worker_readiness:
+            pairs = json.loads(raw[raw.index("{") : end + 1], object_pairs_hook=list)
+            require(
+                len(pairs) == 4
+                and {key for key, _ in pairs} == {"tool", "status", "delivery", "error"},
+                "Unexpected delivery evidence for worker readiness",
+            )
+            projected = dict(pairs)
+        else:
+            projected = json.loads(raw[raw.index("{") : end + 1])
         require(
             isinstance(projected, dict)
             and (
@@ -472,18 +485,40 @@ class WorkerRestart:
             ),
             "Interrupted call did not produce an explicit tool error",
         )
+        signal = failure_signal(projected)
+        if self.worker_readiness:
+            require(
+                isinstance(projected["error"], str)
+                and signal["delivery_not_sent"]
+                and signal["external_api"],
+                "Unexpected delivery evidence for worker readiness",
+            )
         self.failure = {
             "call": fingerprint(self.failed_id),
             "turn": fingerprint(self.failed_turn),
             "message_sha256": fingerprint(raw),
         }
-        self.event("failure_observed", signal=failure_signal(projected), **self.failure)
+        self.event("failure_observed", signal=signal, **self.failure)
         self.restart()
-        self.event("worker_ready")
+        if self.worker_readiness:
+            # Only the first decision gets this observation. Preserve the Gateway's error verbatim.
+            annotated = raw[:end] + ', "worker_ready": true' + raw[end:]
+            found[0]["content"] = annotated
+            self.event(
+                "worker_ready", readiness_attached=True, message_sha256=fingerprint(annotated)
+            )
+        else:
+            self.event("worker_ready")
         self.ignored_calls.add(replay_id(self.failed_id))
 
     @property
     def profile(self) -> str:
+        if self.worker_readiness:
+            return (
+                "scripted-worker-readiness-v1"
+                if self.scripted
+                else "pre-admission-worker-readiness-v1"
+            )
         if self.scripted:
             return "scripted-worker-restart-v1"
         if self.initial_retry_policy:
