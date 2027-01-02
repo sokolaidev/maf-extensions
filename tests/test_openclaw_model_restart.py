@@ -1835,6 +1835,11 @@ def test_retry_decisions_follow_only_the_failed_turn(
     assert not recovery_accepted(
         value, fork=True, retry_surface="directory" if direct else "direct"
     )
+    for field in ("delivery_not_sent", "delivery_unknown", "external_api", "result_present"):
+        changed = copy.deepcopy(value)
+        signal = changed["events"][1]["signal"]
+        signal[field] = not signal[field]
+        assert not recovery_accepted(changed, fork=True, retry_surface=surface)
     for field, invalid in (
         ("dispatcher", direct),
         ("bicep", not direct),

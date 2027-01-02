@@ -415,6 +415,9 @@ def recovery_accepted(
             or not isinstance(signal, dict)
             or signal.get("direct_error") is not direct
             or signal.get("dispatch_error") is not (not direct)
+            or signal.get("delivery_not_sent") is not True
+            or signal.get("delivery_unknown") is not False
+            or signal.get("external_api") is not True
             or signal.get("result_present") is not False
             or not decisions
             or decisions[-1]["selection"] != "bicep"

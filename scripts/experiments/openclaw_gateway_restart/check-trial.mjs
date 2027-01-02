@@ -120,7 +120,7 @@ export function checkContainers(events, owner, ready, recovered) {
 
 const failureSignals = [
   "delivery_not_sent", "delivery_unknown",
-  "dispatch_error", "only_status_tool_error", "external_api", "exact_fetch_failed",
+  "dispatch_error", "direct_error", "only_status_tool_error", "external_api", "exact_fetch_failed",
   "fetch_failed", "refused", "not_connected", "result_present", "retry_field",
   "retry_text", "ready_text",
 ];
@@ -186,7 +186,7 @@ if (import.meta.main) {
   if (timing === "direct") {
     const offered = report.provider?.direct_offered;
     const failures = ["missing-direct-tool", "wrong-tool-exposure", "wrong-direct-call",
-      "wrong-failure-identity", "missing-fork-result", "other"]
+      "wrong-failure-identity", "missing-fork-result", "invalid-direct-result", "wrong-direct-projection", "other"]
       .filter(code => report.provider?.error_codes?.[code] > 0);
     console.log("direct Bicep offered", offered?.bicep === true, "dispatcher offered",
       offered?.dispatcher === true, "relay failures", failures.join(",") || "none");

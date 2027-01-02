@@ -31,7 +31,7 @@ test("scripted traces require local provider, fault order and clean shutdown", (
   };
   const signal = {
     delivery_not_sent: false, delivery_unknown: false,
-    dispatch_error: true, only_status_tool_error: true, external_api: false, exact_fetch_failed: false,
+    dispatch_error: true, direct_error: false, only_status_tool_error: true, external_api: false, exact_fetch_failed: false,
     fetch_failed: false, refused: false, not_connected: false, result_present: false,
     retry_field: false, retry_text: false, ready_text: false, private: "private",
   };
@@ -51,7 +51,7 @@ test("scripted traces require local provider, fault order and clean shutdown", (
     const decision = { bicep: surface === "direct", dispatcher: surface === "directory",
       tool_choice: "default", finish_reason: "tool_calls", selection: "bicep" };
     trial.recovery.decisions = [decision];
-    checkScripted(trial, "both", surface);
+    assert.ok(checkScripted(trial, "both", surface).includes(surface === "direct" ? "direct_error" : "dispatch_error"));
     assert.throws(() => checkScripted(trial, "main", surface));
     decision.finish_reason = "stop";
     assert.throws(() => checkScripted(trial, "both", surface));

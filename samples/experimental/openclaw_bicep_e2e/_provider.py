@@ -55,8 +55,17 @@ def conversation_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]
     return result
 
 
-def fork_result(text: str, target: str) -> dict[str, Any]:
+def fork_result(text: str, target: str, *, direct: bool = False) -> dict[str, Any]:
     """Bind the fork's unwrapped MCP content to its matching tool call."""
+    if direct:
+        # Only the dispatcher adds the external API frame to a successful MCP result.
+        if text.startswith("structuredContent:\n"):
+            lines = text.split("\n", 2)
+            require(
+                len(lines) == 2 and isinstance(json.loads(lines[1]), dict), "Invalid direct result"
+            )
+            return {"dispatch_id": target, "result": {"content": [{"type": "text", "text": text}]}}
+        require(text.startswith("{"), "Unexpected direct projection")
     # Six frame lines, optionally preceded by a warning and two blank lines.
     lines = text.split("\n", 9)
     if (
@@ -168,6 +177,8 @@ class Provider:
                             "Expected a direct Bicep call": "wrong-direct-call",
                             "Wrong interrupted tool": "wrong-failure-identity",
                             "Missing fork compiler result": "missing-fork-result",
+                            "Invalid direct result": "invalid-direct-result",
+                            "Unexpected direct projection": "wrong-direct-projection",
                         }.get(str(exc), "other")
                     )
                     self.send_error(502, "Sample provider failed; no acceptance recorded")
@@ -248,7 +259,7 @@ class Provider:
                 if self.fork:
                     expected = TOOL if self.direct else "dispatch_action"
                     require(self.function_calls[call_id] == expected, "Wrong dispatcher")
-                    projected = fork_result(text, targets[call_id])
+                    projected = fork_result(text, targets[call_id], direct=self.direct)
                 else:
                     projected = json.loads(text[text.index("{") : text.rindex("}") + 1])
                 fingerprint = json.dumps([calls[call_id], projected], sort_keys=True)
