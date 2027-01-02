@@ -1627,6 +1627,16 @@ def test_execution_count_requires_complete_consistent_lifecycles(
     assert ("tool_evidence_sha256" in public) is with_tool_evidence
 
 
+def combined_dispatch_error() -> dict[str, str]:
+    return {
+        "status": "error",
+        "tool": "dispatch_action",
+        "delivery": "not_sent",
+        "error": '<<<EXTERNAL_UNTRUSTED_CONTENT id="0123456789abcdef">>>\nSource: API\n---\n'
+        'fetch failed\n<<<END_EXTERNAL_UNTRUSTED_CONTENT id="0123456789abcdef">>>',
+    }
+
+
 @pytest.mark.parametrize("fault", ["none", "unknown", "duplicate", "existing", "probe", "unframed"])
 def test_worker_readiness_only_annotates_one_verified_failure(
     monkeypatch: pytest.MonkeyPatch, fault: str
@@ -1654,16 +1664,11 @@ def test_worker_readiness_only_annotates_one_verified_failure(
     recovery.request(body)
     recovery.response(body, stream("failed"))
     message = failure()["messages"][-1]
-    error = (
-        '<<<EXTERNAL_UNTRUSTED_CONTENT id="0123456789abcdef">>>\nSource: API\n---\n'
-        'fetch failed\n<<<END_EXTERNAL_UNTRUSTED_CONTENT id="0123456789abcdef">>>'
-    )
-    payload = {
-        "status": "error",
-        "tool": "dispatch_action",
-        "delivery": "unknown" if fault == "unknown" else "not_sent",
-        "error": "fetch failed" if fault == "unframed" else error,
-    }
+    payload = combined_dispatch_error()
+    if fault == "unknown":
+        payload["delivery"] = "unknown"
+    if fault == "unframed":
+        payload["error"] = "fetch failed"
     raw = json.dumps(payload)
     if fault == "duplicate":
         raw = '{"delivery":"unknown",' + raw[1:]
@@ -1748,7 +1753,10 @@ def test_readiness_rejects_other_profiles_before_setup(
         agent.run(args)
 
 
-def test_fork_policy_binds_runtime_to_the_leading_context(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("combined", [False, True])
+def test_fork_policy_binds_runtime_to_the_leading_context(
+    monkeypatch: pytest.MonkeyPatch, combined: bool
+) -> None:
     stamps = iter(range(OBSERVED_NS, OBSERVED_NS + 30))
     monkeypatch.setattr(module["time"], "time_ns", lambda: next(stamps))
     facts = {"host": "fixture-host", "os": "Linux 6.0 (x64)", "node": "v26.8.1"}
@@ -1768,8 +1776,16 @@ def test_fork_policy_binds_runtime_to_the_leading_context(monkeypatch: pytest.Mo
     recovery.request(body)
     assert body == original
     recovery.response(body, stream("failed"))
-    body["messages"].append(failure()["messages"][-1])
+    message = failure()["messages"][-1]
+    if combined:
+        message["content"] = json.dumps(combined_dispatch_error())
+    body["messages"].append(message)
+    original = copy.deepcopy(body)
     recovery.request(body)
+    assert body == original
+    assert recovery.events[1]["signal"]["delivery_not_sent"] is combined
+    assert "readiness_attached" not in recovery.events[2]
+    assert len(recovery.attempts) == 1
     recovery.response(body, stream("retry"))
     recovery.response(
         user(REPAIR_TURN), stream("repair", source="output greeting string = 'hello'")
@@ -1777,6 +1793,8 @@ def test_fork_policy_binds_runtime_to_the_leading_context(monkeypatch: pytest.Mo
     value = recovery.result()
     value["containers"] = {"created": 2, "destroyed": 2}
     assert recovery_accepted(value, initial_retry_policy=True, fork=True)
+    assert not recovery_accepted(value, fork=True)
+    assert not recovery_accepted(value, worker_readiness=True, fork=True)
     assert not recovery_accepted(value, initial_retry_policy=True)
     for field in ("runtime_sha256", "context_sha256"):
         changed = copy.deepcopy(value)

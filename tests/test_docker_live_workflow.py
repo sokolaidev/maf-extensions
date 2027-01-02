@@ -145,8 +145,10 @@ def test_failure_reporter_serializes_the_shared_tracker_without_locking_workload
 def test_real_model_requires_explicit_dispatch_and_isolates_credentials():
     live = workflow("docker-live.yml")
     option = live[True]["workflow_dispatch"]["inputs"]["openclaw_mode"]
+    assert "fork-combined-restart-policy" in option["description"]
     assert option["default"] == "smoke" and option["options"] == [
         "smoke",
+        "fork-combined-restart-policy",
         "model",
         "model-restart",
         "model-restart-policy",
@@ -159,7 +161,6 @@ def test_real_model_requires_explicit_dispatch_and_isolates_credentials():
         "fork-fix-restart",
         "scripted-comparison",
         "fork-combined-restart",
-        "fork-combined-restart-policy",
         "fork-ready-restart",
     ]
     job = live["jobs"]["openclaw-bicep-model"]

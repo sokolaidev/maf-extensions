@@ -15,9 +15,9 @@ on:
         type: boolean
         default: false
       openclaw_mode:
-        description: "OpenClaw profile (model and fork restart profiles incur Azure OpenAI charges)"
+        description: "OpenClaw profile. For Bicep worker recovery use fork-combined-restart-policy. Model and fork restart profiles incur Azure OpenAI charges."
         type: choice
-        options: [smoke, model, model-restart, model-restart-policy, model-operator-resume, owner-loss, fork-parent-smoke, fork-fix-smoke, fork-parent-restart-policy, fork-fix-restart-policy, fork-fix-restart, scripted-comparison, fork-combined-restart, fork-combined-restart-policy, fork-ready-restart]
+        options: [smoke, fork-combined-restart-policy, model, model-restart, model-restart-policy, model-operator-resume, owner-loss, fork-parent-smoke, fork-fix-smoke, fork-parent-restart-policy, fork-fix-restart-policy, fork-fix-restart, scripted-comparison, fork-combined-restart, fork-ready-restart]
         default: smoke
 
 permissions:
