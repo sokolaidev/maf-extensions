@@ -41,6 +41,7 @@ from collections.abc import (
     Collection,
     Generator,
     Iterable,
+    Iterator,
     Mapping,
     Sequence,
 )
@@ -51,7 +52,7 @@ from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from functools import WRAPPER_ASSIGNMENTS, partial
 from itertools import accumulate, islice, takewhile
-from math import ceil, isfinite
+from math import ceil, inf, isfinite
 from pathlib import PurePath
 from time import monotonic, time
 from types import CodeType, ModuleType
@@ -2987,11 +2988,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             accepted, a chain skips record work that even at its best would leave the prompt
             over its budget. A foreground merge counts every record the chain may hand over,
             shrunk by the best share an accepted answer has saved this session. Rewrites count
-            only the batches ``chain_seconds`` leaves time to ask for, each shrunk once per
-            ``harder_attempts`` by the best share an accepted rewrite has saved, or any accepted
+            only the requests ``chain_seconds`` leaves time to start, each of ``harder_attempts``
+            on a batch being one, at the best share an accepted rewrite has saved, or any accepted
             answer before the first one. It reads before the merges, before the rewrites on the
-            prompt the fold and the worker's ready answers left, and before each rewrite of
-            records a background merge holds.
+            prompt the fold and the worker's ready answers left, and before each further rewrite.
             :attr:`chain_stops_cannot_fit` counts such chains once each, and each sends one
             ``chain_stopped`` merge event with reason ``cannot_fit``. The estimate is kept in
             :attr:`reachable_savings` either way.
@@ -3283,6 +3283,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._best_record_shrink: float | None = None
         self._best_rewrite_shrink: float | None = None
         self._fastest_rewrite: float | None = None
+        self._rewrite_responses = 0
         self._reachable_savings: int | None = None
         self._chain_stopped = False
         self._decisions_kept = 0
@@ -3375,7 +3376,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         #: The last message of each record this pass's rewrites left to a background merge.
         self._rewrites_deferred: list[Message] = []
         #: Whether the last rewrite step had a request fail or refused by a rate limit.
-        self._rewrites_stopped = False
+        self._rewrites_stopped = self._rewrites_interrupted = False
         self._record_work_current: Callable[[], bool] | None = None
         self._background_requests: _BackgroundRequests | None = None
         # The list the last per-call pass left, for the next call to start from; see
@@ -4124,8 +4125,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         """The most tokens the next chain's record merges and rewrites could save, at best.
 
         What a foreground merge of every record it may hand over could save, and harder rewrites
-        of the batches ``chain_seconds`` has time for, each at the best share an accepted answer
-        has saved this session. Read again at the end of every chain, a deadline's included.
+        that ``chain_seconds`` has time to ask for, each at the best share an accepted answer has
+        saved this session. Read again at the end of every chain, a deadline's included.
         ``None`` before any answer was accepted. A host still over its budget by more than this
         can go to its last resort at once.
         """
@@ -6374,10 +6375,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         changed = coalesce_shed_notes(messages)
         if not enforce:
             return changed
-        started_over = (
-            self._over(messages)
-            or included_token_count(messages) + self._band_notice_savings > self._budget
-        )
+        started_over = self._over_before_notices(messages)
         # A notice keeps the call to repeat, where the shed below loses the whole group.
         if self._refetch_notices and self._over(messages):
             changed = self._refetch_over_budget(messages) or changed
@@ -6444,12 +6442,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     self._budget,
                     [message.message_id for message in lost],
                 )
-        if (
-            self._drop_records
-            and started_over
-            and included_token_count(messages) > self._over_budget_mark()
-            and self.records_drop_allowed()
-        ):
+        if self._may_drop_records(messages, started_over=started_over):
             changed = self._drop_oldest_records(messages) or changed
         if self._over(messages):
             self._pass_edited = self._pass_edited or changed
@@ -6459,6 +6452,27 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 )
             raise CompactionBudgetExceeded(included_token_count(messages), self._budget)
         return changed
+
+    def _over_before_notices(self, messages: list[Message]) -> bool:
+        """Whether the prompt is over, or was but for this pass's record-band notices."""
+        return (
+            self._over(messages)
+            or included_token_count(messages) + self._band_notice_savings > self._budget
+        )
+
+    def _may_drop_records(
+        self, messages: list[Message], *, started_over: bool | None = None
+    ) -> bool:
+        """Whether the budget steps drop records from the prompt as it stands.
+
+        ``started_over`` is :meth:`_over_before_notices` as read before any of those steps.
+        """
+        return (
+            self._drop_records
+            and (self._over_before_notices(messages) if started_over is None else started_over)
+            and included_token_count(messages) > self._over_budget_mark()
+            and self.records_drop_allowed()
+        )
 
     def _refetch_over_budget(self, messages: list[Message]) -> bool:
         """Write refetch notices wherever a group qualifies, oldest first, down to the mark.
@@ -6806,6 +6820,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         self._ready_applied = ready
         if (known_fit and not (changed or ready)) or not await off_loop(self._over, messages):
             self._merge_event("under_budget")
+            if not known_fit:
+                ready = await self._take_ready_answers(messages) or ready
             self._ready_only = ready and not changed
             return changed or ready
         start = _ChainStart.take(messages)
@@ -6846,13 +6862,16 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 if self._short_of_target(messages, start):
                     changed = await self._merge_user_summaries(messages) or changed
                 self._check_chain_deadline()
-                # Answers already paid for first: they may leave nothing to rewrite.
-                if self._short_of_target(messages, start):
-                    ready = await self._take_ready_answers(messages) or ready
-                if self._short_of_target(messages, start) and not await off_loop(
-                    self._records_cannot_fit, messages
-                ):
+                while self._short_of_target(messages, start):
+                    # Answers already paid for first: they may leave nothing to rewrite.
+                    if await self._take_ready_answers(messages):
+                        ready = True
+                        continue
+                    if await off_loop(self._records_cannot_fit, messages):
+                        break
                     changed = await self._rewrite_records(messages, start) or changed
+                    if not self._rewrites_interrupted:
+                        break
             except PartitionPaused:
                 changed = kept != (len(self._kept_records), self._user_summaries_merged) or changed
             except _ChainTimeSpent:
@@ -6872,8 +6891,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         changed = await self._rewrite_held_records(messages, start, deadline) or changed
         self._rewrites_deferred = []
         # The budget steps after this drop records, which a ready answer may still save.
-        if await off_loop(self._over, messages):
-            ready = await self._take_ready_answers(messages) or ready
+        ready = await self._take_ready_answers(messages) or ready
         # What the next chain's record work could save, however this one ended.
         await off_loop(
             self._estimate_reachable,
@@ -6889,13 +6907,18 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         return changed or ready
 
     async def _take_ready_answers(self, messages: list[Message]) -> bool:
-        """Take in what the background worker finished since the chain started, if anything.
+        """Take in what the background worker finished meanwhile, when the prompt must shrink.
 
         The chain's own requests can take minutes, and the steps after them rewrite, shed or drop
-        the records such an answer is made of, which leaves it unusable.
+        the records such an answer is made of, which leaves it unusable. On a prompt that fits,
+        an answer waits for the next pass and its own rules.
         """
         background = self._background
-        if background is None or not (background.merges_ready() or background.writes_ready()):
+        if (
+            background is None
+            or not (background.merges_ready() or background.writes_ready())
+            or not await off_loop(self._must_shrink, messages)
+        ):
             return False
         # Nothing is asked of the summarizer here, so a spent chain deadline does not stop it.
         token = self._chain_deadline.set(None)
@@ -6907,6 +6930,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             self._chain_deadline.reset(token)
         self._ready_applied = self._ready_applied or changed
         return changed
+
+    def _must_shrink(self, messages: list[Message]) -> bool:
+        """Whether the budget steps would shed or drop something from the prompt as it stands."""
+        return self._over(messages) or self._may_drop_records(messages)
 
     async def _apply_ready_merges(self, messages: list[Message], *, over: bool) -> bool:
         """Take in the background worker's ready answers, unless the prompt cache is warm.
@@ -10024,7 +10051,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         # The records moved. A refused batch ahead is remembered, not asked again.
                         changed, first = True, 0
                         continue
-                    if await off_loop(self._records_cannot_fit, messages):
+                    if await off_loop(partial(self._records_cannot_fit, messages, first=first)):
                         break
                     found = await off_loop(self._next_held_batch, messages, first)
                     if found is None:
@@ -10034,6 +10061,9 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         first += 1
                         continue
                     changed = await self._rewrite_records(messages, start, first=first) or changed
+                    if self._rewrites_interrupted:
+                        first = 0
+                        continue
                     if self._rewrites_stopped:
                         # The next batch would be asked of the same summarizer.
                         break
@@ -10079,71 +10109,158 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
     def _merges_in_foreground(self) -> bool:
         return self._background is None or not self._background.defer_merges
 
-    def _rewritable_tokens(self, sizes: list[int], seconds: float | None) -> int:
-        """The most of ``sizes`` the rewrites started within ``seconds`` could be handed.
+    def _rewrite_starts(self, seconds: float | None) -> float:
+        """How many rewrite requests could start within ``seconds``, asked one after another.
 
-        Batches are asked one after another, each taking at least as long as the fastest rewrite
-        answered this session. One is assumed before any was timed.
+        Each takes at least as long as the fastest one answered this session. One is assumed
+        before any was timed.
         """
         if seconds is None:
-            return sum(sizes)
-        batches = 1
-        if self._fastest_rewrite is not None:
-            batches = max(1, ceil(seconds / max(self._fastest_rewrite, _MIN_REWRITE_SECONDS)))
-        most = self.record_merge_max_records
-        largest = sorted(sizes, reverse=True)[: None if most is None else batches * most]
-        return min(sum(largest), batches * self._record_request_limit())
+            return inf
+        if self._fastest_rewrite is None:
+            return 1
+        return max(1, ceil(seconds / max(self._fastest_rewrite, _MIN_REWRITE_SECONDS)))
+
+    def _rewrite_batches(
+        self, messages: list[Message], groups: list[dict[str, Any]], first: int | None
+    ) -> Iterator[tuple[int, int, int]]:
+        """Yield the batches the rewrites left would ask for: first record, records, run's end.
+
+        In their order: without ``first`` the oldest records no background merge holds, then
+        every batch of :meth:`_rewrite_held_records`, which continues from ``first``.
+        """
+        background = self._background
+        held = frozenset[int]() if background is None else background.held_records(messages)
+        prompt = self.rewrite_prompt(1)
+        if first is None:
+            start, stop = self._free_run(groups, held)
+            if size := len(self._rewrite_batch(messages, groups[start:stop], prompt)[0]):
+                yield start, size, stop
+        if background is None:
+            return
+        deferred = {id(message) for message in self._rewrites_deferred}
+        index = first or 0
+        while index < len(groups):
+            end = int(groups[index]["end_index"])
+            size = 0
+            if end in held or id(messages[end]) in deferred:
+                size = len(self._rewrite_batch(messages, groups[index:], prompt)[0])
+                if size:
+                    yield index, size, len(groups)
+            index += max(1, size)
+
+    def _rewrite_savings(
+        self,
+        messages: list[Message],
+        groups: list[dict[str, Any]],
+        sizes: list[int],
+        *,
+        share: float,
+        starts: float,
+        first: int | None,
+    ) -> float:
+        """The most ``starts`` rewrite requests could save, each ``share`` of what it is handed.
+
+        A batch is asked once for each harder attempt not yet refused on it. An attempt after an
+        accepted one is handed the new record and the ones behind it, within the same limits.
+        """
+        policy = _digest(
+            json.dumps([self.rewrite_prompt(n) for n in range(1, self.harder_attempts + 1)])
+        )
+        most, limit = self.record_merge_max_records, self._record_request_limit()
+        saved = 0.0
+        for start, size, stop in self._rewrite_batches(messages, groups, first):
+            batch = groups[start : start + size]
+            transcript = _numbered_records(record_bodies(messages, batch))
+            request = self._record_request(messages, batch, transcript, policy)
+            asked, rest = float(sum(sizes[start : start + size])), sizes[start + size : stop]
+            for _ in range(self._refused_rewrites.get(request.refusal, 0), self.harder_attempts):
+                if starts < 1:
+                    return saved
+                starts -= 1
+                saved += asked * share
+                asked *= 1 - share
+                taken = 1
+                while rest and (most is None or taken < most) and asked + rest[0] <= limit:
+                    asked += rest.pop(0)
+                    taken += 1
+        return saved
 
     def _estimate_reachable(
-        self, messages: list[Message], *, merges: bool, seconds: float | None
+        self,
+        messages: list[Message],
+        *,
+        merges: bool,
+        seconds: float | None,
+        first: int | None = None,
     ) -> int | None:
         """The most a chain's record answers could save, kept as reachable_savings.
 
         With ``merges``, every record the chain may hand over shrinks by the best share an
-        accepted answer has saved this session. Rewrites reach only what :meth:`_rewritable_tokens`
-        gives for the ``seconds`` left (``None`` for no deadline), once per harder attempt, as each
-        rewrites the attempt before it, at the best share an accepted rewrite has saved or, before
-        one, any answer. ``None`` without an accepted answer to read a share off.
+        accepted answer has saved this session. Rewrites count only the requests there is time to
+        start in the ``seconds`` left (``None`` for no deadline), at the best share an accepted
+        rewrite has saved or, before one, any answer. ``first`` is where the held batches
+        continue. ``None`` without an accepted answer to read a share off.
         """
         if self._best_record_shrink is None:
             return None
         self._annotate_messages(messages)
-        # As the record work sees them: under "shed" it may edit in front of retained reasoning.
-        with _yielding_when(over_budget=True, policy=self.overflow_policy):
-            groups = consolidatable_record_groups(messages)
-        sizes = [
-            included_token_count(messages[int(group["start_index"]) : int(group["end_index"]) + 1])
-            for group in groups
-        ]
-        records = sum(sizes)
-        left = records * (1 - self._best_record_shrink) if merges else records
-        rewrite_shrink = (
+        share = (
             self._best_record_shrink
             if self._best_rewrite_shrink is None
             else self._best_rewrite_shrink
         )
-        rewritten = min(left, self._rewritable_tokens(sizes, seconds)) * (
-            1 - (1 - rewrite_shrink) ** self.harder_attempts
-        )
+        starts = self._rewrite_starts(seconds)
+        # As the record work sees them: under "shed" it may edit in front of retained reasoning.
+        with _yielding_when(over_budget=True, policy=self.overflow_policy):
+            groups = consolidatable_record_groups(messages)
+            sizes = [
+                included_token_count(
+                    messages[int(group["start_index"]) : int(group["end_index"]) + 1]
+                )
+                for group in groups
+            ]
+            if not merges:
+                saved = (
+                    self._rewrite_savings(
+                        messages, groups, sizes, share=share, starts=starts, first=first
+                    )
+                    if self.harder_attempts
+                    else 0.0
+                )
+            else:
+                # The batches the merges will leave are not known, only what one request may hold.
+                saved = sum(sizes) * self._best_record_shrink
+                if self._background is None:
+                    starts = min(starts, self.harder_attempts)
+                saved += min(
+                    (sum(sizes) - saved) * (1 - (1 - share) ** self.harder_attempts),
+                    starts * self._record_request_limit() * share,
+                )
         # Rounded up: this is the most the work could save.
-        self._reachable_savings = ceil(records - left + rewritten)
+        self._reachable_savings = ceil(saved)
         return self._reachable_savings
 
-    def _records_cannot_fit(self, messages: list[Message], *, merges: bool = False) -> bool:
+    def _records_cannot_fit(
+        self, messages: list[Message], *, merges: bool = False, first: int | None = None
+    ) -> bool:
         """Whether the record answers left, at their best, would still leave the prompt over.
 
-        ``merges`` counts a foreground merge before the rewrites. Only under
-        ``skip_record_work_that_cannot_fit``, and only with work left to skip. Read on the prompt
-        and the time as they stand, so a fold that made room lets the rewrites run. A chain is
-        counted as stopped once, however many of its steps this skips.
+        ``merges`` counts a foreground merge before the rewrites, and ``first`` only the held
+        batches from there on. Only under ``skip_record_work_that_cannot_fit``, and only with work
+        left to skip. Read on the prompt and the time as they stand, so a fold that made room lets
+        the rewrites run. A chain is counted as stopped once, however many of its steps this skips.
         """
+        if not self._skip_unfittable or not (merges or self.harder_attempts):
+            return False
         deadline = self._chain_deadline.get()
         reachable = self._estimate_reachable(
             messages,
             merges=merges,
             seconds=None if deadline is None else max(0.0, deadline - monotonic()),
+            first=first,
         )
-        if not self._skip_unfittable or not (merges or self.harder_attempts) or reachable is None:
+        if reachable is None:
             return False
         prompt = included_token_count(messages)
         if prompt - reachable <= self._budget:
@@ -10222,10 +10339,17 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         ):
             raise ValueError("rewrite_prompt must return a nonempty string for each attempt.")
         policy = _digest(json.dumps(prompts))
-        self._rewrites_stopped = False
+        self._rewrites_stopped = self._rewrites_interrupted = False
         for attempt, prompt in enumerate(prompts, 1):
+            if attempt > 1 and await self._take_ready_answers(messages):
+                # The records moved: the caller chooses the next batch on what is left.
+                self._rewrites_interrupted = True
+                return True
             self._check_chain_deadline()
-            if attempt > 1 and not self._short_of_target(messages, start):
+            if attempt > 1 and (
+                not self._short_of_target(messages, start)
+                or await off_loop(partial(self._records_cannot_fit, messages, first=first))
+            ):
                 break
             work = self._background
             outcome: _Consolidation = "skipped"
@@ -10248,7 +10372,7 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                     self._record_rewrites_skipped += 1
                     continue
                 self._record_rewrites += 1
-                asked = monotonic()
+                asked, answered = monotonic(), self._rewrite_responses
                 with prompt_attempt(attempt):
                     outcome = await self._consolidate(
                         messages,
@@ -10259,7 +10383,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                         operation="rewrite",
                         request=request,
                     )
-                if outcome in {"accepted", "rejected", "lossy", "incomplete"}:
+                # A batch refused before it was sent says nothing of the summarizer's speed.
+                if self._rewrite_responses > answered and outcome not in {"failed", "rate_limited"}:
                     took = monotonic() - asked
                     self._fastest_rewrite = min(took, self._fastest_rewrite or took)
             finally:
@@ -10284,16 +10409,24 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
         if first is not None:
             groups = groups[first:]
         elif self._background is not None and (held := self._background.held_records(messages)):
-            # The oldest run of records no background merge holds, so the batch stays consecutive.
-            free = [int(group["end_index"]) not in held for group in groups]
             self._rewrites_deferred.extend(
-                messages[int(group["end_index"])]
-                for group, is_free in zip(groups, free, strict=True)
-                if not is_free
+                messages[end] for group in groups if (end := int(group["end_index"])) in held
             )
-            start = next((index for index, is_free in enumerate(free) if is_free), len(free))
-            stop = next((i for i in range(start, len(free)) if not free[i]), len(free))
+            start, stop = self._free_run(groups, held)
             groups = groups[start:stop]
+        return self._rewrite_batch(messages, groups, prompt)
+
+    @staticmethod
+    def _free_run(groups: list[dict[str, Any]], held: frozenset[int]) -> tuple[int, int]:
+        """The oldest run of records no background merge holds, so a batch stays consecutive."""
+        free = [int(group["end_index"]) not in held for group in groups]
+        start = next((index for index, is_free in enumerate(free) if is_free), len(free))
+        return start, next((i for i in range(start, len(free)) if not free[i]), len(free))
+
+    def _rewrite_batch(
+        self, messages: list[Message], groups: list[dict[str, Any]], prompt: str
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """The oldest of ``groups`` one request may hold, and their bodies."""
         # The oldest record's side of the turn boundary, as a merge batch stays on one.
         earlier = earlier_turn_records(messages, groups)
         groups = (groups[:earlier] if earlier else groups)[: self.record_merge_max_records]
@@ -11014,6 +11147,8 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
                 output_tokens = output
             if merge:
                 self._merge_event("response_received", finish=finish)
+            elif operation == "rewrite":
+                self._rewrite_responses += 1
             logger.info(
                 "Compaction record %s response: seconds=%.3f finish_reason=%s "
                 "input_tokens=%s output_tokens=%s reasoning_tokens=%s.",

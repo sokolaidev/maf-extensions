@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
-from time import monotonic
+from time import monotonic, time
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -22,9 +24,11 @@ from test_record_budget import (
 )
 
 from maf_compaction import CompactionBudgetExceeded
+from maf_compaction import _composed as composed_module
 from maf_compaction._composed import (
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy as Composed,
 )
+from maf_compaction._toolsummary import consolidatable_record_groups
 
 pytestmark = pytest.mark.anyio
 
@@ -192,7 +196,8 @@ async def test_each_shrink_a_pass_can_make_is_counted() -> None:
     """Two harder rewrites can fit what one cannot: the second rewrites the first's output."""
     messages = _history(_RECORDS)
     shrink = 0.2
-    probe = _strategy(_Summarizer(), budget=1, harder_attempts=2)
+    probe = _strategy(_Summarizer(), budget=100_000, harder_attempts=2)
+    probe.record_request_input_tokens = 100_000
     probe._best_record_shrink = shrink  # pyright: ignore[reportPrivateUsage]
     probe.harder_attempts = 1
     once = probe._estimate_reachable(messages, merges=False, seconds=None)  # pyright: ignore[reportPrivateUsage]
@@ -205,6 +210,8 @@ async def test_each_shrink_a_pass_can_make_is_counted() -> None:
         harder_attempts=2,
         skip_record_work_that_cannot_fit=True,
     )
+    strategy.record_request_input_tokens = 100_000
+    strategy.user_turns.max_summary_input_tokens = 100_000
     strategy._best_record_shrink = shrink  # pyright: ignore[reportPrivateUsage]
 
     assert not strategy._records_cannot_fit(messages)  # pyright: ignore[reportPrivateUsage]
@@ -242,34 +249,154 @@ async def test_a_best_case_that_fits_by_part_of_a_token_runs() -> None:
     strategy = _strategy(
         _Summarizer(),
         budget=_size(messages) - (records // 2 + 1),
-        harder_attempts=1,
         skip_record_work_that_cannot_fit=True,
     )
     strategy._best_record_shrink = shrink  # pyright: ignore[reportPrivateUsage]
 
-    assert not strategy._records_cannot_fit(messages)  # pyright: ignore[reportPrivateUsage]
+    assert not strategy._records_cannot_fit(messages, merges=True)  # pyright: ignore[reportPrivateUsage]
 
 
 _LONG = 600.0
+_SHRINK = 0.5
 
 
-@pytest.mark.parametrize("batches", [1, 3])
-async def test_rewrites_count_only_the_batches_there_is_time_for(batches: int) -> None:
+def _timed(*, attempts: int = 1, starts: int = 1, held: int | None = None) -> tuple[Any, Any]:
+    """A strategy with time to start ``starts`` rewrites, and its estimate over the history.
+
+    ``held`` has a background merge hold every record from there on.
+    """
     messages = _history(_RECORDS)
-    strategy = _strategy(_Summarizer(), budget=100_000, harder_attempts=1)
+    strategy = _strategy(_Summarizer(), budget=100_000, harder_attempts=attempts)
     strategy.record_merge_max_records = 2
     strategy.record_request_input_tokens = 100_000
-    strategy._best_record_shrink = 0.5  # pyright: ignore[reportPrivateUsage]
-    everything = strategy._estimate_reachable(messages, merges=False, seconds=None)  # pyright: ignore[reportPrivateUsage]
-    assert everything is not None
-    if batches > 1:
-        strategy._fastest_rewrite = _LONG / batches  # pyright: ignore[reportPrivateUsage]
+    strategy._best_record_shrink = _SHRINK  # pyright: ignore[reportPrivateUsage]
+    strategy._fastest_rewrite = _LONG / starts  # pyright: ignore[reportPrivateUsage]
+    if held is not None:
+        ends = [int(g["end_index"]) for g in consolidatable_record_groups(messages)[held:]]
+        background: Any = SimpleNamespace(held_records=lambda _: frozenset(ends), defer_merges=True)
+        strategy._background = background  # pyright: ignore[reportPrivateUsage]
 
-    reachable = strategy._estimate_reachable(messages, merges=False, seconds=_LONG)  # pyright: ignore[reportPrivateUsage]
+    def estimate(first: int | None = None) -> float:
+        """The savings counted, in whole records of the history."""
+        reachable = strategy._estimate_reachable(  # pyright: ignore[reportPrivateUsage]
+            messages, merges=False, seconds=_LONG, first=first
+        )
+        assert reachable is not None
+        return reachable / (_record_size(messages) / _RECORDS)
 
-    # The records differ by the digits of their index alone.
-    assert reachable is not None
-    assert reachable == pytest.approx(everything * batches * 2 / _RECORDS, rel=0.01)
+    return strategy, estimate
+
+
+@pytest.mark.parametrize(
+    ("attempts", "starts", "held", "first", "records"),
+    [
+        pytest.param(1, 3, None, None, 2 * _SHRINK, id="without a worker one batch is asked"),
+        pytest.param(1, 3, 2, None, 6 * _SHRINK, id="then the held ones while there is time"),
+        pytest.param(1, 1, 2, None, 2 * _SHRINK, id="but none the deadline leaves out"),
+        pytest.param(1, 9, 2, _RECORDS - 2, 2 * _SHRINK, id="nor one behind the cursor"),
+        pytest.param(2, 1, None, None, 2 * _SHRINK, id="a second attempt needs its own time"),
+        pytest.param(
+            2, 2, None, None, 2 * _SHRINK + (2 * (1 - _SHRINK) + 1) * _SHRINK, id="two attempts"
+        ),
+    ],
+)
+async def test_rewrites_count_only_the_requests_the_chain_would_start(
+    attempts: int, starts: int, held: int | None, first: int | None, records: float
+) -> None:
+    _, estimate = _timed(attempts=attempts, starts=starts, held=held)
+
+    assert estimate(first) == pytest.approx(records, rel=0.02)
+
+
+async def test_an_attempt_refused_on_a_batch_is_not_counted() -> None:
+    strategy, estimate = _timed(held=2)
+    with_it = estimate()
+    messages = _history(_RECORDS)
+    groups, bodies = strategy._bounded_records(messages, strategy.rewrite_prompt(1), first=0)
+    policy = composed_module._digest(json.dumps([strategy.rewrite_prompt(1)]))  # pyright: ignore[reportPrivateUsage]
+    request = strategy._record_request(
+        messages,
+        groups,
+        composed_module._numbered_records(bodies),  # pyright: ignore[reportPrivateUsage]
+        policy,
+    )
+    strategy._refused_rewrites[request.refusal] = 1
+
+    strategy._fastest_rewrite = _LONG / _RECORDS
+    everything = estimate()
+
+    assert with_it == pytest.approx(2 * _SHRINK, rel=0.02)
+    assert everything == pytest.approx((_RECORDS - 2) * _SHRINK, rel=0.02)
+
+
+async def test_the_estimate_is_read_once_when_nothing_is_skipped_by_it() -> None:
+    strategy, work, messages, _, _ = await merging_two()
+    strategy._best_record_shrink = _SHRINK  # pyright: ignore[reportPrivateUsage]
+    estimate, read = strategy._estimate_reachable, []  # pyright: ignore[reportPrivateUsage]
+
+    def counted(*args: Any, **options: Any) -> int | None:
+        read.append(options)
+        return estimate(*args, **options)
+
+    setattr(strategy, "_estimate_reachable", counted)
+    token = strategy._request_budget.set(_size(messages) // 2)  # pyright: ignore[reportPrivateUsage]
+    try:
+        await asyncio.wait_for(strategy(messages), 5)
+    finally:
+        strategy._request_budget.reset(token)  # pyright: ignore[reportPrivateUsage]
+        await work.close()
+
+    assert strategy.record_rewrites > 1, "the premise: a check would run before each"
+    assert len(read) == 1, "as the chain ended"
+
+
+@pytest.mark.parametrize("answered", [True, False])
+async def test_only_an_answered_rewrite_is_timed(answered: bool) -> None:
+    strategy, work, messages, _, _ = await merging_two()
+    ask = strategy._ask_records  # pyright: ignore[reportPrivateUsage]
+
+    async def unsent(*args: Any) -> Any:
+        return await ask(*args) if answered else composed_module._RecordAnswer([])  # pyright: ignore[reportPrivateUsage]
+
+    setattr(strategy, "_ask_records", unsent)
+    token = strategy._request_budget.set(_size(messages) - 50)  # pyright: ignore[reportPrivateUsage]
+    try:
+        if answered:
+            await asyncio.wait_for(strategy(messages), 5)
+        else:
+            with pytest.raises(CompactionBudgetExceeded):
+                await asyncio.wait_for(strategy(messages), 5)
+    finally:
+        strategy._request_budget.reset(token)  # pyright: ignore[reportPrivateUsage]
+        await work.close()
+
+    assert strategy.record_rewrites > 0
+    assert (strategy._fastest_rewrite is not None) is answered  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize("drops", [True, False])
+async def test_a_ready_answer_waits_on_a_prompt_that_fits_unless_records_would_be_dropped(
+    drops: bool,
+) -> None:
+    strategy, work, messages, _, release = await merging_two()
+    strategy.merge_cache_seconds = _LONG
+    strategy.last_call_at = time()
+    strategy._drop_records = drops  # pyright: ignore[reportPrivateUsage]
+    strategy._over_budget_target = 0.5  # pyright: ignore[reportPrivateUsage]
+    release.set()
+    await running(work)
+    size = _size(messages)
+    token = strategy._request_budget.set(size + 10)  # pyright: ignore[reportPrivateUsage]
+    # The notices this pass wrote are all that brought the prompt under its budget.
+    strategy._band_notice_savings = 20  # pyright: ignore[reportPrivateUsage]
+    try:
+        changed = await strategy._last_resort(messages)  # pyright: ignore[reportPrivateUsage]
+    finally:
+        strategy._request_budget.reset(token)  # pyright: ignore[reportPrivateUsage]
+        await work.close()
+
+    assert changed is drops
+    assert strategy.records_merged == int(drops)
 
 
 async def test_rewrites_are_read_off_rewrites_once_one_was_accepted() -> None:
@@ -316,13 +443,15 @@ async def test_a_pass_rewrites_only_when_the_batches_it_has_time_for_can_fit(
     assert len(accepted) == len(rewrites)
 
 
-@pytest.mark.parametrize("finishes", ["rewrite", "deadline", "fallback", "failure"])
+@pytest.mark.parametrize("finishes", ["rewrite", "deadline", "fallback", "failure", "held"])
 async def test_an_answer_ready_during_the_chain_is_applied_before_the_next_step(
     finishes: str,
 ) -> None:
     """The worker finishes during a refused rewrite, the fallback or a held rewrite that fails."""
     strategy, work, messages, _, release = await merging_two()
     strategy.chain_seconds = _LONG
+    # A second attempt would follow the first, were the answer not taken in between them.
+    strategy.harder_attempts = 2 if finishes in {"rewrite", "held"} else 1
     worker = running(work)
     consolidate, fall_back = strategy._consolidate, strategy._fall_back  # pyright: ignore[reportPrivateUsage]
     merged_at_fallback: list[int] = []
@@ -343,6 +472,8 @@ async def test_an_answer_ready_during_the_chain_is_applied_before_the_next_step(
         if finishes == "failure" and len(rewrites) == 2:
             await finish()
             return "failed"
+        if finishes == "held" and len(rewrites) == 3:
+            await finish()
         return "rejected"
 
     async def fallen_back(*args: Any) -> bool:
@@ -361,7 +492,8 @@ async def test_an_answer_ready_during_the_chain_is_applied_before_the_next_step(
         await work.close()
 
     assert strategy.records_merged == 1, "its answer was applied on the same pass"
-    assert len(rewrites) == (2 if finishes == "failure" else 1), "its records were not rewritten"
+    asked = {"failure": 2, "held": 3}.get(finishes, 1)
+    assert len(rewrites) == asked, "and its records were not rewritten after it"
     if finishes in {"rewrite", "deadline"}:
         assert 0 not in merged_at_fallback, "nor was narration shed first"
 
@@ -379,12 +511,60 @@ async def test_a_spent_deadline_does_not_stop_a_ready_answer() -> None:
 
     setattr(strategy, "_apply_ready_merges", applied)
     token = strategy._chain_deadline.set(monotonic())  # pyright: ignore[reportPrivateUsage]
+    budget = strategy._request_budget.set(_size(messages) - 50)  # pyright: ignore[reportPrivateUsage]
     try:
         assert strategy._chain_expired()  # pyright: ignore[reportPrivateUsage]
         assert await strategy._take_ready_answers(messages)  # pyright: ignore[reportPrivateUsage]
     finally:
+        strategy._request_budget.reset(budget)  # pyright: ignore[reportPrivateUsage]
         strategy._chain_deadline.reset(token)  # pyright: ignore[reportPrivateUsage]
         await work.close()
 
     assert expired == [False]
     assert strategy.records_merged == 1
+
+
+async def test_a_second_attempt_that_cannot_fit_alone_is_not_asked() -> None:
+    """Both attempts together could have closed the gap; the first is refused."""
+    messages = _history(_RECORDS)
+    summarizer = _Summarizer()
+    strategy = _strategy(
+        summarizer, budget=100_000, harder_attempts=2, skip_record_work_that_cannot_fit=True
+    )
+    strategy.record_merge_max_records = 2
+    strategy.record_request_input_tokens = 100_000
+    strategy._best_record_shrink = _SHRINK  # pyright: ignore[reportPrivateUsage]
+    both = strategy._estimate_reachable(messages, merges=False, seconds=None)  # pyright: ignore[reportPrivateUsage]
+    assert both is not None
+    token = strategy._request_budget.set(_size(messages) - both)  # pyright: ignore[reportPrivateUsage]
+    try:
+        assert not strategy._records_cannot_fit(messages)  # pyright: ignore[reportPrivateUsage]
+        start = composed_module._ChainStart.take(messages)  # pyright: ignore[reportPrivateUsage]
+        await strategy._rewrite_records(messages, start)  # pyright: ignore[reportPrivateUsage]
+    finally:
+        strategy._request_budget.reset(token)  # pyright: ignore[reportPrivateUsage]
+
+    assert strategy.record_rewrites_rejected == strategy.record_rewrites == 1
+
+
+async def test_held_batches_are_chosen_again_from_the_oldest_once_an_answer_moved_them() -> None:
+    strategy, work, messages, _, _ = await merging_two()
+    cursors: list[int] = []
+
+    async def rewrite(messages: list[Message], start: Any, *, first: int) -> bool:
+        cursors.append(first)
+        strategy._rewrites_interrupted = len(cursors) == 2  # pyright: ignore[reportPrivateUsage]
+        strategy._rewrites_stopped = len(cursors) == 3  # pyright: ignore[reportPrivateUsage]
+        return False
+
+    setattr(strategy, "_rewrite_records", rewrite)
+    setattr(strategy, "_next_held_batch", lambda _, first: (first, 1, 4))
+    token = strategy._request_budget.set(_size(messages) - 50)  # pyright: ignore[reportPrivateUsage]
+    try:
+        start = composed_module._ChainStart.take(messages)  # pyright: ignore[reportPrivateUsage]
+        await strategy._rewrite_held_records(messages, start, None)  # pyright: ignore[reportPrivateUsage]
+    finally:
+        strategy._request_budget.reset(token)  # pyright: ignore[reportPrivateUsage]
+        await work.close()
+
+    assert cursors == [0, 1, 0]
