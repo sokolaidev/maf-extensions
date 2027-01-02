@@ -352,9 +352,9 @@ def configuration(
 ) -> dict[str, Any]:
     """Keep all model-visible authority in the single Bicep tool."""
     tools: dict[str, Any] = {"allow": ["bicep__bicep_validate"]}
-    if fork and not provider.direct:
-        # The directory control must keep small MCP inventories behind the dispatcher.
-        tools["toolSearch"] = {"mode": "directory"}
+    if fork:
+        # Pin exposure even when the small MCP inventory fits the discovery budget.
+        tools["toolSearch"] = False if provider.direct else {"mode": "directory"}
     return {
         "agents": {
             "defaults": {

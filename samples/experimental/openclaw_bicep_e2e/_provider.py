@@ -95,6 +95,7 @@ class Provider:
         require(reasoning_effort in {"provider-default", "none"}, "Unknown reasoning profile")
         self.fork = fork
         self.direct = direct
+        self.direct_offered: dict[str, bool] = {}
         self.reasoning_effort = reasoning_effort
         self.evidence, self.upstream, self.model, self.key = evidence, upstream, model, key
         self.token = secrets.token_hex(32)
@@ -162,6 +163,11 @@ class Provider:
                             "Model reused a tool-call identity": "reused-tool-call",
                             "Retry changed the interrupted source": "retry-source-changed",
                             "Parallel Bicep calls exceed the recovery budget": "parallel-bicep-calls",
+                            "Missing direct Bicep tool": "missing-direct-tool",
+                            "Unexpected Bicep tool exposure": "wrong-tool-exposure",
+                            "Expected a direct Bicep call": "wrong-direct-call",
+                            "Wrong interrupted tool": "wrong-failure-identity",
+                            "Missing fork compiler result": "missing-fork-result",
                         }.get(str(exc), "other")
                     )
                     self.send_error(502, "Sample provider failed; no acceptance recorded")
@@ -274,6 +280,10 @@ class Provider:
                 "files": [{"path": "main.bicep", "content": VALID if repair else INVALID}]
             }
             if self.direct:
+                self.direct_offered = {
+                    "bicep": TOOL in offered,
+                    "dispatcher": "dispatch_action" in offered,
+                }
                 require(TOOL in offered, "Missing direct Bicep tool")
                 function = TOOL
             else:
@@ -411,6 +421,7 @@ class Provider:
             "forwarded_responses": self.forwarded,
             "error_count": len(self.errors),
             "error_codes": dict(Counter(self.error_codes)),
+            **({"direct_offered": self.direct_offered} if self.direct_offered else {}),
             "upstream_failures": self.upstream_failures,
             "endpoint_sha256": hashlib.sha256(self.upstream.encode()).hexdigest(),
             "requested_model_sha256": hashlib.sha256(self.model.encode()).hexdigest(),

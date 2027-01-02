@@ -20,19 +20,20 @@ module = agent.WorkerRestart.__init__.__globals__
 TOOL = "bicep__bicep_validate"
 
 
-def stream(call_id: str, *, source: str | None = None) -> bytes:
+def stream(call_id: str, *, source: str | None = None, direct: bool = False) -> bytes:
     args = {
         "id": TOOL,
         "args": {"files": [{"path": "main.bicep", "content": source or agent.INVALID}]},
     }
-    encoded = json.dumps(args)
+    encoded = json.dumps(args["args"] if direct else args)
     chunks = []
     for index, part in enumerate((encoded[:15], encoded[15:])):
         call: dict[str, Any] = {"index": 0, "function": {"arguments": part}}
         if index == 0:
             call.update(id=call_id)
-            call["function"]["name"] = "dispatch_action"
+            call["function"]["name"] = TOOL if direct else "dispatch_action"
         chunks.append("data: " + json.dumps({"choices": [{"delta": {"tool_calls": [call]}}]}))
+    chunks.append('data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}')
     return ("\n\n".join(chunks) + "\n\ndata: [DONE]\n\n").encode()
 
 
@@ -1750,6 +1751,156 @@ def test_readiness_rejects_other_profiles_before_setup(
     )
     vars(args).update(overrides)
     with pytest.raises(RuntimeError, match="combined direct restart"):
+        agent.run(args)
+
+
+@pytest.mark.parametrize("surface", ["directory", "direct"])
+@pytest.mark.parametrize("retry", [True, False])
+def test_retry_decisions_follow_only_the_failed_turn(
+    monkeypatch: pytest.MonkeyPatch, surface: str, retry: bool
+) -> None:
+    stamps = iter(range(OBSERVED_NS, OBSERVED_NS + 30))
+    monkeypatch.setattr(module["time"], "time_ns", lambda: next(stamps))
+    direct = surface == "direct"
+    suffix = "\n\nRuntime: agent=main | host=fixture-host"
+    context = module["temporal_context"](OBSERVED_NS, fork=True)
+    recovery = agent.WorkerRestart(
+        lambda: None, lambda: None, retry_surface=surface, initial_runtime_suffix=suffix, fork=True
+    )
+    body = user()
+    body["messages"][0]["content"] = agent.INITIAL_PROMPT + " sample-turn=" + TURN
+    body["messages"].insert(0, {"role": "user", "content": context + suffix})
+    tool = TOOL if direct else "dispatch_action"
+    body["tools"] = [{"function": {"name": tool}}]
+    recovery.request(body)
+    recovery.response(body, stream("failed", direct=direct))
+    assert recovery.decisions == []
+    message = failure()["messages"][-1]
+    message["content"] = json.dumps({**combined_dispatch_error(), "tool": tool})
+    body["messages"].append(message)
+    if not retry:
+        body["tools"] = []
+        body["tool_choice"] = "none"
+    original = copy.deepcopy(body)
+    recovery.request(body)
+    assert original == body
+    sample = model_sample()
+    build = {"version": sample["openclaw"]}
+    sample.update(retry_surface=surface, openclaw_build=build)
+    sample["provider"]["initial_user_message_count"] = 2
+    sample["turns"][1]["calls"] = 1
+    if not retry:
+        recovery.response(body, b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n')
+        assert recovery.decisions == [
+            {
+                "dispatcher": False,
+                "bicep": False,
+                "search": False,
+                "describe": False,
+                "tool_choice": "none",
+                "finish_reason": "stop",
+                "selection": "none",
+            }
+        ]
+        with pytest.raises(RuntimeError, match="Incomplete model recovery"):
+            recovery.result()
+        sample.update(
+            passed=False,
+            turns=[],
+            recovery={"events": recovery.events, "decisions": recovery.decisions},
+        )
+        public, accepted = report.observations(
+            sample, "model", worker_restart=True, retry_surface=surface, build=build
+        )
+        assert not accepted
+        assert public["recovery"]["decisions"] == recovery.decisions
+        assert "fetch failed" not in json.dumps(public)
+        return
+    recovery.response(body, stream("retry", direct=direct))
+    recovery.response(
+        {**user(REPAIR_TURN), "tools": body["tools"]},
+        stream("repair", source="output greeting string = 'hello'", direct=direct),
+    )
+    value = recovery.result()
+    value["decisions"] = recovery.decisions
+    value["containers"] = {"created": 2, "destroyed": 2}
+    assert len(recovery.decisions) == 1
+    assert recovery_accepted(value, fork=True, retry_surface=surface)
+    sample["recovery"] = value
+    assert report.observations(
+        sample, "model", worker_restart=True, retry_surface=surface, build=build
+    )[1]
+    assert not report.observations(sample, "model", worker_restart=True, build=build)[1]
+    assert not recovery_accepted(value, fork=True)
+    assert not recovery_accepted(
+        value, fork=True, retry_surface="directory" if direct else "direct"
+    )
+    for field, invalid in (
+        ("dispatcher", direct),
+        ("bicep", not direct),
+        ("selection", "none"),
+        ("finish_reason", "length"),
+        ("tool_choice", "required"),
+    ):
+        changed = copy.deepcopy(value)
+        changed["decisions"][0][field] = invalid
+        assert not recovery_accepted(changed, fork=True, retry_surface=surface)
+
+
+@pytest.mark.parametrize("reason", ["stop", "length", "content_filter", "private"])
+def test_decision_observations_do_not_retain_text_or_unrecognized_names(reason: str) -> None:
+    decision = module["decision_tools"](
+        {
+            "tool_choice": {"function": {"name": "private"}},
+            "tools": [
+                {"function": {"name": name}} for name in ("tool_search", "tool_describe", "private")
+            ],
+        }
+    )
+    choice = {"delta": {"content": "private"}, "finish_reason": reason}
+    payload = ("data: " + json.dumps({"choices": [choice]}) + "\n\n").encode()
+    assert module["selected_calls"](payload, decision=decision) == []
+    assert decision["finish_reason"] == ("other" if reason == "private" else reason)
+    assert decision["search"] and decision["describe"] and decision["tool_choice"] == "forced"
+    assert "private" not in json.dumps(decision)
+    assert report.retry_decisions([{**decision, "text": "private"}]) == [decision]
+    assert report.retry_decisions([{**decision, "bicep": 1}]) == []
+    assert report.retry_decisions([{**decision, "finish_reason": "private"}]) == []
+    assert report.retry_decisions([decision] * 33) == []
+
+
+def test_direct_retry_rejects_dispatch_and_preserves_the_submitted_arguments() -> None:
+    select = module["selected_calls"]
+    with pytest.raises(RuntimeError, match="direct Bicep"):
+        select(stream("bad"), direct=True)
+    with pytest.raises(RuntimeError, match="dispatcher"):
+        select(stream("bad", direct=True))
+    changed = select(stream("bad", direct=True, source="changed"), direct=True)
+    assert changed[0]["arguments"]["files"][0]["content"] == "changed"
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"fork": "fix"},
+        {"initial_retry_policy": True},
+        {"worker_restart": False},
+        {"operator_resume": True},
+        {"worker_readiness": True},
+        {"mode": "smoke", "worker_restart": False, "scripted_retry": "earlyrepeat"},
+    ],
+)
+def test_direct_profile_is_limited_to_the_unassisted_comparison(override, monkeypatch):
+    monkeypatch.setattr(agent.sys, "platform", "linux")
+    args = argparse.Namespace(
+        mode="model",
+        fork="both",
+        worker_restart=True,
+        retry_surface="direct",
+        initial_retry_policy=False,
+    )
+    vars(args).update(override)
+    with pytest.raises(RuntimeError, match="combined smoke"):
         agent.run(args)
 
 

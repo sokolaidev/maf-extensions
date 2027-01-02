@@ -183,6 +183,14 @@ if (import.meta.main) {
   const [variant, timing, root, status] = process.argv.slice(2);
   const gate = join(root, "notification-gate.log");
   const report = parseEvidence(readFileSync(join(root, "report.json"), "utf8"));
+  if (timing === "direct") {
+    const offered = report.provider?.direct_offered;
+    const failures = ["missing-direct-tool", "wrong-tool-exposure", "wrong-direct-call",
+      "wrong-failure-identity", "missing-fork-result", "other"]
+      .filter(code => report.provider?.error_codes?.[code] > 0);
+    console.log("direct Bicep offered", offered?.bicep === true, "dispatcher offered",
+      offered?.dispatcher === true, "relay failures", failures.join(",") || "none");
+  }
   const observed = checkScripted(report, variant, timing);
   console.log(variant, timing, "interrupted message indicators", observed.join(",") || "none");
   const recovered = checkWire(
