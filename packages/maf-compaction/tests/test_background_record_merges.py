@@ -1645,15 +1645,15 @@ async def test_worker_skips_rewritten_records_and_keeps_merging(
     token = strategy._request_budget.set(budget)
     try:
         if in_flight:
-            consolidate = strategy._consolidate
+            respond = model.get_response
 
-            async def finish_worker(*args, **kwargs):
-                if kwargs.get("operation") == "rewrite":
+            async def finish_worker(request, **kwargs):
+                if _base_prompt(request[0].text) != strategy.merge_prompt:
                     release.set()
                     await running(work)
-                return await consolidate(*args, **kwargs)
+                return await respond(request, **kwargs)
 
-            strategy._consolidate = finish_worker
+            model.get_response = finish_worker
         await strategy(messages)
         (rewrite,) = [b for p, b in model.requests if _base_prompt(p) != strategy.merge_prompt]
         rewritten = {*_values(2 * parallel), *_values(2 * parallel + 1)}

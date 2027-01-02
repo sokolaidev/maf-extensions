@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -32,25 +33,19 @@ def _play(records: list[RewriteRecord], **options: Any) -> tuple[RewritePlay, li
     limit = options.pop("limit", 10_000)
     limits = options.pop("limits", {})
 
-    def size(run: list[RewriteRecord], attempt: int) -> int:
-        total, count = 0.0, 0
-        for record in run:
-            total += record.body
-            if total > limits.get(attempt, limit):
-                break
-            count += 1
-        return count
+    def fits(run: list[RewriteRecord], attempt: int) -> bool:
+        return sum(record.body for record in run) <= limits.get(attempt, limit)
 
-    def asks(batch: list[RewriteRecord], attempt: int) -> bool:
+    def waves(batch: list[RewriteRecord], attempt: int) -> int:
         request = attempt, tuple(record.source for record in batch)
         if request in refused:
-            return False
+            return 0
         asked.append(request)
-        return True
+        return each
 
-    refused = options.pop("refused", ())
+    refused, each = options.pop("refused", ()), options.pop("waves", 1)
     settings: dict[str, Any] = {"attempts": 1, "share": _SHARE, "starts": 99, "most": 2} | options
-    return RewritePlay(records, limit=limit, size=size, asks=asks, **settings), asked
+    return RewritePlay(records, fits=fits, waves=waves, **settings), asked
 
 
 def test_the_free_batch_comes_first_and_then_the_held_ones() -> None:
@@ -140,12 +135,18 @@ def test_a_record_the_chain_wrote_is_not_asked_for_that_attempt_again() -> None:
     assert asked == [(2, (0, 1))]
 
 
-def test_a_batch_is_sized_from_no_more_records_than_could_fit() -> None:
+def _sizes_read(fits: Callable[[int], bool], **options: Any) -> tuple[list[int], int]:
+    """The runs a play sized its one batch from, and the records that batch took."""
     seen: list[int] = []
+    taken: list[int] = []
 
-    def size(run: list[RewriteRecord], _: int) -> int:
+    def fitting(run: list[RewriteRecord], _: int) -> bool:
         seen.append(len(run))
-        return len(run) - 1
+        return fits(len(run))
+
+    def waves(batch: list[RewriteRecord], _: int) -> int:
+        taken.append(len(batch))
+        return 1
 
     play = RewritePlay(
         _records(50),
@@ -153,11 +154,59 @@ def test_a_batch_is_sized_from_no_more_records_than_could_fit() -> None:
         share=_SHARE,
         starts=1,
         most=None,
-        limit=int(2 * _SIZE),
-        size=size,
-        asks=lambda *_: True,
+        fits=fitting,
+        waves=waves,
+        **options,
     )
+    play.run(first=None, attempt=1, held=False)
+    return seen, taken[0]
+
+
+def test_a_batch_is_sized_from_few_more_records_than_could_fit() -> None:
+    seen, taken = _sizes_read(lambda count: count <= 2)
+
+    assert taken == 2
+    assert max(seen) <= 4
+
+
+def test_a_batch_is_found_as_the_sender_finds_it_though_a_shorter_one_does_not_fit() -> None:
+    assert _sizes_read(lambda count: count == 3)[1] == 3
+
+
+@pytest.mark.parametrize(("starts", "asked"), [(2, 0), (3, 1), (7, 2)])
+def test_a_rewrite_counts_only_with_time_for_every_wave(starts: int, asked: int) -> None:
+    """One started without it runs out of time, and nothing is asked after it."""
+    play, _ = _play(_records(6, held=tuple(range(6))), starts=starts, waves=3)
+
+    assert play.run(first=0, attempt=1, held=True) == asked * 2 * _SIZE * _SHARE
+    assert play.starts == 0
+
+
+def test_a_record_an_attempt_was_spent_on_ends_the_batch_for_that_attempt_only() -> None:
+    records = _records(3)
+    records[1].spent = 1
+    play, asked = _play(records, attempts=2, most=3)
 
     play.run(first=None, attempt=1, held=False)
 
-    assert seen == [3], "the two that fit and the one that overfills it"
+    assert asked == [(1, (0,)), (2, (None, 1, 2))]
+
+
+def test_held_batches_leave_the_records_behind_them_in_place() -> None:
+    records = _records(40, held=tuple(range(40)))
+    play, asked = _play(records)
+    last = records[-1]
+
+    play.run(first=None, attempt=1, held=True)
+
+    assert len(asked) == 20
+    assert len(play.records) == 40
+    assert last not in play.records, "the last batch was played too"
+
+
+def test_what_the_free_batch_absorbed_is_gone_for_a_held_batch_in_front_of_it() -> None:
+    play, asked = _play(_records(3, held=(0,)), most=3)
+
+    play.run(first=None, attempt=1, held=True)
+
+    assert asked == [(1, (1, 2)), (1, (0,))]
