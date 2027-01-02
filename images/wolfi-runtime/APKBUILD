@@ -42,6 +42,9 @@ reduced() {
 		rm "$lib"/lib-dynload/_sqlite3.*.so "$lib"/dbm/sqlite3.py "$lib"/dbm/__pycache__/sqlite3.*.pyc
 	else
 		depends="so:libc.so.6"
+		local notices="$subpkgdir"/usr/share/licenses/maf-namespace-tools
+		mkdir -p "$notices"
+		cp "$startdir"/util-linux/COPYING "$startdir"/util-linux/NOTICE "$notices"/
 		mkdir -p "$subpkgdir"/usr/bin
 		cp -a /wolfi/usr/bin/setsid /wolfi/usr/bin/unshare "$subpkgdir"/usr/bin/
 	fi

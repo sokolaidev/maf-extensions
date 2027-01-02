@@ -3594,7 +3594,7 @@ jobs:
         run: python3 "$HARNESS"/scripts/pull_live_image.py --profile shell --root "$GITHUB_WORKSPACE"
       - name: Build the shell validation image
         if: env.SOURCE == 'branch'
-        run: docker build --build-context wolfi-packaging=images/wolfi-runtime --platform linux/amd64 -t "$SHELL_SANDBOX_IMAGE" images/shell-sandbox
+        run: docker build --platform linux/amd64 --build-context wolfi-packaging=images/wolfi-runtime -t "$SHELL_SANDBOX_IMAGE" images/shell-sandbox
       - name: Sign in to Azure with OIDC
         uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:

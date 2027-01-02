@@ -40,7 +40,9 @@ PROFILES = (
     "egress-proxy",
 )
 IMAGE_INPUTS = {
-    "images/wolfi-runtime/": image_sqlite.REDUCED,
+    "images/wolfi-runtime/util-linux/": image_sqlite.UTILITIES,
+    "images/wolfi-runtime/APKBUILD": image_sqlite.REDUCED,
+    "images/wolfi-runtime/package.sh": image_sqlite.REDUCED,
     "images/antivirus-sandbox/": ("antivirus",),
     "tests/fixtures/antivirus/": ("antivirus",),
     "packages/maf-sandbox-diagram/src/": ("azure-diagrams",),

@@ -10,6 +10,9 @@ fi
 mkdir -p /build/runtime
 cd /build/runtime
 cp /recipe/APKBUILD .
+if [ "$1" = util-linux-misc ]; then
+    cp -R /recipe/util-linux .
+fi
 abuild-keygen -anq
 cp /root/.abuild/*.rsa.pub /etc/apk/keys/
 # abuild targets musl. The signed APK's dependencies are resolved on Wolfi.

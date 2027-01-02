@@ -1975,3 +1975,72 @@ def test_platform_delivery_records_freshness_deferrals(qualified, monkeypatch, e
     assert read(work / "qualified.json") == report
     assert not client.pulls
     assert bool(client.writes) == (fail_at == 3)
+
+
+@pytest.mark.parametrize(
+    "profile,local,upstream,origin",
+    [
+        ("graphviz", "maf-namespace-tools", "util-linux-misc", "util-linux"),
+        ("bicep-docker-sbx", "maf-namespace-tools", "util-linux-misc", "util-linux"),
+        ("terraform-avm", "maf-python-3.14", "python-3.14", "python-3.14"),
+        ("shell", "maf-python-3.14", "python-3.14", "python-3.14"),
+        ("python-nonroot", "maf-python-3.14", "python-3.14", "python-3.14"),
+    ],
+)
+def test_reduced_apk_probe_and_candidate_identity(
+    checkout, tmp_path, profile, local, upstream, origin
+):
+    recipe = planner.RUNTIME_RECIPES[profile]
+    raw = (ROOT / recipe).read_text()
+    pinned = profile == "python-nonroot"
+    if pinned:
+        raw = re.sub(r"python-3\.14=\S+", "python-3.14=3.14.1-r0", raw)
+    (checkout / recipe).write_bytes(raw.encode())
+    family = "3.14" if upstream == "python-3.14" else "2.42"
+    installed, fixed = f"{family}.1-r0", f"{family}.1-r1"
+    match = apk(local, installed, fixed)
+    meta = {"architecture": "x86_64", "originPackage": origin}
+    match["artifact"]["metadata"] = meta
+    plan = planner.plan(checkout, [retained(tmp_path, [match], profile=profile)])
+    (row,) = plan["findings"]
+    assert row["component"] == local
+    assert remediation.vendor_requests(plan, profile) == [(row["base"], upstream, fixed, pinned)]
+    assert "codeact-tools" not in plan["affectedProfiles"]
+    assert "bicep" not in plan["affectedProfiles"]
+    files = planner.proposal(checkout, plan)
+    if pinned:
+        assert (
+            files[recipe] == raw.replace(f"{upstream}={installed}", f"{upstream}={fixed}").encode()
+        )
+    else:
+        assert not files
+        remediation.qualify_apk_floors(checkout, tmp_path, tmp_path, plan, files)
+        assert not files
+    actual = apk(local, fixed)["artifact"] | {"metadata": meta}
+    remediation.verify_package(row, {"artifacts": [actual]})
+    for invalid in (
+        match["artifact"],
+        actual | {"name": upstream},
+        actual | {"metadata": meta | {"originPackage": "other"}},
+    ):
+        with pytest.raises(ValueError):
+            remediation.verify_package(row, {"artifacts": [invalid]})
+
+
+@pytest.mark.parametrize(
+    "profile, installed, origin, status",
+    [
+        ("shell", "3.14.11_git20261216-r0", "python-3.14", "unsupported-version"),
+        ("shell", "3.14.1-r0", "other", "unmapped-vendor-package"),
+        ("graphviz", "3.14.1-r0", "python-3.14", "unmapped-vendor-package"),
+    ],
+)
+def test_unmapped_reduced_apk_cannot_queue_a_probe(
+    checkout, tmp_path, profile, installed, origin, status
+):
+    match = apk("maf-python-3.14", installed, "3.14.12-r0")
+    match["artifact"]["metadata"] = {"architecture": "x86_64", "originPackage": origin}
+    plan = planner.plan(checkout, [retained(tmp_path, [match], profile=profile)])
+    assert plan["findings"][0]["status"] == status
+    assert not plan["updates"] and not plan["affectedProfiles"]
+    assert not remediation.vendor_requests(plan, profile)

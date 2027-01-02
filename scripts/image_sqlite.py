@@ -7,7 +7,7 @@ import subprocess
 import tarfile
 import tempfile
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, NamedTuple
 
 PYTHON = (
     "azure-diagrams",
@@ -30,8 +30,23 @@ REQUIRED = {
     "document-export": ("deb", "libsqlite3-0"),
     "drawio-export": ("apk", "sqlite-libs"),
 }
-LIBRARY = re.compile(r"libsqlite3\.so(?:\.[0-9]+)*")
+LIBRARY = re.compile(r"libsqlite3(?P<hash>-[0-9a-fA-F]+)?\.so(?:\.[0-9]+)*")
 MODULE = re.compile(r"_sqlite3(?:\.[^.]+)?\.so")
+
+
+class ReducedApk(NamedTuple):
+    """Distinguish the upstream install target from the source named in advisories."""
+
+    vendor_package: str
+    origin: str
+    profiles: tuple[str, ...]
+
+
+REDUCED_APKS = {
+    "maf-python-3.14": ReducedApk("python-3.14", "python-3.14", PYTHON),
+    "maf-namespace-tools": ReducedApk("util-linux-misc", "util-linux", UTILITIES),
+}
+NOTICES = ("COPYING", "NOTICE")
 
 
 def verify_packages(profile: str, sbom: dict[str, Any]) -> None:
@@ -50,11 +65,8 @@ def verify_packages(profile: str, sbom: dict[str, Any]) -> None:
             if LIBRARY.fullmatch(PurePosixPath(library).name):
                 raise ValueError(f"{profile} still links {library}")
     if profile in REDUCED:
-        expected, origin = (
-            ("maf-python-3.14", "python-3.14")
-            if profile in PYTHON
-            else ("maf-namespace-tools", "util-linux")
-        )
+        (expected,) = (name for name, apk in REDUCED_APKS.items() if profile in apk.profiles)
+        origin = REDUCED_APKS[expected].origin
         if not any(
             item["name"] == expected
             and item.get("type") == "apk"
@@ -68,14 +80,25 @@ def verify_packages(profile: str, sbom: dict[str, Any]) -> None:
 def verify_files(profile: str, archive: tarfile.TarFile) -> None:
     """Check unowned files and links too. A dangling symlink cannot supply the library."""
     found = False
+    notices = {f"usr/share/licenses/maf-namespace-tools/{name}" for name in NOTICES}
     for entry in archive:
+        if entry.isfile() and entry.size:
+            notices.discard(entry.name.removeprefix("./"))
         for path in (entry.name, entry.linkname):
             name = PurePosixPath(path).name
             library = LIBRARY.fullmatch(name)
             if profile in EXCLUDED and (library or MODULE.fullmatch(name) or name == "sqlite3"):
                 raise ValueError(f"{profile} contains SQLite at {path}")
-            if library and entry.isfile() and path == entry.name and entry.size:
+            if (
+                library
+                and not library["hash"]
+                and entry.isfile()
+                and path == entry.name
+                and entry.size
+            ):
                 found = True
+    if profile in UTILITIES and notices:
+        raise ValueError(f"{profile} lacks utility notice files {sorted(notices)}")
     if profile in REQUIRED and not found:
         raise ValueError(f"{profile} lacks a SQLite shared library")
 

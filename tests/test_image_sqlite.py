@@ -71,7 +71,8 @@ def test_reduced_apk_requires_vendor_origin(profile):
             policy.verify_packages(profile, {"artifacts": artifacts})
 
 
-def test_denies_transitive_package_and_missing_link_target():
+@pytest.mark.parametrize("library", ["libsqlite3.so.0", "libsqlite3-0123abcd.so.0.8.6"])
+def test_denies_transitive_package_and_missing_link_target(library):
     with pytest.raises(ValueError, match="SQLite package"):
         policy.verify_packages("bicep", {"artifacts": [{"name": "sqlite-libs"}]})
     with pytest.raises(ValueError, match="links"):
@@ -79,7 +80,7 @@ def test_denies_transitive_package_and_missing_link_target():
             "bicep",
             {
                 "artifacts": [],
-                "files": [{"executable": {"importedLibraries": ["libsqlite3.so.0"]}}],
+                "files": [{"executable": {"importedLibraries": [f"/opt/wheel.libs/{library}"]}}],
             },
         )
     with pytest.raises(ValueError, match="Missing SQLite policy"):
@@ -102,7 +103,13 @@ def check_archive(profile, path, *, link=False):
 
 
 @pytest.mark.parametrize(
-    "name", ["libsqlite3.so.0.8.6", "_sqlite3.cpython-314-linux.so", "sqlite3"]
+    "name",
+    [
+        "libsqlite3.so.0.8.6",
+        "libsqlite3-0123abcd.so.0.8.6",
+        "_sqlite3.cpython-314-linux.so",
+        "sqlite3",
+    ],
 )
 def test_exports_include_private_paths_and_link_targets(name):
     for link in (False, True):
@@ -113,6 +120,8 @@ def test_exports_include_private_paths_and_link_targets(name):
 
 def test_required_export_needs_real_library():
     check_archive("codeact-tools", "usr/lib/libsqlite3.so.0")
+    with pytest.raises(ValueError, match="lacks"):
+        check_archive("codeact-tools", "wheel.libs/libsqlite3-0123abcd.so.0.8.6")
     with pytest.raises(ValueError, match="lacks"):
         check_archive("codeact-tools", "usr/lib/libsqlite3.so.0", link=True)
 
@@ -144,3 +153,14 @@ def test_preparation_rejects_mismatched_build_and_runtime_before_export(
         preparation.write(tmp_path / "build.json", {"profile": profile, "local_image_id": image_id})
         with pytest.raises(ValueError, match="different candidates"):
             preparation.assess(tmp_path, "candidate", require_clean=require_clean)
+
+
+@pytest.mark.parametrize("profile", policy.UTILITIES)
+def test_namespace_notices_are_retained_and_required(profile):
+    for name in ("COPYING", "NOTICE"):
+        path = f"images/wolfi-runtime/util-linux/{name}"
+        assert ROOT / path in build_inputs(ROOT)
+        assert set(affected(path)) == set(policy.UTILITIES)
+        assert path in reported_inputs(profile, None)
+        with pytest.raises(ValueError, match="notice"):
+            check_archive(profile, f"usr/share/licenses/maf-namespace-tools/{name}")

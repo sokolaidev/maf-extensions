@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import azmcp_remediation as azmcp
+import image_sqlite
 import playwright_remediation as bundled
 import vendor_fix_evidence
 from bicep_source import policy
@@ -253,7 +254,22 @@ def plan(
                     row["status"] = "unmapped-vendor-package"
                     continue
                 row["base"] = base
+                reduced = image_sqlite.REDUCED_APKS.get(name)
+                if reduced:
+                    if (
+                        vendor_name != "wolfi"
+                        or profile not in reduced.profiles
+                        or vendor_fix_evidence.source_package(component) != reduced.origin
+                    ):
+                        row["status"] = "unmapped-vendor-package"
+                        continue
+                    name = row["vendorPackage"] = reduced.vendor_package
                 path = RUNTIME_RECIPES[profile]
+                if reduced and profile == "bicep-docker-sbx":
+                    # The wrapper installs its utilities independently of the Bicep parent.
+                    row.update(status="rebuild-required", profiles=[profile])
+                    affected.add(profile)
+                    continue
                 text = (root / path).read_text(encoding="utf-8")
                 pins = set(re.findall(rf"(?<![\w/-]){re.escape(name)}=([^\s\\]+)", text))
                 if len(pins) > 1:
@@ -265,6 +281,7 @@ def plan(
                     item
                     for item, recipe in RUNTIME_RECIPES.items()
                     if recipe == path
+                    and (not reduced or item in reduced.profiles)
                     and (profile != "bicep-docker-sbx" or previous is not None or item == profile)
                 )
                 if previous is None:

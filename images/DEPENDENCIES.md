@@ -48,6 +48,8 @@ The pinned Wolfi base already omits SQLite. Two packages can bring it back. The 
 
 For a direct build with a named recipe context, pass `--build-context wolfi-packaging=images/wolfi-runtime` from the repository root. Azure Diagrams and Hyperlight include the same files in their build contexts. The [packaging step](wolfi-runtime/package.sh) runs offline with a temporary signing key on tmpfs. The final image uses the public key only during installation. Review the resolved APK revisions, interpreter version and TLS-PSK support when updating Python.
 
+For the reduced packages, platform remediation probes the signed Wolfi inputs `python-3.14` and `util-linux-misc`. Candidate verification still requires the reduced package with the expected version family and source. Review dated `_git` revisions manually because the automatic comparator accepts only numeric APK versions. When updating util-linux, compare the [upstream notices](wolfi-runtime/util-linux/NOTICE) and [licence](wolfi-runtime/util-linux/COPYING) with the new release. Both utility images install them under `/usr/share/licenses/maf-namespace-tools/`.
+
 The [profile policy](../scripts/image_sqlite.py) checks the Syft inventory and exported filesystem of each new candidate. An opt-in needs a versioned distribution package and a shared library. When changing a profile, update its policy and runtime checks together. Monitoring keeps the original evidence for previously published digests.
 
 ## Non-image dependencies

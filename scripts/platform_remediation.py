@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 import azmcp_remediation as azmcp
+import image_sqlite
 import playwright_remediation as bundled
 import replacement_image_request as replacement
 import vendor_fix_evidence
@@ -205,7 +206,8 @@ def qualify_apk_floors(
 
     floors: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for row in expected["findings"]:
-        if row["status"] != "rebuild-required":
+        # A runtime floor for a build-stage package would put SQLite back in the image.
+        if row["status"] != "rebuild-required" or "vendorPackage" in row:
             continue
         profile, name = row["profile"], row["component"]
         path = RUNTIME_RECIPES[profile]
@@ -286,7 +288,7 @@ def vendor_requests(expected: dict[str, Any], profile: str) -> list[VendorReques
     for row in expected["findings"]:
         if not applies(row, profile) or row["type"] != "apk" or row["status"] not in ACTIONABLE:
             continue
-        key = row["base"], row["component"]
+        key = row["base"], row.get("vendorPackage", row["component"])
         exact = row["status"] != "rebuild-required" and "apkFloor" not in row
         request = VendorRequest(*key, row["target"], exact)
         if key not in selected or version(request.target, "apk") > version(
@@ -468,7 +470,10 @@ def verify_package(row: dict[str, Any], sbom: dict[str, Any]) -> None:
         raise ValueError("Targeted package inventory identifies another component location")
     if row["type"] == "apk":
         vendor = "wolfi" if row["base"].startswith("cgr.dev/") else "alpine"
+        reduced = image_sqlite.REDUCED_APKS.get(row["component"])
         for item in artifacts:
+            if reduced and vendor_fix_evidence.source_package(item) != reduced.origin:
+                raise ValueError("Targeted package inventory differs from reduced APK origin")
             if (
                 row.get("vendorFix")
                 and vendor_fix_evidence.source_package(item) != row["vendorFix"]["sourcePackage"]

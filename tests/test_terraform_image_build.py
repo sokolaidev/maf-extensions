@@ -195,6 +195,10 @@ def stage_custom_image(tmp_path, engine):
         "image.json",
     ):
         shutil.copyfile(IMAGE_SOURCE / name, context / name)
+    recipe = context.parent / "wolfi-runtime"
+    recipe.mkdir()
+    for name in ("APKBUILD", "package.sh"):
+        shutil.copyfile(IMAGE_SOURCE.parent / "wolfi-runtime" / name, recipe / name)
     manifest_name = "approved.custom.json"
     shutil.copyfile(IMAGE_SOURCE / f"dependencies.{engine}.json", context / manifest_name)
     config_path = context / "image.json"
@@ -205,8 +209,16 @@ def stage_custom_image(tmp_path, engine):
 
 
 @pytest.mark.parametrize("engine", ["terraform", "opentofu"])
-def test_staged_custom_image_builder_loads_without_checkout_imports(tmp_path, engine):
+def test_staged_custom_image_builder_loads_without_checkout_imports(tmp_path, engine, monkeypatch):
     context = stage_custom_image(tmp_path, engine)
+    monkeypatch.setattr(build_image, "__file__", str(context / "build_image.py"))
+    command = build_image.build_command(engine, "custom")
+    recipe = context.parent / "wolfi-runtime"
+    assert command[command.index("--build-context") + 1] == f"wolfi-packaging={recipe}"
+    for name in ("APKBUILD", "package.sh"):
+        assert (recipe / name).read_bytes() == (
+            IMAGE_SOURCE.parent / "wolfi-runtime" / name
+        ).read_bytes()
     loaded = subprocess.run(
         [sys.executable, "-E", str(context / "build_image.py"), "--help"],
         cwd=tmp_path,

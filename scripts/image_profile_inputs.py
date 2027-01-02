@@ -101,6 +101,8 @@ def reported_inputs(profile: str, bicep_route: str | None) -> set[str]:
     paths = {recipe}
     if profile in image_sqlite.REDUCED:
         paths.update({"images/wolfi-runtime/APKBUILD", "images/wolfi-runtime/package.sh"})
+    if profile in image_sqlite.UTILITIES:
+        paths.update(f"images/wolfi-runtime/util-linux/{name}" for name in image_sqlite.NOTICES)
     if profile == "azure-diagrams":
         module = "packages/maf-sandbox-diagram/src/maf_sandbox_diagram"
         paths.update(f"{module}/{name}" for name in ("_graph.py", "_runner.py", "UPSTREAM-LICENSE"))
