@@ -142,11 +142,16 @@ jobs:
           set -euo pipefail
           printf '%s\n' 'FROM maf-image-scan:base' 'USER root' 'RUN apk add --no-cache util-linux-misc' |
             docker build --platform linux/amd64 -t maf-image-scan:with-utils -
-          docker build --platform linux/amd64 --build-arg BASE=maf-image-scan:with-utils -t maf-image-scan:generic images/sbx-template
-          docker run --rm --network none --entrypoint sh maf-image-scan:generic -ec '
-            for tool in setsid unshare; do
-              apk info -W "$(command -v "$tool")" | grep -q "owned by util-linux-misc-"
-            done'
+          check_template() {
+            docker build --platform linux/amd64 --build-arg "BASE=$1" -t maf-image-scan:generic images/sbx-template
+            docker run --rm --network none --entrypoint sh maf-image-scan:generic -ec '
+              for tool in setsid unshare; do
+                apk info -W "$(command -v "$tool")" | grep -Fq "$1"
+              done' sh "$2"
+          }
+          check_template maf-image-scan:base 'owned by util-linux-misc-'
+          check_template maf-image-scan:with-utils 'owned by util-linux-misc-'
+          check_template maf-image-scan:target 'owned by maf-namespace-tools-'
       - name: Qualify the selected Bicep compiler
         if: steps.identity.outcome == 'success' && contains(fromJSON('["bicep","bicep-avm","bicep-docker-sbx"]'), matrix.profile)
         env:
