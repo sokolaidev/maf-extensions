@@ -1,4 +1,4 @@
-"""Bound one pre-admission worker outage without changing model messages."""
+"""Bound one pre-admission worker outage and observe the model's retry decision."""
 
 from __future__ import annotations
 
@@ -46,10 +46,12 @@ def failure_signal(projected: dict[str, Any]) -> dict[str, bool]:
         re.DOTALL,
     )
     dispatch = projected.get("tool") == "dispatch_action" and projected.get("status") == "error"
+    direct = projected.get("tool") == TOOL and projected.get("status") == "error"
     return {
         "dispatch_error": dispatch,
-        "delivery_not_sent": dispatch and projected.get("delivery") == "not_sent",
-        "delivery_unknown": dispatch and projected.get("delivery") == "unknown",
+        "direct_error": direct,
+        "delivery_not_sent": (dispatch or direct) and projected.get("delivery") == "not_sent",
+        "delivery_unknown": (dispatch or direct) and projected.get("delivery") == "unknown",
         "only_status_tool_error": set(projected) == {"status", "tool", "error"},
         "external_api": frame is not None,
         "exact_fetch_failed": (frame[2] if frame else text) == "fetch failed",
@@ -75,7 +77,26 @@ def replay_id(value: str) -> str:
     return result
 
 
-def selected_calls(payload: bytes) -> list[dict[str, Any]]:
+def decision_tools(body: dict[str, Any]) -> dict[str, Any]:
+    """Keep only known function availability and the provider's selection constraint."""
+    offered = {item["function"]["name"] for item in body.get("tools") or []}
+    choice = body.get("tool_choice", "default")
+    if isinstance(choice, dict):
+        choice = "forced"
+    return {
+        "bicep": TOOL in offered,
+        "dispatcher": "dispatch_action" in offered,
+        "search": "tool_search" in offered,
+        "describe": "tool_describe" in offered,
+        "tool_choice": choice
+        if choice in ("default", "none", "auto", "required", "forced")
+        else "other",
+    }
+
+
+def selected_calls(
+    payload: bytes, *, direct: bool = False, decision: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
     """Reassemble streamed function calls before releasing the response to Gateway."""
     calls: dict[int, dict[str, str]] = {}
     for line in payload.decode("utf-8").splitlines():
@@ -85,6 +106,9 @@ def selected_calls(payload: bytes) -> list[dict[str, Any]]:
         choices = chunk.get("choices", [])
         require(len(choices) <= 1, "Recovery requires one model choice")
         for choice in choices:
+            if decision is not None and (reason := choice.get("finish_reason")):
+                known = ("stop", "length", "tool_calls", "function_call", "content_filter")
+                decision["finish_reason"] = reason if reason in known else "other"
             for delta in choice.get("delta", {}).get("tool_calls", []):
                 call = calls.setdefault(delta["index"], {"id": "", "name": "", "arguments": ""})
                 call["id"] += delta.get("id", "")
@@ -92,6 +116,10 @@ def selected_calls(payload: bytes) -> list[dict[str, Any]]:
                     call[field] += delta.get("function", {}).get(field, "")
     selected = []
     for call in calls.values():
+        if direct:
+            require(call["name"] == TOOL and bool(call["id"]), "Expected a direct Bicep call")
+            selected.append({"id": call["id"], "arguments": json.loads(call["arguments"])})
+            continue
         if call["name"] not in {"tool_call", "dispatch_action"}:
             require(call["name"] != TOOL, "Recovery requires the Gateway dispatcher")
             continue
@@ -100,6 +128,8 @@ def selected_calls(payload: bytes) -> list[dict[str, Any]]:
             require(bool(call["id"]), "Missing model tool-call identity")
             selected.append({"id": call["id"], "arguments": args["args"]})
     require(len(selected) <= 1, "Parallel Bicep calls exceed the recovery budget")
+    if decision is not None:
+        decision["selection"] = "bicep" if selected else "other_tool" if calls else "none"
     return selected
 
 
@@ -202,6 +232,7 @@ class WorkerRestart:
         initial_retry_policy: bool = False,
         scripted: bool = False,
         worker_readiness: bool = False,
+        retry_surface: str | None = None,
         initial_runtime_suffix: str = "",
         fork: bool = False,
     ) -> None:
@@ -212,7 +243,18 @@ class WorkerRestart:
         )
         self.scripted = scripted
         self.worker_readiness = worker_readiness
-        self.check_prompt = initial_retry_policy or scripted or worker_readiness
+        if retry_surface:
+            require(
+                retry_surface in {"directory", "direct"}
+                and fork
+                and not (initial_retry_policy or operator_resume or worker_readiness),
+                "Recovery profiles conflict",
+            )
+        self.retry_surface = retry_surface
+        self.decisions: list[dict[str, Any]] = []
+        self.check_prompt = (
+            initial_retry_policy or scripted or worker_readiness or bool(retry_surface)
+        )
         self.initial_retry_policy = initial_retry_policy
         self.initial_runtime_suffix = initial_runtime_suffix
         self.fork = fork
@@ -238,7 +280,19 @@ class WorkerRestart:
         self.events.append({"event": name, "time_ns": time.time_ns(), **fields})
 
     def response(self, body: dict[str, Any], payload: bytes) -> None:
-        for call in selected_calls(payload):
+        direct = self.retry_surface == "direct"
+        decision = None
+        if self.retry_surface and self.failure is not None and len(self.attempts) == 1:
+            require(self.turn_identity(body) == self.failed_turn, "Decision moved to another turn")
+            decision = decision_tools(body)
+            self.decisions.append(decision)
+        for call in selected_calls(payload, direct=direct, decision=decision):
+            if self.retry_surface:
+                tools = decision_tools(body)
+                require(
+                    tools["bicep"] == direct and tools["dispatcher"] != direct,
+                    "Unexpected Bicep tool exposure",
+                )
             require(len(self.attempts) < 3, "Bicep recovery attempt budget exhausted")
             require(
                 all(replay_id(item["id"]) != replay_id(call["id"]) for item in self.attempts),
@@ -486,6 +540,9 @@ class WorkerRestart:
             "Interrupted call did not produce an explicit tool error",
         )
         signal = failure_signal(projected)
+        if self.retry_surface:
+            error = "direct_error" if self.retry_surface == "direct" else "dispatch_error"
+            require(signal[error] and not signal["result_present"], "Wrong interrupted tool")
         if self.worker_readiness:
             require(
                 isinstance(projected["error"], str)
@@ -513,6 +570,9 @@ class WorkerRestart:
 
     @property
     def profile(self) -> str:
+        if self.retry_surface:
+            prefix = "scripted" if self.scripted else "pre-admission"
+            return f"{prefix}-{self.retry_surface}-restart-v1"
         if self.worker_readiness:
             return (
                 "scripted-worker-readiness-v1"

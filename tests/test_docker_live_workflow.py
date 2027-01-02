@@ -161,18 +161,23 @@ def test_real_model_requires_explicit_dispatch_and_isolates_credentials():
         "fork-fix-restart",
         "scripted-comparison",
         "fork-combined-restart",
+        "fork-combined-direct-restart",
         "fork-ready-restart",
     ]
     job = live["jobs"]["openclaw-bicep-model"]
     assert job["if"] == (
         "github.event_name == 'workflow_dispatch' && inputs.openclaw_bicep "
-        '&& contains(fromJSON(\'["model", "model-restart", "model-restart-policy", "model-operator-resume", "fork-parent-restart-policy", "fork-fix-restart-policy", "fork-fix-restart", "fork-combined-restart", "fork-combined-restart-policy", "fork-ready-restart"]\'), inputs.openclaw_mode)'
+        '&& contains(fromJSON(\'["model", "model-restart", "model-restart-policy", "model-operator-resume", "fork-parent-restart-policy", "fork-fix-restart-policy", "fork-fix-restart", "fork-combined-restart", "fork-combined-direct-restart", "fork-combined-restart-policy", "fork-ready-restart"]\'), inputs.openclaw_mode)'
     )
     assert job["env"]["WORKER_RESTART"] == (
         "${{ endsWith(inputs.openclaw_mode, '-restart') && 'true' || 'false' }}"
     )
     assert job["env"]["WORKER_READINESS"] == (
         "${{ inputs.openclaw_mode == 'fork-ready-restart' && 'true' || 'false' }}"
+    )
+    assert job["env"]["RETRY_SURFACE"] == (
+        "${{ inputs.openclaw_mode == 'fork-combined-direct-restart' && 'direct' || "
+        "inputs.openclaw_mode == 'fork-combined-restart' && 'directory' || '' }}"
     )
     assert job["env"]["INITIAL_RETRY_POLICY"] == (
         "${{ endsWith(inputs.openclaw_mode, '-restart-policy') && 'true' || 'false' }}"
@@ -215,6 +220,7 @@ def test_real_model_requires_explicit_dispatch_and_isolates_credentials():
             in step["run"]
         )
         assert '"${restart_args[@]}"' in step["run"]
+        assert 'restart_args+=(--retry-surface "$RETRY_SURFACE")' in step["run"]
     upload = steps["Retain bounded Markdown evidence"]
     assert upload["if"] == "always()"
     assert upload["with"]["path"] == "${{ runner.temp }}/openclaw-bicep-evidence.md"
@@ -267,6 +273,8 @@ def test_fork_smoke_precedes_model_access_and_uses_the_same_checkout():
         assert report["if"] == "always() && env.FORK != ''"
         for step in (smoke, report):
             assert '--fork "$FORK" --openclaw "$RUNNER_TEMP/gateway"' in step["run"]
+            assert 'surface_args+=(--retry-surface "$RETRY_SURFACE")' in step["run"]
+            assert '"${surface_args[@]}"' in step["run"]
         assert "fork-smoke" in report["run"] and "--published" not in report["run"]
         assert "fork-smoke/openclaw-bicep-private" in smoke["run"]
         order = job["steps"].index
@@ -359,5 +367,7 @@ def test_scripted_comparison_checks_every_timing_before_exiting(tmp_path, fault)
     assert "checked earlyrepeat 1" in result.stdout
     assert "checked expiry 0" in result.stdout
     assert "checked ready 0" in result.stdout
+    assert "checked directory 0" in result.stdout
+    assert "checked direct 0" in result.stdout
     if fault != "missing-wire":
         assert "checked immediate 0" in result.stdout

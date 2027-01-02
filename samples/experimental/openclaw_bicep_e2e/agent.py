@@ -352,8 +352,8 @@ def configuration(
 ) -> dict[str, Any]:
     """Keep all model-visible authority in the single Bicep tool."""
     tools: dict[str, Any] = {"allow": ["bicep__bicep_validate"]}
-    if fork:
-        # Keep small MCP inventories on the dispatcher used by the retry observer.
+    if fork and not provider.direct:
+        # The directory control must keep small MCP inventories behind the dispatcher.
         tools["toolSearch"] = {"mode": "directory"}
     return {
         "agents": {
@@ -493,6 +493,21 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         require(args.fork in {"parent", "fix", "both"}, "This build is diagnostic only")
     initial_retry_policy = getattr(args, "initial_retry_policy", False)
     worker_readiness = getattr(args, "worker_readiness", False)
+    surface = getattr(args, "retry_surface", None)
+    if surface:
+        require(
+            args.fork == "both"
+            and not (initial_retry_policy or operator_resume or worker_readiness)
+            and (
+                (args.mode == "model" and args.worker_restart)
+                or (
+                    args.mode == "smoke"
+                    and scripted in {None, "expiry"}
+                    and not args.worker_restart
+                )
+            ),
+            "Retry surface requires combined smoke or an unassisted restart",
+        )
     if worker_readiness:
         require(
             args.fork == "both"
@@ -528,6 +543,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "cleanup_errors": [],
     }
     recovery: WorkerRestart | None = None
+    if surface:
+        report["retry_surface"] = surface
     event_start = time.time()
     scope = ""
     docker: str | None = None
@@ -556,7 +573,13 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         config_hash = hashlib.sha256(config_file.read_bytes()).hexdigest()
         fork = "openclaw_build" in report
         provider = Provider(
-            root / "tool-evidence.jsonl", upstream, model, key, args.reasoning_effort, fork
+            root / "tool-evidence.jsonl",
+            upstream,
+            model,
+            key,
+            args.reasoning_effort,
+            fork,
+            surface == "direct",
         )
         if scripted:
             provider.scripted_retry = lambda: select_scripted_retry(root, scripted)
@@ -648,7 +671,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         gateway = processes.children[-1][0]
         session = "sample-" + uuid.uuid4().hex
         initial_runtime_suffix = ""
-        if initial_retry_policy or scripted or worker_readiness:
+        if initial_retry_policy or scripted or worker_readiness or (surface and worker_restart):
             facts = json.loads(
                 execute(
                     [
@@ -702,6 +725,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 initial_retry_policy=initial_retry_policy,
                 scripted=bool(scripted),
                 worker_readiness=worker_readiness,
+                retry_surface=surface,
                 initial_runtime_suffix=initial_runtime_suffix,
                 fork=fork,
             )
@@ -851,6 +875,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     "events": recovery.events,
                 },
             )
+            if surface:
+                report["recovery"]["decisions"] = recovery.decisions
         report["cleanup_errors"].extend(processes.close())
         try:
             if not scope and (root / "owner/owner").exists():
@@ -946,6 +972,7 @@ def main() -> None:
     parser.add_argument("--fork", choices=REVISIONS, help="Verify and run this pinned source build")
     parser.add_argument("--scripted-retry", choices=("immediate", "earlyrepeat", "expiry"))
     parser.add_argument("--worker-readiness", action="store_true")
+    parser.add_argument("--retry-surface", choices=("directory", "direct"))
     args = parser.parse_args()
     if args.fork and not args.openclaw:
         parser.error("--fork requires --openclaw")

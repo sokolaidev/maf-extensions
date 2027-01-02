@@ -56,7 +56,7 @@ def conversation_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]
 
 
 def fork_result(text: str, target: str) -> dict[str, Any]:
-    """Bind the fork's unwrapped MCP content to its matching dispatcher call."""
+    """Bind the fork's unwrapped MCP content to its matching tool call."""
     # Six frame lines, optionally preceded by a warning and two blank lines.
     lines = text.split("\n", 9)
     if (
@@ -90,9 +90,11 @@ class Provider:
         key: str,
         reasoning_effort: str = "provider-default",
         fork: bool = False,
+        direct: bool = False,
     ) -> None:
         require(reasoning_effort in {"provider-default", "none"}, "Unknown reasoning profile")
         self.fork = fork
+        self.direct = direct
         self.reasoning_effort = reasoning_effort
         self.evidence, self.upstream, self.model, self.key = evidence, upstream, model, key
         self.token = secrets.token_hex(32)
@@ -217,9 +219,15 @@ class Provider:
                         in {"tool_call", "dispatch_action", "tool_search", "tool_describe", TOOL}
                         else "other"
                     )
-                    if name in {"tool_call", "dispatch_action"}:
+                    if name == TOOL and self.direct:
+                        self.bicep_identifiers[call["id"]] = "direct"
+                        targets[call["id"]] = TOOL
+                        calls[call["id"]] = json.loads(function["arguments"])
+                        call_turns[call["id"]] = current_turn
+                    elif name in {"tool_call", "dispatch_action"}:
                         args = json.loads(function["arguments"])
                         if args.get("id") in {TOOL, "mcp:bicep:" + TOOL}:
+                            require(not self.direct, "Direct Bicep call used the dispatcher")
                             self.bicep_identifiers[call["id"]] = (
                                 "short" if args["id"] == TOOL else "canonical"
                             )
@@ -232,7 +240,8 @@ class Provider:
                     continue
                 text = message["content"]
                 if self.fork:
-                    require(self.function_calls[call_id] == "dispatch_action", "Wrong dispatcher")
+                    expected = TOOL if self.direct else "dispatch_action"
+                    require(self.function_calls[call_id] == expected, "Wrong dispatcher")
                     projected = fork_result(text, targets[call_id])
                 else:
                     projected = json.loads(text[text.index("{") : text.rindex("}") + 1])
@@ -261,14 +270,16 @@ class Provider:
             reason = "stop"
         else:
             offered = {item["function"]["name"] for item in body.get("tools", [])}
-            dispatcher = "dispatch_action" if "dispatch_action" in offered else "tool_call"
-            require("tools" not in body or dispatcher in offered, "Missing tool dispatcher")
-            args = {
-                "id": "mcp:bicep:" + TOOL if self.fork else TOOL,
-                "args": {
-                    "files": [{"path": "main.bicep", "content": VALID if repair else INVALID}]
-                },
+            args: dict[str, Any] = {
+                "files": [{"path": "main.bicep", "content": VALID if repair else INVALID}]
             }
+            if self.direct:
+                require(TOOL in offered, "Missing direct Bicep tool")
+                function = TOOL
+            else:
+                function = "dispatch_action" if "dispatch_action" in offered else "tool_call"
+                require("tools" not in body or function in offered, "Missing tool dispatcher")
+                args = {"id": "mcp:bicep:" + TOOL if self.fork else TOOL, "args": args}
             delta = {
                 "role": "assistant",
                 "tool_calls": [
@@ -276,7 +287,7 @@ class Provider:
                         "index": 0,
                         "id": "call_" + (str(self.requests) * 25 if self.scripted_retry else turn),
                         "type": "function",
-                        "function": {"name": dispatcher, "arguments": json.dumps(args)},
+                        "function": {"name": function, "arguments": json.dumps(args)},
                     }
                 ],
             }

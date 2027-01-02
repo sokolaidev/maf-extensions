@@ -42,6 +42,23 @@ test("scripted traces require local provider, fault order and clean shutdown", (
   signal.only_status_tool_error = false;
   signal.delivery_not_sent = true;
   checkScripted(report, "both", "expiry");
+  for (const surface of ["directory", "direct"]) {
+    const trial = structuredClone(report);
+    trial.retry_surface = surface;
+    trial.recovery.profile = `scripted-${surface}-restart-v1`;
+    trial.recovery.events[1].signal.dispatch_error = surface === "directory";
+    trial.recovery.events[1].signal.direct_error = surface === "direct";
+    const decision = { bicep: surface === "direct", dispatcher: surface === "directory",
+      tool_choice: "default", finish_reason: "tool_calls", selection: "bicep" };
+    trial.recovery.decisions = [decision];
+    checkScripted(trial, "both", surface);
+    assert.throws(() => checkScripted(trial, "main", surface));
+    decision.finish_reason = "stop";
+    assert.throws(() => checkScripted(trial, "both", surface));
+    decision.finish_reason = "tool_calls";
+    decision.bicep = !decision.bicep;
+    assert.throws(() => checkScripted(trial, "both", surface));
+  }
   const ready = structuredClone(report);
   ready.recovery.profile = "scripted-worker-readiness-v1";
   assert.throws(() => checkScripted(ready, "both", "ready"));
