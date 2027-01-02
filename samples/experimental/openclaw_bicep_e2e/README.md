@@ -97,6 +97,8 @@ The [combined build](https://github.com/antsok/openclaw/commit/3f108e1f0c6cbbf59
 
 Select `fork-combined-restart` for one real-model trial of that build with the original prompt. This profile incurs Azure OpenAI charges. The model decides whether to retry. It receives no additional retry instruction, and the scripted provider and notification gate are disabled.
 
+Select `fork-combined-restart-policy` to run the same billable trial with the [initial retry policy](#initial-retry-policy-after-a-worker-restart). The first user message asks the model to retry once with identical arguments if validation fails without a compiler result. The relay forwards the Gateway's failure unchanged after the worker restarts. It adds no readiness field or follow-up instruction. The model must choose the retry in the original turn and validate the repair in a second turn. This profile tests policy-assisted recovery separately from [#3024](https://github.com/sokolaidev/maf-extensions/issues/3024).
+
 ### Tell the model when the replacement worker is ready
 
 Select `fork-ready-restart` for a separate, billable Azure OpenAI trial on the combined build. It adds `--worker-readiness` to the original-prompt worker restart. The relay waits for the Gateway's failed dispatch with top-level `delivery: not_sent` and restarts the worker under the same owner. After checking that the owner has no compiler containers, it confirms the replacement's authenticated `GET /ready` returns 200 and that the sample processes are still running.

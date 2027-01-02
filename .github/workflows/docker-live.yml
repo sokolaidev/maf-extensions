@@ -17,7 +17,7 @@ on:
       openclaw_mode:
         description: "OpenClaw profile (model and fork restart profiles incur Azure OpenAI charges)"
         type: choice
-        options: [smoke, model, model-restart, model-restart-policy, model-operator-resume, owner-loss, fork-parent-smoke, fork-fix-smoke, fork-parent-restart-policy, fork-fix-restart-policy, fork-fix-restart, scripted-comparison, fork-combined-restart, fork-ready-restart]
+        options: [smoke, model, model-restart, model-restart-policy, model-operator-resume, owner-loss, fork-parent-smoke, fork-fix-smoke, fork-parent-restart-policy, fork-fix-restart-policy, fork-fix-restart, scripted-comparison, fork-combined-restart, fork-combined-restart-policy, fork-ready-restart]
         default: smoke
 
 permissions:
@@ -499,7 +499,7 @@ jobs:
 
   openclaw-bicep-model:
     name: OpenClaw real-model Gateway-to-Docker
-    if: github.event_name == 'workflow_dispatch' && inputs.openclaw_bicep && contains(fromJSON('["model", "model-restart", "model-restart-policy", "model-operator-resume", "fork-parent-restart-policy", "fork-fix-restart-policy", "fork-fix-restart", "fork-combined-restart", "fork-ready-restart"]'), inputs.openclaw_mode)
+    if: github.event_name == 'workflow_dispatch' && inputs.openclaw_bicep && contains(fromJSON('["model", "model-restart", "model-restart-policy", "model-operator-resume", "fork-parent-restart-policy", "fork-fix-restart-policy", "fork-fix-restart", "fork-combined-restart", "fork-combined-restart-policy", "fork-ready-restart"]'), inputs.openclaw_mode)
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ startsWith(inputs.openclaw_mode, 'fork-') && 80 || 25 }}
     environment: live-verify
@@ -508,7 +508,7 @@ jobs:
       attestations: read
       id-token: write
     env:
-      FORK: ${{ (inputs.openclaw_mode == 'fork-combined-restart' || inputs.openclaw_mode == 'fork-ready-restart') && 'both' || inputs.openclaw_mode == 'fork-parent-restart-policy' && 'parent' || startsWith(inputs.openclaw_mode, 'fork-fix-') && 'fix' || '' }}
+      FORK: ${{ (startsWith(inputs.openclaw_mode, 'fork-combined-') || inputs.openclaw_mode == 'fork-ready-restart') && 'both' || inputs.openclaw_mode == 'fork-parent-restart-policy' && 'parent' || startsWith(inputs.openclaw_mode, 'fork-fix-') && 'fix' || '' }}
       WORKER_RESTART: ${{ endsWith(inputs.openclaw_mode, '-restart') && 'true' || 'false' }}
       WORKER_READINESS: ${{ inputs.openclaw_mode == 'fork-ready-restart' && 'true' || 'false' }}
       INITIAL_RETRY_POLICY: ${{ endsWith(inputs.openclaw_mode, '-restart-policy') && 'true' || 'false' }}
