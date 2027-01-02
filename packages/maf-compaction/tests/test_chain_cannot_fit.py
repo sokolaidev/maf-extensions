@@ -31,6 +31,7 @@ from maf_compaction import _composed as composed_module
 from maf_compaction._composed import (
     ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy as Composed,
 )
+from maf_compaction._record_parts import PartitionSearch, record_parts
 from maf_compaction._summary_limiter import SummaryRequestLimiter
 from maf_compaction._toolsummary import consolidatable_record_groups, record_bodies
 from maf_compaction._usersummary import _SummaryProgress  # pyright: ignore[reportPrivateUsage]
@@ -1086,10 +1087,10 @@ async def test_an_estimate_matches_the_bodies_once_and_leaves_the_partition_sear
     strategy.user_turns.summary_options = {"max_tokens": 64}
     strategy.run_past_limit_factor = None
     strategy._partial_answers["rewrite"] = {"another": (("Kept.",), False)}
-    paused = {"the sender's": composed_module.PartitionSearch()}
+    paused = {"the sender's": PartitionSearch()}
     strategy._partition_searches["rewrite"] = dict(paused)
     matched: list[int] = []
-    bodies, parts = composed_module.record_bodies, composed_module.record_parts
+    bodies, parts = record_bodies, record_parts
     searched: list[Any] = []
 
     def matching(messages: list[Message], groups: Any) -> list[str]:
@@ -1099,7 +1100,7 @@ async def test_an_estimate_matches_the_bodies_once_and_leaves_the_partition_sear
     def searching(*args: Any, **options: Any) -> list[str]:
         searched.append(options["search"])
         options["search"].links.append((0, 1))
-        return parts(*args, **options | {"search": composed_module.PartitionSearch()})
+        return parts(*args, **options | {"search": PartitionSearch()})
 
     monkeypatch.setattr(composed_module, "record_bodies", matching)
     monkeypatch.setattr(composed_module, "record_parts", searching)
