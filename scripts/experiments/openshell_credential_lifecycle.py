@@ -15,6 +15,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from inspect import getsource
+from typing import Any, NamedTuple
 
 from openshell_allocation_probe import Client
 from openshell_composition_probe import CompositionProfile, receipt_installed
@@ -421,14 +422,23 @@ def protobuf_evidence(message, label):
     return {label + "_sha256": hashlib.sha256(payload).hexdigest(), label + "_size": len(payload)}
 
 
-def current_provider_status(client, name, identity, profile):
-    """Read the reconstructed provider target for exactly this owned sandbox and provider."""
-    status = client.rpc(
-        "GetSandboxProviderStatus",
-        client.pb.GetSandboxProviderStatusRequest(
-            sandbox=name, provider=profile.provider, workspace_scope=client.scope
-        ),
-    ).status
+class ProviderStatusRead(NamedTuple):
+    """Keep the response and its monotonic RPC interval together across polling retries."""
+
+    status: Any
+    request_started_ns: int
+    response_received_ns: int
+
+
+def read_provider_status(client, name, identity, profile):
+    """Time the owned provider status RPC independently of request construction and validation."""
+    request = client.pb.GetSandboxProviderStatusRequest(
+        sandbox=name, provider=profile.provider, workspace_scope=client.scope
+    )
+    started = time.monotonic_ns()
+    response = client.rpc("GetSandboxProviderStatus", request)
+    received = time.monotonic_ns()
+    status = response.status
     receipt = status.receipt
     if (receipt.workspace, receipt.provider) != (client.scope.workspace, profile.provider) or (
         receipt.desired.sandbox_id,
@@ -436,12 +446,12 @@ def current_provider_status(client, name, identity, profile):
         receipt.desired.provider_id,
     ) != (identity, name, profile.provider_id):
         raise RuntimeError("current credential authority identity mismatch")
-    return status
+    return ProviderStatusRead(status, started, received)
 
 
 def session_sample(client, owner, profile):
     """Record the gateway's connection identity and explicit reason for the owned provider."""
-    status = current_provider_status(client, owner["name"], owner["sandbox_id"], profile)
+    status = read_provider_status(client, owner["name"], owner["sandbox_id"], profile).status
     if (
         not status.receipt.receipt_id
         or status.receipt.kind != client.pb.PROVIDER_MUTATION_KIND_OBSERVE

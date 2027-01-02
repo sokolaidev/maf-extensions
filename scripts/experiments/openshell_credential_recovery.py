@@ -19,11 +19,11 @@ from openshell_credential_lifecycle import (
     OriginJournal,
     ProviderCleanup,
     credential_window_outcome,
-    current_provider_status,
     generation_interruption,
     grant_expiry,
     observe_grant_expiry,
     protobuf_evidence,
+    read_provider_status,
     reject_grant,
     replace_rejected_grant,
     require_reauthorization,
@@ -148,19 +148,19 @@ class CredentialRecovery(RestartAuthority):
         )
         return response, acknowledged
 
-    def current_status(self):
+    def read_status(self):
         self.current()
-        return current_provider_status(self.client, self.name, self.identity, self.profile)
+        return read_provider_status(self.client, self.name, self.identity, self.profile)
 
     def refresh_target(self, previous, *, failed=False):
         """Pin the environment after a refresh state change, including a recorded failure."""
-        return self.refresh_observation(previous, failed=failed).receipt.desired
+        return self.refresh_observation(previous, failed=failed).status.receipt.desired
 
     def refresh_observation(self, previous, *, failed=False):
         deadline = time.monotonic() + 30
         while True:
-            status = self.current_status()
-            target = status.receipt.desired
+            observation = self.read_status()
+            target = observation.status.receipt.desired
             unchanged = (
                 "sandbox_id",
                 "sandbox",
@@ -187,7 +187,7 @@ class CredentialRecovery(RestartAuthority):
                         "current_env_revision": target.provider_env_revision,
                     },
                 )
-                return status
+                return observation
             if time.monotonic() >= deadline:
                 raise RuntimeError("refresh environment target did not change")
             time.sleep(0.1)
@@ -200,7 +200,7 @@ class CredentialRecovery(RestartAuthority):
         samples = 0
         accepted = None
         while time.monotonic() - started < window:
-            status = self.current_status()
+            status = self.read_status().status
             receipt = status.receipt
             if (
                 not receipt.receipt_id
@@ -265,22 +265,30 @@ class CredentialRecovery(RestartAuthority):
         before, runtime, spec, boundary, accepted = replacement
         started = time.monotonic_ns()
         first = self.refresh_observation(previous)
-        target = first.receipt.desired
-        status = self.attest_current(
-            target, before, runtime, spec, accepted, boundary=boundary, first_status=first
+        target = first.status.receipt.desired
+        read = self.attest_current(
+            target, before, runtime, spec, accepted, boundary=boundary, first_read=first
         )
+        status = read.status
         if (
             not status.receipt.receipt_id
             or status.receipt.kind != self.client.pb.PROVIDER_MUTATION_KIND_OBSERVE
         ):
             raise RuntimeError("installed provider status lacks an observation receipt")
+        confirmed = time.monotonic_ns()
+        confirmed_unix = time.time_ns()
+        if not started <= read.request_started_ns <= read.response_received_ns <= confirmed:
+            raise RuntimeError("invalid reauthorization status timing")
         return (
             target,
             status,
             {
                 "poll_started_ns": started,
-                "confirmed_ns": time.monotonic_ns(),
-                "confirmed_unix_ns": time.time_ns(),
+                "status_request_started_ns": read.request_started_ns,
+                "status_response_received_ns": read.response_received_ns,
+                "confirmed_ns": confirmed,
+                "confirmed_unix_ns": confirmed_unix,
+                "validation_ns": confirmed - read.response_received_ns,
                 "previous_sequence": accepted.observed.sequence,
                 "sequence": status.observed.sequence,
                 "authority_identity": list(authority_identity(status)),
@@ -291,17 +299,20 @@ class CredentialRecovery(RestartAuthority):
         )
 
     def attest_current(
-        self, target, before, runtime, spec, accepted, *, boundary, expired=False, first_status=None
+        self, target, before, runtime, spec, accepted, *, boundary, expired=False, first_read=None
     ):
         """Bracket traffic against one pinned reconstructed target and advancing runtime reports."""
         deadline = time.monotonic() + 30
         while True:
-            status = first_status if first_status is not None else self.current_status()
-            first_status = None
+            read = first_read if first_read is not None else self.read_status()
+            first_read = None
+            status = read.status
             self.record(
                 "attestations",
                 {
                     **protobuf_evidence(status, "status"),
+                    "status_request_started_ns": read.request_started_ns,
+                    "status_response_received_ns": read.response_received_ns,
                     "state": status.state,
                     "reason": status.reason,
                     "expect_expired": expired,
@@ -334,7 +345,7 @@ class CredentialRecovery(RestartAuthority):
             if confirmed and fresh_authority(
                 before, status, accepted, boundary_session=boundary["session_id"]
             ):
-                return status
+                return read
             if time.monotonic() >= deadline:
                 if expired:
                     raise RuntimeError("credential expiry unconfirmed on the replacement")
@@ -346,7 +357,7 @@ class CredentialRecovery(RestartAuthority):
         target = self.refresh_target(receipt.desired, failed=True)
         deadline = time.monotonic() + 30
         while True:
-            status = self.current_status()
+            status = self.read_status().status
             observation = status.receipt
             if (
                 observation.desired != target
@@ -620,6 +631,12 @@ async def collect_idle_close(guest, row, window):
     row.update(
         ready_confirmed_ns=ready["confirmed_ns"],
         ready_status_sha256=ready["status_sha256"],
+        closure_minus_status_request_ns=ended - ready["status_request_started_ns"]
+        if closed
+        else None,
+        closure_minus_status_response_ns=ended - ready["status_response_received_ns"]
+        if closed
+        else None,
         closure_minus_ready_ns=ended - ready["confirmed_ns"] if closed else None,
         closure_minus_first_refusal_ns=ended - refusal["ended_ns"] if closed else None,
         complete=True,
@@ -920,7 +937,7 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                 else:
                     before, runtime, spec, boundary, accepted = replacement
                     if current_target is not None and attached:
-                        replacement[-1] = await asyncio.to_thread(
+                        read = await asyncio.to_thread(
                             authority.attest_current,
                             current_target,
                             before,
@@ -930,6 +947,7 @@ async def measure_recovery_trial(fixture, ip, ca_file, gateway, *, origin, secti
                             boundary=boundary,
                             expired=expired,
                         )
+                        replacement[-1] = read.status
                     else:
                         replacement[-1] = await asyncio.to_thread(
                             authority.attest,

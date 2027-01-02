@@ -847,7 +847,8 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
         async def request_result(self, source):
             if self.operation == "collect":
                 ready = fixture.report[section]["reauthorization_window"]["ready"]["confirmed_ns"]
-                ended = ready + (1 if fault == "watch_late" else -1)
+                offset = {"watch_late": 1, "watch_during": -15, "watch_before": -21}
+                ended = ready + offset.get(fault, -1)
                 outcome = "eof"
                 if fault == "watch_error":
                     return {"guest": {"error": "SSLError"}}
@@ -1033,7 +1034,7 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
             assert before_expiry
             target = self.refresh_target(previous)
             before, runtime, spec, boundary, accepted = replacement
-            status = self.attest_current(
+            read = self.attest_current(
                 target, before, runtime, spec, accepted, boundary=boundary, expired=False
             )
             if fault == "ready_timeout":
@@ -1042,9 +1043,12 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
             confirmed = int((mints[-1]["at"] + delay) * 1e9)
             return (
                 target,
-                status,
+                read.status,
                 {
                     "poll_started_ns": int(mints[-1]["at"] * 1e9),
+                    "status_request_started_ns": confirmed - 20,
+                    "status_response_received_ns": confirmed - 10,
+                    "validation_ns": 10,
                     "confirmed_ns": confirmed,
                     "status_sha256": "installed-report",
                     "confirmed_unix_ns": confirmed,
@@ -1061,7 +1065,7 @@ def run_trial(probe, monkeypatch, tmp_path, fault, *, section, expected_error):
                 assert target == before.receipt.desired
             if isinstance(accepted, NS):
                 accepted = 0
-            return self.attest(None, True, before, runtime, spec, accepted, **kwargs)
+            return NS(status=self.attest(None, True, before, runtime, spec, accepted, **kwargs))
 
     def control(host, path, **kwargs):
         hit = {
@@ -1664,6 +1668,8 @@ def test_restart_reauthorization_refuses_saved_reference_while_unexpired(
     assert passive["complete"] and passive["watch_guest"]["guest"]["outcome"] == "eof"
     assert passive["ready_confirmed_ns"] == ready["confirmed_ns"]
     assert passive["ready_status_sha256"] == ready["status_sha256"]
+    assert passive["closure_minus_status_request_ns"] == 19
+    assert passive["closure_minus_status_response_ns"] == 9
     assert passive["closure_minus_ready_ns"] == -1
     assert passive["closure_minus_first_refusal_ns"] == 1_499_999_999
     assert passive["case"] not in (
@@ -1779,8 +1785,11 @@ def test_cutover_disconnect_is_never_refusal(probe, monkeypatch, tmp_path, fault
     assert window["last_delivery_start_after_mint_ns"] == expected * 1_000_000_000
 
 
-@pytest.mark.parametrize("fault", ["watch_late", "watch_survived"])
-def test_idle_close_does_not_determine_fresh_refusal(probe, monkeypatch, tmp_path, fault):
+@pytest.mark.parametrize(
+    ("fault", "offset"),
+    [("watch_before", -21), ("watch_during", -15), ("watch_late", 1), ("watch_survived", None)],
+)
+def test_idle_close_does_not_determine_fresh_refusal(probe, monkeypatch, tmp_path, fault, offset):
     report, _ = run_trial(
         probe,
         monkeypatch,
@@ -1791,11 +1800,14 @@ def test_idle_close_does_not_determine_fresh_refusal(probe, monkeypatch, tmp_pat
     )
     passive = report["idle_close"]
     assert passive["complete"]
-    if fault == "watch_late":
-        assert passive["closure_minus_ready_ns"] == 1
-        assert passive["closure_minus_first_refusal_ns"] == 1_500_000_001
+    assert passive["closure_minus_ready_ns"] == offset
+    if offset is not None:
+        assert passive["closure_minus_status_request_ns"] == offset + 20
+        assert passive["closure_minus_status_response_ns"] == offset + 10
+        assert passive["closure_minus_first_refusal_ns"] == offset + 1_500_000_000
     else:
-        assert passive["closure_minus_ready_ns"] is None
+        assert passive["closure_minus_status_request_ns"] is None
+        assert passive["closure_minus_status_response_ns"] is None
         assert passive["closure_minus_first_refusal_ns"] is None
     assert report["reauthorization_window"]["ready"]["post_ready_requests"] >= 2
 
@@ -1895,39 +1907,81 @@ def readiness_status(receipt, prefix, sequence):
     )
 
 
-@pytest.mark.parametrize("kind", ["OBSERVE", "ATTACH"])
-def test_first_rotated_report_can_confirm_reauthorization(probe, monkeypatch, kind):
-    old = Message(desired=desired())
+@pytest.mark.parametrize(
+    "poll", ["first", "unchanged", "pending", "wrong_kind", "clock_regression"]
+)
+def test_reauthorization_times_only_the_accepted_status_rpc(probe, monkeypatch, poll):
+    old = Message(desired=desired(), workspace="workspace", provider="provider")
     before = readiness_status(old, "old", 20)
     accepted = readiness_status(old, "new", 5)
-    receipt = Message(desired=desired(3), kind=kind, receipt_id="observation")
+    receipt = Message(
+        desired=desired(3),
+        kind="ATTACH" if poll == "wrong_kind" else "OBSERVE",
+        receipt_id="observation",
+        workspace="workspace",
+        provider="provider",
+    )
     installed = readiness_status(receipt, "new", 6)
+    pending = readiness_status(receipt, "new", 5)
+    pending.state = "PENDING"
+    prior = {"pending": [pending], "unchanged": [accepted]}
+    statuses = iter([*prior.get(poll, []), installed])
+    now = 100
+
+    def advance(delta):
+        nonlocal now
+        now += delta
+
+    class Response:
+        @property
+        def status(self):
+            advance(3)
+            return next(statuses)
+
+    def rpc(method, request):
+        assert method == "GetSandboxProviderStatus"
+        advance(-1 if poll == "clock_regression" else 10)
+        return Response()
+
     pb = NS(
+        GetSandboxProviderStatusRequest=NS,
         PROVIDER_MUTATION_KIND_OBSERVE="OBSERVE",
         PROVIDER_READINESS_STATE_READY="READY",
         PROVIDER_READINESS_STATE_PENDING="PENDING",
     )
+    client = NS(pb=pb, rpc=rpc, scope=NS(workspace="workspace"))
     records = []
     authority = probe.CredentialRecovery(
-        NS(client=NS(pb=pb), owners=[{"name": "owned-name", "sandbox_id": "owned"}]),
-        NS(),
+        NS(client=client, owners=[{"name": "owned-name", "sandbox_id": "owned"}]),
+        NS(provider="provider", provider_id="provider-id"),
         "192.0.2.1",
         lambda kind, row: records.append(row),
     )
     boundary = {"session_id": "boundary"}
     monkeypatch.setattr(probe, "boundary_descriptor", lambda *args: boundary)
-    authority.stable = lambda *_: None
-    statuses = iter([installed])
-    authority.current_status = lambda: next(statuses)
+    monkeypatch.setattr(probe.time, "monotonic_ns", lambda: now)
+    monkeypatch.setattr(probe.time, "sleep", lambda _: None)
+    authority.current = lambda: advance(5)
+    authority.stable = lambda *_: advance(30)
     replacement = [before, {}, "spec", boundary, accepted]
-    if kind != "OBSERVE":
-        with pytest.raises(RuntimeError, match="observation receipt"):
+    if poll in ("wrong_kind", "clock_regression"):
+        error = "observation receipt" if poll == "wrong_kind" else "status timing"
+        with pytest.raises(RuntimeError, match=error):
             authority.confirm_reauthorization(old.desired, replacement)
         return
     target, status, ready = authority.confirm_reauthorization(old.desired, replacement)
     assert target == receipt.desired and status is installed
     assert ready["provider_env_revision"] == 3
-    assert ready["poll_started_ns"] <= ready["confirmed_ns"]
+    assert ready["poll_started_ns"] == 100
+    start = {"first": 105, "unchanged": 123, "pending": 153}[poll]
+    assert ready["status_request_started_ns"] == records[-1]["status_request_started_ns"] == start
+    assert (
+        ready["status_response_received_ns"]
+        == records[-1]["status_response_received_ns"]
+        == start + 10
+    )
+    assert ready["confirmed_ns"] == start + 43
+    assert ready["validation_ns"] == 33
     assert ready["status_sha256"] == records[-1]["status_sha256"]
     assert (ready["previous_sequence"], ready["sequence"]) == (5, 6)
 
@@ -2004,7 +2058,7 @@ def test_pre_restoration_requires_two_timely_reports_for_one_installed_target(
             sleep(16)
         return sample
 
-    authority.current_status = current
+    authority.read_status = lambda: NS(status=current())
     authority.stable = lambda runtime, spec: None
     boundary = {"session_id": "boundary"}
     monkeypatch.setattr(
@@ -2051,7 +2105,7 @@ def test_refresh_pins_only_a_new_environment_target(probe, monkeypatch, fault, f
         current.provider_resource_version = previous.provider_resource_version
     if fault in ("attachment_epoch", "config_revision", "policy_hash", "provider_id"):
         setattr(current, fault, "foreign")
-    authority.current_status = lambda: NS(receipt=NS(desired=current))
+    authority.read_status = lambda: NS(status=NS(receipt=NS(desired=current)))
     ticks = iter([0, 31])
     monkeypatch.setattr(probe.time, "monotonic", lambda: next(ticks))
     if fault and (failed or fault != "provider_resource_version"):
@@ -2083,7 +2137,7 @@ def test_failed_refresh_requires_observed_installation_before_restart(probe, mon
         lambda *_: None,
     )
     authority.refresh_target = lambda previous, *, failed: target if failed else previous
-    authority.current_status = lambda: status
+    authority.read_status = lambda: NS(status=status)
     ticks = iter([0, 31])
     monkeypatch.setattr(probe.time, "monotonic", lambda: next(ticks))
     attach = NS(desired=desired(1))
@@ -2168,9 +2222,11 @@ def test_current_target_requires_exact_advancing_evidence(probe, monkeypatch, fa
             pending.state = "READY"
         current.observed.sequence = 4
         statuses = iter([pending, current])
-        authority.current_status = lambda: next(statuses)
     else:
-        authority.current_status = lambda: current
+        statuses = iter([current])
+    authority.read_status = lambda: NS(
+        status=next(statuses), request_started_ns=10, response_received_ns=20
+    )
 
     def stable(*args):
         if fault == "runtime":
@@ -2188,7 +2244,7 @@ def test_current_target_requires_exact_advancing_evidence(probe, monkeypatch, fa
     def attest():
         return authority.attest_current(
             target, before, {}, "spec", accepted, boundary=boundary, expired=expired
-        )
+        ).status
 
     if fault not in (None, "pending-process"):
         with pytest.raises(RuntimeError):
@@ -2261,6 +2317,6 @@ def test_current_status_selector_binds_owned_identity(probe, fault):
     authority.current = lambda: None
     if fault:
         with pytest.raises(RuntimeError):
-            authority.current_status()
+            authority.read_status()
     else:
-        assert authority.current_status().receipt is receipt
+        assert authority.read_status().status.receipt is receipt
