@@ -1653,7 +1653,7 @@ async def test_worker_skips_rewritten_records_and_keeps_merging(
                     await running(work)
                 return await respond(request, **kwargs)
 
-            model.get_response = finish_worker
+            setattr(model, "get_response", finish_worker)
         await strategy(messages)
         (rewrite,) = [b for p, b in model.requests if _base_prompt(p) != strategy.merge_prompt]
         rewritten = {*_values(2 * parallel), *_values(2 * parallel + 1)}
