@@ -71,6 +71,23 @@ def apk_inventory(component: dict[str, Any]) -> bool:
     return bool(paths) and set(paths) <= {"/lib/apk/db/installed", "/usr/lib/apk/db/installed"}
 
 
+WOLFI_PYTHON = {"python-3.14", "python-3.14-base", "python-3.14-runtime"}
+PROFILE_ONLY = {
+    "codeact-tools": {*WOLFI_PYTHON, "sqlite-libs", "sqlite", "jq", "libjq1", "oniguruma"},
+    "shell": {"gmp", "numactl", "dash"},
+}
+
+
+def retired_apk(profile: str, name: str) -> bool:
+    """Retained scans can name an APK the new image no longer installs."""
+    return (
+        (profile in image_sqlite.UTILITIES and name == "util-linux-misc")
+        or (profile in image_sqlite.PYTHON and name in WOLFI_PYTHON)
+        or (profile in image_sqlite.EXCLUDED and name in {"sqlite", "sqlite-libs"})
+        or (profile == "shell" and name == "util-linux")
+    )
+
+
 def runtime_base(root: Path, profile: str) -> str | None:
     """Resolve only the reviewed Wolfi or Alpine runtime recipe."""
     name = RUNTIME_RECIPES.get(profile)
@@ -181,6 +198,9 @@ def plan(
                 continue
             if kind not in {"dotnet", "apk"}:
                 continue
+            if kind == "apk" and retired_apk(profile, name):
+                row["status"] = "manual-package-transition"
+                continue
             try:
                 if profile == azmcp.PROFILE and kind == "dotnet" and name == "azmcp":
                     fix = row["fix"]
@@ -266,22 +286,33 @@ def plan(
                     name = row["vendorPackage"] = reduced.vendor_package
                 path = RUNTIME_RECIPES[profile]
                 if reduced and profile == "bicep-docker-sbx":
-                    # The wrapper installs its utilities independently of the Bicep parent.
-                    row.update(status="rebuild-required", profiles=[profile])
-                    affected.add(profile)
-                    continue
+                    path = "images/sbx-template/Dockerfile"
                 text = (root / path).read_text(encoding="utf-8")
-                pins = set(re.findall(rf"(?<![\w/-]){re.escape(name)}=([^\s\\]+)", text))
+                pins = set(re.findall(rf"(?<![\w/-]){re.escape(name)}=([^\s\\;]+)", text))
                 if len(pins) > 1:
                     row["status"] = "ambiguous-package-pin"
                     continue
                 previous = next(iter(pins)) if pins else None
+                if reduced and name == "util-linux-misc":
+                    # The exact APK, source archive and notices must move together.
+                    if (
+                        previous is None
+                        or not APK_VERSION.fullmatch(previous)
+                        or version(previous, kind)[:2] != version(fixed, kind)[:2]
+                        or version(previous, kind) < version(fixed, kind)
+                    ):
+                        row["status"] = "manual-source-update"
+                        continue
+                    row.update(status="source-pin-sufficient", target=previous, profiles=[profile])
+                    affected.add(profile)
+                    continue
                 # The Sandboxes layer can install APKs absent from its parent recipe.
                 row["profiles"] = sorted(
                     item
                     for item, recipe in RUNTIME_RECIPES.items()
                     if recipe == path
                     and (not reduced or item in reduced.profiles)
+                    and (item == profile or name not in PROFILE_ONLY.get(profile, set()))
                     and (profile != "bicep-docker-sbx" or previous is not None or item == profile)
                 )
                 if previous is None:

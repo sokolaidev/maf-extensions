@@ -150,7 +150,11 @@ def assess(directory: Path, image_id: str, *, require_clean: bool = True) -> dic
     # Monitoring older releases restores application metadata but has no candidate build.
     if (directory / "build.json").is_file():
         built = read(directory / "build.json")
-        if built["local_image_id"] != image_id or built["profile"] != profile:
+        if (
+            built["local_image_id"] != image_id
+            or built["profile"] != profile
+            or runtime_data.get("imageId") != image_id
+        ):
             raise ValueError("Build and runtime identify different candidates")
         image_sqlite.verify_candidate(built["profile"], image_id, sbom)
     if profile in APPLICATION_INVENTORIES or (

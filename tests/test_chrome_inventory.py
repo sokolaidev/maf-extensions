@@ -175,7 +175,7 @@ def test_release_and_monitor_scan_enriched_inventory(
     monkeypatch.setattr(
         preparation.image_sqlite, "verify_candidate", lambda *args: checked.append(args)
     )
-    preparation.write(tmp_path / "runtime.json", {"profile": "document-export"})
+    preparation.write(tmp_path / "runtime.json", {"profile": "document-export", "imageId": IMAGE})
     if require_clean:
         preparation.write(
             tmp_path / "build.json", {"profile": "document-export", "local_image_id": IMAGE}

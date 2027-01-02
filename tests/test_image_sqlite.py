@@ -126,19 +126,53 @@ def test_required_export_needs_real_library():
         check_archive("codeact-tools", "usr/lib/libsqlite3.so.0", link=True)
 
 
-def test_failed_export_removes_the_stopped_container(monkeypatch):
+@pytest.mark.parametrize("case", ["ok", "timeout", "failure", "sqlite"])
+def test_export_stream_is_bounded_and_always_reaped(monkeypatch, case):
     commands = []
+    popen = subprocess.Popen
+    processes = []
+    script = """
+import io, sys, tarfile, time
+case = sys.argv[1]
+if case == 'timeout':
+    time.sleep(20)
+with tarfile.open(fileobj=sys.stdout.buffer, mode='w|') as archive:
+    entry = tarfile.TarInfo('sqlite3' if case == 'sqlite' else 'app')
+    entry.size = 1
+    archive.addfile(entry, io.BytesIO(b'x'))
+sys.stdout.buffer.flush()
+if case == 'sqlite':
+    time.sleep(20)
+sys.exit(1 if case == 'failure' else 0)
+"""
 
-    def execute(command, **kwargs):
-        commands.append(command)
-        if command[1] == "export":
-            raise subprocess.TimeoutExpired(command, 300)
+    def start(command, **kwargs):
+        assert command == ["docker", "export", "container-id"]
+        assert kwargs["stdout"] == subprocess.PIPE
+        process = popen([sys.executable, "-c", script, case], **kwargs)
+        processes.append(process)
+        return process
 
     monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "container-id\n")
-    monkeypatch.setattr(subprocess, "run", execute)
-    with pytest.raises(subprocess.TimeoutExpired):
+    monkeypatch.setattr(subprocess, "Popen", start)
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: commands.append(cmd))
+    monkeypatch.setattr(policy, "EXPORT_TIMEOUT", 1 if case == "timeout" else 10, raising=False)
+
+    def verify():
         policy.verify_candidate("bicep", "image-id", {"artifacts": []})
-    assert commands[-1] == ["docker", "rm", "-v", "container-id"]
+
+    if case == "ok":
+        verify()
+    else:
+        errors = {
+            "timeout": subprocess.TimeoutExpired,
+            "failure": subprocess.CalledProcessError,
+            "sqlite": ValueError,
+        }
+        with pytest.raises(errors[case]):
+            verify()
+    assert processes[0].poll() is not None
+    assert commands == [["docker", "rm", "-v", "container-id"]]
 
 
 @pytest.mark.parametrize("require_clean", [True, False])
@@ -148,8 +182,14 @@ def test_preparation_rejects_mismatched_build_and_runtime_before_export(
     monkeypatch.setattr(preparation, "run", lambda *args: None)
     monkeypatch.setattr(preparation, "verify_inventory", lambda *args: None)
     preparation.write(tmp_path / "sbom.syft.json", {})
-    preparation.write(tmp_path / "runtime.json", {"profile": "shell"})
-    for profile, image_id in (("shell", "other"), ("codeact-tools", "candidate")):
+    monkeypatch.setattr(policy, "verify_candidate", lambda *args: pytest.fail("unexpected export"))
+    for profile, image_id, runtime_id in (
+        ("shell", "other", "candidate"),
+        ("codeact-tools", "candidate", "candidate"),
+        ("shell", "candidate", "other"),
+        ("shell", "candidate", None),
+    ):
+        preparation.write(tmp_path / "runtime.json", {"profile": "shell", "imageId": runtime_id})
         preparation.write(tmp_path / "build.json", {"profile": profile, "local_image_id": image_id})
         with pytest.raises(ValueError, match="different candidates"):
             preparation.assess(tmp_path, "candidate", require_clean=require_clean)
@@ -164,3 +204,35 @@ def test_namespace_notices_are_retained_and_required(profile):
         assert path in reported_inputs(profile, None)
         with pytest.raises(ValueError, match="notice"):
             check_archive(profile, f"usr/share/licenses/maf-namespace-tools/{name}")
+
+
+def test_namespace_build_tracks_native_architecture_and_source():
+    recipe = (ROOT / "images/wolfi-runtime/APKBUILD").read_text()
+    packager = (ROOT / "images/wolfi-runtime/package.sh").read_text()
+    assert 'arch="x86_64 aarch64"' in recipe
+    assert "apk --print-arch" in packager and "/x86_64/" not in packager
+    assert "util-linux.tar.gz" in recipe
+    for path in (
+        "images/graphviz-sandbox/Dockerfile",
+        "images/sbx-template/Dockerfile",
+        "tests/fixtures/image_dependencies/platform-positive/Dockerfile",
+    ):
+        text = (ROOT / path).read_text()
+        assert "util-linux-misc=2.42.4-r4" in text
+        assert "util-linux/source.sh" in text
+        assert "sh /recipe/package.sh util-linux-misc" in text
+        if path.startswith("tests/"):
+            assert "glibc-2.44=2.44-r14 " in text
+
+
+@pytest.mark.parametrize("profile", policy.UTILITIES)
+def test_namespace_export_requires_build_sources(profile):
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w") as archive:
+        for name in ("NOTICE", "COPYING"):
+            entry = tarfile.TarInfo("usr/share/licenses/maf-namespace-tools/" + name)
+            entry.size = 1
+            archive.addfile(entry, io.BytesIO(b"x"))
+    data.seek(0)
+    with tarfile.open(fileobj=data) as archive, pytest.raises(ValueError, match="source"):
+        policy.verify_files(profile, archive)

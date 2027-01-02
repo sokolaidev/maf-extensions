@@ -1,15 +1,16 @@
 # Only files from the signed Wolfi packages in the source stage are eligible.
-arch="x86_64"
 url="https://github.com/wolfi-dev/os"
 options="!check !strip !tracedeps"
 case "$component" in
 	python-3.14-base)
+		arch="x86_64"
 		pkgname=python-3.14
 		subpackages="maf-python-3.14:reduced"
 		pkgdesc="Wolfi Python runtime without SQLite"
 		license=Python-2.0
 		;;
 	util-linux-misc)
+		arch="x86_64 aarch64"
 		pkgname=util-linux
 		subpackages="maf-namespace-tools:reduced"
 		pkgdesc="Wolfi setsid and unshare for Docker Sandboxes"
@@ -41,7 +42,13 @@ reduced() {
 		rm -r "$lib"/sqlite3
 		rm "$lib"/lib-dynload/_sqlite3.*.so "$lib"/dbm/sqlite3.py "$lib"/dbm/__pycache__/sqlite3.*.pyc
 	else
+		test "$version" = 2.42.4-r4
 		depends="so:libc.so.6"
+		local sources="$subpkgdir"/usr/src/maf-namespace-tools
+		mkdir -p "$sources"
+		cp /source/util-linux.tar.gz /source/.melange.yaml /source/.source.sha256 /source/.PKGINFO \
+			/source/ttydefaults.h /source/su-l.pamd /source/Wolfi-LICENSE \
+			/recipe/APKBUILD /recipe/package.sh /recipe/util-linux/source.sh "$sources"/
 		local notices="$subpkgdir"/usr/share/licenses/maf-namespace-tools
 		mkdir -p "$notices"
 		cp "$startdir"/util-linux/COPYING "$startdir"/util-linux/NOTICE "$notices"/

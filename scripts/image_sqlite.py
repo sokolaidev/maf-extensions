@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import subprocess
 import tarfile
-import tempfile
+import threading
 from pathlib import PurePosixPath
 from typing import Any, NamedTuple
 
@@ -47,6 +47,19 @@ REDUCED_APKS = {
     "maf-namespace-tools": ReducedApk("util-linux-misc", "util-linux", UTILITIES),
 }
 NOTICES = ("COPYING", "NOTICE")
+SOURCES = (
+    "util-linux.tar.gz",
+    ".melange.yaml",
+    ".source.sha256",
+    ".PKGINFO",
+    "ttydefaults.h",
+    "su-l.pamd",
+    "Wolfi-LICENSE",
+    "source.sh",
+    "APKBUILD",
+    "package.sh",
+)
+EXPORT_TIMEOUT = 300
 
 
 def verify_packages(profile: str, sbom: dict[str, Any]) -> None:
@@ -81,9 +94,12 @@ def verify_files(profile: str, archive: tarfile.TarFile) -> None:
     """Check unowned files and links too. A dangling symlink cannot supply the library."""
     found = False
     notices = {f"usr/share/licenses/maf-namespace-tools/{name}" for name in NOTICES}
+    sources = {f"usr/src/maf-namespace-tools/{name}" for name in SOURCES}
     for entry in archive:
-        if entry.isfile() and entry.size:
-            notices.discard(entry.name.removeprefix("./"))
+        if profile in UTILITIES and entry.isfile() and entry.size:
+            filename = entry.name.removeprefix("./")
+            notices.discard(filename)
+            sources.discard(filename)
         for path in (entry.name, entry.linkname):
             name = PurePosixPath(path).name
             library = LIBRARY.fullmatch(name)
@@ -99,8 +115,42 @@ def verify_files(profile: str, archive: tarfile.TarFile) -> None:
                 found = True
     if profile in UTILITIES and notices:
         raise ValueError(f"{profile} lacks utility notice files {sorted(notices)}")
+    if profile in UTILITIES and sources:
+        raise ValueError(f"{profile} lacks utility source files {sorted(sources)}")
     if profile in REQUIRED and not found:
         raise ValueError(f"{profile} lacks a SQLite shared library")
+
+
+def verify_export(profile: str, container: str) -> None:
+    """Bound the entire export, including blocked reads and Docker's final status."""
+    command = ["docker", "export", container]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, bufsize=0) as process:
+        if process.stdout is None:
+            raise RuntimeError("Missing export pipe")
+        expired = threading.Event()
+
+        def timeout() -> None:
+            expired.set()
+            process.kill()
+
+        timer = threading.Timer(EXPORT_TIMEOUT, timeout)
+        timer.start()
+        try:
+            with tarfile.open(fileobj=process.stdout, mode="r|", bufsize=1024 * 1024) as archive:
+                verify_files(profile, archive)
+            # Tar can end before Docker finishes writing padding to the pipe.
+            while process.stdout.read(1024 * 1024):
+                pass
+            if process.wait():
+                raise subprocess.CalledProcessError(process.returncode, command)
+        finally:
+            timer.cancel()
+            timer.join()
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            if expired.is_set():
+                raise subprocess.TimeoutExpired(command, EXPORT_TIMEOUT)
 
 
 def verify_candidate(profile: str, image_id: str, sbom: dict[str, Any]) -> None:
@@ -112,10 +162,6 @@ def verify_candidate(profile: str, image_id: str, sbom: dict[str, Any]) -> None:
         timeout=30,
     ).strip()
     try:
-        with tempfile.TemporaryFile() as rootfs:
-            subprocess.run(["docker", "export", container], stdout=rootfs, check=True, timeout=300)
-            rootfs.seek(0)
-            with tarfile.open(fileobj=rootfs, mode="r|") as archive:
-                verify_files(profile, archive)
+        verify_export(profile, container)
     finally:
         subprocess.run(["docker", "rm", "-v", container], check=True, timeout=30)

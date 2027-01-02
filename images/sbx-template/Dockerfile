@@ -3,11 +3,14 @@
 ARG BASE
 FROM ${BASE} AS wolfi-source
 USER root
-RUN if grep -q "^ID=wolfi" /etc/os-release; then apk add --no-cache util-linux-misc; fi
+RUN if grep -q "^ID=wolfi" /etc/os-release; then mkdir /maf-apks && apk --cache-dir /maf-apks add --update-cache util-linux-misc=2.42.4-r4; fi
 
 FROM scratch AS wolfi-packaging
 FROM alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a AS packager
-RUN apk add --no-cache abuild
+RUN apk add --no-cache abuild curl
+RUN --mount=type=bind,from=wolfi-source,target=/wolfi \
+    --mount=type=bind,from=wolfi-packaging,target=/recipe \
+    sh /recipe/util-linux/source.sh
 RUN --network=none --mount=type=bind,from=wolfi-source,target=/wolfi \
     --mount=type=bind,from=wolfi-packaging,target=/recipe \
     --mount=type=tmpfs,target=/root/.abuild \
