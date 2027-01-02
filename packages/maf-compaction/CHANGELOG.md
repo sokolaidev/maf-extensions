@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.48.4](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.48.3...maf-compaction-v0.48.4) (2027-01-02)
+
+
+### Documentation
+
+* **maf-compaction:** say that a record dropped near the budget does not come back ([#3828](https://github.com/sokolaidev/maf-extensions/issues/3828)) ([4d0d195](https://github.com/sokolaidev/maf-extensions/commit/4d0d19541783ffc3dbf3ff48ae965407ec7bb507))
+
 ## [0.48.3](https://github.com/sokolaidev/maf-extensions/compare/maf-compaction-v0.48.2...maf-compaction-v0.48.3) (2027-01-01)
 
 
