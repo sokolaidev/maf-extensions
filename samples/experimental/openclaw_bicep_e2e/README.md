@@ -124,6 +124,8 @@ Inspect `recovery.decisions` in the model job's Markdown evidence. Each entry de
 
 For a comparison without inference charges, `scripted-comparison` adds `directory` and `direct` trials on the combined build. Each uses the `expiry` ordering and a local provider that selects the retry. These trials check transport recovery and the evidence collector. Only a genuine model retry can qualify [#3024](https://github.com/sokolaidev/maf-extensions/issues/3024).
 
+In the [paired comparison](../../../docs/sandbox/research/openclaw-gateway-qualification.md#direct-bicep-and-directory-retry-decisions-2027-01-02-utc) both scripted trials recovered. Both live trials ended with `stop` and no retry even though the relevant tool remained available. Use `fork-combined-restart-policy` to exercise the separately verified policy-assisted recovery.
+
 ### Tell the model when the replacement worker is ready
 
 Select `fork-ready-restart` for a separate, billable Azure OpenAI trial on the combined build. It adds `--worker-readiness` to the original-prompt worker restart. The relay waits for the Gateway's failed dispatch with top-level `delivery: not_sent` and restarts the worker under the same owner. After checking that the owner has no compiler containers, it confirms the replacement's authenticated `GET /ready` returns 200 and that the sample processes are still running.
