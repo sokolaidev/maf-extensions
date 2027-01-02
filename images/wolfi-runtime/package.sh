@@ -2,11 +2,6 @@
 set -eu
 
 mkdir /packages
-# The generic Docker Sandboxes wrapper also accepts non-Wolfi parents.
-if ! grep -q '^ID=wolfi' /wolfi/etc/os-release; then
-    test "$1" = util-linux-misc
-    exit
-fi
 mkdir -p /build/runtime
 cd /build/runtime
 cp /recipe/APKBUILD .

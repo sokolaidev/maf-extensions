@@ -702,7 +702,7 @@ jobs:
         run: |
           set -euo pipefail
           docker build -t bicep-sandbox:local images/bicep-sandbox
-          docker build --build-context wolfi-packaging=images/wolfi-runtime --build-arg BASE=bicep-sandbox:local -t bicep-sandbox:sbx images/sbx-template
+          docker build --target bicep --build-context wolfi-packaging=images/wolfi-runtime --build-arg BASE=bicep-sandbox:local -t bicep-sandbox:sbx images/sbx-template
           docker save -o "$RUNNER_TEMP/bicep-sandbox.tar" bicep-sandbox:sbx
           sbx template load "$RUNNER_TEMP/bicep-sandbox.tar"
 
@@ -2356,7 +2356,7 @@ jobs:
         run: |
           set -euo pipefail
           docker build -t bicep-sandbox:local images/bicep-sandbox
-          docker build --build-context wolfi-packaging=images/wolfi-runtime --build-arg BASE=bicep-sandbox:local -t bicep-sandbox:sbx images/sbx-template
+          docker build --target bicep --build-context wolfi-packaging=images/wolfi-runtime --build-arg BASE=bicep-sandbox:local -t bicep-sandbox:sbx images/sbx-template
           docker save -o "$RUNNER_TEMP/bicep-sandbox.tar" bicep-sandbox:sbx
           sbx template load "$RUNNER_TEMP/bicep-sandbox.tar"
 

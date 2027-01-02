@@ -201,6 +201,19 @@ def test_hyperlight_release_transition_defers_the_entire_scan_evidence_chain():
     timings = next(s for s in evidence_steps if s["name"] == "Retain provider preparation timings")
     assert timings["if"] == "always() && steps.providers.outputs.directory != ''"
     evidence_steps.remove(timings)
+    generic = next(
+        step
+        for step in evidence_steps
+        if step["name"] == "Check the generic template with inherited Wolfi utilities"
+    )
+    assert (
+        generic["if"]
+        == "steps.identity.outcome == 'success' && matrix.profile == 'bicep-docker-sbx'"
+    )
+    assert "RUN apk add --no-cache util-linux-misc" in generic["run"]
+    assert "owned by util-linux-misc-" in generic["run"]
+    assert "--target" not in generic["run"] and "wolfi-packaging" not in generic["run"]
+    evidence_steps.remove(generic)
     qualification = next(
         step for step in evidence_steps if step["name"] == "Qualify the selected Bicep compiler"
     )

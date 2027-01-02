@@ -206,6 +206,28 @@ def test_namespace_notices_are_retained_and_required(profile):
             check_archive(profile, f"usr/share/licenses/maf-namespace-tools/{name}")
 
 
+def test_reduced_template_is_explicit_for_bicep_only():
+    recipe = (ROOT / "images/sbx-template/Dockerfile").read_text()
+    assert "FROM ${BASE} AS bicep" in recipe
+    generic = recipe.rsplit("\nFROM ", 1)[1]
+    assert "apk add --no-cache bash util-linux-misc" in generic
+    assert "packager" not in generic
+    for path, expected in (
+        ("scripts/build_scan_image.sh", 1),
+        (".github/workflows/verify-live.yml", 2),
+    ):
+        builds = [
+            line
+            for line in (ROOT / path).read_text().splitlines()
+            if line.endswith(" images/sbx-template")
+        ]
+        assert len(builds) == expected
+        assert all(
+            "--target bicep " in line and "wolfi-packaging=images/wolfi-runtime " in line
+            for line in builds
+        )
+
+
 def test_namespace_build_tracks_native_architecture_and_source():
     recipe = (ROOT / "images/wolfi-runtime/APKBUILD").read_text()
     packager = (ROOT / "images/wolfi-runtime/package.sh").read_text()

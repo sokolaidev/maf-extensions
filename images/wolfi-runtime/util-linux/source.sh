@@ -1,8 +1,6 @@
 #!/bin/sh
 set -eu
 
-# Generic Docker Sandboxes parents can also be non-Wolfi.
-grep -q '^ID=wolfi' /wolfi/etc/os-release || exit 0
 mkdir /source
 cd /source
 # The signed index selected this APK for the binaries mounted from the same stage.
