@@ -683,11 +683,14 @@ async def test_a_later_attempt_is_weighed_as_the_one_it_is() -> None:
     finally:
         strategy._request_budget.reset(token)  # pyright: ignore[reportPrivateUsage]
 
-    assert weighed == [{"first": 0, "attempt": 2}]
+    assert weighed == [{"merges": False, "first": 0, "attempt": 2}]
 
 
-async def test_a_batch_goes_on_from_its_attempt_after_an_answer_moved_the_records() -> None:
-    """No record is handed to the same attempt twice, though the merge put one in front."""
+@pytest.mark.parametrize("outcome", ["accepted", "rejected"])
+async def test_a_batch_goes_on_from_its_attempt_after_an_answer_moved_the_records(
+    outcome: str,
+) -> None:
+    """Its records are not handed to the first attempt again, though a merge put one in front."""
     strategy, work, messages, _, release = await merging_two()
     strategy.harder_attempts = 2
     worker = running(work)
@@ -695,14 +698,17 @@ async def test_a_batch_goes_on_from_its_attempt_after_an_answer_moved_the_record
     asked: list[tuple[str, set[str]]] = []
 
     async def finishing(*args: Any, **options: Any) -> Any:
-        outcome = await consolidate(*args, **options)
-        if options.get("operation") == "rewrite":
+        rewrite = options.get("operation") == "rewrite"
+        if rewrite and outcome == "rejected":
+            options["min_gain_fraction"] = 0.99
+        result = await consolidate(*args, **options)
+        if rewrite:
             asked.append((options["prompt"], set(_VALUE.findall(options["transcript"]))))
             if len(asked) == 1:
-                assert outcome == "accepted", "the premise"
+                assert result == outcome, "the premise"
                 release.set()
                 await worker
-        return outcome
+        return result
 
     setattr(strategy, "_consolidate", finishing)
     # Out of reach, so every attempt left is asked.
@@ -717,8 +723,11 @@ async def test_a_batch_goes_on_from_its_attempt_after_an_answer_moved_the_record
     assert strategy.records_merged == 1, "the premise: the answer was taken in between"
     first, second = strategy.rewrite_prompt(1), strategy.rewrite_prompt(2)
     attempts = [[prompt for prompt, values in asked if _values(n)[0] in values] for n in range(4)]
-    assert attempts[2] == attempts[3] == [first, second]
-    assert attempts[0] == attempts[1] and attempts[0] in ([first], [first, second])
+    # A batch refused at the second attempt may still be asked as a smaller one.
+    assert [prompts[:2] for prompts in attempts[2:]] == [[first, second]] * 2
+    assert all(prompts.count(first) == 1 for prompts in attempts)
+    if outcome == "accepted":
+        assert all(prompts.count(second) <= 1 for prompts in attempts)
 
 
 @pytest.mark.parametrize(
@@ -786,7 +795,7 @@ async def test_a_batch_ends_before_a_record_already_rewritten_at_its_attempt() -
     strategy = _strategy(_Summarizer(), budget=100_000, harder_attempts=2)
     strategy.record_merge_max_records = 3
     record = messages[int(consolidatable_record_groups(messages)[1]["end_index"])]
-    strategy._rewrites_written[id(record)] = (record, 1)  # pyright: ignore[reportPrivateUsage]
+    strategy._rewrites_asked[id(record)] = (record, 1)  # pyright: ignore[reportPrivateUsage]
 
     sizes = [
         len(
@@ -813,17 +822,21 @@ async def test_a_rewrite_waiting_for_capacity_gives_way_to_a_ready_answer(usable
 
         setattr(strategy, "_apply_record_answers", unusable)
     worker = running(work)
+    chain: asyncio.Future[bool] | None = None
     token = strategy._request_budget.set(_size(messages) - 50)  # pyright: ignore[reportPrivateUsage]
     try:
         async with limiter.request():
             chain = asyncio.ensure_future(strategy(messages))
-            while not strategy.record_rewrites:
-                await asyncio.sleep(0.01)
+            async with asyncio.timeout(5):
+                while not strategy.record_rewrites and not chain.done():
+                    await asyncio.sleep(0.01)
             release.set()
             await worker
             merged = len(model.requests)
         await asyncio.wait_for(chain, 5)
     finally:
+        if chain is not None:
+            chain.cancel()
         strategy._request_budget.reset(token)  # pyright: ignore[reportPrivateUsage]
         await work.close()
 
@@ -845,11 +858,13 @@ async def test_a_request_gives_way_only_until_one_of_its_rewrite_is_sent() -> No
     strategy._unsent_rewrite = []  # pyright: ignore[reportPrivateUsage]
     with pytest.raises(composed_module._AnswerReady):  # pyright: ignore[reportPrivateUsage]
         await ask()
-    beside = _SummaryProgress(in_flight=True)
-    strategy._unsent_rewrite = [beside]  # pyright: ignore[reportPrivateUsage]
+    # Its response is being judged, so it is no longer in flight.
+    requests = [_SummaryProgress(sent=True)]
+    strategy._unsent_rewrite = requests  # pyright: ignore[reportPrivateUsage]
     assert await ask() is not None
-    assert strategy._unsent_rewrite is None, "a later part is asked though an answer is ready"  # pyright: ignore[reportPrivateUsage]
-    assert await ask() is not None
+    assert requests[1].sent and not requests[1].in_flight
+    del requests[0]
+    assert await ask() is not None, "a later part is asked though an answer is ready"
 
 
 async def test_an_answer_that_has_to_wait_does_not_hold_the_rewrite() -> None:
@@ -928,3 +943,123 @@ async def test_a_rewrite_the_deadline_pauses_leaves_the_parts_still_to_ask() -> 
     assert answer is not None and len(answer.text) == len(asked) > 2
     assert left == {(request.refusal, "Rewrite."): len(asked) - 1}
     assert not strategy._rewrite_parts_left  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(
+    ("unfit", "taken", "skips"),
+    [
+        pytest.param([True], [None], True, id="nothing was ready"),
+        pytest.param([True], [True], None, id="an answer changed the prompt"),
+        pytest.param([True, False], [False], False, id="an unusable one gave the work back"),
+        pytest.param([True, True], [False, None], True, id="or did not"),
+        pytest.param([False], [], False, id="it can fit"),
+    ],
+)
+async def test_work_is_skipped_only_when_no_answer_became_ready_during_the_estimate(
+    unfit: list[bool], taken: list[bool | None], skips: bool | None
+) -> None:
+    strategy = _strategy(_Summarizer(), budget=100_000)
+
+    async def take(_: list[Message]) -> bool | None:
+        return taken.pop(0)
+
+    setattr(strategy, "_records_cannot_fit", lambda *_, **__: unfit.pop(0))  # pyright: ignore
+    setattr(strategy, "_take_ready_answers", take)
+
+    assert await strategy._cannot_fit([]) is skips  # pyright: ignore[reportPrivateUsage]
+    assert not unfit and not taken
+    assert strategy.chain_stops_cannot_fit == int(skips is True)
+
+
+def _weighs(strategy: Any, answers: list[bool | None]) -> list[dict[str, Any]]:
+    """Have each estimate of a chain end as ``answers`` says, and return what each was of."""
+    weighed: list[dict[str, Any]] = []
+
+    async def cannot_fit(_: list[Message], **at: Any) -> bool | None:
+        weighed.append(at)
+        return answers.pop(0)
+
+    strategy._cannot_fit = cannot_fit
+    return weighed
+
+
+async def test_the_chain_weighs_its_work_again_on_a_prompt_an_answer_changed() -> None:
+    messages = _history(_RECORDS)
+    strategy = _strategy(_Summarizer(), budget=100_000, harder_attempts=1)
+    weighed = _weighs(strategy, [None, True, None, True])
+    token = strategy._request_budget.set(_size(messages) // 3)  # pyright: ignore[reportPrivateUsage]
+    try:
+        assert await strategy._last_resort(messages)  # pyright: ignore[reportPrivateUsage]
+    finally:
+        strategy._request_budget.reset(token)  # pyright: ignore[reportPrivateUsage]
+
+    assert weighed == [{"merges": True}, {"merges": True}, {}, {}]
+
+
+async def test_the_held_batches_start_over_when_an_answer_changed_the_prompt() -> None:
+    strategy, work, messages, _, _ = await merging_two()
+    weighed = _weighs(strategy, [False, None, True])
+
+    async def rewrite(*_: Any, **__: Any) -> bool:
+        return False
+
+    setattr(strategy, "_rewrite_records", rewrite)
+    setattr(strategy, "_next_held_batch", lambda _, first: (first, 1, 4))  # pyright: ignore
+    token = strategy._request_budget.set(_size(messages) - 50)  # pyright: ignore[reportPrivateUsage]
+    try:
+        start = composed_module._ChainStart.take(messages)  # pyright: ignore[reportPrivateUsage]
+        assert await strategy._rewrite_held_records(messages, start, None)  # pyright: ignore[reportPrivateUsage]
+    finally:
+        strategy._request_budget.reset(token)  # pyright: ignore[reportPrivateUsage]
+        await work.close()
+
+    assert [at["first"] for at in weighed] == [0, 1, 0]
+
+
+async def test_a_batch_is_chosen_again_when_an_answer_came_before_its_second_attempt() -> None:
+    messages = _history(_RECORDS)
+    strategy = _strategy(_Summarizer(), budget=100_000, harder_attempts=2)
+    _weighs(strategy, [None])
+
+    async def refused(*_: Any, **__: Any) -> str:
+        strategy._rewrite_responses += 1  # pyright: ignore[reportPrivateUsage]
+        return "rejected"
+
+    setattr(strategy, "_consolidate", refused)
+    token = strategy._request_budget.set(_size(messages) - 50)  # pyright: ignore[reportPrivateUsage]
+    try:
+        start = composed_module._ChainStart.take(messages)  # pyright: ignore[reportPrivateUsage]
+        assert await strategy._rewrite_records(messages, start)  # pyright: ignore[reportPrivateUsage]
+    finally:
+        strategy._request_budget.reset(token)  # pyright: ignore[reportPrivateUsage]
+
+    assert strategy._rewrites_interrupted and strategy.record_rewrites == 1  # pyright: ignore[reportPrivateUsage]
+    assert strategy._rewrites_deferred, "its second attempt is still to be made"  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_body_several_records_have_is_counted_in_one_part(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    strategy, estimate = _timed()
+    body = " ".join(f"word{n}" for n in range(300))
+    monkeypatch.setattr(composed_module, "record_bodies", lambda _, groups: [body] * len(groups))  # pyright: ignore
+    strategy.user_turns.summary_options = {"max_tokens": 64}
+    part = composed_module._record_part_limit(64)  # pyright: ignore[reportPrivateUsage]
+    waves = -(-strategy.tokenizer.count_tokens(body) // part)
+    strategy._fastest_rewrite = _LONG / waves
+
+    assert waves > 1, "the premise"
+    assert estimate() == pytest.approx(2 * _SHRINK, rel=0.02)
+    strategy._fastest_rewrite = _LONG / (waves - 1)
+    assert estimate() == 0
+
+
+async def test_an_estimate_that_reads_too_much_rules_nothing_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    strategy, estimate = _timed(held=0)
+    strategy.record_merge_max_records = None
+    monkeypatch.setattr(composed_module, "_ESTIMATE_READS_PER_RECORD", 8)
+    monkeypatch.setattr(composed_module, "fits_summary_input", lambda *_, **__: False)  # pyright: ignore
+
+    assert estimate() == pytest.approx(_RECORDS * _SHRINK, rel=0.02)

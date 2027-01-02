@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from bisect import bisect_left
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from typing import NamedTuple
 
 from ._summary_input import prefix_extent
 
@@ -24,17 +25,30 @@ class RewriteRecord:
     left_out: bool = False
     #: Its place among the records as they stand; None for one a counted request leaves.
     source: int | None = None
-    #: The last attempt already asked on the batch it replaced.
+    #: The last attempt already asked on it, or on the batch it replaced.
     spent: int = 0
+
+
+class RewriteCost(NamedTuple):
+    """What one rewrite takes: waves of requests, and the parts its answer is written in."""
+
+    waves: int
+    #: Each part's answer is a record of its own.
+    parts: int = 1
+
+
+class _ReadsSpent(Exception):
+    """The play read as many records as it may."""
 
 
 @dataclass
 class RewritePlay:
     """The rewrites left to a chain, each asked when its turn comes and saving ``share``.
 
-    ``fits`` says whether one request of an attempt may hold a run, and ``waves`` how many waves of
-    requests the chain would send for that attempt on a batch: zero for one refused before, for
-    example. ``starts`` is how many waves there is time for.
+    ``fits`` says whether one request of an attempt may hold a run, and ``cost`` what the chain
+    would spend on that attempt on a batch: None when it would not ask, as for one refused
+    before. ``starts`` is how many waves there is time for, and ``reads`` how many records
+    ``fits`` may be handed in all.
     """
 
     records: list[RewriteRecord]
@@ -43,27 +57,35 @@ class RewritePlay:
     starts: float
     most: int | None
     fits: Callable[[list[RewriteRecord], int], bool]
-    waves: Callable[[list[RewriteRecord], int], int]
+    cost: Callable[[list[RewriteRecord], int], RewriteCost | None]
+    reads: int
     saved: float = 0.0
-    #: The records an attempt was spent on before the batch being played.
-    _spent: list[int] = field(default_factory=list[int], init=False)
 
-    def run(self, *, first: int | None, attempt: int, held: bool) -> float:
+    def run(self, *, first: int | None, attempt: int, held: bool) -> float | None:
         """Return the tokens saved from ``attempt`` of the current batch to the last rewrite.
 
         Without ``first`` the current batch is the oldest run nothing holds. With it, the later
         rewrites have reached that record. ``held`` says whether the chain makes those at all.
+        None when sizing the batches takes more than ``reads``.
         """
-        self._find_spent()
+        try:
+            self._run(first, attempt, held)
+        except _ReadsSpent:
+            return None
+        return self.saved
+
+    def _run(self, first: int | None, attempt: int, held: bool) -> None:
         cursor = first or 0
+        self._spent = self._find_spent()
         if first is None:
             free = [not record.held for record in self.records]
             start = next((i for i, is_free in enumerate(free) if is_free), len(free))
             stop = next((i for i in range(start, len(free)) if not free[i]), len(free))
-            slot, _ = self._batch(start, stop, attempt)
-            # A held batch in front may still take in the record this one left.
-            del self.records[start:slot]
-            self._find_spent()
+            left, end = self._batch(start, stop, attempt)
+            if left:
+                # A held batch in front may still take in the records this one left.
+                self.records[start:end] = left
+                self._spent = self._find_spent()
         elif attempt > 1:
             _, cursor = self._batch(first, len(self.records), attempt)
         while held and self.starts >= 1 and cursor < len(self.records):
@@ -71,56 +93,68 @@ class RewritePlay:
                 _, cursor = self._batch(cursor, len(self.records), 1)
             else:
                 cursor += 1
-        return self.saved
 
-    def _find_spent(self) -> None:
-        self._spent = [index for index, record in enumerate(self.records) if record.spent]
+    def _find_spent(self) -> list[int]:
+        return [index for index, record in enumerate(self.records) if record.spent]
 
-    def _batch(self, at: int, stop: int, attempt: int) -> tuple[int, int]:
+    def _batch(self, at: int, stop: int, attempt: int) -> tuple[list[RewriteRecord], int]:
         """Play the attempts from ``attempt`` on the batch at ``at``.
 
-        What a rewrite leaves takes the last place of its batch, and the places before it are not
-        read again. Returns that place, or ``at``, and where the next batch is looked for.
+        Returns the records its rewrites left, and where the next batch is looked for: behind the
+        records they took, or at the first one an attempt did not reach.
         """
-        slot = at
+        left: list[RewriteRecord] = []
+        tail = at
         reached: list[int] = []
-        accepted = False
         for number in range(attempt, self.attempts + 1):
-            size = self._size(slot, stop, number)
+            size = self._size(left, tail, stop, number)
             if not size:
                 continue
-            batch = self.records[slot : slot + size]
+            batch = self._run_of(left, tail, size)
             reached.append(size)
-            if batch[0].spent >= number or not (waves := self.waves(batch, number)):
+            if batch[0].spent >= number or (cost := self.cost(batch, number)) is None:
                 continue
-            if waves > self.starts:
+            if cost.waves > self.starts:
                 # It is started and runs out of time.
                 self.starts = 0
                 break
-            self.starts -= waves
+            self.starts -= cost.waves
             sent = sum(record.sent for record in batch)
             self.saved += sent * self.share
-            slot += size - 1
-            self.records[slot] = RewriteRecord(
-                sent=sent * (1 - self.share),
-                body=sum(record.body for record in batch) * (1 - self.share),
+            part = RewriteRecord(
+                sent=sent * (1 - self.share) / cost.parts,
+                body=sum(record.body for record in batch) * (1 - self.share) / cost.parts,
                 earlier=batch[0].earlier,
                 spent=number,
             )
-            accepted = True
-        # A later batch starts at the first record one of the attempts did not reach.
-        return slot, slot + 1 if accepted else at + min(reached, default=1)
+            tail += max(0, size - len(left))
+            left = [part] * cost.parts + left[size:]
+        return left, tail if left else at + min(reached, default=1)
 
-    def _size(self, at: int, stop: int, number: int) -> int:
-        """How many records from ``at`` the request of attempt ``number`` holds."""
-        if at >= stop:
+    def _run_of(self, left: list[RewriteRecord], tail: int, count: int) -> list[RewriteRecord]:
+        """The first ``count`` records of a batch: what its rewrites left, then the untouched."""
+        return left[:count] + self.records[tail : tail + max(0, count - len(left))]
+
+    def _size(self, left: list[RewriteRecord], tail: int, stop: int, number: int) -> int:
+        """How many records the request of attempt ``number`` holds."""
+        if not left and tail >= stop:
             return 0
-        end = stop if self.most is None else min(stop, at + self.most)
-        side = self.records[at].earlier
-        end = bisect_left(self.records, True, at, end, key=lambda record: record.earlier != side)
+        end = stop if self.most is None else min(stop, tail + self.most)
+        side = (left[0] if left else self.records[tail]).earlier
+        end = bisect_left(self.records, True, tail, end, key=lambda record: record.earlier != side)
+        # The first record of a batch that was asked before only skips the attempt.
+        ahead = tail if left else tail + 1
         end = next(
-            (i for i in self._spent if at < i < end and self.records[i].spent >= number), end
+            (i for i in self._spent if ahead <= i < end and self.records[i].spent >= number), end
         )
+        count = len(left) + end - tail
         return prefix_extent(
-            end - at, lambda count: self.fits(self.records[at : at + count], number)
+            count if self.most is None else min(count, self.most),
+            lambda size: self._fits(self._run_of(left, tail, size), number),
         )[0]
+
+    def _fits(self, run: list[RewriteRecord], number: int) -> bool:
+        self.reads -= len(run)
+        if self.reads < 0:
+            raise _ReadsSpent
+        return self.fits(run, number)

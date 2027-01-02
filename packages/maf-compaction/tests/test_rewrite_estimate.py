@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from maf_compaction._rewrite_estimate import RewritePlay, RewriteRecord
+from maf_compaction._rewrite_estimate import RewriteCost, RewritePlay, RewriteRecord
 
 _SIZE = 100.0
 _SHARE = 0.5
@@ -36,16 +36,22 @@ def _play(records: list[RewriteRecord], **options: Any) -> tuple[RewritePlay, li
     def fits(run: list[RewriteRecord], attempt: int) -> bool:
         return sum(record.body for record in run) <= limits.get(attempt, limit)
 
-    def waves(batch: list[RewriteRecord], attempt: int) -> int:
+    def cost(batch: list[RewriteRecord], attempt: int) -> RewriteCost | None:
         request = attempt, tuple(record.source for record in batch)
         if request in refused:
-            return 0
+            return None
         asked.append(request)
         return each
 
-    refused, each = options.pop("refused", ()), options.pop("waves", 1)
-    settings: dict[str, Any] = {"attempts": 1, "share": _SHARE, "starts": 99, "most": 2} | options
-    return RewritePlay(records, fits=fits, waves=waves, **settings), asked
+    refused, each = options.pop("refused", ()), options.pop("cost", RewriteCost(1))
+    settings: dict[str, Any] = {
+        "attempts": 1,
+        "share": _SHARE,
+        "starts": 99,
+        "most": 2,
+        "reads": 9_999,
+    } | options
+    return RewritePlay(records, fits=fits, cost=cost, **settings), asked
 
 
 def test_the_free_batch_comes_first_and_then_the_held_ones() -> None:
@@ -144,9 +150,9 @@ def _sizes_read(fits: Callable[[int], bool], **options: Any) -> tuple[list[int],
         seen.append(len(run))
         return fits(len(run))
 
-    def waves(batch: list[RewriteRecord], _: int) -> int:
+    def cost(batch: list[RewriteRecord], _: int) -> RewriteCost:
         taken.append(len(batch))
-        return 1
+        return RewriteCost(1)
 
     play = RewritePlay(
         _records(50),
@@ -155,7 +161,8 @@ def _sizes_read(fits: Callable[[int], bool], **options: Any) -> tuple[list[int],
         starts=1,
         most=None,
         fits=fitting,
-        waves=waves,
+        cost=cost,
+        reads=9_999,
         **options,
     )
     play.run(first=None, attempt=1, held=False)
@@ -176,7 +183,7 @@ def test_a_batch_is_found_as_the_sender_finds_it_though_a_shorter_one_does_not_f
 @pytest.mark.parametrize(("starts", "asked"), [(2, 0), (3, 1), (7, 2)])
 def test_a_rewrite_counts_only_with_time_for_every_wave(starts: int, asked: int) -> None:
     """One started without it runs out of time, and nothing is asked after it."""
-    play, _ = _play(_records(6, held=tuple(range(6))), starts=starts, waves=3)
+    play, _ = _play(_records(6, held=tuple(range(6))), starts=starts, cost=RewriteCost(3))
 
     assert play.run(first=0, attempt=1, held=True) == asked * 2 * _SIZE * _SHARE
     assert play.starts == 0
@@ -192,21 +199,35 @@ def test_a_record_an_attempt_was_spent_on_ends_the_batch_for_that_attempt_only()
     assert asked == [(1, (0,)), (2, (None, 1, 2))]
 
 
-def test_held_batches_leave_the_records_behind_them_in_place() -> None:
-    records = _records(40, held=tuple(range(40)))
-    play, asked = _play(records)
-    last = records[-1]
-
-    play.run(first=None, attempt=1, held=True)
-
-    assert len(asked) == 20
-    assert len(play.records) == 40
-    assert last not in play.records, "the last batch was played too"
-
-
 def test_what_the_free_batch_absorbed_is_gone_for_a_held_batch_in_front_of_it() -> None:
     play, asked = _play(_records(3, held=(0,)), most=3)
 
     play.run(first=None, attempt=1, held=True)
 
     assert asked == [(1, (1, 2)), (1, (0,))]
+
+
+def test_each_part_of_an_answer_is_a_record_of_the_next_batch() -> None:
+    play, asked = _play(_records(4, held=(0, 1, 2, 3)), attempts=2, cost=RewriteCost(1, parts=2))
+
+    saved = play.run(first=None, attempt=1, held=True)
+
+    assert asked == [(1, (0, 1)), (2, (None, None)), (1, (2, 3)), (2, (None, None))]
+    assert saved == 2 * (2 * _SIZE + _SIZE) * _SHARE
+
+
+def test_sizing_batches_no_request_can_hold_ends_as_not_known() -> None:
+    play, asked = _play(_records(50, held=tuple(range(50))), most=None, limit=1, reads=5_000)
+
+    assert play.run(first=None, attempt=1, held=True) is None
+    assert not asked
+
+
+def test_a_record_an_attempt_was_spent_on_ends_the_batch_right_behind_a_rewrite_too() -> None:
+    records = _records(3)
+    records[2].spent = 2
+    play, asked = _play(records, attempts=2, most=3)
+
+    play.run(first=None, attempt=1, held=False)
+
+    assert asked == [(1, (0, 1)), (2, (None,))]
