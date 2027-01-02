@@ -702,7 +702,7 @@ jobs:
         run: |
           set -euo pipefail
           docker build -t bicep-sandbox:local images/bicep-sandbox
-          docker build --build-arg BASE=bicep-sandbox:local -t bicep-sandbox:sbx images/sbx-template
+          docker build --target bicep --build-context wolfi-packaging=images/wolfi-runtime --build-arg BASE=bicep-sandbox:local -t bicep-sandbox:sbx images/sbx-template
           docker save -o "$RUNNER_TEMP/bicep-sandbox.tar" bicep-sandbox:sbx
           sbx template load "$RUNNER_TEMP/bicep-sandbox.tar"
 
@@ -918,7 +918,7 @@ jobs:
       # Graphviz on a Debian base, built from this repository like sample-05's guest. Nothing
       # pushes it anywhere: the backend runs what is on the machine.
       - name: Build the sandbox image
-        run: docker build -t graphviz-sandbox:local images/graphviz-sandbox
+        run: docker build --build-context wolfi-packaging=images/wolfi-runtime -t graphviz-sandbox:local images/graphviz-sandbox
 
       - name: Wait for this runner's PyPI edge to serve the release
         if: ${{ inputs.version != '' }}
@@ -1030,7 +1030,7 @@ jobs:
       - name: Build the sandbox image and load it as an sbx template
         run: |
           set -euo pipefail
-          docker build -t graphviz-sandbox:local images/graphviz-sandbox
+          docker build --build-context wolfi-packaging=images/wolfi-runtime -t graphviz-sandbox:local images/graphviz-sandbox
           docker save -o "$RUNNER_TEMP/graphviz-sandbox.tar" graphviz-sandbox:local
           sbx template load "$RUNNER_TEMP/graphviz-sandbox.tar"
 
@@ -2356,7 +2356,7 @@ jobs:
         run: |
           set -euo pipefail
           docker build -t bicep-sandbox:local images/bicep-sandbox
-          docker build --build-arg BASE=bicep-sandbox:local -t bicep-sandbox:sbx images/sbx-template
+          docker build --target bicep --build-context wolfi-packaging=images/wolfi-runtime --build-arg BASE=bicep-sandbox:local -t bicep-sandbox:sbx images/sbx-template
           docker save -o "$RUNNER_TEMP/bicep-sandbox.tar" bicep-sandbox:sbx
           sbx template load "$RUNNER_TEMP/bicep-sandbox.tar"
 
@@ -3594,7 +3594,7 @@ jobs:
         run: python3 "$HARNESS"/scripts/pull_live_image.py --profile shell --root "$GITHUB_WORKSPACE"
       - name: Build the shell validation image
         if: env.SOURCE == 'branch'
-        run: docker build --platform linux/amd64 -t "$SHELL_SANDBOX_IMAGE" images/shell-sandbox
+        run: docker build --platform linux/amd64 --build-context wolfi-packaging=images/wolfi-runtime -t "$SHELL_SANDBOX_IMAGE" images/shell-sandbox
       - name: Sign in to Azure with OIDC
         uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
@@ -3769,7 +3769,7 @@ jobs:
         run: |
           set -euo pipefail
           docker build --platform linux/amd64 -t "$ANTIVIRUS_SANDBOX_IMAGE" images/antivirus-sandbox
-          docker build --platform linux/amd64 -t "$DOCUMENT_SANDBOX_IMAGE" images/document-sandbox
+          docker build --build-context wolfi-packaging=images/wolfi-runtime --platform linux/amd64 -t "$DOCUMENT_SANDBOX_IMAGE" images/document-sandbox
           docker build --platform linux/amd64 -t "$AZURE_PRICING_SANDBOX_IMAGE" images/azure-pricing-sandbox
           source_args="$(python3 "$HARNESS"/scripts/sample_source_args.py samples/23_word_resource_estimate --source "$SOURCE")"
           uv run --no-project $source_args --with maf-sandbox-docker python -c \

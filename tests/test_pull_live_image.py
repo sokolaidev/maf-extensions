@@ -308,6 +308,8 @@ def test_workflow_pulls_published_and_builds_only_branch(job, profile):
         context = "shell-sandbox" if profile == "shell" else "drawio-export"
         assert builds[0]["run"].startswith("docker build --platform linux/amd64 ")
         assert builds[0]["run"].endswith(f" images/{context}")
+        if profile == "shell":
+            assert "--build-context wolfi-packaging=images/wolfi-runtime " in builds[0]["run"]
     sample = next(step for step in steps if "uv run --no-project" in step.get("run", ""))
     assert steps.index(pull) < steps.index(sample)
     assert steps.index(builds[0]) < steps.index(sample)

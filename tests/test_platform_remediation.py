@@ -1975,3 +1975,116 @@ def test_platform_delivery_records_freshness_deferrals(qualified, monkeypatch, e
     assert read(work / "qualified.json") == report
     assert not client.pulls
     assert bool(client.writes) == (fail_at == 3)
+
+
+@pytest.mark.parametrize(
+    "profile,local,upstream,origin",
+    [
+        ("graphviz", "maf-namespace-tools", "util-linux-misc", "util-linux"),
+        ("bicep-docker-sbx", "maf-namespace-tools", "util-linux-misc", "util-linux"),
+        ("terraform-avm", "maf-python-3.14", "python-3.14", "python-3.14"),
+        ("shell", "maf-python-3.14", "python-3.14", "python-3.14"),
+        ("python-nonroot", "maf-python-3.14", "python-3.14", "python-3.14"),
+    ],
+)
+def test_reduced_apk_probe_and_candidate_identity(
+    checkout, tmp_path, profile, local, upstream, origin
+):
+    recipe = planner.RUNTIME_RECIPES[profile]
+    raw = (ROOT / recipe).read_text()
+    pinned = profile in {"python-nonroot", "graphviz", "bicep-docker-sbx"}
+    if profile == "python-nonroot":
+        raw = re.sub(r"python-3\.14=\S+", "python-3.14=3.14.1-r0", raw)
+    (checkout / recipe).write_bytes(raw.encode())
+    if upstream == "python-3.14":
+        installed, fixed = "3.14.1-r0", "3.14.1-r1"
+    else:
+        installed, fixed = "2.42.4-r3", "2.42.4-r4"
+    match = apk(local, installed, fixed)
+    meta = {"architecture": "x86_64", "originPackage": origin}
+    match["artifact"]["metadata"] = meta
+    plan = planner.plan(checkout, [retained(tmp_path, [match], profile=profile)])
+    (row,) = plan["findings"]
+    assert row["component"] == local
+    assert remediation.vendor_requests(plan, profile) == [(row["base"], upstream, fixed, pinned)]
+    assert "codeact-tools" not in plan["affectedProfiles"]
+    assert "bicep" not in plan["affectedProfiles"]
+    files = planner.proposal(checkout, plan)
+    if upstream == "util-linux-misc":
+        assert row["status"] == "source-pin-sufficient" and not files
+    elif pinned:
+        assert (
+            files[recipe] == raw.replace(f"{upstream}={installed}", f"{upstream}={fixed}").encode()
+        )
+    else:
+        assert not files
+        remediation.qualify_apk_floors(checkout, tmp_path, tmp_path, plan, files)
+        assert not files
+    actual = apk(local, fixed)["artifact"] | {"metadata": meta}
+    remediation.verify_package(row, {"artifacts": [actual]})
+    for invalid in (
+        match["artifact"],
+        actual | {"name": upstream},
+        actual | {"metadata": meta | {"originPackage": "other"}},
+    ):
+        with pytest.raises(ValueError):
+            remediation.verify_package(row, {"artifacts": [invalid]})
+
+
+@pytest.mark.parametrize(
+    "profile, installed, origin, status",
+    [
+        ("shell", "3.14.11_git20261216-r0", "python-3.14", "unsupported-version"),
+        ("shell", "3.14.1-r0", "other", "unmapped-vendor-package"),
+        ("graphviz", "3.14.1-r0", "python-3.14", "unmapped-vendor-package"),
+    ],
+)
+def test_unmapped_reduced_apk_cannot_queue_a_probe(
+    checkout, tmp_path, profile, installed, origin, status
+):
+    match = apk("maf-python-3.14", installed, "3.14.12-r0")
+    match["artifact"]["metadata"] = {"architecture": "x86_64", "originPackage": origin}
+    plan = planner.plan(checkout, [retained(tmp_path, [match], profile=profile)])
+    assert plan["findings"][0]["status"] == status
+    assert not plan["updates"] and not plan["affectedProfiles"]
+    assert not remediation.vendor_requests(plan, profile)
+
+
+@pytest.mark.parametrize(
+    "profile,package",
+    [
+        ("graphviz", "util-linux-misc"),
+        ("bicep-docker-sbx", "util-linux-misc"),
+        ("shell", "sqlite-libs"),
+        ("document", "python-3.14-base"),
+    ],
+)
+def test_retired_apks_require_manual_review(checkout, tmp_path, profile, package):
+    plan = planner.plan(checkout, [retained(tmp_path, [apk(package)], profile=profile)])
+    assert plan["findings"][0]["status"] == "manual-package-transition"
+    assert not plan["affectedProfiles"]
+    assert not remediation.vendor_requests(plan, profile)
+
+
+@pytest.mark.parametrize(
+    "package",
+    ["sqlite-libs", "python-3.14", "python-3.14-base", "python-3.14-runtime", "jq", "oniguruma"],
+)
+def test_codeact_only_apks_do_not_target_shell(checkout, tmp_path, package):
+    plan = planner.plan(checkout, [retained(tmp_path, [apk(package)], profile="codeact-tools")])
+    assert plan["affectedProfiles"] == ["codeact-tools"]
+    assert remediation.vendor_requests(plan, "codeact-tools")
+    assert not remediation.vendor_requests(plan, "shell")
+    remediation.verify_packages(plan, {"artifacts": []}, "shell")
+
+
+@pytest.mark.parametrize("profile", ["graphviz", "bicep-docker-sbx"])
+def test_namespace_source_revision_cannot_be_bumped_alone(checkout, tmp_path, profile):
+    recipe = planner.RUNTIME_RECIPES[profile]
+    shutil.copyfile(ROOT / recipe, checkout / recipe)
+    match = apk("maf-namespace-tools", "2.42.4-r4", "2.42.4-r5")
+    match["artifact"]["metadata"] = {"architecture": "x86_64", "originPackage": "util-linux"}
+    plan = planner.plan(checkout, [retained(tmp_path, [match], profile=profile)])
+    assert plan["findings"][0]["status"] == "manual-source-update"
+    assert not plan["updates"] and not plan["affectedProfiles"]
+    assert not remediation.vendor_requests(plan, profile)
