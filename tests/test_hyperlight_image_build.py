@@ -29,6 +29,8 @@ def payload(tmp_path, monkeypatch):
             wheel.writestr(f"{name}.dist-info/METADATA", f"Name: {name}\nVersion: 1\n")
     for name in (
         "Dockerfile",
+        "APKBUILD",
+        "package.sh",
         ".dockerignore",
         "requirements.txt",
         "hyperlight-probe.py",

@@ -14,6 +14,8 @@ def build_command(engine: str, profile: str, tag: str | None = None) -> list[str
     return [
         "docker",
         "build",
+        "--build-context",
+        f"wolfi-packaging={context.parent / 'wolfi-runtime'}",
         "--platform",
         plan["platform"],
         "--build-arg",

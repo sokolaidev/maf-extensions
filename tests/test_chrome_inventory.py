@@ -157,7 +157,12 @@ def test_pr_inventory_is_enriched_before_validation(tmp_path, inventory, monkeyp
     monkeypatch.setattr(
         sys, "argv", ["image_security_evidence.py", str(tmp_path), "--verify-inventory"]
     )
+    checked = []
+    monkeypatch.setattr(
+        evidence.image_sqlite, "verify_candidate", lambda *args: checked.append(args)
+    )
     evidence.main()
+    assert checked == [("document-export", IMAGE, preparation.read(tmp_path / "sbom.syft.json"))]
     chrome.verify(json.loads((tmp_path / "sbom.syft.json").read_text(encoding="utf-8")))
 
 
@@ -166,6 +171,15 @@ def test_release_and_monitor_scan_enriched_inventory(
     tmp_path, inventory, monkeypatch, require_clean
 ):
     commands = []
+    checked = []
+    monkeypatch.setattr(
+        preparation.image_sqlite, "verify_candidate", lambda *args: checked.append(args)
+    )
+    preparation.write(tmp_path / "runtime.json", {"profile": "document-export", "imageId": IMAGE})
+    if require_clean:
+        preparation.write(
+            tmp_path / "build.json", {"profile": "document-export", "local_image_id": IMAGE}
+        )
 
     def run(command, **kwargs):
         commands.append(command[:2])
@@ -199,5 +213,7 @@ def test_release_and_monitor_scan_enriched_inventory(
     monkeypatch.setattr(preparation, "run", run)
     monkeypatch.setattr(preparation.subprocess, "run", scan)
     assert preparation.assess(tmp_path, IMAGE, require_clean=require_clean)["outcome"] == "clean"
+    expected = ("document-export", IMAGE, preparation.read(tmp_path / "sbom.syft.json"))
+    assert checked == ([expected] if require_clean else [])
     assert commands == [["syft", "scan"], ["syft", "convert"], ["grype", "db"]]
     assert preparation.read(tmp_path / "sbom.raw.syft.json") == inventory

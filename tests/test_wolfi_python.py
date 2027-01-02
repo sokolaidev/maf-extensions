@@ -37,14 +37,19 @@ def test_native_python_runtime_is_selected_and_retained(profile):
     assert recipe in reported_inputs(profile, None)
     source = (ROOT / recipe).read_text(encoding="utf-8")
     runtime = source.split("FROM cgr.dev/chainguard/wolfi-base:", 1)[1].split("\nFROM ", 1)[0]
-    install = runtime.split("apk add --no-cache ", 1)[1].split("&&", 1)[0]
-    assert "python-3.14" in install.split()
+    if profile not in {"shell", "codeact-tools", "drawio-export"}:
+        assert "RUN apk add --no-cache python-3.14" in source
+        runtime = source.rsplit("FROM wolfi AS ", 1)[1].split("\nFROM ", 1)[0]
+        assert "--keys-dir /packages" in runtime and "/packages/*.apk" in runtime
+    else:
+        install = runtime.split("apk add --no-cache ", 1)[1].split("&&", 1)[0]
+        assert "python-3.14" in install.split()
     assert "sys.version_info[:2] == (3, 14)" in runtime
     assert "ssl.HAS_PSK" in runtime
     assert "from=python-packages" not in source
     assert "--allow-untrusted" not in source
     if profile in {"document", "drawio-export", "hyperlight-aks-probe"}:
-        assert "py3.14-pip" in runtime
+        assert ("py3.14-pip" if profile == "drawio-export" else "-m venv") in runtime
         assert "--require-hashes" in runtime
     if profile in {"document", "drawio-export"}:
         assert "--target /usr/lib/python3.14/site-packages" in runtime

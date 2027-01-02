@@ -2982,7 +2982,10 @@ class ToolResultAndUserTurnAnchoredSummarizationCompactionStrategy:
             unless ``overflow_policy`` is ``"shed"``, one at or before the last retained
             reasoning block. The dropped records are kept in :meth:`decision_state` and stay
             dropped until a pass that decides a new edit ends with room for them under the record
-            trigger, which sends them again and counts them in :attr:`records_restored`.
+            trigger, which sends them again and counts them in :attr:`records_restored`. A
+            conversation that stays near its budget never has that room, so treat a drop there
+            as permanent. The dropped messages stay in the list, excluded and with their text
+            unchanged, so a host can save them when :attr:`records_dropped` grows.
             :meth:`records_drop_allowed` lets a host choose the passes that may drop.
         skip_record_work_that_cannot_fit: Off by default. On, once a record answer has been
             accepted, a chain skips record work that even at its best would leave the prompt

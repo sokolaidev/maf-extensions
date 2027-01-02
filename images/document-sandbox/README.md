@@ -7,7 +7,7 @@ The Dockerfile uses a digest-pinned Wolfi base and copies its assembled snapshot
 ## Build and qualify
 
 ```bash
-docker build --platform linux/amd64 -t maf-document:local images/document-sandbox
+docker build --build-context wolfi-packaging=images/wolfi-runtime --platform linux/amd64 -t maf-document:local images/document-sandbox
 uv run python scripts/document_qualification.py --image maf-document:local --output out/document
 ```
 

@@ -15,7 +15,7 @@ Image security, platform remediation, Go remediation and Chrome update workflows
 | Consumers | Authoritative declaration | Update mechanism and permitted line | Qualification |
 |---|---|---|---|
 | Antivirus | [Dockerfile](antivirus-sandbox/Dockerfile) | Dependabot patch and digest proposals for the official Python 3.14 image on Alpine 3.24; manually reviewed ClamAV 1.4 engine pin; host-managed signature snapshots between image releases | Offline seed verification, signed CDIFF/CVD updates, clean/EICAR, archive limits, freshness, closed network and disposal |
-| Shell | [Dockerfile](shell-sandbox/Dockerfile), runtime stage | Security or package-required Wolfi `latest@sha256` updates; Python stays on the explicit `python-3.14` APK package | Bash/dash semantics, PowerShell/.NET/ICU, PSScriptAnalyzer discovery, ShellCheck audit, deadlines, descendants and manifest confinement |
+| Shell | [Dockerfile](shell-sandbox/Dockerfile), runtime stage | Security or package-required Wolfi `latest@sha256` updates; review the reduced Python APK against the signed `python-3.14` input | Bash/dash semantics, PowerShell/.NET/ICU, PSScriptAnalyzer discovery, ShellCheck audit, deadlines, descendants and manifest confinement |
 | ACAS non-root fixture | [Dockerfile](python-nonroot/Dockerfile) | Shared Wolfi base digest and reviewed `python-3.14` APK revision | Interpreter, UID/GID 10001, guest file access, protected root and disposal |
 | Azure Diagrams | [Dockerfile](azure-diagrams-sandbox/Dockerfile), [hashed wheels](azure-diagrams-sandbox/requirements.txt), [build context](azure-diagrams-sandbox/Dockerfile.dockerignore) | Review Wolfi base updates and refresh native pins and wheel hashes together with the packaged runner and graph contract | Non-root SDK rendering, local icon and font hashes, closed guest networking, PNG decoding and component inventory |
 | Azure pricing | [Dockerfile](azure-pricing-sandbox/Dockerfile), [image.json](azure-pricing-sandbox/image.json) | Security or package-required base-image updates; maintainer updates the Azure MCP npm version and SHA-512 together | CLI schema, bounded results, GET-only egress, .NET trust of the injected CA and disposable SDK calls |
@@ -37,7 +37,22 @@ Image security, platform remediation, Go remediation and Chrome update workflows
 
 The proxy runtime retains Alpine: its static Go executable, BusyBox entrypoint, non-root layout and removal of APK are qualified together, and changing the mirrored Windows consumer requires WSLC host evidence. The specialized Debian Haskell and .NET build stages retain their compiler/package ecosystem. These are explicit compatibility and qualification exceptions, not claims that another distribution could never work.
 
-CodeAct tools, shell, document, Draw.io, Draw.io export, the Hyperlight AKS probe and all four Terraform/OpenTofu profiles install the signed `python-3.14` package from Wolfi. Each build checks the interpreter version and TLS-PSK support. Review the resolved APK revisions in each image's SBOM and rerun runtime qualification and vulnerability scans when updating the Python line.
+## SQLite in new images
+
+The pinned Wolfi base already omits SQLite. Two packages can bring it back. The shared [APK recipe](wolfi-runtime/APKBUILD) takes files from signed Wolfi packages and builds smaller runtime packages with the original source name, version and revision for advisory matching.
+
+- Shell, document, Draw.io, Azure Diagrams, the Hyperlight AKS probe, non-root Python and all four Terraform/OpenTofu profiles use `maf-python-3.14`. It omits the SQLite extension, `sqlite3` and the SQLite backend for `dbm`.
+- Graphviz and the Bicep Docker Sandboxes wrapper use `maf-namespace-tools` for `setsid` and `unshare`. They install `mount` separately. The rest of `util-linux-misc` would pull in SQLite.
+- Azure pricing, Bicep, Bicep AVM and the egress proxy already omit SQLite.
+- CodeAct tools keeps Python's `sqlite3` for guest programs. Draw.io export and document export need the library for browser NSS. Antivirus keeps its separately maintained Alpine `sqlite-libs` package.
+
+For a direct build with a named recipe context, pass `--build-context wolfi-packaging=images/wolfi-runtime` from the repository root. Azure Diagrams and Hyperlight include the same files in their build contexts. The [packaging step](wolfi-runtime/package.sh) runs offline with a temporary signing key on tmpfs. The final image uses the public key only during installation. Review the resolved APK revisions, interpreter version and TLS-PSK support when updating Python.
+
+For the reduced packages, platform remediation probes the signed Wolfi inputs `python-3.14` and `util-linux-misc`. Candidate verification still requires the reduced package with the expected version family and source. Review dated `_git` revisions manually because the automatic comparator accepts only numeric APK versions. Retained findings for replaced APKs require manual review. Shell and CodeAct share a recipe but only CodeAct installs the original Python APKs and SQLite.
+
+The utility images include the matching source archive, Wolfi build recipe and inputs, APK metadata and local packaging scripts under `/usr/src/maf-namespace-tools/`. Update the exact util-linux revision in the Graphviz and Docker Sandboxes recipes, pinned replay fixture, APKBUILD and [source checks](wolfi-runtime/util-linux/source.sh) together. Check the Wolfi recipe for patches and additional build inputs. Compare the [upstream notices](wolfi-runtime/util-linux/NOTICE) and [licence](wolfi-runtime/util-linux/COPYING) with the new release. Both utility images install them under `/usr/share/licenses/maf-namespace-tools/`.
+
+The [profile policy](../scripts/image_sqlite.py) checks the Syft inventory and exported filesystem of each new candidate. An opt-in needs a versioned distribution package and a shared library. When changing a profile, update its policy and runtime checks together. Monitoring keeps the original evidence for previously published digests.
 
 ## Non-image dependencies
 

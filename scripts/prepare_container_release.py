@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+import image_sqlite
 from build_bicep_image import PROFILES as BICEP_PROFILES
 from build_bicep_image import ROUTES, validate_route
 from check_container_release_image import check
@@ -146,6 +147,16 @@ def assess(directory: Path, image_id: str, *, require_clean: bool = True) -> dic
     runtime = directory / "runtime.json"
     runtime_data = read(runtime) if runtime.exists() else {}
     profile = runtime_data.get("profile")
+    # Monitoring older releases restores application metadata but has no candidate build.
+    if (directory / "build.json").is_file():
+        built = read(directory / "build.json")
+        if (
+            built["local_image_id"] != image_id
+            or built["profile"] != profile
+            or runtime_data.get("imageId") != image_id
+        ):
+            raise ValueError("Build and runtime identify different candidates")
+        image_sqlite.verify_candidate(built["profile"], image_id, sbom)
     if profile in APPLICATION_INVENTORIES or (
         require_clean and profile in {"shell", "codeact-tools"}
     ):

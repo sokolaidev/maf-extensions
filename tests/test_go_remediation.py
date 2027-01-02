@@ -41,6 +41,10 @@ def copy_checkout(root, source_root):
     directory = root / planner.CONTEXT
     directory.mkdir(parents=True)
     source = source_root / planner.CONTEXT
+    shared = root / "images/wolfi-runtime"
+    shared.mkdir()
+    for name in ("APKBUILD", "package.sh"):
+        shutil.copyfile(source_root / "images/wolfi-runtime" / name, shared / name)
     for path in [
         source / "image.json",
         source / "Dockerfile",
@@ -1224,3 +1228,12 @@ def test_compiler_requires_reviewed_patch_on_installed_line(checkout, tmp_path, 
     result = planner.plan(checkout, [report])
     assert not result["updates"]
     assert result["findings"][0]["decisions"] == [{"status": "no-compatible-fix"}]
+
+
+@pytest.mark.parametrize("name", ["APKBUILD", "package.sh"])
+def test_changed_shared_runtime_invalidates_go_plan(checkout, tmp_path, name):
+    plan = planner.plan(checkout, [retained(tmp_path)])
+    path = checkout / "images/wolfi-runtime" / name
+    path.write_bytes(path.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="source snapshot differs"):
+        preparation.proposed_inputs(checkout, plan)

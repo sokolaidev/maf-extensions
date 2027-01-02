@@ -1,5 +1,7 @@
 # Shell validation image
 
+New shell builds use [Python without SQLite](../DEPENDENCIES.md#sqlite-in-new-images). The separate `codeact-tools` target keeps `sqlite3` for guest programs.
+
 ## Published image and ACAS verification
 
 The current published image is [shell 0.1.1](https://github.com/sokolaidev/maf-extensions/releases/tag/image-shell-v0.1.1), built from `99284ae1281387aecfd875ece1bd3f8f32dbae66`. Its immutable reference is `ghcr.io/sokolaidev/maf-extensions/shell@sha256:f3c1c17cd6d1d990de76096f9eb1e60415140cfeec58dcef89705dae67fe091d`; its configuration identity is `sha256:771720ddaa7e72836910df739321c921db74ce3ddad318283296bec8562964b4`. [Publication run 40417467472](https://github.com/sokolaidev/maf-extensions/actions/runs/40417467472) completed preparation, anonymous-pull Docker qualification, signing and evidence delivery. The matching kind is [maf-sandbox-shell 0.1.1](https://github.com/sokolaidev/maf-extensions/releases/tag/maf-sandbox-shell-v0.1.1). Authenticate the release assets using the procedure below before importing the digest. The [published-image qualification record](#published-image-011-qualification) covers Docker, ACAS and local WSLC separately.
@@ -19,7 +21,7 @@ The shared `shell` and `codeact-tools` runtime uses OpenSSL 4 only. Each new can
 Use the updated `maf-sandbox-shell` package with this image. It accepts both the new PowerShell 7.6.11 analyzer identity and the previous 7.6.8 identity during rollout. Older packages that require 7.6.8 reject the new image. Checkout qualification does not prove compatibility with previously published wheels. Repository-wide base and dependency-update standardization remains tracked separately in [#2178](https://github.com/sokolaidev/maf-extensions/issues/2178).
 
 ```bash
-docker build --platform linux/amd64 -t maf-shell:local images/shell-sandbox
+docker build --build-context wolfi-packaging=images/wolfi-runtime --platform linux/amd64 -t maf-shell:local images/shell-sandbox
 docker run --rm -i --network none --read-only --cap-drop ALL --tmpfs /tmp:rw,exec,size=512m maf-shell:local python3 - < images/shell-sandbox/test_runner.py
 ```
 

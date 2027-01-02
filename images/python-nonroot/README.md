@@ -1,6 +1,6 @@
 # Non-root Python fixture for ACAS
 
-The [ACAS conformance suite](../../packages/maf-sandbox-acas/tests/test_acas_e2e.py) uses this Linux/amd64 guest to check file access and working directory permissions. The [Dockerfile](Dockerfile) pins the shared Wolfi base by digest and the Python 3.14 package by version. It creates user `app` with UID and GID 10001 and leaves the root directory owned by root.
+The [ACAS conformance suite](../../packages/maf-sandbox-acas/tests/test_acas_e2e.py) uses this Linux/amd64 guest to check file access and working directory permissions. The [Dockerfile](Dockerfile) pins the shared Wolfi base by digest and the Python 3.14 package by version. Direct builds use the [shared recipe](../DEPENDENCIES.md#sqlite-in-new-images) with `docker build --build-context wolfi-packaging=images/wolfi-runtime images/python-nonroot` from the repository root. It creates user `app` with UID and GID 10001 and leaves the root directory owned by root.
 
 ## Upgrade and verify
 

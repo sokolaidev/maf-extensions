@@ -13,6 +13,7 @@ on:
       - "tests/test_sbx_live_workflow.py"
       - "tests/test_graphviz_sbx_e2e.py"
       - "images/graphviz-sandbox/**"
+      - "images/wolfi-runtime/**"
       - "samples/07_docker_diagram/diagram_kind.py"
       - "packages/maf-sandbox-codeact/src/**"
       - "packages/maf-sandbox-azure-pricing/**"
@@ -73,7 +74,7 @@ jobs:
             sbx template load "$RUNNER_TEMP/$image.tar"
           done
           docker image inspect "$MAF_SANDBOX_SBX_E2E_IMAGE" > shell-image.json
-          docker build -q -t graphviz-sandbox:local images/graphviz-sandbox
+          docker build --build-context wolfi-packaging=images/wolfi-runtime -q -t graphviz-sandbox:local images/graphviz-sandbox
           docker save -o "$RUNNER_TEMP/graphviz.tar" graphviz-sandbox:local
           sbx template load "$RUNNER_TEMP/graphviz.tar"
 

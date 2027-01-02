@@ -1,0 +1,58 @@
+# Only files from the signed Wolfi packages in the source stage are eligible.
+url="https://github.com/wolfi-dev/os"
+options="!check !strip !tracedeps"
+case "$component" in
+	python-3.14-base)
+		arch="x86_64"
+		pkgname=python-3.14
+		subpackages="maf-python-3.14:reduced"
+		pkgdesc="Wolfi Python runtime without SQLite"
+		license=Python-2.0
+		;;
+	util-linux-misc)
+		arch="x86_64 aarch64"
+		pkgname=util-linux
+		subpackages="maf-namespace-tools:reduced"
+		pkgdesc="Wolfi setsid and unshare for Docker Sandboxes"
+		license=GPL-2.0-or-later
+		;;
+	*) exit 1 ;;
+esac
+version=$(apk --root /wolfi --no-network info -v -e "$component")
+version=${version#"$component"-}
+pkgver=${version%-r*}
+pkgrel=${version##*-r}
+
+# abuild records the parent as origin. Ship only the distinct reduced subpackage.
+package() {
+	mkdir -p "$pkgdir"
+}
+
+reduced() {
+	# Alpine's automatic dependency scanner targets musl. Preserve the Wolfi ABI.
+	if [ "$component" = python-3.14-base ]; then
+		local requirements
+		requirements=$(apk --root /wolfi --no-network info -R "$component")
+		depends=$(echo "$requirements" | sed '1d; /^so:libsqlite3\.so\.0$/d')
+		provides="cmd:python3.14=$version cmd:python3=$version so:libpython3.14.so.1.0=1.0"
+		mkdir -p "$subpkgdir"/usr/bin "$subpkgdir"/usr/lib
+		cp -a /wolfi/usr/bin/python /wolfi/usr/bin/python3 /wolfi/usr/bin/python3.14 "$subpkgdir"/usr/bin/
+		cp -a /wolfi/usr/lib/libpython3.14.so.1.0 /wolfi/usr/lib/python3.14 "$subpkgdir"/usr/lib/
+		local lib="$subpkgdir"/usr/lib/python3.14
+		rm -r "$lib"/sqlite3
+		rm "$lib"/lib-dynload/_sqlite3.*.so "$lib"/dbm/sqlite3.py "$lib"/dbm/__pycache__/sqlite3.*.pyc
+	else
+		test "$version" = 2.42.4-r4
+		depends="so:libc.so.6"
+		local sources="$subpkgdir"/usr/src/maf-namespace-tools
+		mkdir -p "$sources"
+		cp /source/util-linux.tar.gz /source/.melange.yaml /source/.source.sha256 /source/.PKGINFO \
+			/source/ttydefaults.h /source/su-l.pamd /source/Wolfi-LICENSE \
+			/recipe/APKBUILD /recipe/package.sh /recipe/util-linux/source.sh "$sources"/
+		local notices="$subpkgdir"/usr/share/licenses/maf-namespace-tools
+		mkdir -p "$notices"
+		cp "$startdir"/util-linux/COPYING "$startdir"/util-linux/NOTICE "$notices"/
+		mkdir -p "$subpkgdir"/usr/bin
+		cp -a /wolfi/usr/bin/setsid /wolfi/usr/bin/unshare "$subpkgdir"/usr/bin/
+	fi
+}

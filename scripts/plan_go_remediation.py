@@ -45,6 +45,7 @@ TOOLING = (
     "scripts/go_remediation_worker.py",
     "scripts/container_release.py",
     "scripts/image_security_evidence.py",
+    "scripts/image_sqlite.py",
     "scripts/chrome_inventory.py",
     "scripts/sqlite_vulnerability.py",
     "scripts/terraform_dependencies.py",
@@ -139,11 +140,16 @@ def inputs(root: Path) -> tuple[dict[str, Any], dict[str, str]]:
         if not name.endswith(".policy.json"):
             documents[name] = document if name == RECIPE else load_manifest(raw)
         hashes[name] = hashlib.sha256(raw).hexdigest()
-    for name in ("Dockerfile", "prepared.Dockerfile"):
-        path = root / CONTEXT / name
+    for name in (
+        f"{CONTEXT}/Dockerfile",
+        f"{CONTEXT}/prepared.Dockerfile",
+        "images/wolfi-runtime/APKBUILD",
+        "images/wolfi-runtime/package.sh",
+    ):
+        path = root / name
         if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
             raise ValueError("Source input escapes the checkout")
-        hashes[f"{CONTEXT}/{name}"] = digest(path)
+        hashes[name] = digest(path)
     return documents, hashes
 
 
