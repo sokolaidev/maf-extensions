@@ -1837,9 +1837,12 @@ async def test_records_a_worker_refuses_during_the_pass_are_still_rewritten():
     assert _sent_values(messages) == {v for i in range(4) for v in _values(i)}
 
 
-async def test_the_last_rewrite_tries_an_attempt_whose_prompt_fits():
+@pytest.mark.parametrize("gated", [False, True])
+async def test_the_last_rewrite_tries_an_attempt_whose_prompt_fits(gated):
     """A first prompt over the request limit does not rule out a second that fits."""
     strategy, work, messages, model, _ = await merging_two()
+    strategy._skip_unfittable, strategy._best_record_shrink = gated, 0.9
+    strategy.chain_seconds = None
     strategy.harder_attempts = 2
     strategy.record_request_input_tokens = 2_000
     prompt = strategy.rewrite_prompt

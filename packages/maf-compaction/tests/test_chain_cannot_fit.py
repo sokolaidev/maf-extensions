@@ -276,10 +276,10 @@ def _timed(*, attempts: int = 1, starts: int = 1, held: int | None = None) -> tu
         background: Any = SimpleNamespace(held_records=lambda _: frozenset(ends), defer_merges=True)
         strategy._background = background  # pyright: ignore[reportPrivateUsage]
 
-    def estimate(first: int | None = None) -> float:
+    def estimate(first: int | None = None, attempt: int = 1) -> float:
         """The savings counted, in whole records of the history."""
         reachable = strategy._estimate_reachable(  # pyright: ignore[reportPrivateUsage]
-            messages, merges=False, seconds=_LONG, first=first
+            messages, merges=False, seconds=_LONG, first=first, attempt=attempt
         )
         assert reachable is not None
         return reachable / (_record_size(messages) / _RECORDS)
@@ -568,3 +568,145 @@ async def test_held_batches_are_chosen_again_from_the_oldest_once_an_answer_move
         await work.close()
 
     assert cursors == [0, 1, 0]
+
+
+@pytest.mark.parametrize("during", ["selection", "last estimate"])
+async def test_an_answer_ready_while_the_chain_reads_the_records_is_taken_in(during: str) -> None:
+    strategy, work, messages, _, release = await merging_two()
+    worker = running(work)
+    finished: list[str] = []
+
+    async def finish() -> None:
+        release.set()
+        await worker
+        finished.append(during)
+
+    take, estimate = strategy._take_ready_answers, strategy._estimate_next  # pyright: ignore[reportPrivateUsage]
+    fits = strategy._rewrite_target_fits  # pyright: ignore[reportPrivateUsage]
+    chosen: list[int] = []
+    estimates: list[bool] = []
+
+    def choosing(*args: Any) -> bool:
+        chosen.append(strategy.record_rewrites)
+        return fits(*args)
+
+    async def taking(messages: list[Message]) -> bool:
+        # The free batch was asked and the held one is chosen.
+        if during == "selection" and len(chosen) == 2 and not finished:
+            await finish()
+        return await take(messages)
+
+    async def estimating(messages: list[Message]) -> None:
+        estimates.append(bool(finished))
+        await estimate(messages)
+        if during == "last estimate" and not finished:
+            await finish()
+
+    setattr(strategy, "_rewrite_target_fits", choosing)
+    setattr(strategy, "_take_ready_answers", taking)
+    setattr(strategy, "_estimate_next", estimating)
+    consolidate = strategy._consolidate  # pyright: ignore[reportPrivateUsage]
+
+    async def refused(*args: Any, **options: Any) -> Any:
+        if options.get("operation") != "rewrite":
+            return await consolidate(*args, **options)
+        return "rejected"
+
+    setattr(strategy, "_consolidate", refused)
+    token = strategy._request_budget.set(_size(messages) - 50)  # pyright: ignore[reportPrivateUsage]
+    try:
+        await asyncio.wait_for(strategy(messages), 5)
+    finally:
+        strategy._request_budget.reset(token)  # pyright: ignore[reportPrivateUsage]
+        await work.close()
+
+    assert finished and strategy.records_merged == 1
+    assert strategy.record_rewrites == (1 if during == "selection" else 2)
+    assert estimates[-1], "the estimate kept is of the records as the answer left them"
+
+
+async def test_answers_are_taken_in_until_none_is_ready_after_an_estimate() -> None:
+    messages = _history(_RECORDS)
+    strategy = _strategy(_Summarizer(), budget=100_000, harder_attempts=0)
+    steps: list[str] = []
+    answers = [True, True]
+
+    async def take(_: list[Message]) -> bool:
+        if not steps or steps[0] != "estimate":
+            return False
+        steps.append("take")
+        return bool(answers and answers.pop())
+
+    async def estimate(_: list[Message]) -> None:
+        steps.append("estimate")
+
+    setattr(strategy, "_take_ready_answers", take)
+    setattr(strategy, "_estimate_next", estimate)
+    token = strategy._request_budget.set(_size(messages) - 50)  # pyright: ignore[reportPrivateUsage]
+    try:
+        await strategy(messages)
+    finally:
+        strategy._request_budget.reset(token)  # pyright: ignore[reportPrivateUsage]
+
+    assert steps == ["estimate", "take", "estimate", "take", "estimate", "take"]
+
+
+async def test_a_later_attempt_is_weighed_as_the_one_it_is() -> None:
+    """The held batch's second attempt is left, though nothing holds the record it starts at."""
+    strategy, estimate = _timed(attempts=2, starts=9, held=_RECORDS)
+    messages = _history(_RECORDS)
+    weighed: list[dict[str, Any]] = []
+
+    async def refused(*_: Any, **__: Any) -> str:
+        return "rejected"
+
+    def cannot_fit(_: list[Message], **at: Any) -> bool:
+        weighed.append(at)
+        return True
+
+    assert estimate(_RECORDS - 2) == 0
+    assert estimate(_RECORDS - 2, attempt=2) == pytest.approx(2 * _SHRINK, rel=0.02)
+
+    strategy._background = None  # pyright: ignore[reportPrivateUsage]
+    setattr(strategy, "_consolidate", refused)
+    setattr(strategy, "_records_cannot_fit", cannot_fit)
+    token = strategy._request_budget.set(_size(messages) - 50)  # pyright: ignore[reportPrivateUsage]
+    try:
+        start = composed_module._ChainStart.take(messages)  # pyright: ignore[reportPrivateUsage]
+        await strategy._rewrite_records(messages, start, first=0)  # pyright: ignore[reportPrivateUsage]
+    finally:
+        strategy._request_budget.reset(token)  # pyright: ignore[reportPrivateUsage]
+
+    assert weighed == [{"first": 0, "attempt": 2}]
+
+
+async def test_a_batch_goes_on_from_its_attempt_after_an_answer_moved_the_records() -> None:
+    """The free batch's first rewrite was accepted, so after the merge only the second is left."""
+    strategy, work, messages, _, release = await merging_two()
+    strategy.harder_attempts = 2
+    worker = running(work)
+    consolidate = strategy._consolidate  # pyright: ignore[reportPrivateUsage]
+    asked: list[str] = []
+
+    async def finishing(*args: Any, **options: Any) -> Any:
+        outcome = await consolidate(*args, **options)
+        if options.get("operation") == "rewrite":
+            asked.append(options["prompt"])
+            if len(asked) == 1:
+                assert outcome == "accepted", "the premise"
+                release.set()
+                await worker
+        return outcome
+
+    setattr(strategy, "_consolidate", finishing)
+    # Out of reach, so every attempt left is asked.
+    token = strategy._request_budget.set(10)  # pyright: ignore[reportPrivateUsage]
+    try:
+        with pytest.raises(CompactionBudgetExceeded):
+            await asyncio.wait_for(strategy(messages), 5)
+    finally:
+        strategy._request_budget.reset(token)  # pyright: ignore[reportPrivateUsage]
+        await work.close()
+
+    assert strategy.records_merged == 1, "the premise: the answer was taken in between"
+    assert asked == [strategy.rewrite_prompt(1), strategy.rewrite_prompt(2)]
